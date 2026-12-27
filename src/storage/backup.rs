@@ -981,7 +981,7 @@ fn try_hard_link_pin(source: &Path, pin: &Path) -> std::io::Result<()> {
 
 /// Atomically create a new pin file (`O_CREAT | O_EXCL`) and stream `source` into it
 /// so a fallback copy can never truncate or overwrite an existing pin or hard link.
-pub(crate) fn copy_pin_exclusive(source: &Path, pin: &Path, expected_len: u64, append_only: bool) -> Result<()> {
+fn copy_pin_exclusive(source: &Path, pin: &Path, expected_len: u64, append_only: bool) -> Result<()> {
     let mut src = File::open(source)?;
     let mut dst = OpenOptions::new().write(true).create_new(true).open(pin)?;
     let copy_res = if append_only {

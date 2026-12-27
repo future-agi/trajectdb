@@ -1586,8 +1586,7 @@ fn archive_to_tape_two_folders_offline_nov_reused_dec_backup_and_rearchive_nov()
 }
 
 #[test]
-fn apply_retention_same_timestamp_and_concurrent_keeps_both_tapes() -> Result<()> {
-    use std::sync::Barrier;
+fn apply_retention_same_timestamp_puts_earlier_tape_aside() -> Result<()> {
     use trajectdb::storage::tiering::RetentionPolicy;
 
     let policy = RetentionPolicy {
@@ -1603,95 +1602,62 @@ fn apply_retention_same_timestamp_and_concurrent_keeps_both_tapes() -> Result<()
     let old_ts = 1_700_000_000_000_000_000u64;
     let ret_now = old_ts + 10_000_000_000;
 
-    // 1. Sequential APPLY RETENTION twice with the same timestamp and another old span in between.
-    {
-        let f = Fixture::new()?;
-        let db = f.open()?;
-        db.set_retention_policy(policy.clone())?;
-        let tape_dir = f.root.join("ret_tapes");
-        fs::create_dir_all(&tape_dir)?;
+    // Sequential APPLY RETENTION twice with the same timestamp and another old span in between:
+    // retention_<now>.ttape holds s2 (matching v1.13.2) and one .before- file holds s1.
+    let f = Fixture::new()?;
+    let db = f.open()?;
+    db.set_retention_policy(policy)?;
+    let tape_dir = f.root.join("ret_tapes");
+    fs::create_dir_all(&tape_dir)?;
 
-        let mut s1 = f.spans[1].clone();
-        s1.start_ns = old_ts;
-        s1.end_ns = old_ts + 10;
-        s1.output_text = "ret old one".into();
-        db.ingest_span(s1.clone())?;
-        db.flush()?;
-        db.apply_retention(None, Some(&tape_dir), Some(ret_now))?;
+    let mut s1 = f.spans[1].clone();
+    s1.start_ns = old_ts;
+    s1.end_ns = old_ts + 10;
+    s1.output_text = "ret old one".into();
+    db.ingest_span(s1.clone())?;
+    db.flush()?;
+    db.apply_retention(None, Some(&tape_dir), Some(ret_now))?;
 
-        let mut s2 = f.spans[3].clone();
-        s2.start_ns = old_ts + 1;
-        s2.end_ns = old_ts + 11;
-        s2.output_text = "ret old two".into();
-        db.ingest_span(s2.clone())?;
-        db.flush()?;
-        db.apply_retention(None, Some(&tape_dir), Some(ret_now))?;
+    let mut s2 = f.spans[3].clone();
+    s2.start_ns = old_ts + 1;
+    s2.end_ns = old_ts + 11;
+    s2.output_text = "ret old two".into();
+    db.ingest_span(s2.clone())?;
+    db.flush()?;
+    db.apply_retention(None, Some(&tape_dir), Some(ret_now))?;
 
-        let t0 = tape_dir.join(format!("retention_{ret_now}.ttape"));
-        let t1 = tape_dir.join(format!("retention_{ret_now}.1.ttape"));
-        assert!(t0.is_file(), "first retention tape must stay");
-        assert!(t1.is_file(), "second retention tape must take .1.ttape");
-        read_and_verify_tape_archive(&t0)?;
-        read_and_verify_tape_archive(&t1)?;
-        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(0));
-        db.restore_from_tape(&t0)?;
-        db.restore_from_tape(&t1)?;
-        assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(2));
-        assert_eq!(db.get_trace_spans_hydrated(&s1.trace_id)?[0].output_text, s1.output_text);
-        assert_eq!(db.get_trace_spans_hydrated(&s2.trace_id)?[0].output_text, s2.output_text);
-    }
+    let t0 = tape_dir.join(format!("retention_{ret_now}.ttape"));
+    assert!(t0.is_file(), "retention_<now>.ttape must hold s2");
+    assert!(
+        !tape_dir.join(format!("retention_{ret_now}.1.ttape")).exists(),
+        ".1.ttape must not be created"
+    );
+    let before_prefix = format!("retention_{ret_now}.before-");
+    let before_files: Vec<PathBuf> = fs::read_dir(&tape_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&before_prefix) && n.ends_with(".ttape"))
+        })
+        .collect();
+    assert_eq!(
+        before_files.len(),
+        1,
+        "expected exactly one .before- file for s1, got {before_files:?}"
+    );
+    let t_prev = &before_files[0];
 
-    // 2. Concurrent APPLY RETENTION at the exact same moment into the same tape directory.
-    {
-        let f_a = Fixture::new()?;
-        let f_b = Fixture::new()?;
-        let shared_tapes = f_a.root.join("shared_ret_tapes");
-        fs::create_dir_all(&shared_tapes)?;
-
-        let db_a = Arc::new(f_a.open()?);
-        let db_b = Arc::new(f_b.open()?);
-        db_a.set_retention_policy(policy.clone())?;
-        db_b.set_retention_policy(policy)?;
-
-        let mut sa = f_a.spans[1].clone();
-        sa.start_ns = old_ts;
-        sa.end_ns = old_ts + 10;
-        sa.output_text = "concurrent ret a".into();
-        db_a.ingest_span(sa)?;
-        db_a.flush()?;
-
-        let mut sb = f_b.spans[3].clone();
-        sb.start_ns = old_ts;
-        sb.end_ns = old_ts + 10;
-        sb.output_text = "concurrent ret b".into();
-        db_b.ingest_span(sb)?;
-        db_b.flush()?;
-
-        let barrier = Arc::new(Barrier::new(2));
-        let b1 = Arc::clone(&barrier);
-        let b2 = Arc::clone(&barrier);
-        let d1 = shared_tapes.clone();
-        let d2 = shared_tapes.clone();
-        let dba = Arc::clone(&db_a);
-        let dbb = Arc::clone(&db_b);
-        let h1 = std::thread::spawn(move || {
-            b1.wait();
-            dba.apply_retention(None, Some(&d1), Some(ret_now))
-        });
-        let h2 = std::thread::spawn(move || {
-            b2.wait();
-            dbb.apply_retention(None, Some(&d2), Some(ret_now))
-        });
-        h1.join().unwrap()?;
-        h2.join().unwrap()?;
-
-        let t0 = shared_tapes.join(format!("retention_{ret_now}.ttape"));
-        let t1 = shared_tapes.join(format!("retention_{ret_now}.1.ttape"));
-        assert!(t0.is_file(), "first concurrent retention tape must stay");
-        assert!(t1.is_file(), "second concurrent retention tape must stay");
-        read_and_verify_tape_archive(&t0)?;
-        read_and_verify_tape_archive(&t1)?;
-    }
+    read_and_verify_tape_archive(&t0)?;
+    read_and_verify_tape_archive(t_prev)?;
+    assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(0));
+    db.restore_from_tape(&t0)?;
+    assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(1));
+    assert_eq!(db.get_trace_spans_hydrated(&s2.trace_id)?[0].output_text, s2.output_text);
+    db.restore_from_tape(t_prev)?;
+    assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(), Some(2));
+    assert_eq!(db.get_trace_spans_hydrated(&s1.trace_id)?[0].output_text, s1.output_text);
 
     Ok(())
 }

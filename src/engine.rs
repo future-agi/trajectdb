@@ -174,11 +174,10 @@ use crate::storage::relations::{
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
 use crate::storage::tiering::{
-    format_tape_sibling_name, max_tape_name_bytes_for_writer, put_aside_tape_file,
-    recorded_tape_missing_with_same_name, reserve_unique_tape_path,
-    restore_tape_archive_checked_with_keyring_and_merge, spelled_sibling, tape_paths_match,
+    format_tape_sibling_name, is_tape_sibling_name_for, put_aside_tape_file,
+    restore_tape_archive_checked_with_keyring_and_merge, spelled_sibling, tape_segment_entries,
     write_tape_archive_with_hashes, RetentionPolicy, SegmentTierRecord, StorageTier,
-    TapeArchiveReport, TierManager,
+    TapeArchiveReport, TierManager, MAX_TAPE_SIBLING_NAME_BYTES,
 };
 use crate::storage::trajectory::{TraceTree, TrajectoryPattern};
 use crate::storage::ivf_vector::{
@@ -22210,7 +22209,7 @@ impl TrajectDb {
         }
 
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut archived_seg_ids = Vec::new();
+        let mut archived_segs: Vec<(u64, String)> = Vec::new();
 
         for seg in &db.columnar.segments {
             if !selected(seg.as_ref()) {
@@ -22231,7 +22230,7 @@ impl TrajectDb {
             if let Some(fname) = seg.path.file_name().and_then(|n| n.to_str()) {
                 let bytes = fs::read(&seg.path)?;
                 entries.push((format!("segments/{fname}"), bytes));
-                archived_seg_ids.push(seg.zonemap.segment_id);
+                archived_segs.push((seg.zonemap.segment_id, fname.to_owned()));
             }
         }
 
@@ -22241,113 +22240,27 @@ impl TrajectDb {
             for e in fs::read_dir(&chunks_dir)? {
                 let p = e?.path();
                 if p.is_file()
-                    && let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                        entries.push((format!("chunks/{fname}"), fs::read(&p)?));
-                    }
+                    && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                {
+                    entries.push((format!("chunks/{fname}"), fs::read(&p)?));
+                }
             }
         }
 
         let now = now_unix_nanos();
-        let current_apply = current_tape_apply_stamp();
-        let mut put_aside_spelled: Option<String> = None;
-        let mut same_stmt_replay = false;
-
-        let existing_meta = match fs::metadata(&validated_tape) {
-            Ok(m) if m.is_file() => Some(m),
-            Ok(_) => None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-
-        if let Some(meta) = existing_meta {
-            let mounted: HashSet<(u64, String)> = db
-                .columnar
-                .segments
-                .iter()
-                .filter_map(|s| {
-                    s.path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|fname| (s.zonemap.segment_id, fname.to_owned()))
-                })
-                .collect();
-            let target_canon = fs::canonicalize(&validated_tape).ok();
-            let data_dir = db.config.data_dir.clone();
-
-            let mut records_naming_this: Vec<(u64, Option<String>)> = Vec::new();
-            let mut any_missing_same_name = false;
-
-            for rec in db.tier_manager.records.values() {
-                if rec.tier != StorageTier::ArchiveTape {
-                    continue;
-                }
-                if !rec.file_name.is_empty()
-                    && mounted.contains(&(rec.segment_id, rec.file_name.clone()))
-                {
-                    continue;
-                }
-                let Some(ref tp) = rec.tape_path else {
-                    continue;
-                };
-                if tape_paths_match(&validated_tape, target_canon.as_deref(), tp, &data_dir) {
-                    if let Some([cur_shard, cur_index, cur_step, cur_time]) = current_apply
-                        && let Some(&[s_shard, s_index, s_step, s_time]) =
-                            db.tier_manager.tape_apply_steps.get(&rec.segment_id)
-                        && s_shard == cur_shard
-                        && s_index == cur_index
-                        && s_time == cur_time
-                        && s_step >= cur_step
-                    {
-                        same_stmt_replay = true;
-                        break;
-                    }
-                    records_naming_this.push((rec.segment_id, rec.tape_path.clone()));
-                } else if recorded_tape_missing_with_same_name(&validated_tape, tp, &data_dir) {
-                    any_missing_same_name = true;
-                }
-            }
-
-            if !same_stmt_replay && (!records_naming_this.is_empty() || any_missing_same_name) {
-                let tag = match current_apply {
-                    Some([_, index, step, _]) => format!(".before-{index}-{step}"),
-                    None => format!(".before-{now}"),
-                };
-                let old_len = meta.len();
-                let (put_aside_path, put_aside_name) =
-                    put_aside_tape_file(&validated_tape, old_len, &tag)?;
-                #[cfg(test)]
-                fire_after_tape_put_aside_link_hook(&put_aside_path)?;
-
-                if !records_naming_this.is_empty() {
-                    let put_aside_str = put_aside_path.to_string_lossy().into_owned();
-                    for (sid, _) in &records_naming_this {
-                        if let Some(rec) = db.tier_manager.records.get_mut(sid) {
-                            rec.tape_path = Some(put_aside_str.clone());
-                        }
-                    }
-                    if let Err(err) = db.tier_manager.save() {
-                        for (sid, old_tp) in records_naming_this {
-                            if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
-                                rec.tape_path = old_tp;
-                            }
-                        }
-                        return Err(err);
-                    }
-                }
-                #[cfg(test)]
-                fire_after_tape_put_aside_save_hook(&put_aside_path)?;
-
-                let spelled = spelled_sibling(display_path, &put_aside_name);
-                eprintln!(
-                    "[trajectdb] ARCHIVE TO TAPE put aside previous tape '{}' as '{}' ({} bytes)",
-                    display_path, spelled, old_len
-                );
-                put_aside_spelled = Some(spelled);
-            }
-        }
-
-        if same_stmt_replay {
-            if archived_seg_ids.is_empty() {
+        let orig_fname = validated_tape
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| DbError::InvalidArgument("tape path has no valid file name".into()))?;
+        let prepared = prepare_tape_target(
+            &mut db,
+            &validated_tape,
+            display_path,
+            "ARCHIVE TO TAPE",
+            !archived_segs.is_empty(),
+        )?;
+        let (write_path, write_name, is_again_replay, previous_tape_path) = match prepared {
+            PreparedTapeTarget::AlreadyFinished { previous_tape_path } => {
                 return Ok(TapeArchiveReport {
                     tape_path: validated_tape.to_string_lossy().into_owned(),
                     entries_count: 0,
@@ -22356,78 +22269,31 @@ impl TrajectDb {
                     blake3_verified: 0,
                     healthy: true,
                     entry_names: Vec::new(),
-                    previous_tape_path: None,
+                    previous_tape_path,
                 });
             }
-            let [_, index, step, _] = current_apply.unwrap_or([0, 0, 0, 0]);
-            let orig_fname = validated_tape
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("archive.ttape");
-            let tag = format!(".again-{index}-{step}");
-            let max_bytes = max_tape_name_bytes_for_writer(orig_fname);
-            let parent_dir = validated_tape
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let (side_path, side_name) = reserve_unique_tape_path(parent_dir, |counter| {
-                format_tape_sibling_name(orig_fname, &tag, counter, max_bytes)
-            })?;
-            let (mut side_report, hashes) =
-                match write_tape_archive_with_hashes(&side_path, &entries) {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        let _ = fs::remove_file(&side_path);
-                        return Err(err);
-                    }
-                };
-            let side_spelled = spelled_sibling(display_path, &side_name);
+            PreparedTapeTarget::Write {
+                write_path,
+                write_name,
+                is_again_replay,
+                previous_tape_path,
+            } => (write_path, write_name, is_again_replay, previous_tape_path),
+        };
+
+        let (mut report, hashes) = write_tape_archive_with_hashes(&write_path, &entries)?;
+        if is_again_replay {
+            let side_spelled = spelled_sibling(display_path, orig_fname, &write_name);
             eprintln!(
                 "[trajectdb] ARCHIVE TO TAPE replay wrote '{}' ({} bytes): all spans in this file are also in {}; keep it, do not restore it",
-                side_spelled, side_report.total_tape_bytes, display_path
+                side_spelled, report.total_tape_bytes, display_path
             );
-            let side_tp_str = side_path.to_string_lossy().into_owned();
-            let mut offloaded = Vec::new();
-            let mut staged = Vec::new();
-            // Segment entries precede the chunk files in the archive.
-            for (&sid, hash) in archived_seg_ids.iter().zip(hashes) {
-                if offload_local
-                    && !self.branches.is_segment_pinned(sid)
-                    && db.columnar.segment_id_mounted_once(sid)
-                {
-                    staged.push((db.stage_tape_offload(sid, hash, &side_tp_str, now)?, hash));
-                    offloaded.push(sid);
-                }
-            }
-            for sid in archived_seg_ids {
-                if db.columnar.segment_id_mounted_once(sid)
-                    && let Some(rec) = db.tier_manager.records.get_mut(&sid)
-                {
-                    rec.tape_path = Some(side_tp_str.clone());
-                    rec.updated_ns = now;
-                }
-            }
-            db.install_tape_offloads(staged);
-            db.tier_manager.save()?;
-            for sid in offloaded {
-                let _ = db.columnar.remove_segment_by_id(sid)?;
-                #[cfg(test)]
-                fire_after_tape_offload_remove_hook(sid)?;
-            }
-            db.data_generation.fetch_add(1, Ordering::Relaxed);
-            side_report.tape_path = validated_tape.to_string_lossy().into_owned();
-            side_report.previous_tape_path = None;
-            return Ok(side_report);
         }
-
-        let (mut report, hashes) = write_tape_archive_with_hashes(&validated_tape, &entries)?;
-        report.previous_tape_path = put_aside_spelled;
-        let tp_str = validated_tape.to_string_lossy().into_owned();
+        let tp_str = write_path.to_string_lossy().into_owned();
 
         let mut offloaded = Vec::new();
         let mut staged = Vec::new();
         // Segment entries precede the chunk files in the archive.
-        for (&sid, hash) in archived_seg_ids.iter().zip(hashes) {
+        for (&(sid, _), hash) in archived_segs.iter().zip(hashes) {
             if offload_local
                 && !self.branches.is_segment_pinned(sid)
                 && db.columnar.segment_id_mounted_once(sid)
@@ -22436,9 +22302,10 @@ impl TrajectDb {
                 offloaded.push(sid);
             }
         }
-        for sid in archived_seg_ids {
-            if (!offload_local || db.columnar.segment_id_mounted_once(sid))
-                && let Some(rec) = db.tier_manager.records.get_mut(&sid)
+        for (sid, fname) in &archived_segs {
+            if (!offload_local || db.columnar.segment_id_mounted_once(*sid))
+                && let Some(rec) = db.tier_manager.records.get_mut(sid)
+                && rec.file_name == *fname
             {
                 rec.tape_path = Some(tp_str.clone());
                 rec.updated_ns = now;
@@ -22453,6 +22320,8 @@ impl TrajectDb {
             fire_after_tape_offload_remove_hook(sid)?;
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
+        report.tape_path = validated_tape.to_string_lossy().into_owned();
+        report.previous_tape_path = previous_tape_path;
         Ok(report)
         })();
         delete_deferred_reclaimed_remotes(deferred_reclaim_remotes);
@@ -23041,21 +22910,41 @@ impl TrajectDb {
             let tdir = tape_dir
                 .map(|p| p.to_path_buf())
                 .unwrap_or(default_tape_dir);
-            let (tpath, _) = reserve_unique_tape_path(&tdir, |n| {
-                if n == 0 {
-                    format!("retention_{now}.ttape")
-                } else {
-                    format!("retention_{now}.{n}.ttape")
-                }
-            })?;
-            let (_, hashes) = match write_tape_archive_with_hashes(&tpath, &tape_entries) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let _ = fs::remove_file(&tpath);
-                    return Err(err);
-                }
+            let primary_tpath = tdir.join(format!("retention_{now}.ttape"));
+            let primary_display = primary_tpath.to_string_lossy().into_owned();
+            let prepared = {
+                let mut db = self
+                    .inner
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                prepare_tape_target(
+                    &mut db,
+                    &primary_tpath,
+                    &primary_display,
+                    "APPLY RETENTION",
+                    true,
+                )?
             };
-            (Some(tpath.to_string_lossy().into_owned()), hashes)
+            match prepared {
+                PreparedTapeTarget::AlreadyFinished { .. } => (None, Vec::new()),
+                PreparedTapeTarget::Write {
+                    write_path,
+                    is_again_replay,
+                    ..
+                } => {
+                    let (rep, hashes) =
+                        write_tape_archive_with_hashes(&write_path, &tape_entries)?;
+                    if is_again_replay {
+                        eprintln!(
+                            "[trajectdb] APPLY RETENTION replay wrote '{}' ({} bytes): all spans in this file are also in {}; keep it, do not restore it",
+                            write_path.display(),
+                            rep.total_tape_bytes,
+                            primary_display
+                        );
+                    }
+                    (Some(write_path.to_string_lossy().into_owned()), hashes)
+                }
+            }
         } else {
             (None, Vec::new())
         };
@@ -23535,6 +23424,8 @@ impl TrajectDb {
                 for sid in tape_sids {
                     let _ = db.columnar.remove_segment_by_id(sid)?;
                     moved_tape += 1;
+                    #[cfg(test)]
+                    fire_after_tape_offload_remove_hook(sid)?;
                 }
             }
             for mr in mixed_rewrites {
@@ -44301,6 +44192,468 @@ fn canonicalize_best_effort(p: &Path) -> PathBuf {
         base.push(part);
     }
     base
+}
+
+struct UnmountedTapeRecord {
+    segment_id: u64,
+    file_name: String,
+    tape_path: String,
+    saved_hash: Option<Hash256>,
+    apply_stamp: Option<[u64; 4]>,
+}
+
+struct TapeOwners {
+    records: Vec<(u64, Option<String>)>,
+    unsure: bool,
+}
+
+enum PreparedTapeTarget {
+    AlreadyFinished {
+        previous_tape_path: Option<String>,
+    },
+    Write {
+        write_path: PathBuf,
+        write_name: String,
+        is_again_replay: bool,
+        previous_tape_path: Option<String>,
+    },
+}
+
+fn collect_unmounted_tape_records(db: &DbInner) -> Vec<UnmountedTapeRecord> {
+    let mounted: HashSet<(u64, String)> = db
+        .columnar
+        .segments
+        .iter()
+        .filter_map(|s| {
+            s.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|fname| (s.zonemap.segment_id, fname.to_owned()))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for rec in db.tier_manager.records.values() {
+        if rec.tier != StorageTier::ArchiveTape {
+            continue;
+        }
+        if !rec.file_name.is_empty()
+            && mounted.contains(&(rec.segment_id, rec.file_name.clone()))
+        {
+            continue;
+        }
+        let Some(ref tp) = rec.tape_path else {
+            continue;
+        };
+        if tp.is_empty() {
+            continue;
+        }
+        out.push(UnmountedTapeRecord {
+            segment_id: rec.segment_id,
+            file_name: rec.file_name.clone(),
+            tape_path: tp.clone(),
+            saved_hash: db.tier_manager.tape_hashes.get(&rec.segment_id).copied(),
+            apply_stamp: db
+                .tier_manager
+                .tape_apply_steps
+                .get(&rec.segment_id)
+                .copied(),
+        });
+    }
+    out
+}
+
+fn tape_entries_hold_segment(
+    entries: &[(String, Hash256)],
+    file_name: &str,
+    saved_hash: Hash256,
+) -> bool {
+    !file_name.is_empty()
+        && entries
+            .iter()
+            .any(|(name, hash)| name == file_name && *hash == saved_hash)
+}
+
+fn tape_entries_have_name(entries: &[(String, Hash256)], file_name: &str) -> bool {
+    !file_name.is_empty() && entries.iter().any(|(name, _)| name == file_name)
+}
+
+/// Content-based ownership classifier for an existing file at `file`.
+/// Uses `pre_read_entries` when the caller already scanned `file` via `tape_segment_entries`.
+/// Memoizes both `is_this` and `own_ok` tape reads per recorded path text, and only asks
+/// `own_ok` for records whose segment `file` holds (when `file` is readable).
+fn tape_owners<'a>(
+    db: &DbInner,
+    file: &Path,
+    candidates: &'a [UnmountedTapeRecord],
+    target_entries: Option<&[(String, Hash256)]>,
+) -> TapeOwners {
+    if candidates.is_empty() {
+        return TapeOwners {
+            records: Vec::new(),
+            unsure: false,
+        };
+    }
+
+    let data_dir = &db.config.data_dir;
+    let data_dir_canon = canonicalize_best_effort(data_dir);
+    let target_canon = canonicalize_best_effort(file);
+    let target_rel: Option<PathBuf> = target_canon
+        .strip_prefix(&data_dir_canon)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    let mut is_this_cache: HashMap<&'a str, bool> = HashMap::new();
+    let mut own_entries_cache: HashMap<&'a str, Option<Vec<(String, Hash256)>>> = HashMap::new();
+
+    let mut check_is_this = |tp: &'a str| -> bool {
+        if let Some(&cached) = is_this_cache.get(tp) {
+            return cached;
+        }
+        let rec_path = Path::new(tp);
+        let ans = rec_path == file
+            || crate::storage::backup::same_file(file, rec_path).unwrap_or(false)
+            || (rec_path.is_relative()
+                && crate::storage::backup::same_file(file, &data_dir.join(rec_path))
+                    .unwrap_or(false));
+        is_this_cache.insert(tp, ans);
+        ans
+    };
+
+    let mut check_own_ok = |rec: &'a UnmountedTapeRecord| -> bool {
+        let tp = rec.tape_path.as_str();
+        let cached = own_entries_cache.entry(tp).or_insert_with(|| {
+            let rec_path = Path::new(tp);
+            let resolved = if rec_path.is_relative() {
+                let local = data_dir.join(rec_path);
+                if local.try_exists().unwrap_or(false) {
+                    local
+                } else {
+                    rec_path.to_path_buf()
+                }
+            } else {
+                rec_path.to_path_buf()
+            };
+            if let Some(ref rel) = target_rel {
+                let rec_canon = canonicalize_best_effort(&resolved);
+                let rec_in_data_dir = rec_canon.starts_with(&data_dir_canon);
+                if !rec_in_data_dir && (rec_path.ends_with(rel) || rec_canon.ends_with(rel)) {
+                    return None;
+                }
+            }
+            tape_segment_entries(&resolved).ok()
+        });
+        let Some(own_entries) = cached.as_deref() else {
+            return false;
+        };
+        match rec.saved_hash {
+            Some(h) => tape_entries_hold_segment(own_entries, &rec.file_name, h),
+            None => tape_entries_have_name(own_entries, &rec.file_name),
+        }
+    };
+
+    let mut records = Vec::new();
+    let mut unsure = false;
+
+    if let Some(entries) = target_entries {
+        for rec in candidates {
+            match rec.saved_hash {
+                Some(h) => {
+                    if !tape_entries_hold_segment(entries, &rec.file_name, h) {
+                        continue;
+                    }
+                    if check_is_this(&rec.tape_path) || !check_own_ok(rec) {
+                        records.push((rec.segment_id, Some(rec.tape_path.clone())));
+                    }
+                }
+                None => {
+                    if !tape_entries_have_name(entries, &rec.file_name) {
+                        continue;
+                    }
+                    if check_is_this(&rec.tape_path) {
+                        records.push((rec.segment_id, Some(rec.tape_path.clone())));
+                    } else if !check_own_ok(rec) {
+                        unsure = true;
+                    }
+                }
+            }
+        }
+    } else {
+        for rec in candidates {
+            if check_is_this(&rec.tape_path) {
+                records.push((rec.segment_id, Some(rec.tape_path.clone())));
+            } else if !unsure && !check_own_ok(rec) {
+                unsure = true;
+            }
+        }
+    }
+
+    TapeOwners { records, unsure }
+}
+
+fn tape_mtime_tag_value(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn find_recorded_put_aside_for_step(
+    db: &DbInner,
+    primary_target: &Path,
+    display_path: &str,
+    orig_fname: &str,
+    index: u64,
+    step: u64,
+) -> Option<String> {
+    let tag = format!(".before-{index}-{step}");
+    let primary_parent = primary_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let data_dir_canon = canonicalize_best_effort(&db.config.data_dir);
+    let primary_parent_canon = canonicalize_best_effort(primary_parent);
+    let primary_rel_dir = primary_parent_canon
+        .strip_prefix(&data_dir_canon)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty());
+
+    for rec in db.tier_manager.records.values() {
+        if rec.tier != StorageTier::ArchiveTape {
+            continue;
+        }
+        let Some(ref tp) = rec.tape_path else {
+            continue;
+        };
+        let rec_path = Path::new(tp);
+        let Some(rec_fname) = rec_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_tape_sibling_name_for(orig_fname, &tag, rec_fname) {
+            continue;
+        }
+        let resolved = if rec_path.is_relative() {
+            let local = db.config.data_dir.join(rec_path);
+            if local.try_exists().unwrap_or(false) {
+                local
+            } else {
+                rec_path.to_path_buf()
+            }
+        } else {
+            rec_path.to_path_buf()
+        };
+        let rec_parent = resolved
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let same_parent = rec_parent == primary_parent
+            || crate::storage::backup::same_file(rec_parent, primary_parent).unwrap_or(false)
+            || primary_rel_dir.is_some_and(|rd| rec_parent.ends_with(rd));
+        if same_parent {
+            return Some(spelled_sibling(display_path, orig_fname, rec_fname));
+        }
+    }
+    None
+}
+
+/// Unified target preparation under the engine write lock for `ARCHIVE TO TAPE`, `APPLY RETENTION`,
+/// and `.again-` replay side files:
+///   (a) If any unmounted record whose segment the target holds carries this statement's stamp
+///       (same shard, index, leader time, step >= current; without asking `own_ok`), keep the
+///       finished tape untouched, update its records to the target path, and route any remaining
+///       mounted segments to `<stem>.again-<index>-<step>.<ext>` through this same function.
+///   (b) Else if `tape_owners` returns records or `unsure`, put the existing file aside, update
+///       all returned records to the put-aside path, and persist `TierManager::save`.
+///   (c) Else overwrite the target as in v1.13.2.
+fn prepare_tape_target(
+    db: &mut DbInner,
+    primary_target: &Path,
+    display_path: &str,
+    op_name: &str,
+    has_remaining_segments: bool,
+) -> Result<PreparedTapeTarget> {
+    let current_apply = current_tape_apply_stamp();
+    let orig_fname = primary_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| DbError::InvalidArgument("tape path has no valid file name".into()))?;
+    let parent = primary_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut candidate = primary_target.to_path_buf();
+    let mut candidate_name = orig_fname.to_owned();
+    let mut again_counter: Option<u64> = None;
+    let mut put_aside_spelled: Option<String> = None;
+
+    loop {
+        let meta = match fs::metadata(&candidate) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        };
+
+        let candidates = collect_unmounted_tape_records(db);
+        if candidates.is_empty() {
+            break;
+        }
+
+        let target_entries = tape_segment_entries(&candidate).ok();
+
+        // (a) Same-statement replay check (do NOT ask own_ok here).
+        if let Some([cur_shard, cur_index, cur_step, cur_time]) = current_apply
+            && let Some(ref entries) = target_entries
+        {
+            let held_records: Vec<&UnmountedTapeRecord> = candidates
+                .iter()
+                .filter(|rec| {
+                    rec.saved_hash
+                        .is_some_and(|h| tape_entries_hold_segment(entries, &rec.file_name, h))
+                })
+                .collect();
+            let has_matching_stamp = held_records.iter().any(|rec| {
+                rec.apply_stamp
+                    .is_some_and(|[s_shard, s_index, s_step, s_time]| {
+                        s_shard == cur_shard
+                            && s_index == cur_index
+                            && s_time == cur_time
+                            && s_step >= cur_step
+                    })
+            });
+
+            if has_matching_stamp {
+                let target_str = candidate.to_string_lossy().into_owned();
+                let mut changed: Vec<(u64, Option<String>)> = Vec::new();
+                for rec in held_records {
+                    let sid = rec.segment_id;
+                    let old_tp = Some(rec.tape_path.clone());
+                    if old_tp.as_deref() != Some(target_str.as_str())
+                        && let Some(rec) = db.tier_manager.records.get_mut(&sid)
+                    {
+                        rec.tape_path = Some(target_str.clone());
+                        changed.push((sid, old_tp));
+                    }
+                }
+                if !changed.is_empty()
+                    && let Err(err) = db.tier_manager.save()
+                {
+                    for (sid, old_tp) in changed {
+                        if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
+                            rec.tape_path = old_tp;
+                        }
+                    }
+                    return Err(err);
+                }
+
+                if !has_remaining_segments {
+                    let previous_tape_path = put_aside_spelled.or_else(|| {
+                        find_recorded_put_aside_for_step(
+                            db,
+                            primary_target,
+                            display_path,
+                            orig_fname,
+                            cur_index,
+                            cur_step,
+                        )
+                    });
+                    return Ok(PreparedTapeTarget::AlreadyFinished { previous_tape_path });
+                }
+
+                let next_counter = match again_counter {
+                    None => 0,
+                    Some(c) => c.saturating_add(1),
+                };
+                again_counter = Some(next_counter);
+                let again_tag = format!(".again-{cur_index}-{cur_step}");
+                candidate_name = format_tape_sibling_name(
+                    orig_fname,
+                    &again_tag,
+                    next_counter,
+                    MAX_TAPE_SIBLING_NAME_BYTES,
+                );
+                candidate = parent.join(&candidate_name);
+                continue;
+            }
+        }
+
+        // (b) Content-based ownership check: put aside if any record belongs or we are unsure.
+        let owners = tape_owners(db, &candidate, &candidates, target_entries.as_deref());
+        if !owners.records.is_empty() || owners.unsure {
+            let tag = match current_apply {
+                Some([_, index, step, _]) => format!(".before-{index}-{step}"),
+                None => format!(".before-{}", tape_mtime_tag_value(&meta)),
+            };
+            let old_len = meta.len();
+            let (put_aside_path, put_aside_name) =
+                put_aside_tape_file(&candidate, old_len, &tag)?;
+            #[cfg(test)]
+            fire_after_tape_put_aside_link_hook(&put_aside_path)?;
+
+            if !owners.records.is_empty() {
+                let put_aside_str = put_aside_path.to_string_lossy().into_owned();
+                for (sid, _) in &owners.records {
+                    if let Some(rec) = db.tier_manager.records.get_mut(sid) {
+                        rec.tape_path = Some(put_aside_str.clone());
+                    }
+                }
+                if let Err(err) = db.tier_manager.save() {
+                    for (sid, old_tp) in owners.records {
+                        if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
+                            rec.tape_path = old_tp;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+            #[cfg(test)]
+            fire_after_tape_put_aside_save_hook(&put_aside_path)?;
+
+            let target_display = if again_counter.is_none() {
+                display_path.to_owned()
+            } else {
+                spelled_sibling(display_path, orig_fname, &candidate_name)
+            };
+            let spelled = spelled_sibling(display_path, orig_fname, &put_aside_name);
+            if owners.unsure {
+                eprintln!(
+                    "[trajectdb] {op_name} put aside previous tape '{target_display}' as '{spelled}' ({old_len} bytes): belongs to no known record, keep it"
+                );
+            } else {
+                eprintln!(
+                    "[trajectdb] {op_name} put aside previous tape '{target_display}' as '{spelled}' ({old_len} bytes)"
+                );
+            }
+            if again_counter.is_none() {
+                put_aside_spelled = Some(spelled);
+            }
+        }
+
+        // (c) Overwrite `candidate` as in v1.13.2.
+        break;
+    }
+
+    if put_aside_spelled.is_none()
+        && let Some([_, index, step, _]) = current_apply
+    {
+        put_aside_spelled = find_recorded_put_aside_for_step(
+            db,
+            primary_target,
+            display_path,
+            orig_fname,
+            index,
+            step,
+        );
+    }
+
+    Ok(PreparedTapeTarget::Write {
+        write_path: candidate,
+        write_name: candidate_name,
+        is_again_replay: again_counter.is_some(),
+        previous_tape_path: put_aside_spelled,
+    })
 }
 
 #[cfg(test)]
