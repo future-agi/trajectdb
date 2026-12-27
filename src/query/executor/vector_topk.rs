@@ -1144,7 +1144,11 @@ impl Snapshot {
             ) {
                 Some(Some(rw)) => {
                     let folded = crate::query::planner::fold_constant_expr(rw);
-                    crate::query::planner::extract_pushdown_hints(&folded, &mut hints);
+                    if matches!(folded, Expr::Literal(Literal::Bool(false))) {
+                        crate::query::planner::extract_pushdown_hints(w, &mut hints);
+                    } else {
+                        crate::query::planner::extract_pushdown_hints(&folded, &mut hints);
+                    }
                 }
                 Some(None) => {}
                 None => {

@@ -30388,7 +30388,9 @@ pub(super) fn reduced_where_for_plan_hints(
 
 /// Recompute `spans` [`PushdownHints`] from the Step-3 rewritten `WHERE` without top-level
 /// conjuncts that read a renamed or cleared added column, preserving text, vector, trajectory,
-/// and hybrid-search hint fields and recounting matching segments.
+/// and hybrid-search hint fields and recounting matching segments. When the folded reduced `WHERE`
+/// is literal `FALSE`, keep the plan's existing hints (no row can match, so preserving prior
+/// file-pruning hints is safe and avoids scanning every segment for zero rows).
 fn reduce_plan_hints(
     db: &TrajectDb,
     plan: &mut crate::query::planner::QueryPlan,
@@ -30412,6 +30414,9 @@ fn reduce_plan_hints(
     let mut new_hints = PushdownHints::default();
     if let Some(rw) = reduced_where {
         let folded = crate::query::planner::fold_constant_expr(rw);
+        if matches!(folded, Expr::Literal(Literal::Bool(false))) {
+            return;
+        }
         crate::query::planner::extract_pushdown_hints(&folded, &mut new_hints);
     }
     new_hints.fulltext_queries = std::mem::take(&mut plan.hints.fulltext_queries);
