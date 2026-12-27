@@ -57954,18 +57954,11 @@ mod tests {
                 let mut s = TcpStream::connect(addr).unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let extra = match extra_hdr {
-                    Some((k, v)) => format!("{k}: {v}
-"),
+                    Some((k, v)) => format!("{k}: {v}\r\n"),
                     None => String::new(),
                 };
                 let raw = format!(
-                    "{method} {path} HTTP/1.1
-Host: {addr}
-Connection: close
-{extra}Content-Type: application/json
-Content-Length: {}
-
-{body}",
+                    "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(raw.as_bytes()).unwrap();

@@ -12183,6 +12183,7 @@ mod tests {
             "check_table_folder must not recreate deleted external metadata folder"
         );
 
+        drop(cat);
         let _ = fs::remove_dir_all(&dir);
     }
 }

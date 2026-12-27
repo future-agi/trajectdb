@@ -123548,6 +123548,7 @@ mod routed_replication_tests {
             None,
             &[],
             Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
             &mut reached_log,
             true,
         );
@@ -123576,6 +123577,7 @@ mod routed_replication_tests {
                 None,
                 &[],
                 Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(2),
                 &mut reached_log,
                 true,
             )
