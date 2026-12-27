@@ -132312,8 +132312,17 @@ mod routed_replication_tests {
 
         db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
             .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "tenant_b".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".into()]),
+            api_key: Some(crate::security::hash_api_key("tb_key")),
+            created_ns: 1,
+        })
+        .unwrap();
         for sql in [
-            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
             "GRANT SELECT ON traces TO tenant_b",
             "GRANT SELECT ON spans TO tenant_b",
             "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
@@ -132460,14 +132469,25 @@ mod routed_replication_tests {
         );
 
         // Part B: pre-scan exceeding propose budget returns clear pre-log refusal (HTTP 504, never 500),
-        // nothing appended, and router keeps its cached leader healthy.
+        // nothing appended, and router keeps its cached leader healthy. Use REST promote so the
+        // router keeps the 200 ms budget rather than applying #447's 120 s SQL leader-trial floor.
+        let rest_promote_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/datasets/promote".into(),
+            query: String::new(),
+            body_b64: base64_encode(br#"{"name":"own_ds","trace_ids":[]}"#),
+            headers: BTreeMap::from([("x-api-key".into(), "tb_key".into())]),
+            auth_token: None,
+            principal: None,
+        };
         let log_len_before = leader.runtime.lock().unwrap().node.log.len();
         leader.set_test_promote_prescan_hook(Some(Box::new(|qctx| {
             std::thread::sleep(Duration::from_millis(180));
             qctx.check()
         })));
         let err = router
-            .propose_cmd_with_failover(0, &cmd, None, Duration::from_millis(200))
+            .propose_cmd_with_failover(0, &rest_promote_cmd, None, Duration::from_millis(200))
             .expect_err("scan exceeding request budget must return pre-log timeout");
         assert!(
             matches!(err, DbError::Timeout(ref m) if m.contains("nothing was written")),
@@ -156851,18 +156871,23 @@ mod shared_refusal_tests {
         );
         let commit_before = cluster.node(li).shard_status(0).unwrap().commit_index;
 
-        let res = cluster.try_propose_http(
-            "POST",
-            "/api/v1/admin/migrations/rollback",
-            "",
-            rb_body.as_bytes(),
-            sr_admin_headers(),
-            Duration::from_millis(800),
-        );
-        assert!(
-            res.is_err(),
-            "leader without lake root must stop instead of recording 500 on rollback: {res:?}"
-        );
+        // Submit rollback on a helper thread: #447 raises the router proposal floor to 120 s for
+        // rollback statements carrying a subquery, which exceeds this test's 60 s auto-repair
+        // grace window if awaited synchronously while the halted leader waits to commit.
+        let router_for_rb = Arc::clone(&cluster.router);
+        let rb_bytes = rb_body.into_bytes();
+        let rb_handle = thread::spawn(move || {
+            router_for_rb.propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/admin/migrations/rollback".into(),
+                String::new(),
+                &rb_bytes,
+                sr_admin_headers(),
+                None,
+                Duration::from_millis(800),
+            )
+        });
 
         let dl = Instant::now() + Duration::from_secs(15);
         let rb_idx = loop {
@@ -156926,6 +156951,14 @@ mod shared_refusal_tests {
                 vec![JsonValue::Int(2), JsonValue::String("Tokyo".into())],
             ],
             "halted leader without lake root must not have deleted Paris"
+        );
+        // Stop the cluster so the leader-trial rollback RPC returns immediately, and confirm it
+        // never succeeded with a recorded 500 receipt.
+        drop(cluster);
+        let res = rb_handle.join().unwrap();
+        assert!(
+            res.is_err(),
+            "leader without lake root must stop instead of recording 500 on rollback: {res:?}"
         );
     }
 
