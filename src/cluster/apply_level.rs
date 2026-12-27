@@ -1061,6 +1061,13 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 /// results across mixed-version replicas.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
+/// First level at which `POST /api/v1/edge/sync` pushes carrying blob references mark held text
+/// fields (`input`, `output`, `tool_args`, `tool_result`, and non-empty `status_message`) in the
+/// span partial mask before ingest so subsequent partial span writes retain those texts. Below
+/// this level (levels 1 and 2), replicated apply keeps earlier partial-mask handling so
+/// mixed-version replicas converge on identical rows during rolling upgrades.
+pub const LEVEL_EDGE_PUSH_TEXT_MARKS: u32 = 3;
+
 /// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging
 /// filename and caps copied outside archived-tape basenames at 241 bytes (falling back to
 /// `<index>_archive.ttape`), matching single-node backups and standalone migrations. Below this

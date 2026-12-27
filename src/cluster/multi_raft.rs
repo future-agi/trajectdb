@@ -51438,6 +51438,340 @@ mod tests {
         Ok(())
     }
 
+    /// Replicated `POST /api/v1/edge/sync` pushes carrying blob references mark held text fields
+    /// (`input`, `output`, `tool_args`, `tool_result`, and non-empty `status_message`) in the
+    /// partial mask only at [`LEVEL_EDGE_PUSH_TEXT_MARKS`] (level 3) and above. Replaying the push
+    /// entry twice and again after a later cost update preserves all five texts at level 3, while
+    /// level 2 retains prior rolling-upgrade apply semantics.
+    #[test]
+    fn edge_sync_push_text_marks_follow_apply_level_3() -> Result<()> {
+        use crate::cluster::apply_level::{
+            LEVEL_EDGE_PUSH_TEXT_MARKS, LEVEL_EDGE_SYNC_BLOB_RESOLUTION,
+        };
+        use crate::codec::base64::base64_encode;
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let span_id = "00f067aa0ba902b7";
+        let text_bytes = b"abc";
+        let text_hex = crate::model::ids::Hash256(crate::crypto::blake3::hash(text_bytes)).to_hex();
+        let text_b64 = base64_encode(text_bytes);
+        let attrs_bytes = br#"{"env":"prod"}"#;
+        let attrs_hex =
+            crate::model::ids::Hash256(crate::crypto::blake3::hash(attrs_bytes)).to_hex();
+        let attrs_b64 = base64_encode(attrs_bytes);
+
+        let push_body = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{text_hex}","data_b64":"{text_b64}"}},{{"hash":"{attrs_hex}","data_b64":"{attrs_b64}"}}],"spans":[{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"prompt_head_hash":"{text_hex}","output_blob":"{text_hex}","tool_args_blob":"{text_hex}","tool_result_blob":"{text_hex}","error_blob":"{text_hex}","attrs_blob":"{attrs_hex}"}}]}}"#
+        );
+        let cost_body =
+            format!(r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","cost_usd":0.1}}"#);
+
+        let make_http_cmd = |path: &str, query: &str, body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin.clone()),
+        };
+
+        let query_sql = format!(
+            "SELECT input, output, tool_args, tool_result, status_message, cost_usd, attributes->'env' \
+             FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+        );
+
+        // 1. Level 3: push entry twice, then cost entry, then push entry again -> all 5 texts stay.
+        {
+            let dir = temp_dir("edge_push_text_marks_l3");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            let mut cfg = ShardRaftConfig::new(11, 1, "127.0.0.1:0", HashMap::new(), &dir, db);
+            cfg.apply_level_max_override = Some(LEVEL_EDGE_PUSH_TEXT_MARKS);
+            let group = ShardRaftGroup::open(cfg)?;
+
+            let push_entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: make_http_cmd("/api/v1/edge/sync", "", &push_body)
+                    .to_log_bytes(LEVEL_EDGE_PUSH_TEXT_MARKS),
+            };
+            let cost_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: make_http_cmd("/api/v1/spans", "dedup_span_id=1", &cost_body)
+                    .to_log_bytes(LEVEL_EDGE_PUSH_TEXT_MARKS),
+            };
+
+            for stage in ["first push", "second push"] {
+                let out = group.apply_single_entry(&push_entry, false)?;
+                assert_eq!(out.http_response.as_ref().map(|(s, _)| *s), Some(200), "{stage}");
+                let rows = group.db.query(&query_sql)?.rows;
+                assert_eq!(rows.len(), 1, "{stage}: row count");
+                assert!(rows[0][0].as_str().is_some_and(|s| s.contains("abc")), "{stage}: input");
+                assert_eq!(rows[0][1].as_str(), Some("abc"), "{stage}: output");
+                assert_eq!(rows[0][2].as_str(), Some("abc"), "{stage}: tool_args");
+                assert_eq!(rows[0][3].as_str(), Some("abc"), "{stage}: tool_result");
+                assert_eq!(rows[0][4].as_str(), Some("abc"), "{stage}: status_message");
+                assert_eq!(rows[0][6].as_str(), Some("prod"), "{stage}: attrs_blob");
+            }
+
+            let cost_out = group.apply_single_entry(&cost_entry, false)?;
+            assert_eq!(cost_out.http_response.as_ref().map(|(s, _)| *s), Some(201));
+
+            for stage in ["after cost", "after replayed push post-cost"] {
+                if stage == "after replayed push post-cost" {
+                    let out = group.apply_single_entry(&push_entry, false)?;
+                    assert_eq!(out.http_response.as_ref().map(|(s, _)| *s), Some(200), "{stage}");
+                }
+                let rows = group.db.query(&query_sql)?.rows;
+                assert_eq!(rows.len(), 1, "{stage}: row count");
+                assert!(
+                    rows[0][0].as_str().is_some_and(|s| s.contains("abc")),
+                    "{stage}: input got {:?}",
+                    rows[0][0]
+                );
+                assert_eq!(rows[0][1].as_str(), Some("abc"), "{stage}: output");
+                assert_eq!(rows[0][2].as_str(), Some("abc"), "{stage}: tool_args");
+                assert_eq!(rows[0][3].as_str(), Some("abc"), "{stage}: tool_result");
+                assert_eq!(rows[0][4].as_str(), Some("abc"), "{stage}: status_message");
+                let cost = rows[0][5].as_f64().unwrap_or(f64::NAN);
+                assert!((cost - 0.1).abs() < 1e-9, "{stage}: cost got {cost:?}");
+                assert_eq!(rows[0][6].as_str(), Some("prod"), "{stage}: attrs_blob");
+            }
+
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 2. Level 2: preserve prior apply semantics (texts remain unmarked and empty after cost).
+        {
+            let dir = temp_dir("edge_push_text_marks_l2");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            let mut cfg = ShardRaftConfig::new(12, 1, "127.0.0.1:0", HashMap::new(), &dir, db);
+            cfg.apply_level_max_override = Some(LEVEL_EDGE_SYNC_BLOB_RESOLUTION);
+            let group = ShardRaftGroup::open(cfg)?;
+
+            let push_entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: make_http_cmd("/api/v1/edge/sync", "", &push_body)
+                    .to_log_bytes(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+            };
+            let cost_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: make_http_cmd("/api/v1/spans", "dedup_span_id=1", &cost_body)
+                    .to_log_bytes(LEVEL_EDGE_SYNC_BLOB_RESOLUTION),
+            };
+
+            let p_out = group.apply_single_entry(&push_entry, false)?;
+            assert_eq!(p_out.http_response.as_ref().map(|(s, _)| *s), Some(200));
+            let c_out = group.apply_single_entry(&cost_entry, false)?;
+            assert_eq!(c_out.http_response.as_ref().map(|(s, _)| *s), Some(201));
+
+            let rows = group.db.query(&query_sql)?.rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][0].as_str(), Some(""), "level 2: input emptied");
+            assert_eq!(rows[0][1].as_str(), Some(""), "level 2: output emptied");
+            assert_eq!(rows[0][2].as_str(), Some(""), "level 2: tool_args emptied");
+            assert_eq!(rows[0][3].as_str(), Some(""), "level 2: tool_result emptied");
+            assert_eq!(rows[0][4].as_str(), Some(""), "level 2: status_message emptied");
+            let cost = rows[0][5].as_f64().unwrap_or(f64::NAN);
+            assert!((cost - 0.1).abs() < 1e-9, "level 2: cost got {cost:?}");
+            assert_eq!(rows[0][6].as_str(), Some("prod"), "level 2: attrs_blob preserved");
+
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 3. Repair after a textless REST part: pushed cost_usd, tokens, tool_name, kind, and
+        //    texts survive a later status-only part (live, after flush, and after reopen) at
+        //    level 3, while level 2 preserves prior rolling-upgrade apply behavior.
+        let repair_span_id = "00f067aa0ba902c0";
+        let rest_name_body = format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"{repair_span_id}","name":"chat","model":"gpt-4o","start_ns":1760000000000000000}}"#
+        );
+        let repair_push_body = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{text_hex}","data_b64":"{text_b64}"}},{{"hash":"{attrs_hex}","data_b64":"{attrs_b64}"}}],"spans":[{{"trace_id":"{trace_id}","span_id":"{repair_span_id}","name":"chat","start_ns":1760000000000000000,"cost_usd":0.5,"input_tokens":120,"output_tokens":45,"tool_name":"search_docs","kind":"TOOL","prompt_head_hash":"{text_hex}","output_blob":"{text_hex}","tool_args_blob":"{text_hex}","tool_result_blob":"{text_hex}","error_blob":"{text_hex}","attrs_blob":"{attrs_hex}"}}]}}"#
+        );
+        let status_ok_body =
+            format!(r#"{{"trace_id":"{trace_id}","span_id":"{repair_span_id}","status":"OK"}}"#);
+        let repair_query_sql = format!(
+            "SELECT input, output, tool_args, tool_result, status_message, cost_usd,              input_tokens, output_tokens, tool_name, kind, status, model, attributes->'env'              FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{repair_span_id}'"
+        );
+
+        for (level, shard_id, tag) in [
+            (LEVEL_EDGE_PUSH_TEXT_MARKS, 13u32, "repair_l3"),
+            (LEVEL_EDGE_SYNC_BLOB_RESOLUTION, 14u32, "repair_l2"),
+        ] {
+            let dir = temp_dir(&format!("edge_push_text_marks_{tag}"));
+            let db_dir = dir.join("db");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            let mut cfg =
+                ShardRaftConfig::new(shard_id, 1, "127.0.0.1:0", HashMap::new(), &dir, db);
+            cfg.apply_level_max_override = Some(level);
+            let group = ShardRaftGroup::open(cfg)?;
+
+            let e1 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: make_http_cmd("/api/v1/spans", "", &rest_name_body).to_log_bytes(level),
+            };
+            let e2 = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: make_http_cmd("/api/v1/edge/sync", "", &repair_push_body)
+                    .to_log_bytes(level),
+            };
+            let e3 = RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: make_http_cmd("/api/v1/spans", "dedup_span_id=1", &status_ok_body)
+                    .to_log_bytes(level),
+            };
+
+            assert_eq!(
+                group
+                    .apply_single_entry(&e1, false)?
+                    .http_response
+                    .as_ref()
+                    .map(|(s, _)| *s),
+                Some(201),
+                "{tag}: textless REST part"
+            );
+            assert_eq!(
+                group
+                    .apply_single_entry(&e2, false)?
+                    .http_response
+                    .as_ref()
+                    .map(|(s, _)| *s),
+                Some(200),
+                "{tag}: repair edge push"
+            );
+            assert_eq!(
+                group
+                    .apply_single_entry(&e3, false)?
+                    .http_response
+                    .as_ref()
+                    .map(|(s, _)| *s),
+                Some(201),
+                "{tag}: status OK part"
+            );
+
+            let check_rows = |db: &TrajectDb, stage: &str| -> Result<()> {
+                let rows = db.query(&repair_query_sql)?.rows;
+                assert_eq!(rows.len(), 1, "{tag} {stage}: row count");
+                let r = &rows[0];
+                if level >= LEVEL_EDGE_PUSH_TEXT_MARKS {
+                    assert!(
+                        r[0].as_str().is_some_and(|s| s.contains("abc")),
+                        "{tag} {stage}: input got {:?}",
+                        r[0]
+                    );
+                    assert_eq!(r[1].as_str(), Some("abc"), "{tag} {stage}: output");
+                    assert_eq!(r[2].as_str(), Some("abc"), "{tag} {stage}: tool_args");
+                    assert_eq!(r[3].as_str(), Some("abc"), "{tag} {stage}: tool_result");
+                    assert_eq!(r[4].as_str(), Some("abc"), "{tag} {stage}: status_message");
+                    let cost = r[5].as_f64().unwrap_or(f64::NAN);
+                    assert!(
+                        (cost - 0.5).abs() < 1e-9,
+                        "{tag} {stage}: cost got {cost:?}"
+                    );
+                    assert_eq!(r[6].as_i64(), Some(120), "{tag} {stage}: input_tokens");
+                    assert_eq!(r[7].as_i64(), Some(45), "{tag} {stage}: output_tokens");
+                    assert_eq!(
+                        r[8].as_str(),
+                        Some("search_docs"),
+                        "{tag} {stage}: tool_name"
+                    );
+                    assert_eq!(r[9].as_str(), Some("TOOL"), "{tag} {stage}: kind");
+                } else {
+                    assert_eq!(
+                        r[0].as_str(),
+                        Some(""),
+                        "{tag} {stage}: input emptied at L2"
+                    );
+                    assert_eq!(
+                        r[1].as_str(),
+                        Some(""),
+                        "{tag} {stage}: output emptied at L2"
+                    );
+                    assert_eq!(
+                        r[2].as_str(),
+                        Some(""),
+                        "{tag} {stage}: tool_args emptied at L2"
+                    );
+                    assert_eq!(
+                        r[3].as_str(),
+                        Some(""),
+                        "{tag} {stage}: tool_result emptied at L2"
+                    );
+                    assert_eq!(
+                        r[4].as_str(),
+                        Some(""),
+                        "{tag} {stage}: status_message emptied at L2"
+                    );
+                    let cost = r[5].as_f64().unwrap_or(f64::NAN);
+                    assert!(
+                        cost.abs() < 1e-9,
+                        "{tag} {stage}: cost dropped at L2, got {cost:?}"
+                    );
+                    assert_eq!(
+                        r[6].as_i64(),
+                        Some(0),
+                        "{tag} {stage}: input_tokens dropped at L2"
+                    );
+                    assert_eq!(
+                        r[7].as_i64(),
+                        Some(0),
+                        "{tag} {stage}: output_tokens dropped at L2"
+                    );
+                    assert_eq!(
+                        r[8].as_str(),
+                        Some(""),
+                        "{tag} {stage}: tool_name dropped at L2"
+                    );
+                    assert_eq!(
+                        r[9].as_str(),
+                        Some("CUSTOM"),
+                        "{tag} {stage}: kind dropped at L2"
+                    );
+                }
+                assert_eq!(r[10].as_str(), Some("OK"), "{tag} {stage}: status");
+                assert_eq!(r[11].as_str(), Some("gpt-4o"), "{tag} {stage}: model");
+                assert_eq!(
+                    r[12].as_str(),
+                    Some("prod"),
+                    "{tag} {stage}: attrs_blob env"
+                );
+                Ok(())
+            };
+
+            check_rows(&group.db, "live")?;
+            group.db.flush()?;
+            check_rows(&group.db, "after flush")?;
+            drop(group);
+            let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+            check_rows(&reopened, "after reopen")?;
+            drop(reopened);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn tra312_multiraft_leader_allocates_unapplied_versions_and_enforces_auth_first() {
         use crate::codec::base64::base64_encode;
