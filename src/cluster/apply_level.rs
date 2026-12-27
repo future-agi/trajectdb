@@ -722,6 +722,13 @@ pub const LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX: u32 = 3;
 /// behavior and ignores extra timezone arguments.
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
 
+/// First level at which replicated `RESTORE FROM TAPE` log entries restore `.ttape` archives
+/// containing an entry above 256 MiB (`268,435,456` bytes), whether encoded as chunked version 2
+/// or legacy single-block version 1 (up to 4 GiB per entry). Below it (levels 1 and 2),
+/// replicated `RESTORE FROM TAPE` returns `DbError::Codec` matching `v1.13.2` before writing any
+/// file; `ARCHIVE TO TAPE` and `APPLY RETENTION` may write version 2 at every level.
+pub const LEVEL_TAPE_LARGE_ENTRY_RESTORE: u32 = 3;
+
 /// First level at which Multi-Raft apply treats non-zero `UInt64` and wide-integer values as
 /// truthy in `json_truthy` and `expr_val_truthy` (including on scoped worker pool threads). Below
 /// it (levels 1 and 2), replicated apply keeps `v1.13.2` truthiness rules.
@@ -4412,5 +4419,19 @@ mod tests {
             });
         }
         assert!(helper_checked_l3.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn tape_large_entry_restore_gate_uses_level_3() {
+        assert_eq!(LEVEL_TAPE_LARGE_ENTRY_RESTORE, 3);
+        assert!(!replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
+        for legacy_lvl in [1u32, LEVEL_TAPE_LARGE_ENTRY_RESTORE - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_TAPE_LARGE_ENTRY_RESTORE);
+            assert!(!replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
+        }
     }
 }

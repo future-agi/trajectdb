@@ -3426,9 +3426,28 @@ fn apply_retention_skips_missing_duplicate_id_segment_without_error() {
         ];
         mount_duplicate_id_local_segment(&db, &dir, 1, "seg_00000001_old.tseg", &peer_spans);
 
-        let tape = dir.join("dup_no_offload.ttape");
+        // First archive only `seg_00000001_old.tseg` (below cutoff): record 1 names
+        // `seg_00000001.tseg` (not archived here), so its `tape_path` must stay untouched.
+        let tape_old_only = dir.join("dup_no_offload_old_only.ttape");
         let cutoff = now.saturating_sub(3_600 * 1_000_000_000);
-        db.archive_to_tape(&tape, Some(cutoff), false)
+        db.archive_to_tape(&tape_old_only, Some(cutoff), false)
+            .expect("ARCHIVE TO TAPE without OFFLOAD (old only) must succeed");
+        assert!(tape_old_only.exists(), "old-only tape archive must be created");
+        let rec1_before = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == 1)
+            .expect("record 1");
+        assert_eq!(
+            rec1_before.tape_path, None,
+            "record whose file_name was not archived must not get tape_path updated: {rec1_before:?}"
+        );
+
+        // Now archive without cutoff (includes `seg_00000001.tseg`, matching record 1's file_name):
+        // without OFFLOAD, record 1 must record `tape_path` even though segment_id 1 is mounted twice.
+        let tape = dir.join("dup_no_offload.ttape");
+        db.archive_to_tape(&tape, None, false)
             .expect("ARCHIVE TO TAPE without OFFLOAD must succeed");
         assert!(tape.exists(), "tape archive must be created");
 
@@ -3446,7 +3465,7 @@ fn apply_retention_skips_missing_duplicate_id_segment_without_error() {
         assert_eq!(
             norm_tape(rec1.tape_path.as_deref()),
             Some(expected_tape.clone()),
-            "ARCHIVE TO TAPE without OFFLOAD must record tape_path even for duplicate-ID segment: {rec1:?}"
+            "ARCHIVE TO TAPE without OFFLOAD must record tape_path when file_name matches even for duplicate-ID segment: {rec1:?}"
         );
         assert_ne!(rec1.tier, StorageTier::ArchiveTape);
         assert_eq!(
@@ -4931,6 +4950,252 @@ fn span_delete_replay_segments_matches_duplicate_id_by_path() {
 
 
 #[test]
+fn archive_to_tape_crash_after_link_after_save_and_failed_save_retry_in_same_process() {
+    use crate::storage::tiering::{read_and_verify_tape_archive, StorageTier};
+
+    let temp_dir = |label: &str| {
+        let p = std::env::temp_dir().join(format!("{label}_{}", SpanId::new_random().to_hex()));
+        fs::create_dir_all(&p).unwrap();
+        p
+    };
+    let make_span = |label: &str, ts: u64| Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: label.to_string(),
+        output_text: format!("payload-{label}"),
+        start_ns: ts,
+        end_ns: ts + 10,
+        ..Span::default()
+    };
+
+    // 1. Crash after hard link (before TierManager::save), then second run in reopened DB.
+    {
+        let dir = temp_dir("tape_crash_after_link");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let s1 = make_span("link_s1", 1_700_000_000_000_000_001);
+        let s2 = make_span("link_s2", 1_700_000_000_000_000_002);
+        let tape = backups.join("link.ttape");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.ingest_span(s1.clone()).unwrap();
+            db.archive_to_tape(&tape, None, true).unwrap();
+            db.ingest_span(s2.clone()).unwrap();
+            db.flush().unwrap();
+
+            let err = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+                crate::engine::with_after_tape_put_aside_link_hook_for_test(
+                    |_| Err(DbError::Io(std::io::Error::other("simulated crash after link"))),
+                    || db.query("ARCHIVE TO TAPE 'link.ttape' OFFLOAD"),
+                )
+            })
+            .expect_err("crash after link must fail");
+            assert!(matches!(err, DbError::Io(_)));
+
+            // Link exists and is the exact same file, while TIER_MANIFEST still points at link.ttape.
+            let linked = backups.join("link.before-7-1025.ttape");
+            assert!(linked.is_file());
+            assert!(crate::storage::backup::same_file(&tape, &linked).unwrap());
+            let recs = db.tier_records().unwrap();
+            assert!(
+                recs.iter()
+                    .any(|r| r.tier == StorageTier::ArchiveTape
+                        && r.tape_path.as_deref() == Some(tape.to_string_lossy().as_ref())),
+                "TIER_MANIFEST must still point at original link.ttape before save"
+            );
+        }
+        // Reopen and replay the exact same log entry/statement.
+        let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let res = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            db2.query("ARCHIVE TO TAPE 'link.ttape' OFFLOAD")
+        })
+        .unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        assert_eq!(res.rows[0][prev_col].as_str(), Some("link.before-7-1025.ttape"));
+        assert!(
+            !backups.join("link.before-7-1025.1.ttape").exists(),
+            "replay after link crash must reuse same_file without creating .1"
+        );
+        db2.query("RESTORE FROM TAPE 'link.ttape'").unwrap();
+        assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(1));
+        assert_eq!(db2.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text, s2.output_text);
+        db2.query("RESTORE FROM TAPE 'link.before-7-1025.ttape'").unwrap();
+        assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+        assert_eq!(db2.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text, s1.output_text);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Crash after TierManager::save (before writer overwrites target), then second run.
+    {
+        let dir = temp_dir("tape_crash_after_save");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let s1 = make_span("save_s1", 1_700_000_000_000_000_001);
+        let s2 = make_span("save_s2", 1_700_000_000_000_000_002);
+        let tape = backups.join("save.ttape");
+        let saved_aside = backups.join("save.before-9-1025.ttape");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.ingest_span(s1.clone()).unwrap();
+            db.archive_to_tape(&tape, None, true).unwrap();
+            db.ingest_span(s2.clone()).unwrap();
+            db.flush().unwrap();
+
+            let err = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 9, || {
+                crate::engine::with_after_tape_put_aside_save_hook_for_test(
+                    |_| Err(DbError::Io(std::io::Error::other("simulated crash after save"))),
+                    || db.query("ARCHIVE TO TAPE 'save.ttape' OFFLOAD"),
+                )
+            })
+            .expect_err("crash after save must fail");
+            assert!(matches!(err, DbError::Io(_)));
+            assert!(saved_aside.is_file());
+        }
+        // Reopen and replay: s1 already points to save.before-9-1025.ttape, so writer runs cleanly
+        // AND the second run still answers previous_tape_path = save.before-9-1025.ttape.
+        let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let res2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 9, || {
+            db2.query("ARCHIVE TO TAPE 'save.ttape' OFFLOAD")
+        })
+        .unwrap();
+        let prev_col = res2.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        assert_eq!(
+            res2.rows[0][prev_col].as_str(),
+            Some("save.before-9-1025.ttape"),
+            "second run must report previous_tape_path when a record names <stem>.before-<index>-<step>"
+        );
+        assert!(!backups.join("save.before-9-1025.1.ttape").exists());
+        read_and_verify_tape_archive(&tape).unwrap();
+        read_and_verify_tape_archive(&saved_aside).unwrap();
+        db2.query("RESTORE FROM TAPE 'save.ttape'").unwrap();
+        assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(1));
+        assert_eq!(db2.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text, s2.output_text);
+        db2.query("RESTORE FROM TAPE 'save.before-9-1025.ttape'").unwrap();
+        assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+        assert_eq!(db2.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text, s1.output_text);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 3. Failed TierManager::save followed by a second try in the SAME process.
+    {
+        let dir = temp_dir("tape_failed_save_same_proc");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let s1 = make_span("fsave_s1", 1_700_000_000_000_000_001);
+        let s2 = make_span("fsave_s2", 1_700_000_000_000_000_002);
+        let tape = backups.join("fsave.ttape");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.ingest_span(s1.clone()).unwrap();
+        db.archive_to_tape(&tape, None, true).unwrap();
+        let orig_bytes = fs::read(&tape).unwrap();
+        db.ingest_span(s2.clone()).unwrap();
+        db.flush().unwrap();
+
+        // Force TierManager::save to fail by placing a directory at TIER_MANIFEST.json.tmp.
+        let blocker = dir.join("TIER_MANIFEST.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        let err = db
+            .query("ARCHIVE TO TAPE 'fsave.ttape' OFFLOAD")
+            .expect_err("failed TierManager::save must return error");
+        assert!(matches!(err, DbError::Io(_)));
+        // Original tape is untouched AND in-memory tape_path was restored to fsave.ttape!
+        assert_eq!(fs::read(&tape).unwrap(), orig_bytes);
+        let recs_after_fail = db.tier_records().unwrap();
+        assert!(
+            recs_after_fail.iter().any(|r| {
+                r.tier == StorageTier::ArchiveTape
+                    && r.tape_path.as_deref() == Some(tape.to_string_lossy().as_ref())
+            }),
+            "failed save must restore old tape_path in memory"
+        );
+
+        // Remove blocker and retry in the SAME process.
+        fs::remove_dir(&blocker).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'fsave.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("retry in same process must put aside previous tape")
+            .to_string();
+        assert!(prev.starts_with("fsave.before-"));
+        db.query("BACKUP TO 'snap_after_retry'").unwrap();
+        crate::storage::backup::verify_backup(backups.join("snap_after_retry")).unwrap();
+        db.query("RESTORE FROM TAPE 'fsave.ttape'").unwrap();
+        db.query(&format!("RESTORE FROM TAPE '{prev}'")).unwrap();
+        assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+        assert_eq!(db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text, s1.output_text);
+        assert_eq!(db.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text, s2.output_text);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 4. Unmounted ArchiveTape record WITHOUT offload_hash AND duplicate segment_id with a
+    //    different mounted file name both still trigger put-aside.
+    {
+        let dir = temp_dir("tape_no_hash_and_dup_sid");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let s1 = make_span("nh_s1", 1_700_000_000_000_000_001);
+        let s2 = make_span("nh_s2", 1_700_000_000_000_000_002);
+        let tape = backups.join("legacy_nh.ttape");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.ingest_span(s1.clone()).unwrap();
+        db.archive_to_tape(&tape, None, true).unwrap();
+        db.ingest_span(s2.clone()).unwrap();
+        db.flush().unwrap();
+
+        // Strip offload_hash from the unmounted record AND adjust its segment_id to match the
+        // currently mounted segment while keeping its distinct offloaded file_name.
+        {
+            let mut inner = db.inner.write().unwrap();
+            let mounted_sid = inner.columnar.segments[0].zonemap.segment_id;
+            let mounted_fname = inner.columnar.segments[0]
+                .path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let off_sid = *inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape)
+                .map(|r| &r.segment_id)
+                .unwrap();
+            let mut rec = inner.tier_manager.records.remove(&off_sid).unwrap();
+            inner.tier_manager.tape_hashes.remove(&off_sid);
+            assert_ne!(rec.file_name, mounted_fname);
+            rec.segment_id = mounted_sid;
+            inner.tier_manager.records.insert(mounted_sid, rec);
+            inner.tier_manager.save().unwrap();
+        }
+        let res = db.query("ARCHIVE TO TAPE 'legacy_nh.ttape'").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev_nh = res.rows[0][prev_col]
+            .as_str()
+            .expect("unmounted ArchiveTape record without hash and with distinct file_name must still put old tape aside");
+        assert!(prev_nh.starts_with("legacy_nh.before-"), "{prev_nh}");
+        let recs_after_nh = db.tier_records().unwrap();
+        let unmounted_rec = recs_after_nh
+            .iter()
+            .find(|r| r.tier == StorageTier::ArchiveTape)
+            .expect("unmounted ArchiveTape record");
+        assert!(
+            unmounted_rec
+                .tape_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(prev_nh)),
+            "record update loop must NOT overwrite tape_path of a record whose file_name differs: {unmounted_rec:?}"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn apply_retention_tier_record_expired_next_to_mixed_and_pinned_across_runs() {
     use crate::cluster::apply_level::ApplyLevelScope;
     use crate::storage::tiering::{RetentionPolicy, RetentionRule, StorageTier};
@@ -6082,4 +6347,1204 @@ fn hot_merge_tier_record_kept_with_duplicate_id_bucket_and_removed_without() {
     );
     drop(without_bucket.writer);
     fs::remove_dir_all(&without_bucket.root).unwrap();
+}
+
+fn copy_dir_recursive_for_test(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive_for_test(&from, &to);
+        } else {
+            fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
+fn list_dir_file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn make_tape_test_span(label: &str, ts: u64) -> Span {
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: label.to_string(),
+        output_text: format!("payload-{label}"),
+        start_ns: ts,
+        end_ns: ts + 10,
+        ..Span::default()
+    }
+}
+
+fn tape_only_retention_policy() -> crate::storage::tiering::RetentionPolicy {
+    crate::storage::tiering::RetentionPolicy {
+        policy_id: "tape_only_r2".into(),
+        warm_after_secs: Some(1),
+        cold_after_secs: Some(1),
+        tape_after_secs: Some(2),
+        expire_after_secs: Some(100_000),
+        keep_eval_scores_forever: true,
+        created_ns: 0,
+        rules: Vec::new(),
+    }
+}
+
+#[test]
+fn tape_r2_1_stamped_retry_three_failures_then_success_leaves_one_tape() {
+    let old_ts = 1_700_000_000_000_000_000u64;
+    let ret_now = old_ts + 10_000_000_000;
+
+    // 1A: Stamped APPLY RETENTION fails 3 times due to a folder at tape_<sid>.digest, then works.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_r2_t1_ret_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.set_retention_policy(tape_only_retention_policy()).unwrap();
+        let s1 = make_tape_test_span("t1_ret_s1", old_ts);
+        db.ingest_span(s1.clone()).unwrap();
+        db.flush().unwrap();
+        let sid1 = db.inner.read().unwrap().columnar.segments[0].zonemap.segment_id;
+        let digest_blocker = dir.join(format!("tape_{sid1}.digest"));
+        fs::create_dir(&digest_blocker).unwrap();
+
+        for attempt in 1..=3 {
+            let res = crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+                0,
+                21,
+                ret_now,
+                true,
+                || db.query("APPLY RETENTION"),
+            );
+            assert!(res.is_err(), "attempt {attempt} must fail at digest blocker");
+            assert_eq!(
+                list_dir_file_names(&dir.join("tapes")),
+                vec![format!("retention_{ret_now}.ttape")],
+                "attempt {attempt} must leave exactly one retention tape"
+            );
+        }
+
+        fs::remove_dir(&digest_blocker).unwrap();
+        crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+            0,
+            21,
+            ret_now,
+            true,
+            || db.query("APPLY RETENTION"),
+        )
+        .unwrap();
+
+        let expected = format!("retention_{ret_now}.ttape");
+        assert_eq!(list_dir_file_names(&dir.join("tapes")), vec![expected.clone()]);
+        assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(0));
+        db.restore_from_tape(dir.join("tapes").join(&expected)).unwrap();
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+            s1.output_text
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 1B: Stamped ARCHIVE TO TAPE 'dec/spans.ttape' OFFLOAD after nov/spans.ttape was taken away,
+    //     failing 3 times at tape_<sid>.digest, then working: still exactly one tape in dec/.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_r2_t1_arch_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(dir.join("backups/nov")).unwrap();
+        fs::create_dir_all(dir.join("backups/dec")).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let s0 = make_tape_test_span("t1_nov_s0", old_ts);
+        let s1 = make_tape_test_span("t1_dec_s1", old_ts + 100);
+        db.ingest_span(s0).unwrap();
+        db.query("ARCHIVE TO TAPE 'nov/spans.ttape' OFFLOAD").unwrap();
+        // Take nov/spans.ttape away.
+        fs::remove_file(dir.join("backups/nov/spans.ttape")).unwrap();
+
+        db.ingest_span(s1.clone()).unwrap();
+        db.flush().unwrap();
+        let sid1 = db.inner.read().unwrap().columnar.segments[0].zonemap.segment_id;
+        let digest_blocker = dir.join(format!("tape_{sid1}.digest"));
+        fs::create_dir(&digest_blocker).unwrap();
+
+        for attempt in 1..=3 {
+            let res = crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+                0,
+                22,
+                ret_now,
+                true,
+                || db.query("ARCHIVE TO TAPE 'dec/spans.ttape' OFFLOAD"),
+            );
+            assert!(res.is_err(), "archive attempt {attempt} must fail at digest blocker");
+            assert_eq!(
+                list_dir_file_names(&dir.join("backups/dec")),
+                vec!["spans.ttape".to_string()],
+                "archive attempt {attempt} must overwrite its own tape, not multiply .before- files"
+            );
+        }
+
+        fs::remove_dir(&digest_blocker).unwrap();
+        let res = crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+            0,
+            22,
+            ret_now,
+            true,
+            || db.query("ARCHIVE TO TAPE 'dec/spans.ttape' OFFLOAD"),
+        )
+        .unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        assert!(res.rows[0][prev_col].as_str().is_none());
+        assert_eq!(
+            list_dir_file_names(&dir.join("backups/dec")),
+            vec!["spans.ttape".to_string()]
+        );
+        db.query("RESTORE FROM TAPE 'dec/spans.ttape'").unwrap();
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+            s1.output_text
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn tape_r2_2_apply_retention_panic_between_sync_and_rename_then_reopen_same_entry() {
+    let old_ts = 1_700_000_000_000_000_000u64;
+    let ret_now = old_ts + 10_000_000_000;
+    let dir = std::env::temp_dir().join(format!(
+        "tape_r2_t2_panic_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let s1 = make_tape_test_span("t2_panic_s1", old_ts);
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.set_retention_policy(tape_only_retention_policy()).unwrap();
+        db.ingest_span(s1.clone()).unwrap();
+        db.flush().unwrap();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+                0,
+                31,
+                ret_now,
+                true,
+                || {
+                    crate::storage::tiering::with_after_tape_atomic_sync_hook_for_test(
+                        |_, _| panic!("simulated kill between sync and rename"),
+                        || db.query("APPLY RETENTION"),
+                    )
+                },
+            )
+        }));
+        assert!(panicked.is_err(), "hook panic must unwind past apply_retention");
+        let tapes_dir = dir.join("tapes");
+        assert!(
+            !tapes_dir.join(format!("retention_{ret_now}.ttape")).exists(),
+            "final tape must not exist before rename"
+        );
+        let names = list_dir_file_names(&tapes_dir);
+        assert_eq!(names.len(), 1, "only the atomic temp file should exist: {names:?}");
+        assert!(
+            names[0].starts_with(".tape-") && names[0].ends_with(".tmp"),
+            "unexpected temp file: {names:?}"
+        );
+    }
+
+    // Reopen and replay the exact same stamped entry: one tape, right name, zero leftover tmp!
+    let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+        0,
+        31,
+        ret_now,
+        true,
+        || db2.query("APPLY RETENTION"),
+    )
+    .unwrap();
+    let expected = format!("retention_{ret_now}.ttape");
+    assert_eq!(list_dir_file_names(&dir.join("tapes")), vec![expected.clone()]);
+    assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(0));
+    db2.restore_from_tape(dir.join("tapes").join(&expected)).unwrap();
+    assert_eq!(
+        db2.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+        s1.output_text
+    );
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tape_r2_3_kill_between_two_segments_both_statements_in_place_moved_and_copied() {
+    use crate::storage::tiering::StorageTier;
+
+    let old_ts = 1_700_000_000_000_000_000u64;
+    let ret_now = old_ts + 10_000_000_000;
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        InPlace,
+        Moved,
+        CopiedKeepOld,
+    }
+    #[derive(Clone, Copy)]
+    enum Stmt {
+        Archive,
+        Retention,
+    }
+
+    for stmt in [Stmt::Archive, Stmt::Retention] {
+        for mode in [Mode::InPlace, Mode::Moved, Mode::CopiedKeepOld] {
+            let root = std::env::temp_dir().join(format!(
+                "tape_r2_t3_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let dir1 = root.join("dir1");
+            let dir2 = root.join("dir2");
+            fs::create_dir_all(dir1.join("backups")).unwrap();
+
+            let s1 = make_tape_test_span("t3_s1", old_ts);
+            let s2 = make_tape_test_span("t3_s2", old_ts + 100);
+            let primary_rel = match stmt {
+                Stmt::Archive => PathBuf::from("backups/k.ttape"),
+                Stmt::Retention => PathBuf::from(format!("tapes/retention_{ret_now}.ttape")),
+            };
+            let again_rel = match stmt {
+                Stmt::Archive => PathBuf::from("backups/k.again-41-1025.ttape"),
+                Stmt::Retention => {
+                    PathBuf::from(format!("tapes/retention_{ret_now}.again-41-1025.ttape"))
+                }
+            };
+
+            let run_stmt = |db: &TrajectDb| {
+                crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+                    0,
+                    41,
+                    ret_now,
+                    true,
+                    || match stmt {
+                        Stmt::Archive => db.query("ARCHIVE TO TAPE 'k.ttape' OFFLOAD"),
+                        Stmt::Retention => db.query("APPLY RETENTION"),
+                    },
+                )
+            };
+
+            let orig_tape_bytes = {
+                let db = TrajectDb::open(DbConfig::new(&dir1)).unwrap();
+                db.set_retention_policy(tape_only_retention_policy()).unwrap();
+                db.ingest_span(s1.clone()).unwrap();
+                db.flush().unwrap();
+                db.ingest_span(s2.clone()).unwrap();
+                db.flush().unwrap();
+
+                let mut removed = 0usize;
+                let err = crate::engine::with_after_tape_offload_remove_hook_for_test(
+                    move |_| {
+                        removed += 1;
+                        if removed == 1 {
+                            return Err(DbError::Io(std::io::Error::other(
+                                "simulated kill between segment 1 and segment 2",
+                            )));
+                        }
+                        Ok(())
+                    },
+                    || run_stmt(&db),
+                )
+                .expect_err("simulated kill between two segments must return Err");
+                assert!(matches!(err, DbError::Io(_)));
+                fs::read(dir1.join(&primary_rel)).unwrap()
+            };
+
+            let active_dir = match mode {
+                Mode::InPlace => dir1.clone(),
+                Mode::Moved => {
+                    fs::rename(&dir1, &dir2).unwrap();
+                    dir2.clone()
+                }
+                Mode::CopiedKeepOld => {
+                    copy_dir_recursive_for_test(&dir1, &dir2);
+                    dir2.clone()
+                }
+            };
+
+            let db2 = TrajectDb::open(DbConfig::new(&active_dir)).unwrap();
+            run_stmt(&db2).unwrap();
+
+            let primary_path = active_dir.join(&primary_rel);
+            let again_path = active_dir.join(&again_rel);
+            assert_eq!(
+                fs::read(&primary_path).unwrap(),
+                orig_tape_bytes,
+                "first tape must remain byte-for-byte untouched"
+            );
+            assert!(again_path.is_file(), "remaining segment must go to .again- file");
+            if matches!(mode, Mode::CopiedKeepOld) {
+                assert_eq!(fs::read(dir1.join(&primary_rel)).unwrap(), orig_tape_bytes);
+            }
+
+            // Every unmounted ArchiveTape record must now point inside active_dir (never dir1 when copied/moved).
+            let active_canon = fs::canonicalize(&active_dir).unwrap();
+            for rec in db2
+                .tier_records()
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.tier == StorageTier::ArchiveTape)
+            {
+                let tp = PathBuf::from(rec.tape_path.as_deref().unwrap());
+                assert!(
+                    fs::canonicalize(&tp).unwrap().starts_with(&active_canon),
+                    "record tape_path must point inside active_dir: {rec:?}"
+                );
+            }
+
+            // BACKUP TO succeeds cleanly on active_dir.
+            db2.query("BACKUP TO 'snap_t3'").unwrap();
+            crate::storage::backup::verify_backup(active_dir.join("backups/snap_t3")).unwrap();
+
+            assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(0));
+            drop(db2);
+
+            // Restoring primary tape recovers both spans (s1 + s2) with hydrated payloads.
+            // (Retention tapes hold segments only and hydrate from the database's chunks/, so copy active_dir.)
+            let restore_primary_dir = root.join("restore_primary");
+            copy_dir_recursive_for_test(&active_dir, &restore_primary_dir);
+            let rdb1 = TrajectDb::open(DbConfig::new(&restore_primary_dir)).unwrap();
+            rdb1.restore_from_tape(restore_primary_dir.join(&primary_rel)).unwrap();
+            assert_eq!(rdb1.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+            assert_eq!(rdb1.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text, s1.output_text);
+            assert_eq!(rdb1.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text, s2.output_text);
+
+            // Restoring .again- tape recovers the remaining segment with hydrated payload.
+            let restore_again_dir = root.join("restore_again");
+            copy_dir_recursive_for_test(&active_dir, &restore_again_dir);
+            let rdb2 = TrajectDb::open(DbConfig::new(&restore_again_dir)).unwrap();
+            rdb2.restore_from_tape(restore_again_dir.join(&again_rel)).unwrap();
+            assert_eq!(rdb2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(1));
+            let hydrated_again = rdb2
+                .get_trace_spans_hydrated(&s2.trace_id)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| rdb2.get_trace_spans_hydrated(&s1.trace_id).ok().filter(|v| !v.is_empty()))
+                .expect("restored .again- segment must hydrate cleanly");
+            assert!(
+                hydrated_again[0].output_text == s1.output_text
+                    || hydrated_again[0].output_text == s2.output_text
+            );
+
+            drop(rdb1);
+            drop(rdb2);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+}
+
+#[test]
+fn tape_r2_4_migration_apply_retention_drop_branch_apply_retention() {
+    let old_ts = 1_700_000_000_000_000_000u64;
+    let ret_now = old_ts + 10_000_000_000;
+    let dir = std::env::temp_dir().join(format!(
+        "tape_r2_t4_mig_ret_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.set_retention_policy(tape_only_retention_policy()).unwrap();
+    let s1 = make_tape_test_span("t4_pinned_s1", old_ts);
+    let s2 = make_tape_test_span("t4_unpinned_s2", old_ts + 100);
+    db.ingest_span(s1.clone()).unwrap();
+    db.flush().unwrap();
+    // Pin s1 on a branch before ingesting s2.
+    db.query("CREATE BRANCH 'pin_b'").unwrap();
+    db.ingest_span(s2.clone()).unwrap();
+    db.flush().unwrap();
+
+    // Run APPLY RETENTION -> DROP BRANCH -> APPLY RETENTION inside one stamped log entry.
+    crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+        0,
+        51,
+        ret_now,
+        true,
+        || {
+            db.query("APPLY RETENTION").unwrap();
+            db.query("DROP BRANCH 'pin_b'").unwrap();
+            db.query("APPLY RETENTION").unwrap();
+        },
+    );
+
+    let tapes_dir = dir.join("tapes");
+    let main_tape = tapes_dir.join(format!("retention_{ret_now}.ttape"));
+    let before_tape = tapes_dir.join(format!("retention_{ret_now}.before-51-3073.ttape"));
+    assert!(main_tape.is_file());
+    assert!(before_tape.is_file());
+    assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(0));
+
+    // retention_<now>.ttape holds s1 (exact v1.13.2 content).
+    db.restore_from_tape(&main_tape).unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(1));
+    assert_eq!(db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text, s1.output_text);
+
+    // Put-aside tape holds s2.
+    db.restore_from_tape(&before_tape).unwrap();
+    assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+    assert_eq!(db.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text, s2.output_text);
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tape_r2_5_moved_nov_to_dec_then_dec_used_with_and_without_rewritten_nov() {
+    use crate::storage::tiering::StorageTier;
+
+    for rewrite_nov_in_between in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_r2_t5_move_{rewrite_nov_in_between}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(backups.join("nov")).unwrap();
+        fs::create_dir_all(backups.join("dec")).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let s1 = make_tape_test_span("t5_s1", 1_700_000_000_000_000_001);
+        let s_mid = make_tape_test_span("t5_mid", 1_700_000_000_000_000_002);
+        let s2 = make_tape_test_span("t5_s2", 1_700_000_000_000_000_003);
+
+        db.ingest_span(s1.clone()).unwrap();
+        db.query("ARCHIVE TO TAPE 'nov/spans.ttape' OFFLOAD").unwrap();
+        let sid1 = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.tier == StorageTier::ArchiveTape)
+            .unwrap()
+            .segment_id;
+
+        // Move nov/spans.ttape -> dec/spans.ttape.
+        fs::rename(backups.join("nov/spans.ttape"), backups.join("dec/spans.ttape")).unwrap();
+
+        if rewrite_nov_in_between {
+            db.ingest_span(s_mid.clone()).unwrap();
+            db.query("ARCHIVE TO TAPE 'nov/spans.ttape' OFFLOAD").unwrap();
+        }
+
+        // Now archive s2 to dec/spans.ttape -> must put moved tape aside AND update s1's record!
+        db.ingest_span(s2.clone()).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'dec/spans.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let dec_prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("moved nov/spans.ttape at dec/spans.ttape must be put aside")
+            .to_string();
+        assert!(dec_prev.starts_with("dec/spans.before-"), "{dec_prev}");
+
+        let rec1 = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == sid1)
+            .expect("s1 tier record");
+        assert!(
+            rec1.tape_path.as_deref().is_some_and(|p| p.ends_with(&dec_prev)),
+            "s1 record must now name the put-aside file {dec_prev}: {rec1:?}"
+        );
+
+        // BACKUP TO succeeds cleanly!
+        db.query("BACKUP TO 'snap_t5'").unwrap();
+        crate::storage::backup::verify_backup(backups.join("snap_t5")).unwrap();
+
+        // RESTORE brings back every span!
+        db.query(&format!("RESTORE FROM TAPE '{dec_prev}'")).unwrap();
+        db.query("RESTORE FROM TAPE 'dec/spans.ttape'").unwrap();
+        if rewrite_nov_in_between {
+            db.query("RESTORE FROM TAPE 'nov/spans.ttape'").unwrap();
+            assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(3));
+            assert_eq!(
+                db.get_trace_spans_hydrated(&s_mid.trace_id).unwrap()[0].output_text,
+                s_mid.output_text
+            );
+        } else {
+            assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+        }
+        assert_eq!(db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text, s1.output_text);
+        assert_eq!(db.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text, s2.output_text);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn tape_r2_6_three_copy_only_archives_to_dec_while_nov_away_no_additional_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "tape_r2_t6_copy_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let backups = dir.join("backups");
+    fs::create_dir_all(backups.join("nov")).unwrap();
+    fs::create_dir_all(backups.join("dec")).unwrap();
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    let s1 = make_tape_test_span("t6_nov", 1_700_000_000_000_000_001);
+    let s2 = make_tape_test_span("t6_dec", 1_700_000_000_000_000_002);
+    db.ingest_span(s1).unwrap();
+    db.query("ARCHIVE TO TAPE 'nov/spans.ttape' OFFLOAD").unwrap();
+    fs::remove_file(backups.join("nov/spans.ttape")).unwrap();
+
+    db.ingest_span(s2).unwrap();
+    db.flush().unwrap();
+    for i in 1..=3 {
+        let res = db.query("ARCHIVE TO TAPE 'dec/spans.ttape'").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        assert!(
+            res.rows[0][prev_col].as_str().is_none(),
+            "copy-only archive #{i} must not put aside dec/spans.ttape"
+        );
+        assert_eq!(
+            list_dir_file_names(&backups.join("dec")),
+            vec!["spans.ttape".to_string()],
+            "copy-only archive #{i} must leave no additional file"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tape_r2_7_flipped_byte_16_17_and_hashless_foreign_tape_put_aside_record_unchanged() {
+    use crate::storage::tiering::{write_tape_archive, StorageTier};
+
+    // 7A: nov.ttape moved to dec.ttape, byte 16 or byte 17 flipped -> put aside, record unchanged.
+    for flip_pos in [16usize, 17usize] {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_r2_t7_flip_{flip_pos}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let s1 = make_tape_test_span("t7_s1", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("t7_s2", 1_700_000_000_000_000_002);
+        db.ingest_span(s1).unwrap();
+        db.query("ARCHIVE TO TAPE 'nov.ttape' OFFLOAD").unwrap();
+        let orig_rec = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.tier == StorageTier::ArchiveTape)
+            .unwrap();
+        let orig_tp = orig_rec.tape_path.clone().unwrap();
+
+        let mut raw = fs::read(backups.join("nov.ttape")).unwrap();
+        fs::remove_file(backups.join("nov.ttape")).unwrap();
+        raw[flip_pos] ^= 0x01;
+        fs::write(backups.join("dec.ttape"), &raw).unwrap();
+
+        db.ingest_span(s2).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'dec.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("unreadable moved tape with missing nov.ttape must be put aside")
+            .to_string();
+        assert!(prev.starts_with("dec.before-"), "flip_pos={flip_pos}: {prev}");
+        assert_eq!(fs::read(backups.join(&prev)).unwrap(), raw);
+
+        let after_rec = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == orig_rec.segment_id)
+            .unwrap();
+        assert_eq!(
+            after_rec.tape_path.as_deref(),
+            Some(orig_tp.as_str()),
+            "unsure put-aside must leave nov.ttape record unchanged"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 7B: Record without a saved hash + missing own file + foreign tape with same entry name at target:
+    //     put aside, record unchanged.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_r2_t7_hashless_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let s1 = make_tape_test_span("t7_hl_s1", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("t7_hl_s2", 1_700_000_000_000_000_002);
+        db.ingest_span(s1).unwrap();
+        db.query("ARCHIVE TO TAPE 'nov.ttape' OFFLOAD").unwrap();
+        let (sid1, fname1, orig_tp) = {
+            let mut inner = db.inner.write().unwrap();
+            let rec = inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape)
+                .unwrap()
+                .clone();
+            inner.tier_manager.tape_hashes.remove(&rec.segment_id);
+            inner.tier_manager.save().unwrap();
+            (rec.segment_id, rec.file_name, rec.tape_path.unwrap())
+        };
+        fs::remove_file(backups.join("nov.ttape")).unwrap();
+
+        let foreign_dec = backups.join("dec.ttape");
+        write_tape_archive(
+            &foreign_dec,
+            &[(format!("segments/{fname1}"), b"foreign-segment-bytes".to_vec())],
+        )
+        .unwrap();
+        let foreign_bytes = fs::read(&foreign_dec).unwrap();
+
+        db.ingest_span(s2).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'dec.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("foreign tape matching hashless missing record name must be put aside")
+            .to_string();
+        assert!(prev.starts_with("dec.before-"), "{prev}");
+        assert_eq!(fs::read(backups.join(&prev)).unwrap(), foreign_bytes);
+
+        let after_rec = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == sid1)
+            .unwrap();
+        assert_eq!(
+            after_rec.tape_path.as_deref(),
+            Some(orig_tp.as_str()),
+            "hashless record must stay unchanged on unsure foreign-tape put-aside"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn tape_r2_8_forced_copy_kill_and_failed_save_twice_leaves_one_before_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "tape_r2_t8_fcopy_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let backups = dir.join("backups");
+    fs::create_dir_all(&backups).unwrap();
+    let s1 = make_tape_test_span("t8_s1", 1_700_000_000_000_000_001);
+    let s2 = make_tape_test_span("t8_s2", 1_700_000_000_000_000_002);
+
+    // 1. Setup s1 offloaded to fc.ttape, s2 mounted, then kill during forced copy (between sync & rename).
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.ingest_span(s1.clone()).unwrap();
+        db.query("ARCHIVE TO TAPE 'fc.ttape' OFFLOAD").unwrap();
+        db.ingest_span(s2.clone()).unwrap();
+        db.flush().unwrap();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::storage::tiering::with_forced_tape_hard_link_error_for_test(
+                std::io::ErrorKind::Unsupported,
+                || {
+                    crate::storage::tiering::with_after_tape_atomic_sync_hook_for_test(
+                        |_, _| panic!("simulated kill in forced copy"),
+                        || db.query("ARCHIVE TO TAPE 'fc.ttape' OFFLOAD"),
+                    )
+                },
+            )
+        }));
+        assert!(panicked.is_err(), "panic in forced copy must unwind");
+        let names = list_dir_file_names(&backups);
+        assert!(
+            names.iter().all(|n| !n.contains(".before-")),
+            "no .before- file may appear before rename: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.starts_with(".tape-") && n.ends_with(".tmp")),
+            "atomic temp file expected after kill between sync and rename: {names:?}"
+        );
+    }
+
+    // 2. Reopen, fail TierManager::save TWICE under forced copy, then remove blocker and succeed.
+    let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let blocker = dir.join("TIER_MANIFEST.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    for attempt in 1..=2 {
+        let err = crate::storage::tiering::with_forced_tape_hard_link_error_for_test(
+            std::io::ErrorKind::Unsupported,
+            || db2.query("ARCHIVE TO TAPE 'fc.ttape' OFFLOAD"),
+        )
+        .expect_err("failed save must error");
+        assert!(matches!(err, DbError::Io(_)), "attempt {attempt}: {err:?}");
+    }
+    fs::remove_dir(&blocker).unwrap();
+
+    let res = crate::storage::tiering::with_forced_tape_hard_link_error_for_test(
+        std::io::ErrorKind::Unsupported,
+        || db2.query("ARCHIVE TO TAPE 'fc.ttape' OFFLOAD"),
+    )
+    .unwrap();
+    let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+    let prev = res.rows[0][prev_col]
+        .as_str()
+        .expect("put-aside file must be reported")
+        .to_string();
+
+    let all_files = list_dir_file_names(&backups);
+    let before_files: Vec<&String> = all_files.iter().filter(|n| n.contains(".before-")).collect();
+    assert_eq!(
+        before_files.len(),
+        1,
+        "must leave exactly ONE .before- file across kill + 2 failed saves + success: {all_files:?}"
+    );
+    assert!(
+        all_files.iter().all(|n| !n.ends_with(".tmp")),
+        "no leftover .tmp files allowed: {all_files:?}"
+    );
+    assert_eq!(before_files[0].as_str(), prev.as_str());
+
+    db2.query("BACKUP TO 'snap_t8'").unwrap();
+    crate::storage::backup::verify_backup(backups.join("snap_t8")).unwrap();
+    db2.query("RESTORE FROM TAPE 'fc.ttape'").unwrap();
+    db2.query(&format!("RESTORE FROM TAPE '{prev}'")).unwrap();
+    assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+    assert_eq!(db2.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text, s1.output_text);
+    assert_eq!(db2.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text, s2.output_text);
+
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tape_r2_9_230_byte_name_dot_at_cut_and_trailing_slash_backup_to() {
+    // 9A: 230-byte name used twice, then BACKUP TO.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_r2_t9_230_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let name_230 = format!("{}.ttape", "a".repeat(224));
+        assert_eq!(name_230.len(), 230);
+
+        let s1 = make_tape_test_span("t9_230_s1", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("t9_230_s2", 1_700_000_000_000_000_002);
+        db.ingest_span(s1.clone()).unwrap();
+        db.query(&format!("ARCHIVE TO TAPE '{name_230}' OFFLOAD")).unwrap();
+        db.ingest_span(s2.clone()).unwrap();
+        let res = db.query(&format!("ARCHIVE TO TAPE '{name_230}' OFFLOAD")).unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col].as_str().expect("put-aside path");
+        assert!(prev.len() <= 235, "len={}", prev.len());
+        assert!(!prev.contains(".."), "must not contain ..: {prev}");
+
+        db.query("BACKUP TO 'snap_230'").unwrap();
+        crate::storage::backup::verify_backup(backups.join("snap_230")).unwrap();
+        db.query(&format!("RESTORE FROM TAPE '{name_230}'")).unwrap();
+        db.query(&format!("RESTORE FROM TAPE '{prev}'")).unwrap();
+        assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 9B: Name whose shortened stem cut lands directly on a `.`, used twice, then BACKUP TO.
+    //     Tag `.before-11-1025` (15) + `.ttape` (6) = 21 -> max_stem = 214 -> byte 213 is `.`.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_r2_t9_dotcut_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let dot_cut_name = format!("{}.{}.ttape", "b".repeat(213), "c".repeat(10));
+        assert_eq!(dot_cut_name.len(), 230);
+
+        let s1 = make_tape_test_span("t9_dot_s1", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("t9_dot_s2", 1_700_000_000_000_000_002);
+        db.ingest_span(s1.clone()).unwrap();
+        db.query(&format!("ARCHIVE TO TAPE '{dot_cut_name}' OFFLOAD")).unwrap();
+        db.ingest_span(s2.clone()).unwrap();
+        let res = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            db.query(&format!("ARCHIVE TO TAPE '{dot_cut_name}' OFFLOAD"))
+        })
+        .unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col].as_str().expect("put-aside path");
+        assert!(prev.len() <= 235, "len={}", prev.len());
+        assert!(!prev.contains(".."), "dot at cut must not produce ..: {prev}");
+
+        db.query("BACKUP TO 'snap_dotcut'").unwrap();
+        crate::storage::backup::verify_backup(backups.join("snap_dotcut")).unwrap();
+        db.query(&format!("RESTORE FROM TAPE '{dot_cut_name}'")).unwrap();
+        db.query(&format!("RESTORE FROM TAPE '{prev}'")).unwrap();
+        assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 9C: Trailing slash in SQL path (`trail.ttape/`) reports `trail.before-...` (not `trail.ttape/trail.before-...`).
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_r2_t9_slash_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let s1 = make_tape_test_span("t9_sl_s1", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("t9_sl_s2", 1_700_000_000_000_000_002);
+        db.ingest_span(s1).unwrap();
+        db.query("ARCHIVE TO TAPE 'trail.ttape' OFFLOAD").unwrap();
+        db.ingest_span(s2).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'trail.ttape/' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col].as_str().expect("put-aside path");
+        assert!(
+            prev.starts_with("trail.before-") && !prev.contains('/'),
+            "trailing-slash statement must report sibling without bogus directory prefix: {prev}"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn tape_direct_record_put_aside_on_hash_bitflip_name_digit_and_mismatched_hash() {
+    use crate::storage::tiering::{StorageTier, tape_segment_entries};
+
+    // A1: One bit of the saved hash flipped inside a readable tape -> put aside and record updated.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_direct_bit_hash_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let s1 = make_tape_test_span("direct_hash_s1", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("direct_hash_s2", 1_700_000_000_000_000_002);
+        db.ingest_span(s1).unwrap();
+        db.query("ARCHIVE TO TAPE 'bit_hash.ttape' OFFLOAD").unwrap();
+
+        let (sid1, fname1, saved_hash) = {
+            let inner = db.inner.read().unwrap();
+            let rec = inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape)
+                .unwrap();
+            let h = *inner.tier_manager.tape_hashes.get(&rec.segment_id).unwrap();
+            (rec.segment_id, rec.file_name.clone(), h)
+        };
+
+        let tape_path = backups.join("bit_hash.ttape");
+        let mut raw = fs::read(&tape_path).unwrap();
+        let entry_name = format!("segments/{fname1}");
+        assert!(entry_name.len() < 128);
+        assert_eq!(raw[16] as usize, entry_name.len());
+        assert_eq!(&raw[17..17 + entry_name.len()], entry_name.as_bytes());
+        let hash_off = 17 + entry_name.len();
+        assert_eq!(&raw[hash_off..hash_off + 32], &saved_hash.0);
+        raw[hash_off] ^= 0x01;
+        fs::write(&tape_path, &raw).unwrap();
+
+        // Tape header remains readable, with a 1-bit different hash.
+        let entries = tape_segment_entries(&tape_path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, fname1);
+        assert_ne!(entries[0].1, saved_hash);
+
+        db.ingest_span(s2).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'bit_hash.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("tape named directly by record must be put aside on 1-bit hash flip")
+            .to_string();
+        assert!(prev.starts_with("bit_hash.before-"), "{prev}");
+        assert_eq!(fs::read(backups.join(&prev)).unwrap(), raw);
+
+        let rec1 = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == sid1)
+            .unwrap();
+        assert!(
+            rec1.tape_path.as_deref().is_some_and(|p| p.ends_with(&prev)),
+            "record must name put-aside file {prev}: {rec1:?}"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A2: One digit of the entry name flipped inside a readable tape (both with and without saved hash).
+    for drop_saved_hash in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_direct_digit_name_{drop_saved_hash}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let s1 = make_tape_test_span("direct_name_s1", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("direct_name_s2", 1_700_000_000_000_000_002);
+        db.ingest_span(s1).unwrap();
+        db.query("ARCHIVE TO TAPE 'digit_name.ttape' OFFLOAD").unwrap();
+
+        let (sid1, fname1) = {
+            let mut inner = db.inner.write().unwrap();
+            let rec = inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape)
+                .unwrap()
+                .clone();
+            if drop_saved_hash {
+                inner.tier_manager.tape_hashes.remove(&rec.segment_id);
+                inner.tier_manager.save().unwrap();
+            }
+            (rec.segment_id, rec.file_name)
+        };
+
+        let tape_path = backups.join("digit_name.ttape");
+        let mut raw = fs::read(&tape_path).unwrap();
+        let entry_name = format!("segments/{fname1}");
+        assert!(entry_name.len() < 128);
+        assert_eq!(raw[16] as usize, entry_name.len());
+        assert_eq!(&raw[17..17 + entry_name.len()], entry_name.as_bytes());
+        let digit_off = 17 + entry_name.len() - ".tseg".len() - 1;
+        assert!(raw[digit_off].is_ascii_digit());
+        raw[digit_off] = if raw[digit_off] == b'9' {
+            b'8'
+        } else {
+            raw[digit_off] + 1
+        };
+        fs::write(&tape_path, &raw).unwrap();
+
+        // Tape header remains readable with the altered segment name.
+        let entries = tape_segment_entries(&tape_path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_ne!(entries[0].0, fname1);
+
+        db.ingest_span(s2).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'digit_name.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("tape named directly by record must be put aside on entry name digit flip")
+            .to_string();
+        assert!(prev.starts_with("digit_name.before-"), "{prev}");
+        assert_eq!(fs::read(backups.join(&prev)).unwrap(), raw);
+
+        let rec1 = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == sid1)
+            .unwrap();
+        assert!(
+            rec1.tape_path.as_deref().is_some_and(|p| p.ends_with(&prev)),
+            "record must name put-aside file {prev} (drop_saved_hash={drop_saved_hash}): {rec1:?}"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A3: Record naming file A while holding the saved hash of file B -> put aside and record updated.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_direct_file_a_hash_b_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let s1 = make_tape_test_span("file_a_span", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("file_b_span", 1_700_000_000_000_000_002);
+        let s3 = make_tape_test_span("file_a_new_span", 1_700_000_000_000_000_003);
+
+        db.ingest_span(s1.clone()).unwrap();
+        db.query("ARCHIVE TO TAPE 'file_a.ttape' OFFLOAD").unwrap();
+        let (sid_a, fname_a, hash_a) = {
+            let inner = db.inner.read().unwrap();
+            let rec = inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape)
+                .unwrap();
+            let h = *inner.tier_manager.tape_hashes.get(&rec.segment_id).unwrap();
+            (rec.segment_id, rec.file_name.clone(), h)
+        };
+
+        db.ingest_span(s2).unwrap();
+        db.query("ARCHIVE TO TAPE 'file_b.ttape' OFFLOAD").unwrap();
+        let hash_b = {
+            let inner = db.inner.read().unwrap();
+            let rec = inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape && r.segment_id != sid_a)
+                .unwrap();
+            *inner.tier_manager.tape_hashes.get(&rec.segment_id).unwrap()
+        };
+        assert_ne!(hash_a, hash_b);
+
+        {
+            let mut inner = db.inner.write().unwrap();
+            inner.tier_manager.tape_hashes.insert(sid_a, hash_b);
+            inner.tier_manager.save().unwrap();
+        }
+
+        let file_a_path = backups.join("file_a.ttape");
+        let file_a_bytes = fs::read(&file_a_path).unwrap();
+        assert_eq!(tape_segment_entries(&file_a_path).unwrap(), vec![(fname_a, hash_a)]);
+
+        db.ingest_span(s3).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'file_a.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("file A named directly by record with file B hash must be put aside")
+            .to_string();
+        assert!(prev.starts_with("file_a.before-"), "{prev}");
+        assert_eq!(fs::read(backups.join(&prev)).unwrap(), file_a_bytes);
+
+        let rec_a = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == sid_a)
+            .unwrap();
+        assert!(
+            rec_a.tape_path.as_deref().is_some_and(|p| p.ends_with(&prev)),
+            "record A must name put-aside file {prev}: {rec_a:?}"
+        );
+
+        db.query(&format!("RESTORE FROM TAPE '{prev}'")).unwrap();
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+            s1.output_text
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn tape_copied_data_dir_new_statement_puts_aside_and_updates_copy_record() {
+    use crate::storage::tiering::StorageTier;
+
+    let base = std::env::temp_dir().join(format!(
+        "tape_copied_dir_new_stmt_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let dir1 = base.join("orig");
+    let dir2 = base.join("copy");
+    fs::create_dir_all(dir1.join("backups")).unwrap();
+
+    let s1 = make_tape_test_span("copied_orig_s1", 1_700_000_000_000_000_001);
+    let s2 = make_tape_test_span("copied_new_s2", 1_700_000_000_000_000_002);
+
+    let (sid1, orig_tape_bytes) = {
+        let db1 = TrajectDb::open(DbConfig::new(&dir1)).unwrap();
+        db1.ingest_span(s1.clone()).unwrap();
+        db1.query("ARCHIVE TO TAPE 'nov.ttape' OFFLOAD").unwrap();
+        let sid1 = db1
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.tier == StorageTier::ArchiveTape)
+            .unwrap()
+            .segment_id;
+        let orig_bytes = fs::read(dir1.join("backups/nov.ttape")).unwrap();
+        (sid1, orig_bytes)
+    };
+
+    // Copy the entire data directory while keeping the original directory intact.
+    copy_dir_recursive_for_test(&dir1, &dir2);
+    assert_eq!(fs::read(dir1.join("backups/nov.ttape")).unwrap(), orig_tape_bytes);
+    assert_eq!(fs::read(dir2.join("backups/nov.ttape")).unwrap(), orig_tape_bytes);
+
+    // Run a new statement reusing the same tape name inside the copy.
+    let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+    db2.ingest_span(s2.clone()).unwrap();
+    let res = db2.query("ARCHIVE TO TAPE 'nov.ttape' OFFLOAD").unwrap();
+    let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+    let prev = res.rows[0][prev_col]
+        .as_str()
+        .expect("reused tape inside copied data directory must be put aside")
+        .to_string();
+    assert!(
+        prev.starts_with("nov.before-") && prev.ends_with(".ttape"),
+        "unexpected put-aside name: {prev}"
+    );
+
+    let before_files: Vec<String> = list_dir_file_names(&dir2.join("backups"))
+        .into_iter()
+        .filter(|n| n.contains(".before-"))
+        .collect();
+    assert_eq!(before_files, vec![prev.clone()], "expected exactly one .before- file");
+    assert_eq!(fs::read(dir2.join("backups").join(&prev)).unwrap(), orig_tape_bytes);
+    assert_eq!(fs::read(dir1.join("backups/nov.ttape")).unwrap(), orig_tape_bytes);
+
+    let rec1 = db2
+        .tier_records()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.segment_id == sid1)
+        .expect("copied offloaded record");
+    let rec1_tp = rec1.tape_path.as_deref().expect("updated tape_path");
+    let dir2_canon = fs::canonicalize(&dir2).unwrap();
+    let rec1_canon = fs::canonicalize(rec1_tp).unwrap();
+    assert!(
+        rec1_canon.starts_with(&dir2_canon) && rec1_tp.ends_with(&prev),
+        "record in copy must point to put-aside file inside copy: {rec1_tp}"
+    );
+
+    db2.query(&format!("RESTORE FROM TAPE '{prev}'")).unwrap();
+    db2.query("RESTORE FROM TAPE 'nov.ttape'").unwrap();
+    assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+    assert_eq!(db2.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text, s1.output_text);
+    assert_eq!(db2.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text, s2.output_text);
+
+    drop(db2);
+    let _ = fs::remove_dir_all(&base);
 }
