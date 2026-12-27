@@ -62505,6 +62505,16 @@ mod tests {
         }
     }
 
+    /// Returns `true` when the test temp directory folds ASCII letter case on path lookup
+    /// (for example Windows NTFS or default macOS APFS).
+    fn test_temp_dir_is_case_folding() -> bool {
+        let dir = temp_dir("case_folding_probe");
+        let _ = fs::write(dir.join("Probe"), b"1");
+        let folding = dir.join("probe").exists();
+        let _ = fs::remove_dir_all(&dir);
+        folding
+    }
+
     #[test]
     fn migration_checkpoint_step5_case_rename_oidc_role_spans_modify_dict_l1_exec_and_shred() {
         for level in [1u32, 2, 3] {
@@ -62546,9 +62556,15 @@ mod tests {
                 assert!(got.iter().any(|c| c == "userId"));
             }
 
-            // 2. `RENAME TABLE events TO Events` stopped after effect.
+            // 2. `RENAME TABLE events TO Events` (or `Events_v2` on case-folding volumes where a
+            //    direct case-only rename aliases the table directory and is refused) stopped after
+            //    effect, plus a two-step case change (`events` -> `events_tmp` -> `Events`) that
+            //    runs on every filesystem.
             {
-                let stmts = ["RENAME TABLE events TO Events"];
+                let case_folding = test_temp_dir_is_case_folding();
+                let target_name = if case_folding { "Events_v2" } else { "Events" };
+                let rename_sql = format!("RENAME TABLE events TO {target_name}");
+                let stmts = [rename_sql.as_str()];
                 let body = migration_json_body("v_rename_tbl_case", "statements", &stmts);
                 let (want, got) = run_migration_checkpoint_stop_case(
                     "mig_rename_tbl_case",
@@ -62573,7 +62589,59 @@ mod tests {
                     },
                 );
                 assert_eq!(got, want, "rename_tbl_case level={level}");
-                assert!(got.iter().any(|n| n == "Events"));
+                assert!(got.iter().any(|n| n == target_name));
+
+                let stmts_2hop = [
+                    "RENAME TABLE events TO events_tmp",
+                    "RENAME TABLE events_tmp TO Events",
+                ];
+                let body_2hop =
+                    migration_json_body("v_rename_tbl_case_2hop", "statements", &stmts_2hop);
+                let (want_2hop, got_2hop) = run_migration_checkpoint_stop_case(
+                    "mig_rename_tbl_case_2hop",
+                    level,
+                    |db| {
+                        db.query("CREATE TABLE events (id Int64) ENGINE = MergeTree ORDER BY id")
+                            .unwrap();
+                    },
+                    "/api/v1/admin/migrations/record",
+                    &body_2hop,
+                    MigrationTestHookPoint::AfterEffect {
+                        stmt_idx: 1,
+                        action_idx: None,
+                    },
+                    |db| {
+                        db.custom_tables()
+                            .table_name_uuids()
+                            .unwrap()
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect::<Vec<_>>()
+                    },
+                );
+                assert_eq!(got_2hop, want_2hop, "rename_tbl_case_2hop level={level}");
+                assert_eq!(got_2hop, vec!["Events".to_string()]);
+
+                if case_folding {
+                    let dir = temp_dir(&format!("mig_rename_tbl_case_refuse_l{level}"));
+                    let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+                    db.query("CREATE TABLE events (id Int64) ENGINE = MergeTree ORDER BY id")
+                        .unwrap();
+                    db.query("INSERT INTO events VALUES (42)").unwrap();
+                    let err = db
+                        .query("RENAME TABLE events TO Events")
+                        .expect_err("direct case-only rename must be refused on case-folding volumes");
+                    assert!(
+                        err.to_string().contains("case-only rename"),
+                        "unexpected error: {err}"
+                    );
+                    assert_eq!(
+                        db.query("SELECT id FROM events").unwrap().rows,
+                        vec![vec![JsonValue::Int(42)]]
+                    );
+                    drop(db);
+                    let _ = fs::remove_dir_all(&dir);
+                }
             }
 
             // 3. A new OIDC role written between the state file write and the effect of
@@ -63286,13 +63354,22 @@ mod tests {
                 let _ = fs::remove_dir_all(&dir);
             }
 
-            // 5. Case-distinct dictionaries `Geo` and `geo` together, for CREATE and DROP, at
-            //    levels 1, 2, and 3, each preceded by `pre_keep` + row `77`.
+            // 5. Case-distinct dictionaries `Geo` and `geo` together (or `Geo` and `geo_alt` on
+            //    case-folding volumes where `Geo.json` and `geo.json` alias one file), for CREATE
+            //    and DROP, at levels 1, 2, and 3, each preceded by `pre_keep` + row `77`.
+            let second_dict = if test_temp_dir_is_case_folding() {
+                "geo_alt"
+            } else {
+                "geo"
+            };
             {
+                let create_second = format!(
+                    "CREATE DICTIONARY {second_dict} (id UInt64, v String) PRIMARY KEY id SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)"
+                );
                 let stmts = [
                     "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
                     "INSERT INTO pre_keep VALUES (77)",
-                    "CREATE DICTIONARY geo (id UInt64, v String) PRIMARY KEY id SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
+                    create_second.as_str(),
                 ];
                 let body = migration_json_body("v_dict_case_create", "statements", &stmts);
                 let (want, got) = run_migration_checkpoint_stop_case(
@@ -63313,7 +63390,10 @@ mod tests {
                     |db| {
                         (
                             db.dictionaries().get_dictionary("Geo").unwrap().is_some(),
-                            db.dictionaries().get_dictionary("geo").unwrap().is_some(),
+                            db.dictionaries()
+                                .get_dictionary(second_dict)
+                                .unwrap()
+                                .is_some(),
                             db.query("SELECT id FROM pre_keep ORDER BY id").unwrap().rows,
                         )
                     },
@@ -63322,10 +63402,14 @@ mod tests {
                 assert_eq!(got, (true, true, vec![vec![JsonValue::Int(77)]]));
             }
             {
+                let create_second = format!(
+                    "CREATE DICTIONARY {second_dict} (id UInt64, v String) PRIMARY KEY id SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)"
+                );
+                let drop_second = format!("DROP DICTIONARY {second_dict}");
                 let stmts = [
                     "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
                     "INSERT INTO pre_keep VALUES (77)",
-                    "DROP DICTIONARY geo",
+                    drop_second.as_str(),
                 ];
                 let body = migration_json_body("v_dict_case_drop", "statements", &stmts);
                 let (want, got) = run_migration_checkpoint_stop_case(
@@ -63336,10 +63420,7 @@ mod tests {
                             "CREATE DICTIONARY Geo (id UInt64, v String) PRIMARY KEY id SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
                         )
                         .unwrap();
-                        db.query(
-                            "CREATE DICTIONARY geo (id UInt64, v String) PRIMARY KEY id SOURCE(INLINE()) LAYOUT(HASHED()) LIFETIME(0)",
-                        )
-                        .unwrap();
+                        db.query(&create_second).unwrap();
                     },
                     "/api/v1/admin/migrations/record",
                     &body,
@@ -63350,7 +63431,10 @@ mod tests {
                     |db| {
                         (
                             db.dictionaries().get_dictionary("Geo").unwrap().is_some(),
-                            db.dictionaries().get_dictionary("geo").unwrap().is_some(),
+                            db.dictionaries()
+                                .get_dictionary(second_dict)
+                                .unwrap()
+                                .is_some(),
                             db.query("SELECT id FROM pre_keep ORDER BY id").unwrap().rows,
                         )
                     },

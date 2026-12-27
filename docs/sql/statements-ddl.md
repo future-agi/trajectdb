@@ -292,7 +292,7 @@ TRUNCATE TABLE [ IF EXISTS ] [ <db>. ]<table_name> [ ON CLUSTER <cluster> ];
 DROP TABLE [ IF EXISTS ] [ <db>. ]<table_name> [ ON CLUSTER <cluster> ];
 ```
 
-- **`RENAME TABLE`**: Atomically renames the catalog entry and on-disk directory within one database (rejecting cross-database moves, collisions or reserved built-in names).
+- **`RENAME TABLE`**: Atomically renames the catalog entry and on-disk directory within one database (rejecting cross-database moves, collisions or reserved built-in names). On case-insensitive filesystems (Windows and default macOS APFS), table names differing only in letter case cannot coexist on disk and a direct case-only `RENAME TABLE` is rejected; rename through an intermediate name with a different spelling instead.
 - **`TRUNCATE TABLE`**: Clears memtable and removes all `.ctseg`/`.snap`/`.wal` files while preserving the table schema and settings.
 - **`DROP TABLE`**: Removes schema metadata and deletes all on-disk files. Enforces `owner_role` / `tenant_scope` RBAC.
 
@@ -404,7 +404,7 @@ DROP VIEW IF EXISTS mv_hourly_spend;
 
 In-memory ClickHouse dictionaries provide $O(1)$ key-value enrichment inside `SELECT` queries via `dictGet*` and `dictHas`, persisted atomically to `<data_dir>/dictionaries/<name>.json` with automatic `LIFETIME` refresh and tenant RLS enforcement. Declare a primary key, source and layout. Use `RELOAD DICTIONARY` to reload a named dictionary or `SYSTEM RELOAD DICTIONARIES` for all dictionaries.
 
-`CREATE DICTIONARY IF NOT EXISTS` requires the original owner role and tenant scope, as for custom tables. If another creator in the same scope installs the dictionary first, the retry keeps the winning definition and skips the source reload.
+`CREATE DICTIONARY IF NOT EXISTS` requires the original owner role and tenant scope, as for custom tables. If another creator in the same scope installs the dictionary first, the retry keeps the winning definition and skips the source reload. On case-insensitive filesystems (Windows and default macOS APFS), dictionary names differing only in letter case map to the same `<name>.json` file and cannot coexist.
 
 ### Syntax
 
