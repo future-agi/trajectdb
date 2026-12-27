@@ -3219,7 +3219,7 @@ fn delete_user_saves_vector_partitions_on_stamp_mismatch_rebuild() {
 
         assert!(
             !d3_path.exists(),
-            "DELETE USER rebuild must prune stale vectors_d3.thnsw"
+            "DELETE USER direct path must prune stale vectors_d3.thnsw"
         );
         {
             let db = open_primary(&data_dir);
