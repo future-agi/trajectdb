@@ -901,6 +901,17 @@ pub const LEVEL_OPENAI_CHAT_INPUT: u32 = 3;
 /// and the leader refuses grant-based cross-policy appends before logging.
 pub const LEVEL_DATASET_PROMOTE_REPLY: u32 = 3;
 
+/// First level at which Multi-Raft apply evaluates dynamic `DEFAULT` expressions on added
+/// `spans` and `scores` columns deterministically during SQL query execution: `generateUUIDv4()`
+/// derives a stable UUID per row from a BLAKE3 hash of the row key (`trace_id` + `span_id` for
+/// spans, `lsm_key()` for scores) and the column's `attr_key`, and every other `default_expr`
+/// (such as `now()`, `now64(...)`, or `toUnixTimestamp64Nano(now64(9))`) is evaluated once at
+/// the log entry's leader timestamp (`purge_floor_ns`) before scanning rows. Below this level
+/// (levels 1 and 2), as well as on direct queries and standalone single-node migrations outside a
+/// Multi-Raft apply scope, dynamic defaults on added columns continue to use wall-clock time or
+/// fresh randomness.
+pub const LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS: u32 = 3;
+
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
 /// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
 ///   (unknown dictionary, unknown attribute, unparseable `FLAT` UInt64 key, or wrong key arity)

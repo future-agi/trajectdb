@@ -58081,6 +58081,615 @@ mod tests {
         Ok(())
     }
 
+    fn make_volatile_ext_test_spans(count: usize) -> Vec<Span> {
+        let base_ns = 1_760_000_000_000_000_000u64;
+        (0..count)
+            .map(|i| {
+                let mut tid_bytes = [0u8; 16];
+                tid_bytes[0..8].copy_from_slice(&(0x4360_0000_0000_0000u64 + i as u64).to_be_bytes());
+                tid_bytes[8..16].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                let mut sid_bytes = [0u8; 8];
+                sid_bytes.copy_from_slice(&(0x1000u64 + i as u64).to_be_bytes());
+                let start_ns = base_ns + (i as u64) * 1_000_000;
+                Span {
+                    trace_id: TraceId(tid_bytes),
+                    span_id: SpanId(sid_bytes),
+                    name: format!("span-{i:03}"),
+                    start_ns,
+                    end_ns: start_ns + 500_000,
+                    ..Span::default()
+                }
+            })
+            .collect()
+    }
+
+    fn make_volatile_ext_test_scores(spans: &[Span]) -> Vec<EvalScore> {
+        spans
+            .iter()
+            .enumerate()
+            .map(|(i, sp)| EvalScore {
+                score_id: format!("sc-{i:03}"),
+                trace_id: sp.trace_id,
+                span_id: Some(sp.span_id),
+                name: "quality".into(),
+                value_num: Some(0.9),
+                value_bool: None,
+                value_cat: None,
+                source: crate::model::eval::ScoreSource::LlmJudge,
+                evaluator_version: "v1".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: sp.start_ns,
+                version_ns: sp.start_ns,
+            })
+            .collect()
+    }
+
+    fn seed_volatile_ext_mem_and_flushed_stores(
+        tag: &str,
+        spans: &[Span],
+        scores: Option<&[EvalScore]>,
+        setup_sql: &[&str],
+    ) -> Result<(
+        std::path::PathBuf,
+        Arc<ShardRaftGroup>,
+        std::path::PathBuf,
+        Arc<ShardRaftGroup>,
+    )> {
+        let mem_dir = temp_dir(&format!("{tag}_mem"));
+        let flushed_dir = temp_dir(&format!("{tag}_flushed"));
+        let mem_group = purge_test_group(&mem_dir)?;
+        let flushed_group = purge_test_group(&flushed_dir)?;
+
+        mem_group.db.ingest_spans(spans.to_vec())?;
+        if let Some(sc_list) = scores {
+            for sc in sc_list {
+                mem_group.db.put_score(sc.clone())?;
+            }
+        }
+
+        // Flush into four distinct segments of 50 spans each.
+        let chunk_size = (spans.len() / 4).max(1);
+        for (ci, chunk) in spans.chunks(chunk_size).enumerate() {
+            flushed_group.db.ingest_spans(chunk.to_vec())?;
+            if let Some(sc_list) = scores {
+                let start = ci * chunk_size;
+                let end = (start + chunk.len()).min(sc_list.len());
+                for sc in &sc_list[start..end] {
+                    flushed_group.db.put_score(sc.clone())?;
+                }
+            }
+            flushed_group.db.flush()?;
+        }
+        assert_eq!(
+            mem_group.db.inner.read().unwrap().columnar.segments.len(),
+            0,
+            "{tag}: in-memory store must stay unflushed"
+        );
+        assert_eq!(
+            flushed_group.db.inner.read().unwrap().columnar.segments.len(),
+            4,
+            "{tag}: flushed store must hold 4 segments"
+        );
+
+        for sql in setup_sql {
+            mem_group.db.query(sql)?;
+            flushed_group.db.query(sql)?;
+        }
+        Ok((mem_dir, mem_group, flushed_dir, flushed_group))
+    }
+
+    fn encode_volatile_ext_entry(cmd: &MultiRaftCmd, apply_level: u32, entry_time_ns: u64) -> Vec<u8> {
+        let mut value = cmd.to_json();
+        if let JsonValue::Object(fields) = &mut value {
+            fields.insert(crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(), JsonValue::Int(i64::from(apply_level)));
+            fields.insert("purge_floor_ns".into(), JsonValue::Int(entry_time_ns as i64));
+        }
+        value.to_canonical_string().into_bytes()
+    }
+
+    fn sorted_span_trace_ids(db: &TrajectDb) -> Result<Vec<String>> {
+        let res = db.query("SELECT trace_id FROM spans ORDER BY trace_id")?;
+        Ok(res
+            .rows
+            .into_iter()
+            .map(|row| row[0].as_str().expect("trace_id string").to_string())
+            .collect())
+    }
+
+    fn volatile_ext_admin_principal() -> ReplicatedPrincipal {
+        ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        }
+    }
+
+    #[test]
+    fn replicated_volatile_ext_default_uuid_delete_parity_replay_and_restart() -> Result<()> {
+        const ENTRY_TIME_NS: u64 = 1_767_225_600_000_000_000;
+        let spans = make_volatile_ext_test_spans(200);
+        let setup = ["ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()"];
+        let (mem_dir, mem_group, flushed_dir, flushed_group) =
+            seed_volatile_ext_mem_and_flushed_stores("vol_ext_uuid_del", &spans, None, &setup)?;
+
+        // In-memory deterministic_uuid flag must never leak into serialized extension JSON.
+        let mut ext_check = mem_group.db.builtin_table_extensions("spans")[0].clone();
+        ext_check.deterministic_uuid = true;
+        let ext_json = ext_check.to_json();
+        assert!(
+            ext_json.get("deterministic_uuid").is_none(),
+            "to_json must not serialize the in-memory deterministic_uuid flag: {ext_json:?}"
+        );
+
+        // Plain direct SELECT still produces a fresh UUID on every read (without using the SQL
+        // query-result cache, and also across two distinct plain `db.query` calls).
+        let direct_1 = mem_group
+            .db
+            .query_as_role_with_cache("SELECT rid FROM spans ORDER BY trace_id LIMIT 1", None, false)?
+            .rows[0][0]
+            .as_str()
+            .expect("rid string")
+            .to_string();
+        let direct_2 = mem_group
+            .db
+            .query_as_role_with_cache("SELECT rid FROM spans ORDER BY trace_id LIMIT 1", None, false)?
+            .rows[0][0]
+            .as_str()
+            .expect("rid string")
+            .to_string();
+        let direct_3 = mem_group
+            .db
+            .query("SELECT rid AS rid_plain FROM spans ORDER BY trace_id LIMIT 1")?
+            .rows[0][0]
+            .as_str()
+            .expect("rid string")
+            .to_string();
+        assert_ne!(
+            direct_1, direct_2,
+            "direct SELECT must keep generating a fresh rid on each read"
+        );
+        assert_ne!(
+            direct_2, direct_3,
+            "plain db.query SELECT must keep generating a fresh rid on each read"
+        );
+        assert_eq!(direct_1.len(), 36, "UUID layout kept");
+
+        let delete_sql = "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE rid < '8')";
+        let entry_bytes = encode_volatile_ext_entry(
+            &MultiRaftCmd::execute_ddl(1, delete_sql.to_string(), None),
+            crate::cluster::apply_level::LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS,
+            ENTRY_TIME_NS,
+        );
+        let entry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: entry_bytes,
+        };
+
+        let out_mem = mem_group.apply_single_entry(&entry, false)?;
+        assert!(out_mem.apply_error.is_none(), "mem apply: {:?}", out_mem.apply_error);
+        let out_flushed = flushed_group.apply_single_entry(&entry, false)?;
+        assert!(
+            out_flushed.apply_error.is_none(),
+            "flushed apply: {:?}",
+            out_flushed.apply_error
+        );
+
+        let kept_mem = sorted_span_trace_ids(&mem_group.db)?;
+        let kept_flushed = sorted_span_trace_ids(&flushed_group.db)?;
+        assert_eq!(kept_mem, kept_flushed, "memory and 4-segment stores must keep identical spans");
+        assert!(
+            !kept_mem.is_empty() && kept_mem.len() < 200,
+            "expected partial deterministic delete, kept {}",
+            kept_mem.len()
+        );
+
+        // Applying the same entry a second time keeps the exact same spans.
+        let out_mem_2 = mem_group.apply_single_entry(&entry, false)?;
+        assert!(out_mem_2.apply_error.is_none(), "mem replay: {:?}", out_mem_2.apply_error);
+        let out_flushed_2 = flushed_group.apply_single_entry(&entry, false)?;
+        assert!(
+            out_flushed_2.apply_error.is_none(),
+            "flushed replay: {:?}",
+            out_flushed_2.apply_error
+        );
+        assert_eq!(sorted_span_trace_ids(&mem_group.db)?, kept_mem);
+        assert_eq!(sorted_span_trace_ids(&flushed_group.db)?, kept_mem);
+
+        // Restarting the flushed store and applying the same entry again keeps the exact same spans.
+        drop(flushed_group);
+        let restarted = purge_test_group(&flushed_dir)?;
+        let out_restarted = restarted.apply_single_entry(&entry, false)?;
+        assert!(
+            out_restarted.apply_error.is_none(),
+            "restarted replay: {:?}",
+            out_restarted.apply_error
+        );
+        assert_eq!(sorted_span_trace_ids(&restarted.db)?, kept_mem);
+
+        drop(restarted);
+        drop(mem_group);
+        let _ = fs::remove_dir_all(&mem_dir);
+        let _ = fs::remove_dir_all(&flushed_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_volatile_ext_default_clock_tick_level3_vs_level2_and_direct_apply() -> Result<()> {
+        const ENTRY_TIME_NS: u64 = 1_767_225_600_000_000_000;
+        let spans = make_volatile_ext_test_spans(200);
+        let setup = ["ALTER TABLE spans ADD COLUMN tick Int64 DEFAULT toUnixTimestamp64Nano(now64(9))"];
+        let delete_sql =
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE tick < 1780000000000000000)";
+
+        // Level 3: evaluates DEFAULT at entry time (1767225600e9 < 1780000000e9) -> removes all 200.
+        let (mem_dir_l3, mem_l3, flushed_dir_l3, flushed_l3) =
+            seed_volatile_ext_mem_and_flushed_stores("vol_ext_tick_l3", &spans, None, &setup)?;
+        let entry_l3 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: encode_volatile_ext_entry(
+                &MultiRaftCmd::execute_ddl(1, delete_sql.to_string(), None),
+                crate::cluster::apply_level::LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS,
+                ENTRY_TIME_NS,
+            ),
+        };
+        assert!(mem_l3.apply_single_entry(&entry_l3, false)?.apply_error.is_none());
+        assert!(flushed_l3.apply_single_entry(&entry_l3, false)?.apply_error.is_none());
+        assert_eq!(sorted_span_trace_ids(&mem_l3.db)?.len(), 0);
+        assert_eq!(sorted_span_trace_ids(&flushed_l3.db)?.len(), 0);
+        drop(mem_l3);
+        drop(flushed_l3);
+        let _ = fs::remove_dir_all(&mem_dir_l3);
+        let _ = fs::remove_dir_all(&flushed_dir_l3);
+
+        // Level 2: keeps v1.13.2 wall-clock evaluation (> 1780000000e9) -> removes none.
+        let (mem_dir_l2, mem_l2, flushed_dir_l2, flushed_l2) =
+            seed_volatile_ext_mem_and_flushed_stores("vol_ext_tick_l2", &spans, None, &setup)?;
+        let entry_l2 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: encode_volatile_ext_entry(
+                &MultiRaftCmd::execute_ddl(1, delete_sql.to_string(), None),
+                2,
+                ENTRY_TIME_NS,
+            ),
+        };
+        assert!(mem_l2.apply_single_entry(&entry_l2, false)?.apply_error.is_none());
+        assert!(flushed_l2.apply_single_entry(&entry_l2, false)?.apply_error.is_none());
+        assert_eq!(sorted_span_trace_ids(&mem_l2.db)?.len(), 200);
+        assert_eq!(sorted_span_trace_ids(&flushed_l2.db)?.len(), 200);
+
+        // Standalone query_as_role_replicated_apply without a Multi-Raft entry (time 0, no level)
+        // must NOT read 1970; it keeps wall-clock evaluation and removes none.
+        mem_l2.db.query_as_role_replicated_apply(delete_sql, None)?;
+        flushed_l2.db.query_as_role_replicated_apply(delete_sql, None)?;
+        assert_eq!(sorted_span_trace_ids(&mem_l2.db)?.len(), 200);
+        assert_eq!(sorted_span_trace_ids(&flushed_l2.db)?.len(), 200);
+
+        drop(mem_l2);
+        drop(flushed_l2);
+        let _ = fs::remove_dir_all(&mem_dir_l2);
+        let _ = fs::remove_dir_all(&flushed_dir_l2);
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_volatile_ext_default_parity_across_routes_and_statements() -> Result<()> {
+        const ENTRY_TIME_NS: u64 = 1_767_225_600_000_000_000;
+        let level3 = crate::cluster::apply_level::LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS;
+        let admin = volatile_ext_admin_principal();
+        let spans = make_volatile_ext_test_spans(200);
+        let del_sql = "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE rid < '8')";
+
+        // 1-4: HTTP routes `/api/v1/query`, `/`, `/mcp`, and `/api/v1/admin/migrations/record`.
+        let http_cases: Vec<(&str, MultiRaftCmd)> = vec![
+            (
+                "http_api_v1_query",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        format!(r#"{{"query":"{del_sql}"}}"#).as_bytes(),
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                },
+            ),
+            (
+                "http_clickhouse_root",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(del_sql.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                },
+            ),
+            (
+                "http_mcp",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{del_sql}"}}}}}}"#
+                        )
+                        .as_bytes(),
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                },
+            ),
+            (
+                "http_migration",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        format!(
+                            r#"{{"version":"001_del_rid","name":"del_rid","statements":["{del_sql}"]}}"#
+                        )
+                        .as_bytes(),
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                },
+            ),
+        ];
+
+        let mut expected_kept: Option<Vec<String>> = None;
+        for (name, cmd) in http_cases {
+            let setup = ["ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()"];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores(name, &spans, None, &setup)?;
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(&cmd, level3, ENTRY_TIME_NS),
+            };
+            let om = mem_g.apply_single_entry(&entry, true)?;
+            assert!(om.apply_error.is_none(), "{name} mem err: {:?}", om.apply_error);
+            if let Some((status, ref body)) = om.http_response {
+                assert_eq!(status, 200, "{name} mem status: {}", String::from_utf8_lossy(body));
+            }
+            let of = fl_g.apply_single_entry(&entry, true)?;
+            assert!(of.apply_error.is_none(), "{name} flushed err: {:?}", of.apply_error);
+            if let Some((status, ref body)) = of.http_response {
+                assert_eq!(status, 200, "{name} flushed status: {}", String::from_utf8_lossy(body));
+            }
+            let km = sorted_span_trace_ids(&mem_g.db)?;
+            let kf = sorted_span_trace_ids(&fl_g.db)?;
+            assert_eq!(km, kf, "{name}: memory and 4-segment stores must match");
+            assert!(!km.is_empty() && km.len() < 200, "{name}: kept {}", km.len());
+            if let Some(ref prev) = expected_kept {
+                assert_eq!(&km, prev, "{name}: must keep same trace set across entry routes");
+            } else {
+                expected_kept = Some(km);
+            }
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+        let expected_kept = expected_kept.expect("baseline trace set");
+
+        // 5: EXECUTE prepared statement.
+        {
+            let setup = [
+                "ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()",
+                "PREPARE del_rid AS DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE rid < '8')",
+            ];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores("vol_ext_exec", &spans, None, &setup)?;
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, "EXECUTE del_rid".into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            let km = sorted_span_trace_ids(&mem_g.db)?;
+            let kf = sorted_span_trace_ids(&fl_g.db)?;
+            assert_eq!(km, kf);
+            assert_eq!(km, expected_kept);
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        // 6: PROMOTE TO DATASET 'g' WHERE trace_id IN (...).
+        {
+            let setup = ["ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()"];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores("vol_ext_promote", &spans, None, &setup)?;
+            let promote_sql = "PROMOTE TO DATASET 'g' WHERE trace_id IN (SELECT trace_id FROM spans WHERE rid < '8')";
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, promote_sql.into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            let promoted_ids = |db: &TrajectDb| -> Result<Vec<String>> {
+                let dss = db.inner.read().unwrap().eval_lsm.all_datasets()?;
+                let ds = dss.into_iter().find(|d| d.name == "g").expect("dataset g");
+                let mut ids: Vec<String> = ds
+                    .items
+                    .iter()
+                    .filter_map(|it| it.display_source_trace_id())
+                    .collect();
+                ids.sort();
+                Ok(ids)
+            };
+            let pm = promoted_ids(&mem_g.db)?;
+            let pf = promoted_ids(&fl_g.db)?;
+            assert_eq!(pm, pf, "PROMOTE dataset items must match across stores");
+            assert!(!pm.is_empty() && pm.len() < 200);
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        // 7: UPDATE value `(SELECT max(rid) FROM spans)`.
+        {
+            let setup = [
+                "ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()",
+                "CREATE TABLE upd_dst (id Int64, best String) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO upd_dst VALUES (1, '')",
+            ];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores("vol_ext_update", &spans, None, &setup)?;
+            let upd_sql = "UPDATE upd_dst SET best = (SELECT max(rid) FROM spans) WHERE id = 1";
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, upd_sql.into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            let bm = mem_g.db.query("SELECT best FROM upd_dst WHERE id = 1")?.rows[0][0]
+                .as_str()
+                .expect("best string")
+                .to_string();
+            let bf = fl_g.db.query("SELECT best FROM upd_dst WHERE id = 1")?.rows[0][0]
+                .as_str()
+                .expect("best string")
+                .to_string();
+            assert_eq!(bm, bf, "UPDATE scalar subquery max(rid) must match across stores");
+            assert_eq!(bm.len(), 36, "max(rid) must be a full UUID");
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        // 8: `rid FixedString(1)` (coerced to 1-byte prefix).
+        {
+            let setup = [
+                "ALTER TABLE spans ADD COLUMN rid FixedString(1) DEFAULT generateUUIDv4()",
+                "CREATE TABLE upd_fs1 (id Int64, best String) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO upd_fs1 VALUES (1, '')",
+            ];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores("vol_ext_fs1", &spans, None, &setup)?;
+            let entry_upd = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(
+                        1,
+                        "UPDATE upd_fs1 SET best = (SELECT max(rid) FROM spans) WHERE id = 1".into(),
+                        None,
+                    ),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry_upd, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry_upd, false)?.apply_error.is_none());
+            let bm = mem_g.db.query("SELECT best FROM upd_fs1 WHERE id = 1")?.rows[0][0]
+                .as_str()
+                .expect("best fs1")
+                .to_string();
+            let bf = fl_g.db.query("SELECT best FROM upd_fs1 WHERE id = 1")?.rows[0][0]
+                .as_str()
+                .expect("best fs1")
+                .to_string();
+            assert_eq!(bm, bf);
+            assert_eq!(bm.len(), 1, "FixedString(1) must coerce deterministic UUID to 1 byte");
+
+            let entry_del = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, del_sql.into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry_del, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry_del, false)?.apply_error.is_none());
+            let km = sorted_span_trace_ids(&mem_g.db)?;
+            let kf = sorted_span_trace_ids(&fl_g.db)?;
+            assert_eq!(km, kf);
+            assert_eq!(km, expected_kept);
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        // 9: `scores s` with `s.rid`.
+        {
+            let scores = make_volatile_ext_test_scores(&spans);
+            let setup = ["ALTER TABLE scores ADD COLUMN rid String DEFAULT generateUUIDv4()"];
+            let (mem_dir, mem_g, fl_dir, fl_g) = seed_volatile_ext_mem_and_flushed_stores(
+                "vol_ext_scores",
+                &spans,
+                Some(&scores),
+                &setup,
+            )?;
+            let scores_del_sql =
+                "DELETE FROM spans WHERE trace_id IN (SELECT s.trace_id FROM scores s WHERE s.rid < '8')";
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, scores_del_sql.into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            let km = sorted_span_trace_ids(&mem_g.db)?;
+            let kf = sorted_span_trace_ids(&fl_g.db)?;
+            assert_eq!(km, kf, "scores s with s.rid must delete identical spans on both stores");
+            assert!(!km.is_empty() && km.len() < 200, "scores s kept {}", km.len());
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        Ok(())
+    }
+
+
     /// A replica that applied a compaction entry and the insert after it, then stopped before it
     /// saved its applied index, applies both entries again from its log when it restarts. It
     /// must end with the rows of a replica that applied each entry once: running the compaction
