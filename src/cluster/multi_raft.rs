@@ -134308,7 +134308,7 @@ mod routed_replication_tests {
         let snap = leader.force_compact_snapshot().unwrap();
         assert!(snap >= tip);
 
-        let t1 = Instant::now() - Duration::from_secs(601);
+        let t1 = Instant::now();
         {
             let mut rt = leader.runtime.lock().unwrap();
             rt.snapshot_copies.insert(2, Some(t1));
@@ -134327,10 +134327,11 @@ mod routed_replication_tests {
             assert_eq!(rt.snapshot_copies.get(&2), Some(&Some(t1)));
         }
 
-        assert!(!leader.observe_peer_apply_halted_with_mode(3, Some(tip), false));
-        thread::sleep(Duration::from_millis(30));
+        let t_past_10m = t1 + Duration::from_secs(601);
+        let t_after_grace = t_past_10m + Duration::from_millis(50);
+        assert!(!leader.observe_peer_apply_halted_with_mode_at(3, Some(tip), false, t_past_10m));
         assert!(
-            !leader.observe_peer_apply_halted_with_mode(3, Some(tip), false),
+            !leader.observe_peer_apply_halted_with_mode_at(3, Some(tip), false, t_after_grace),
             "peer 3 must stay refused past 600s while peer 2's retry copy is still sending"
         );
 
@@ -134347,7 +134348,7 @@ mod routed_replication_tests {
             assert_eq!(rt.snapshot_copies.get(&2), Some(&Some(t1)));
         }
         assert!(
-            leader.observe_peer_apply_halted_with_mode(3, Some(tip), false),
+            leader.observe_peer_apply_halted_with_mode_at(3, Some(tip), false, t_after_grace),
             "peer 3 must start repair once peer 2's retry copy has ended and t1 is past 600s"
         );
 

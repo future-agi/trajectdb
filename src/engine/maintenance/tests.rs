@@ -6862,7 +6862,9 @@ fn tape_r2_5_moved_nov_to_dec_then_dec_used_with_and_without_rewritten_nov() {
             .find(|r| r.segment_id == sid1)
             .expect("s1 tier record");
         assert!(
-            rec1.tape_path.as_deref().is_some_and(|p| p.ends_with(&dec_prev)),
+            rec1.tape_path
+                .as_deref()
+                .is_some_and(|p| p.replace('\\', "/").ends_with(&format!("/{dec_prev}"))),
             "s1 record must now name the put-aside file {dec_prev}: {rec1:?}"
         );
 
