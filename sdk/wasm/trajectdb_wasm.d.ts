@@ -3,7 +3,7 @@
  *
  * Zero-dependency ES module wrapper around `trajectdb.wasm` supporting:
  * - Universal 6-modality content-addressed deduplication (BLAKE3 + FastCDC + LZ4)
- * - Crash-safe CRC32C-framed micro-WAL (`TEDW\x01`) for OPFS / IndexedDB
+ * - Crash-safe CRC32C-framed micro-WAL (`TEDW\x01`) for OPFS and snapshot persistence for IndexedDB
  * - Bidirectional BLAKE3 Merkle-hash delta sync (`Edge <-> Cloud`)
  * - Compact SQ8 + 1-bit sign sketch vector search, BM25, and RRF hybrid search
  * - Bi-temporal cognitive agent memory with 1-hop knowledge graph
@@ -383,8 +383,27 @@ export interface EnableWalOptions {
 
 export interface OpenSnapshotOptions {
   encryptionKeyHex?: string;
+  autoFlushOnWrite?: false;
+  autoFlushOnPageHide?: false;
+}
+
+export interface OpenOpfsWithWalOptions {
+  encryptionKeyHex?: string;
   autoFlushOnWrite?: boolean;
   autoFlushOnPageHide?: boolean;
+  onFlushError?: (error: unknown) => void;
+}
+
+export type IndexedDbLockErrorCode = "IDB_LOCK_HELD" | "IDB_CONCURRENT_WRITE";
+
+export class IndexedDbLockError extends Error {
+  readonly code: IndexedDbLockErrorCode;
+  readonly target: string;
+  constructor(
+    target: string,
+    message: string,
+    opts?: { code?: IndexedDbLockErrorCode; cause?: unknown }
+  );
 }
 
 export type EdgeCompactionMode = "exact_llm" | "full_lossless" | `at_turn:${number}`;
@@ -676,7 +695,7 @@ export class TrajectEdgeWasm {
   readonly version: string;
 
   seedEntropy(entropyBytes?: Uint8Array | ArrayBuffer | null): void;
-  open(): TrajectEdgeInstance;
+  open(options?: OpenSnapshotOptions): TrajectEdgeInstance;
   openBytes(
     snapshotBytes: Uint8Array | ArrayBuffer,
     options?: OpenSnapshotOptions
@@ -698,7 +717,7 @@ export class TrajectEdgeWasm {
    */
   openFromOpfsWithWal(
     filename?: string,
-    options?: OpenSnapshotOptions
+    options?: OpenOpfsWithWalOptions
   ): Promise<TrajectEdgeInstance>;
   openFromIndexedDb(
     dbName?: string,
@@ -818,8 +837,10 @@ export class TrajectEdgeInstance {
   flightFlushClips(): { ok: boolean; flushed_clips: number };
   flightStats(): EdgeFlightRecorderStats;
 
+  readonly lastFlushError: unknown;
   stats(): EdgeStats;
   close(): void;
+  closeAsync(): Promise<void>;
   free(): void;
 }
 
