@@ -20365,9 +20365,11 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     }
 
     // Re-apply global ORDER BY (supports aliases, columns, expressions, 1-based ordinals,
-    // `NULLS FIRST`/`NULLS LAST`, AND hidden unprojected ORDER BY!), `LIMIT N BY`, OFFSET & LIMIT
+    // `NULLS FIRST`/`NULLS LAST`, AND hidden unprojected ORDER BY!), `LIMIT N BY`, OFFSET & LIMIT.
+    // When a query targets a single shard, the forwarded SQL already carries the user's
+    // `ORDER BY`, so the shard returns rows in their final order and re-sorting here is redundant.
     if let Some(ref sel) = parsed_select {
-        if !sel.order_by.is_empty() {
+        if shards.len() > 1 && !sel.order_by.is_empty() {
             let specs = resolve_select_order_by_specs(sel, &columns, &hidden_order_aliases);
             if !specs.is_empty() {
                 let cmp_rows = |ra: &Vec<JsonValue>, rb: &Vec<JsonValue>| {
@@ -20384,11 +20386,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 if sel.limit_by.is_none()
                     && let Some(lim) = sel.limit
                 {
-                    let keep = if shards.len() > 1 {
-                        sel.offset.saturating_add(lim)
-                    } else {
-                        lim
-                    };
+                    let keep = sel.offset.saturating_add(lim);
                     if keep == 0 {
                         merged_rows.clear();
                     } else if keep < merged_rows.len() {
