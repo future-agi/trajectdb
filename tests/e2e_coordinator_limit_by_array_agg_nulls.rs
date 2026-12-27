@@ -791,3 +791,278 @@ fn coordinator_dotted_attribute_order_by_limit_matches_single_node() {
         assert_eq!(got_ids, want_ids, "{label}: exact top-N mismatch for `{sql}`");
     }
 }
+
+
+fn extract_column_strings(doc: &JsonValue, col_name: &str, sql: &str) -> Vec<String> {
+    let cols: Vec<&str> = doc
+        .get("columns")
+        .and_then(|c| c.as_array())
+        .unwrap_or_else(|| panic!("missing columns for `{sql}`: {doc:?}"))
+        .iter()
+        .map(|c| c.as_str().unwrap_or(""))
+        .collect();
+    let col_idx = cols
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(col_name))
+        .unwrap_or_else(|| panic!("missing column `{col_name}` in {cols:?} for `{sql}`"));
+    extract_rows(doc, sql)
+        .into_iter()
+        .map(|r| r[col_idx].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn coordinator_wildcard_order_by_matches_single_node() {
+    let dir = make_temp_dir("coord_wildcard_orderby");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    // 40 traces x 5 spans = 200 spans spread across both shards so top-N results require exact
+    // cross-shard merge behind wildcard projections.
+    let mut span_objs = Vec::with_capacity(200);
+    for idx in 1..=200u64 {
+        let trace_num = ((idx - 1) / 5) + 1;
+        let tid = format!("{trace_num:032x}");
+        let sid = format!("{idx:016x}");
+        let start_ns = 1_790_000_000_000_000_000u64 + idx * 1_000_000;
+        let rev = 201 - idx;
+        span_objs.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"op_{idx:03}","start_ns":{start_ns},"duration_ms":10,"cost_usd":{idx},"attributes":{{"priority":{idx},"cost":{rev}}}}}"#
+        ));
+    }
+    let span_batch = format!("[{}]", span_objs.join(","));
+    for target in [&coord, &single] {
+        let (st, resp) = http_request(target, "POST", "/api/v1/spans/batch", &span_batch);
+        assert!(
+            (200..300).contains(&st),
+            "spans batch ingest to {target} failed ({st}): {resp}"
+        );
+    }
+    for (idx, shard_addr) in [&a0, &a1].iter().enumerate() {
+        let cnt = extract_rows(&run_sql_ok(shard_addr, "SELECT count(*) AS n FROM spans"), "cnt")[0]
+            [0]
+            .as_i64()
+            .unwrap_or(0);
+        assert!(cnt >= 20, "shard {idx} must have >= 20 spans, got {cnt}");
+    }
+    // Verify the top-20 highest-cost spans (spans 1..=20) actually reside on BOTH shards so a
+    // missing or mis-indexed coordinator sort cannot pass by reading a single shard.
+    let top20_s0 = extract_rows(
+        &run_sql_ok(
+            &a0,
+            "SELECT count(*) AS n FROM spans WHERE attributes.cost >= 181",
+        ),
+        "top20_s0",
+    )[0][0]
+        .as_i64()
+        .unwrap_or(0);
+    let top20_s1 = extract_rows(
+        &run_sql_ok(
+            &a1,
+            "SELECT count(*) AS n FROM spans WHERE attributes.cost >= 181",
+        ),
+        "top20_s1",
+    )[0][0]
+        .as_i64()
+        .unwrap_or(0);
+    assert!(
+        top20_s0 > 0 && top20_s1 > 0,
+        "top-20 spans must be split across both shards (s0={top20_s0}, s1={top20_s1})"
+    );
+
+    let want_top5: Vec<String> = (1..=5u64).map(|id| format!("{id:016x}")).collect();
+    let want_top20: Vec<String> = (1..=20u64).map(|id| format!("{id:016x}")).collect();
+
+    let queries = [
+        (
+            "plain_star_attr_cost_desc",
+            "SELECT *, attributes.cost FROM spans ORDER BY attributes.cost DESC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "qualified_star_attr_cost_desc",
+            "SELECT s.*, s.attributes.cost FROM spans s ORDER BY s.attributes.cost DESC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "qualified_star_hidden_expr_desc",
+            "SELECT s.* FROM spans s ORDER BY s.attributes.cost * 2 DESC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "star_except_attr_cost_desc",
+            "SELECT * EXCEPT (events), attributes.cost FROM spans ORDER BY attributes.cost DESC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "qualified_star_except_attr_cost_desc",
+            "SELECT s.* EXCEPT (events), s.attributes.cost FROM spans s ORDER BY s.attributes.cost DESC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "plain_star_flanked_attr_cost_desc",
+            "SELECT *, attributes.cost, * FROM spans ORDER BY attributes.cost DESC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "qualified_star_flanked_attr_cost_desc",
+            "SELECT s.*, s.attributes.cost, s.* FROM spans s ORDER BY s.attributes.cost DESC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "qualified_star_flanked_aliased_attr_cost_desc",
+            "SELECT s.*, s.attributes.cost AS c, s.* FROM spans s ORDER BY s.attributes.cost DESC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "star_except_and_trailing_star_attr_cost_desc",
+            "SELECT * EXCEPT (events), attributes.cost, * FROM spans ORDER BY attributes.cost DESC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "qualified_star_with_secondary_hidden_order_col",
+            "SELECT s.*, s.attributes.cost FROM spans s ORDER BY s.attributes.cost DESC, s.span_id ASC LIMIT 5",
+            &want_top5,
+        ),
+        (
+            "plain_star_attr_cost_desc_top20",
+            "SELECT *, attributes.cost FROM spans ORDER BY attributes.cost DESC LIMIT 20",
+            &want_top20,
+        ),
+        (
+            "qualified_star_attr_cost_desc_top20",
+            "SELECT s.*, s.attributes.cost FROM spans s ORDER BY s.attributes.cost DESC LIMIT 20",
+            &want_top20,
+        ),
+        (
+            "qualified_star_hidden_expr_desc_top20",
+            "SELECT s.* FROM spans s ORDER BY s.attributes.cost * 2 DESC LIMIT 20",
+            &want_top20,
+        ),
+        (
+            "plain_star_flanked_attr_cost_desc_top20",
+            "SELECT *, attributes.cost, * FROM spans ORDER BY attributes.cost DESC LIMIT 20",
+            &want_top20,
+        ),
+        (
+            "qualified_star_flanked_attr_cost_desc_top20",
+            "SELECT s.*, s.attributes.cost, s.* FROM spans s ORDER BY s.attributes.cost DESC LIMIT 20",
+            &want_top20,
+        ),
+        (
+            "star_except_and_trailing_star_attr_cost_desc_top20",
+            "SELECT * EXCEPT (events), attributes.cost, * FROM spans ORDER BY attributes.cost DESC LIMIT 20",
+            &want_top20,
+        ),
+    ];
+
+    for (label, sql, want_ids) in queries {
+        assert_rows_parity(&coord, &single, sql, label);
+        let doc = run_sql_ok(&coord, sql);
+        let got_ids = extract_column_strings(&doc, "span_id", sql);
+        assert_eq!(got_ids, *want_ids, "{label}: exact top-N mismatch for `{sql}`");
+    }
+}
+
+#[test]
+fn coordinator_wildcard_limit_by_matches_single_node() {
+    let dir = make_temp_dir("coord_wildcard_limit_by");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    // Pick two trace IDs that route to distinct shards so the two `team = "a"` spans (span 1 and
+    // span 2) live on opposite shards, forcing global cross-shard `LIMIT 1 BY` deduplication.
+    let mut ring = trajectdb::cluster::sharding::ConsistentHashRing::new(
+        trajectdb::cluster::sharding::DEFAULT_VNODES_PER_SHARD,
+    );
+    ring.add_shard(0, vec![a0.clone()]);
+    ring.add_shard(1, vec![a1.clone()]);
+    let mut tid_s0 = None;
+    let mut tid_s1 = None;
+    let mut tid_third = None;
+    for n in 1..=100u64 {
+        let tid = format!("{n:032x}");
+        let shard = ring
+            .route_span(Some(&tid), None)
+            .expect("ring has 2 shards")
+            .shard_id;
+        if shard == 0 && tid_s0.is_none() {
+            tid_s0 = Some(tid);
+        } else if shard == 1 && tid_s1.is_none() {
+            tid_s1 = Some(tid);
+        } else if tid_s0.is_some() && tid_s1.is_some() && tid_third.is_none() {
+            tid_third = Some(tid);
+            break;
+        }
+    }
+    let tid1 = tid_s0.expect("trace for shard 0");
+    let tid2 = tid_s1.expect("trace for shard 1");
+    let tid3 = tid_third.expect("third trace");
+
+    let span_batch = format!(
+        r#"[
+            {{"trace_id":"{tid1}","span_id":"0000000000000001","name":"op_1","start_ns":1790000000001000000,"duration_ms":10,"attributes":{{"team":"a"}}}},
+            {{"trace_id":"{tid2}","span_id":"0000000000000002","name":"op_2","start_ns":1790000000002000000,"duration_ms":10,"attributes":{{"team":"a"}}}},
+            {{"trace_id":"{tid3}","span_id":"0000000000000003","name":"op_3","start_ns":1790000000003000000,"duration_ms":10,"attributes":{{"team":"b"}}}}
+        ]"#
+    );
+    for target in [&coord, &single] {
+        let (st, resp) = http_request(target, "POST", "/api/v1/spans/batch", &span_batch);
+        assert!(
+            (200..300).contains(&st),
+            "spans batch ingest to {target} failed ({st}): {resp}"
+        );
+    }
+    let s0_cnt = extract_rows(&run_sql_ok(&a0, "SELECT count(*) AS n FROM spans"), "s0")[0][0]
+        .as_i64()
+        .unwrap_or(0);
+    let s1_cnt = extract_rows(&run_sql_ok(&a1, "SELECT count(*) AS n FROM spans"), "s1")[0][0]
+        .as_i64()
+        .unwrap_or(0);
+    assert!(
+        s0_cnt >= 1 && s1_cnt >= 1 && s0_cnt + s1_cnt == 3,
+        "3 spans must be spread across both shards (s0={s0_cnt}, s1={s1_cnt})"
+    );
+
+    let want_ids = vec![
+        "0000000000000001".to_string(),
+        "0000000000000003".to_string(),
+    ];
+    let queries = [
+        (
+            "qualified_star_limit_by_aliased_attr",
+            "SELECT s.*, s.attributes.team AS t FROM spans s ORDER BY s.span_id LIMIT 1 BY s.attributes.team",
+        ),
+        (
+            "plain_star_limit_by_aliased_attr",
+            "SELECT *, attributes.team AS t FROM spans ORDER BY span_id LIMIT 1 BY attributes.team",
+        ),
+        (
+            "star_except_limit_by_aliased_attr",
+            "SELECT * EXCEPT (events), attributes.team AS t FROM spans ORDER BY span_id LIMIT 1 BY attributes.team",
+        ),
+        (
+            "qualified_star_flanked_limit_by_aliased_attr",
+            "SELECT s.*, s.attributes.team AS t, s.* FROM spans s ORDER BY s.span_id LIMIT 1 BY s.attributes.team",
+        ),
+        (
+            "plain_star_flanked_limit_by_aliased_attr",
+            "SELECT *, attributes.team AS t, * FROM spans ORDER BY span_id LIMIT 1 BY attributes.team",
+        ),
+        (
+            "qualified_star_flanked_limit_by_unaliased_attr",
+            "SELECT s.*, s.attributes.team, s.* FROM spans s ORDER BY s.span_id LIMIT 1 BY s.attributes.team",
+        ),
+    ];
+
+    for (label, sql) in queries {
+        assert_rows_parity(&coord, &single, sql, label);
+        let doc = run_sql_ok(&coord, sql);
+        let got_ids = extract_column_strings(&doc, "span_id", sql);
+        assert_eq!(got_ids, want_ids, "{label}: exact LIMIT BY mismatch for `{sql}`");
+    }
+}
