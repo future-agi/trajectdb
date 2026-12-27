@@ -29,7 +29,7 @@ pub(crate) struct HotMergePlan {
     lww_tombstones: Option<(
         crate::engine::LwwTombstoneSnapshot,
         Option<KeyRing>,
-        LwwTombstoneCompactionMode,
+        LwwTombstoneMergePolicy,
     )>,
 }
 
@@ -41,6 +41,8 @@ pub(crate) struct HotMergeOutput {
     row_sources: Vec<Vec<(u64, u32)>>,
     pub dropped_tombstones: usize,
     pub lww_tombstone_lookup_failed: bool,
+    pub lww_tombstone_kept_marked_rows: bool,
+    pub dropped_by_lww_tombstone_marks: usize,
     pub lww_tombstone_kept_late_count: usize,
     pub lww_tombstone_kept_late_sample: Vec<String>,
 }
@@ -260,9 +262,9 @@ impl HotMergePlan {
         &mut self,
         snapshot: crate::engine::LwwTombstoneSnapshot,
         key_ring: Option<KeyRing>,
-        mode: LwwTombstoneCompactionMode,
+        policy: LwwTombstoneMergePolicy,
     ) {
-        self.lww_tombstones = Some((snapshot, key_ring, mode));
+        self.lww_tombstones = Some((snapshot, key_ring, policy));
     }
 
     pub(crate) fn has_barrier_conflict(&self, watermark_barriers: &[u64]) -> bool {
@@ -443,9 +445,12 @@ impl HotMergePlan {
             row_sources: Vec::new(),
             dropped_tombstones: 0,
             lww_tombstone_lookup_failed: false,
+            lww_tombstone_kept_marked_rows: false,
+            dropped_by_lww_tombstone_marks: 0,
             lww_tombstone_kept_late_count: 0,
             lww_tombstone_kept_late_sample: Vec::new(),
         };
+        let mut lww_tomb_state = LwwTombstonePassState::default();
         let mut next_offset = 0u64;
         let write_bounded = |out: &mut HotMergeOutput,
                              next_off: &mut u64,
@@ -580,47 +585,31 @@ impl HotMergePlan {
             }
             let mut entries: Vec<(Span, (u64, u32))> = Vec::with_capacity(merged.len());
             if !retain_tombstones
-                && let Some((ref tombs, ref tomb_kr, mode)) = self.lww_tombstones
+                && let Some((ref tombs, ref tomb_kr, policy)) = self.lww_tombstones
                 && !tombs.is_empty()
             {
-                let mut iter = merged.into_iter();
-                let mut lookup_failed = false;
-                loop {
-                    let cap = LWW_TOMBSTONE_LOOKUP_BATCH.min(iter.len());
-                    if cap == 0 {
-                        break;
+                let mut rows: Vec<(SpanLwwKey, MergedRow)> = merged.into_iter().collect();
+                reconcile_lww_tombstone_marks(
+                    &mut rows,
+                    "hot_merge",
+                    |r| &r.merger,
+                    |r| &mut r.merger,
+                    tombs,
+                    tomb_kr.as_ref(),
+                    policy,
+                    &mut output.superseded_refs,
+                    &mut lww_tomb_state,
+                    check_shutdown,
+                )?;
+                for (_, row) in rows {
+                    let (_, del, _, sp) = row
+                        .merger
+                        .finalize_with_superseded_refs(&mut output.superseded_refs);
+                    if del {
+                        output.dropped_tombstones += 1;
+                    } else {
+                        entries.push((sp, row.source));
                     }
-                    let mut chunk: Vec<(SpanLwwKey, MergedRow)> = Vec::with_capacity(cap);
-                    chunk.extend(iter.by_ref().take(LWW_TOMBSTONE_LOOKUP_BATCH));
-                    if !lookup_failed {
-                        check_shutdown()?;
-                        if !apply_lww_tombstone_marks(
-                            &mut chunk,
-                            |r| &r.merger,
-                            |r| &mut r.merger,
-                            tombs,
-                            tomb_kr.as_ref(),
-                            mode,
-                            &mut output.superseded_refs,
-                            &mut output.lww_tombstone_kept_late_count,
-                            &mut output.lww_tombstone_kept_late_sample,
-                        ) {
-                            lookup_failed = true;
-                        }
-                    }
-                    for (_, row) in chunk {
-                        let (_, del, _, sp) = row
-                            .merger
-                            .finalize_with_superseded_refs(&mut output.superseded_refs);
-                        if del {
-                            output.dropped_tombstones += 1;
-                        } else {
-                            entries.push((sp, row.source));
-                        }
-                    }
-                }
-                if lookup_failed {
-                    output.lww_tombstone_lookup_failed = true;
                 }
             } else {
                 for row in merged.into_values() {
@@ -729,6 +718,11 @@ impl HotMergePlan {
                 }
             }
         }
+        output.lww_tombstone_lookup_failed = lww_tomb_state.lookup_failed;
+        output.lww_tombstone_kept_marked_rows = lww_tomb_state.kept_marked_rows;
+        output.dropped_by_lww_tombstone_marks = lww_tomb_state.dropped_by_mark;
+        output.lww_tombstone_kept_late_count = lww_tomb_state.kept_late_count;
+        output.lww_tombstone_kept_late_sample = lww_tomb_state.kept_late_sample;
         Ok(output)
     }
 }

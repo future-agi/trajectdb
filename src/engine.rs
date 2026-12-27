@@ -14602,28 +14602,29 @@ impl TrajectDb {
     pub(crate) fn full_merge_lww_tombstones(
         &self,
         db: &DbInner,
+        lww_dedup: bool,
     ) -> Option<(
         LwwTombstoneSnapshot,
         Option<KeyRing>,
-        crate::storage::columnar_seg::LwwTombstoneCompactionMode,
+        crate::storage::columnar_seg::LwwTombstoneMergePolicy,
     )> {
-        if !db.has_active_lww_tombstones() {
+        if !lww_dedup || !db.has_active_lww_tombstones() {
             return None;
         }
-        let mode = if db.columnar.write_order() {
-            crate::storage::columnar_seg::LwwTombstoneCompactionMode::DropMatched
+        let policy = if db.columnar.write_order() {
+            self.lww_tombstone_merge_policy()
         } else {
             let level = crate::cluster::apply_level::forwarded_apply_level()
                 .unwrap_or_else(|| self.raft_shard_effective_apply_level());
             if level < crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP {
                 return None;
             }
-            crate::storage::columnar_seg::LwwTombstoneCompactionMode::KeepAndPreserveDedup
+            crate::storage::columnar_seg::LwwTombstoneMergePolicy::KeepAndPreserveDedup
         };
         Some((
             db.active_lww_tombstone_snapshot(),
             db.config.resolved_key_ring(),
-            mode,
+            policy,
         ))
     }
 
@@ -38525,7 +38526,7 @@ impl TrajectDb {
         let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         let (segs_compacted, fully_reconciled, kept_lww_tombstone_rows, superseded_refs) =
             if no_pinned_before {
-                let lww_tombstones = self.full_merge_lww_tombstones(&db);
+                let lww_tombstones = self.full_merge_lww_tombstones(&db, lww_dedup);
                 let out = db
                     .columnar
                     .compact_tenant_partitioned_with_reclaim_and_barriers(
@@ -38534,7 +38535,7 @@ impl TrajectDb {
                         lww_dedup,
                         lww_tombstones
                             .as_ref()
-                            .map(|(snap, kr, mode)| (snap, kr.as_ref(), *mode)),
+                            .map(|(snap, kr, policy)| (snap, kr.as_ref(), *policy)),
                     )?;
                 (
                     out.report.compacted,
@@ -38657,8 +38658,9 @@ impl TrajectDb {
         // `lock_for_lww_clear_decision`).
         let (_flush_write_guard, mut db) = self.lock_for_lww_clear_decision()?;
         check_shutdown()?;
+        let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         if self.merges_paused()
-            || !db.lww_read_dedup_needed.load(Ordering::Acquire)
+            || !lww_dedup
             || db.config.object_store_primary
             || db.columnar.has_pending_cold()
             || db.columnar.segments.iter().any(|s| s.is_cold_remote())
@@ -38673,17 +38675,17 @@ impl TrajectDb {
             .map(|s| s.zonemap.segment_id)
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
-        let lww_tombstones = self.full_merge_lww_tombstones(&db);
+        let lww_tombstones = self.full_merge_lww_tombstones(&db, lww_dedup);
         let out = db
             .columnar
             .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
                 LWW_FULL_RECONCILE_TARGET_ROWS,
                 &barriers,
-                true,
+                lww_dedup,
                 Some(&self.shutdown_cancel),
                 lww_tombstones
                     .as_ref()
-                    .map(|(snap, kr, mode)| (snap, kr.as_ref(), *mode)),
+                    .map(|(snap, kr, policy)| (snap, kr.as_ref(), *policy)),
             )?;
         let report = out.report;
         let superseded_refs = out.superseded_refs;
