@@ -321,7 +321,8 @@ pub const LEVEL_NESTED_MIGRATION_COMMENTS: u32 = 2;
 /// direct single-node retention runs ([`LEVEL_EXPIRY_BY_FILE`]), Phase 3 replaces or retires a
 /// branch-pinned or `.tdv`-marked shared-manifest segment through the shared object-store manifest
 /// only when every due living row and every locally hidden row is also due with hidden rows
-/// included (otherwise pinned files keep local `.tdv` marks while the bucket object stays, and
+/// included (otherwise pinned files keep local `.tdv` marks while the bucket object stays,
+/// unpinned files with due living rows keep the apply-level-3 shared-manifest rules, and
 /// single-server migrations do not expire rows of pinned files as in `v1.13.2`). Below level 2,
 /// replicated `APPLY RETENTION` keeps the earlier behaviour of skipping branch-pinned expired
 /// segments so mixed-version replicas converge on identical retention outcomes.
@@ -948,7 +949,7 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// with hidden rows included (including `.tdv`-marked shared-manifest files with no due living row
 /// and pinned zero-live shared-manifest files past expiry, without emitting a WAL delete record or
 /// incrementing expiry counts; when the check fails, pinned files keep local `.tdv` marks while
-/// the bucket object stays, unpinned files keep the apply-level-3 shared-manifest rules, and a
+/// the bucket object stays, unpinned files with due living rows keep the apply-level-3 shared-manifest rules, and a
 /// warning naming the file and hidden row count is logged), updates a `segment_id` tier record to
 /// `Expired` only when every mounted file with that number is empty, expiring, or rewritten as
 /// mixed in the run, and logs Phase 0 zero-live cold remote delete errors without aborting the

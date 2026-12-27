@@ -24261,17 +24261,18 @@ impl TrajectDb {
             let tr_age = now.saturating_sub(ref_ts) / 1_000_000_000;
             policy.evaluate_tier_for_matched_rules(&matched_rules, tr_age)
         };
-        let log_manifest_not_due = |seg: &crate::storage::columnar_seg::ColumnarSegment| {
-            let hidden_count = seg.deleted_row_count();
-            let file_label = seg
-                .remote_key
-                .as_deref()
-                .map(str::to_string)
-                .unwrap_or_else(|| seg.path.display().to_string());
-            eprintln!(
-                "[trajectdb] warning: retention skipping shared-manifest segment '{file_label}' ({hidden_count} hidden rows): hidden on this server only, not due"
-            );
-        };
+        let log_manifest_not_due =
+            |seg: &crate::storage::columnar_seg::ColumnarSegment, action: &str| {
+                let hidden_count = seg.deleted_row_count();
+                let file_label = seg
+                    .remote_key
+                    .as_deref()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| seg.path.display().to_string());
+                eprintln!(
+                    "[trajectdb] warning: retention {action} shared-manifest segment '{file_label}' ({hidden_count} hidden rows): hidden on this server only, not due"
+                );
+            };
 
         struct SilentManifestMixedCleanup {
             old_sid: u64,
@@ -24376,7 +24377,16 @@ impl TrajectDb {
                     }
                 }
                 if !all_due {
-                    log_manifest_not_due(&seg);
+                    let action = if !is_pinned && !drop_ids.is_empty() {
+                        if keep_spans.is_empty() {
+                            "retiring"
+                        } else {
+                            "rewriting"
+                        }
+                    } else {
+                        "skipping"
+                    };
+                    log_manifest_not_due(&seg, action);
                 }
                 all_due
             } else {
