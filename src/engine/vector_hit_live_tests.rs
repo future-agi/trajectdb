@@ -1429,7 +1429,7 @@ fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
     let dir = TempDir::new("startup_damaged_vt_block");
     let open_db = || {
         let mut cfg = DbConfig::new(dir.path());
-        cfg.auto_sketch_embeddings = false;
+        cfg.auto_sketch_embeddings = true;
         cfg.async_secondary_indexing = false;
         TrajectDb::open(cfg).expect("open must succeed despite damaged voice-turn block")
     };
@@ -1443,6 +1443,7 @@ fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
             trace_id: t_live,
             span_id: s_live,
             name: "healthy_span".into(),
+            output_text: "healthy searchable span payload".into(),
             start_ns: 1_760_000_000_000_000_000,
             end_ns: 1_760_000_000_001_000_000,
             embedding: Some(emb_live.clone()),

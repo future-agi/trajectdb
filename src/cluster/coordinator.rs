@@ -79755,6 +79755,16 @@ tb_writer:KB:project_id=tb
             db_cfg.auto_sketch_embeddings = false;
             db_cfg.async_secondary_indexing = false;
             let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            db.create_role(crate::security::RoleDef {
+                role_name: "admin".into(),
+                is_superuser: true,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+                api_key: Some(key_plain.to_string()),
+                created_ns: 1,
+            })
+            .unwrap();
             srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
             let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
                 i,

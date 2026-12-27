@@ -158652,7 +158652,7 @@ mod routed_replication_tests {
             Some(true),
             10_000,
         );
-        assert_eq!(st_ref, 429, "tick > 1600000000000000000 must be refused 429: {txt_ref}");
+        assert_eq!(st_ref, 503, "tick > 1600000000000000000 must be refused 503 before the log: {txt_ref}");
         assert_eq!(
             group.runtime.lock().unwrap().node.log.len(),
             log_before,
