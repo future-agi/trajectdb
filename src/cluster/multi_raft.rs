@@ -7336,6 +7336,7 @@ enum AppliedEntryError {
     NotFound(String),
     PermissionDenied(String),
     PayloadTooLarge(String),
+    LimitReached(String),
     Json(String),
     Codec(String),
 }
@@ -7484,12 +7485,14 @@ impl AppliedEntryError {
     /// rather than halting apply.
     /// - Transient local conditions (locked KMS KeyRing, read-only replica) are NEVER deterministic.
     /// - Local-state-dependent errors (`NotFound`, `PermissionDenied`, missing-object `QueryExec`)
-    ///   are allowed to advance `applied_index` only when `refusal_decided` is `true` — either on
-    ///   the proposing leader (which has not acked the client and returns the error from
-    ///   `wait_for_commit`) or, at apply level `LEVEL_REFUSALS_SHARED` and above, on a follower
-    ///   whose refusal matches the proposer's published refusal for the same `(index, term, hash)`.
-    ///   Otherwise followers halt apply before advancing `applied_index` so acked writes are never
-    ///   silently dropped.
+    ///   and, from `LEVEL_REFUSALS_SHARED` upward, fixed capacity limits (`DbError::is_fixed_limit`,
+    ///   recorded as `AppliedEntryError::LimitReached` and converted back to
+    ///   `DbError::ResourceExhausted`) are allowed to advance `applied_index` only when
+    ///   `refusal_decided` is `true` — either on the proposing leader (which has not acked the
+    ///   client and returns the error from `wait_for_commit`) or, at apply level
+    ///   `LEVEL_REFUSALS_SHARED` and above, on a follower whose refusal matches the proposer's
+    ///   published refusal for the same `(index, term, hash)`. Otherwise followers halt apply
+    ///   before advancing `applied_index` so acked writes are never silently dropped.
     fn from_apply_error(err: &DbError, refusal_decided: bool) -> Option<Self> {
         Self::from_apply_error_with_shared(err, refusal_decided, false)
     }
@@ -7519,6 +7522,15 @@ impl AppliedEntryError {
             DbError::NotFound(m) => Some(Self::NotFound(m.clone())),
             DbError::PermissionDenied(m) => Some(Self::PermissionDenied(m.clone())),
             DbError::PayloadTooLarge(m) => Some(Self::PayloadTooLarge(m.clone())),
+            DbError::ResourceExhausted(m)
+                if refusal_decided
+                    && err.is_fixed_limit()
+                    && crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+                    ) =>
+            {
+                Some(Self::LimitReached(m.clone()))
+            }
             DbError::Json(m) => Some(Self::Json(m.clone())),
             DbError::Codec(m) => Some(Self::Codec(m.clone())),
             _ => None,
@@ -7533,6 +7545,7 @@ impl AppliedEntryError {
             Self::NotFound(m) => DbError::NotFound(m),
             Self::PermissionDenied(m) => DbError::PermissionDenied(m),
             Self::PayloadTooLarge(m) => DbError::PayloadTooLarge(m),
+            Self::LimitReached(m) => DbError::ResourceExhausted(m),
             Self::Json(m) => DbError::Json(m),
             Self::Codec(m) => DbError::Codec(m),
         }
@@ -7548,6 +7561,7 @@ impl AppliedEntryError {
             Self::NotFound(_) => "not_found",
             Self::PermissionDenied(_) => "permission_denied",
             Self::PayloadTooLarge(_) => "payload_too_large",
+            Self::LimitReached(_) => "limit_reached",
             Self::Json(_) => "json",
             Self::Codec(_) => "codec",
         }
@@ -7563,6 +7577,7 @@ impl AppliedEntryError {
             Self::NotFound(m) => ("not_found", m.as_str()),
             Self::PermissionDenied(m) => ("permission_denied", m.as_str()),
             Self::PayloadTooLarge(m) => ("payload_too_large", m.as_str()),
+            Self::LimitReached(m) => ("limit_reached", m.as_str()),
             Self::Json(m) => ("json", m.as_str()),
             Self::Codec(m) => ("codec", m.as_str()),
         };
@@ -8668,14 +8683,15 @@ struct SnapshotInstallOwnership {
     had_keyed_payload: bool,
 }
 
-/// `true` when a replayed migration record or rollback reply at HTTP 5xx is a statement failure
-/// that every replica records as the entry's outcome instead of halting on. The
-/// handler tags such a reply with the `deterministic_client` error class, which it sets only
-/// for errors that follow from the statements and the replicated catalog
+/// `true` when a replayed migration record or rollback reply at HTTP 5xx (or HTTP 429 from
+/// `LEVEL_REFUSALS_SHARED` upward, when a saved fixed-limit failure is replayed after an
+/// interrupted first run) is a statement failure that every replica records as the entry's outcome
+/// instead of halting on. The handler tags such a reply with the `deterministic_client` error
+/// class, which it sets only for errors that follow from the statements and the replicated catalog
 /// (`migration_error_class` in `server::routes`), such as an unknown function in a statement or
-/// a rollback inverse. This holds at every apply level of this release: recording does not wait
-/// for a higher level (`LEVEL_MIGRATION_STATEMENT_ERRORS` is the lowest level, so every entry,
-/// an unstamped one included, passes that check).
+/// a rollback inverse, or for a failure already saved after the refusal decision. HTTP 5xx
+/// recording holds at every apply level (`LEVEL_MIGRATION_STATEMENT_ERRORS`); HTTP 429 replay
+/// recording activates at `LEVEL_REFUSALS_SHARED`.
 ///
 /// The path must be exactly `/api/v1/admin/migrations/record` or
 /// `/api/v1/admin/migrations/rollback`, compared case-sensitively as the router does, with any
@@ -8691,7 +8707,11 @@ fn is_recorded_migration_statement_error(
     err_class: Option<&str>,
     body_low: Option<&str>,
 ) -> bool {
-    status >= 500
+    (status >= 500
+        || (status == 429
+            && crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+            )))
         && err_class == Some("deterministic_client")
         && matches!(
             path.trim_end_matches('/'),
@@ -8975,16 +8995,21 @@ fn classify_untagged_400_body_fault(
 /// Classify an `ApplyLocalHttpWrite` response at Raft state-machine apply time.
 ///
 /// Returns `Err(...)` (halting apply without advancing `applied_index`) for any server-side 5xx
-/// other than a migration statement failure ([`is_recorded_migration_statement_error`]) or a
+/// other than a migration statement failure ([`is_recorded_migration_statement_error`]), a
 /// deterministic level-2 Iceberg remote-purge 501
-/// ([`is_recorded_iceberg_purge_unsupported_error`]), HTTP 429 (`ResourceExhausted`), node-local
-/// `X-TrajectDB-Error-Class` header, local replica fault (locked KMS KeyRing / read-only replica),
-/// or non-deterministic follower 403/404.
+/// ([`is_recorded_iceberg_purge_unsupported_error`]), or a level-3+ shared refusal
+/// (`limit_reached` at any status, or `geo_residency_violation`, `permission_denied`, or
+/// `payload_too_large` on `/api/v1/admin/migrations/rollback`, when `refusal_decided` is true); for HTTP 429
+/// (`ResourceExhausted`) other than a level-3+ shared `limit_reached` refusal or a saved 429
+/// `deterministic_client` migration replay; for any node-local `X-TrajectDB-Error-Class` header;
+/// for local replica faults (locked KMS KeyRing / read-only replica); or for non-deterministic
+/// follower 403/404 replies.
 /// Deterministic auth/ownership 403s, deterministic client 400/404s, deterministic level-2
-/// Iceberg remote-purge 501s, and a migration record or rollback 5xx tagged `deterministic_client`
-/// (a statement or inverse that raised a query execution error) return `Ok(())`, so the
-/// failure is recorded as the entry's outcome and unauthorized, malformed or failing committed
-/// entries cannot permanently wedge the shard.
+/// Iceberg remote-purge 501s, migration record or rollback replies accepted by
+/// [`is_recorded_migration_statement_error`], and level-3+ decided `limit_reached` (or rollback
+/// `geo_residency_violation` / `permission_denied` / `payload_too_large`) refusals return `Ok(())`, so the failure is recorded as the entry's
+/// outcome and unauthorized, malformed, or fixed-limit committed entries cannot permanently wedge
+/// the shard.
 fn classify_local_http_write_response(
     method: &str,
     path: &str,
@@ -9025,6 +9050,20 @@ fn classify_local_http_write_response_with_shared(
     };
     let body_low = body_str.as_deref().map(str::to_ascii_lowercase);
 
+    if crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+    ) && refusal_decided
+        && !body_low.as_deref().is_some_and(is_local_blocked_state_phrase)
+        && match err_class.as_deref() {
+            Some("limit_reached") => true,
+            Some("geo_residency_violation" | "permission_denied" | "payload_too_large") => {
+                path.trim_end_matches('/') == "/api/v1/admin/migrations/rollback"
+            }
+            _ => false,
+        }
+    {
+        return Ok(());
+    }
     if is_recorded_migration_statement_error(
         path,
         resp.status,
@@ -9040,11 +9079,13 @@ fn classify_local_http_write_response_with_shared(
         return Ok(());
     }
     if resp.status >= 500 {
-        // Only a migration record or rollback tagged exactly `deterministic_client` advances past
-        // a 5xx (checked above): the reply reports a statement that fails the same way on every
-        // replica. Any other class, or none, and any other path are node-local failures and halt
-        // apply; a locked key ring or read-only replica named in the body halts only when this
-        // server itself is read-only or lacks a required key.
+        // Only a level-3+ decided `limit_reached` (or rollback `geo_residency_violation`,
+        // `permission_denied`, or `payload_too_large`) refusal,
+        // a deterministic Iceberg purge 501, or a migration record or rollback tagged exactly
+        // `deterministic_client` advances past a 5xx (all checked above). Any other class, or
+        // none, and any other path are node-local failures and halt apply; a locked key ring or
+        // read-only replica named in the body halts only when this server itself is read-only or
+        // lacks a required key.
         return Err(DbError::Storage(format!(
             "Multi-Raft LocalHttpWrite {method} {path} failed with HTTP {}: {}",
             resp.status,
@@ -15530,7 +15571,11 @@ impl ShardRaftGroup {
                         &resp,
                         principal_is_superuser,
                     ) {
-                        if !is_locally_proposed && can_share_refusal && is_first_run {
+                        if !is_locally_proposed
+                            && can_share_refusal
+                            && (is_first_run
+                                || (!shared_store && is_migration_path(&local_req.path)))
+                        {
                             let h = hash_http_refusal(resp.status, &resp.body);
                             let matched = self.runtime.lock().ok().is_some_and(|rt| {
                                 rt.leader_refused_matches(entry.index, entry.term, h)
@@ -123900,6 +123945,7 @@ mod shared_refusal_tests {
         router: Arc<ShardLeaderRouter>,
         addrs: Vec<String>,
         key_rings: Vec<Option<KeyRing>>,
+        region_id: Option<String>,
         apply_level_max_override: Option<u32>,
         auto_snapshot_repair_delay_ms: u64,
     }
@@ -123911,11 +123957,29 @@ mod shared_refusal_tests {
             apply_level_max_override: Option<u32>,
             auto_snapshot_repair_delay_ms: u64,
         ) -> Self {
-            Self::spawn_with_suppress(
+            Self::spawn_with_options(
                 tag,
                 key_rings,
                 apply_level_max_override,
                 auto_snapshot_repair_delay_ms,
+                None,
+                false,
+            )
+        }
+
+        fn spawn_with_region(
+            tag: &str,
+            key_rings: [Option<KeyRing>; 3],
+            apply_level_max_override: Option<u32>,
+            auto_snapshot_repair_delay_ms: u64,
+            region_id: Option<String>,
+        ) -> Self {
+            Self::spawn_with_options(
+                tag,
+                key_rings,
+                apply_level_max_override,
+                auto_snapshot_repair_delay_ms,
+                region_id,
                 false,
             )
         }
@@ -123925,6 +123989,24 @@ mod shared_refusal_tests {
             key_rings: [Option<KeyRing>; 3],
             apply_level_max_override: Option<u32>,
             auto_snapshot_repair_delay_ms: u64,
+            suppress_send_apply_results: bool,
+        ) -> Self {
+            Self::spawn_with_options(
+                tag,
+                key_rings,
+                apply_level_max_override,
+                auto_snapshot_repair_delay_ms,
+                None,
+                suppress_send_apply_results,
+            )
+        }
+
+        fn spawn_with_options(
+            tag: &str,
+            key_rings: [Option<KeyRing>; 3],
+            apply_level_max_override: Option<u32>,
+            auto_snapshot_repair_delay_ms: u64,
+            region_id: Option<String>,
             suppress_send_apply_results: bool,
         ) -> Self {
             let dir = sr_temp_dir(tag);
@@ -123947,6 +124029,9 @@ mod shared_refusal_tests {
                 let mut db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())));
                 if let Some(ref kr) = key_rings[idx] {
                     db_cfg.key_ring = Some(kr.clone());
+                }
+                if let Some(ref reg) = region_id {
+                    db_cfg.region_id = Some(reg.clone());
                 }
                 let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
                 sr_seed_roles(&db);
@@ -123975,6 +124060,7 @@ mod shared_refusal_tests {
                 router,
                 addrs,
                 key_rings: key_rings.to_vec(),
+                region_id,
                 apply_level_max_override,
                 auto_snapshot_repair_delay_ms,
             };
@@ -124114,6 +124200,27 @@ mod shared_refusal_tests {
             }
         }
 
+        fn try_propose_http(
+            &self,
+            method: &str,
+            path: &str,
+            query: &str,
+            body: &[u8],
+            headers: BTreeMap<String, String>,
+            timeout: Duration,
+        ) -> Result<ProposeReceipt> {
+            self.router.propose_local_http_write_quorum(
+                0,
+                method.into(),
+                path.into(),
+                query.into(),
+                body,
+                headers,
+                None,
+                timeout,
+            )
+        }
+
         fn propose_http(
             &self,
             method: &str,
@@ -124122,17 +124229,7 @@ mod shared_refusal_tests {
             body: &[u8],
             headers: BTreeMap<String, String>,
         ) -> ProposeReceipt {
-            self.router
-                .propose_local_http_write_quorum(
-                    0,
-                    method.into(),
-                    path.into(),
-                    query.into(),
-                    body,
-                    headers,
-                    None,
-                    Duration::from_secs(10),
-                )
+            self.try_propose_http(method, path, query, body, headers, Duration::from_secs(10))
                 .unwrap_or_else(|e| panic!("HTTP {method} {path} propose failed: {e:?}"))
         }
 
@@ -124187,6 +124284,9 @@ mod shared_refusal_tests {
             let mut db_cfg = DbConfig::new(self.dir.join(format!("db_n{node_id}_s0")));
             if let Some(ref kr) = self.key_rings[idx] {
                 db_cfg.key_ring = Some(kr.clone());
+            }
+            if let Some(ref reg) = self.region_id {
+                db_cfg.region_id = Some(reg.clone());
             }
             let reopened_db = Arc::new(TrajectDb::open(db_cfg).expect("reopen db"));
             self.dbs[idx] = Some(reopened_db.clone());
@@ -128014,5 +128114,1892 @@ mod shared_refusal_tests {
         drop(follower);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn lr_seed_branches(cluster: &SrCluster, count: usize, prefix: &str) {
+        for node_idx in 0..3 {
+            let db = cluster.db(node_idx);
+            for i in 0..count {
+                let name = format!("{prefix}{i:03}");
+                db.create_branch(&name, None, "default", "seed")
+                    .unwrap_or_else(|e| panic!("seed branch {name} on node {node_idx}: {e}"));
+            }
+        }
+    }
+
+    fn lr_make_span(seq: u64, name: &str) -> Span {
+        let tid_hex = format!("{seq:032x}");
+        let sid_hex = format!("{seq:016x}");
+        let start_ns = 1_770_000_000_000_000_000 + seq;
+        Span {
+            trace_id: TraceId::from_hex(&tid_hex).unwrap(),
+            span_id: SpanId::from_hex(&sid_hex).unwrap(),
+            name: name.to_string(),
+            start_ns,
+            end_ns: start_ns + 1_000,
+            ..Span::default()
+        }
+    }
+
+    fn lr_restart_all_and_check(cluster: &mut SrCluster, tag: &str, seq: u64) {
+        for idx in 0..3 {
+            cluster.restart_node(idx);
+            cluster.wait_settled(Duration::from_secs(15));
+            cluster.assert_no_stop_no_copy();
+        }
+        cluster.propose_span_and_verify(tag, seq);
+        cluster.assert_no_stop_no_copy();
+    }
+
+    #[test]
+    fn limits_refusal_level3_129th_branch_all_routes_and_restarts() {
+        let mut cluster = SrCluster::spawn("lr_129_routes", [None, None, None], None, 500);
+        lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "b");
+
+        let rec_setup = cluster.propose_http(
+            "POST",
+            "/api/v1/admin/migrations/record",
+            "",
+            &sr_migration_body(
+                "v_lr_rb_setup",
+                &["CREATE TABLE lr_rb_dummy (id Int64) ENGINE = MergeTree ORDER BY id"],
+            ),
+            sr_admin_headers(),
+        );
+        assert_eq!(rec_setup.http_status, Some(200));
+        cluster.wait_all_applied(rec_setup.index, Duration::from_secs(10));
+
+        // 1. REST POST /api/v1/branches -> 429
+        {
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/branches",
+                "",
+                br#"{"name":"b129_rest"}"#,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(429), "REST 129th branch must return 429");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_129_rest", 2001);
+        }
+
+        // 2. /api/v1/query -> 429
+        {
+            let rec = cluster.propose_sql_http("CREATE BRANCH b129_sql", sr_admin_headers());
+            assert_eq!(rec.http_status, Some(429), "/api/v1/query 129th branch must return 429");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_129_query", 2002);
+        }
+
+        // 3. POST / (ClickHouse HTTP) -> 500 with Code: 241, same as on one server
+        {
+            let mut ch_headers = sr_admin_headers();
+            ch_headers.insert("content-type".into(), "text/plain".into());
+            let rec = cluster.propose_http("POST", "/", "", b"CREATE BRANCH b129_ch", ch_headers);
+            assert_eq!(rec.http_status, Some(500), "POST / 129th branch must return 500");
+            let body = String::from_utf8_lossy(&rec.http_body_b64.as_deref().and_then(|b| crate::codec::base64::base64_decode(b).ok()).unwrap_or_default()).into_owned();
+            assert!(
+                body.contains("Code: 241."),
+                "POST / 129th branch must report ClickHouse code 241, got: {body}"
+            );
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+
+            let solo_dir = sr_temp_dir("lr_solo_ch");
+            let solo_db = TrajectDb::open(DbConfig::new(&solo_dir)).unwrap();
+            for i in 0..crate::storage::branching::MAX_BRANCHES_PER_TENANT {
+                solo_db
+                    .create_branch(&format!("sb{i:03}"), None, "default", "seed")
+                    .unwrap();
+            }
+            let solo_resp = crate::server::routes::handle_request(
+                &solo_db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: b"CREATE BRANCH b129_ch".to_vec(),
+                },
+            );
+            assert_eq!(solo_resp.status, 500);
+            let solo_body = String::from_utf8_lossy(&solo_resp.body);
+            assert!(solo_body.contains("Code: 241."), "standalone POST /: {solo_body}");
+            drop(solo_db);
+            let _ = fs::remove_dir_all(&solo_dir);
+
+            lr_restart_all_and_check(&mut cluster, "after_129_ch", 2003);
+        }
+
+        // 4. Migration -> 429
+        {
+            let body = sr_migration_body("v_129_mig", &["CREATE BRANCH b129_mig"]);
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(429), "migration 129th branch must return 429");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_129_mig", 2004);
+        }
+
+        // 5. Rollback -> 500
+        {
+            let rb_body = br#"{"version":"v_lr_rb_setup","inverse_sqls":["CREATE BRANCH b129_rb"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(500), "rollback 129th branch must return 500");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_129_rb", 2005);
+        }
+
+        // 6. EXECUTE prepared statement -> 429
+        {
+            let prep = cluster.propose_sql_http(
+                "PREPARE p_b129 AS CREATE BRANCH b129_exec",
+                sr_admin_headers(),
+            );
+            assert_eq!(prep.http_status, Some(200));
+            cluster.wait_all_applied(prep.index, Duration::from_secs(10));
+
+            let exec = cluster.propose_sql_http("EXECUTE p_b129", sr_admin_headers());
+            assert_eq!(exec.http_status, Some(429), "EXECUTE 129th branch must return 429");
+            cluster.wait_all_applied(exec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_129_exec", 2006);
+        }
+
+        // 7. EXPLAIN ANALYZE -> 429
+        {
+            let rec = cluster.propose_sql_http(
+                "EXPLAIN ANALYZE CREATE BRANCH b129_ea",
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(429), "EXPLAIN ANALYZE 129th branch must return 429");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_129_ea", 2007);
+        }
+
+        // 8. MCP -> 200 with isError: true, untouched
+        {
+            let mcp_body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"manage_branch","arguments":{"action":"create","name":"b129_mcp"}}}"#;
+            let rec = cluster.propose_http("POST", "/mcp", "", mcp_body, sr_admin_headers());
+            assert_eq!(rec.http_status, Some(200), "MCP 129th branch must keep 200");
+            let body = String::from_utf8_lossy(&rec.http_body_b64.as_deref().and_then(|b| crate::codec::base64::base64_decode(b).ok()).unwrap_or_default()).into_owned();
+            assert!(
+                body.contains("\"isError\":true"),
+                "MCP 129th branch must return isError:true, got: {body}"
+            );
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_129_mcp", 2008);
+        }
+    }
+
+    #[test]
+    fn limits_refusal_level3_4097th_alert_and_100k_span_batch_and_merge() {
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig, ComparisonOp,
+            MAX_RULES_PER_ENGINE,
+        };
+        let mut cluster = SrCluster::spawn("lr_alerts_100k", [None, None, None], None, 500);
+
+        for node_idx in 0..3 {
+            let rules: Vec<AlertRule> = (0..MAX_RULES_PER_ENGINE)
+                .map(|i| {
+                    AlertRule::new(
+                        format!("r{i:04}"),
+                        "default",
+                        "latency_ms",
+                        AlertCondition::MetricThreshold {
+                            op: ComparisonOp::Gt,
+                            threshold: 100.0,
+                            consecutive_breaches: 1,
+                        },
+                        AlertSeverity::Warning,
+                        0,
+                        AlertSinkConfig::SseBroadcast,
+                    )
+                })
+                .collect();
+            cluster
+                .db(node_idx)
+                .streaming_alerts
+                .seed_rules_for_test(rules)
+                .unwrap();
+        }
+
+        // 4,097th alert by REST -> 429
+        {
+            let body = br#"{"name":"r4097_rest","metric":"latency_ms","condition":"GT","threshold":100.0}"#;
+            let rec = cluster.propose_http("POST", "/api/v1/alerts", "", body, sr_admin_headers());
+            assert_eq!(rec.http_status, Some(429), "4097th alert REST must return 429");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_4097_alert_rest", 2101);
+        }
+
+        // 4,097th alert by SQL -> 429
+        {
+            let rec = cluster.propose_sql_http(
+                "CREATE CONTINUOUS ALERT 'r4097_sql' ON 'latency_ms' CONDITION 'GT' THRESHOLD 100.0",
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(429), "4097th alert SQL must return 429");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_4097_alert_sql", 2102);
+        }
+
+        // One batch that goes over 100,000 spans in a branch overlay -> 429
+        {
+            let c = cluster.propose_http(
+                "POST",
+                "/api/v1/branches",
+                "",
+                br#"{"name":"b_batch"}"#,
+                sr_admin_headers(),
+            );
+            assert_eq!(c.http_status, Some(201));
+            cluster.wait_all_applied(c.index, Duration::from_secs(10));
+
+            let seed_count = crate::storage::branching::MAX_OVERLAY_SPANS_PER_BRANCH - 5;
+            for node_idx in 0..3 {
+                let spans: Vec<Span> = (1..=seed_count as u64)
+                    .map(|i| lr_make_span(i, "s"))
+                    .collect();
+                cluster
+                    .db(node_idx)
+                    .branches
+                    .write_spans_to_branch("b_batch", "default", spans)
+                    .unwrap();
+            }
+
+            let mut spans_arr = Vec::new();
+            for j in 1..=10u64 {
+                let seq = 500_000 + j;
+                let mut m = BTreeMap::new();
+                m.insert("trace_id".into(), JsonValue::String(format!("{seq:032x}")));
+                m.insert("span_id".into(), JsonValue::String(format!("{seq:016x}")));
+                m.insert("name".into(), JsonValue::String("overflow_span".into()));
+                m.insert(
+                    "start_ns".into(),
+                    JsonValue::Int(1_770_000_000_000_000_000 + j as i64),
+                );
+                m.insert(
+                    "end_ns".into(),
+                    JsonValue::Int(1_770_000_000_000_001_000 + j as i64),
+                );
+                spans_arr.push(JsonValue::Object(m));
+            }
+            let mut root = BTreeMap::new();
+            root.insert("spans".into(), JsonValue::Array(spans_arr));
+            let batch_body = JsonValue::Object(root).to_canonical_string();
+
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/branches/b_batch/spans",
+                "",
+                batch_body.as_bytes(),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(429), "100k+ span batch to branch must return 429");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_100k_batch", 2103);
+
+            let d = cluster.propose_sql_http("DROP BRANCH b_batch", sr_admin_headers());
+            assert_eq!(d.http_status, Some(200));
+            cluster.wait_all_applied(d.index, Duration::from_secs(10));
+        }
+
+        // One merge that goes over 100,000 spans -> 429
+        {
+            for name in ["b_merge_src", "b_merge_dst"] {
+                let body = format!(r#"{{"name":"{name}"}}"#);
+                let c = cluster.propose_http(
+                    "POST",
+                    "/api/v1/branches",
+                    "",
+                    body.as_bytes(),
+                    sr_admin_headers(),
+                );
+                assert_eq!(c.http_status, Some(201));
+                cluster.wait_all_applied(c.index, Duration::from_secs(10));
+            }
+            for node_idx in 0..3 {
+                let src_spans: Vec<Span> = (1..=60_000u64).map(|i| lr_make_span(i, "src")).collect();
+                let dst_spans: Vec<Span> = (100_001..=160_000u64)
+                    .map(|i| lr_make_span(i, "dst"))
+                    .collect();
+                let br = &cluster.db(node_idx).branches;
+                br.write_spans_to_branch("b_merge_src", "default", src_spans)
+                    .unwrap();
+                br.write_spans_to_branch("b_merge_dst", "default", dst_spans)
+                    .unwrap();
+            }
+
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/branches/merge",
+                "",
+                br#"{"source":"b_merge_src","target":"b_merge_dst","policy":"source_wins"}"#,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(429), "100k+ span merge must return 429");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_100k_merge", 2104);
+
+            // MERGE BRANCH as SQL at the 100,000-span overlay limit -> 429, nobody stops.
+            let sql_merge = cluster.propose_sql_http(
+                "MERGE BRANCH b_merge_src INTO b_merge_dst WITH CONFLICT SOURCE_WINS",
+                sr_admin_headers(),
+            );
+            assert_eq!(sql_merge.http_status, Some(429), "100k+ span SQL MERGE BRANCH must return 429");
+            cluster.wait_all_applied(sql_merge.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_100k_sql_merge", 2105);
+        }
+    }
+
+    #[test]
+    fn limits_refusal_level3_nesting_depth_sql_insert_and_otlp_into_full_branch() {
+        let mut cluster = SrCluster::spawn("lr_depth_sql_otlp", [None, None, None], None, 500);
+
+        // 1. Branch nesting depth limit (MAX_BRANCH_NESTING_DEPTH) via REST and SQL -> 429.
+        {
+            let depth = crate::storage::branching::MAX_BRANCH_NESTING_DEPTH;
+            for node_idx in 0..3 {
+                let db = cluster.db(node_idx);
+                let mut parent: Option<String> = None;
+                for d in 0..depth {
+                    let name = format!("nd{d:02}");
+                    db.create_branch(&name, parent.as_deref(), "default", "seed")
+                        .unwrap_or_else(|e| panic!("seed nested branch {name} on node {node_idx}: {e}"));
+                    parent = Some(name);
+                }
+            }
+            let deepest = format!("nd{:02}", depth - 1);
+
+            let rest_body = format!(r#"{{"name":"nd_over_rest","parent":"{deepest}"}}"#);
+            let rec_rest = cluster.propose_http(
+                "POST",
+                "/api/v1/branches",
+                "",
+                rest_body.as_bytes(),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_rest.http_status, Some(429), "REST branch nesting depth over limit must return 429");
+            cluster.wait_all_applied(rec_rest.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_depth_rest", 2151);
+
+            let rec_sql = cluster.propose_sql_http(
+                &format!("CREATE BRANCH nd_over_sql FROM {deepest}"),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_sql.http_status, Some(429), "SQL branch nesting depth over limit must return 429");
+            cluster.wait_all_applied(rec_sql.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_depth_sql", 2152);
+        }
+
+        // 2 & 3. SQL INSERT and OTLP request into a full branch (100,000 overlay spans) -> 429.
+        {
+            let c = cluster.propose_http(
+                "POST",
+                "/api/v1/branches",
+                "",
+                br#"{"name":"b_full"}"#,
+                sr_admin_headers(),
+            );
+            assert_eq!(c.http_status, Some(201));
+            cluster.wait_all_applied(c.index, Duration::from_secs(10));
+
+            let cap = crate::storage::branching::MAX_OVERLAY_SPANS_PER_BRANCH;
+            for node_idx in 0..3 {
+                let spans: Vec<Span> = (1..=cap as u64).map(|i| lr_make_span(i, "full")).collect();
+                cluster
+                    .db(node_idx)
+                    .branches
+                    .write_spans_to_branch("b_full", "default", spans)
+                    .unwrap();
+            }
+
+            // SQL INSERT into full branch -> 429, nobody stops.
+            let rec_sql_ins = cluster.propose_sql_http(
+                "INSERT INTO spans BRANCH 'b_full' (trace_id, span_id, name, start_ns) VALUES ('00000000000000000000000000900001', '0000000000900001', 'sql_overflow', 1770000000000000001)",
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_sql_ins.http_status, Some(429), "SQL INSERT into full branch must return 429");
+            cluster.wait_all_applied(rec_sql_ins.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_sql_insert_full_branch", 2153);
+
+            // OTLP POST /v1/traces into full branch -> 429, nobody stops.
+            let otlp_body = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000900002","spanId":"0000000000900002","name":"otlp_overflow","startTimeUnixNano":"1770000000000000002","endTimeUnixNano":"1770000000000001002"}]}]}]}"#;
+            let rec_otlp = cluster.propose_http(
+                "POST",
+                "/v1/traces",
+                "branch=b_full",
+                otlp_body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_otlp.http_status, Some(429), "OTLP request into full branch must return 429");
+            cluster.wait_all_applied(rec_otlp.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            lr_restart_all_and_check(&mut cluster, "after_otlp_full_branch", 2154);
+
+            let d = cluster.propose_sql_http("DROP BRANCH b_full", sr_admin_headers());
+            assert_eq!(d.http_status, Some(200));
+            cluster.wait_all_applied(d.index, Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn limits_refusal_level3_rollback_geo_residency_violation_and_level2_guard() {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+
+        // Level 3: --region-id us-east-1, STRICT policy for acme, rollback with tenantless INSERT INTO spans -> 500, nobody stops.
+        {
+            let cluster = SrCluster::spawn_with_region(
+                "lr_geo_rb_l3",
+                [None, None, None],
+                None,
+                500,
+                Some("us-east-1".into()),
+            );
+            let us = RegionId::new("us-east-1").unwrap();
+            for i in 0..3 {
+                cluster
+                    .db(i)
+                    .set_geo_residency_policy(
+                        GeoResidencyPolicy::strict_pinned("acme", us.clone(), vec![us.clone()])
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_geo_rb",
+                    &["CREATE TABLE geo_rb_t (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = br#"{"version":"v_geo_rb","inverse_sqls":["INSERT INTO spans (trace_id, span_id, name, start_ns) VALUES ('00000000000000000000000000000001', '0000000000000001', 'no_tenant', 1700000001000000000)"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(500), "geo rollback refusal must return 500");
+            let body = String::from_utf8_lossy(&rec.http_body_b64.as_deref().and_then(|b| crate::codec::base64::base64_decode(b).ok()).unwrap_or_default()).into_owned();
+            assert!(
+                body.contains("geo_residency_violation"),
+                "geo rollback 500 must include reason, got: {body}"
+            );
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+
+            let mut sp = lr_make_span(2201, "acme_after_geo_rb");
+            sp.attributes
+                .insert("org_id".into(), JsonValue::String("acme".into()));
+            let sp_rec = cluster
+                .router
+                .propose_span_batch_quorum(0, vec![sp], Duration::from_secs(10))
+                .expect("authorized acme span write must succeed");
+            cluster.wait_all_applied(sp_rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+        }
+
+        // Level 2 guard: without the level-3 rule, all three servers stop.
+        {
+            let cluster = SrCluster::spawn_with_region(
+                "lr_geo_rb_l2",
+                [None, None, None],
+                Some(2),
+                60_000,
+                Some("us-east-1".into()),
+            );
+            let us = RegionId::new("us-east-1").unwrap();
+            for i in 0..3 {
+                cluster
+                    .db(i)
+                    .set_geo_residency_policy(
+                        GeoResidencyPolicy::strict_pinned("acme", us.clone(), vec![us.clone()])
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_geo_rb_l2",
+                    &["CREATE TABLE geo_rb_l2_t (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = br#"{"version":"v_geo_rb_l2","inverse_sqls":["INSERT INTO spans (trace_id, span_id, name, start_ns) VALUES ('00000000000000000000000000000001', '0000000000000001', 'no_tenant', 1700000001000000000)"]}"#;
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+                Duration::from_millis(800),
+            );
+            assert!(res.is_err(), "at level 2, rollback geo refusal must halt proposer: {res:?}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all_halted = (0..3).all(|i| {
+                    cluster.db(i).is_multi_raft_apply_halted()
+                        || cluster
+                            .node(i)
+                            .shard_group(0)
+                            .and_then(|g| g.apply_halted_index())
+                            .is_some()
+                });
+                if all_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "at level 2, all 3 servers must halt on rollback geo refusal: {:?}",
+                    (0..3)
+                        .map(|i| (
+                            i,
+                            cluster.db(i).is_multi_raft_apply_halted(),
+                            cluster.node(i).shard_status(0)
+                        ))
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    #[test]
+    fn limits_refusal_level2_follower_migration_record_geo_residency_matches_v1_13_2() {
+        use crate::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+
+        // At level 2, an upgraded follower receiving `POST /api/v1/admin/migrations/record`
+        // with version `2026-12 cross-tenant cleanup` and a geo-residency-refused INSERT must
+        // classify the error as `permission_denied` and record the 403 without halting,
+        // matching v1.13.2.
+        let cluster = SrCluster::spawn_with_region(
+            "lr_geo_rec_l2",
+            [None, None, None],
+            Some(2),
+            60_000,
+            Some("us-east-1".into()),
+        );
+        let us = RegionId::new("us-east-1").unwrap();
+        for i in 0..3 {
+            cluster
+                .db(i)
+                .set_geo_residency_policy(
+                    GeoResidencyPolicy::strict_pinned("acme", us.clone(), vec![us.clone()])
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+
+        let body = sr_migration_body(
+            "2026-12 cross-tenant cleanup",
+            &[
+                "INSERT INTO spans (trace_id, span_id, name, start_ns) VALUES ('00000000000000000000000000000001', '0000000000000001', 'no_tenant', 1700000001000000000)",
+            ],
+        );
+        let rec = cluster.propose_http(
+            "POST",
+            "/api/v1/admin/migrations/record",
+            "",
+            &body,
+            sr_admin_headers(),
+        );
+        assert_eq!(rec.http_status, Some(403), "geo-refused migration record must return 403");
+        cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+        cluster.assert_no_stop_no_copy();
+
+        let mut sp = lr_make_span(2202, "acme_after_geo_rec_l2");
+        sp.attributes
+            .insert("org_id".into(), JsonValue::String("acme".into()));
+        let sp_rec = cluster
+            .router
+            .propose_span_batch_quorum(0, vec![sp], Duration::from_secs(10))
+            .expect("authorized acme span write must succeed after level-2 migration record 403");
+        cluster.wait_all_applied(sp_rec.index, Duration::from_secs(10));
+        cluster.assert_no_stop_no_copy();
+    }
+
+    #[test]
+    fn limits_refusal_level3_propose_ddl_quorum_at_128_one_entry_one_answer() {
+        let cluster = SrCluster::spawn("lr_ddl_128", [None, None, None], None, 500);
+        cluster.propose_span_and_verify("warmup_ddl_128", 2300);
+        lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "d");
+
+        let li = cluster.leader_idx();
+        let before_st = cluster.node(li).shard_status(0).unwrap();
+        let before = before_st.commit_index;
+        let before_log = cluster.group(li).runtime.lock().unwrap().node.last_log_index();
+        let err = cluster
+            .router
+            .propose_ddl_quorum(0, "CREATE BRANCH d129_ddl".into(), None, Duration::from_secs(10))
+            .expect_err("129th branch via propose_ddl_quorum must return ResourceExhausted");
+        match &err {
+            DbError::ResourceExhausted(msg) => {
+                assert!(
+                    msg.starts_with("per-tenant branch quota reached for tenant '"),
+                    "unexpected ResourceExhausted text: {msg}"
+                );
+            }
+            other => panic!("expected ResourceExhausted, got {other:?}"),
+        }
+        let after_st = cluster.node(li).shard_status(0).unwrap();
+        let after = after_st.commit_index;
+        assert_eq!(
+            after,
+            before + 1,
+            "propose_ddl_quorum at 128 must commit exactly one log entry (no router retry)"
+        );
+        assert_eq!(
+            cluster.group(li).runtime.lock().unwrap().node.last_log_index(),
+            before_log + 1,
+            "propose_ddl_quorum at 128 must append exactly one log entry (no router retry)"
+        );
+        cluster.wait_all_applied(after, Duration::from_secs(10));
+        cluster.assert_no_stop_no_copy();
+        cluster.propose_span_and_verify("after_ddl_128", 2301);
+        cluster.assert_no_stop_no_copy();
+    }
+
+    #[test]
+    fn limits_refusal_level3_migration_129th_branch_inverse_fail_applied_index_fail_and_restarts() {
+        // (a) Inverse fails once on the writer: writer stops, retries inverse after 25ms, resumes
+        // from the saved failure record as `429 deterministic_client` without broadcasting a
+        // leader refusal hash, and goes on; both followers halt on `limit_reached` and are rebuilt
+        // from a snapshot copy (2 follower copies; snapshot install leaves existing branches
+        // untouched, so all 3 replicas keep their 128 branches while `t` is gone everywhere).
+        {
+            let cluster = SrCluster::spawn("lr_mig_inv_fail", [None, None, None], None, 300);
+            lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "m");
+            let li = cluster.leader_idx();
+            let leader_grp = cluster.group(li);
+            let leader_db_dir = cluster.dir.join(format!("db_n{}_s0", li + 1));
+            let digest_t = crate::Hash256(crate::crypto::blake3::hash(b"t")).to_hex();
+            let ct_dir = leader_db_dir.join("custom_tables");
+            let blocker_paths: Vec<PathBuf> = (1..=16u64)
+                .map(|seq| ct_dir.join(format!("tables-{seq:020}-{digest_t}.ddl")))
+                .collect();
+            let err_before = leader_grp.runtime.lock().unwrap().apply_error_count;
+            let blocked = Arc::new(AtomicBool::new(false));
+            let blocked_c = Arc::clone(&blocked);
+            let paths_c = blocker_paths.clone();
+            let grp_for_unblock = Arc::clone(&leader_grp);
+
+            *leader_grp.test_migration_hook.lock().unwrap() = Some(Box::new(move |pt| {
+                if pt == (MigrationTestHookPoint::AfterFailureSaved { stmt_idx: 1 })
+                    && !blocked_c.swap(true, Ordering::SeqCst)
+                {
+                    for p in &paths_c {
+                        if let Some(parent) = p.parent() {
+                            fs::create_dir_all(parent).unwrap();
+                        }
+                        if !p.exists() {
+                            fs::create_dir_all(p).unwrap();
+                        }
+                    }
+                    let paths_unblock = paths_c.clone();
+                    let grp_bg = Arc::clone(&grp_for_unblock);
+                    thread::spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < deadline {
+                            if grp_bg.runtime.lock().unwrap().apply_error_count > err_before {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        for p in &paths_unblock {
+                            let _ = fs::remove_dir(p);
+                        }
+                    });
+                }
+                Ok(())
+            }));
+
+            let body = sr_migration_body(
+                "v_lr_inv_fail",
+                &[
+                    "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "CREATE BRANCH b129",
+                ],
+            );
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &body,
+                sr_admin_headers(),
+            );
+            *leader_grp.test_migration_hook.lock().unwrap() = None;
+            for p in &blocker_paths {
+                let _ = fs::remove_dir(p);
+            }
+
+            assert!(blocked.load(Ordering::SeqCst), "inverse failure blocker must have fired");
+            assert!(
+                leader_grp.runtime.lock().unwrap().apply_error_count > err_before,
+                "writer must have halted once when inverse failed"
+            );
+            assert_eq!(rec.http_status, Some(429));
+            cluster.wait_all_applied(rec.index, Duration::from_secs(15));
+            let mut copies_a = 0usize;
+            for i in 0..3 {
+                let st = cluster.node(i).shard_status(0).unwrap();
+                if i == li {
+                    assert!(
+                        st.snapshot_index >= rec.index,
+                        "writer compacted a snapshot to repair both halted followers: {st:?}"
+                    );
+                    assert_eq!(
+                        cluster.db(i).branches.branch_count(),
+                        crate::storage::branching::MAX_BRANCHES_PER_TENANT,
+                        "writer keeps all 128 branches after inverse retry (did not install a copy)"
+                    );
+                } else {
+                    assert!(
+                        st.snapshot_index >= rec.index,
+                        "follower {i} must be rebuilt from a snapshot copy covering {}: {st:?}",
+                        rec.index
+                    );
+                    copies_a += 1;
+                    assert_eq!(
+                        cluster.db(i).branches.branch_count(),
+                        crate::storage::branching::MAX_BRANCHES_PER_TENANT,
+                        "snapshot-rebuilt follower {i} retains its 128 pre-existing branches (snapshots do not touch BranchCatalog)"
+                    );
+                }
+                assert!(!sr_table_exists(cluster.db(i), "t"), "node {i}: table t must be gone");
+            }
+            assert_eq!(copies_a, 2, "both followers must be rebuilt from a snapshot copy in case (a)");
+            cluster.propose_span_and_verify("after_mig_inv_fail", 2401);
+        }
+
+        // (b) Save of applied_index.state fails once on the writer: writer stops before sharing
+        // the refusal hash, retries and replays the saved failure as `429 deterministic_client`
+        // and goes on, while both followers halt on `limit_reached` and are rebuilt from a
+        // snapshot copy (2 follower copies; snapshot install leaves existing branches untouched,
+        // so all 3 replicas keep their 128 branches while `t` is gone everywhere).
+        {
+            let cluster = SrCluster::spawn("lr_mig_ai_fail", [None, None, None], None, 300);
+            cluster.propose_span_and_verify("warmup_mig_ai_fail", 2400);
+            lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "a");
+            let li = cluster.leader_idx();
+            let leader_grp = cluster.group(li);
+            let err_before = leader_grp.runtime.lock().unwrap().apply_error_count;
+            leader_grp
+                .test_fail_next_persist_applied_index
+                .store(true, Ordering::Release);
+
+            let body = sr_migration_body(
+                "v_lr_ai_fail",
+                &[
+                    "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "CREATE BRANCH b129",
+                ],
+            );
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(429));
+            assert!(
+                leader_grp.runtime.lock().unwrap().apply_error_count > err_before,
+                "writer must have halted once on failed applied_index.state persist"
+            );
+            cluster.wait_all_applied(rec.index, Duration::from_secs(15));
+            let mut copies_b = 0usize;
+            for i in 0..3 {
+                let st = cluster.node(i).shard_status(0).unwrap();
+                if i == li {
+                    assert!(
+                        st.snapshot_index >= rec.index,
+                        "writer compacted a snapshot to repair both halted followers: {st:?}"
+                    );
+                    assert_eq!(
+                        cluster.db(i).branches.branch_count(),
+                        crate::storage::branching::MAX_BRANCHES_PER_TENANT,
+                        "writer keeps all 128 branches after applied_index.state retry (did not install a copy)"
+                    );
+                } else {
+                    assert!(
+                        st.snapshot_index >= rec.index,
+                        "follower {i} must be rebuilt from a snapshot copy covering {}: {st:?}",
+                        rec.index
+                    );
+                    copies_b += 1;
+                    assert_eq!(
+                        cluster.db(i).branches.branch_count(),
+                        crate::storage::branching::MAX_BRANCHES_PER_TENANT,
+                        "snapshot-rebuilt follower {i} retains its 128 pre-existing branches (snapshots do not touch BranchCatalog)"
+                    );
+                }
+                assert!(!sr_table_exists(cluster.db(i), "t"), "node {i}: table t must be gone");
+            }
+            assert_eq!(copies_b, 2, "both followers must be rebuilt from a snapshot copy in case (b)");
+            cluster.propose_span_and_verify("after_mig_ai_fail", 2402);
+        }
+
+        // (c) Restart right behind save_recorded_failure on the writer: writer goes on and t is gone.
+        {
+            let mut cluster = SrCluster::spawn("lr_mig_restart_w", [None, None, None], None, 300);
+            lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "w");
+            let li = cluster.leader_idx();
+            let leader_grp = cluster.group(li);
+            let leader_db_hook = Arc::clone(cluster.db(li));
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit_c = Arc::clone(&hit);
+            *leader_grp.test_migration_hook.lock().unwrap() = Some(Box::new(move |pt| {
+                if pt == (MigrationTestHookPoint::AfterFailureSaved { stmt_idx: 1 }) {
+                    hit_c.store(true, Ordering::SeqCst);
+                    leader_db_hook.begin_shutdown();
+                    return Err(DbError::Storage(
+                        "simulated crash right behind save_recorded_failure on writer".into(),
+                    ));
+                }
+                Ok(())
+            }));
+
+            let body = sr_migration_body(
+                "v_lr_restart_w",
+                &[
+                    "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "CREATE BRANCH b129",
+                ],
+            );
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &body,
+                sr_admin_headers(),
+                Duration::from_millis(800),
+            );
+            assert!(res.is_err(), "writer must stop right behind save_recorded_failure");
+            assert!(hit.load(Ordering::SeqCst), "AfterFailureSaved hook must have fired on writer");
+            let target_idx = cluster.node(li).shard_status(0).unwrap().commit_index;
+            drop(leader_grp);
+
+            cluster.restart_node(li);
+            cluster.wait_all_applied(target_idx, Duration::from_secs(20));
+            assert!(
+                !sr_table_exists(cluster.db(li), "t"),
+                "restarted writer must drop t and go on"
+            );
+            for i in 0..3 {
+                assert!(!sr_table_exists(cluster.db(i), "t"), "node {i}: table t must be gone");
+            }
+            cluster.propose_span_and_verify("after_mig_restart_w", 2403);
+        }
+
+        // (d) Restart right behind save_recorded_failure on a follower: follower goes on without copy and t is gone.
+        {
+            let mut cluster = SrCluster::spawn("lr_mig_restart_f", [None, None, None], None, 60_000);
+            lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "f");
+            let followers = cluster.followers();
+            let target_f = followers[0];
+            let f_grp = cluster.group(target_f);
+            let f_db_hook = Arc::clone(cluster.db(target_f));
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit_c = Arc::clone(&hit);
+            *f_grp.test_migration_hook.lock().unwrap() = Some(Box::new(move |pt| {
+                if pt == (MigrationTestHookPoint::AfterFailureSaved { stmt_idx: 1 }) {
+                    hit_c.store(true, Ordering::SeqCst);
+                    f_db_hook.begin_shutdown();
+                    return Err(DbError::Storage(
+                        "simulated crash right behind save_recorded_failure on follower".into(),
+                    ));
+                }
+                Ok(())
+            }));
+
+            let body = sr_migration_body(
+                "v_lr_restart_f",
+                &[
+                    "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id",
+                    "CREATE BRANCH b129",
+                ],
+            );
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(429));
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !hit.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "follower did not hit AfterFailureSaved");
+                thread::sleep(Duration::from_millis(15));
+            }
+            drop(f_grp);
+
+            cluster.restart_node(target_f);
+            cluster.wait_all_applied(rec.index, Duration::from_secs(15));
+            cluster.assert_no_stop_no_copy();
+            for i in 0..3 {
+                assert!(!sr_table_exists(cluster.db(i), "t"), "node {i}: table t must be gone");
+            }
+            cluster.propose_span_and_verify("after_mig_restart_f", 2404);
+            cluster.assert_no_stop_no_copy();
+        }
+    }
+
+    #[test]
+    fn limits_refusal_level3_migration_drop_then_create_at_128_and_restart_behind_128th_and_level2_existing_name() {
+        // (1) Migration ["DROP BRANCH old", "CREATE BRANCH new"] at 128 -> 200.
+        {
+            let cluster = SrCluster::spawn("lr_drop_create", [None, None, None], None, 500);
+            lr_seed_branches(
+                &cluster,
+                crate::storage::branching::MAX_BRANCHES_PER_TENANT - 1,
+                "k",
+            );
+            for i in 0..3 {
+                cluster.db(i).create_branch("old", None, "default", "seed").unwrap();
+            }
+
+            let body = sr_migration_body("v_drop_create", &["DROP BRANCH old", "CREATE BRANCH new"]);
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(200), "DROP BRANCH old + CREATE BRANCH new at 128 must succeed");
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            for i in 0..3 {
+                assert!(!cluster.db(i).branches.has_branch("old", "default"));
+                assert!(cluster.db(i).branches.has_branch("new", "default"));
+            }
+            cluster.propose_span_and_verify("after_drop_create_128", 2501);
+        }
+
+        // (2) Server stopped right behind the 128th branch goes on after its start;
+        //     existing name at 128 -> 400 at level 3 and on one server.
+        {
+            let mut cluster = SrCluster::spawn("lr_behind_128", [None, None, None], None, 60_000);
+            cluster.propose_span_and_verify("warmup_behind_128", 2500);
+            lr_seed_branches(
+                &cluster,
+                crate::storage::branching::MAX_BRANCHES_PER_TENANT - 1,
+                "r",
+            );
+            let li = cluster.leader_idx();
+            let followers = cluster.followers();
+            let target_f = followers[0];
+            let expected_idx = cluster.node(li).shard_status(0).unwrap().commit_index + 1;
+
+            // Fail applied_index.state persist right after target_f creates the 128th branch,
+            // then stop target_f's DB on the second run before it can advance, so restart genuinely
+            // replays entry expected_idx with 128 branches (including b128_last) already on disk.
+            let f_grp = cluster.group(target_f);
+            let f_fail_persist = Arc::clone(&f_grp.test_fail_next_persist_applied_index);
+            f_fail_persist.store(true, Ordering::Release);
+            let seen = Arc::new(AtomicUsize::new(0));
+            let seen_c = Arc::clone(&seen);
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stopped_c = Arc::clone(&stopped);
+            *f_grp.test_before_apply_entry_hook.lock().unwrap() = Some(Box::new(move |idx, _| {
+                if idx == expected_idx {
+                    let n = seen_c.fetch_add(1, Ordering::SeqCst);
+                    if n >= 1 {
+                        f_fail_persist.store(true, Ordering::Release);
+                        stopped_c.store(true, Ordering::SeqCst);
+                    }
+                }
+            }));
+
+            let c128 = cluster.propose_http(
+                "POST",
+                "/api/v1/branches",
+                "",
+                br#"{"name":"b128_last"}"#,
+                sr_admin_headers(),
+            );
+            assert_eq!(c128.http_status, Some(201));
+            assert_eq!(c128.index, expected_idx);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stopped.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "target_f did not stop right behind 128th branch");
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(
+                cluster.db(target_f).branches.has_branch("b128_last", "default"),
+                "target_f must already have persisted the 128th branch before stopping"
+            );
+            assert!(
+                cluster.node(target_f).shard_status(0).unwrap().last_applied < c128.index,
+                "target_f must have stopped before persisting applied_index for 128th branch"
+            );
+            drop(f_grp);
+
+            // Restart target_f: it replays c128.index with b128_last already at 128 -> 400 -> goes on!
+            cluster.restart_node(target_f);
+            cluster.wait_all_applied(c128.index, Duration::from_secs(15));
+            cluster.assert_no_stop_no_copy();
+
+            // Existing name at 128 at level 3 -> 400, nobody stops.
+            let dup_rest = cluster.propose_http(
+                "POST",
+                "/api/v1/branches",
+                "",
+                br#"{"name":"b128_last"}"#,
+                sr_admin_headers(),
+            );
+            assert_eq!(dup_rest.http_status, Some(400), "existing branch at 128 at level 3 must return 400");
+            cluster.wait_all_applied(dup_rest.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            cluster.propose_span_and_verify("after_behind_128", 2502);
+            cluster.assert_no_stop_no_copy();
+
+            // Standalone single server: existing name at 128 -> 400.
+            let solo_dir = sr_temp_dir("lr_solo_dup_128");
+            let solo_db = TrajectDb::open(DbConfig::new(&solo_dir)).unwrap();
+            for i in 0..crate::storage::branching::MAX_BRANCHES_PER_TENANT {
+                solo_db
+                    .create_branch(&format!("sb{i:03}"), None, "default", "seed")
+                    .unwrap();
+            }
+            let solo_resp = crate::server::routes::handle_request(
+                &solo_db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/branches".into(),
+                    query: String::new(),
+                    headers: HashMap::from([("content-type".into(), "application/json".into())]),
+                    body: br#"{"name":"sb000"}"#.to_vec(),
+                },
+            );
+            assert_eq!(solo_resp.status, 400, "standalone existing branch at 128 must return 400");
+            drop(solo_db);
+            let _ = fs::remove_dir_all(&solo_dir);
+        }
+
+        // (3) Level 2: existing branch name at 128 -> quota check runs first -> 429 -> stops as in v1.13.2.
+        {
+            let cluster = SrCluster::spawn("lr_dup_128_l2", [None, None, None], Some(2), 60_000);
+            lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "e");
+
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/branches",
+                "",
+                br#"{"name":"e000"}"#,
+                sr_admin_headers(),
+                Duration::from_millis(800),
+            );
+            assert!(res.is_err(), "at level 2, existing branch at 128 must halt proposer as in v1.13.2: {res:?}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all_halted = (0..3).all(|i| {
+                    cluster.db(i).is_multi_raft_apply_halted()
+                        || cluster
+                            .node(i)
+                            .shard_group(0)
+                            .and_then(|g| g.apply_halted_index())
+                            .is_some()
+                });
+                if all_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "at level 2, all 3 servers must stop on existing branch at 128"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    #[test]
+    fn limits_refusal_level3_snapshot_rebuilt_leader_accepts_129th_followers_stop_and_recover() {
+        let mut cluster = SrCluster::spawn("lr_snap_leader", [None, None, None], None, 200);
+        lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "s");
+
+        let followers = cluster.followers();
+        let snap_node = followers[0];
+        let old_leader = cluster.leader_idx();
+        let sp_idx = cluster.propose_span_and_verify("before_snap_rebuild", 2601);
+
+        // Rebuild snap_node cleanly from a Raft snapshot (which brings no branches).
+        if let Some(old_n) = cluster.nodes[snap_node].take() {
+            old_n.stop();
+            drop(old_n);
+        }
+        drop(cluster.dbs[snap_node].take());
+        let snap_node_id = (snap_node + 1) as u64;
+        let _ = fs::remove_dir_all(cluster.dir.join(format!("db_n{snap_node_id}_s0")));
+        let _ = fs::remove_dir_all(cluster.dir.join(format!("node_{snap_node_id}")));
+
+        let compacted_idx = cluster
+            .group(old_leader)
+            .force_compact_snapshot()
+            .expect("leader force_compact_snapshot must succeed");
+        assert!(compacted_idx >= sp_idx, "snapshot must cover sp_idx={sp_idx}, got {compacted_idx}");
+
+        cluster.restart_node(snap_node);
+        sr_seed_roles(cluster.db(snap_node));
+        assert!(
+            cluster.group(old_leader).force_peer_snapshot_repair(snap_node_id),
+            "force_peer_snapshot_repair must arm snapshot transfer to snap_node"
+        );
+        cluster.node(old_leader).manager().wake_peers();
+
+        cluster.wait_all_applied(sp_idx, Duration::from_secs(20));
+        assert!(
+            cluster.node(snap_node).shard_status(0).unwrap().snapshot_index >= sp_idx,
+            "snap_node must have been rebuilt from snapshot"
+        );
+        assert_eq!(
+            cluster.db(snap_node).branches.branch_count(),
+            0,
+            "snapshot-rebuilt node starts with 0 branches"
+        );
+
+        // Transfer leadership to snap_node via TimeoutNow so snap_node leads.
+        let transport = MultiRaftTransport::new(None, "localhost");
+        let elect_deadline = Instant::now() + Duration::from_secs(15);
+        while cluster.leader_idx() != snap_node {
+            let cur = cluster.leader_idx();
+            let cur_term = cluster.node(cur).shard_status(0).unwrap().current_term;
+            let _ = transport.send_timeout_now(
+                &cluster.addrs[snap_node],
+                0,
+                cur_term,
+                (cur + 1) as u64,
+                snap_node_id,
+            );
+            assert!(Instant::now() < elect_deadline, "snap_node failed to become leader");
+            thread::sleep(Duration::from_millis(80));
+        }
+        cluster.wait_settled(Duration::from_secs(10));
+        assert_eq!(cluster.leader_idx(), snap_node);
+
+        // snap_node (with 0 branches) accepts the 129th branch -> 201.
+        let rec = cluster.propose_http(
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"b129_snap_leader"}"#,
+            sr_admin_headers(),
+        );
+        assert_eq!(rec.http_status, Some(201), "snapshot-built leader must accept 129th branch");
+
+        // Followers with 128 branches stop on the 129th and recover via snapshot copy.
+        cluster.wait_all_applied(rec.index, Duration::from_secs(20));
+        for i in 0..3 {
+            if i != snap_node {
+                let st = cluster.node(i).shard_status(0).unwrap();
+                assert!(
+                    st.snapshot_index >= rec.index,
+                    "follower {i} with 128 branches must have stopped and recovered via snapshot copy: {st:?}"
+                );
+            }
+        }
+
+        // Subsequent span write works on all 3 servers (do not compare branches; copy brings none).
+        cluster.propose_span_and_verify("after_snap_leader_129th", 2602);
+    }
+
+    #[test]
+    fn limits_refusal_level3_migration_applied_index_fail_once_on_follower() {
+        // Save of `applied_index.state` fails once on a FOLLOWER after the writer shares the
+        // `limit_reached` refusal: the follower halts once, then replays the saved failure as
+        // `429 deterministic_client` and goes on with zero snapshot copies, all 128 branches
+        // preserved on every replica, and table `t` gone everywhere.
+        let cluster = SrCluster::spawn("lr_mig_ai_fail_f", [None, None, None], None, 60_000);
+        cluster.propose_span_and_verify("warmup_mig_ai_fail_f", 2410);
+        lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "q");
+
+        let followers = cluster.followers();
+        let target_f = followers[0];
+        let f_grp = cluster.group(target_f);
+        let err_before = f_grp.runtime.lock().unwrap().apply_error_count;
+        f_grp
+            .test_fail_next_persist_applied_index
+            .store(true, Ordering::Release);
+
+        let body = sr_migration_body(
+            "v_lr_ai_fail_f",
+            &[
+                "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id",
+                "CREATE BRANCH b129",
+            ],
+        );
+        let rec = cluster.propose_http(
+            "POST",
+            "/api/v1/admin/migrations/record",
+            "",
+            &body,
+            sr_admin_headers(),
+        );
+        assert_eq!(rec.http_status, Some(429));
+        cluster.wait_all_applied(rec.index, Duration::from_secs(15));
+        assert!(
+            f_grp.runtime.lock().unwrap().apply_error_count > err_before,
+            "follower must have halted once on failed applied_index.state persist"
+        );
+        cluster.assert_no_stop_no_copy();
+        for i in 0..3 {
+            assert!(!sr_table_exists(cluster.db(i), "t"), "node {i}: table t must be gone");
+            assert_eq!(
+                cluster.db(i).branches.branch_count(),
+                crate::storage::branching::MAX_BRANCHES_PER_TENANT,
+                "node {i} must retain all 128 branches with zero snapshot copies"
+            );
+        }
+        cluster.propose_span_and_verify("after_mig_ai_fail_f", 2411);
+        cluster.assert_no_stop_no_copy();
+    }
+
+    #[test]
+    fn limits_refusal_level3_leader_128_snapshot_rebuilt_follower_creates_branch_and_mismatch_rises() {
+        // Opposite direction: leader has 128 branches, one follower was rebuilt from a snapshot and
+        // has 0 branches. Leader refuses the 129th branch and goes on, while the rebuilt follower
+        // creates the branch. Because snapshots do not include branches yet, this is accepted for
+        // now, and the apply-results mismatch counter must rise to surface the different result.
+        let mut cluster = SrCluster::spawn("lr_leader128_snap_f", [None, None, None], None, 500);
+        lr_seed_branches(&cluster, crate::storage::branching::MAX_BRANCHES_PER_TENANT, "g");
+
+        let leader = cluster.leader_idx();
+        let followers = cluster.followers();
+        let snap_f = followers[0];
+        let other_f = followers[1];
+        let snap_f_node_id = (snap_f + 1) as u64;
+        let sp_idx = cluster.propose_span_and_verify("before_snap_f_rebuild", 2701);
+
+        // Rebuild snap_f cleanly from a Raft snapshot (which brings 0 branches), keeping `leader`.
+        if let Some(old_n) = cluster.nodes[snap_f].take() {
+            old_n.stop();
+            drop(old_n);
+        }
+        drop(cluster.dbs[snap_f].take());
+        let _ = fs::remove_dir_all(cluster.dir.join(format!("db_n{snap_f_node_id}_s0")));
+        let _ = fs::remove_dir_all(cluster.dir.join(format!("node_{snap_f_node_id}")));
+
+        let compacted_idx = cluster
+            .group(leader)
+            .force_compact_snapshot()
+            .expect("leader force_compact_snapshot must succeed");
+        assert!(compacted_idx >= sp_idx, "snapshot must cover sp_idx={sp_idx}, got {compacted_idx}");
+
+        cluster.restart_node(snap_f);
+        sr_seed_roles(cluster.db(snap_f));
+        assert!(
+            cluster.group(leader).force_peer_snapshot_repair(snap_f_node_id),
+            "force_peer_snapshot_repair must arm snapshot transfer to snap_f"
+        );
+        cluster.node(leader).manager().wake_peers();
+
+        cluster.wait_all_applied(sp_idx, Duration::from_secs(20));
+        assert_eq!(cluster.leader_idx(), leader, "128-branch leader must remain leader");
+        let snap_idx_before: [u64; 3] =
+            [0, 1, 2].map(|i| cluster.node(i).shard_status(0).unwrap().snapshot_index);
+        assert!(
+            snap_idx_before[snap_f] >= sp_idx,
+            "snap_f must have been rebuilt from snapshot"
+        );
+        assert_eq!(
+            snap_idx_before[other_f], 0,
+            "other follower must not have received a snapshot"
+        );
+        assert_eq!(
+            cluster.db(leader).branches.branch_count(),
+            crate::storage::branching::MAX_BRANCHES_PER_TENANT,
+            "leader must still have 128 branches"
+        );
+        assert_eq!(
+            cluster.db(other_f).branches.branch_count(),
+            crate::storage::branching::MAX_BRANCHES_PER_TENANT,
+            "other follower must still have 128 branches"
+        );
+        assert_eq!(
+            cluster.db(snap_f).branches.branch_count(),
+            0,
+            "snapshot-rebuilt follower starts with 0 branches"
+        );
+
+        let before_mismatch = crate::cluster::apply_results::apply_results_mismatch_total();
+        let rec = cluster.propose_http(
+            "POST",
+            "/api/v1/branches",
+            "",
+            br#"{"name":"b129_snap_f_creates"}"#,
+            sr_admin_headers(),
+        );
+        assert_eq!(rec.http_status, Some(429), "128-branch leader must refuse 129th branch with 429");
+        cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+
+        // Nobody stopped and no extra snapshot copy occurred.
+        for (i, &expected_snap) in snap_idx_before.iter().enumerate() {
+            let st = cluster.node(i).shard_status(0).unwrap();
+            assert!(
+                !cluster.db(i).is_multi_raft_apply_halted()
+                    && cluster.node(i).shard_group(0).and_then(|g| g.apply_halted_index()).is_none()
+                    && st.last_apply_error.is_none(),
+                "node {i} unexpectedly halted: {st:?}"
+            );
+            assert_eq!(
+                st.snapshot_index, expected_snap,
+                "node {i} unexpectedly took or installed an extra snapshot copy: {st:?}"
+            );
+        }
+
+        // Leader and other_f refused (still 128 branches); rebuilt follower created the branch (1).
+        assert!(!cluster.db(leader).branches.has_branch("b129_snap_f_creates", "default"));
+        assert!(!cluster.db(other_f).branches.has_branch("b129_snap_f_creates", "default"));
+        assert_eq!(
+            cluster.db(leader).branches.branch_count(),
+            crate::storage::branching::MAX_BRANCHES_PER_TENANT
+        );
+        assert_eq!(
+            cluster.db(other_f).branches.branch_count(),
+            crate::storage::branching::MAX_BRANCHES_PER_TENANT
+        );
+        assert!(
+            cluster.db(snap_f).branches.has_branch("b129_snap_f_creates", "default"),
+            "snapshot-rebuilt follower with 0 branches must have created the branch"
+        );
+        assert_eq!(cluster.db(snap_f).branches.branch_count(), 1);
+
+        // Pin that the apply-results mismatch counter rises for the differing result.
+        let dl = Instant::now() + Duration::from_secs(5);
+        while crate::cluster::apply_results::apply_results_mismatch_total() <= before_mismatch
+            || !cluster
+                .node(leader)
+                .shard_status(0)
+                .unwrap()
+                .apply_results_mismatch_peers
+                .contains(&snap_f_node_id)
+        {
+            assert!(
+                Instant::now() < dl,
+                "mismatch counter must rise when rebuilt follower creates branch leader refused (before={before_mismatch}, now={}, peers={:?})",
+                crate::cluster::apply_results::apply_results_mismatch_total(),
+                cluster.node(leader).shard_status(0).unwrap().apply_results_mismatch_peers
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        cluster.propose_span_and_verify("after_leader128_snap_f", 2702);
+    }
+
+    fn lr_seed_admin_no_spans(cluster: &SrCluster) -> BTreeMap<String, String> {
+        for i in 0..3 {
+            let _ = cluster.db(i).create_role(crate::security::RoleDef {
+                role_name: "admin_no_spans".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["t_allowed".into()]),
+                api_key: Some("key_admin_no_spans".into()),
+                created_ns: now_unix_nanos(),
+            });
+        }
+        BTreeMap::from([
+            ("x-api-key".into(), "key_admin_no_spans".into()),
+            ("content-type".into(), "application/json".into()),
+        ])
+    }
+
+    #[test]
+    fn limits_refusal_level3_rollback_drop_rollup_view_permission_denied_normal_late_and_restart() {
+        let mut cluster = SrCluster::spawn("lr_rb_rv_l3", [None, None, None], None, 30_000);
+        let no_spans_headers = lr_seed_admin_no_spans(&cluster);
+
+        // Superuser creates rollup view `rv` and records three migrations to roll back.
+        let r_rv = cluster.propose_sql_http(
+            "CREATE ROLLUP VIEW rv BUCKET 60s GROUP BY model METRICS COUNT",
+            sr_admin_headers(),
+        );
+        assert_eq!(r_rv.http_status, Some(200));
+        cluster.wait_all_applied(r_rv.index, Duration::from_secs(10));
+
+        for (ver, tbl) in [
+            ("v_rv_rb_1", "rv_rb_src_1"),
+            ("v_rv_rb_2", "rv_rb_src_2"),
+            ("v_rv_rb_3", "rv_rb_src_3"),
+        ] {
+            let create_sql = format!("CREATE TABLE {tbl} (id Int64) ENGINE = MergeTree ORDER BY id");
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(ver, &[&create_sql]),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+        }
+
+        // Part A: Level 3 normal rollback with `DROP ROLLUP VIEW rv` by admin without SELECT on spans:
+        // HTTP 500 to client, nobody stops, zero snapshot copies, next write reaches all 3 servers.
+        {
+            let rb_body = br#"{"version":"v_rv_rb_1","inverse_sqls":["DROP ROLLUP VIEW rv"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                no_spans_headers.clone(),
+            );
+            assert_eq!(rec.http_status, Some(500), "rollback permission refusal must return 500");
+            let body = String::from_utf8_lossy(
+                &rec.http_body_b64
+                    .as_deref()
+                    .and_then(|b| crate::codec::base64::base64_decode(b).ok())
+                    .unwrap_or_default(),
+            )
+            .into_owned();
+            assert!(
+                body.contains("lacks SELECT privilege on table 'spans'"),
+                "rollback 500 body must explain missing spans SELECT privilege, got: {body}"
+            );
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.assert_no_stop_no_copy();
+            cluster.propose_span_and_verify("after_rb_rv_normal", 2801);
+            cluster.assert_no_stop_no_copy();
+        }
+
+        // Part B: Leader answer arrives 3 seconds late on a multi-statement rollback:
+        // follower halts on Run 1 after 1s hold, resumes at statement 2 when leader answer arrives
+        // 3s later, matches leader refusal, and continues cleanly with zero snapshot copies.
+        {
+            let li = cluster.leader_idx();
+            let followers = cluster.followers();
+            let cap_at = cluster.node(li).shard_status(0).unwrap().commit_index;
+            let leader_grp = cluster.group(li);
+            leader_grp
+                .test_cap_sent_results_through
+                .store(cap_at, Ordering::Release);
+
+            let rb_body = br#"{"version":"v_rv_rb_2","inverse_sqls":["CREATE TABLE rb_rv_late_step1 (id Int64) ENGINE = MergeTree ORDER BY id","DROP ROLLUP VIEW rv"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                no_spans_headers.clone(),
+            );
+            assert_eq!(rec.http_status, Some(500));
+            let finished_at = Instant::now();
+
+            let halt_dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                if followers.iter().all(|&fi| {
+                    cluster.db(fi).is_multi_raft_apply_halted()
+                        && cluster.group(fi).apply_halted_index() == Some(rec.index)
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < halt_dl,
+                    "followers did not halt while leader rollback answer was withheld"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            let rem = Duration::from_secs(3).saturating_sub(finished_at.elapsed());
+            if !rem.is_zero() {
+                thread::sleep(rem);
+            }
+            leader_grp
+                .test_cap_sent_results_through
+                .store(u64::MAX, Ordering::Release);
+            cluster.node(li).manager().wake_peers();
+
+            cluster.wait_all_applied(rec.index, Duration::from_secs(15));
+            cluster.assert_no_stop_no_copy();
+            for i in 0..3 {
+                assert!(
+                    sr_table_exists(cluster.db(i), "rb_rv_late_step1"),
+                    "node {i} must have statement 1 table rb_rv_late_step1"
+                );
+            }
+            cluster.propose_span_and_verify("after_rb_rv_late", 2802);
+            cluster.assert_no_stop_no_copy();
+        }
+
+        // Part C: Follower restarts before applying the rollback entry (entry already in its
+        // persisted Raft log so `may_have_run_before` is true on reopen): continues cleanly
+        // with zero snapshot copies.
+        {
+            let followers = cluster.followers();
+            let f1 = followers[0];
+            let (tx_pre, rx_pre) = std::sync::mpsc::channel::<()>();
+            let signaled = Arc::new(AtomicBool::new(false));
+            let signaled_c = Arc::clone(&signaled);
+            let f1_grp = cluster.group(f1);
+            *f1_grp.test_migration_hook.lock().unwrap() = Some(Box::new(move |pt| {
+                if pt
+                    == (MigrationTestHookPoint::AfterStateWrite {
+                        stmt_idx: 0,
+                        action_idx: None,
+                    })
+                {
+                    if !signaled_c.swap(true, Ordering::SeqCst) {
+                        let _ = tx_pre.send(());
+                    }
+                    return Err(DbError::Storage(
+                        "simulated follower stop before rollback statement 0".into(),
+                    ));
+                }
+                Ok(())
+            }));
+
+            let rb_body = br#"{"version":"v_rv_rb_3","inverse_sqls":["DROP ROLLUP VIEW rv"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                no_spans_headers.clone(),
+            );
+            assert_eq!(rec.http_status, Some(500));
+
+            rx_pre
+                .recv_timeout(Duration::from_secs(10))
+                .expect("follower f1 did not reach pre-statement hook for rollback entry");
+            let st_before = cluster.node(f1).shard_status(0).unwrap();
+            assert!(
+                st_before.last_applied < rec.index && (st_before.log_len as u64) >= rec.index,
+                "f1 must have rollback entry in log but not yet applied before restart: {st_before:?}"
+            );
+            drop(f1_grp);
+            cluster.restart_node(f1);
+
+            cluster.wait_all_applied(rec.index, Duration::from_secs(15));
+            cluster.assert_no_stop_no_copy();
+            cluster.propose_span_and_verify("after_rb_rv_restart", 2803);
+            cluster.assert_no_stop_no_copy();
+        }
+    }
+
+    #[test]
+    fn limits_refusal_level3_rollback_missing_encryption_key_follower_stops_and_levels_1_2() {
+        let master_key = [0x6Bu8; 32];
+        let kr = KeyRing::new(1, master_key);
+
+        // Part A: Master encryption key missing on ONE follower only, with `cross-tenant ` in SQL:
+        // keyed leader and follower apply cleanly (200), keyless follower classifies missing key
+        // as `node_local` and stops.
+        {
+            let mut cluster = SrCluster::spawn(
+                "lr_rb_key_one_f",
+                [Some(kr.clone()), Some(kr.clone()), None],
+                None,
+                60_000,
+            );
+            let mut li = cluster.leader_idx();
+            if li == 2 {
+                cluster.restart_node(2);
+                cluster.wait_settled(Duration::from_secs(10));
+                li = cluster.leader_idx();
+            }
+            assert!(li != 2, "leader must be one of the two keyed servers");
+            let keyed_follower = if li == 0 { 1 } else { 0 };
+            let keyless_follower = 2usize;
+
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_key_rb_master",
+                    &["CREATE TABLE key_rb_m_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = br#"{"version":"v_key_rb_master","inverse_sqls":["CREATE TABLE enc_rb_m (id Int64, secret String ENCRYPTED) ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(200), "keyed leader must complete encrypted rollback");
+
+            let dl = Instant::now() + Duration::from_secs(10);
+            loop {
+                let kf_applied = cluster.node(keyed_follower).shard_status(0).unwrap().last_applied
+                    >= rec.index;
+                let keyless_halted = cluster.db(keyless_follower).is_multi_raft_apply_halted()
+                    && cluster.group(keyless_follower).apply_halted_index() == Some(rec.index);
+                if kf_applied && keyless_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "expected keyed follower applied and keyless follower halted at {}: kf={:?}, keyless_halted={}, keyless_st={:?}",
+                    rec.index,
+                    cluster.node(keyed_follower).shard_status(0),
+                    cluster.db(keyless_follower).is_multi_raft_apply_halted(),
+                    cluster.node(keyless_follower).shard_status(0),
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                cluster.node(keyless_follower).shard_status(0).unwrap().last_applied < rec.index,
+                "keyless follower must not advance past rollback entry"
+            );
+            assert!(sr_table_exists(cluster.db(li), "enc_rb_m"));
+            assert!(sr_table_exists(cluster.db(keyed_follower), "enc_rb_m"));
+        }
+
+        // Part B: Named encryption key missing on ONE follower only, with `cross-tenant ` in SQL:
+        // follower missing the named key classifies `requires encryption key` as `node_local` and stops.
+        {
+            let kr_with = KeyRing::new(1, master_key);
+            kr_with.register_named_key("k_rb_only_two", [0x42u8; 32]).unwrap();
+            let kr_without = KeyRing::new(1, master_key);
+
+            let mut cluster = SrCluster::spawn(
+                "lr_rb_named_key_one_f",
+                [Some(kr_with.clone()), Some(kr_with), Some(kr_without)],
+                None,
+                60_000,
+            );
+            let mut li = cluster.leader_idx();
+            if li == 2 {
+                cluster.restart_node(2);
+                cluster.wait_settled(Duration::from_secs(10));
+                li = cluster.leader_idx();
+            }
+            assert!(li != 2, "leader must have the named encryption key");
+            let keyed_follower = if li == 0 { 1 } else { 0 };
+            let missing_key_follower = 2usize;
+
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_key_rb_named",
+                    &["CREATE TABLE key_rb_n_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = br#"{"version":"v_key_rb_named","inverse_sqls":["CREATE TABLE enc_rb_n (id Int64, secret String ENCRYPTED WITH KEY 'k_rb_only_two') ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#;
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(200));
+
+            let dl = Instant::now() + Duration::from_secs(10);
+            loop {
+                let kf_applied = cluster.node(keyed_follower).shard_status(0).unwrap().last_applied
+                    >= rec.index;
+                let missing_halted = cluster.db(missing_key_follower).is_multi_raft_apply_halted()
+                    && cluster.group(missing_key_follower).apply_halted_index() == Some(rec.index);
+                if kf_applied && missing_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "expected named-keyless follower halted at {}: st={:?}",
+                    rec.index,
+                    cluster.node(missing_key_follower).shard_status(0),
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                cluster.node(missing_key_follower).shard_status(0).unwrap().last_applied
+                    < rec.index,
+                "named-keyless follower must not advance past rollback entry"
+            );
+        }
+
+        // Part C: All 3 servers missing master key on rollback at level 3:
+        // missing key is classified `node_local` (not `permission_denied`), so even the proposing
+        // leader halts, matching v1.13.2.
+        {
+            let cluster = SrCluster::spawn(
+                "lr_rb_key_all_stop",
+                [None, None, None],
+                None,
+                60_000,
+            );
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_key_rb_all",
+                    &["CREATE TABLE key_rb_all_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = br#"{"version":"v_key_rb_all","inverse_sqls":["CREATE TABLE enc_rb_all (id Int64, secret String ENCRYPTED) ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#;
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+                Duration::from_millis(800),
+            );
+            assert!(
+                res.is_err(),
+                "missing encryption key on rollback must halt even the proposing leader: {res:?}"
+            );
+            let dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all_halted = (0..3).all(|i| {
+                    cluster.db(i).is_multi_raft_apply_halted()
+                        || cluster
+                            .node(i)
+                            .shard_group(0)
+                            .and_then(|g| g.apply_halted_index())
+                            .is_some()
+                });
+                if all_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "all 3 keyless servers must halt on encrypted rollback: {:?}",
+                    (0..3)
+                        .map(|i| (
+                            i,
+                            cluster.db(i).is_multi_raft_apply_halted(),
+                            cluster.node(i).shard_status(0),
+                        ))
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        // Part D: Levels 1 and 2 preserve v1.13.2 behavior: rollback `DROP ROLLUP VIEW rv` by an
+        // admin without SELECT on spans halts all 3 servers.
+        for level in [1u32, 2u32] {
+            let cluster = SrCluster::spawn(
+                &format!("lr_rb_rv_l{level}"),
+                [None, None, None],
+                Some(level),
+                60_000,
+            );
+            let no_spans_headers = lr_seed_admin_no_spans(&cluster);
+            let r_rv = cluster.propose_sql_http(
+                "CREATE ROLLUP VIEW rv BUCKET 60s GROUP BY model METRICS COUNT",
+                sr_admin_headers(),
+            );
+            assert_eq!(r_rv.http_status, Some(200));
+            cluster.wait_all_applied(r_rv.index, Duration::from_secs(10));
+
+            let ver = format!("v_rv_rb_l{level}");
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    &ver,
+                    &["CREATE TABLE rv_rb_l_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let rb_body = format!(r#"{{"version":"{ver}","inverse_sqls":["DROP ROLLUP VIEW rv"]}}"#);
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body.as_bytes(),
+                no_spans_headers,
+                Duration::from_millis(800),
+            );
+            assert!(
+                res.is_err(),
+                "at level {level}, rollback permission refusal must halt proposer as in v1.13.2: {res:?}"
+            );
+            let dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all_halted = (0..3).all(|i| {
+                    cluster.db(i).is_multi_raft_apply_halted()
+                        || cluster
+                            .node(i)
+                            .shard_group(0)
+                            .and_then(|g| g.apply_halted_index())
+                            .is_some()
+                });
+                if all_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "at level {level}, all 3 servers must halt on rollback permission refusal: {:?}",
+                    (0..3)
+                        .map(|i| (
+                            i,
+                            cluster.db(i).is_multi_raft_apply_halted(),
+                            cluster.node(i).shard_status(0),
+                        ))
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
 }

@@ -6039,8 +6039,9 @@ fn handle_otlp_traces(
 ///
 /// Per the OTLP/HTTP specification, exporters retry ONLY `429`, `502`, `503`, and `504` (treating
 /// `400` and `500` as permanent drops). Client payload/argument errors stay `400`, authz errors
-/// stay `403`, payload-size errors stay `413`, and transient server/storage/upstream failures map
-/// to retryable status codes with `Retry-After` so OTLP exporters retry instead of dropping batches.
+/// stay `403`, payload-size errors stay `413`, fixed capacity limits keep `429` with `Retry-After`
+/// and attach `X-TrajectDB-Error-Class: limit_reached`, and transient server/storage/upstream
+/// failures map to retryable status codes with `Retry-After` without an error-class header.
 pub fn otlp_ingest_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
     use crate::error::DbError;
     match &e {
@@ -6056,7 +6057,13 @@ pub fn otlp_ingest_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
         DbError::PermissionDenied(_) => HttpResponse::error_json(403, &e.to_string()),
         DbError::PayloadTooLarge(_) => HttpResponse::error_json(413, &e.to_string()),
         DbError::ResourceExhausted(_) => {
-            HttpResponse::error_json(429, &e.to_string()).with_header("Retry-After", "1")
+            let resp =
+                HttpResponse::error_json(429, &e.to_string()).with_header("Retry-After", "1");
+            if e.is_fixed_limit() {
+                resp.with_header("X-TrajectDB-Error-Class", "limit_reached")
+            } else {
+                resp
+            }
         }
         DbError::Http(_) => {
             HttpResponse::error_json(502, &e.to_string()).with_header("Retry-After", "1")
@@ -9705,8 +9712,9 @@ fn execute_audited_http_query_with_filter(
 
 /// Map SQL execution errors to accurate HTTP status codes AND attach a machine-readable
 /// `X-TrajectDB-Error-Class` header so callers and Multi-Raft `ApplyLocalHttpWrite` can
-/// distinguish node-local I/O/storage/resource failures (`5xx`/`429`) and missing-object
-/// divergence (`not_found`) from deterministic client SQL/schema errors (`400`).
+/// distinguish node-local I/O/storage/resource failures (`5xx`/`429`), fixed capacity limits
+/// (`limit_reached`, HTTP `429`), and missing-object divergence (`not_found`) from deterministic
+/// client SQL/schema errors (`400`).
 pub(crate) fn query_error_response(e: &crate::error::DbError) -> HttpResponse {
     let (status, err_class) = db_error_http_class(e);
     let resp = HttpResponse::error_json(status, &e.to_string())
@@ -9740,6 +9748,7 @@ pub(crate) fn db_error_http_class(e: &crate::error::DbError) -> (u16, &'static s
         }
         DbError::QueryCancelled(_) => (499, "cancelled"),
         DbError::PayloadTooLarge(_) => (413, "payload_too_large"),
+        DbError::ResourceExhausted(_) if e.is_fixed_limit() => (429, "limit_reached"),
         DbError::ResourceExhausted(_) => (429, "resource_exhausted"),
         DbError::PermissionDenied(_) => (403, "permission_denied"),
         // During Raft apply, a `QueryExec` that reports this replica's own state (a pending view
@@ -11161,7 +11170,7 @@ fn clickhouse_http_error(
 /// raised after the rows became durable (MV feed, stateless sync) is retried on that replica,
 /// where the Raft step cursors skip the durable insert and feed each MV exactly once.
 /// - Node-local failures (I/O, storage, corruption, poisoned lock, upstream, timeout, resource
-///   exhaustion) use the ClickHouse 5xx mapping.
+///   exhaustion) and fixed capacity limits (`limit_reached`) use the ClickHouse 5xx mapping.
 /// - Permission failures keep the leg's unclassed legacy response, so the apply-time handling of
 ///   locked-KeyRing and read-only replica denials is unchanged.
 /// - Client errors keep the leg's `client_status` and `client_code`.
@@ -11177,7 +11186,7 @@ fn clickhouse_write_db_error(
     if cls == "permission_denied" {
         return clickhouse_http_error(client_status, client_code, &msg, query_id, format_name);
     }
-    if is_node_local_error_class(cls) {
+    if is_node_local_error_class(cls) || cls == "limit_reached" {
         let (status, code) = map_db_error_to_clickhouse_http(e);
         let resp = clickhouse_http_error(status, code, &msg, query_id, format_name);
         return with_unavailable_retry_after(resp, e)
@@ -11190,8 +11199,9 @@ fn clickhouse_write_db_error(
 /// `map_db_error_to_clickhouse_http` response for a failed write leg.
 /// - A 400 carries the variant's `X-TrajectDB-Error-Class`, so Multi-Raft apply never scans a
 ///   client error body that echoes caller text.
-/// - A 5xx carries a class only for node-local variants. A 5xx for any other variant (for
-///   example a `Json` error) stays unclassed, so apply still halts on it.
+/// - A 5xx carries a class only for node-local variants and fixed capacity limits
+///   (`limit_reached`). A 5xx for any other variant (for example a `Json` error) stays unclassed,
+///   so apply still halts on it.
 /// - Permission failures and other statuses keep their unclassed legacy shape.
 fn clickhouse_mapped_db_error(
     e: &crate::error::DbError,
@@ -11203,7 +11213,7 @@ fn clickhouse_mapped_db_error(
     let resp = with_unavailable_retry_after(resp, e);
     let cls = db_error_http_class(e).1;
     let classed = if status >= 500 {
-        is_node_local_error_class(cls)
+        is_node_local_error_class(cls) || cls == "limit_reached"
     } else {
         status == 400 && cls != "permission_denied"
     };
@@ -21084,7 +21094,9 @@ fn is_node_local_query_exec_message(msg: &str) -> bool {
 /// would halt every follower on a user error. A `QueryExec` is tagged `node_local` only when its
 /// message is exactly a node-local one ([`is_node_local_query_exec_message`]): a message that
 /// merely contains such a phrase, for example by quoting a user identifier, fails the same way on
-/// every replica.
+/// every replica. Fixed branch and continuous-alert capacity limits are tagged `limit_reached`.
+/// Geo-residency `PermissionDenied` errors are tagged `geo_residency_violation` from
+/// `LEVEL_REFUSALS_SHARED` upward and keep `permission_denied` at lower apply levels.
 fn migration_error_class(e: &crate::error::DbError) -> &'static str {
     use crate::error::DbError;
     match e {
@@ -21105,7 +21117,16 @@ fn migration_error_class(e: &crate::error::DbError) -> &'static str {
         DbError::Timeout(_) => "timeout",
         DbError::QueryCancelled(_) => "node_local",
         DbError::PayloadTooLarge(_) => "payload_too_large",
+        DbError::ResourceExhausted(_) if e.is_fixed_limit() => "limit_reached",
         DbError::ResourceExhausted(_) => "resource_exhausted",
+        DbError::PermissionDenied(msg)
+            if msg.starts_with("geo_residency_violation: ")
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+                ) =>
+        {
+            "geo_residency_violation"
+        }
         DbError::PermissionDenied(_) => "permission_denied",
         DbError::Conflict(_) => "conflict",
     }
@@ -21174,6 +21195,18 @@ fn is_deterministic_migration_analyze_permission_refusal(
     is_deterministic_rbac_or_rls && !is_local_state
 }
 
+/// Returns `true` when `e` is a `DbError::PermissionDenied` caused by a missing node-local
+/// encryption key or an unconfigured master KMS KeyRing. Inspects `e` directly rather than any
+/// formatted rollback reply that echoes caller SQL or migration version text.
+fn is_missing_encryption_key_permission_denied(e: &crate::error::DbError) -> bool {
+    matches!(
+        e,
+        crate::error::DbError::PermissionDenied(msg)
+            if msg.contains("requires encryption key")
+                || msg.contains("requires a configured master KMS KeyRing")
+    )
+}
+
 pub(crate) fn migration_stmt_error_class(
     stmt_err: &crate::error::DbError,
     is_analyze_table_stmt: bool,
@@ -21189,9 +21222,12 @@ pub(crate) fn migration_stmt_error_class(
 /// `stmt_err`. `inverse_local_class` is the class of the first inverse (an automatic `DROP` or a
 /// `down` statement) that failed on this replica for a reason other than `deterministic_client`,
 /// if any. A statement error tagged `deterministic_client`, at any HTTP status, lets Multi-Raft
-/// apply advance, which is only correct when this replica also ran every inverse it owed. When an
-/// inverse failed for a local reason the reply carries that class instead
-/// ([`migration_inverse_failure_class`]), so apply halts rather than recording a different state.
+/// apply advance, which is only correct when this replica also ran every inverse it owed.
+/// `limit_reached` keeps `limit_reached` when every inverse succeeded and reports the inverse's
+/// halting class otherwise, and `geo_residency_violation` follows the same inverse-override rule
+/// as `permission_denied`. When an inverse failed for a local reason the reply carries that class
+/// instead ([`migration_inverse_failure_class`]), so apply halts rather than recording a different
+/// state.
 fn migration_failure_reply_class(
     stmt_err: &crate::error::DbError,
     is_analyze_table_stmt: bool,
@@ -21200,7 +21236,11 @@ fn migration_failure_reply_class(
     let class = migration_stmt_error_class(stmt_err, is_analyze_table_stmt);
     match class {
         "deterministic_client" => migration_inverse_failure_class(inverse_local_class),
-        "permission_denied" | "conflict" | "payload_too_large"
+        "limit_reached" => match inverse_local_class {
+            None => "limit_reached",
+            Some(_) => migration_inverse_failure_class(inverse_local_class),
+        },
+        "permission_denied" | "geo_residency_violation" | "conflict" | "payload_too_large"
             if inverse_local_class.is_some() =>
         {
             migration_inverse_failure_class(inverse_local_class)
@@ -21213,12 +21253,19 @@ fn migration_failure_reply_class(
 /// tagged `deterministic_client`, or a transaction left open) once this replica ran its inverses.
 /// `deterministic_client` when every inverse succeeded or failed deterministically; otherwise the
 /// class of the first inverse that failed for a local reason, so Multi-Raft apply halts. Classes
-/// that the apply classifier does not halt on below HTTP 500 (`permission_denied`, `conflict`,
-/// `payload_too_large`) are reported as `node_local`.
+/// that the apply classifier does not halt on when recorded (`permission_denied`,
+/// `geo_residency_violation`, `conflict`, `payload_too_large`, `limit_reached`) are reported as
+/// `node_local`.
 fn migration_inverse_failure_class(inverse_local_class: Option<&'static str>) -> &'static str {
     match inverse_local_class {
         None => "deterministic_client",
-        Some("permission_denied" | "conflict" | "payload_too_large") => "node_local",
+        Some(
+            "permission_denied"
+            | "geo_residency_violation"
+            | "conflict"
+            | "payload_too_large"
+            | "limit_reached",
+        ) => "node_local",
         Some(other) => other,
     }
 }
@@ -22156,12 +22203,14 @@ fn handle_admin_rollback_migration(
                     JsonValue::Int(rolled_back_stmts as i64),
                 );
                 resp_map.insert("error".into(), JsonValue::String(err_msg.clone()));
+                let rollback_err_class = if is_missing_encryption_key_permission_denied(&e) {
+                    "node_local"
+                } else {
+                    migration_stmt_error_class(&e, rb_is_analyze)
+                };
                 let candidate_resp =
                     HttpResponse::json(500, JsonValue::Object(resp_map).to_canonical_string())
-                        .with_header(
-                            "X-TrajectDB-Error-Class",
-                            migration_stmt_error_class(&e, rb_is_analyze),
-                        );
+                        .with_header("X-TrajectDB-Error-Class", rollback_err_class);
                 let recorded_decision =
                     crate::cluster::multi_raft::migration_reply_would_be_recorded(
                         req,
@@ -22587,6 +22636,7 @@ fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
         );
         return HttpResponse::json(409, JsonValue::Object(m).to_canonical_string());
     }
+    let is_fixed_limit = e.is_fixed_limit();
     let is_geo_violation = matches!(
         &e,
         crate::error::DbError::PermissionDenied(m) if m.starts_with("geo_residency_violation:")
@@ -22600,7 +22650,12 @@ fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
         other => other.http_status(),
     };
     let mut resp = HttpResponse::error_json(status, &e.to_string());
-    if is_geo_violation
+    if is_fixed_limit {
+        resp.extra_headers.push((
+            "X-TrajectDB-Error-Class".into(),
+            "limit_reached".into(),
+        ));
+    } else if is_geo_violation
         && crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
         )
@@ -37555,8 +37610,10 @@ mod edge_sync_tests {
             ("resource_exhausted", "resource_exhausted"),
             ("node_local", "node_local"),
             ("permission_denied", "node_local"),
+            ("geo_residency_violation", "node_local"),
             ("conflict", "node_local"),
             ("payload_too_large", "node_local"),
+            ("limit_reached", "node_local"),
         ] {
             assert_eq!(
                 migration_inverse_failure_class(Some(local)),
@@ -37591,17 +37648,83 @@ mod edge_sync_tests {
             migration_failure_reply_class(&missing, false, Some("lock_poisoned")),
             "lock_poisoned"
         );
-        for cls in ["permission_denied", "conflict", "payload_too_large"] {
+        for cls in [
+            "permission_denied",
+            "geo_residency_violation",
+            "conflict",
+            "payload_too_large",
+            "limit_reached",
+        ] {
             assert_eq!(
                 migration_failure_reply_class(&parse, false, Some(cls)),
                 "node_local",
                 "inverse class '{cls}' must map to a class that halts below HTTP 500"
             );
         }
-        // A 403/409/413 statement refusal whose inverse failed locally also reports the inverse's
-        // halting class so Multi-Raft does not advance with unrolled objects left behind.
+        // Fixed-limit refusals keep `limit_reached` when every inverse succeeded, and report the
+        // inverse's halting class when any inverse failed locally.
+        let fixed_limit = DbError::ResourceExhausted(
+            "per-tenant branch quota reached for tenant 'default' (MAX_BRANCHES_PER_TENANT = 128); drop unused branches first".into(),
+        );
+        assert_eq!(
+            migration_failure_reply_class(&fixed_limit, false, None),
+            "limit_reached"
+        );
+        assert_eq!(
+            migration_failure_reply_class(&fixed_limit, false, Some("storage_io")),
+            "storage_io"
+        );
+        assert_eq!(
+            migration_failure_reply_class(&fixed_limit, false, Some("permission_denied")),
+            "node_local"
+        );
+        assert_eq!(
+            migration_failure_reply_class(&fixed_limit, false, Some("geo_residency_violation")),
+            "node_local"
+        );
+        // A 403/409/413 (and level-3+ geo_residency_violation) statement refusal whose inverse
+        // failed locally also reports the inverse's halting class so Multi-Raft does not advance
+        // with unrolled objects left behind. Below LEVEL_REFUSALS_SHARED (level 2), geo-residency
+        // migration errors keep `permission_denied` so upgraded followers match v1.13.2.
+        let geo_err = DbError::PermissionDenied(
+            "geo_residency_violation: empty tenant_id denied write to region 'us-east-1'".into(),
+        );
+        {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+            );
+            assert_eq!(migration_error_class(&geo_err), "permission_denied");
+            assert_eq!(
+                migration_failure_reply_class(&geo_err, false, None),
+                "permission_denied"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&geo_err, false, Some("storage_io")),
+                "storage_io"
+            );
+            assert_eq!(
+                migration_failure_reply_class(&geo_err, false, Some("permission_denied")),
+                "node_local"
+            );
+        }
+        {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+            );
+            assert_eq!(migration_error_class(&geo_err), "geo_residency_violation");
+            assert_eq!(
+                migration_failure_reply_class(&geo_err, false, None),
+                "geo_residency_violation"
+            );
+        }
+        assert_eq!(migration_error_class(&geo_err), "geo_residency_violation");
+        assert_eq!(
+            migration_failure_reply_class(&geo_err, false, None),
+            "geo_residency_violation"
+        );
         for stmt_err in [
             DbError::PermissionDenied("denied".into()),
+            geo_err,
             DbError::Conflict("conflict".into()),
             DbError::PayloadTooLarge("too large".into()),
         ] {
@@ -37613,7 +37736,50 @@ mod edge_sync_tests {
                 migration_failure_reply_class(&stmt_err, false, Some("permission_denied")),
                 "node_local"
             );
+            assert_eq!(
+                migration_failure_reply_class(&stmt_err, false, Some("geo_residency_violation")),
+                "node_local"
+            );
         }
+        // Verify HTTP class header attachment on fixed-limit vs transient ResourceExhausted.
+        let transient_re = DbError::ResourceExhausted("memory".into());
+        assert_eq!(db_error_http_class(&fixed_limit), (429, "limit_reached"));
+        assert_eq!(db_error_http_class(&transient_re), (429, "resource_exhausted"));
+        let ch_lim = clickhouse_mapped_db_error(&fixed_limit, "q_lim", "TabSeparated");
+        assert_eq!(ch_lim.status, 500);
+        assert_eq!(unavailable_header(&ch_lim, "X-TrajectDB-Error-Class"), Some("limit_reached"));
+        assert!(String::from_utf8_lossy(&ch_lim.body).contains("Code: 241."));
+        let ch_write_lim = clickhouse_write_db_error(
+            &fixed_limit,
+            400,
+            crate::server::clickhouse_tcp::CH_ERR_BAD_ARGUMENTS,
+            "q_lim_w",
+            "TabSeparated",
+        );
+        assert_eq!(ch_write_lim.status, 500);
+        assert_eq!(
+            unavailable_header(&ch_write_lim, "X-TrajectDB-Error-Class"),
+            Some("limit_reached")
+        );
+        assert!(String::from_utf8_lossy(&ch_write_lim.body).contains("Code: 241."));
+        let rest_lim = db_err_to_http_resp(DbError::ResourceExhausted(
+            "branch limit reached (MAX_BRANCHES = 4096); drop unused branches first".into(),
+        ));
+        assert_eq!(rest_lim.status, 429);
+        assert_eq!(unavailable_header(&rest_lim, "X-TrajectDB-Error-Class"), Some("limit_reached"));
+        let rest_trans = db_err_to_http_resp(DbError::ResourceExhausted("memory".into()));
+        assert_eq!(rest_trans.status, 429);
+        assert_eq!(unavailable_header(&rest_trans, "X-TrajectDB-Error-Class"), None);
+        let otlp_lim = otlp_ingest_err_to_http_resp(DbError::ResourceExhausted(
+            "branch 'b1' overlay spans (100001) exceed MAX_OVERLAY_SPANS_PER_BRANCH (100000)".into(),
+        ));
+        assert_eq!(otlp_lim.status, 429);
+        assert_eq!(unavailable_header(&otlp_lim, "Retry-After"), Some("1"));
+        assert_eq!(unavailable_header(&otlp_lim, "X-TrajectDB-Error-Class"), Some("limit_reached"));
+        let otlp_trans = otlp_ingest_err_to_http_resp(DbError::ResourceExhausted("memory".into()));
+        assert_eq!(otlp_trans.status, 429);
+        assert_eq!(unavailable_header(&otlp_trans, "Retry-After"), Some("1"));
+        assert_eq!(unavailable_header(&otlp_trans, "X-TrajectDB-Error-Class"), None);
         let io = DbError::Storage("disk".into());
         assert_eq!(
             migration_failure_reply_class(&io, false, Some("timeout")),
@@ -37697,6 +37863,130 @@ mod edge_sync_tests {
                 "below level 3, cross-tenant external ANALYZE refusal must remain permission_denied"
             );
         }
+    }
+
+    /// In the migration rollback handler, a `PermissionDenied` caused by a missing encryption key
+    /// or unconfigured master KMS KeyRing must be tagged `node_local` by inspecting the `DbError`
+    /// itself (never the formatted reply that echoes caller SQL or migration version).
+    #[test]
+    fn test_migration_rollback_missing_key_class_is_node_local() {
+        use crate::crypto::aead::KeyRing;
+        use crate::error::DbError;
+        use std::collections::HashSet;
+
+        let class_of = |resp: &HttpResponse| {
+            resp.extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-TrajectDB-Error-Class"))
+                .map(|(_, v)| v.clone())
+        };
+
+        // 1. Missing master KMS KeyRing on rollback -> 500 tagged `node_local`.
+        let dir1 = std::env::temp_dir().join(format!(
+            "trajectdb_rb_missing_kms_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir1);
+        let db1 = TrajectDb::open(DbConfig::new(&dir1)).unwrap();
+        assert!(!db1.has_key_ring());
+        let resp_kms = handle_request(
+            &db1,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"version":"v_rb_kms","inverse_sqls":["CREATE TABLE enc_m (id Int64, secret String ENCRYPTED) ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#
+                    .to_vec(),
+            },
+        );
+        assert_eq!(resp_kms.status, 500);
+        assert_eq!(
+            class_of(&resp_kms).as_deref(),
+            Some("node_local"),
+            "missing master KMS KeyRing on rollback must be tagged node_local; body={}",
+            String::from_utf8_lossy(&resp_kms.body)
+        );
+        // `migration_error_class` itself keeps `permission_denied` so `/migrations/record` stays unchanged.
+        assert_eq!(
+            migration_error_class(&DbError::PermissionDenied(
+                "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts".into(),
+            )),
+            "permission_denied"
+        );
+        assert_eq!(
+            migration_error_class(&DbError::PermissionDenied(
+                "column 'secret' requires encryption key 'k_missing', which is not found or cryptographically shredded".into(),
+            )),
+            "permission_denied"
+        );
+
+        // 2. Missing named encryption key on rollback -> 500 tagged `node_local`.
+        let dir2 = std::env::temp_dir().join(format!(
+            "trajectdb_rb_missing_named_key_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let mut cfg2 = DbConfig::new(&dir2);
+        cfg2.key_ring = Some(KeyRing::new(1, [0x71u8; 32]));
+        let db2 = TrajectDb::open(cfg2).unwrap();
+        let resp_named = handle_request(
+            &db2,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"version":"v_rb_named","inverse_sqls":["CREATE TABLE enc_n (id Int64, secret String ENCRYPTED WITH KEY 'k_missing') ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#
+                    .to_vec(),
+            },
+        );
+        assert_eq!(resp_named.status, 500);
+        assert_eq!(
+            class_of(&resp_named).as_deref(),
+            Some("node_local"),
+            "missing named encryption key on rollback must be tagged node_local; body={}",
+            String::from_utf8_lossy(&resp_named.body)
+        );
+
+        // 3. Key phrases echoed ONLY in caller SQL or version must NOT turn a normal RBAC
+        // `PermissionDenied` into `node_local` (must inspect `DbError` directly, not the reply).
+        db1.create_role(crate::security::RoleDef {
+            role_name: "admin_no_spans".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["t_allowed".into()]),
+            api_key: Some("key_rb_no_spans".into()),
+            created_ns: 1,
+        })
+        .unwrap();
+        let mut hdrs = HashMap::new();
+        hdrs.insert("x-api-key".into(), "key_rb_no_spans".into());
+        hdrs.insert("content-type".into(), "application/json".into());
+        let resp_echoed = handle_request(
+            &db1,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: hdrs,
+                body: br#"{"version":"v_requires encryption key_requires a configured master KMS KeyRing","inverse_sqls":["DROP ROLLUP VIEW rv /* requires encryption key requires a configured master KMS KeyRing */"]}"#
+                    .to_vec(),
+            },
+        );
+        assert_eq!(resp_echoed.status, 500);
+        assert_eq!(
+            class_of(&resp_echoed).as_deref(),
+            Some("permission_denied"),
+            "echoed SQL/version phrases must not misclassify RBAC PermissionDenied as node_local; body={}",
+            String::from_utf8_lossy(&resp_echoed.body)
+        );
+
+        drop(db1);
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     /// A migration whose statement raises a query execution error answers 500 tagged
