@@ -22070,6 +22070,36 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                         ))
                     }
                 };
+                let shuffle_now_ns = crate::model::ids::now_unix_nanos() as i64;
+                for p in &mut sel.projections {
+                    if let crate::query::ast::SelectItem::Expr { expr, alias } = p
+                        && !expr_contains_any_agg(expr)
+                        && expr_is_foldable_clock(expr)
+                        && !matches!(
+                            expr,
+                            crate::query::ast::Expr::Function { name, .. }
+                                if name.eq_ignore_ascii_case("TOTYPENAME")
+                        )
+                    {
+                        if alias.is_none() {
+                            *alias = Some(crate::query::executor::default_expr_name(expr));
+                        }
+                        let taken = std::mem::replace(
+                            expr,
+                            crate::query::ast::Expr::Literal(crate::query::ast::Literal::Null),
+                        );
+                        *expr = crate::query::executor::fold_query_clock_consts(taken, shuffle_now_ns);
+                    }
+                }
+                for ge in &mut sel.group_by_exprs {
+                    if expr_is_foldable_clock(ge) {
+                        let taken = std::mem::replace(
+                            ge,
+                            crate::query::ast::Expr::Literal(crate::query::ast::Literal::Null),
+                        );
+                        *ge = crate::query::executor::fold_query_clock_consts(taken, shuffle_now_ns);
+                    }
+                }
                 let qr = if can_shuffle_join {
                     {
                         // Use the physical name as the merge key as well as the scan
@@ -22248,6 +22278,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             sql_dialect,
             allow_mv_state,
             allow_internal_mv_state_merge,
+            crate::model::ids::now_unix_nanos() as i64,
         )
     } else {
         None
@@ -22490,38 +22521,65 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             .iter()
             .any(|p| matches!(p, crate::query::ast::SelectItem::Wildcard))
     {
+        let has_agg = sel.projections.iter().any(|p| match p {
+            crate::query::ast::SelectItem::Expr { expr, .. } => expr_contains_any_agg(expr),
+            _ => false,
+        });
+        let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
+        let agg_output_names = if has_agg && has_group_by {
+            select_agg_output_names(sel)
+        } else {
+            Vec::new()
+        };
         let mut all_simple_or_non_agg = true;
         let col_kinds: Vec<DremelAggKind> = sel
             .projections
             .iter()
-            .map(|proj| match proj {
+            .enumerate()
+            .map(|(proj_idx, proj)| match proj {
                 crate::query::ast::SelectItem::Expr {
                     expr: crate::query::ast::Expr::Function { name, args },
                     ..
-                } if !args.iter().any(expr_contains_any_agg) => match name.as_str() {
-                    "COUNT" | "COUNT_IF" | "COUNTIF" => DremelAggKind::Count,
-                    "SUM" | "SUM_IF" | "SUMIF" => DremelAggKind::Sum,
-                    "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" => DremelAggKind::Min,
-                    "MAX" | "MAXIF" | "MAX_IF" | "MAXORNULL" => DremelAggKind::Max,
-                    "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => DremelAggKind::AnyVal,
-                    "ANYLAST" | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF" => {
-                        DremelAggKind::AnyLastVal
+                } if !args.iter().any(expr_contains_any_agg)
+                    && matches!(
+                        name.as_str(),
+                        "COUNT" | "COUNT_IF" | "COUNTIF" | "SUM" | "SUM_IF" | "SUMIF" | "MIN"
+                            | "MINIF" | "MIN_IF" | "MINORNULL" | "MAX" | "MAXIF" | "MAX_IF"
+                            | "MAXORNULL" | "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLAST"
+                            | "ANY_LAST" | "ANYLASTIF" | "ANY_LAST_IF"
+                    ) =>
+                {
+                    match name.as_str() {
+                        "COUNT" | "COUNT_IF" | "COUNTIF" => DremelAggKind::Count,
+                        "SUM" | "SUM_IF" | "SUMIF" => DremelAggKind::Sum,
+                        "MIN" | "MINIF" | "MIN_IF" | "MINORNULL" => DremelAggKind::Min,
+                        "MAX" | "MAXIF" | "MAX_IF" | "MAXORNULL" => DremelAggKind::Max,
+                        "ANY" | "ANYHEAVY" | "ANYIF" | "ANY_IF" => DremelAggKind::AnyVal,
+                        _ => DremelAggKind::AnyLastVal,
                     }
-                    _ => {
-                        if expr_contains_any_agg(&crate::query::ast::Expr::Function {
-                            name: name.clone(),
-                            args: args.clone(),
-                        }) {
-                            all_simple_or_non_agg = false;
-                        }
-                        DremelAggKind::GroupKey
-                    }
-                },
-                crate::query::ast::SelectItem::Expr { expr, .. } => {
+                }
+                crate::query::ast::SelectItem::Expr { expr, alias } => {
                     if expr_contains_any_agg(expr) {
                         all_simple_or_non_agg = false;
+                        DremelAggKind::GroupKey
+                    } else if has_agg
+                        && crate::query::executor::expr_contains_volatile_function(expr)
+                    {
+                        let is_key = has_group_by
+                            && is_projection_group_by_key(sel, proj_idx, expr, alias.as_deref());
+                        let no_col = !expr_reads_any_column(expr);
+                        if (no_col && (!is_key || expr_is_foldable_clock(expr)))
+                            || (has_group_by
+                                && !is_key
+                                && !expr_reads_any_unqualified_name(expr, &agg_output_names))
+                        {
+                            DremelAggKind::AnyVal
+                        } else {
+                            DremelAggKind::GroupKey
+                        }
+                    } else {
+                        DremelAggKind::GroupKey
                     }
-                    DremelAggKind::GroupKey
                 }
                 _ => {
                     all_simple_or_non_agg = false;
@@ -22529,9 +22587,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 }
             })
             .collect();
-        let has_agg = col_kinds.iter().any(|k| !matches!(k, DremelAggKind::GroupKey));
-        let is_grouped_or_scalar = !sel.group_by.is_empty()
-            || !sel.group_by_exprs.is_empty()
+        let is_grouped_or_scalar = has_group_by
             || col_kinds.iter().all(|k| !matches!(k, DremelAggKind::GroupKey));
         if all_simple_or_non_agg && has_agg && is_grouped_or_scalar {
             Some(col_kinds)
@@ -22976,7 +23032,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         })
     {
         if parsed_select.as_ref().is_some_and(|sel| {
-            build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, false)
+            build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, false, crate::model::ids::now_unix_nanos() as i64)
                 .is_some()
         }) {
             drop(_read_guard);
@@ -23422,6 +23478,14 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         }
         rows_acc
     };
+
+    // Copy the first merged row's value across all rows for pure clock projections
+    // (no column reads) so every row shows one clock before DISTINCT and ORDER BY.
+    if (simple_agg_col_kinds.is_some() || dremel_plan.is_some())
+        && let Some(ref sel) = parsed_select
+    {
+        unify_pure_clock_columns(&mut merged_rows, sel);
+    }
 
     // Cross-shard `SELECT DISTINCT`: union & deduplicate rows across all shards BEFORE global ORDER BY + LIMIT/OFFSET!
     if shards.len() > 1
@@ -33614,6 +33678,216 @@ fn projection_output_name(p: &crate::query::ast::SelectItem) -> Option<String> {
     }
 }
 
+
+fn select_agg_output_names(sel: &crate::query::ast::SelectStmt) -> Vec<String> {
+    sel.projections
+        .iter()
+        .filter_map(|p| match p {
+            crate::query::ast::SelectItem::Expr { expr, .. } if expr_contains_any_agg(expr) => {
+                projection_output_name(p).map(|n| n.to_ascii_lowercase())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_projection_group_by_key(
+    sel: &crate::query::ast::SelectStmt,
+    proj_idx: usize,
+    expr: &crate::query::ast::Expr,
+    alias: Option<&str>,
+) -> bool {
+    use crate::query::ast::Expr;
+    let proj_ck = canonical_expr_key(expr);
+    let matches_ge = |ge: &Expr| match ge {
+        Expr::Ordinal(ord) if *ord >= 1 => *ord == proj_idx + 1,
+        Expr::Column(name) => {
+            alias.is_some_and(|a| a.eq_ignore_ascii_case(name))
+                || matches!(expr, Expr::Column(c) if c.eq_ignore_ascii_case(name))
+                || proj_ck.as_deref().is_some_and(|ck| ck == name.to_ascii_lowercase())
+        }
+        other => canonical_expr_key(other).is_some_and(|ock| proj_ck.as_deref() == Some(ock.as_str())),
+    };
+    if !sel.group_by_exprs.is_empty() {
+        sel.group_by_exprs.iter().any(matches_ge)
+    } else {
+        sel.group_by.iter().any(|g| matches_ge(&Expr::Column(g.clone())))
+    }
+}
+
+fn expr_any_unbound_col(
+    e: &crate::query::ast::Expr,
+    bound: &[&str],
+    opaque_true: bool,
+    pred: &impl Fn(&str) -> bool,
+) -> bool {
+    use crate::query::ast::Expr;
+    let hit = |c: &str| !bound.iter().any(|p| p.eq_ignore_ascii_case(c)) && pred(c);
+    match e {
+        Expr::Literal(_) | Expr::Ordinal(_) => false,
+        Expr::Column(c) => hit(c),
+        Expr::JsonExtract { column, source_column, .. } => {
+            hit(column) || source_column.written_column(column).is_some_and(|w| hit(&w))
+        }
+        Expr::Lambda { params, body } => {
+            let next: Vec<&str> = bound.iter().copied().chain(params.iter().map(String::as_str)).collect();
+            expr_any_unbound_col(body, &next, opaque_true, pred)
+        }
+        Expr::Function { name, args } => {
+            let skip_unit = opaque_true
+                && matches!(name.to_ascii_uppercase().as_str(), "DATEADD" | "DATE_ADD" | "DATEDIFF" | "DATE_DIFF")
+                && matches!(args.first(), Some(Expr::Column(_)));
+            args.iter().skip(usize::from(skip_unit)).any(|a| expr_any_unbound_col(a, bound, opaque_true, pred))
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_any_unbound_col(left, bound, opaque_true, pred)
+                || expr_any_unbound_col(right, bound, opaque_true, pred)
+        }
+        Expr::UnaryNeg(x) | Expr::Not(x) | Expr::CountDistinct(x) | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. } | Expr::InList { expr: x, .. } | Expr::NotInList { expr: x, .. } => {
+            expr_any_unbound_col(x, bound, opaque_true, pred)
+        }
+        Expr::Between { expr, low, high, .. } => {
+            expr_any_unbound_col(expr, bound, opaque_true, pred)
+                || expr_any_unbound_col(low, bound, opaque_true, pred)
+                || expr_any_unbound_col(high, bound, opaque_true, pred)
+        }
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_some_and(|o| expr_any_unbound_col(o, bound, opaque_true, pred))
+                || branches.iter().any(|(c, v)| {
+                    expr_any_unbound_col(c, bound, opaque_true, pred)
+                        || expr_any_unbound_col(v, bound, opaque_true, pred)
+                })
+                || else_expr.as_deref().is_some_and(|el| expr_any_unbound_col(el, bound, opaque_true, pred))
+        }
+        Expr::InSubquery { expr, .. } | Expr::NotInSubquery { expr, .. } => {
+            opaque_true || expr_any_unbound_col(expr, bound, opaque_true, pred)
+        }
+        _ => opaque_true,
+    }
+}
+
+fn expr_reads_any_column(e: &crate::query::ast::Expr) -> bool {
+    expr_any_unbound_col(e, &[], true, &|_| true)
+}
+
+fn expr_reads_any_unqualified_name(e: &crate::query::ast::Expr, names_lower: &[String]) -> bool {
+    !names_lower.is_empty()
+        && expr_any_unbound_col(e, &[], false, &|c| {
+            !c.contains('.') && names_lower.iter().any(|n| n.eq_ignore_ascii_case(c))
+        })
+}
+
+fn expr_is_foldable_clock(e: &crate::query::ast::Expr) -> bool {
+    crate::query::executor::expr_contains_volatile_function(e)
+        && !crate::query::executor::expr_contains_volatile_function(
+            &crate::query::executor::fold_query_clock_consts(e.clone(), 0),
+        )
+}
+
+fn expr_contains_non_clock_volatile(e: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::Expr;
+    match e {
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            let non_clock = crate::query::executor::is_volatile_function_name(up.as_str())
+                && !matches!(
+                    up.as_str(),
+                    "NOW" | "NOW64" | "CURRENT_TIMESTAMP" | "CURRENT_DATE" | "TODAY" | "YESTERDAY"
+                );
+            non_clock || args.iter().any(expr_contains_non_clock_volatile)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_contains_non_clock_volatile(left) || expr_contains_non_clock_volatile(right)
+        }
+        Expr::UnaryNeg(x) | Expr::Not(x) | Expr::CountDistinct(x) | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. } | Expr::InList { expr: x, .. }
+        | Expr::NotInList { expr: x, .. } | Expr::Lambda { body: x, .. } => {
+            expr_contains_non_clock_volatile(x)
+        }
+        Expr::Between { expr, low, high, .. } => {
+            expr_contains_non_clock_volatile(expr)
+                || expr_contains_non_clock_volatile(low)
+                || expr_contains_non_clock_volatile(high)
+        }
+        Expr::Case { operand, branches, else_expr } => {
+            operand.as_deref().is_some_and(expr_contains_non_clock_volatile)
+                || branches.iter().any(|(c, v)| {
+                    expr_contains_non_clock_volatile(c) || expr_contains_non_clock_volatile(v)
+                })
+                || else_expr.as_deref().is_some_and(expr_contains_non_clock_volatile)
+        }
+        _ => false,
+    }
+}
+
+fn expr_is_pure_clock_without_column(e: &crate::query::ast::Expr) -> bool {
+    crate::query::executor::expr_contains_volatile_function(e)
+        && !expr_reads_any_column(e)
+        && !expr_contains_non_clock_volatile(e)
+}
+
+fn unify_pure_clock_columns(rows: &mut [Vec<JsonValue>], sel: &crate::query::ast::SelectStmt) {
+    if rows.len() <= 1 {
+        return;
+    }
+    for (ci, proj) in sel.projections.iter().enumerate() {
+        if let crate::query::ast::SelectItem::Expr { expr, .. } = proj
+            && !expr_contains_any_agg(expr)
+            && expr_is_pure_clock_without_column(expr)
+            && let Some(first_val) = rows[0].get(ci).cloned()
+        {
+            for row in &mut rows[1..] {
+                if let Some(cell) = row.get_mut(ci) {
+                    *cell = first_val.clone();
+                }
+            }
+        }
+    }
+}
+
+fn is_builtin_ns_table_ref(table: &crate::query::ast::TableRef, raw_name: Option<&str>) -> bool {
+    matches!(
+        table,
+        crate::query::ast::TableRef::Spans
+            | crate::query::ast::TableRef::Scores
+            | crate::query::ast::TableRef::Traces
+    ) && raw_name.is_none_or(|raw| {
+        let (db, bare) = crate::query::namespace::split_name(raw, "default");
+        db.eq_ignore_ascii_case("default")
+            && matches!(bare.to_ascii_lowercase().as_str(), "spans" | "scores" | "traces")
+    })
+}
+
+fn eval_plan_clock_fn(
+    name: &str,
+    args: &[crate::query::ast::Expr],
+    query_now_ns: i64,
+) -> Option<JsonValue> {
+    const DAY_NS: i64 = 86_400_000_000_000;
+    match name.to_ascii_uppercase().as_str() {
+        "NOW" | "CURRENT_TIMESTAMP" if args.is_empty() => Some(JsonValue::Int(query_now_ns)),
+        "TODAY" if args.is_empty() => Some(JsonValue::Int(query_now_ns.div_euclid(DAY_NS) * DAY_NS)),
+        "YESTERDAY" if args.is_empty() => {
+            Some(JsonValue::Int((query_now_ns.div_euclid(DAY_NS) - 1) * DAY_NS))
+        }
+        "NOW64" if args.len() <= 1 => {
+            let prec = match args.first() {
+                None => Some(9u32),
+                Some(crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(p)))
+                    if (0..=9).contains(p) =>
+                {
+                    Some(*p as u32)
+                }
+                _ => None,
+            }?;
+            let step = 10i64.pow(9 - prec);
+            Some(JsonValue::Int(query_now_ns.div_euclid(step) * step))
+        }
+        _ => None,
+    }
+}
+
 /// Returns `true` when `table` is sharded by `trace_id` (or `id == trace_id` for `traces`),
 /// so joins on `trace_id` between these tables are 100% shard-local without cross-shard shuffle!
 fn is_trace_partitioned_table(table: &crate::query::ast::TableRef, raw_name: Option<&str>) -> bool {
@@ -35853,6 +36127,8 @@ struct DremelPlan {
     allow_mv_state: bool,
     late_payload: Option<LatePayloadPass>,
     sql_dialect: crate::query::lexer::SqlDialect,
+    query_now_ns: i64,
+    clock_cmp_allowed: bool,
 }
 
 fn sql_ident_needs_quoting(seg: &str) -> bool {
@@ -38792,7 +39068,7 @@ fn build_dremel_plan_with_dialect_ex(
     sql_dialect: crate::query::lexer::SqlDialect,
     allow_mv_state: bool,
 ) -> Option<DremelPlan> {
-    build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, true)
+    build_dremel_plan_with_dialect_full(sql_text, sel, sql_dialect, allow_mv_state, true, crate::model::ids::now_unix_nanos() as i64)
 }
 
 fn build_dremel_plan_with_dialect_full(
@@ -38801,6 +39077,7 @@ fn build_dremel_plan_with_dialect_full(
     sql_dialect: crate::query::lexer::SqlDialect,
     allow_mv_state: bool,
     allow_internal_mv_state_merge: bool,
+    query_now_ns: i64,
 ) -> Option<DremelPlan> {
     use crate::query::ast::{Expr, SelectItem};
     let has_group_by = !sel.group_by.is_empty() || !sel.group_by_exprs.is_empty();
@@ -38869,6 +39146,7 @@ fn build_dremel_plan_with_dialect_full(
     let mut group_key_map: Vec<(String, usize)> = Vec::new();
     let mut projected_gb_sqls: Vec<String> = Vec::new();
     let mut deferred_payload_cols: Vec<(usize, String, bool)> = Vec::new();
+    let agg_output_names = select_agg_output_names(sel);
 
     for (proj_idx, proj) in sel.projections.iter().enumerate() {
         let SelectItem::Expr { expr, alias } = proj else {
@@ -38925,7 +39203,8 @@ fn build_dremel_plan_with_dialect_full(
                 expr: expr.clone(),
             });
         } else {
-            let expr_sql = format_expr_sql_with_dialect(expr, sql_dialect)?;
+            let folded = crate::query::executor::fold_query_clock_consts(expr.clone(), query_now_ns);
+            let expr_sql = format_expr_sql_with_dialect(&folded, sql_dialect)?;
             let map_idx = map_items.len();
             if let Some(al) = alias {
                 map_items.push(format!("{expr_sql} AS {}", format_sql_ident(al)));
@@ -38937,7 +39216,16 @@ fn build_dremel_plan_with_dialect_full(
                 group_key_map.push((ck, map_idx));
             }
             projected_gb_sqls.push(expr_sql.to_ascii_lowercase());
-            map_kinds.push(DremelAggKind::GroupKey);
+            let is_gb_key = has_group_by
+                && is_projection_group_by_key(sel, proj_idx, expr, alias.as_deref());
+            let is_volatile_any_val = crate::query::executor::expr_contains_volatile_function(expr)
+                && !is_gb_key
+                && !expr_reads_any_unqualified_name(expr, &agg_output_names);
+            map_kinds.push(if is_volatile_any_val {
+                DremelAggKind::AnyVal
+            } else {
+                DremelAggKind::GroupKey
+            });
             final_specs.push(FinalColSpec::Direct {
                 name: col_name,
                 map_idx,
@@ -38984,7 +39272,9 @@ fn build_dremel_plan_with_dialect_full(
             }
             other => other.clone(),
         };
-        let gb_sql = format_expr_sql_with_dialect(&resolved, sql_dialect)?;
+        let folded_gb =
+            crate::query::executor::fold_query_clock_consts(resolved.clone(), query_now_ns);
+        let gb_sql = format_expr_sql_with_dialect(&folded_gb, sql_dialect)?;
         let gb_low = gb_sql.to_ascii_lowercase();
         if !projected_gb_sqls.contains(&gb_low) {
             let seq = map_items.len();
@@ -38997,7 +39287,7 @@ fn build_dremel_plan_with_dialect_full(
         }
         // Parenthesize positive integer literal GROUP BY expressions so shards re-parse them as
         // constant literals rather than positional GROUP BY ordinals.
-        let gb_clause_sql = match &resolved {
+        let gb_clause_sql = match &folded_gb {
             Expr::Literal(crate::query::ast::Literal::Int(i)) if *i >= 1 => format!("({i})"),
             Expr::Literal(crate::query::ast::Literal::UInt(u)) if *u >= 1 => format!("({u})"),
             _ => gb_sql,
@@ -39056,6 +39346,12 @@ fn build_dremel_plan_with_dialect_full(
         allow_mv_state,
         late_payload,
         sql_dialect,
+        query_now_ns,
+        clock_cmp_allowed: is_builtin_ns_table_ref(&sel.from, sel.from_raw_name.as_deref())
+            && sel
+                .joins
+                .iter()
+                .all(|j| is_builtin_ns_table_ref(&j.table, j.table_raw_name.as_deref())),
     })
 }
 
@@ -41974,6 +42270,7 @@ fn materialize_inline_partition<'a>(
                         plan,
                         &mut active_specs,
                         0,
+                        true,
                     ));
                 }
                 out.push(vals);
@@ -42318,6 +42615,7 @@ fn finalize_dremel_groups(
                 plan,
                 &mut active_specs,
                 0,
+                true,
             ));
         }
         out_rows.push(vals);
@@ -42585,6 +42883,7 @@ fn eval_final_spec_guarded(
     plan: &DremelPlan,
     active_specs: &mut std::collections::HashSet<usize>,
     depth: usize,
+    allow_clock: bool,
 ) -> JsonValue {
     if depth > 64 {
         return JsonValue::Null;
@@ -43106,7 +43405,7 @@ fn eval_final_spec_guarded(
             JsonValue::Array(out)
         }
         FinalColSpec::PostExpr { expr, .. } => {
-            eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1)
+            eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock)
         }
         FinalColSpec::DeferredNull { .. } => JsonValue::Null,
     };
@@ -43556,6 +43855,7 @@ fn eval_having_val_guarded(
     plan: &DremelPlan,
     active_specs: &mut std::collections::HashSet<usize>,
     depth: usize,
+    allow_clock: bool,
 ) -> JsonValue {
     use crate::query::ast::{BinOp, Expr, Literal};
     use crate::query::executor::outside_attribute_range;
@@ -43579,7 +43879,9 @@ fn eval_having_val_guarded(
                 .enumerate()
                 .find(|(_, sp)| sp.name().eq_ignore_ascii_case(c))
             {
-                return eval_final_spec_guarded(Some(idx), sp, acc, plan, active_specs, depth + 1);
+                return eval_final_spec_guarded(
+                    Some(idx), sp, acc, plan, active_specs, depth + 1, allow_clock,
+                );
             }
             let low = c.to_ascii_lowercase();
             plan.group_key_map
@@ -43603,7 +43905,7 @@ fn eval_having_val_guarded(
                     .iter()
                     .find(|(k, _)| k == &key)
                     .map(|(_, sp)| {
-                        eval_final_spec_guarded(None, sp, acc, plan, active_specs, depth + 1)
+                        eval_final_spec_guarded(None, sp, acc, plan, active_specs, depth + 1, allow_clock)
                     })
             })
             .unwrap_or(JsonValue::Null),
@@ -43616,12 +43918,7 @@ fn eval_having_val_guarded(
                             .find(|(k, _)| k == &key)
                             .map(|(_, sp)| {
                                 eval_final_spec_guarded(
-                                    None,
-                                    sp,
-                                    acc,
-                                    plan,
-                                    active_specs,
-                                    depth + 1,
+                                    None, sp, acc, plan, active_specs, depth + 1, allow_clock,
                                 )
                             })
                     })
@@ -43634,6 +43931,11 @@ fn eval_having_val_guarded(
             {
                 return a.as_cell().clone();
             }
+            if allow_clock
+                && let Some(clock_val) = eval_plan_clock_fn(name, args, plan.query_now_ns)
+            {
+                return clock_val;
+            }
             if name.eq_ignore_ascii_case("TOTYPENAME")
                 && args.len() == 1
                 && let Some(ty) = crate::query::executor::static_merged_type_name(args.first())
@@ -43642,16 +43944,16 @@ fn eval_having_val_guarded(
             }
             // Short-circuit `IF(cond, then_val, else_val)` so untaken branch avoids div-by-zero
             if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
-                let cond = eval_having_val_guarded(&args[0], acc, plan, active_specs, depth + 1);
+                let cond = eval_having_val_guarded(&args[0], acc, plan, active_specs, depth + 1, allow_clock);
                 return if json_val_is_truthy(&cond) {
-                    eval_having_val_guarded(&args[1], acc, plan, active_specs, depth + 1)
+                    eval_having_val_guarded(&args[1], acc, plan, active_specs, depth + 1, allow_clock)
                 } else {
-                    eval_having_val_guarded(&args[2], acc, plan, active_specs, depth + 1)
+                    eval_having_val_guarded(&args[2], acc, plan, active_specs, depth + 1, allow_clock)
                 };
             }
             let eval_args: Vec<JsonValue> = args
                 .iter()
-                .map(|a| eval_having_val_guarded(a, acc, plan, active_specs, depth + 1))
+                .map(|a| eval_having_val_guarded(a, acc, plan, active_specs, depth + 1, allow_clock))
                 .collect();
             eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
         }
@@ -43661,11 +43963,11 @@ fn eval_having_val_guarded(
             else_expr,
         } => {
             if let Some(op) = operand {
-                let ov = eval_having_val_guarded(op, acc, plan, active_specs, depth + 1);
+                let cmp_clock = allow_clock && plan.clock_cmp_allowed;
+                let ov = eval_having_val_guarded(op, acc, plan, active_specs, depth + 1, cmp_clock);
                 if !matches!(ov, JsonValue::Null) {
                     for (when_expr, val) in branches {
-                        let wv =
-                            eval_having_val_guarded(when_expr, acc, plan, active_specs, depth + 1);
+                        let wv = eval_having_val_guarded(when_expr, acc, plan, active_specs, depth + 1, cmp_clock);
                         if !matches!(wv, JsonValue::Null)
                             && predicate_cmp(
                                 &ov,
@@ -43676,25 +43978,25 @@ fn eval_having_val_guarded(
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
-                            return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1);
+                            return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1, allow_clock);
                         }
                     }
                 }
             } else {
                 for (cond, val) in branches {
-                    let cv = eval_having_val_guarded(cond, acc, plan, active_specs, depth + 1);
+                    let cv = eval_having_val_guarded(cond, acc, plan, active_specs, depth + 1, allow_clock);
                     if json_val_is_truthy(&cv) {
-                        return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1);
+                        return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1, allow_clock);
                     }
                 }
             }
             match else_expr {
-                Some(el) => eval_having_val_guarded(el, acc, plan, active_specs, depth + 1),
+                Some(el) => eval_having_val_guarded(el, acc, plan, active_specs, depth + 1, allow_clock),
                 None => JsonValue::Null,
             }
         }
         Expr::Cast { expr, target_type } => {
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1);
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
             let alias_already_ns = matches!(
                 expr.as_ref(),
                 Expr::Column(c) if plan.final_specs.iter().any(|sp| {
@@ -43714,9 +44016,10 @@ fn eval_having_val_guarded(
             high,
             negated,
         } => {
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1);
-            let lo = eval_having_val_guarded(low, acc, plan, active_specs, depth + 1);
-            let hi = eval_having_val_guarded(high, acc, plan, active_specs, depth + 1);
+            let cmp_clock = allow_clock && plan.clock_cmp_allowed;
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, cmp_clock);
+            let lo = eval_having_val_guarded(low, acc, plan, active_specs, depth + 1, cmp_clock);
+            let hi = eval_having_val_guarded(high, acc, plan, active_specs, depth + 1, cmp_clock);
             if matches!(v, JsonValue::Null)
                 || matches!(lo, JsonValue::Null)
                 || matches!(hi, JsonValue::Null)
@@ -43750,14 +44053,16 @@ fn eval_having_val_guarded(
             JsonValue::Bool(if *negated { !inside } else { inside })
         }
         Expr::InList { expr, list } => {
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1);
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lit_expr = Expr::Literal(lit.clone());
-                let lv = eval_having_val_guarded(&lit_expr, acc, plan, active_specs, depth + 1);
+                let lv = eval_having_val_guarded(
+                    &lit_expr, acc, plan, active_specs, depth + 1, allow_clock,
+                );
                 !matches!(lv, JsonValue::Null)
                     && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
@@ -43765,36 +44070,32 @@ fn eval_having_val_guarded(
             JsonValue::Bool(found)
         }
         Expr::NotInList { expr, list } => {
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1);
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
             if matches!(v, JsonValue::Null) {
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lit_expr = Expr::Literal(lit.clone());
-                let lv = eval_having_val_guarded(&lit_expr, acc, plan, active_specs, depth + 1);
+                let lv = eval_having_val_guarded(
+                    &lit_expr, acc, plan, active_specs, depth + 1, allow_clock,
+                );
                 !matches!(lv, JsonValue::Null)
                     && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(!found)
         }
-        Expr::UnaryNeg(x) => match eval_having_val_guarded(x, acc, plan, active_specs, depth + 1) {
+        Expr::UnaryNeg(x) => match eval_having_val_guarded(x, acc, plan, active_specs, depth + 1, allow_clock) {
             // Int64 negation wraps (`-i64::MIN == i64::MIN`), as on a single node.
             JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
-        Expr::Not(x) => json_val_not(&eval_having_val_guarded(
-            x,
-            acc,
-            plan,
-            active_specs,
-            depth + 1,
-        )),
+        Expr::Not(x) => json_val_not(&eval_having_val_guarded(x, acc, plan, active_specs, depth + 1, allow_clock)),
         Expr::IsNull { expr, negated } => {
             let is_n = matches!(
-                eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1),
+                eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock),
                 JsonValue::Null
             );
             JsonValue::Bool(if *negated { !is_n } else { is_n })
@@ -43804,7 +44105,7 @@ fn eval_having_val_guarded(
             // interval has no standalone value here, so the ordinary path would give NULL.
             if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
                 return match shift.eval_checked(|arg| {
-                    eval_having_val_guarded(arg, acc, plan, active_specs, depth + 1)
+                    eval_having_val_guarded(arg, acc, plan, active_specs, depth + 1, allow_clock)
                 }) {
                     Ok(v) => v.unwrap_or(JsonValue::Null),
                     Err(_) => {
@@ -43813,8 +44114,16 @@ fn eval_having_val_guarded(
                     }
                 };
             }
-            let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1);
-            let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1);
+            let child_clock = if matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                allow_clock && plan.clock_cmp_allowed
+            } else {
+                allow_clock
+            };
+            let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1, child_clock);
+            let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1, child_clock);
             match op {
                 BinOp::And => crate::query::executor::eval_3vl_and(&lv, &rv),
                 BinOp::Or => crate::query::executor::sql_or(lv, || rv),
@@ -44318,7 +44627,7 @@ fn eval_dremel_having(
     plan: &DremelPlan,
 ) -> bool {
     let mut active = std::collections::HashSet::new();
-    json_val_is_truthy(&eval_having_val_guarded(e, acc, plan, &mut active, 0))
+    json_val_is_truthy(&eval_having_val_guarded(e, acc, plan, &mut active, 0, true))
 }
 
 // ── Derived-Table Subquery Engine (`SELECT ... FROM (<inner SELECT>) [AS alias]`) ───────────
@@ -65544,6 +65853,7 @@ mod route_fence_cutover_tests {
             crate::query::lexer::SqlDialect::Standard,
             false,
             false,
+            crate::model::ids::now_unix_nanos() as i64,
         )
         .expect("associative *Merge must have a legacy fallback plan");
         assert!(
@@ -65566,6 +65876,7 @@ mod route_fence_cutover_tests {
                 crate::query::lexer::SqlDialect::Standard,
                 false,
                 false,
+                crate::model::ids::now_unix_nanos() as i64,
             )
             .is_none(),
             "non-associative avgMerge must not produce a legacy plan without __MV_STATE_MERGE__"
@@ -71922,5 +72233,142 @@ mod erase_seq_backfill_tests {
         stop.store(true, Ordering::Release);
         let _ = j_src.join();
         let _ = j_dst.join();
+    }
+
+    #[test]
+    fn dremel_clock_plan_folding_and_post_expr_eval_are_deterministic() {
+        let fixed_now: i64 = 1_750_000_000_123_456_789;
+        let parse_sel = |sql: &str| match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+
+        // 1. Non-aggregate clock projection folds to plan clock while preserving original column name
+        //    and using AnyVal so empty shards do not split ungrouped results.
+        let sql = "SELECT avg(latency_ms) AS a, now() FROM spans";
+        let sel = parse_sel(sql);
+        let plan = build_dremel_plan_with_dialect_full(
+            sql,
+            &sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            true,
+            fixed_now,
+        )
+        .expect("dremel plan");
+        assert!(plan.map_sql.contains(&fixed_now.to_string()), "map_sql={}", plan.map_sql);
+        assert_eq!(plan.final_specs[1].name(), "NOW()");
+        assert!(matches!(plan.map_kinds[2], DremelAggKind::AnyVal));
+        assert!(plan.clock_cmp_allowed);
+
+        // 2. GROUP BY now() parenthesizes the folded positive integer literal so shards do not
+        //    interpret it as a positional GROUP BY ordinal.
+        let gb_sql = "SELECT now() AS ts, avg(latency_ms) AS a FROM spans GROUP BY ts";
+        let gb_sel = parse_sel(gb_sql);
+        let gb_plan = build_dremel_plan_with_dialect_full(
+            gb_sql,
+            &gb_sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            true,
+            fixed_now,
+        )
+        .expect("gb plan");
+        assert!(
+            gb_plan.map_sql.contains(&format!("GROUP BY ({fixed_now})")),
+            "map_sql={}",
+            gb_plan.map_sql
+        );
+
+        // 3. Aggregate arguments are never folded so countIf(..now()..) keeps shard clock parity.
+        let ci_sql = "SELECT model, countIf(start_ns > now() - INTERVAL 1 HOUR) AS c FROM spans GROUP BY model HAVING countIf(start_ns > now() - INTERVAL 1 HOUR) > 0";
+        let ci_sel = parse_sel(ci_sql);
+        let ci_plan = build_dremel_plan_with_dialect_full(
+            ci_sql,
+            &ci_sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            true,
+            fixed_now,
+        )
+        .expect("countIf plan");
+        assert!(
+            ci_plan.map_sql.contains("NOW()") && !ci_plan.map_sql.contains(&fixed_now.to_string()),
+            "aggregate arg must not fold clock: {}",
+            ci_plan.map_sql
+        );
+
+        // 4. eval_having_val_guarded resolves NOW, CURRENT_TIMESTAMP, TODAY, YESTERDAY, NOW64(3)
+        //    from plan.query_now_ns, and disables clock inside comparisons on customer tables.
+        let post_sql = "SELECT now() - max(start_ns) AS lag FROM spans";
+        let post_sel = parse_sel(post_sql);
+        let post_plan = build_dremel_plan_with_dialect_full(
+            post_sql,
+            &post_sel,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+            true,
+            fixed_now,
+        )
+        .expect("post plan");
+        assert_eq!(post_plan.query_now_ns, fixed_now);
+        assert!(post_plan.clock_cmp_allowed);
+
+        let mut active = std::collections::HashSet::new();
+        let day_ns: i64 = 86_400_000_000_000;
+        let today_ns = fixed_now.div_euclid(day_ns) * day_ns;
+        let yesterday_ns = today_ns - day_ns;
+        let now64_3 = fixed_now.div_euclid(1_000_000) * 1_000_000;
+        for (name, args, expected) in [
+            ("NOW", vec![], fixed_now),
+            ("CURRENT_TIMESTAMP", vec![], fixed_now),
+            ("TODAY", vec![], today_ns),
+            ("YESTERDAY", vec![], yesterday_ns),
+            (
+                "NOW64",
+                vec![crate::query::ast::Expr::Literal(crate::query::ast::Literal::Int(3))],
+                now64_3,
+            ),
+        ] {
+            let expr = crate::query::ast::Expr::Function {
+                name: name.into(),
+                args,
+            };
+            assert_eq!(
+                eval_having_val_guarded(&expr, &[], &post_plan, &mut active, 0, true),
+                JsonValue::Int(expected),
+                "clock fn {name}"
+            );
+            assert_eq!(
+                eval_having_val_guarded(&expr, &[], &post_plan, &mut active, 0, false),
+                JsonValue::Null,
+                "masked clock fn {name}"
+            );
+        }
+
+        // 5. Built-in default spans/scores/traces allow clock comparisons; customer tables and
+        //    non-default databases keep clock NULL inside comparisons.
+        for (tbl, expected) in [
+            ("spans", true),
+            ("default.spans", true),
+            ("scores", true),
+            ("traces", true),
+            ("custom_events", false),
+            ("tracer_eval_logger", false),
+            ("other_db.spans", false),
+        ] {
+            let q = format!("SELECT max(ts) < now() AS old FROM {tbl}");
+            let s = parse_sel(&q);
+            let p = build_dremel_plan_with_dialect_full(
+                &q,
+                &s,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                true,
+                fixed_now,
+            )
+            .expect("table plan");
+            assert_eq!(p.clock_cmp_allowed, expected, "table {tbl}");
+        }
     }
 }
