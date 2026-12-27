@@ -211,7 +211,7 @@ first nonempty trimmed string or signed integer wins. Integers use decimal
 text, so `42` and `"42"` represent the same scope. A string such as `"042"`
 keeps its leading zero.
 
-[Rollups and sinks](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra13_identity_consumers.rs)
+[Rollups and sinks](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_identity_consumers.rs)
 route by a bare tenant value. For a stamped row they prefer a bound project,
 tenant, organization or workspace value over the corresponding metadata. A
 bound user ID is the fallback when neither is available. Sharing a shard,

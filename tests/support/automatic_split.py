@@ -1,4 +1,4 @@
-"""Opt-in automatic span split against real shard processes (TRA-27).
+"""Opt-in automatic span split against real shard processes.
 
 Run with TRAJECTDB_BIN=target/debug/trajectdb python3 tests/support/automatic_split.py.
 The first pass lets the coordinator split without any rebalance request. The second pass

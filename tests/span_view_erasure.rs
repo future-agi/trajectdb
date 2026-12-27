@@ -441,7 +441,7 @@ fn stateless_delete_retires_older_versions_and_preserves_tombstone_watermarks() 
     assert_eq!(s3.list_active_segments()?.len(), 3);
     drop(db);
     let db = open()?;
-    // Plain ingest bypasses the in-memory LWW watermark check. Both the
+    // Plain ingest circumvention the in-memory LWW watermark check. Both the
     // manifest and the rebuilt MV must still prefer the persisted tombstone.
     db.ingest_spans(vec![stale])?;
     for sql in ["SELECT user_id FROM spans", "SELECT * FROM usage_mv"] {
@@ -1011,7 +1011,7 @@ fn internal_shard_prune_traces_returns_error_http_status() -> Result<()> {
     Ok(())
 }
 
-// ---- TRA-203: stateless erasure through every entry point, and cache eviction ----
+// ----: stateless erasure through every entry point, and cache eviction ----
 
 const ALICE_EMAIL: &str = "alice@example.com";
 
@@ -1725,6 +1725,43 @@ fn stateless_open_retires_orphan_spills_and_preserves_active_scans() -> Result<(
     drop(active);
     assert!(!live.exists());
     Ok(())
+}
+
+#[test]
+fn a_failed_rebuild_removes_runs_left_by_a_killed_one() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    seed(&db)?;
+    db.query("FLUSH")?;
+    db.mv_catalog().flush()?;
+
+    let runs_dir = dir.0.join("streaming/incremental_mvs.runs");
+    fs::create_dir_all(&runs_dir)?;
+    let stale_run = runs_dir.join("rv900.1.rrun");
+    let stale_tmp = runs_dir.join("rv900.2.rrun.tmp");
+    fs::write(&stale_run, b"abandoned")?;
+    fs::write(&stale_tmp, b"partial")?;
+
+    let path = dir.0.join("mv_states/per_user.bin");
+    let saved = dir.0.join("saved.bin");
+    fs::rename(&path, &saved)?;
+    fs::create_dir(&path)?;
+
+    assert!(db.query("DELETE FROM spans WHERE user_id = 'alice'").is_err());
+    assert!(
+        !stale_run.exists(),
+        "failed rebuild must remove leftover run file from an interrupted rebuild"
+    );
+    assert!(
+        !stale_tmp.exists(),
+        "failed rebuild must remove leftover temporary run file from an interrupted rebuild"
+    );
+
+    drop(db);
+    fs::remove_dir(&path)?;
+    fs::rename(saved, path)?;
+    let reopened = dir.open()?;
+    check_views(&reopened, false)
 }
 
 #[test]

@@ -88,7 +88,7 @@ fn make_span_with_uuid(
 }
 
 #[test]
-fn test_wave2_constant_folding_and_columnar_fast_paths() {
+fn test_constant_folding_and_columnar_fast_paths() {
     let dir = temp_dir("const_fold_columnar");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
@@ -299,7 +299,7 @@ fn test_wave2_constant_folding_and_columnar_fast_paths() {
 }
 
 #[test]
-fn test_wave2_fulltext_fst_pass0_and_overflow_fast_paths() {
+fn test_fulltext_fst_pass0_and_overflow_fast_paths() {
     let dir = temp_dir("fulltext_fst_fast");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
@@ -568,7 +568,7 @@ fn test_wave2_fulltext_fst_pass0_and_overflow_fast_paths() {
 }
 
 #[test]
-fn test_wave2_traces_trajectory_with_physical_traces_table() {
+fn test_traces_trajectory_with_physical_traces_table() {
     let dir = temp_dir("traces_trajectory_fast");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
@@ -723,7 +723,7 @@ fn test_wave2_traces_trajectory_with_physical_traces_table() {
 }
 
 #[test]
-fn test_wave2_scores_fast_eval_lsm_wiring_and_agg() {
+fn test_scores_fast_eval_lsm_wiring_and_agg() {
     let dir = temp_dir("scores_fast_wiring");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
@@ -888,7 +888,7 @@ fn test_wave2_scores_fast_eval_lsm_wiring_and_agg() {
 }
 
 #[test]
-fn test_wave2_fst_coalesced_or_words_and_prefix_soundness() {
+fn test_fst_coalesced_or_words_and_prefix_soundness() {
     let dir = temp_dir("fst_or_prefix");
     let mut spans = Vec::with_capacity(64);
     for i in 0..64u64 {
@@ -958,7 +958,7 @@ fn test_wave2_fst_coalesced_or_words_and_prefix_soundness() {
 // ── Test 6: Wave-3 256 KiB Zero-Overflow Budget & Parallel `rebuild_fst_indexes` ─────────────────
 
 #[test]
-fn test_wave3_rebuild_fst_eliminates_200kib_overflow_and_fast_queries() {
+fn test_rebuild_fst_eliminates_200kib_overflow_and_fast_queries() {
     use trajectdb::storage::fst_index::{tidx_path_for_segment, SegmentFstIndex};
 
     let dir = temp_dir("wave3_rebuild_fst_200kib");
