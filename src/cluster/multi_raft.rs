@@ -21063,7 +21063,11 @@ impl ShardRaftGroup {
 
         let (trial_res, recorded_by_apply) = {
             let _level = crate::cluster::apply_level::ApplyLevelScope::enter(plan.apply_level);
-            let _replicated = crate::engine::ReplicatedApplyGuard::enter(0);
+            // Stamp the trial with current wall-clock time (rather than 0 / 1970) so added-column
+            // clock DEFAULT expressions (`now()`, `now64(9)`) evaluate on the same rows as apply.
+            // Single-server migrations keep 0.
+            let _replicated =
+                crate::engine::ReplicatedApplyGuard::enter(crate::model::ids::now_unix_nanos());
             let _trial = crate::engine::LeaderTrialGuard::enter(crate::engine::LeaderTrial {
                 memory_limit_bytes: t_bytes,
                 deadline: Some(trial_end_time),
@@ -158676,6 +158680,73 @@ mod routed_replication_tests {
                 vec![vec![JsonValue::String("untouched".into())]]
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_clock_default_evaluates_current_time_at_level_3() {
+        let dir = temp_dir("leader_trial_clock_default_l3");
+        let mut cfg = DbConfig::new(dir.join("db_l3"));
+        cfg.max_query_memory_bytes = 64 * 1024;
+        let (db, group) = open_single_leader_at_level(&dir, "l3", 3, cfg);
+        db.set_test_entry_memory_floor_bytes(Some(64 * 1024));
+        let mgr = make_leader_trial_manager(&dir, &group);
+
+        for sql in [
+            "CREATE TABLE t_tick (trace_id String) ENGINE = MergeTree ORDER BY trace_id",
+            "INSERT INTO t_tick (trace_id) VALUES ('keep_row')",
+            "ALTER TABLE spans ADD COLUMN tick Int64 DEFAULT toUnixTimestamp64Nano(now64(9))",
+        ] {
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, sql.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 200, "setup `{sql}` failed: {txt}");
+            assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+        }
+
+        // Flush 300 heavy spans so scanning matching rows in the subquery exceeds the 64 KiB cap.
+        let _tids = seed_300_heavy_spans(&db, 1);
+
+        // `tick` evaluates to current Unix nanos (> 1_600_000_000_000_000_000), so `< 1600000000000000000`
+        // matches 0 spans, stays under the 64 KiB budget, is accepted, and deletes nothing.
+        let low_sql = "DELETE FROM t_tick WHERE trace_id IN (SELECT trace_id FROM spans WHERE tick < 1600000000000000000)";
+        let (st_ok, v_ok, txt_ok) = dispatch_propose_cmd(
+            &mgr,
+            &MultiRaftCmd::execute_ddl(1, low_sql.into(), None),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_ok, 200, "tick < 1600000000000000000 must succeed: {txt_ok}");
+        assert_eq!(v_ok.get("committed").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(
+            db.query("SELECT trace_id FROM t_tick").unwrap().rows,
+            vec![vec![JsonValue::String("keep_row".into())]]
+        );
+
+        // `tick > 1600000000000000000` matches all 300 heavy spans, exceeds 64 KiB during the
+        // leader trial, is refused with 429, and leaves the Raft log unchanged.
+        let log_before = group.runtime.lock().unwrap().node.log.len();
+        let high_sql = "DELETE FROM t_tick WHERE trace_id IN (SELECT trace_id FROM spans WHERE tick > 1600000000000000000)";
+        let (st_ref, _, txt_ref) = dispatch_propose_cmd(
+            &mgr,
+            &MultiRaftCmd::execute_ddl(1, high_sql.into(), None),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_ref, 429, "tick > 1600000000000000000 must be refused 429: {txt_ref}");
+        assert_eq!(
+            group.runtime.lock().unwrap().node.log.len(),
+            log_before,
+            "refused leader trial must not append to Raft log"
+        );
+        assert_eq!(
+            db.query("SELECT trace_id FROM t_tick").unwrap().rows,
+            vec![vec![JsonValue::String("keep_row".into())]]
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
