@@ -2821,3 +2821,318 @@ fn test_branch_overlay_omits_reserved_cdc_prefix_attributes_across_reopen() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn coordinator_http_shards_sql_insert_spans_respects_request_branch() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use trajectdb::cluster::coordinator::spawn_coordinator;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::server::http::spawn_server;
+
+    let raw_http_req = |addr: &str,
+                        method: &str,
+                        path: &str,
+                        body: &[u8],
+                        extra_headers: &[(&str, &str)]|
+     -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect coordinator");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        let mut has_ct = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_ct {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let header_str = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = header_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let resp_body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+        (status, resp_body)
+    };
+
+    let dir = tmp_dir("coord_http_sql_insert_branch");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut ring = ConsistentHashRing::new(64);
+    for sid in 0..2u32 {
+        let db = TrajectDb::open(DbConfig::new(dir.join(format!("shard_{sid}")))).unwrap();
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        servers.push(srv);
+    }
+    let coord = spawn_coordinator(ring, "127.0.0.1:0").unwrap();
+    let caddr = coord.addr.to_string();
+
+    // Create branch `exp` on both shards via coordinator.
+    let (st, body) = raw_http_req(&caddr, "POST", "/api/v1/branches", br#"{"name":"exp"}"#, &[]);
+    assert!(
+        (200..300).contains(&st),
+        "create branch exp failed ({st}): {body}"
+    );
+    for (sid, db) in dbs.iter().enumerate() {
+        assert!(
+            db.branches.get_branch("exp", "default").is_ok(),
+            "shard {sid} must have branch exp"
+        );
+    }
+
+    let main_span_count = |dbs: &[TrajectDb]| -> i64 {
+        dbs.iter()
+            .map(|db| {
+                db.query("SELECT count() FROM spans")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap()
+            })
+            .sum()
+    };
+    let all_exp_spans = |dbs: &[TrajectDb]| -> Vec<Span> {
+        let mut out = Vec::new();
+        for db in dbs {
+            out.extend(db.list_branch_spans("exp", "default", None).unwrap());
+        }
+        out
+    };
+    let all_exp_overlay_names = |dbs: &[TrajectDb]| -> HashSet<String> {
+        let mut out = HashSet::new();
+        for db in dbs {
+            let meta = db.branches.get_branch("exp", "default").unwrap();
+            for sp in meta.overlay_spans.values() {
+                out.insert(sp.name.clone());
+            }
+        }
+        out
+    };
+    let post_query = |path: &str, query: &str, body_branch: Option<&str>, headers: &[(&str, &str)]| {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(query.into()));
+        if let Some(br) = body_branch {
+            m.insert("branch".into(), JsonValue::String(br.into()));
+        }
+        let payload = JsonValue::Object(m).to_canonical_string();
+        raw_http_req(&caddr, "POST", path, payload.as_bytes(), headers)
+    };
+
+    let lambda_expr = "arrayStringConcat(arrayMap(x -> upper(x), ['a','b']), '-')";
+
+    // 1. Body `"branch": "exp"`, plain constant values.
+    let tid1 = TraceId::new_random().to_hex();
+    let sql_body_plain = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid1}', '00000000000000b1', 'body_plain', 'ok_plain')"
+    );
+    let (st, b) = post_query("/api/v1/query", &sql_body_plain, Some("exp"), &[]);
+    assert_eq!(st, 200, "body plain insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "body plain must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter()
+            .any(|s| s.name == "body_plain" && s.output_text == "ok_plain"),
+        "body plain missing from exp: {exp:?}"
+    );
+
+    // 2. Body `"branch": "exp"`, lambda output_text.
+    let tid2 = TraceId::new_random().to_hex();
+    let sql_body_lambda = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid2}', '00000000000000b2', 'body_lambda', {lambda_expr})"
+    );
+    let (st, b) = post_query("/api/v1/query", &sql_body_lambda, Some("exp"), &[]);
+    assert_eq!(st, 200, "body lambda insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "body lambda must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter()
+            .any(|s| s.name == "body_lambda" && s.output_text == "A-B"),
+        "body lambda missing from exp: {exp:?}"
+    );
+
+    // 3. Query param `?branch=exp`, plain constant values.
+    let tid3 = TraceId::new_random().to_hex();
+    let sql_q_plain = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid3}', '00000000000000b3', 'query_plain', 'ok_q')"
+    );
+    let (st, b) = post_query("/api/v1/query?branch=exp", &sql_q_plain, None, &[]);
+    assert_eq!(st, 200, "query plain insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "query plain must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter()
+            .any(|s| s.name == "query_plain" && s.output_text == "ok_q"),
+        "query plain missing from exp: {exp:?}"
+    );
+
+    // 4. Query param `?branch=exp`, lambda output_text.
+    let tid4 = TraceId::new_random().to_hex();
+    let sql_q_lambda = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid4}', '00000000000000b4', 'query_lambda', {lambda_expr})"
+    );
+    let (st, b) = post_query("/api/v1/query?branch=exp", &sql_q_lambda, None, &[]);
+    assert_eq!(st, 200, "query lambda insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "query lambda must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert!(
+        exp.iter()
+            .any(|s| s.name == "query_lambda" && s.output_text == "A-B"),
+        "query lambda missing from exp: {exp:?}"
+    );
+
+    // 5. Header `X-TrajectDB-Branch: exp` control (plain and lambda).
+    let tid5 = TraceId::new_random().to_hex();
+    let sql_hdr_plain = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid5}', '00000000000000b5', 'hdr_plain', 'ok_h')"
+    );
+    let (st, b) = post_query(
+        "/api/v1/query",
+        &sql_hdr_plain,
+        None,
+        &[("X-TrajectDB-Branch", "exp")],
+    );
+    assert_eq!(st, 200, "header plain insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "header plain must not write to main");
+    let tid6 = TraceId::new_random().to_hex();
+    let sql_hdr_lambda = format!(
+        "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{tid6}', '00000000000000b6', 'hdr_lambda', {lambda_expr})"
+    );
+    let (st, b) = post_query(
+        "/api/v1/query",
+        &sql_hdr_lambda,
+        None,
+        &[("X-TrajectDB-Branch", "exp")],
+    );
+    assert_eq!(st, 200, "header lambda insert failed: {b}");
+    assert_eq!(main_span_count(&dbs), 0, "header lambda must not write to main");
+    let exp = all_exp_spans(&dbs);
+    assert_eq!(exp.len(), 6, "expected 6 spans on exp: {exp:?}");
+    assert!(exp.iter().any(|s| s.name == "hdr_plain" && s.output_text == "ok_h"));
+    assert!(exp.iter().any(|s| s.name == "hdr_lambda" && s.output_text == "A-B"));
+
+    // 6. Missing branch `typo`: constant values -> 404 via /api/v1/spans/batch,
+    // lambda fallback -> 400 Not found via /api/v1/query; nothing stored on main or exp.
+    for (label, path, body_br, expected_status, sql) in [
+        (
+            "typo_body_plain",
+            "/api/v1/query",
+            Some("typo"),
+            404u16,
+            format!(
+                "INSERT INTO spans (trace_id, span_id, name) VALUES ('{}', '00000000000000c1', 'typo_bp')",
+                TraceId::new_random().to_hex()
+            ),
+        ),
+        (
+            "typo_query_plain",
+            "/api/v1/query?branch=typo",
+            None,
+            404u16,
+            format!(
+                "INSERT INTO spans (trace_id, span_id, name) VALUES ('{}', '00000000000000c2', 'typo_qp')",
+                TraceId::new_random().to_hex()
+            ),
+        ),
+        (
+            "typo_body_lambda",
+            "/api/v1/query",
+            Some("typo"),
+            400u16,
+            format!(
+                "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{}', '00000000000000c3', 'typo_bl', {lambda_expr})",
+                TraceId::new_random().to_hex()
+            ),
+        ),
+        (
+            "typo_query_lambda",
+            "/api/v1/query?branch=typo",
+            None,
+            400u16,
+            format!(
+                "INSERT INTO spans (trace_id, span_id, name, output_text) VALUES ('{}', '00000000000000c4', 'typo_ql', {lambda_expr})",
+                TraceId::new_random().to_hex()
+            ),
+        ),
+    ] {
+        let (st, b) = post_query(path, &sql, body_br, &[]);
+        assert_eq!(st, expected_status, "{label}: expected {expected_status}, got {st}: {b}");
+        assert!(
+            b.contains("branch 'typo' not found"),
+            "{label}: expected missing-branch error message, got {b}"
+        );
+        assert_eq!(main_span_count(&dbs), 0, "{label}: nothing stored on main");
+        assert_eq!(all_exp_spans(&dbs).len(), 6, "{label}: exp untouched");
+    }
+
+    // 7. Controls: no branch, explicit `main` (body, query, header), and `?branch=main` overriding header.
+    let exp_overlay_before_main = all_exp_overlay_names(&dbs);
+    let main_cases = [
+        ("no_branch", "/api/v1/query", None, vec![]),
+        ("body_main", "/api/v1/query", Some("main"), vec![]),
+        ("query_main", "/api/v1/query?branch=main", None, vec![]),
+        (
+            "hdr_main",
+            "/api/v1/query",
+            None,
+            vec![("X-TrajectDB-Branch", "main")],
+        ),
+        (
+            "query_main_over_hdr_exp",
+            "/api/v1/query?branch=main",
+            None,
+            vec![("X-TrajectDB-Branch", "exp")],
+        ),
+    ];
+    for (idx, (label, path, body_br, hdrs)) in main_cases.iter().enumerate() {
+        let tid = TraceId::new_random().to_hex();
+        let sid = format!("{:016x}", 0xd0 + idx as u64);
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}', '{sid}', '{label}')"
+        );
+        let (st, b) = post_query(path, &sql, *body_br, hdrs);
+        assert_eq!(st, 200, "{label}: expected 200, got {st}: {b}");
+    }
+    assert_eq!(
+        main_span_count(&dbs),
+        main_cases.len() as i64,
+        "main controls must land on main"
+    );
+    assert_eq!(
+        all_exp_overlay_names(&dbs),
+        exp_overlay_before_main,
+        "main controls must not write into exp overlay"
+    );
+
+    drop(coord);
+    drop(servers);
+    drop(dbs);
+    let _ = fs::remove_dir_all(&dir);
+}
