@@ -2085,19 +2085,48 @@ impl DbInner {
         }
     }
 
+    pub(crate) fn try_for_each_active_lww_tombstone_key(
+        &self,
+        kr: Option<&KeyRing>,
+        mut f: impl FnMut(SpanLwwKey, u64) -> Result<()>,
+    ) -> Result<()> {
+        if self.use_durable_lww_tombstones() {
+            self.lww_tombstones.try_for_each_active_key(kr, f)
+        } else {
+            for (k, &v) in &self.legacy_lww_tombstones {
+                f(k.clone(), v)?;
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) fn lookup_active_lww_tombstones<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a SpanLwwKey>,
+        kr: Option<&KeyRing>,
+    ) -> Result<HashMap<SpanLwwKey, u64>> {
+        if self.use_durable_lww_tombstones() {
+            self.lww_tombstones.lookup_many(keys, kr)
+        } else {
+            let mut out = HashMap::new();
+            for key in keys {
+                if let Some(&ver) = self.legacy_lww_tombstones.get(key) {
+                    out.insert(key.clone(), ver);
+                }
+            }
+            Ok(out)
+        }
+    }
+
     pub(crate) fn for_each_active_lww_tombstone_key(
         &self,
         kr: Option<&KeyRing>,
         mut f: impl FnMut(SpanLwwKey, u64),
     ) -> Result<()> {
-        if self.use_durable_lww_tombstones() {
-            self.lww_tombstones.for_each_active_key(kr, f)
-        } else {
-            for (k, &v) in &self.legacy_lww_tombstones {
-                f(k.clone(), v);
-            }
+        self.try_for_each_active_lww_tombstone_key(kr, |k, v| {
+            f(k, v);
             Ok(())
-        }
+        })
     }
 
     pub(crate) fn record_legacy_lww_tombstone_capped(&mut self, key: SpanLwwKey, ver: u64) {
@@ -14585,6 +14614,18 @@ impl TrajectDb {
         (persisted != u32::MAX && persisted < level) || (active > 0 && active < level)
     }
 
+    /// Return `true` when span materialized views should filter out rows hidden by active delete
+    /// marks and keep eligible delete marks as delete records during rebuilds.
+    #[inline]
+    pub(crate) fn views_use_delete_marks(&self) -> bool {
+        crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
+        ) && (crate::cluster::apply_level::in_scoped_apply_level()
+            || !self.shard_apply_level_below(
+                crate::cluster::apply_level::LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
+            ))
+    }
+
     /// Active apply level advertised on HTTP `/health` (`APPLY_LEVEL_MAX` on standalone nodes, or
     /// the minimum active Multi-Raft shard apply level when attached to Multi-Raft shards).
     #[inline]
@@ -23991,20 +24032,23 @@ impl TrajectDb {
             // after applying the deferred purges, before exposing any buckets.
             return Ok(());
         }
+        let mv_use_marks = self.views_use_delete_marks();
+        let rollup_use_marks = mv_use_marks && !self.belongs_to_shard();
         let kr = self.unlocked_keyring_for(db)?;
         let rollups = self.has_rollup_views.load(Ordering::Acquire);
         self.mv_catalog.rebuild_span_views(kr.as_ref(), |update_mvs, mv_attr| {
             self.rollup_engine.rebuild_from_spans(
                 &self.rollup_snapshot_path(),
                 kr.as_ref(),
+                rollup_use_marks,
                 |update_rollups, rollup_attr| {
                 if let Some(s3) = self.stateless_s3() {
                     return s3.visit_span_winners(|batch| {
                         for sp in batch.iter_mut() {
                             restore_stateless_inline_payloads(sp);
                         }
-                        update_mvs(batch)?;
-                        update_rollups(batch)
+                        update_mvs(crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch))?;
+                        update_rollups(crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch))
                     });
                 }
                 // View accessors read scalar fields and attributes, never the
@@ -24013,61 +24057,130 @@ impl TrajectDb {
                 // The view registry is not locked during this scan, so use the copied predicates.
                 let merkle = db.merkle.read_handle();
                 let mut attrs: HashMap<String, bool> = HashMap::new();
-                let filter_delete_marks = crate::cluster::apply_level::apply_semantics_at_least(
-                    crate::cluster::apply_level::LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
-                ) && (crate::cluster::apply_level::in_scoped_apply_level()
-                    || !self.shard_apply_level_below(
-                        crate::cluster::apply_level::LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
-                    ));
-                let delete_marks = filter_delete_marks
-                    .then(|| {
-                        let tomb_snap = db.active_lww_tombstone_snapshot();
-                        (!tomb_snap.is_empty())
-                            .then(|| (tomb_snap, db.config.resolved_key_ring()))
-                    })
-                    .flatten();
-                self.visit_local_span_winners(db, kr.as_ref(), |batch| {
-                    let batch = if let Some((tomb_snap, tomb_kr)) = delete_marks.as_ref() {
-                        let keys: Vec<SpanLwwKey> = batch
-                            .iter()
-                            .filter(|sp| !sp.is_lww_deleted() && !sp.span_id.is_zero())
-                            .map(Span::lww_key)
-                            .collect();
-                        if keys.is_empty() {
-                            batch
-                        } else {
-                            let tombs = tomb_snap.lookup_many(keys.iter(), tomb_kr.as_ref())?;
-                            if tombs.is_empty() {
-                                batch
-                            } else {
-                                let mut keep_len = 0usize;
-                                for idx in 0..batch.len() {
-                                    let keep = batch[idx].is_lww_deleted()
-                                        || batch[idx].span_id.is_zero()
-                                        || tombs
-                                            .get(&batch[idx].lww_key())
-                                            .is_none_or(|&t| t < span_lww_version(&batch[idx]));
-                                    if keep {
-                                        if keep_len != idx {
-                                            batch.swap(keep_len, idx);
-                                        }
-                                        keep_len += 1;
-                                    }
-                                }
-                                &mut batch[..keep_len]
-                            }
+                let has_delete_marks = mv_use_marks && db.has_active_lww_tombstones();
+                let tomb_kr = has_delete_marks.then(|| db.config.resolved_key_ring()).flatten();
+                if has_delete_marks {
+                    const MARK_BATCH_SIZE: usize = 4_096;
+                    let mut mark_batch: Vec<(SpanLwwKey, u64)> =
+                        Vec::with_capacity(MARK_BATCH_SIZE);
+                    db.try_for_each_active_lww_tombstone_key(tomb_kr.as_ref(), |key, ver| {
+                        if !crate::engine::lww_tombstones::view_uses_mark(&key)
+                            || (key.trace_id == TraceId::ZERO && key.span_id == SpanId::ZERO)
+                        {
+                            return Ok(());
                         }
-                    } else {
-                        batch
-                    };
+                        mark_batch.push((key, ver));
+                        if mark_batch.len() >= MARK_BATCH_SIZE {
+                            update_mvs(
+                                crate::engine::lww_tombstones::SpanRebuildInput::DeleteMarks(
+                                    &mark_batch,
+                                ),
+                            )?;
+                            if rollup_use_marks {
+                                update_rollups(
+                                    crate::engine::lww_tombstones::SpanRebuildInput::DeleteMarks(
+                                        &mark_batch,
+                                    ),
+                                )?;
+                            }
+                            mark_batch.clear();
+                        }
+                        Ok(())
+                    })?;
+                    if !mark_batch.is_empty() {
+                        update_mvs(
+                            crate::engine::lww_tombstones::SpanRebuildInput::DeleteMarks(
+                                &mark_batch,
+                            ),
+                        )?;
+                        if rollup_use_marks {
+                            update_rollups(
+                                crate::engine::lww_tombstones::SpanRebuildInput::DeleteMarks(
+                                    &mark_batch,
+                                ),
+                            )?;
+                        }
+                        mark_batch.clear();
+                    }
+                }
+                self.visit_local_span_winners(db, kr.as_ref(), |batch| {
                     if batch.is_empty() {
                         return Ok(());
                     }
-                    hydrate_view_attributes(batch, &merkle, &mut attrs, |key| {
-                        mv_attr(key) || rollup_attr(key)
-                    })?;
-                    update_mvs(batch)?;
-                    update_rollups(batch)
+                    if !has_delete_marks {
+                        hydrate_view_attributes(batch, &merkle, &mut attrs, |key| {
+                            mv_attr(key) || rollup_attr(key)
+                        })?;
+                        update_mvs(crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch))?;
+                        return update_rollups(
+                            crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch),
+                        );
+                    }
+                    let hydrated_unfiltered = !rollup_use_marks && rollups;
+                    if hydrated_unfiltered {
+                        hydrate_view_attributes(batch, &merkle, &mut attrs, |key| {
+                            mv_attr(key) || rollup_attr(key)
+                        })?;
+                        update_rollups(crate::engine::lww_tombstones::SpanRebuildInput::Spans(
+                            batch,
+                        ))?;
+                    }
+                    let keys: Vec<SpanLwwKey> = batch
+                        .iter()
+                        .filter(|sp| !sp.span_id.is_zero())
+                        .map(Span::lww_key)
+                        .filter(crate::engine::lww_tombstones::view_uses_mark)
+                        .collect();
+                    let filtered = if keys.is_empty() {
+                        batch
+                    } else {
+                        let tombs =
+                            db.lookup_active_lww_tombstones(keys.iter(), tomb_kr.as_ref())?;
+                        if tombs.is_empty() {
+                            batch
+                        } else {
+                            let mut keep_len = 0usize;
+                            for idx in 0..batch.len() {
+                                let keep = if batch[idx].span_id.is_zero() {
+                                    true
+                                } else {
+                                    let key = batch[idx].lww_key();
+                                    !crate::engine::lww_tombstones::view_uses_mark(&key)
+                                        || tombs.get(&key).is_none_or(|&t| {
+                                            if batch[idx].is_lww_deleted() {
+                                                t <= span_lww_version(&batch[idx])
+                                            } else {
+                                                t < span_lww_version(&batch[idx])
+                                            }
+                                        })
+                                };
+                                if keep {
+                                    if keep_len != idx {
+                                        batch.swap(keep_len, idx);
+                                    }
+                                    keep_len += 1;
+                                }
+                            }
+                            &mut batch[..keep_len]
+                        }
+                    };
+                    if filtered.is_empty() {
+                        return Ok(());
+                    }
+                    if !hydrated_unfiltered {
+                        hydrate_view_attributes(filtered, &merkle, &mut attrs, |key| {
+                            mv_attr(key) || rollup_attr(key)
+                        })?;
+                    }
+                    update_mvs(crate::engine::lww_tombstones::SpanRebuildInput::Spans(
+                        filtered,
+                    ))?;
+                    if rollup_use_marks {
+                        update_rollups(crate::engine::lww_tombstones::SpanRebuildInput::Spans(
+                            filtered,
+                        ))?;
+                    }
+                    Ok(())
                 })
             })
         })?;
@@ -50151,7 +50264,7 @@ fn reconcile_ivf_index_excluding(
     }
 }
 
-mod lww_tombstones;
+pub(crate) mod lww_tombstones;
 mod secondary_rebuild;
 mod maintenance;
 mod ivf_delta;

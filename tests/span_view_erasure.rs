@@ -2135,30 +2135,49 @@ fn view_rebuild_counts_newer_live_version_and_preserves_zero_span_and_delete_row
     let hidden_del_v2 = versioned_model_span(t4, hidden_id, "x", "", 2, true);
     db.ingest_spans_lww(vec![s_del_v2, hidden_del_v2])?;
     db.ingest_spans(vec![s_v1, hidden_v1])?;
-    let s_v3 = versioned_model_span(t1, s_id, "a", "", 3, false);
-    db.ingest_spans(vec![s_v3])?;
+    // Send S at version 3 with fields left out (incomplete PartialSpanMask) so the v2 delete
+    // mark stays active in lww_tombstones and rebuild compares version 3 against mark version 2.
+    let s_v3_json = trajectdb::codec::json::parse(&format!(
+        r#"{{"trace_id":"{}","span_id":"{}","name":"request","model":"a","start_ns":1760000040000000000,"_version":3,"is_deleted":false}}"#,
+        t1.to_hex(),
+        s_id.to_hex()
+    ))?;
+    let s_v3_partial = Span::from_json(&s_v3_json)?;
+    assert!(
+        s_v3_partial.has_incomplete_partial_mask(),
+        "partial v3 request with omitted fields must keep an incomplete PartialSpanMask"
+    );
+    // Also send a late live copy of hidden_id at version 2 (exact version of the delete mark):
+    // rebuild must exclude it because mark version 2 >= live version 2.
+    let hidden_eq_v2 = versioned_model_span(t4, hidden_id, "x", "", 2, false);
+    db.ingest_spans(vec![s_v3_partial, hidden_eq_v2])?;
 
     db.query(&format!("PURGE TRACE '{}'", t2.to_hex()))?;
 
     assert_eq!(
         model_mv_rows(&db)?,
         vec![("a".to_string(), 1), ("z".to_string(), 1)],
-        "materialized view v must count S v3 once and keep zero-span-ID row"
+        "materialized view v must count partial S v3 once, exclude equal-version v2 live row, and keep zero-span-ID row"
     );
     assert_eq!(
         model_rollup_rows(&db)?,
         vec![("a".to_string(), 1), ("z".to_string(), 1)],
-        "rollup view r must count S v3 once and keep zero-span-ID row"
+        "rollup view r must count partial S v3 once, exclude equal-version v2 live row, and keep zero-span-ID row"
     );
 
-    // Because stored delete rows were kept during rebuild, MV v retains the v2 tombstone
-    // watermark for kept_del_id and ignores a later stale v1 row for that key.
+    // Because stored delete rows were kept during rebuild, both MV v and standalone rollup r
+    // retain the v2 tombstone watermark for kept_del_id and ignore a later stale v1 row.
     let stale_d_v1 = versioned_model_span(t3, kept_del_id, "d", "", 1, false);
     db.ingest_spans(vec![stale_d_v1])?;
     assert_eq!(
         model_mv_rows(&db)?,
         vec![("a".to_string(), 1), ("z".to_string(), 1)],
         "materialized view v must keep stored delete watermarks across rebuild"
+    );
+    assert_eq!(
+        model_rollup_rows(&db)?,
+        vec![("a".to_string(), 1), ("z".to_string(), 1)],
+        "standalone rollup view r must keep stored delete watermarks across rebuild"
     );
     Ok(())
 }
@@ -2261,5 +2280,174 @@ fn view_rebuild_propagates_delete_mark_lookup_error_and_stays_pending() -> Resul
     assert!(!dir.0.join("span_views.pending").exists());
     assert!(model_mv_rows(&reopened)?.is_empty());
     assert!(model_rollup_rows(&reopened)?.is_empty());
+    Ok(())
+}
+
+
+fn collect_files_recursive(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    if root.is_file() {
+        out.push(root.to_path_buf());
+        return Ok(());
+    }
+    for entry in fs::read_dir(root)? {
+        let p = entry?.path();
+        if p.is_dir() {
+            collect_files_recursive(&p, out)?;
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn view_rebuild_keeps_delete_marks_for_late_retry_and_reopen() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    create_model_mv_and_rollup(&db)?;
+    db.query(
+        "CREATE ROLLUP VIEW r_max BUCKET 60s GROUP BY model \
+         METRICS COUNT, MAX(cost_usd) AS peak",
+    )?;
+    db.query("CREATE ROLLUP VIEW r_acme BUCKET 60s GROUP BY model METRICS COUNT TENANT 'acme'")?;
+    db.query(
+        "CREATE MATERIALIZED VIEW v_aj ENGINE = AggregatingMergeTree ORDER BY (model, k) \
+         AS SELECT model, k, count() AS n FROM spans ARRAY JOIN ['x', 'y'] AS k GROUP BY model, k",
+    )?;
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let t3 = TraceId::new_random();
+    let s1_id = SpanId::new_random();
+    let s2_id = SpanId::new_random();
+    let b_id = SpanId::new_random();
+
+    let make_acme_span =
+        |tid: TraceId, sid: SpanId, model: &str, user_id: &str, ver: i64, del: bool| {
+            let mut sp = versioned_model_span(tid, sid, model, user_id, ver, del);
+            sp.cost_usd = 5.0;
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String("acme".into()));
+            sp
+        };
+
+    let s1_v1 = make_acme_span(t1, s1_id, "a", "", 1, false);
+    let s2_v1 = make_acme_span(t3, s2_id, "a", "", 1, false);
+    let b_v1 = make_acme_span(t2, b_id, "b", "bob", 1, false);
+    db.ingest_spans(vec![s1_v1.clone(), s2_v1.clone(), b_v1])?;
+    db.query("FLUSH")?;
+
+    // Delete S1 and S2 at version 2 via LWW dedup path, then rebuild via PURGE TRACE T2.
+    let s1_del_v2 = make_acme_span(t1, s1_id, "a", "", 2, true);
+    let s2_del_v2 = make_acme_span(t3, s2_id, "a", "", 2, true);
+    db.ingest_spans_lww(vec![s1_del_v2, s2_del_v2])?;
+    db.query(&format!("PURGE TRACE '{}'", t2.to_hex()))?;
+
+    // Late retry of S1 at version 1 BEFORE reopen.
+    db.ingest_spans(vec![s1_v1])?;
+
+    let assert_all_empty_and_max_readable = |db: &TrajectDb, stage: &str| -> Result<()> {
+        assert!(
+            model_mv_rows(db)?.is_empty(),
+            "{stage}: v must have no model a"
+        );
+        assert!(
+            model_rollup_rows(db)?.is_empty(),
+            "{stage}: r must have no model a"
+        );
+        let max_qr = db.query_rollup_view("r_max", "", None, None)?;
+        assert!(
+            max_qr.rows.is_empty(),
+            "{stage}: r_max must be readable and have no model a: {:?}",
+            max_qr.rows
+        );
+        let acme_qr = db.query_rollup_view("r_acme", "acme", None, None)?;
+        assert!(
+            acme_qr.rows.is_empty(),
+            "{stage}: r_acme (TENANT 'acme') must have no model a: {:?}",
+            acme_qr.rows
+        );
+        let aj_rows = db
+            .query("SELECT model, k, n FROM v_aj ORDER BY model, k")?
+            .rows;
+        assert!(
+            aj_rows.is_empty(),
+            "{stage}: ARRAY JOIN view v_aj must have no model a: {:?}",
+            aj_rows
+        );
+        Ok(())
+    };
+
+    assert_all_empty_and_max_readable(&db, "before_reopen")?;
+    drop(db);
+
+    let reopened = dir.open()?;
+    assert_all_empty_and_max_readable(&reopened, "after_reopen")?;
+
+    // Late retry of S2 at version 1 AFTER reopen must also be rejected by persisted delete records.
+    reopened.ingest_spans(vec![s2_v1])?;
+    assert_all_empty_and_max_readable(&reopened, "after_reopen_late_s2")?;
+    drop(reopened);
+    Ok(())
+}
+
+#[test]
+fn view_rebuild_omits_user_scoped_rls_delete_marks_from_view_files() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    create_model_mv_and_rollup(&db)?;
+    db.query(
+        "CREATE MATERIALIZED VIEW v_aj ENGINE = AggregatingMergeTree ORDER BY (model, k) \
+         AS SELECT model, k, count() AS n FROM spans ARRAY JOIN ['x', 'y'] AS k GROUP BY model, k",
+    )?;
+    db.query("CREATE ROLE alice_role WRITE API_KEY 'test_alice_rls_key'")?;
+    db.query("GRANT WRITE ON spans TO alice_role")?;
+    db.query("CREATE POLICY p_alice ON spans FOR alice_role USING (user_id = 'alice')")?;
+
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    let s_id = SpanId::new_random();
+    let s2_id = SpanId::new_random();
+    let s_v1 = versioned_model_span(t1, s_id, "a", "alice", 1, false);
+    let s2_v1 = versioned_model_span(t2, s2_id, "a", "alice", 1, false);
+    db.ingest_spans_as_role(vec![s_v1, s2_v1], Some("alice_role"))?;
+    db.query("FLUSH")?;
+
+    // Delete S1 via LWW dedup path (leaving an active user_id=alice delete mark in lww_tombstones)
+    // and S2 via plain delete (leaving stored delete row erased by DELETE USER 'alice' below).
+    let s_del_v2 = versioned_model_span(t1, s_id, "a", "alice", 2, true);
+    let s2_del_v2 = versioned_model_span(t2, s2_id, "a", "alice", 2, true);
+    db.ingest_spans_lww_as_role(vec![s_del_v2], Some("alice_role"))?;
+    db.ingest_spans_as_role(vec![s2_del_v2], Some("alice_role"))?;
+
+    db.query("DELETE USER 'alice'")?;
+    db.mv_catalog().flush()?;
+    drop(db);
+
+    let mut view_files = Vec::new();
+    collect_files_recursive(&dir.0.join("mv_states"), &mut view_files)?;
+    collect_files_recursive(&dir.0.join("rollup_records"), &mut view_files)?;
+    for name in ["incremental_mvs.timv", "rollup_views.snapshot"] {
+        let p = dir.0.join(name);
+        if p.is_file() {
+            view_files.push(p);
+        }
+    }
+    assert!(
+        !view_files.is_empty(),
+        "expected persisted view state files under {}",
+        dir.0.display()
+    );
+    for path in view_files {
+        let bytes = fs::read(&path)?;
+        assert!(
+            !bytes.windows(b"alice".len()).any(|w| w == b"alice"),
+            "view file {} must not retain erased user_id 'alice'",
+            path.display()
+        );
+    }
     Ok(())
 }

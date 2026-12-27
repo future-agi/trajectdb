@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::crypto::aead::KeyRing;
 use crate::error::{DbError, Result};
 use crate::model::ids::{SpanId, TraceId};
-use crate::model::span::SpanLwwKey;
+use crate::model::span::{Span, SpanLwwKey};
 use crate::storage::seen_store::{
     KeyedRecordStore, RunHandle, StoreRecord, remove_unlisted_runs,
 };
@@ -38,6 +38,52 @@ const MAX_LWW_TOMBSTONE_RUNS: usize = 4_096;
 /// Spill hot tombstones to a sorted `.rrun` file once the in-memory map reaches this size,
 /// bounding RAM without ever evicting or forgetting a tombstone.
 const LWW_TOMBSTONE_SPILL_THRESHOLD: usize = 65_536;
+
+const VIEW_MARK_TENANT_FIELDS: [&str; 4] = ["project_id", "tenant_id", "org_id", "workspace_id"];
+
+/// Input batch delivered to span view rebuild callbacks: either active delete marks (sent before
+/// the scan so newer live rows replace them) or scanned winning span batches.
+pub(crate) enum SpanRebuildInput<'a> {
+    Spans(&'a [Span]),
+    DeleteMarks(&'a [(SpanLwwKey, u64)]),
+}
+
+/// Return `true` when `key`'s tenant scope is eligible for span view rebuild filtering and delete
+/// records: either the scope contains no `=` binding (empty or bare tenant/project/org/workspace
+/// ID), or every `;`-separated `col=val` binding names only `project_id`, `tenant_id`, `org_id`,
+/// or `workspace_id`. Scopes naming other columns (such as `user_id=alice`) return `false` so
+/// erased identifiers are never written back into view state files.
+pub(crate) fn view_uses_mark(key: &SpanLwwKey) -> bool {
+    let scope = key.tenant_scope.as_str();
+    if !scope.contains('=') {
+        return true;
+    }
+    scope.split(';').all(|part| {
+        let Some((name, _value)) = part.split_once('=') else {
+            return false;
+        };
+        VIEW_MARK_TENANT_FIELDS.contains(&name)
+    })
+}
+
+/// Extract the rollup routing tenant for a delete mark satisfying [`view_uses_mark`], matching
+/// [`crate::model::span::Span::routing_tenant`] priority order.
+pub(crate) fn mark_routing_tenant(key: &SpanLwwKey) -> &str {
+    let scope = key.tenant_scope.as_str();
+    if !scope.contains('=') {
+        return scope;
+    }
+    let bound = |column: &str| {
+        scope.split(';').find_map(|part| {
+            let (name, value) = part.split_once('=')?;
+            (name == column && !value.is_empty()).then_some(value)
+        })
+    };
+    VIEW_MARK_TENANT_FIELDS
+        .iter()
+        .find_map(|field| bound(field))
+        .unwrap_or("")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LwwTombstoneRecord {
@@ -620,29 +666,35 @@ impl LwwTombstoneStore {
         )
     }
 
+    /// Stream every active `(SpanLwwKey, deleted_version)` across hot memory and on-disk runs,
+    /// stopping immediately if `f` returns an error.
+    pub fn try_for_each_active_key(
+        &self,
+        kr: Option<&KeyRing>,
+        mut f: impl FnMut(SpanLwwKey, u64) -> Result<()>,
+    ) -> Result<()> {
+        if self.store.is_empty() {
+            return Ok(());
+        }
+        self.store.try_for_each_merged(kr, |kb, rec| {
+            if !rec.active {
+                return Ok(());
+            }
+            let key = decode_lww_key(kb)?;
+            f(key, rec.version)
+        })
+    }
+
     /// Stream every active `(SpanLwwKey, deleted_version)` across hot memory and on-disk runs.
     pub fn for_each_active_key(
         &self,
         kr: Option<&KeyRing>,
         mut f: impl FnMut(SpanLwwKey, u64),
     ) -> Result<()> {
-        if self.store.is_empty() {
-            return Ok(());
-        }
-        let mut decode_err: Option<DbError> = None;
-        self.store.for_each_merged(kr, |kb, rec| {
-            if decode_err.is_some() || !rec.active {
-                return;
-            }
-            match decode_lww_key(kb) {
-                Ok(key) => f(key, rec.version),
-                Err(e) => decode_err = Some(e),
-            }
-        })?;
-        if let Some(e) = decode_err {
-            return Err(e);
-        }
-        Ok(())
+        self.try_for_each_active_key(kr, |k, v| {
+            f(k, v);
+            Ok(())
+        })
     }
 
     /// Capture a cheap, lock-free read snapshot of hot records plus immutable `Arc<RunHandle>`s.
@@ -837,5 +889,44 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn view_uses_mark_and_routing_tenant_filter_scopes() {
+        let make_key = |scope: &str| SpanLwwKey {
+            tenant_scope: scope.into(),
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            raw_span_id: None,
+        };
+        for (scope, expected_tenant) in [
+            ("", ""),
+            ("acme", "acme"),
+            ("project_id=p1", "p1"),
+            ("tenant_id=acme", "acme"),
+            ("org_id=o1", "o1"),
+            ("workspace_id=w1", "w1"),
+            ("project_id=p1;tenant_id=acme", "p1"),
+            ("org_id=o1;workspace_id=w1", "o1"),
+            ("tenant_id=a=b", "a=b"),
+        ] {
+            let k = make_key(scope);
+            assert!(view_uses_mark(&k), "scope '{scope}' must be eligible");
+            assert_eq!(
+                mark_routing_tenant(&k),
+                expected_tenant,
+                "routing tenant mismatch for '{scope}'"
+            );
+        }
+        for rejected in [
+            "user_id=alice",
+            "project_id=acme;user_id=alice",
+            "tenant_id=acme;custom_col=foo",
+            "tenant_id=acme;bare",
+            "custom=val",
+        ] {
+            let k = make_key(rejected);
+            assert!(!view_uses_mark(&k), "scope '{rejected}' must be rejected");
+        }
     }
 }

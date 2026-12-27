@@ -71,7 +71,7 @@
 //! - [`LEVEL_UINT64_TRUTHINESS`]: `UInt64` and wide-integer truthiness.
 //! - [`LEVEL_VECTOR_RANK_READS_ROWS`]: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
 //! - [`LEVEL_VECTOR_WIDTH_MISMATCH_ERROR`]: vector query width mismatch errors and mixed-width coverage reporting in ranking queries.
-//! - [`LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS`]: filtering out live stored rows superseded by active LWW delete marks during local span view rebuilds.
+//! - [`LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS`]: excluding live stored rows superseded by eligible active LWW delete marks and keeping those delete marks as delete records during local span materialized view rebuilds.
 //! - [`LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`]: all-match tenant scope checks on existing voice sessions.
 //! - [`LEVEL_VOICE_TELEMETRY_NULLS`]: nullable/unknown voice telemetry defaults.
 //! - [`LEVEL_WIDE_INT_TOPK`]: wide-integer (`UInt64`/`Int128`/`UInt128`) numeric Top-K ordering in custom-table queries.
@@ -834,10 +834,12 @@ pub const LEVEL_AUDIO_CEIL_END_MS: u32 = 3;
 /// during rolling upgrades.
 pub const LEVEL_VECTOR_WIDTH_MISMATCH_ERROR: u32 = 3;
 
-/// First level at which local span view rebuilds filter out live stored rows whose LWW version is
-/// less than or equal to an active delete mark while preserving zero-span-ID rows and stored delete
-/// rows. Below level 3 (levels 1 and 2, including mixed-version rolling upgrades with `v1.13.2`),
-/// replicated apply and shards below level 3 preserve `v1.13.2` span view rebuild behavior.
+/// First level at which local span materialized view rebuilds exclude live stored rows whose LWW
+/// version is less than or equal to an eligible active delete mark and keep those delete marks as
+/// delete records (standalone stores apply the same rule to rollup views, while shards preserve
+/// `v1.13.2` rollup rebuild behavior until snapshots carry rollup views). Below level 3 (levels 1
+/// and 2, including mixed-version rolling upgrades with `v1.13.2`), replicated apply and shards
+/// below level 3 preserve `v1.13.2` materialized view rebuild behavior.
 pub const LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS: u32 = 3;
 
 /// First level at which Multi-Raft apply erases matching branch overlay spans, overlay evals, and

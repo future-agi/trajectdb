@@ -1881,8 +1881,7 @@ fn is_trackable(span: &Span) -> bool {
     span.trace_id != TraceId::ZERO || span.span_id != SpanId::ZERO
 }
 
-fn encode_rollup_lww_key(span: &Span) -> Vec<u8> {
-    let k = span.lww_key();
+fn encode_rollup_lww_key_parts(k: &crate::model::span::SpanLwwKey) -> Vec<u8> {
     let raw_sid = k.raw_span_id.as_deref().unwrap_or("");
     let mut out = Vec::with_capacity(k.tenant_scope.len() + 28 + raw_sid.len());
     out.extend_from_slice(&(k.tenant_scope.len() as u16).to_le_bytes());
@@ -1892,6 +1891,10 @@ fn encode_rollup_lww_key(span: &Span) -> Vec<u8> {
     out.extend_from_slice(&(raw_sid.len() as u16).to_le_bytes());
     out.extend_from_slice(raw_sid.as_bytes());
     out
+}
+
+fn encode_rollup_lww_key(span: &Span) -> Vec<u8> {
+    encode_rollup_lww_key_parts(&span.lww_key())
 }
 
 #[derive(Debug, Default)]
@@ -3932,7 +3935,11 @@ impl IncrementalRollupEngine {
         &self,
         snapshot_path: &Path,
         kr: Option<&KeyRing>,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
+        keep_deleted_spans: bool,
+        scan: impl FnOnce(
+            &mut dyn FnMut(crate::engine::lww_tombstones::SpanRebuildInput<'_>) -> Result<()>,
+            &dyn Fn(&str) -> bool,
+        ) -> Result<()>,
     ) -> Result<()> {
         let mut reg = self
             .registry
@@ -3984,34 +3991,99 @@ impl IncrementalRollupEngine {
         }
         let rebuild_res: Result<()> = (|| {
             scan(
-                &mut |batch| {
+                &mut |input| {
                     if fresh.views.is_empty() {
                         return Ok(());
                     }
-                    for chunk in batch.chunks(1_024) {
-                        for (key, view) in &fresh.views {
-                            let mut state = view
-                                .state
-                                .write()
-                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                            // Each LWW winner arrives once from the winner scan, so no lookup
-                            // against earlier spilled runs is needed here.
-                            for span in chunk {
-                                if !span.is_lww_deleted()
-                                    && (key.0.is_empty()
-                                        || key.0.as_str() == span.routing_tenant().as_ref())
-                                {
-                                    view.ingest_one_locked(&mut state, span, &mut scratch, budget_mode);
+                    match input {
+                        crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch) => {
+                            for chunk in batch.chunks(1_024) {
+                                for (key, view) in &fresh.views {
+                                    let mut state = view
+                                        .state
+                                        .write()
+                                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                    // Delete marks arrive before the scan, and each surviving LWW
+                                    // winner arrives once from the winner scan. Newer runs shadow
+                                    // earlier spilled runs, so no lookup against earlier spills is
+                                    // needed here.
+                                    for span in chunk {
+                                        if (keep_deleted_spans || !span.is_lww_deleted())
+                                            && (key.0.is_empty()
+                                                || key.0.as_str() == span.routing_tenant().as_ref())
+                                        {
+                                            view.ingest_one_locked(
+                                                &mut state,
+                                                span,
+                                                &mut scratch,
+                                                budget_mode,
+                                            );
+                                        }
+                                    }
+                                    let hot_len = state.seen.hot_len();
+                                    #[cfg(test)]
+                                    self.rebuild_peak_hot_records
+                                        .fetch_max(hot_len, std::sync::atomic::Ordering::AcqRel);
+                                    if hot_len >= ROLLUP_RECORD_SPILL_THRESHOLD
+                                        || state.hot_seen_bytes >= MAX_INLINE_RECORD_BYTES
+                                    {
+                                        self.spill_rebuild_view(&mut state, &runs_dir, kr)?;
+                                    }
                                 }
                             }
-                            let hot_len = state.seen.hot_len();
-                            #[cfg(test)]
-                            self.rebuild_peak_hot_records
-                                .fetch_max(hot_len, std::sync::atomic::Ordering::AcqRel);
-                            if hot_len >= ROLLUP_RECORD_SPILL_THRESHOLD
-                                || state.hot_seen_bytes >= MAX_INLINE_RECORD_BYTES
-                            {
-                                self.spill_rebuild_view(&mut state, &runs_dir, kr)?;
+                        }
+                        crate::engine::lww_tombstones::SpanRebuildInput::DeleteMarks(marks) => {
+                            for chunk in marks.chunks(1_024) {
+                                let prepared: Vec<(&str, Vec<u8>, u64)> = chunk
+                                    .iter()
+                                    .filter(|(mark_key, _)| {
+                                        crate::engine::lww_tombstones::view_uses_mark(mark_key)
+                                            && (mark_key.trace_id != TraceId::ZERO
+                                                || mark_key.span_id != SpanId::ZERO)
+                                    })
+                                    .map(|(mark_key, version)| {
+                                        (
+                                            crate::engine::lww_tombstones::mark_routing_tenant(
+                                                mark_key,
+                                            ),
+                                            encode_rollup_lww_key_parts(mark_key),
+                                            *version,
+                                        )
+                                    })
+                                    .collect();
+                                if prepared.is_empty() {
+                                    continue;
+                                }
+                                for (key, view) in &fresh.views {
+                                    let mut state = view
+                                        .state
+                                        .write()
+                                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                                    let mut inserted_any = false;
+                                    for (mark_tenant, lk, version) in &prepared {
+                                        if key.0.is_empty() || key.0.as_str() == *mark_tenant {
+                                            state.insert_seen(
+                                                lk.clone(),
+                                                RollupSeenRecord::without_contribution(
+                                                    *version, true, 0,
+                                                ),
+                                            );
+                                            inserted_any = true;
+                                        }
+                                    }
+                                    if !inserted_any {
+                                        continue;
+                                    }
+                                    let hot_len = state.seen.hot_len();
+                                    #[cfg(test)]
+                                    self.rebuild_peak_hot_records
+                                        .fetch_max(hot_len, std::sync::atomic::Ordering::AcqRel);
+                                    if hot_len >= ROLLUP_RECORD_SPILL_THRESHOLD
+                                        || state.hot_seen_bytes >= MAX_INLINE_RECORD_BYTES
+                                    {
+                                        self.spill_rebuild_view(&mut state, &runs_dir, kr)?;
+                                    }
+                                }
                             }
                         }
                     }
@@ -6836,8 +6908,8 @@ mod record_store_tests {
             .map(|i| span(1_000 + i, 0, "m1", 3.0, 1, false))
             .collect();
         let err = eng
-            .rebuild_from_spans(&snap, None, |update, _| {
-                update(&batch)?;
+            .rebuild_from_spans(&snap, None, false, |update, _| {
+                update(crate::engine::lww_tombstones::SpanRebuildInput::Spans(&batch))?;
                 assert!(
                     !run_files(&runs_dir).is_empty(),
                     "scan of 70,000 spans must spill a run before the error"

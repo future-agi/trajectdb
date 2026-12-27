@@ -817,14 +817,14 @@ impl<V: StoreRecord> KeyedRecordStore<V> {
 
     /// Stream every merged `(key, value)` across in-memory hot records and on-disk runs,
     /// newest record winning per key.
-    pub fn for_each_merged(
+    pub fn try_for_each_merged(
         &self,
         kr: Option<&KeyRing>,
-        mut f: impl FnMut(&[u8], &V),
+        mut f: impl FnMut(&[u8], &V) -> Result<()>,
     ) -> Result<()> {
         if self.runs.is_empty() {
             for (k, v) in self.hot_iter() {
-                f(k, v);
+                f(k, v)?;
             }
             return Ok(());
         }
@@ -867,13 +867,24 @@ impl<V: StoreRecord> KeyedRecordStore<V> {
                 None
             };
             if let Some(rec) = from_mem {
-                f(&key, rec);
+                f(&key, rec)?;
             } else if let Some(raw) = from_runs {
                 let rec = V::decode(&raw)?;
-                f(&key, &rec);
+                f(&key, &rec)?;
             }
         }
         Ok(())
+    }
+
+    pub fn for_each_merged(
+        &self,
+        kr: Option<&KeyRing>,
+        mut f: impl FnMut(&[u8], &V),
+    ) -> Result<()> {
+        self.try_for_each_merged(kr, |k, v| {
+            f(k, v);
+            Ok(())
+        })
     }
 
     /// Number of records held only in memory.

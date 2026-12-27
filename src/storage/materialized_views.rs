@@ -3294,8 +3294,7 @@ impl SeenSpanRecord {
     }
 }
 
-pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
-    let lk = span.lww_key();
+pub(crate) fn encode_span_lww_key_parts(lk: &crate::model::span::SpanLwwKey) -> Vec<u8> {
     let t = lk.tenant_scope.as_bytes();
     let r = lk.raw_span_id.as_deref().unwrap_or("").as_bytes();
     let mut out = Vec::with_capacity(4 + t.len() + 16 + 8 + 4 + r.len());
@@ -3306,6 +3305,10 @@ pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
     out.extend_from_slice(&(r.len() as u32).to_le_bytes());
     out.extend_from_slice(r);
     out
+}
+
+pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
+    encode_span_lww_key_parts(&span.lww_key())
 }
 
 fn decode_legacy_seen_key_str(key_str: &str) -> Vec<u8> {
@@ -6760,7 +6763,10 @@ impl MaterializedViewCatalog {
     pub(crate) fn rebuild_span_views(
         &self,
         kr: Option<&KeyRing>,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
+        scan: impl FnOnce(
+            &mut dyn FnMut(crate::engine::lww_tombstones::SpanRebuildInput<'_>) -> Result<()>,
+            &dyn Fn(&str) -> bool,
+        ) -> Result<()>,
     ) -> Result<()> {
         let _io_guard = self
             .io_lock
@@ -6802,26 +6808,90 @@ impl MaterializedViewCatalog {
             }
             Ok(())
         };
+        let array_join_counts: Vec<Option<usize>> = replacements
+            .iter()
+            .map(|fresh| {
+                (!fresh.def.const_array_joins.is_empty())
+                    .then(|| fresh.def.const_array_join_combinations().len())
+            })
+            .collect();
         let empty = HashMap::new();
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
-        scan(&mut |batch| {
-            for fresh in &mut replacements {
-                // The scan emits each LWW winner once, including tombstone
-                // watermarks. No lookups against earlier spills are necessary.
-                for span in batch {
-                    fresh.ingest_span_tracked(
-                        span,
-                        &empty,
-                        &mut groups,
-                        &mut seen,
-                        canonical_mode,
-                    );
-                    groups.clear();
-                    seen.clear();
-                    if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
-                        spill(fresh)?;
+        scan(&mut |input| {
+            if replacements.is_empty() {
+                return Ok(());
+            }
+            match input {
+                crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch) => {
+                    for fresh in &mut replacements {
+                        // Delete marks arrive before the scan, and the scan emits each
+                        // surviving LWW winner once (at version > any active delete mark).
+                        // Newer runs shadow earlier spilled mark runs, so no lookups against
+                        // earlier spills are necessary.
+                        for span in batch {
+                            fresh.ingest_span_tracked(
+                                span,
+                                &empty,
+                                &mut groups,
+                                &mut seen,
+                                canonical_mode,
+                            );
+                            groups.clear();
+                            seen.clear();
+                            if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
+                                spill(fresh)?;
+                            }
+                        }
+                    }
+                }
+                crate::engine::lww_tombstones::SpanRebuildInput::DeleteMarks(marks) => {
+                    let encoded_marks: Vec<(Vec<u8>, u64)> = marks
+                        .iter()
+                        .filter(|(key, _)| {
+                            crate::engine::lww_tombstones::view_uses_mark(key)
+                                && (key.trace_id != TraceId::ZERO || key.span_id != SpanId::ZERO)
+                        })
+                        .map(|(key, version)| (encode_span_lww_key_parts(key), *version))
+                        .collect();
+                    if encoded_marks.is_empty() {
+                        return Ok(());
+                    }
+                    for (fresh, &aj_count) in
+                        replacements.iter_mut().zip(array_join_counts.iter())
+                    {
+                        for (base_key, version) in &encoded_marks {
+                            let rec = SeenSpanRecord {
+                                version: *version,
+                                is_deleted: true,
+                                has_full_contribs: true,
+                                cost_provenance: crate::model::span::CostProvenance::Legacy,
+                                pricing_hash: None,
+                                group_key: String::new(),
+                                contribs: Vec::new(),
+                            };
+                            match aj_count {
+                                None => {
+                                    fresh.seen_store.insert_mem(base_key.clone(), rec);
+                                    if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
+                                        spill(fresh)?;
+                                    }
+                                }
+                                Some(combos) => {
+                                    for idx in 0..combos {
+                                        let mut k = Vec::with_capacity(base_key.len() + 5);
+                                        k.extend_from_slice(base_key);
+                                        k.push(0xFE);
+                                        k.extend_from_slice(&(idx as u32).to_le_bytes());
+                                        fresh.seen_store.insert_mem(k, rec.clone());
+                                        if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
+                                            spill(fresh)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -12519,7 +12589,7 @@ mod tests {
                     done.send((fenced, rows, scored)).unwrap();
                 });
                 during = Some(result.recv_timeout(Duration::from_secs(5)));
-                update(&[kept])
+                update(crate::engine::lww_tombstones::SpanRebuildInput::Spans(&[kept]))
             }).unwrap();
             assert_eq!(during.unwrap().unwrap(), (true, 0, 1));
         });
