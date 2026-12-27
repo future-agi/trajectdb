@@ -241,6 +241,12 @@ pub fn span_overlay_key_for(span: &SpanRecord) -> String {
     span_overlay_key(&span.display_trace_id(), &span.display_span_id())
 }
 
+#[inline]
+fn is_unattributed_overlay_span(sp: &SpanRecord) -> bool {
+    crate::storage::columnar_seg::purge_identity(sp)
+        == crate::model::span::SpanIdentity::Text("")
+}
+
 /// Version 1 tombstones contain only the span ID. Never let one delete
 /// multiple traces. Resolve it against the available base on read or merge.
 fn legacy_bindings<'a>(
@@ -4627,6 +4633,59 @@ impl BranchCatalog {
         Ok(traces)
     }
 
+    /// Collect all non-zero `(trace_id, span_id)` pairs of overlay spans without a user identity
+    /// (`purge_identity` is empty text), across `branches` and `main_overlays`, optionally
+    /// restricted to `allowed_tenants`, branches whose `updated_at_ns <= max_updated_at_ns`, and
+    /// rows whose `write_seq <= max_write_seq`.
+    pub fn unattributed_overlay_span_ids_with_options(
+        &self,
+        allowed_tenants: Option<&[&str]>,
+        max_updated_at_ns: Option<i64>,
+        max_write_seq: Option<u64>,
+    ) -> Result<HashSet<(TraceId, SpanId)>> {
+        if let Some(allowed) = allowed_tenants
+            && allowed.is_empty()
+        {
+            return Ok(HashSet::new());
+        }
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let tenant_matches = |tenant_id: &str| {
+            allowed_tenants.is_none_or(|allowed| allowed.contains(&tenant_id))
+        };
+        let mut ids = HashSet::new();
+        for (namespace, meta) in g
+            .branches
+            .iter()
+            .map(|((t, _), m)| (t.as_str(), m))
+            .chain(g.main_overlays.iter().map(|(t, m)| (t.as_str(), m)))
+        {
+            if !tenant_matches(namespace) {
+                continue;
+            }
+            if let Some(cap_ns) = max_updated_at_ns
+                && meta.updated_at_ns > cap_ns
+            {
+                continue;
+            }
+            for (k, sp) in &meta.overlay_spans {
+                let wseq = meta.span_write_seqs.get(k).copied().unwrap_or(0);
+                if max_write_seq.is_some_and(|cap| wseq > cap) {
+                    continue;
+                }
+                if !sp.trace_id.is_zero()
+                    && !sp.span_id.is_zero()
+                    && is_unattributed_overlay_span(sp)
+                {
+                    ids.insert((sp.trace_id, sp.span_id));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     /// Erase matching overlay spans and linked overlay evals from every branch in every tenant
     /// and durably persist the catalog before returning.
     ///
@@ -4644,6 +4703,7 @@ impl BranchCatalog {
     {
         self.purge_user_overlays_with_options(
             matches_span,
+            |_, _| false,
             exclusive_traces,
             erased_spans,
             None,
@@ -4656,10 +4716,15 @@ impl BranchCatalog {
     /// Erase matching overlay spans and linked overlay evals, optionally restricted to
     /// `allowed_tenants` and rows whose `write_seq <= max_write_seq`, persisting atomically when
     /// `persist` is true and rolling back in-memory state on I/O error.
+    ///
+    /// For overlay spans carrying no user identity (`purge_identity` is empty text), `is_copy` is
+    /// consulted with the branch namespace and overlay row; rows for which it returns `true` are
+    /// erased alongside direct user matches, while all others remain untouched.
     #[allow(clippy::too_many_arguments)]
-    pub fn purge_user_overlays_with_options<F>(
+    pub fn purge_user_overlays_with_options<F, C>(
         &self,
         matches_span: F,
+        is_copy: C,
         exclusive_traces: &HashSet<TraceId>,
         erased_spans: &HashSet<(TraceId, SpanId)>,
         allowed_tenants: Option<&[&str]>,
@@ -4669,6 +4734,7 @@ impl BranchCatalog {
     ) -> Result<(usize, usize)>
     where
         F: Fn(&SpanRecord) -> bool,
+        C: Fn(&str, &SpanRecord) -> bool,
     {
         if let Some(allowed) = allowed_tenants
             && allowed.is_empty()
@@ -4685,7 +4751,7 @@ impl BranchCatalog {
         let mut prev_branches: Vec<((String, String), BranchMeta)> = Vec::new();
         let mut prev_main: Vec<(String, BranchMeta)> = Vec::new();
 
-        let scrub_meta = |meta: &mut BranchMeta| -> (usize, usize) {
+        let scrub_meta = |namespace: &str, meta: &mut BranchMeta| -> (usize, usize) {
             if let Some(cap_ns) = max_updated_at_ns
                 && meta.updated_at_ns > cap_ns
             {
@@ -4695,7 +4761,9 @@ impl BranchCatalog {
             let mut local_erased_spans: HashSet<(TraceId, SpanId)> = HashSet::new();
             let mut local_other_user_traces: HashSet<TraceId> = HashSet::new();
             for (k, sp) in &meta.overlay_spans {
-                if matches_span(sp) {
+                if matches_span(sp)
+                    || (is_unattributed_overlay_span(sp) && is_copy(namespace, sp))
+                {
                     let wseq = meta.span_write_seqs.get(k).copied().unwrap_or(0);
                     if max_write_seq.is_none_or(|cap| wseq <= cap) {
                         local_erased_span_keys.push(k.clone());
@@ -4750,7 +4818,7 @@ impl BranchCatalog {
                 continue;
             }
             let snap = meta.clone();
-            let (s_cnt, e_cnt) = scrub_meta(meta);
+            let (s_cnt, e_cnt) = scrub_meta(&k.0, meta);
             if s_cnt > 0 || e_cnt > 0 {
                 prev_branches.push((k.clone(), snap));
                 spans_removed += s_cnt;
@@ -4762,7 +4830,7 @@ impl BranchCatalog {
                 continue;
             }
             let snap = meta.clone();
-            let (s_cnt, e_cnt) = scrub_meta(meta);
+            let (s_cnt, e_cnt) = scrub_meta(k, meta);
             if s_cnt > 0 || e_cnt > 0 {
                 prev_main.push((k.clone(), snap));
                 spans_removed += s_cnt;

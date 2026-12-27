@@ -7945,6 +7945,8 @@ impl TrajectDb {
                                     target,
                                     None,
                                     None,
+                                    None,
+                                    None,
                                     allowed.as_deref(),
                                     None,
                                     Some(marker.catalog_seq),
@@ -26060,6 +26062,12 @@ impl TrajectDb {
                             && self.branches.has_any_overlays()
                         {
                             let mem_snap = db.span_memtable.snapshot_all();
+                            let tomb_kr = db.config.resolved_key_ring();
+                            let durable_tombs = db
+                                .use_durable_lww_tombstones()
+                                .then_some((&db.lww_tombstones, tomb_kr.as_ref()));
+                            let legacy_tombs = (!db.use_durable_lww_tombstones())
+                                .then_some(&db.legacy_lww_tombstones);
                             for marker in &branch_overlay_markers {
                                 if !marker.scope.allows_any() {
                                     continue;
@@ -26072,6 +26080,8 @@ impl TrajectDb {
                                     SpanUserMatch::purge(uid),
                                     None,
                                     None,
+                                    durable_tombs,
+                                    legacy_tombs,
                                     allowed.as_deref(),
                                     None,
                                     Some(marker.catalog_seq),
@@ -26661,6 +26671,12 @@ impl TrajectDb {
         let (branch_spans_removed, branch_evals_removed) =
             if !branch_markers.is_empty() && self.branches.has_any_overlays() {
                 let mem_snap = db.span_memtable.snapshot_all();
+                let tomb_kr = db.config.resolved_key_ring();
+                let durable_tombs = db
+                    .use_durable_lww_tombstones()
+                    .then_some((&db.lww_tombstones, tomb_kr.as_ref()));
+                let legacy_tombs =
+                    (!db.use_durable_lww_tombstones()).then_some(&db.legacy_lww_tombstones);
                 let mut total_s = 0usize;
                 let mut total_e = 0usize;
                 for marker in &branch_markers {
@@ -26675,6 +26691,8 @@ impl TrajectDb {
                         target,
                         merkle_links.as_ref(),
                         Some(&ivf_excluded_ids),
+                        durable_tombs,
+                        legacy_tombs,
                         allowed.as_deref(),
                         None,
                         Some(marker.catalog_seq),
@@ -34452,6 +34470,12 @@ impl TrajectDb {
                             && self.branches.has_any_overlays()
                         {
                             let mem_snap = db.span_memtable.snapshot_all();
+                            let tomb_kr = db.config.resolved_key_ring();
+                            let durable_tombs = db
+                                .use_durable_lww_tombstones()
+                                .then_some((&db.lww_tombstones, tomb_kr.as_ref()));
+                            let legacy_tombs = (!db.use_durable_lww_tombstones())
+                                .then_some(&db.legacy_lww_tombstones);
                             for marker in &local_branch_markers {
                                 if !marker.scope.allows_any() {
                                     continue;
@@ -34464,6 +34488,8 @@ impl TrajectDb {
                                     span_target,
                                     None,
                                     Some(&replicated_ivf_excluded_ids),
+                                    durable_tombs,
+                                    legacy_tombs,
                                     allowed.as_deref(),
                                     None,
                                     Some(marker.catalog_seq),
@@ -52173,6 +52199,28 @@ struct UserTraceLinks {
     erased_spans: HashSet<(TraceId, SpanId)>,
 }
 
+/// Return `true` when live `main` span `sp` carries the same trace/span identity as branch overlay
+/// `row` and fits `namespace` and `row`'s tenant scope. Hashed RLS namespaces (`__rls_b3:`) never
+/// fit because `span_matches_tenant_filter` accepts every span for hashed keys.
+fn main_span_fits_branch_copy(sp: &Span, namespace: &str, row: &Span) -> bool {
+    if namespace.starts_with(HASHED_RLS_BRANCH_TENANT_PREFIX) {
+        return false;
+    }
+    if sp.trace_id != row.trace_id
+        || sp.span_id != row.span_id
+        || sp.raw_trace_id() != row.raw_trace_id()
+        || sp.raw_span_id() != row.raw_span_id()
+    {
+        return false;
+    }
+    let row_scope = row.tenant_scope();
+    if !row_scope.is_empty() && row_scope != sp.tenant_scope() {
+        return false;
+    }
+    namespace == crate::storage::branching::DEFAULT_TENANT_ID
+        || span_matches_branch_namespace(sp, namespace, true)
+}
+
 /// Erase matching branch overlay spans and linked overlay evals across all branches while
 /// main spans are still intact so exclusive-trace checks preserve shared-trace evals.
 #[allow(clippy::too_many_arguments)]
@@ -52183,6 +52231,8 @@ fn erase_branch_overlays_for_user_with_options(
     target: SpanUserMatch<'_>,
     precomputed: Option<&UserTraceLinks>,
     erased_ids: Option<&HashSet<[u8; 24]>>,
+    durable_tombs: Option<(&LwwTombstoneStore, Option<&KeyRing>)>,
+    legacy_tombs: Option<&HashMap<SpanLwwKey, u64>>,
     allowed_tenants: Option<&[&str]>,
     max_updated_at_ns: Option<i64>,
     max_write_seq: Option<u64>,
@@ -52195,36 +52245,74 @@ fn erase_branch_overlays_for_user_with_options(
         .map(|l| l.erased_spans.clone())
         .unwrap_or_default();
 
-    if branches.has_any_overlay_evals() {
-        if precomputed.is_none()
-            && let Some((columnar, mem_spans)) = erased_main_stores
-        {
-            let mut local_ids: HashSet<[u8; 24]> = erased_ids.cloned().unwrap_or_default();
-            if erased_ids.is_none() {
-                for sp in mem_spans {
-                    if target.matches(sp) {
-                        local_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
-                    }
-                }
-                for seg in &columnar.segments {
-                    if !target.may_match(seg) {
-                        continue;
-                    }
-                    for sp in seg.read_all_spans()? {
-                        if target.matches(&sp) {
-                            local_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
-                        }
-                    }
+    let has_evals = branches.has_any_overlay_evals();
+    let unattributed_ids = branches.unattributed_overlay_span_ids_with_options(
+        allowed_tenants,
+        max_updated_at_ns,
+        max_write_seq,
+    )?;
+
+    let mut scanned_main_ids: Option<HashSet<[u8; 24]>> = None;
+    let needs_main_ids = (has_evals && precomputed.is_none()) || !unattributed_ids.is_empty();
+    if needs_main_ids
+        && erased_ids.is_none()
+        && let Some((columnar, mem_spans)) = erased_main_stores
+    {
+        let mut local_ids: HashSet<[u8; 24]> = HashSet::new();
+        for sp in mem_spans {
+            if target.matches(sp) {
+                local_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+            }
+        }
+        for seg in &columnar.segments {
+            if !target.may_match(seg) {
+                continue;
+            }
+            for sp in seg.read_all_spans()? {
+                if target.matches(&sp) {
+                    local_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
                 }
             }
+        }
+        scanned_main_ids = Some(local_ids);
+    }
+    let main_ids: Option<&HashSet<[u8; 24]>> = erased_ids.or(scanned_main_ids.as_ref());
+
+    let mut main_spans_by_trace: HashMap<TraceId, Vec<Span>> = HashMap::new();
+    if !unattributed_ids.is_empty()
+        && let (Some((columnar, mem_spans)), Some(ids)) = (erased_main_stores, main_ids)
+    {
+        let candidate_traces: HashSet<TraceId> = unattributed_ids
+            .iter()
+            .filter(|&&(tid, sid)| ids.contains(&pack_ivf_id(tid, sid)))
+            .map(|&(tid, _)| tid)
+            .collect();
+        for tid in candidate_traces {
+            let live = load_trace_spans_from_stores(
+                columnar,
+                mem_spans,
+                &tid,
+                durable_tombs,
+                legacy_tombs,
+            )?;
+            if !live.is_empty() {
+                main_spans_by_trace.insert(tid, live);
+            }
+        }
+    }
+
+    if has_evals {
+        if precomputed.is_none()
+            && let (Some((columnar, mem_spans)), Some(ids)) = (erased_main_stores, main_ids)
+        {
             let links = resolve_user_trace_links_from_stores(
                 columnar,
                 target,
-                &local_ids,
+                ids,
                 mem_spans,
                 false,
-                None,
-                None,
+                durable_tombs,
+                legacy_tombs,
             )?;
             exclusive_traces.extend(links.exclusive_traces);
             erased_spans.extend(links.erased_spans);
@@ -52251,8 +52339,25 @@ fn erase_branch_overlays_for_user_with_options(
         }
     }
 
+    let is_copy = |namespace: &str, row: &Span| -> bool {
+        let Some(spans) = main_spans_by_trace.get(&row.trace_id) else {
+            return false;
+        };
+        let mut matched_any = false;
+        for sp in spans {
+            if main_span_fits_branch_copy(sp, namespace, row) {
+                if !target.matches(sp) {
+                    return false;
+                }
+                matched_any = true;
+            }
+        }
+        matched_any
+    };
+
     branches.purge_user_overlays_with_options(
         |sp| target.matches(sp),
+        is_copy,
         &exclusive_traces,
         &erased_spans,
         allowed_tenants,
@@ -58385,6 +58490,13 @@ fn span_matches_tenant_filter(sp: &Span, target_t: &str, allow_qualified: bool) 
     crate::query::executor::span_satisfies_rls_policies(sp, &pols)
 }
 
+/// Match a span against a branch tenant namespace using the same scope test as `MERGE BRANCH`.
+fn span_matches_branch_namespace(sp: &Span, namespace: &str, allow_qualified: bool) -> bool {
+    span_matches_tenant_filter(sp, namespace, allow_qualified)
+        || sp.routing_tenant().as_ref() == namespace
+        || sp.lww_tenant_scope() == namespace
+}
+
 fn segment_may_contain_tenant(
     zm: &crate::storage::columnar_seg::SegmentZoneMap,
     tenant_id: &str,
@@ -63254,13 +63366,11 @@ impl TrajectDb {
                                             && existing.raw_span_id().map(str::to_string) == raw_sid
                                             && existing.raw_trace_id().map(str::to_string) == raw_tid
                                             && base_tenant_filter.is_none_or(|target_t| {
-                                                span_matches_tenant_filter(
+                                                span_matches_branch_namespace(
                                                     existing,
                                                     target_t,
                                                     allow_qualified,
                                                 )
-                                                    || existing.routing_tenant().as_ref() == target_t
-                                                    || existing.lww_tenant_scope() == target_t
                                             })
                                     })
                                     .collect()
@@ -85093,6 +85203,7 @@ mod tests {
                 let target_tid = TraceId::new_random();
                 let target_sid = SpanId::new_random();
                 let main_target_tid = TraceId::new_random();
+                let main_sid = SpanId::new_random();
                 let bob_tid = TraceId::new_random();
                 let bob_sid = SpanId::new_random();
 
@@ -85100,7 +85211,7 @@ mod tests {
                     let main_tid = if by_trace { target_tid } else { main_target_tid };
                     db.ingest_span(Span {
                         trace_id: main_tid,
-                        span_id: SpanId::new_random(),
+                        span_id: main_sid,
                         name: "main_target".into(),
                         user_id: "alice".into(),
                         output_text: "main target text".into(),
@@ -85144,6 +85255,16 @@ mod tests {
                                 output_text: "branch target text".into(),
                                 start_ns: now + 10,
                                 end_ns: now + 1010,
+                                ..Span::default()
+                            },
+                            Span {
+                                trace_id: main_tid,
+                                span_id: main_sid,
+                                name: "branch_unattributed_copy".into(),
+                                user_id: String::new(),
+                                output_text: "branch unattributed copy text".into(),
+                                start_ns: now + 15,
+                                end_ns: now + 1015,
                                 ..Span::default()
                             },
                             Span {
@@ -85223,11 +85344,13 @@ mod tests {
                 );
 
                 // Branch overlay erasure activates strictly at level 3.
+                let main_tid = if by_trace { target_tid } else { main_target_tid };
                 let expected_branch_rows = usize::from(!expect_branch_erased);
                 let branch_rows = leader
                     .query(&format!(
-                        "SELECT trace_id FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
-                        target_tid.to_hex()
+                        "SELECT trace_id FROM spans BRANCH 'alt' WHERE trace_id = '{}' AND span_id = '{}'",
+                        target_tid.to_hex(),
+                        target_sid.to_hex()
                     ))
                     .unwrap()
                     .rows
@@ -85235,6 +85358,19 @@ mod tests {
                 assert_eq!(
                     branch_rows, expected_branch_rows,
                     "{tag} (by_trace={by_trace}): branch overlay span parity mismatch"
+                );
+                let leader_copy_rows = leader
+                    .query(&format!(
+                        "SELECT output_text FROM spans BRANCH 'alt' WHERE trace_id = '{}' AND span_id = '{}'",
+                        main_tid.to_hex(),
+                        main_sid.to_hex()
+                    ))
+                    .unwrap()
+                    .rows
+                    .len();
+                assert_eq!(
+                    leader_copy_rows, expected_branch_rows,
+                    "{tag} (by_trace={by_trace}): leader unattributed branch copy parity mismatch"
                 );
                 let meta = leader.branches.get_branch("alt", "default").unwrap();
                 assert_eq!(
@@ -85267,8 +85403,9 @@ mod tests {
 
                 let follower_branch_rows = follower
                     .query(&format!(
-                        "SELECT trace_id FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
-                        target_tid.to_hex()
+                        "SELECT trace_id FROM spans BRANCH 'alt' WHERE trace_id = '{}' AND span_id = '{}'",
+                        target_tid.to_hex(),
+                        target_sid.to_hex()
                     ))
                     .unwrap()
                     .rows
@@ -85276,6 +85413,19 @@ mod tests {
                 assert_eq!(
                     follower_branch_rows, expected_branch_rows,
                     "{tag} (by_trace={by_trace}): WAL follower branch overlay parity mismatch"
+                );
+                let follower_copy_rows = follower
+                    .query(&format!(
+                        "SELECT output_text FROM spans BRANCH 'alt' WHERE trace_id = '{}' AND span_id = '{}'",
+                        main_tid.to_hex(),
+                        main_sid.to_hex()
+                    ))
+                    .unwrap()
+                    .rows
+                    .len();
+                assert_eq!(
+                    follower_copy_rows, expected_branch_rows,
+                    "{tag} (by_trace={by_trace}): WAL follower unattributed branch copy parity mismatch"
                 );
 
                 // Subsequent MERGE BRANCH alt INTO main must match v1.13.2 at level 2 (restoring
@@ -85285,8 +85435,9 @@ mod tests {
                         .unwrap();
                     let main_target_rows = node
                         .query(&format!(
-                            "SELECT trace_id FROM spans WHERE trace_id = '{}'",
-                            target_tid.to_hex()
+                            "SELECT trace_id FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                            target_tid.to_hex(),
+                            target_sid.to_hex()
                         ))
                         .unwrap()
                         .rows
@@ -85294,6 +85445,19 @@ mod tests {
                     assert_eq!(
                         main_target_rows, expected_branch_rows,
                         "{tag}/{node_tag} (by_trace={by_trace}): post-merge main target span mismatch"
+                    );
+                    let main_copy_rows = node
+                        .query(&format!(
+                            "SELECT output_text FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                            main_tid.to_hex(),
+                            main_sid.to_hex()
+                        ))
+                        .unwrap()
+                        .rows
+                        .len();
+                    assert_eq!(
+                        main_copy_rows, expected_branch_rows,
+                        "{tag}/{node_tag} (by_trace={by_trace}): post-merge main unattributed copy mismatch"
                     );
                     let main_bob_rows = node
                         .query("SELECT user_id FROM spans WHERE user_id = 'bob'")
@@ -85330,6 +85494,8 @@ mod tests {
 
             let target_tid = TraceId::new_random();
             let target_sid = SpanId::new_random();
+            let copy_tid = if by_trace { target_tid } else { TraceId::new_random() };
+            let copy_sid = SpanId::new_random();
             let bob_tid = TraceId::new_random();
             let bob_sid = SpanId::new_random();
             let catalog_path = dir.join("branches").join("catalog.json");
@@ -85338,7 +85504,19 @@ mod tests {
             {
                 let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
                 // Deliberately seed ZERO extended Eval LSM records (no plans/datasets/frames/RL/
-                // experiments/checkpoints) so the emitted purge WAL record has zero extended entries.
+                // experiments/checkpoints) and do NOT call `flush()` so Alice's main span stays in
+                // the WAL and replay sees it before purging main.
+                db.ingest_span(Span {
+                    trace_id: copy_tid,
+                    span_id: copy_sid,
+                    name: "main_alice_before_crash".into(),
+                    user_id: "alice".into(),
+                    output_text: "alice main original".into(),
+                    start_ns: now + 5,
+                    end_ns: now + 1005,
+                    ..Span::default()
+                })
+                .unwrap();
                 db.query("CREATE BRANCH alt").unwrap();
                 db.write_spans_to_branch(
                     "alt",
@@ -85352,6 +85530,16 @@ mod tests {
                             output_text: "alice branch secret".into(),
                             start_ns: now + 10,
                             end_ns: now + 1010,
+                            ..Span::default()
+                        },
+                        Span {
+                            trace_id: copy_tid,
+                            span_id: copy_sid,
+                            name: "branch_unattributed_copy".into(),
+                            user_id: String::new(),
+                            output_text: "alice unattributed copy text".into(),
+                            start_ns: now + 15,
+                            end_ns: now + 1015,
                             ..Span::default()
                         },
                         Span {
@@ -85450,6 +85638,11 @@ mod tests {
                 String::from_utf8_lossy(&pre_purge_catalog_bytes).contains("alice branch secret"),
                 "precondition: restored catalog file must contain the pre-purge branch span"
             );
+            assert!(
+                String::from_utf8_lossy(&pre_purge_catalog_bytes)
+                    .contains("alice unattributed copy text"),
+                "precondition: restored catalog file must contain the unattributed branch copy"
+            );
 
             // Read-write reopen must replay the branch-overlay erasure even with zero extended
             // entries, persist the scrubbed branch catalog, and keep Bob's branch data intact.
@@ -85466,6 +85659,18 @@ mod tests {
                 assert!(
                     target_rows.is_empty(),
                     "by_trace={by_trace}: crash recovery must erase branch overlay span"
+                );
+                let copy_rows = db
+                    .query(&format!(
+                        "SELECT output_text FROM spans BRANCH 'alt' WHERE trace_id = '{}' AND span_id = '{}'",
+                        copy_tid.to_hex(),
+                        copy_sid.to_hex()
+                    ))
+                    .unwrap()
+                    .rows;
+                assert!(
+                    copy_rows.is_empty(),
+                    "by_trace={by_trace}: crash recovery must erase unattributed branch copy on replay"
                 );
                 let meta = db.branches.get_branch("alt", "default").unwrap();
                 assert!(
@@ -85495,6 +85700,17 @@ mod tests {
                     .rows
                     .is_empty(),
                     "by_trace={by_trace}: merge after crash recovery must not restore erased span"
+                );
+                assert!(
+                    db.query(&format!(
+                        "SELECT output_text FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                        copy_tid.to_hex(),
+                        copy_sid.to_hex()
+                    ))
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                    "by_trace={by_trace}: merge after crash recovery must not restore unattributed copy"
                 );
                 assert_eq!(
                     db.query("SELECT user_id FROM spans WHERE user_id = 'bob'")
@@ -85564,22 +85780,47 @@ mod tests {
             ));
             let _ = fs::remove_dir_all(&dir_l2);
             let l2_tid = TraceId::new_random();
+            let l2_copy_tid = if by_trace { l2_tid } else { TraceId::new_random() };
+            let l2_copy_sid = SpanId::new_random();
             {
                 let db = TrajectDb::open(DbConfig::new(&dir_l2)).unwrap();
+                db.ingest_span(Span {
+                    trace_id: l2_copy_tid,
+                    span_id: l2_copy_sid,
+                    name: "l2_main_alice".into(),
+                    user_id: "alice".into(),
+                    output_text: "l2 main alice".into(),
+                    start_ns: now + 5,
+                    end_ns: now + 1005,
+                    ..Span::default()
+                })
+                .unwrap();
                 db.query("CREATE BRANCH alt").unwrap();
                 db.write_spans_to_branch(
                     "alt",
                     "default",
-                    vec![Span {
-                        trace_id: l2_tid,
-                        span_id: SpanId::new_random(),
-                        name: "l2_branch_span".into(),
-                        user_id: "alice".into(),
-                        output_text: "keep at level 2".into(),
-                        start_ns: now + 10,
-                        end_ns: now + 1010,
-                        ..Span::default()
-                    }],
+                    vec![
+                        Span {
+                            trace_id: l2_tid,
+                            span_id: SpanId::new_random(),
+                            name: "l2_branch_span".into(),
+                            user_id: "alice".into(),
+                            output_text: "keep at level 2".into(),
+                            start_ns: now + 10,
+                            end_ns: now + 1010,
+                            ..Span::default()
+                        },
+                        Span {
+                            trace_id: l2_copy_tid,
+                            span_id: l2_copy_sid,
+                            name: "l2_unattributed_copy".into(),
+                            user_id: String::new(),
+                            output_text: "keep copy at level 2".into(),
+                            start_ns: now + 15,
+                            end_ns: now + 1015,
+                            ..Span::default()
+                        },
+                    ],
                 )
                 .unwrap();
                 crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 88, || {
@@ -85595,7 +85836,7 @@ mod tests {
                 let db = TrajectDb::open(DbConfig::new(&dir_l2)).unwrap();
                 let rows = db
                     .query(&format!(
-                        "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}'",
+                        "SELECT name FROM spans BRANCH 'alt' WHERE trace_id = '{}' AND name = 'l2_branch_span'",
                         l2_tid.to_hex()
                     ))
                     .unwrap()
@@ -85604,6 +85845,19 @@ mod tests {
                     rows.len(),
                     1,
                     "by_trace={by_trace}: replaying a level-2 purge WAL record must preserve branch overlays"
+                );
+                let copy_rows = db
+                    .query(&format!(
+                        "SELECT output_text FROM spans BRANCH 'alt' WHERE trace_id = '{}' AND span_id = '{}'",
+                        l2_copy_tid.to_hex(),
+                        l2_copy_sid.to_hex()
+                    ))
+                    .unwrap()
+                    .rows;
+                assert_eq!(
+                    copy_rows.len(),
+                    1,
+                    "by_trace={by_trace}: replaying a level-2 purge WAL record must preserve unattributed branch copies"
                 );
             }
 

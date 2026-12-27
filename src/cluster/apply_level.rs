@@ -824,12 +824,14 @@ pub const LEVEL_AUDIO_CEIL_END_MS: u32 = 3;
 /// during rolling upgrades.
 pub const LEVEL_VECTOR_WIDTH_MISMATCH_ERROR: u32 = 3;
 
-/// First level at which Multi-Raft apply erases matching branch overlay spans, overlay evals, and
-/// trace-matching branch tombstones within the caller's authorized branch tenant namespaces during
-/// `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}` (while keeping main-store and
-/// branch-overlay decisions separate), matching direct and migration execution. Below it (including
-/// level-2 clusters running `v1.13.2`), replicated apply preserves `v1.13.2` behavior without
-/// touching branch overlays so rolling upgrades never diverge.
+/// First level at which Multi-Raft apply erases matching branch overlay spans (including branch
+/// overlay rows without a `user_id` whose fitting live `main` spans with the same `(trace_id,
+/// span_id)` all belong to the erased user), overlay evals, and trace-matching branch tombstones
+/// within the caller's authorized branch tenant namespaces during `DELETE USER`, `PURGE TRACE`,
+/// and `DELETE /api/v1/traces/{id}` (while keeping main-store and branch-overlay decisions
+/// separate), matching direct and migration execution. Below it (including level-2 clusters
+/// running `v1.13.2`), replicated apply preserves `v1.13.2` behavior without writing branch-overlay
+/// markers or touching branch overlays so rolling upgrades never diverge.
 pub const LEVEL_GDPR_BRANCH_OVERLAY_ERASURE: u32 = 3;
 
 /// First level at which Multi-Raft apply erases Merkle payload bytes and media ACL entries for
