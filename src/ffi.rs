@@ -171,7 +171,9 @@ impl TrajectDbHandle {
         {
             let bundle = LockedBundle::acquire(p, None)?;
             let work_dir = bundle.prepare_workspace()?;
-            let db = match TrajectDb::open(DbConfig::new(&work_dir)) {
+            let mut cfg = DbConfig::new(&work_dir);
+            cfg.single_server = true;
+            let db = match TrajectDb::open(cfg) {
                 Ok(db) => db,
                 Err(e) => {
                     let _ = bundle.retire_workspace(&work_dir);
@@ -189,7 +191,9 @@ impl TrajectDbHandle {
             });
         }
 
-        let db = TrajectDb::open_path(p)?;
+        let mut cfg = DbConfig::new(p);
+        cfg.single_server = true;
+        let db = TrajectDb::open(cfg)?;
         Ok(Self {
             db: Some(db),
             mode: HandleMode::Directory,
