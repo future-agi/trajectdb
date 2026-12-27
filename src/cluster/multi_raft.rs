@@ -136313,25 +136313,75 @@ mod shared_refusal_tests {
         }
 
         let li = cluster.leader_idx();
-        let before_mismatch = cluster
-            .group(li)
+        let leader_grp = cluster.group(li);
+        let l3 = crate::cluster::apply_level::LEVEL_REFUSALS_SHARED;
+
+        // First verify the leader pre-check (#339) refuses a merge of a branch the leader does not
+        // have before appending anything to the Raft log.
+        let log_len_before_precheck = leader_grp.status().unwrap().log_len;
+        let precheck_err = cluster.try_propose_http(
+            "POST",
+            "/api/v1/branches/merge",
+            "",
+            br#"{"source":"follower_only_branch_0","target":"main"}"#,
+            sr_admin_headers(),
+            Duration::from_secs(10),
+        );
+        assert!(
+            matches!(precheck_err, Err(DbError::NotFound(_))),
+            "leader pre-check must refuse missing branch before log with NotFound, got: {precheck_err:?}"
+        );
+        assert_eq!(
+            leader_grp.status().unwrap().log_len,
+            log_len_before_precheck,
+            "leader pre-check refusal must leave Raft log length unchanged"
+        );
+
+        let before_mismatch = leader_grp
             .runtime
             .lock()
             .unwrap()
             .apply_results
             .mismatch_events();
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin_super".into(),
+            resolved_role: Some("admin_super".into()),
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
         let mut last_idx = 0u64;
         for k in 0..10 {
             let body = format!(
                 r#"{{"source":"follower_only_branch_{k}","target":"main"}}"#
             );
-            let rec = cluster.propose_http(
-                "POST",
-                "/api/v1/branches/merge",
-                "",
-                body.as_bytes(),
-                sr_admin_headers(),
-            );
+            let (idx, term) = {
+                let mut rt = leader_grp.runtime.lock().unwrap();
+                let term = rt.node.current_term;
+                let bytes = MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: term,
+                    method: "POST".into(),
+                    path: "/api/v1/branches/merge".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(body.as_bytes()),
+                    headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                }
+                .to_log_bytes(l3);
+                let idx = rt.node.propose(bytes).unwrap();
+                rt.locally_proposed_entries.insert(idx, term);
+                rt.pending_http_readbacks.insert(idx);
+                (idx, term)
+            };
+            cluster.node(li).manager().wake_peers();
+            cluster.node(li).manager().notify_applier();
+            let rec = leader_grp
+                .wait_for_commit(idx, term, 0, Duration::from_secs(10))
+                .unwrap_or_else(|e| panic!("merge #{k} wait_for_commit failed: {e:?}"));
             assert_eq!(rec.http_status, Some(404), "merge #{k} must return 404 from leader");
             last_idx = rec.index;
         }
