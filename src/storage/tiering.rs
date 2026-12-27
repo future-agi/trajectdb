@@ -1391,7 +1391,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
     dst_dir: impl AsRef<Path>,
     segments_only: bool,
     key_ring: Option<&crate::crypto::aead::KeyRing>,
-    check_segment: impl Fn(&str, &[u8]) -> Result<()>,
+    check_segment: impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> (Result<TapeArchiveReport>, bool, usize) {
     let (res, any_chunk, written, _) = restore_tape_archive_checked_with_keyring_and_merge(
         tape_path,
@@ -1400,7 +1400,6 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
         false,
         key_ring,
         check_segment,
-        |_| {},
     );
     (res, any_chunk, written)
 }
@@ -1413,8 +1412,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
     segments_only: bool,
     allow_chunk_merge: bool,
     key_ring: Option<&crate::crypto::aead::KeyRing>,
-    check_segment: impl Fn(&str, &[u8]) -> Result<()>,
-    mut on_segment: impl FnMut(&Path),
+    mut check_segment: impl FnMut(&str, &[u8]) -> Result<()>,
 ) -> TapeRestoreMergeOutcome {
     let (mut report, entries) = match read_and_verify_tape_archive(tape_path) {
         Ok(v) => v,
@@ -1453,10 +1451,6 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
         if is_chunk_file && norm_lower.starts_with("chunks/") && !norm_rel.starts_with("chunks/") {
             norm_rel = format!("chunks/{}", &norm_rel["chunks/".len()..]);
         }
-        let full = base.join(&norm_rel);
-        if is_segment {
-            on_segment(&full);
-        }
         if segments_only {
             if is_chunk_file {
                 continue;
@@ -1469,14 +1463,17 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
                     Vec::new(),
                 );
             }
-            if let Err(e) = check_segment(&norm_rel, &raw) {
-                return (Err(e), false, 0, Vec::new());
-            }
+        }
+        if is_segment
+            && let Err(e) = check_segment(&norm_rel, &raw)
+        {
+            return (Err(e), false, 0, Vec::new());
         }
         if allow_chunk_merge && is_chunk_file {
             merge_chunks.push((norm_rel, raw));
             continue;
         }
+        let full = base.join(&norm_rel);
         if is_chunk_file && full.exists() {
             let live = match fs::read(&full) {
                 Ok(b) => b,
@@ -2017,6 +2014,41 @@ mod tests {
         assert_eq!(on2, "opaque.before-8-1025.1.ttape");
         assert_eq!(fs::read(&op1).unwrap(), o1);
         assert_eq!(fs::read(&op2).unwrap(), o2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_restore_runs_segment_callback_without_segments_only_before_writing() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_check_cb_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tape = dir.join("check_cb.ttape");
+        let dst = dir.join("dst");
+        let entries = vec![
+            ("chunks/pack_00000001.pak".into(), b"chunk-payload-bytes".to_vec()),
+            ("segments/seg_00000001.tseg".into(), vec![7u8; 256]),
+        ];
+        write_tape_archive(&tape, &entries).unwrap();
+
+        let mut seen = Vec::new();
+        let (res, any_chunk, written) = restore_tape_archive_checked_with_keyring(
+            &tape,
+            &dst,
+            false,
+            None,
+            |name, bytes| {
+                seen.push((name.to_string(), bytes.len()));
+                Err(DbError::InvalidArgument("refused before write".into()))
+            },
+        );
+        assert!(matches!(res, Err(DbError::InvalidArgument(_))));
+        assert!(!any_chunk);
+        assert_eq!(written, 0);
+        assert_eq!(seen, vec![("segments/seg_00000001.tseg".to_string(), 256)]);
+        assert!(!dst.join("chunks/pack_00000001.pak").exists());
+        assert!(!dst.join("segments/seg_00000001.tseg").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

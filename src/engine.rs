@@ -23160,17 +23160,71 @@ impl TrajectDb {
                 allow_chunk_merge,
                 kr.as_ref(),
                 |name, bytes| {
+                    let expected_path = data_dir.join(name);
+                    held_segment_guards.push(
+                        crate::storage::columnar_seg::SegmentDropGuard::acquire(&expected_path),
+                    );
+                    let open_tape_seg = || -> Result<ColumnarSegment> {
+                        let store =
+                            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+                        store.put(name, bytes)?;
+                        ColumnarSegment::open_remote_with_keyring(
+                            expected_path.clone(),
+                            name.to_owned(),
+                            bytes.len() as u64,
+                            store,
+                            kr.clone(),
+                        )
+                    };
+                    if !segments_only {
+                        if !new_rules {
+                            return Ok(());
+                        }
+                        let mut opened_seg: Option<ColumnarSegment> = None;
+                        let sid = match crate::storage::columnar_seg::infer_seg_id_from_path(
+                            Path::new(name),
+                        ) {
+                            Some(id) => id,
+                            None => match open_tape_seg() {
+                                Ok(seg) => {
+                                    let id = seg.zonemap.segment_id;
+                                    opened_seg = Some(seg);
+                                    id
+                                }
+                                Err(_) => return Ok(()),
+                            },
+                        };
+                        if let Some(rec) = db.tier_manager.records.get(&sid)
+                            && rec.tier == StorageTier::ArchiveTape
+                            && let Some(saved_hash) = db.tier_manager.tape_hashes.get(&sid)
+                            && saved_hash.0 != crate::crypto::blake3::hash(bytes)
+                        {
+                            let tape_desc =
+                                rec.tape_path.as_deref().unwrap_or(rec.file_name.as_str());
+                            return Err(DbError::InvalidArgument(format!(
+                                "cannot restore tape entry '{name}': segment {sid} is already archived on tape '{tape_desc}' with different contents; nothing was changed; restore this tape into an empty database"
+                            )));
+                        }
+                        if db.columnar.has_bucket_segment_id(sid) {
+                            let tape_seg = match opened_seg {
+                                Some(seg) => seg,
+                                None => open_tape_seg()?,
+                            };
+                            if let Some(obj_key) = db.columnar.find_mismatched_bucket_object(
+                                sid,
+                                &tape_seg,
+                                db.tier_manager.records.get(&sid),
+                            ) {
+                                return Err(DbError::InvalidArgument(format!(
+                                    "cannot restore tape entry '{name}': segment {sid} already exists in object store at '{obj_key}' with different contents; nothing was changed; restore this tape into an empty database"
+                                )));
+                            }
+                        }
+                        return Ok(());
+                    }
                     // The archive has already passed CRC and BLAKE3 verification.
                     // Decode its rows without writing over the destination segment.
-                    let store = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
-                    store.put(name, bytes)?;
-                    let seg = ColumnarSegment::open_remote_with_keyring(
-                        data_dir.join(name),
-                        name.to_owned(),
-                        bytes.len() as u64,
-                        store,
-                        kr.clone(),
-                    )?;
+                    let seg = open_tape_seg()?;
                     // Raw hydration alone would revive pending erasures. Require
                     // proof that *every row* is still live on tape, even rows with
                     // only shared hashes or no hashes at all. An exact offload is
@@ -23192,7 +23246,6 @@ impl TrajectDb {
                                 "cannot verify live tape offload for segment {sid} after purge"
                             )));
                         }
-                        let expected_path = data_dir.join(name);
                         let expected_fname = name.strip_prefix("segments/");
                         let all_same_local = matching_mounted.all(|mounted| {
                             mounted.remote_key.is_none()
@@ -23229,11 +23282,6 @@ impl TrajectDb {
                         Ok(true)
                     })?;
                     Ok(())
-                },
-                |path| {
-                    held_segment_guards.push(
-                        crate::storage::columnar_seg::SegmentDropGuard::acquire(path),
-                    );
                 },
             );
 

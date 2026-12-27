@@ -7460,13 +7460,28 @@ fn tape_direct_record_put_aside_on_hash_bitflip_name_digit_and_mismatched_hash()
             "record A must name put-aside file {prev}: {rec_a:?}"
         );
 
-        db.query(&format!("RESTORE FROM TAPE '{prev}'")).unwrap();
+        // Restoring into `db` while record A still holds `hash_b != hash_a` is refused with
+        // InvalidArgument; restoring the put-aside tape into an empty database recovers `s1`.
+        let err = db
+            .query(&format!("RESTORE FROM TAPE '{prev}'"))
+            .expect_err("mismatched saved offload_hash must refuse restore into db");
+        assert!(matches!(err, DbError::InvalidArgument(_)), "expected InvalidArgument, got {err:?}");
+        let restore_dir = std::env::temp_dir().join(format!(
+            "tape_direct_file_a_restore_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut rcfg = DbConfig::new(&restore_dir);
+        rcfg.copy_allowed_dir = Some(dir.clone());
+        let restore_db = TrajectDb::open(rcfg).unwrap();
+        restore_db.restore_from_tape(backups.join(&prev)).unwrap();
         assert_eq!(
-            db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+            restore_db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
             s1.output_text
         );
 
+        drop(restore_db);
         drop(db);
+        let _ = fs::remove_dir_all(&restore_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

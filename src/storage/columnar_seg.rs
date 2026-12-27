@@ -4862,6 +4862,19 @@ impl ColumnarSegment {
         self.remote_key.is_some() && !self.path.exists()
     }
 
+    /// Returns `true` when `other` matches this segment's ID, file length, row count,
+    /// start-time bounds, LSN bounds, and per-section CRC directory.
+    pub(crate) fn matches_remote_metadata(&self, other: &ColumnarSegment) -> bool {
+        self.zonemap.segment_id == other.zonemap.segment_id
+            && self.file_size_bytes == other.file_size_bytes
+            && self.zonemap.row_count == other.zonemap.row_count
+            && self.zonemap.min_start_ns == other.zonemap.min_start_ns
+            && self.zonemap.max_start_ns == other.zonemap.max_start_ns
+            && self.zonemap.min_lsn == other.zonemap.min_lsn
+            && self.zonemap.max_lsn == other.zonemap.max_lsn
+            && self.footer.section_crcs == other.footer.section_crcs
+    }
+
     /// Verify the deferred whole-file CRC32C on legacy `.tseg` segments that predate per-section
     /// CRCs. No-op once verified or on modern segments carrying `section_crcs`.
     pub fn verify_legacy_crc(&self) -> Result<()> {
@@ -11486,6 +11499,73 @@ impl ColumnarStore {
         !self.pending_cold.is_empty()
     }
 
+    /// Returns `true` when any mounted cold-remote segment or detached `pending_cold` entry
+    /// carries `segment_id`.
+    pub(crate) fn has_bucket_segment_id(&self, segment_id: u64) -> bool {
+        self.segments
+            .iter()
+            .any(|s| s.is_cold_remote() && s.zonemap.segment_id == segment_id)
+            || self.pending_cold.iter().any(|(fname, rkey, _)| {
+                infer_seg_id_from_path(Path::new(fname))
+                    .or_else(|| {
+                        Path::new(rkey)
+                            .file_name()
+                            .and_then(|n| infer_seg_id_from_path(Path::new(n)))
+                    })
+                    == Some(segment_id)
+            })
+    }
+
+    /// Checks whether `candidate` (opened from a tape archive) differs from any mounted
+    /// cold-remote segment or detached `pending_cold` entry carrying `segment_id`.
+    ///
+    /// Returns `Some(object_key)` naming the existing object-store file when a difference is found.
+    pub(crate) fn find_mismatched_bucket_object(
+        &self,
+        segment_id: u64,
+        candidate: &ColumnarSegment,
+        tier_record: Option<&crate::storage::tiering::SegmentTierRecord>,
+    ) -> Option<String> {
+        for seg in &self.segments {
+            if seg.is_cold_remote()
+                && seg.zonemap.segment_id == segment_id
+                && !seg.matches_remote_metadata(candidate)
+            {
+                let obj = seg
+                    .remote_key
+                    .clone()
+                    .unwrap_or_else(|| seg.path.to_string_lossy().into_owned());
+                return Some(obj);
+            }
+        }
+        for (fname, rkey, pending_size) in &self.pending_cold {
+            let pending_sid = infer_seg_id_from_path(Path::new(fname)).or_else(|| {
+                Path::new(rkey)
+                    .file_name()
+                    .and_then(|n| infer_seg_id_from_path(Path::new(n)))
+            });
+            if pending_sid != Some(segment_id) {
+                continue;
+            }
+            if candidate.zonemap.segment_id != segment_id
+                || candidate.file_size_bytes != *pending_size
+            {
+                return Some(rkey.clone());
+            }
+            if let Some(rec) = tier_record
+                && (rec.cold_key.as_deref() == Some(rkey.as_str())
+                    || rec.file_name == *fname
+                    || (rec.cold_key.is_none() && rec.file_name.is_empty()))
+                && (candidate.zonemap.row_count != rec.row_count
+                    || candidate.zonemap.min_start_ns != rec.min_start_ns
+                    || candidate.zonemap.max_start_ns != rec.max_start_ns)
+            {
+                return Some(rkey.clone());
+            }
+        }
+        None
+    }
+
     /// open-time WAL replay of a delete must not skip a legacy segment on an unverified
     /// zonemap or Bloom. Verifies every mounted segment whose deferred whole-file CRC32C is still
     /// pending; the error names the file or object key. A verified segment clears its pending CRC
@@ -13164,7 +13244,7 @@ fn delete_remote_segment_object(store: &dyn ObjectStore, key: &str) -> bool {
     seg_deleted && tidx_deleted
 }
 
-fn infer_seg_id_from_path(path: &Path) -> Option<u64> {
+pub(crate) fn infer_seg_id_from_path(path: &Path) -> Option<u64> {
     let fname = path.file_name()?.to_str()?;
     let inner = fname.strip_prefix("seg_")?.strip_suffix(".tseg")?;
     inner.split('_').next()?.parse::<u64>().ok()
@@ -16284,5 +16364,150 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bucket_segment_metadata_comparison_detects_mounted_and_pending_cold_differences() {
+        use crate::storage::tiering::{SegmentTierRecord, StorageTier};
+
+        let root = std::env::temp_dir().join(format!(
+            "tdb_bucket_meta_cmp_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let dir_x = root.join("x");
+        let dir_y = root.join("y");
+        let dir_z = root.join("z");
+        let obj_store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+
+        let make_span = |name: &str, user: &str, start_ns: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            user_id: user.into(),
+            start_ns,
+            end_ns: start_ns + 100,
+            ..Span::default()
+        };
+        let ts = 1_700_000_000_000_000_000u64;
+
+        let mut store_x = ColumnarStore::open(&dir_x).unwrap();
+        let seg_x = store_x.flush_spans(&[make_span("span_alpha", "user_x", ts)], 1, 1).unwrap();
+        let x_bytes = fs::read(&seg_x.path).unwrap();
+        let x_size = x_bytes.len() as u64;
+        let rkey = "cold/node-x/segments/seg_00000001.tseg".to_string();
+        obj_store.put(&rkey, &x_bytes).unwrap();
+        assert!(store_x.mark_segment_cold(1, rkey.clone(), Arc::clone(&obj_store)).unwrap());
+        assert!(store_x.has_bucket_segment_id(1));
+        assert!(!store_x.has_bucket_segment_id(2));
+
+        let open_mem = |bytes: &[u8]| -> ColumnarSegment {
+            let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+            mem.put("segments/seg_00000001.tseg", bytes).unwrap();
+            ColumnarSegment::open_remote_with_keyring(
+                dir_x.join("seg_00000001.tseg"),
+                "segments/seg_00000001.tseg".into(),
+                bytes.len() as u64,
+                mem,
+                None,
+            )
+            .unwrap()
+        };
+
+        // Own copy matches mounted bucket segment.
+        let own_copy = open_mem(&x_bytes);
+        assert!(store_x.segments[0].matches_remote_metadata(&own_copy));
+        assert_eq!(store_x.find_mismatched_bucket_object(1, &own_copy, None), None);
+
+        // Foreign segment with identical times, row count, LSNs, and name/user lengths differs by section CRCs.
+        let mut store_y = ColumnarStore::open(&dir_y).unwrap();
+        let seg_y = store_y.flush_spans(&[make_span("span_bravo", "user_y", ts)], 1, 1).unwrap();
+        let y_bytes = fs::read(&seg_y.path).unwrap();
+        let y_cand = open_mem(&y_bytes);
+        assert!(!store_x.segments[0].matches_remote_metadata(&y_cand));
+        assert_eq!(
+            store_x.find_mismatched_bucket_object(1, &y_cand, None).as_deref(),
+            Some(rkey.as_str())
+        );
+
+        // Individual metadata differences (length, row count, start times, LSNs) are each caught.
+        let mut diff_len = own_copy.clone();
+        diff_len.file_size_bytes += 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_len));
+
+        let mut diff_rows = own_copy.clone();
+        diff_rows.zonemap.row_count += 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_rows));
+
+        let mut diff_time = own_copy.clone();
+        diff_time.zonemap.min_start_ns += 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_time));
+
+        let mut diff_lsn = own_copy.clone();
+        diff_lsn.zonemap.max_lsn += 1;
+        assert!(!store_x.segments[0].matches_remote_metadata(&diff_lsn));
+
+        // Detached pending_cold: checks length plus tier record row count and start times.
+        drop(store_x);
+        let pending_store = ColumnarStore::open(&dir_x).unwrap();
+        assert!(pending_store.has_pending_cold());
+        assert!(pending_store.has_bucket_segment_id(1));
+
+        let rec_x = SegmentTierRecord {
+            segment_id: 1,
+            file_name: "seg_00000001.tseg".into(),
+            tier: StorageTier::Cold,
+            min_start_ns: ts,
+            max_start_ns: ts,
+            size_bytes: x_size,
+            row_count: 1,
+            cold_key: Some(rkey.clone()),
+            tape_path: None,
+            updated_ns: ts,
+        };
+        assert_eq!(
+            pending_store.find_mismatched_bucket_object(1, &own_copy, Some(&rec_x)),
+            None
+        );
+
+        // Two-span segment differs in length and row count.
+        let mut store_z = ColumnarStore::open(&dir_z).unwrap();
+        let seg_z = store_z
+            .flush_spans(
+                &[make_span("span_z1", "user_z", ts), make_span("span_z2", "user_z", ts + 5)],
+                1,
+                2,
+            )
+            .unwrap();
+        let z_cand = open_mem(&fs::read(&seg_z.path).unwrap());
+        assert_eq!(
+            pending_store
+                .find_mismatched_bucket_object(1, &z_cand, Some(&rec_x))
+                .as_deref(),
+            Some(rkey.as_str())
+        );
+
+        // Same file length with differing tier-record start time or row count is caught.
+        let mut same_len_diff_time = own_copy.clone();
+        same_len_diff_time.zonemap.min_start_ns = ts + 42;
+        assert_eq!(
+            pending_store
+                .find_mismatched_bucket_object(1, &same_len_diff_time, Some(&rec_x))
+                .as_deref(),
+            Some(rkey.as_str())
+        );
+        let mut same_len_diff_rows = own_copy.clone();
+        same_len_diff_rows.zonemap.row_count = 2;
+        assert_eq!(
+            pending_store
+                .find_mismatched_bucket_object(1, &same_len_diff_rows, Some(&rec_x))
+                .as_deref(),
+            Some(rkey.as_str())
+        );
+
+        drop(pending_store);
+        drop(store_y);
+        drop(store_z);
+        let _ = fs::remove_dir_all(&root);
     }
 }
