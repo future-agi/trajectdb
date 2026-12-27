@@ -1143,6 +1143,13 @@ pub const LEVEL_SPAN_DELETE_ADDED_COLUMNS: u32 = 3;
 /// replicated apply keeps the v1.13.2 single-pass batch fold.
 pub const LEVEL_SPAN_DELETE_BEFORE_PART: u32 = 3;
 
+/// First level at which Multi-Raft apply keeps an active durable LWW delete mark intact when a
+/// higher-version partial span (`has_incomplete_partial_mask()`) arrives across plain writes,
+/// merged LWW writes, WAL log followers, and open-time WAL replay: only a complete higher-version
+/// row clears the delete mark. Single servers, direct writes, and standalone migrations apply this
+/// unconditionally; below level 3 (levels 1 and 2), replicated apply keeps the v1.13.2 behaviour.
+pub const LEVEL_PARTIAL_KEEP_DELETE_MARK: u32 = 3;
+
 /// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
 /// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
 /// level (levels 1 and 2), replicated apply preserves the v1.13.2 behaviour so rolling upgrades
@@ -4596,6 +4603,20 @@ mod tests {
             });
         }
         assert!(helper_checked_standalone_mig.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn partial_keep_delete_mark_gate_uses_level_3() {
+        assert_eq!(LEVEL_PARTIAL_KEEP_DELETE_MARK, 3);
+        assert!(apply_semantics_at_least(LEVEL_PARTIAL_KEEP_DELETE_MARK));
+        for legacy_lvl in [1u32, LEVEL_PARTIAL_KEEP_DELETE_MARK - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_PARTIAL_KEEP_DELETE_MARK));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_PARTIAL_KEEP_DELETE_MARK);
+            assert!(apply_semantics_at_least(LEVEL_PARTIAL_KEEP_DELETE_MARK));
+        }
     }
 
     #[test]
