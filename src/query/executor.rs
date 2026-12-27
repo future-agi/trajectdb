@@ -91034,7 +91034,12 @@ fn try_custom_table_fast_agg(
                         {
                             return None;
                         }
-                        if !legacy_wide_topk && gk_col.is_some_and(col_is_wide_int) {
+                        let single_plain_group_col = group_keys.len() == 1
+                            && matches!(group_keys.first(), Some(CustomGroupKey::Column(_)));
+                        if !legacy_wide_topk
+                            && !single_plain_group_col
+                            && gk_col.is_some_and(col_is_wide_int)
+                        {
                             return None;
                         }
                         order_by.push(crate::storage::custom_tables::CtAggOrderKey {

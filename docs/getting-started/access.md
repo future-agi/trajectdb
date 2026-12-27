@@ -77,12 +77,14 @@ Before installing Studio, choose a release whose assets include `server.py` and
 `TRAJECTDB_VERSION` to that release tag. Older releases may lack Studio assets.
 There is no fallback to a branch tip.
 
-Where `--with-studio` gets Studio depends on the directory you run it from:
+Where `--with-studio` gets Studio depends on how you invoke the script:
 
-* From the checkout root, it runs `./studio/install.sh`, which copies
-  `server.py` and `index.html` from the checkout with no checksum. The binary
-  still comes from the release and is checked first.
-* From any other directory, it downloads both Studio files for the release tag.
+* When invoked directly as `./scripts/install.sh` from that TrajectDB checkout
+  root (or with `TRAJECTDB_BUILD_LOCAL=1`), it runs `<checkout>/studio/install.sh`,
+  which copies `server.py` and `index.html` from that checkout with no checksum.
+  The binary still comes from the release unless `TRAJECTDB_BUILD_LOCAL=1` is set.
+* When piped over stdin or run from any other directory, it downloads both
+  Studio files for the release tag and ignores any local `./studio/install.sh`.
   It checks them and the binary archive against `SHA256SUMS.txt` before
   installing either. For an offline download directory, set
   `TRAJECTDB_STUDIO_RAW_URL` to that directory as well.
@@ -98,6 +100,13 @@ copies that checkout's files. For a local build, including when a release is
 unavailable, run `TRAJECTDB_BUILD_LOCAL=1 ./scripts/install.sh --with-studio`
 from the checkout instead.
 This requires [build tools](installation.md#build-from-source) and Python.
+
+Both `scripts/install.sh` and `studio/install.sh` exit non-zero before
+installing anything when given an unknown option. `scripts/install.sh` also
+stops before downloading or installing when `--with-studio` is passed without
+`python3` on `PATH`, and both `scripts/install.sh` and `scripts/install.ps1`
+stop with an error when `TRAJECTDB_BUILD_LOCAL=1` is run outside a TrajectDB
+source checkout instead of falling back to a release download.
 
 ## Homebrew
 

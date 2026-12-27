@@ -577,3 +577,365 @@ fn e2e_uint64_above_i64_max_level2_zone_map_pruning_and_optimize_parity() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn e2e_wide_int_single_key_groupby_topk_200k_within_memory_limit() {
+    let dir = make_temp_dir("groupby_200k_8mib");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    cfg.max_query_memory_bytes = 8 * 1024 * 1024;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    // 200,000 distinct ids below 2^63 plus extra hits on top ids (including count ties broken by
+    // user_id ASC) so the exact top 10 rows are deterministic and identical across all 5 types.
+    const DISTINCT_IDS: usize = 200_000;
+    let boosted: &[(i64, usize)] = &[
+        (9_000, 6),
+        (2_000, 5),
+        (5_000, 5),
+        (1_500, 4),
+        (4_500, 4),
+        (7_500, 4),
+        (300, 3),
+        (600, 3),
+        (1_200, 3),
+        (1_800, 3),
+        (2_400, 3),
+        (3_600, 3),
+    ];
+    let expected: Vec<(String, i64)> = vec![
+        ("9000".into(), 7),
+        ("2000".into(), 6),
+        ("5000".into(), 6),
+        ("1500".into(), 5),
+        ("4500".into(), 5),
+        ("7500".into(), 5),
+        ("300".into(), 4),
+        ("600".into(), 4),
+        ("1200".into(), 4),
+        ("1800".into(), 4),
+    ];
+
+    let mut reference_rows: Option<Vec<(String, i64)>> = None;
+    for (tag, col_type) in [
+        ("u64", "UInt64"),
+        ("i128", "Int128"),
+        ("u128", "UInt128"),
+        ("null_u64", "Nullable(UInt64)"),
+        ("i64", "Int64"),
+    ] {
+        let tbl = format!("hits_200k_{tag}");
+        db.query(&format!(
+            "CREATE TABLE {tbl} (user_id {col_type}, ts Int64) ENGINE = MergeTree ORDER BY ts"
+        ))
+        .expect("create table");
+
+        for base in (0..DISTINCT_IDS).step_by(10_000) {
+            let mut batch = Vec::with_capacity(10_000);
+            for i in base..(base + 10_000).min(DISTINCT_IDS) {
+                let mut row = std::collections::BTreeMap::new();
+                row.insert("user_id".into(), JsonValue::Int((i + 1) as i64));
+                row.insert("ts".into(), JsonValue::Int(i as i64));
+                batch.push(row);
+            }
+            db.custom_tables()
+                .insert_rows(&tbl, batch)
+                .expect("insert base batch");
+        }
+        let mut extra_batch = Vec::new();
+        let mut ts = DISTINCT_IDS as i64;
+        for &(uid, extra_hits) in boosted {
+            for _ in 0..extra_hits {
+                let mut row = std::collections::BTreeMap::new();
+                row.insert("user_id".into(), JsonValue::Int(uid));
+                row.insert("ts".into(), JsonValue::Int(ts));
+                extra_batch.push(row);
+                ts += 1;
+            }
+        }
+        db.custom_tables()
+            .insert_rows(&tbl, extra_batch)
+            .expect("insert boosted batch");
+        db.query(&format!("OPTIMIZE TABLE {tbl} FINAL"))
+            .expect("optimize table");
+
+        let qr = db
+            .query(&format!(
+                "SELECT user_id, count() FROM {tbl} GROUP BY user_id ORDER BY count() DESC, user_id LIMIT 10"
+            ))
+            .unwrap_or_else(|e| panic!("{tbl} ({col_type}) must succeed under 8 MiB limit: {e}"));
+        let got: Vec<(String, i64)> = qr
+            .rows
+            .iter()
+            .map(|r| {
+                let c = match r[1] {
+                    JsonValue::Int(v) => v,
+                    ref other => panic!("unexpected count value {other:?}"),
+                };
+                (cell_as_text(&r[0]), c)
+            })
+            .collect();
+        assert_eq!(got, expected, "{tbl} ({col_type}) top-10 mismatch");
+        if let Some(ref ref_rows) = reference_rows {
+            assert_eq!(&got, ref_rows, "{tbl} ({col_type}) differs from reference");
+        } else {
+            reference_rows = Some(got);
+        }
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_wide_int_single_key_groupby_topk_1m_single_file_within_memory_limit() {
+    let dir = make_temp_dir("groupby_1m_u64");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    // Full group materialization for 1,000,000 distinct groups (~128 MiB) exceeds 8 MiB.
+    cfg.max_query_memory_bytes = 8 * 1024 * 1024;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    db.query("CREATE TABLE hits_u64_1m (user_id UInt64, ts Int64) ENGINE = MergeTree ORDER BY ts")
+        .expect("create hits_u64_1m");
+
+    const DISTINCT_IDS: usize = 1_000_000;
+    for base in (0..DISTINCT_IDS).step_by(25_000) {
+        let mut batch = Vec::with_capacity(25_000);
+        for i in base..(base + 25_000).min(DISTINCT_IDS) {
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("user_id".into(), JsonValue::Int((i + 1) as i64));
+            row.insert("ts".into(), JsonValue::Int(i as i64));
+            batch.push(row);
+        }
+        db.custom_tables()
+            .insert_rows("hits_u64_1m", batch)
+            .expect("insert 1m batch");
+    }
+    let boosted: &[(i64, usize)] = &[
+        (500_000, 6),
+        (100_000, 5),
+        (900_000, 5),
+        (250_000, 4),
+        (750_000, 4),
+        (50_000, 3),
+        (150_000, 3),
+        (350_000, 3),
+        (650_000, 3),
+        (850_000, 3),
+        (950_000, 3),
+    ];
+    let mut extra_batch = Vec::new();
+    let mut ts = DISTINCT_IDS as i64;
+    for &(uid, extra_hits) in boosted {
+        for _ in 0..extra_hits {
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("user_id".into(), JsonValue::Int(uid));
+            row.insert("ts".into(), JsonValue::Int(ts));
+            extra_batch.push(row);
+            ts += 1;
+        }
+    }
+    db.custom_tables()
+        .insert_rows("hits_u64_1m", extra_batch)
+        .expect("insert 1m boosted");
+    db.query("OPTIMIZE TABLE hits_u64_1m FINAL")
+        .expect("optimize hits_u64_1m to one segment");
+    let (seg_total, _, _) = db
+        .custom_tables()
+        .explain_segment_counts("hits_u64_1m", &[], false)
+        .expect("segment counts for hits_u64_1m");
+    assert_eq!(seg_total, 1, "hits_u64_1m must have exactly one segment");
+
+    let qr = db
+        .query("SELECT user_id, count() FROM hits_u64_1m GROUP BY user_id ORDER BY count() DESC, user_id LIMIT 10")
+        .expect("1M-row single-segment UInt64 GROUP BY Top-K must succeed under 8 MiB limit");
+    let got: Vec<(String, i64)> = qr
+        .rows
+        .iter()
+        .map(|r| {
+            let c = match r[1] {
+                JsonValue::Int(v) => v,
+                ref other => panic!("unexpected count value {other:?}"),
+            };
+            (cell_as_text(&r[0]), c)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("500000".into(), 7),
+            ("100000".into(), 6),
+            ("900000".into(), 6),
+            ("250000".into(), 5),
+            ("750000".into(), 5),
+            ("50000".into(), 4),
+            ("150000".into(), 4),
+            ("350000".into(), 4),
+            ("650000".into(), 4),
+            ("850000".into(), 4),
+        ]
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_nullable_uint128_single_key_groupby_topk_one_and_two_files_and_level2() {
+    let dir = make_temp_dir("nullable_u128_gb");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    db.query("CREATE TABLE n_u128 (id Int64, h Nullable(UInt128)) ENGINE = MergeTree ORDER BY id")
+        .expect("create n_u128");
+    db.query(
+        "INSERT INTO n_u128 VALUES (1, '20000000000000000000'), (2, '100000000000000000000'), (3, NULL)",
+    )
+    .expect("insert file 1");
+    db.query("OPTIMIZE TABLE n_u128 FINAL")
+        .expect("optimize to one file");
+
+    let assert_state = |label: &str| {
+        let desc1 = db
+            .query("SELECT h, count() FROM n_u128 GROUP BY h ORDER BY h DESC LIMIT 1")
+            .expect("desc limit 1");
+        assert_eq!(
+            cell_as_text(&desc1.rows[0][0]),
+            "100000000000000000000",
+            "{label}: Nullable(UInt128) DESC LIMIT 1 must compare numerically"
+        );
+        let asc1 = db
+            .query("SELECT h, count() FROM n_u128 GROUP BY h ORDER BY h ASC LIMIT 1")
+            .expect("asc limit 1");
+        assert_eq!(
+            asc1.rows[0][0],
+            JsonValue::Null,
+            "{label}: Nullable(UInt128) ASC LIMIT 1 must return NULL first"
+        );
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            let l2_desc = db
+                .query("SELECT h, count() FROM n_u128 GROUP BY h ORDER BY h DESC LIMIT 1")
+                .expect("level 2 desc limit 1");
+            assert_eq!(
+                cell_as_text(&l2_desc.rows[0][0]),
+                "20000000000000000000",
+                "{label}: level 2 DESC LIMIT 1 must preserve v1.13.2 text-order result"
+            );
+        }
+        {
+            let _l3 = ApplyLevelScope::enter(3);
+            let l3_desc = db
+                .query("SELECT h, count() FROM n_u128 GROUP BY h ORDER BY h DESC LIMIT 1")
+                .expect("level 3 desc limit 1");
+            assert_eq!(
+                cell_as_text(&l3_desc.rows[0][0]),
+                "100000000000000000000",
+                "{label}: level 3 DESC LIMIT 1 must compare numerically"
+            );
+        }
+    };
+
+    // 1. One optimized segment.
+    let (segs_1, _, _) = db
+        .custom_tables()
+        .explain_segment_counts("n_u128", &[], false)
+        .expect("segment counts for one file");
+    assert_eq!(segs_1, 1, "n_u128 must have one segment after OPTIMIZE");
+    assert_state("one file");
+
+    // 2. Two flushed segments.
+    db.query("INSERT INTO n_u128 VALUES (4, '20000000000000000000')")
+        .expect("insert file 2");
+    db.custom_tables()
+        .flush_table("n_u128")
+        .expect("flush file 2");
+    let (segs_2, _, _) = db
+        .custom_tables()
+        .explain_segment_counts("n_u128", &[], false)
+        .expect("segment counts for two files");
+    assert_eq!(
+        segs_2, 2,
+        "n_u128 must have two segments after second flush"
+    );
+    assert_state("two files");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_encrypted_single_file_quoted_uint64_above_i64_max_19_and_20_digits() {
+    let dir = make_temp_dir("enc_quoted_u64_70k");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.encryption_key = Some([0x5Au8; 32]);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open encrypted db");
+
+    db.query("CREATE TABLE t_enc_u64 (id UInt64, tag Int64) ENGINE = MergeTree ORDER BY id")
+        .expect("create t_enc_u64");
+
+    // 70,000 quoted UInt64 ids above 2^63 mixing 19-digit (9_500_000_000_000_000_000..) and
+    // 20-digit (10_000_000_000_000_000_000..) values across >2 tiles in one encrypted segment.
+    const TOTAL_ROWS: usize = 70_000;
+    const BASE_19: u64 = 9_500_000_000_000_000_000;
+    const BASE_20: u64 = 10_000_000_000_000_000_000;
+    for base in (0..TOTAL_ROWS).step_by(5_000) {
+        let mut batch = Vec::with_capacity(5_000);
+        for i in base..(base + 5_000).min(TOTAL_ROWS) {
+            let k = (i / 2) as u64;
+            let val = if i % 2 == 0 { BASE_19 + k } else { BASE_20 + k };
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("id".into(), JsonValue::String(val.to_string()));
+            row.insert("tag".into(), JsonValue::Int(i as i64));
+            batch.push(row);
+        }
+        db.custom_tables()
+            .insert_rows("t_enc_u64", batch)
+            .expect("insert encrypted batch");
+    }
+    db.query("OPTIMIZE TABLE t_enc_u64 FINAL")
+        .expect("optimize encrypted table to one file");
+
+    let expected_max = (BASE_20 + (TOTAL_ROWS / 2 - 1) as u64).to_string();
+    let expected_min = BASE_19.to_string();
+
+    let scan_desc = db
+        .query("SELECT id FROM t_enc_u64 ORDER BY id DESC LIMIT 1")
+        .expect("encrypted scan DESC LIMIT 1");
+    let scan_asc = db
+        .query("SELECT id FROM t_enc_u64 ORDER BY id ASC LIMIT 1")
+        .expect("encrypted scan ASC LIMIT 1");
+    assert_eq!(
+        cell_as_text(&scan_desc.rows[0][0]),
+        expected_max,
+        "encrypted 70k quoted UInt64 ORDER BY id DESC LIMIT 1 must return numerically largest 20-digit id"
+    );
+    assert_eq!(
+        cell_as_text(&scan_asc.rows[0][0]),
+        expected_min,
+        "encrypted 70k quoted UInt64 ORDER BY id ASC LIMIT 1 must return numerically smallest 19-digit id"
+    );
+
+    let gb_desc = db
+        .query("SELECT id, count() FROM t_enc_u64 GROUP BY id ORDER BY id DESC LIMIT 1")
+        .expect("encrypted groupby DESC LIMIT 1");
+    let gb_asc = db
+        .query("SELECT id, count() FROM t_enc_u64 GROUP BY id ORDER BY id ASC LIMIT 1")
+        .expect("encrypted groupby ASC LIMIT 1");
+    assert_eq!(
+        cell_as_text(&gb_desc.rows[0][0]),
+        expected_max,
+        "encrypted 70k quoted UInt64 GROUP BY id ORDER BY id DESC LIMIT 1 must return numerically largest 20-digit id"
+    );
+    assert_eq!(
+        cell_as_text(&gb_asc.rows[0][0]),
+        expected_min,
+        "encrypted 70k quoted UInt64 GROUP BY id ORDER BY id ASC LIMIT 1 must return numerically smallest 19-digit id"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

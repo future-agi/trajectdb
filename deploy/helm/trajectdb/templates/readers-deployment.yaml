@@ -47,7 +47,7 @@ metadata:
     app: {{ $full }}-readers
     app.kubernetes.io/component: cold-readers
 spec:
-  replicas: {{ .Values.readers.replicas }}
+  replicas: {{ include "trajectdb.hpaReplicas" (dict "kind" "StatefulSet" "namespace" .Release.Namespace "name" (printf "%s-readers" $full) "hpa" (.Values.readers.hpa | default dict) "replicas" .Values.readers.replicas) }}
   serviceName: {{ $full }}-readers
   podManagementPolicy: Parallel
   {{- if $readerPersist }}

@@ -100,6 +100,19 @@ statelessS3:
   enabled: false
   durability: "sync"
   snapshotEvery: 64
+  # Keep the per-shard `/data` PersistentVolumeClaim by default so existing
+  # `statelessS3.enabled=true` releases upgrade cleanly (Kubernetes forbids
+  # modifying `volumeClaimTemplates` on an existing StatefulSet) and each shard's
+  # audit ledger (`/data/audit/siem_audit.jsonl`) and CDC sequence watermark
+  # (`/data/.cdc_seq_hwm`) survive pod replacement.
+  # Set `ephemeralData: true` ONLY on fresh installs (or after
+  # `kubectl delete statefulset <release>-shard --cascade=orphan`) when you
+  # explicitly accept losing the local audit ledger and CDC sequence watermark
+  # whenever a shard pod is replaced.
+  # This value is fixed after install in both directions (switching from
+  # `ephemeralData: true` back to PVC-backed shards also requires deleting the
+  # StatefulSet with `--cascade=orphan` first).
+  ephemeralData: false
 
 clickhouseTcp:
   enabled: false
@@ -119,6 +132,8 @@ shards:
   storageClassName: "fast-nvme"
   storageSize: "200Gi"
   terminationGracePeriodSeconds: 120
+  # Used when multiRaft.enabled=false (and pdb.shards.* is unset). With multiRaft.enabled=true,
+  # the shard PDB defaults to maxUnavailable: 1; set pdb.shards.maxUnavailable or pdb.shards.minAvailable instead.
   minAvailable: 2
   startupProbe:
     periodSeconds: 5
@@ -140,6 +155,7 @@ shards:
     enabled: false
 
 coordinator:
+  # With coordinator.hpa.enabled=true, this is only the start value; tools that render without a cluster should ignore spec.replicas.
   replicas: 2
   workers: 32
   serviceType: ClusterIP
@@ -194,7 +210,11 @@ raft:
     verifyPeerIdentity: true
   storageClassName: "fast-nvme"
   storageSize: "10Gi"
-  minAvailable: 2
+  # Leave empty to derive Raft quorum (`floor(raft.replicas/2) + 1`) when
+  # `raft.replicas >= 3`, or `max(0, raft.replicas - 1)` when `raft.replicas < 3`.
+  # Set an explicit integer or percentage (or use `pdb.raft.minAvailable` /
+  # `pdb.raft.maxUnavailable`) to keep that exact value.
+  minAvailable: ""
   resources:
     requests:
       cpu: "500m"
@@ -213,7 +233,12 @@ podDisruptionBudget:
 
 # Configurable PodDisruptionBudgets rendered by `templates/pdb.yaml` (`enabled: true` default).
 # For each component, set EITHER `minAvailable` OR `maxUnavailable` (Kubernetes forbids both).
-# When both are empty, `minAvailable` defaults to `<component>.minAvailable`.
+# Explicit `pdb.<component>.minAvailable` / `pdb.<component>.maxUnavailable` always take precedence.
+# When both are empty:
+# - `shards`: defaults to `maxUnavailable: 1` when `multiRaft.enabled: true`, else `shards.minAvailable`.
+# - `raft`: uses `raft.minAvailable` if explicitly set; otherwise derives Raft quorum
+#   (`floor(raft.replicas/2) + 1`) when `raft.replicas >= 3` (`max(0, raft.replicas - 1)` when `< 3`).
+# - `coordinator` and `readers`: default to `<component>.minAvailable`.
 pdb:
   enabled: true
   shards:
@@ -239,6 +264,7 @@ pdb:
 # volume. Upgrading from a chart that rendered readers as a Deployment replaces the reader pods.
 readers:
   enabled: false
+  # With readers.hpa.enabled=true, this is only the start value; tools that render without a cluster should ignore spec.replicas.
   replicas: 2
   minAvailable: 1
   workers: 16

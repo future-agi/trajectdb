@@ -27,6 +27,13 @@ SHARE_DIR="${TRAJECTDB_STUDIO_SHARE_DIR:-$HOME/.local/share/trajectdb-studio}"
 BIN_DIR="${TRAJECTDB_STUDIO_BIN_DIR:-$HOME/.local/bin}"
 BIN_PATH="$BIN_DIR/trajectdb-studio"
 
+usage() {
+  echo "TrajectDB Studio Installer"
+  echo "  ./install.sh             Install trajectdb-studio to $BIN_PATH"
+  echo "  ./install.sh --launch    Install and immediately open in browser"
+  echo "  ./install.sh --uninstall Remove trajectdb-studio"
+}
+
 LAUNCH=0
 UNINSTALL=0
 for arg in "$@"; do
@@ -34,18 +41,23 @@ for arg in "$@"; do
     --launch) LAUNCH=1 ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help)
-      echo "TrajectDB Studio Installer"
-      echo "  ./install.sh             Install trajectdb-studio to $BIN_PATH"
-      echo "  ./install.sh --launch    Install and immediately open in browser"
-      echo "  ./install.sh --uninstall Remove trajectdb-studio"
+      usage
       exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown option: ${arg}" >&2
+      usage >&2
+      exit 1
       ;;
   esac
 done
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  rm -rf "$SHARE_DIR" "$BIN_PATH"
-  echo "Removed TrajectDB Studio ($BIN_PATH and $SHARE_DIR)."
+  rm -f "$BIN_PATH" "$SHARE_DIR/server.py" "$SHARE_DIR/index.html"
+  if [[ -d "$SHARE_DIR" ]]; then
+    rmdir "$SHARE_DIR" 2>/dev/null || true
+  fi
+  echo "Removed TrajectDB Studio ($BIN_PATH, $SHARE_DIR/server.py, $SHARE_DIR/index.html)."
   exit 0
 fi
 
