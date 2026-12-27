@@ -61,7 +61,7 @@
 //! - [`LEVEL_POSITION_NEEDLE_DEPTH`]: counting nested `POSITION(<needle> IN <haystack>)` needle expressions toward the parser recursion depth limit (the outermost needle still adds zero depth).
 //! - [`LEVEL_PRE_PROJECTION_LIMIT`]: pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards.
 //! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
-//! - [`LEVEL_ROLE_STATEMENT_RULES`]: replacing an existing `OidcScoped` sign-in role on replicated `CREATE ROLE` with a `SqlManaged` record (clearing prior grants while keeping row policies) and stamping replicated `CREATE ROLE`, `GRANT`, `REVOKE`, and `DROP ROLE` versions at least one nanosecond above `role_exact_revision_ns`.
+//! - [`LEVEL_ROLE_STATEMENT_RULES`]: leader pre-check refusing `CREATE ROLE` for a stored non-`OidcScoped` role (unless dropped earlier in the same migration body), replacing an existing `OidcScoped` sign-in role—or an existing `SqlManaged` role when the entry carries that role in `oidc_roles`—on replicated `CREATE ROLE` with a `SqlManaged` record (clearing prior grants while keeping row policies), and stamping replicated `CREATE ROLE`, `GRANT`, `REVOKE`, and `DROP ROLE` versions at least one nanosecond above `role_exact_revision_ns`.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
 //! - [`LEVEL_SPAN_PATH_TOP_N`]: dotted-path span top-N ordering.
@@ -994,12 +994,17 @@ pub const LEVEL_CUSTOM_UINT_MINMAX_FOLD: u32 = 3;
 /// v1.13.2 parse identically on every replica.
 pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
 
-/// First level at which Multi-Raft apply replaces an existing
-/// [`crate::security::RoleOrigin::OidcScoped`] sign-in role on `CREATE ROLE` with a fresh
-/// [`crate::security::RoleOrigin::SqlManaged`] record (clearing prior grants while leaving row
-/// policies unchanged) and stamps replicated `CREATE ROLE`, `GRANT`, `REVOKE`, and `DROP ROLE`
-/// versions at least one nanosecond above any stored revision (`role_exact_revision_ns`).
-/// Holds only inside a Multi-Raft entry stamped at this level or higher (`scoped_apply_level()`).
+/// First level at which a Multi-Raft leader refuses `CREATE ROLE` when it stores that role with
+/// an origin other than [`crate::security::RoleOrigin::OidcScoped`] (unless an earlier `DROP ROLE`
+/// in the same migration body removes it), Multi-Raft apply replaces an existing
+/// [`crate::security::RoleOrigin::OidcScoped`] sign-in role—or an existing
+/// [`crate::security::RoleOrigin::SqlManaged`] role when the entry carries that role in its
+/// `oidc_roles` list—on `CREATE ROLE` with a fresh [`crate::security::RoleOrigin::SqlManaged`]
+/// record (clearing prior grants while leaving row policies unchanged), and replicated
+/// `CREATE ROLE`, `GRANT`, `REVOKE`, and `DROP ROLE` statements stamp versions at least one
+/// nanosecond above any stored revision (`role_exact_revision_ns`).
+/// Apply behavior holds only inside a Multi-Raft entry stamped at this level or higher
+/// (`scoped_apply_level()`).
 pub const LEVEL_ROLE_STATEMENT_RULES: u32 = 3;
 
 /// First level at which Multi-Raft apply skips local IVF vector indexes when evaluating

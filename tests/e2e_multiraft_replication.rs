@@ -4764,6 +4764,46 @@ fn test_12_create_role_over_signin_role_level2_and_step5_upgrade() {
         found.expect("leader")
     };
 
+    let transfer_lead_to = |target_idx: usize| {
+        wait_until(
+            Duration::from_secs(15),
+            "target replica becomes leader",
+            || {
+                if let Some(st) = raft_group_status_json(&raft_addrs[target_idx], 0)
+                    && st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                {
+                    return true;
+                }
+                if let Some((cur_idx, cur_term)) = raft_addrs.iter().enumerate().find_map(|(i, ra)| {
+                    let st = raft_group_status_json(ra, 0)?;
+                    if st.get("role").and_then(JsonValue::as_str) == Some("LEADER") {
+                        let term = st.get("current_term").and_then(JsonValue::as_i64)? as u64;
+                        Some((i, term))
+                    } else {
+                        None
+                    }
+                }) {
+                    let body = format!(
+                        r#"{{"term":{},"from_leader_id":{},"target_node_id":{}}}"#,
+                        cur_term,
+                        cur_idx + 1,
+                        target_idx + 1
+                    );
+                    let _ = http_req(
+                        &raft_addrs[target_idx],
+                        "POST",
+                        "/raft/group/0/timeout_now",
+                        &[("Content-Type", "application/json")],
+                        Some(body.as_bytes()),
+                    );
+                }
+                false
+            },
+        );
+        let ci = max_raft_commit_index(&raft_addrs, 0);
+        wait_all_replicas_applied(&raft_addrs, 0, ci);
+    };
+
     let assert_roles_equal_and_not_halted = |label: &str, want_level: i64| {
         let ci = max_raft_commit_index(&raft_addrs, 0);
         wait_all_replicas_applied(&raft_addrs, 0, ci);
@@ -4830,31 +4870,40 @@ fn test_12_create_role_over_signin_role_level2_and_step5_upgrade() {
     }
 
     // Case 2: Produce `SqlManaged` on A and C, `OidcScoped` on B, all with `GRANT INSERT ON spans`,
-    // then adopt level 3, run step 5 (`DROP ROLE`, `CREATE ROLE`, `GRANT INSERT ON spans`), and
-    // verify a span is stored everywhere with equal SHOW ROLES and nobody stopping.
+    // for two tenants (`mixed` for solo `CREATE ROLE` with A leading then B leading, and `mixed_step5`
+    // for Step 5 recovery).
     let mixed_auth = tenant_auth("mixed");
     let (mixed_role, _) = expected_oidc_role_and_policy("writer", true, "tenant_id", "mixed");
-    let (st, body) = sql_exec(
-        &http_addrs[b_idx],
-        &[("Authorization", mixed_auth.as_str())],
-        "SELECT count(*) FROM spans",
-    );
-    assert_eq!(st, 200, "level-2 mixed initial read on B failed: {body}");
+    let step5_auth = tenant_auth("mixed_step5");
+    let (step5_role, _) =
+        expected_oidc_role_and_policy("writer", true, "tenant_id", "mixed_step5");
 
-    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {mixed_role}"));
-    assert_eq!(st, 200, "level-2 CREATE ROLE mixed failed: {body}");
-    let (st, body) = sql_exec(
-        &coord_addr,
-        &admin_hdrs,
-        &format!("REVOKE ALL ON * FROM {mixed_role}"),
-    );
-    assert_eq!(st, 200, "level-2 REVOKE ALL ON * mixed failed: {body}");
-    let (st, body) = sql_exec(
-        &coord_addr,
-        &admin_hdrs,
-        &format!("GRANT INSERT ON spans TO {mixed_role}"),
-    );
-    assert_eq!(st, 200, "level-2 GRANT INSERT ON spans mixed failed: {body}");
+    for (label, auth, role_name) in [
+        ("mixed", &mixed_auth, &mixed_role),
+        ("mixed_step5", &step5_auth, &step5_role),
+    ] {
+        let (st, body) = sql_exec(
+            &http_addrs[b_idx],
+            &[("Authorization", auth.as_str())],
+            "SELECT count(*) FROM spans",
+        );
+        assert_eq!(st, 200, "level-2 {label} initial read on B failed: {body}");
+
+        let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {role_name}"));
+        assert_eq!(st, 200, "level-2 CREATE ROLE {label} failed: {body}");
+        let (st, body) = sql_exec(
+            &coord_addr,
+            &admin_hdrs,
+            &format!("REVOKE ALL ON * FROM {role_name}"),
+        );
+        assert_eq!(st, 200, "level-2 REVOKE ALL ON * {label} failed: {body}");
+        let (st, body) = sql_exec(
+            &coord_addr,
+            &admin_hdrs,
+            &format!("GRANT INSERT ON spans TO {role_name}"),
+        );
+        assert_eq!(st, 200, "level-2 GRANT INSERT ON spans {label} failed: {body}");
+    }
     assert_roles_equal_and_not_halted("l2_mixed_pre_upgrade", 2);
 
     // Stop shards, verify exact mixed origins (`SqlManaged` on A & C, `OidcScoped` on B, all with
@@ -4873,34 +4922,130 @@ fn test_12_create_role_over_signin_role_level2_and_step5_upgrade() {
             dir.join(format!("s{}", idx + 1)),
         ))
         .expect("open stopped shard DB to verify mixed role origins");
-        let (role, origin) = db
-            .list_roles_with_origin()
-            .expect("list roles")
-            .into_iter()
-            .find(|(r, _)| r.role_name.eq_ignore_ascii_case(&mixed_role))
-            .expect("mixed role must exist");
-        assert_eq!(origin, want_origin, "replica {idx} role origin mismatch");
-        assert!(
-            role.allows_write("spans"),
-            "replica {idx} must have GRANT INSERT ON spans"
-        );
+        let roles = db.list_roles_with_origin().expect("list roles");
+        for role_name in [&mixed_role, &step5_role] {
+            let (role, origin) = roles
+                .iter()
+                .find(|(r, _)| r.role_name.eq_ignore_ascii_case(role_name))
+                .expect("mixed role must exist");
+            assert_eq!(*origin, want_origin, "replica {idx} role {role_name} origin mismatch");
+            assert!(
+                role.allows_write("spans"),
+                "replica {idx} role {role_name} must have GRANT INSERT ON spans"
+            );
+        }
         drop(db);
     }
 
     shards = (0..3).map(|i| spawn_shard(i, false)).collect();
     wait_cluster_at_level(3);
 
-    // Step 5 at level 3: DROP ROLE, CREATE ROLE, GRANT INSERT ON spans.
-    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("DROP ROLE {mixed_role}"));
-    assert_eq!(st, 200, "step 5 DROP ROLE mixed failed: {body}");
+    // Case 2a (Level 3, mixed state, A leads): ONLY `CREATE ROLE <mixed_role>` is refused before
+    // append, nothing changes anywhere, SHOW ROLES stays equal, /readyz stays 200, and a span of
+    // customer `mixed` is accepted alike whichever replica leads.
+    transfer_lead_to(a_idx);
     let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {mixed_role}"));
-    assert_eq!(st, 200, "step 5 CREATE ROLE mixed failed: {body}");
+    assert_eq!(
+        st, 400,
+        "A leads solo CREATE ROLE mixed must be refused with 400, got {st}: {body}"
+    );
+    assert!(
+        body.contains("already exists"),
+        "A leads solo CREATE ROLE mixed must say already exists: {body}"
+    );
+    assert_roles_equal_and_not_halted("l3_mixed_a_leads_refused", 3);
+
+    for (seq, leader_idx) in [a_idx, b_idx, c_idx].into_iter().enumerate() {
+        transfer_lead_to(leader_idx);
+        let trace_hex = format!("0000000000000000000000000000a0{seq:02x}");
+        let span_hex = format!("000000000000a0{seq:02x}");
+        let (st, body) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &[("Authorization", mixed_auth.as_str())],
+            Some(
+                format!(
+                    r#"{{"trace_id":"{trace_hex}","span_id":"{span_hex}","name":"mixed_kept_{seq}","attributes":{{"tenant_id":"mixed"}}}}"#
+                )
+                .as_bytes(),
+            ),
+        )
+        .expect("mixed span after A-led refusal");
+        assert!(
+            st == 200 || st == 201,
+            "mixed span with leader={leader_idx} after A-led refusal must succeed, got HTTP {st}: {body}"
+        );
+        assert_roles_equal_and_not_halted(&format!("l3_mixed_kept_leader_{leader_idx}"), 3);
+        for (i, ha) in http_addrs.iter().enumerate() {
+            let rows = query_sorted_rows(
+                ha,
+                &admin_hdrs,
+                &format!("SELECT name FROM spans WHERE trace_id = '{trace_hex}'"),
+            );
+            assert_eq!(
+                rows,
+                vec![format!(r#"{{"name":"mixed_kept_{seq}"}}"#)],
+                "kept span missing on replica {i} (leader={leader_idx}): {rows:?}"
+            );
+        }
+    }
+
+    // Case 2b (Level 3, mixed state, B leads): ONLY `CREATE ROLE <mixed_role>` carries the leader's
+    // OidcScoped role, succeeds (200), empties `mixed` on all 3 replicas alike, keeps SHOW ROLES
+    // equal and /readyz 200, and a span of customer `mixed` is refused with 403 on all 3 alike.
+    transfer_lead_to(b_idx);
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {mixed_role}"));
+    assert_eq!(
+        st, 200,
+        "B leads solo CREATE ROLE mixed must succeed, got {st}: {body}"
+    );
+    assert_roles_equal_and_not_halted("l3_mixed_b_leads_emptied", 3);
+
+    for (seq, leader_idx) in [b_idx, a_idx, c_idx].into_iter().enumerate() {
+        transfer_lead_to(leader_idx);
+        let trace_hex = format!("0000000000000000000000000000b0{seq:02x}");
+        let span_hex = format!("000000000000b0{seq:02x}");
+        let (st, body) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &[("Authorization", mixed_auth.as_str())],
+            Some(
+                format!(
+                    r#"{{"trace_id":"{trace_hex}","span_id":"{span_hex}","name":"mixed_denied_{seq}","attributes":{{"tenant_id":"mixed"}}}}"#
+                )
+                .as_bytes(),
+            ),
+        )
+        .expect("mixed span after B-led CREATE ROLE");
+        assert_eq!(
+            st, 403,
+            "mixed span with leader={leader_idx} after B-led CREATE ROLE must be refused with 403, got HTTP {st}: {body}"
+        );
+        let (rst, rbody) = sql_exec(
+            &http_addrs[leader_idx],
+            &[("Authorization", mixed_auth.as_str())],
+            "SELECT count(*) FROM spans",
+        );
+        assert_eq!(
+            rst, 403,
+            "mixed read on replica {leader_idx} after B-led CREATE ROLE must be 403, got {rst}: {rbody}"
+        );
+        assert_roles_equal_and_not_halted(&format!("l3_mixed_denied_leader_{leader_idx}"), 3);
+    }
+
+    // Step 5 at level 3 on `mixed_step5`: DROP ROLE, CREATE ROLE, GRANT INSERT ON spans.
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("DROP ROLE {step5_role}"));
+    assert_eq!(st, 200, "step 5 DROP ROLE mixed_step5 failed: {body}");
+    let (st, body) = sql_exec(&coord_addr, &admin_hdrs, &format!("CREATE ROLE {step5_role}"));
+    assert_eq!(st, 200, "step 5 CREATE ROLE mixed_step5 failed: {body}");
     let (st, body) = sql_exec(
         &coord_addr,
         &admin_hdrs,
-        &format!("GRANT INSERT ON spans TO {mixed_role}"),
+        &format!("GRANT INSERT ON spans TO {step5_role}"),
     );
-    assert_eq!(st, 200, "step 5 GRANT INSERT ON spans mixed failed: {body}");
+    assert_eq!(st, 200, "step 5 GRANT INSERT ON spans mixed_step5 failed: {body}");
     assert_roles_equal_and_not_halted("l3_after_step5", 3);
 
     let mixed_trace = "000000000000000000000000000057e5";
@@ -4908,18 +5053,18 @@ fn test_12_create_role_over_signin_role_level2_and_step5_upgrade() {
         &coord_addr,
         "POST",
         "/api/v1/spans",
-        &[("Authorization", mixed_auth.as_str())],
+        &[("Authorization", step5_auth.as_str())],
         Some(
             format!(
-                r#"{{"trace_id":"{mixed_trace}","span_id":"00000000000057e5","name":"step5_ok","attributes":{{"tenant_id":"mixed"}}}}"#
+                r#"{{"trace_id":"{mixed_trace}","span_id":"00000000000057e5","name":"step5_ok","attributes":{{"tenant_id":"mixed_step5"}}}}"#
             )
             .as_bytes(),
         ),
     )
-    .expect("mixed span after step 5");
+    .expect("mixed_step5 span after step 5");
     assert!(
         st == 200 || st == 201,
-        "mixed span after step 5 failed HTTP {st}: {body}"
+        "mixed_step5 span after step 5 failed HTTP {st}: {body}"
     );
     assert_roles_equal_and_not_halted("l3_after_step5_span", 3);
 

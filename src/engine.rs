@@ -27661,6 +27661,19 @@ impl TrajectDb {
         Ok(db.eval_lsm.get_role_with_origin(role_name)?.is_some())
     }
 
+    /// Return the stored [`RoleOrigin`] for `role_name` in the durable RBAC role table
+    /// (`eval_lsm`), or `None` when not stored. Matches [`Self::create_role_impl`].
+    pub(crate) fn role_origin_stored(&self, role_name: &str) -> Result<Option<RoleOrigin>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db
+            .eval_lsm
+            .get_role_with_origin(role_name)?
+            .map(|(_, origin)| origin))
+    }
+
     fn resolve_oidc_principal(
         &self,
         claims: &VerifiedJwtClaims,
@@ -30409,10 +30422,12 @@ impl TrajectDb {
     /// Strictly create a new RBAC role; rejects duplicate role names with `DbError::InvalidArgument`
     /// so an existing role's privileges or API key are not silently overwritten. Inside a Multi-Raft
     /// log entry at or above [`crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES`] (level 3),
-    /// an existing [`RoleOrigin::OidcScoped`] sign-in role is replaced with a fresh
-    /// [`RoleOrigin::SqlManaged`] record (clearing any previously granted rights while keeping row
-    /// policies unchanged) and stamped above any stored revision (`role_exact_revision_ns + 1`);
-    /// existing `SqlManaged`, `CliManaged`, and legacy (origin-less) roles are still rejected.
+    /// an existing [`RoleOrigin::OidcScoped`] sign-in role—or an existing [`RoleOrigin::SqlManaged`]
+    /// role when the log entry itself carries that role in its sign-in roles (`oidc_roles`)—is
+    /// replaced with a fresh [`RoleOrigin::SqlManaged`] record (clearing any previously granted
+    /// rights while keeping row policies unchanged) and stamped above any stored revision
+    /// (`role_exact_revision_ns + 1`); `SqlManaged` roles without the carried entry role,
+    /// `CliManaged`, and legacy (origin-less) roles are still rejected.
     /// Outside a Multi-Raft entry or below level 3, any existing role is rejected.
     pub fn create_role(&self, role: impl Into<GrantedRole>) -> Result<()> {
         let actor = current_audit_actor();
@@ -30487,7 +30502,12 @@ impl TrajectDb {
         let l3_role_rules = crate::cluster::apply_level::role_statement_rules_active();
         if !allow_replace
             && let Some((_, existing_origin)) = db.eval_lsm.get_role_with_origin(&role_name)?
-            && !(l3_role_rules && existing_origin == RoleOrigin::OidcScoped)
+            && !(l3_role_rules
+                && (existing_origin == RoleOrigin::OidcScoped
+                    || (existing_origin == RoleOrigin::SqlManaged
+                        && crate::cluster::multi_raft::current_raft_apply_carries_oidc_role(
+                            &role_name,
+                        ))))
         {
             drop(db);
             let _ = self.audit_logger.log_event(
