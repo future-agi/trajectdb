@@ -252,7 +252,7 @@ spec:
                 )
               )
             )
-          for: 5m
+          for: 0m
           labels:
             severity: critical
             component: backup-pitr

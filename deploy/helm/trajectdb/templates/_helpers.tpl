@@ -231,20 +231,29 @@ true
 Resolve workload spec.replicas when an HPA may manage the workload.
 When HPA is disabled, render the static configured replica count.
 When HPA is enabled, query the live Deployment or StatefulSet with `lookup` and keep its
-current `spec.replicas` so upgrades do not scale an active fleet down to 1 or back to the
-base size; when no live workload exists (fresh install or offline `helm template`), fall
-back to `hpa.minReplicas` (or the configured static replica count if `minReplicas` is unset).
+current `spec.replicas` only when it is greater than 0 so upgrades do not scale an active
+fleet down to 1 or back to the base size (while still bringing a workload scaled to 0
+back up so the HPA can scale it); when no live workload exists (fresh install or offline
+`helm template`) or live `spec.replicas` is 0, fall back to `max(hpa.minReplicas, replicas)`
+(or the configured static replica count if `minReplicas` is unset).
 */ -}}
 {{- define "trajectdb.hpaReplicas" -}}
 {{- $hpa := .hpa | default dict -}}
 {{- if dig "enabled" false $hpa -}}
 {{- $live := lookup "apps/v1" .kind .namespace .name -}}
+{{- $liveReplicas := 0 -}}
 {{- if and $live (kindIs "map" $live) (hasKey $live "spec") (kindIs "map" $live.spec) (hasKey $live.spec "replicas") (not (kindIs "invalid" $live.spec.replicas)) -}}
-{{- int $live.spec.replicas -}}
-{{- else if and (hasKey $hpa "minReplicas") (not (kindIs "invalid" $hpa.minReplicas)) (ne (toString $hpa.minReplicas) "") -}}
-{{- int $hpa.minReplicas -}}
+{{- $liveReplicas = int $live.spec.replicas -}}
+{{- end -}}
+{{- if gt $liveReplicas 0 -}}
+{{- $liveReplicas -}}
 {{- else -}}
-{{- int (.replicas | default 1) -}}
+{{- $base := int (.replicas | default 1) -}}
+{{- if and (hasKey $hpa "minReplicas") (not (kindIs "invalid" $hpa.minReplicas)) (ne (toString $hpa.minReplicas) "") -}}
+{{- max (int $hpa.minReplicas) $base -}}
+{{- else -}}
+{{- $base -}}
+{{- end -}}
 {{- end -}}
 {{- else if not (kindIs "invalid" .replicas) -}}
 {{- int .replicas -}}

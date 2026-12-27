@@ -27,6 +27,9 @@ V1_12_0_VALUES_FILE = REPO_ROOT / "deploy" / "helm" / "fixtures" / "v1.12.0-valu
 RAW_COORD = REPO_ROOT / "deploy" / "kubernetes" / "coordinator-deployment.yaml"
 RAW_README = REPO_ROOT / "deploy" / "kubernetes" / "README.md"
 INSTALL_DOC = REPO_ROOT / "docs" / "getting-started" / "installation.md"
+UPGRADES_DOC = REPO_ROOT / "docs" / "operations" / "upgrades.md"
+MONITORING_DOC = REPO_ROOT / "docs" / "operations" / "monitoring-and-alerts.md"
+BACKUP_ALERT_DOC = REPO_ROOT / "docs" / "operations" / "alerts" / "backup-verify-failed.md"
 GRAFANA_PGWIRE = (
     REPO_ROOT / "deploy" / "grafana" / "provisioning" / "datasources" / "trajectdb-pgwire.yaml"
 )
@@ -206,11 +209,16 @@ class TestHelmAndKubernetesHardeningStatic(unittest.TestCase):
         self.assertNotIn("replicas", coord["spec"])
         self.assertEqual(hpa["spec"]["scaleTargetRef"]["name"], coord["metadata"]["name"])
         self.assertIn("edit-last-applied", text)
-        self.assertIn("--server-side", text)
+        self.assertNotIn("--server-side", text)
 
         readme = RAW_README.read_text(encoding="utf-8")
         self.assertIn("edit-last-applied", readme)
-        self.assertIn("--server-side", readme)
+        self.assertNotIn("--server-side", readme)
+
+        upgrades = UPGRADES_DOC.read_text(encoding="utf-8")
+        self.assertIn("edit-last-applied", upgrades)
+        self.assertNotIn("--server-side", upgrades)
+        self.assertIn("--set raft.minAvailable=", upgrades)
 
     def test_values_document_stateless_ephemeral_opt_in_and_pdb_defaults(self):
         values_text = VALUES_FILE.read_text(encoding="utf-8")
@@ -218,10 +226,30 @@ class TestHelmAndKubernetesHardeningStatic(unittest.TestCase):
         self.assertIs(parsed["statelessS3"]["ephemeralData"], False)
         self.assertEqual(parsed["raft"]["minAvailable"], "")
         self.assertIn("cascade=orphan", values_text)
+        self.assertIn("fixed after install in both directions", values_text)
         self.assertIn("siem_audit.jsonl", values_text)
         self.assertIn(".cdc_seq_hwm", values_text)
         self.assertIn("maxUnavailable: 1", values_text)
         self.assertIn("raft.replicas >= 3", values_text)
+        self.assertEqual(
+            values_text.count("tools that render without a cluster should ignore spec.replicas"),
+            2,
+        )
+        self.assertIn("set pdb.shards.maxUnavailable or pdb.shards.minAvailable", values_text)
+
+    def test_backup_verify_alert_docs_match_latest_finished_job_rule(self):
+        required_series = (
+            "kube_job_status_failed",
+            "kube_job_status_succeeded",
+            "kube_job_status_active",
+            "kube_job_status_start_time",
+        )
+        for path in (MONITORING_DOC, BACKUP_ALERT_DOC):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("0m", text)
+            self.assertIn("latest finished", text.lower())
+            for series in required_series:
+                self.assertIn(series, text, f"{path.name} missing required series {series}")
 
     def test_installation_doc_does_not_claim_stateless_shard_hpa_without_pvc(self):
         doc = INSTALL_DOC.read_text(encoding="utf-8")
@@ -295,6 +323,22 @@ class TestHelmHardeningRender(unittest.TestCase):
         readers = self._find_doc(docs_hpa, "StatefulSet", "-readers")
         self.assertEqual(coord["spec"]["replicas"], 4)
         self.assertEqual(readers["spec"]["replicas"], 5)
+
+        # Offline renders without a cluster use max(minReplicas, replicas) so higher configured
+        # start counts (e.g. replicas=10 with minReplicas=2) are not shrunk to minReplicas.
+        docs_hpa_higher_replicas = self._render_docs(
+            "--set", "coordinator.hpa.enabled=true",
+            "--set", "coordinator.replicas=10",
+            "--set", "coordinator.hpa.minReplicas=2",
+            "--set", "readers.enabled=true",
+            "--set", "readers.hpa.enabled=true",
+            "--set", "readers.replicas=8",
+            "--set", "readers.hpa.minReplicas=2",
+        )
+        coord_higher = self._find_doc(docs_hpa_higher_replicas, "Deployment", "-coordinator")
+        readers_higher = self._find_doc(docs_hpa_higher_replicas, "StatefulSet", "-readers")
+        self.assertEqual(coord_higher["spec"]["replicas"], 10)
+        self.assertEqual(readers_higher["spec"]["replicas"], 8)
 
         docs_static = self._render_docs(
             "--set", "coordinator.hpa.enabled=false",
@@ -371,12 +415,18 @@ class TestHelmHardeningRender(unittest.TestCase):
             self.assertEqual(coord_fresh["spec"]["replicas"], 4)
             self.assertEqual(readers_fresh["spec"]["replicas"], 5)
 
-        # Explicit 0 live replicas is also preserved (not treated as falsy).
+        # Live 0 replicas must NOT stay at 0 (HPA cannot scale from 0): fall back to max(minReplicas, replicas).
         zero_objects = {
             "/apis/apps/v1/namespaces/trajectdb/deployments/tdb-coordinator": {
                 "apiVersion": "apps/v1",
                 "kind": "Deployment",
                 "metadata": {"name": "tdb-coordinator", "namespace": "trajectdb", **helm_meta},
+                "spec": {"replicas": 0},
+            },
+            "/apis/apps/v1/namespaces/trajectdb/statefulsets/tdb-readers": {
+                "apiVersion": "apps/v1",
+                "kind": "StatefulSet",
+                "metadata": {"name": "tdb-readers", "namespace": "trajectdb", **helm_meta},
                 "spec": {"replicas": 0},
             },
         }
@@ -387,10 +437,29 @@ class TestHelmHardeningRender(unittest.TestCase):
                 "--disable-openapi-validation",
                 "--kubeconfig", str(api.kubeconfig_path),
                 "--set", "coordinator.hpa.enabled=true",
-                "--set", "coordinator.hpa.minReplicas=2",
+                "--set", "coordinator.replicas=2",
+                "--set", "coordinator.hpa.minReplicas=4",
+                "--set", "readers.enabled=true",
+                "--set", "readers.hpa.enabled=true",
+                "--set", "readers.replicas=2",
+                "--set", "readers.hpa.minReplicas=3",
             )
             coord_zero = self._find_doc(docs_zero, "Deployment", "-coordinator")
-            self.assertEqual(coord_zero["spec"]["replicas"], 0)
+            readers_zero = self._find_doc(docs_zero, "StatefulSet", "-readers")
+            self.assertEqual(coord_zero["spec"]["replicas"], 4)
+            self.assertEqual(readers_zero["spec"]["replicas"], 3)
+
+            docs_zero_higher = self._render_docs(
+                "--namespace", "trajectdb",
+                "--dry-run=server",
+                "--disable-openapi-validation",
+                "--kubeconfig", str(api.kubeconfig_path),
+                "--set", "coordinator.hpa.enabled=true",
+                "--set", "coordinator.replicas=10",
+                "--set", "coordinator.hpa.minReplicas=2",
+            )
+            coord_zero_higher = self._find_doc(docs_zero_higher, "Deployment", "-coordinator")
+            self.assertEqual(coord_zero_higher["spec"]["replicas"], 10)
 
     def test_stateless_s3_keeps_pvc_by_default_and_requires_explicit_opt_in_for_emptydir(self):
         docs_default = self._render_docs()
@@ -442,7 +511,8 @@ class TestHelmHardeningRender(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("statelessS3.ephemeralData=true requires statelessS3.enabled=true", bad.stderr)
 
-        # Live upgrade of an existing StatefulSet with volumeClaimTemplates refuses in-place switch to emptyDir.
+        # Live upgrade of an existing StatefulSet with volumeClaimTemplates refuses in-place switch to emptyDir,
+        # while keeping ephemeralData=false succeeds.
         existing_sts = {
             "/apis/apps/v1/namespaces/trajectdb/statefulsets/tdb-shard": {
                 "apiVersion": "apps/v1",
@@ -465,7 +535,71 @@ class TestHelmHardeningRender(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("--cascade=orphan", refused.stderr)
 
-        # After deleting the StatefulSet with --cascade=orphan (no live StatefulSet), opt-in succeeds.
+            kept_pvc = self._render_docs(
+                "--namespace", "trajectdb",
+                "--is-upgrade",
+                "--dry-run=server",
+                "--disable-openapi-validation",
+                "--kubeconfig", str(api.kubeconfig_path),
+                "--set", "statelessS3.enabled=true",
+                "--set", "statelessS3.ephemeralData=false",
+            )
+            self.assertIn("volumeClaimTemplates", self._find_doc(kept_pvc, "StatefulSet", "-shard")["spec"])
+
+        # Live upgrade of an existing emptyDir StatefulSet (no volumeClaimTemplates) refuses switching back
+        # to PVC-backed shards in both statelessS3.ephemeralData=false and statelessS3.enabled=false cases,
+        # while keeping statelessS3.enabled=true + ephemeralData=true succeeds.
+        existing_ephemeral_sts = {
+            "/apis/apps/v1/namespaces/trajectdb/statefulsets/tdb-shard": {
+                "apiVersion": "apps/v1",
+                "kind": "StatefulSet",
+                "metadata": {"name": "tdb-shard", "namespace": "trajectdb"},
+                "spec": {"serviceName": "tdb-shards"},
+            }
+        }
+        with _MockK8sApiServer(existing_ephemeral_sts) as api:
+            refused_back = self._run_helm(
+                "--namespace", "trajectdb",
+                "--is-upgrade",
+                "--dry-run=server",
+                "--disable-openapi-validation",
+                "--kubeconfig", str(api.kubeconfig_path),
+                "--set", "statelessS3.enabled=true",
+                "--set", "statelessS3.ephemeralData=false",
+                check=False,
+            )
+            self.assertNotEqual(refused_back.returncode, 0)
+            self.assertIn("from emptyDir to volumeClaimTemplates", refused_back.stderr)
+            self.assertIn("--cascade=orphan", refused_back.stderr)
+
+            refused_disable = self._run_helm(
+                "--namespace", "trajectdb",
+                "--is-upgrade",
+                "--dry-run=server",
+                "--disable-openapi-validation",
+                "--kubeconfig", str(api.kubeconfig_path),
+                "--set", "statelessS3.enabled=false",
+                check=False,
+            )
+            self.assertNotEqual(refused_disable.returncode, 0)
+            self.assertIn("from emptyDir to volumeClaimTemplates", refused_disable.stderr)
+            self.assertIn("--cascade=orphan", refused_disable.stderr)
+
+            kept_ephemeral = self._render_docs(
+                "--namespace", "trajectdb",
+                "--is-upgrade",
+                "--dry-run=server",
+                "--disable-openapi-validation",
+                "--kubeconfig", str(api.kubeconfig_path),
+                "--set", "statelessS3.enabled=true",
+                "--set", "statelessS3.ephemeralData=true",
+            )
+            self.assertNotIn(
+                "volumeClaimTemplates",
+                self._find_doc(kept_ephemeral, "StatefulSet", "-shard")["spec"],
+            )
+
+        # After deleting the StatefulSet with --cascade=orphan (no live StatefulSet), switching in either direction succeeds.
         with _MockK8sApiServer({}) as api:
             ok_docs = self._render_docs(
                 "--namespace", "trajectdb",
@@ -478,6 +612,18 @@ class TestHelmHardeningRender(unittest.TestCase):
             )
             shard_ok = self._find_doc(ok_docs, "StatefulSet", "-shard")
             self.assertNotIn("volumeClaimTemplates", shard_ok["spec"])
+
+            ok_pvc_docs = self._render_docs(
+                "--namespace", "trajectdb",
+                "--is-upgrade",
+                "--dry-run=server",
+                "--disable-openapi-validation",
+                "--kubeconfig", str(api.kubeconfig_path),
+                "--set", "statelessS3.enabled=true",
+                "--set", "statelessS3.ephemeralData=false",
+            )
+            shard_ok_pvc = self._find_doc(ok_pvc_docs, "StatefulSet", "-shard")
+            self.assertIn("volumeClaimTemplates", shard_ok_pvc["spec"])
 
     def test_multiraft_shard_pdb_defaults_and_user_overrides(self):
         # Documented 6-pod Multi-Raft install defaults to maxUnavailable: 1.
@@ -521,7 +667,8 @@ class TestHelmHardeningRender(unittest.TestCase):
             2,
         )
 
-        # Legacy podDisruptionBudget.enabled=true path also defaults Multi-Raft shard PDB to maxUnavailable: 1.
+        # Legacy podDisruptionBudget.enabled=true path defaults Multi-Raft shard PDB to maxUnavailable: 1
+        # and still honors explicit pdb.shards.maxUnavailable / pdb.shards.minAvailable overrides.
         docs_legacy = self._render_docs(
             "--set", "podDisruptionBudget.enabled=true",
             "--set", "shards.replicas=6",
@@ -530,6 +677,37 @@ class TestHelmHardeningRender(unittest.TestCase):
         shard_pdb_legacy = self._find_doc(docs_legacy, "PodDisruptionBudget", "-shard-pdb")
         self.assertEqual(shard_pdb_legacy["spec"].get("maxUnavailable"), 1)
         self.assertNotIn("minAvailable", shard_pdb_legacy["spec"])
+
+        docs_legacy_max = self._render_docs(
+            "--set", "podDisruptionBudget.enabled=true",
+            "--set", "shards.replicas=6",
+            "--set", "multiRaft.enabled=true",
+            "--set", "pdb.shards.maxUnavailable=2",
+        )
+        shard_pdb_legacy_max = self._find_doc(docs_legacy_max, "PodDisruptionBudget", "-shard-pdb")
+        self.assertEqual(shard_pdb_legacy_max["spec"].get("maxUnavailable"), 2)
+        self.assertNotIn("minAvailable", shard_pdb_legacy_max["spec"])
+
+        docs_legacy_min = self._render_docs(
+            "--set", "podDisruptionBudget.enabled=true",
+            "--set", "shards.replicas=6",
+            "--set", "multiRaft.enabled=true",
+            "--set", "pdb.shards.minAvailable=5",
+        )
+        shard_pdb_legacy_min = self._find_doc(docs_legacy_min, "PodDisruptionBudget", "-shard-pdb")
+        self.assertEqual(shard_pdb_legacy_min["spec"].get("minAvailable"), 5)
+        self.assertNotIn("maxUnavailable", shard_pdb_legacy_min["spec"])
+
+        bad_legacy_both = self._run_helm(
+            "--set", "podDisruptionBudget.enabled=true",
+            "--set", "shards.replicas=6",
+            "--set", "multiRaft.enabled=true",
+            "--set", "pdb.shards.maxUnavailable=1",
+            "--set", "pdb.shards.minAvailable=5",
+            check=False,
+        )
+        self.assertNotEqual(bad_legacy_both.returncode, 0)
+        self.assertIn("pdb.shards cannot set both", bad_legacy_both.stderr)
 
     def test_raft_pdb_quorum_only_for_three_or_more_and_preserves_user_values(self):
         # Test BOTH templates/pdb.yaml (default) and legacy templates/raft.yaml (podDisruptionBudget.enabled=true).
@@ -562,22 +740,40 @@ class TestHelmHardeningRender(unittest.TestCase):
                     raft_pdb = self._find_doc(docs, "PodDisruptionBudget", "-raft-pdb")
                     self.assertEqual(raft_pdb["spec"].get("minAvailable"), expected)
 
-        # Explicit pdb.raft.minAvailable and pdb.raft.maxUnavailable always win in pdb.yaml.
-        docs_pdb_min = self._render_docs("--set", "raft.replicas=5", "--set", "pdb.raft.minAvailable=1")
-        self.assertEqual(
-            self._find_doc(docs_pdb_min, "PodDisruptionBudget", "-raft-pdb")["spec"].get("minAvailable"),
-            1,
-        )
-        docs_pdb_max = self._render_docs("--set", "raft.replicas=5", "--set", "pdb.raft.maxUnavailable=2")
-        raft_pdb_max = self._find_doc(docs_pdb_max, "PodDisruptionBudget", "-raft-pdb")
-        self.assertEqual(raft_pdb_max["spec"].get("maxUnavailable"), 2)
-        self.assertNotIn("minAvailable", raft_pdb_max["spec"])
+        # Explicit pdb.raft.minAvailable and pdb.raft.maxUnavailable always win in BOTH pdb.yaml and legacy raft.yaml.
+        for mode_name, mode_args in (
+            ("pdb.yaml", ()),
+            ("legacy raft.yaml", ("--set", "podDisruptionBudget.enabled=true")),
+        ):
+            with self.subTest(mode=mode_name, override="pdb.raft.minAvailable"):
+                docs_pdb_min = self._render_docs(*mode_args, "--set", "raft.replicas=5", "--set", "pdb.raft.minAvailable=1")
+                raft_pdb_min = self._find_doc(docs_pdb_min, "PodDisruptionBudget", "-raft-pdb")
+                self.assertEqual(raft_pdb_min["spec"].get("minAvailable"), 1)
+                self.assertNotIn("maxUnavailable", raft_pdb_min["spec"])
+
+            with self.subTest(mode=mode_name, override="pdb.raft.maxUnavailable"):
+                docs_pdb_max = self._render_docs(*mode_args, "--set", "raft.replicas=5", "--set", "pdb.raft.maxUnavailable=2")
+                raft_pdb_max = self._find_doc(docs_pdb_max, "PodDisruptionBudget", "-raft-pdb")
+                self.assertEqual(raft_pdb_max["spec"].get("maxUnavailable"), 2)
+                self.assertNotIn("minAvailable", raft_pdb_max["spec"])
+
+            with self.subTest(mode=mode_name, override="pdb.raft both rejected"):
+                bad_both = self._run_helm(
+                    *mode_args,
+                    "--set", "raft.replicas=5",
+                    "--set", "pdb.raft.minAvailable=1",
+                    "--set", "pdb.raft.maxUnavailable=2",
+                    check=False,
+                )
+                self.assertNotEqual(bad_both.returncode, 0)
+                self.assertIn("pdb.raft cannot set both", bad_both.stderr)
 
     def test_backup_verify_alert_scopes_to_latest_finished_job_and_keeps_job_name(self):
         docs = self._render_docs("--set", "monitoring.prometheusRule.enabled=true")
         pr = self._find_doc(docs, "PrometheusRule", "-alerts")
         rules = [r for g in pr["spec"]["groups"] for r in g.get("rules", [])]
         alert = next(r for r in rules if r.get("alert") == "TrajectDbBackupVerifyJobFailed")
+        self.assertEqual(alert.get("for"), "0m")
         expr = alert["expr"]
 
         self.assertNotIn("max(kube_job_status_failed", expr)

@@ -109,6 +109,9 @@ statelessS3:
   # `kubectl delete statefulset <release>-shard --cascade=orphan`) when you
   # explicitly accept losing the local audit ledger and CDC sequence watermark
   # whenever a shard pod is replaced.
+  # This value is fixed after install in both directions (switching from
+  # `ephemeralData: true` back to PVC-backed shards also requires deleting the
+  # StatefulSet with `--cascade=orphan` first).
   ephemeralData: false
 
 clickhouseTcp:
@@ -129,6 +132,8 @@ shards:
   storageClassName: "fast-nvme"
   storageSize: "200Gi"
   terminationGracePeriodSeconds: 120
+  # Used when multiRaft.enabled=false (and pdb.shards.* is unset). With multiRaft.enabled=true,
+  # the shard PDB defaults to maxUnavailable: 1; set pdb.shards.maxUnavailable or pdb.shards.minAvailable instead.
   minAvailable: 2
   startupProbe:
     periodSeconds: 5
@@ -150,6 +155,7 @@ shards:
     enabled: false
 
 coordinator:
+  # With coordinator.hpa.enabled=true, this is only the start value; tools that render without a cluster should ignore spec.replicas.
   replicas: 2
   workers: 32
   serviceType: ClusterIP
@@ -254,6 +260,7 @@ pdb:
 # volume. Upgrading from a chart that rendered readers as a Deployment replaces the reader pods.
 readers:
   enabled: false
+  # With readers.hpa.enabled=true, this is only the start value; tools that render without a cluster should ignore spec.replicas.
   replicas: 2
   minAvailable: 1
   workers: 16
