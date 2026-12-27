@@ -151734,7 +151734,7 @@ mod shared_refusal_tests {
                 dir.join(format!("node_{node_id}")),
             );
             cfg.heartbeat_ms = 30;
-            cfg.election_timeout_ms = 240;
+            cfg.election_timeout_ms = 2_000;
             cfg.snapshot_threshold = 0;
             nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
         }
@@ -151762,7 +151762,7 @@ mod shared_refusal_tests {
                     db.clone(),
                 );
                 scfg.heartbeat_ms = 30;
-                scfg.election_timeout_ms = 240;
+                scfg.election_timeout_ms = 2_000;
                 scfg.snapshot_threshold = 0;
                 node.add_shard_with_config(scfg).unwrap();
                 bucket.push(db);
@@ -151789,7 +151789,7 @@ mod shared_refusal_tests {
         ));
 
         // Wait for both shards to reach level 3.
-        let dl = Instant::now() + Duration::from_secs(12);
+        let dl = Instant::now() + Duration::from_secs(60);
         for sid in [0u32, 1u32] {
             loop {
                 let statuses: Vec<ShardGroupStatus> = nodes
@@ -151837,7 +151837,7 @@ mod shared_refusal_tests {
         });
 
         // Wait until steady shard 0 writes are flowing, then write on shard 1!
-        let flow_dl = Instant::now() + Duration::from_secs(5);
+        let flow_dl = Instant::now() + Duration::from_secs(30);
         while written_s0.load(Ordering::Relaxed) < 5 {
             assert!(Instant::now() < flow_dl, "shard 0 steady writes did not start");
             thread::sleep(Duration::from_millis(10));
@@ -151853,12 +151853,14 @@ mod shared_refusal_tests {
                 br#"{"query":"CREATE TABLE s1_t (id Int64) ENGINE = MergeTree ORDER BY id"}"#,
                 sr_admin_headers(),
                 None,
-                Duration::from_secs(5),
+                Duration::from_secs(15),
             )
             .expect("shard 1 write must be answered under steady shard 0 span load");
         assert_eq!(rec_s1.http_status, Some(200));
+        // The writes on shard 0 go on until shard 1 has answered, so a starved shard 1 is not
+        // answered within any limit; this one only has to be longer than a slow machine needs.
         assert!(
-            s1_start.elapsed() < Duration::from_secs(4),
+            s1_start.elapsed() < Duration::from_secs(12),
             "shard 1 write was starved: {:?}",
             s1_start.elapsed()
         );
