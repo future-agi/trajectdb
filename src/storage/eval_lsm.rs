@@ -2288,6 +2288,10 @@ impl RoleIndex {
         }
     }
 
+    fn revision_ns(&self, key_low: &str) -> Option<u64> {
+        self.by_name.get(key_low).map(|(ver, _)| *ver)
+    }
+
     fn all_with_origin(&self) -> Vec<(GrantedRole, crate::security::RoleOrigin)> {
         let mut items: Vec<(&str, &(GrantedRole, crate::security::RoleOrigin))> = self
             .by_name
@@ -7436,11 +7440,11 @@ impl EvalLsmStore {
             .map(|e| e.version_ns))
     }
 
-    /// Exact stored revision version of an RBAC role key, including delete markers.
+    /// Exact stored revision version of an RBAC role key, including delete markers,
+    /// served from the in-memory [`RoleIndex`] without reading SST blocks once warm.
     pub(crate) fn role_exact_revision_ns(&self, role_name: &str) -> Result<Option<u64>> {
-        Ok(self
-            .get_exact_revision(LsmNamespace::Role, &role_name.to_ascii_lowercase())?
-            .map(|e| e.version_ns))
+        let low = role_name.to_ascii_lowercase();
+        self.with_role_index(|idx| idx.revision_ns(&low))
     }
 
     /// Confirm that a written role record is the current live revision (not beaten by a newer

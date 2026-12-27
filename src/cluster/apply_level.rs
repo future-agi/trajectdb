@@ -1064,6 +1064,19 @@ pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
 /// runs the same SQL text; direct statements and standalone migrations always separate the signs.
 pub const LEVEL_PREPARED_NEGATIVE_PARAM: u32 = 3;
 
+/// First level at which a Multi-Raft leader refuses `CREATE ROLE` when it stores that role with
+/// an origin other than [`crate::security::RoleOrigin::OidcScoped`] (unless an earlier `DROP ROLE`
+/// in the same migration body removes it), Multi-Raft apply replaces an existing
+/// [`crate::security::RoleOrigin::OidcScoped`] sign-in role—or an existing
+/// [`crate::security::RoleOrigin::SqlManaged`] role when the entry carries that role in its
+/// `oidc_roles` list—on `CREATE ROLE` with a fresh [`crate::security::RoleOrigin::SqlManaged`]
+/// record (clearing prior grants while leaving row policies unchanged), and replicated
+/// `CREATE ROLE`, `GRANT`, `REVOKE`, and `DROP ROLE` statements stamp versions at least one
+/// nanosecond above any stored revision (`role_exact_revision_ns`).
+/// Apply behavior holds only inside a Multi-Raft entry stamped at this level or higher
+/// (`scoped_apply_level()`).
+pub const LEVEL_ROLE_STATEMENT_RULES: u32 = 3;
+
 /// First level at which Multi-Raft apply skips local IVF vector indexes when evaluating
 /// vector-ordered `spans` queries (reading stored rows directly so every replica computes the
 /// same row order regardless of local index state or flush boundaries) and disables the
@@ -2452,6 +2465,13 @@ pub(crate) fn scoped_apply_level() -> Option<u32> {
     CURRENT_APPLY_LEVEL.with(|c| c.get()).or_else(|| {
         crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
     })
+}
+
+/// `true` only while applying a Multi-Raft log entry stamped at or above
+/// [`LEVEL_ROLE_STATEMENT_RULES`]. Returns `false` outside any Multi-Raft entry (direct
+/// statements and standalone migrations) and inside entries below level 3.
+pub(crate) fn role_statement_rules_active() -> bool {
+    scoped_apply_level().is_some_and(|l| l >= LEVEL_ROLE_STATEMENT_RULES)
 }
 
 /// `true` while this thread is inside an explicit [`ApplyLevelScope`] or a Multi-Raft apply entry.
@@ -4508,5 +4528,25 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
             assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
         });
+
+    #[test]
+    fn role_statement_rules_gate_requires_scoped_level_3() {
+        assert_eq!(LEVEL_ROLE_STATEMENT_RULES, 3);
+        assert!(!role_statement_rules_active());
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!role_statement_rules_active());
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            assert!(!role_statement_rules_active());
+        });
+        for low_lvl in [1u32, LEVEL_ROLE_STATEMENT_RULES - 1] {
+            let _level = ApplyLevelScope::enter(low_lvl);
+            assert!(!role_statement_rules_active());
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_ROLE_STATEMENT_RULES);
+            assert!(role_statement_rules_active());
+        }
     }
 }

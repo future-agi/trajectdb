@@ -390,6 +390,8 @@ std::thread_local! {
     static CURRENT_RAFT_APPLY_RESOLVED_TRACE_TENANTS: std::cell::RefCell<
         Option<BTreeMap<TraceId, StampedTraceTenant>>,
     > = const { std::cell::RefCell::new(None) };
+    static CURRENT_RAFT_APPLY_CARRIED_OIDC_ROLES: std::cell::RefCell<Option<HashSet<String>>> =
+        const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     /// Cached `(max_saved_step, existing_relational_tables)` loaded at the start of replaying a
@@ -496,6 +498,45 @@ impl Drop for ScopedRaftApplyResolvedTraceTenants {
     fn drop(&mut self) {
         let prev = self.prev.take();
         CURRENT_RAFT_APPLY_RESOLVED_TRACE_TENANTS.with(|c| c.replace(prev));
+    }
+}
+
+/// Return `true` while this thread applies a Multi-Raft log entry at or above
+/// [`crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY`] whose envelope carries `role_name`
+/// (case-insensitive) in its `oidc_roles` list (indicating the shard leader held that role as
+/// [`crate::security::RoleOrigin::OidcScoped`]). Returns `false` outside a Multi-Raft apply entry
+/// or when the entry does not carry that role.
+pub(crate) fn current_raft_apply_carries_oidc_role(role_name: &str) -> bool {
+    if current_raft_apply_entry().is_none() {
+        return false;
+    }
+    let low = role_name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    CURRENT_RAFT_APPLY_CARRIED_OIDC_ROLES.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|set| set.contains(&low))
+    })
+}
+
+/// Restores the enclosing carried-OIDC-roles set on drop, including on early return or unwind.
+struct ScopedRaftApplyCarriedOidcRoles {
+    prev: Option<HashSet<String>>,
+}
+
+impl ScopedRaftApplyCarriedOidcRoles {
+    fn enter(roles: Option<HashSet<String>>) -> Self {
+        let prev = CURRENT_RAFT_APPLY_CARRIED_OIDC_ROLES.with(|c| c.replace(roles));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedRaftApplyCarriedOidcRoles {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CURRENT_RAFT_APPLY_CARRIED_OIDC_ROLES.with(|c| c.replace(prev));
     }
 }
 
@@ -15867,6 +15908,25 @@ impl ShardRaftGroup {
                 .flatten(),
             entry_caller_role,
         );
+        // Expose the entry's carried OIDC role names on every run of the entry (including when a
+        // checkpointed migration resumes from `migration_entry.state`, where only
+        // `store_oidc_pair_for_apply` stays skipped).
+        let carried_oidc_roles = if envelope.apply_level
+            >= crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY
+            && !envelope.oidc_roles.is_empty()
+        {
+            Some(
+                envelope
+                    .oidc_roles
+                    .iter()
+                    .map(|r| r.role_name.trim().to_ascii_lowercase())
+                    .filter(|n| !n.is_empty())
+                    .collect::<HashSet<String>>(),
+            )
+        } else {
+            None
+        };
+        let _carried_oidc_roles = ScopedRaftApplyCarriedOidcRoles::enter(carried_oidc_roles);
         if envelope.apply_level > self.noted_db_apply_level.load(Ordering::Acquire) {
             self.db
                 .note_raft_apply_level(self.shard_id, envelope.apply_level)?;
@@ -19487,8 +19547,8 @@ impl ShardRaftGroup {
                 {
                     caller_oidc_role = Some(vals);
                 }
-                if self.leader_ready_for_catalog_check()? {
-                    collect_sql_oidc_roles_and_precheck_grants(
+                if self.leader_ready_for_catalog_check()?
+                    && collect_sql_oidc_roles_and_precheck_grants(
                         &self.db,
                         &[(sql.clone(), crate::query::lexer::SqlDialect::Standard)],
                         caller_role.as_deref(),
@@ -19496,7 +19556,9 @@ impl ShardRaftGroup {
                         kms_level,
                         false,
                         &mut sql_oidc_roles,
-                    )?;
+                    )?
+                {
+                    pre_check_apply_level = Some(kms_level);
                 }
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
@@ -20194,8 +20256,9 @@ impl ShardRaftGroup {
                     &auth_req,
                     effective_level,
                 )?;
-                if !texts.is_empty() && self.leader_ready_for_catalog_check()? {
-                    collect_sql_oidc_roles_and_precheck_grants(
+                if !texts.is_empty()
+                    && self.leader_ready_for_catalog_check()?
+                    && collect_sql_oidc_roles_and_precheck_grants(
                         &self.db,
                         &texts,
                         verified.resolved_role.as_deref(),
@@ -20203,7 +20266,9 @@ impl ShardRaftGroup {
                         effective_level,
                         is_migration_path(&auth_req.path),
                         &mut sql_oidc_roles,
-                    )?;
+                    )?
+                {
+                    pre_check_apply_level = Some(effective_level);
                 }
                 if enable_http_idemp {
                     http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
@@ -21221,6 +21286,9 @@ impl ShardRaftGroup {
                 let is_admin = *mig_is_admin;
                 drop(rt);
                 drop(_apply_guard);
+                self.wait_catalog_changes_applied(
+                    catalog_deadline.saturating_duration_since(Instant::now()),
+                )?;
                 let kms_check_wrapped = !self.is_already_applied_migration_record(&req_copy)?;
                 if pre_check_http_write_kms_ddl(&req_copy, stamp_level, kms_check_wrapped)? {
                     pre_check_apply_level = Some(stamp_level);
@@ -21248,8 +21316,9 @@ impl ShardRaftGroup {
                     &req_copy,
                     stamp_level,
                 )?;
-                if !texts.is_empty() && self.leader_ready_for_catalog_check()? {
-                    collect_sql_oidc_roles_and_precheck_grants(
+                if !texts.is_empty()
+                    && self.leader_ready_for_catalog_check()?
+                    && collect_sql_oidc_roles_and_precheck_grants(
                         &self.db,
                         &texts,
                         role_copy.as_deref(),
@@ -21257,7 +21326,9 @@ impl ShardRaftGroup {
                         stamp_level,
                         is_migration_path(&req_copy.path),
                         &mut sql_oidc_roles,
-                    )?;
+                    )?
+                {
+                    pre_check_apply_level = Some(stamp_level);
                 }
                 merged_oidc_roles =
                     merge_oidc_role_values(caller_oidc_role.as_ref(), &sql_oidc_roles);
@@ -32839,10 +32910,19 @@ fn replicated_http_write_sql_texts_with_dialect(
 ///    has not stored, with `DbError::NotFound("role '<name>' not found")`. Inside a migration body
 ///    (`allow_in_body_create_role == true`), allow `GRANT`/`REVOKE` when an earlier statement of
 ///    the same body creates that role.
-/// 2. Collect referenced `OidcScoped` roles (from parsed statements ONLY — never text search!) for
+/// 2. At apply level >= [`crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES`] (level 3),
+///    when an executing `CREATE ROLE` targets a role the leader stores with an origin other than
+///    `OidcScoped`, refuse before appending with `DbError::InvalidArgument("role '<name>' already exists")`.
+///    Inside a migration body (`allow_in_body_create_role == true`), an earlier `DROP ROLE` for
+///    that name lifts this refusal (a second `CREATE ROLE` without an intervening `DROP` is left
+///    to apply, where carried `oidc_roles` decide identically on every replica).
+/// 3. Collect referenced `OidcScoped` roles (from parsed statements ONLY — never text search!) for
 ///    `GRANT`, `REVOKE`, `CREATE ROLE`, `DROP ROLE`, `CREATE POLICY`, `SET ROLE`, the owner of the
 ///    view in `REFRESH MATERIALIZED VIEW`, and the owner in `SYSTEM RELOAD DICTIONARY` (plus
 ///    `SYSTEM RELOAD DICTIONARIES`).
+///
+/// Returns `Ok(true)` when at least one executing `CREATE ROLE` was inspected so the caller can
+/// pin `pre_check_apply_level` against a concurrent apply-level adoption before append.
 fn collect_sql_oidc_roles_and_precheck_grants(
     db: &TrajectDb,
     texts_with_dialect: &[(String, crate::query::lexer::SqlDialect)],
@@ -32851,7 +32931,7 @@ fn collect_sql_oidc_roles_and_precheck_grants(
     apply_level: u32,
     allow_in_body_create_role: bool,
     out_oidc_roles: &mut Vec<crate::engine::OidcRoleValues>,
-) -> Result<()> {
+) -> Result<bool> {
     use crate::query::ast::{Statement, SystemCommand};
     use crate::query::lexer::SqlDialect;
 
@@ -32869,7 +32949,9 @@ fn collect_sql_oidc_roles_and_precheck_grants(
 
     let mut pending_prepared: HashMap<String, Option<(String, SqlDialect)>> = HashMap::new();
     let mut created_in_body: HashSet<String> = HashSet::new();
+    let mut dropped_in_body: HashSet<String> = HashSet::new();
     let mut active_exec_role: Option<String> = resolved_role.map(str::to_string);
+    let mut saw_executing_create_role = false;
 
     let mut record_if_oidc_scoped = |role_name: &str| -> Result<()> {
         if let Some(vals) = db.oidc_role_values_if_oidc_scoped(role_name)? {
@@ -32881,8 +32963,22 @@ fn collect_sql_oidc_roles_and_precheck_grants(
     let mut inspect_leaf = |stmt: &Statement, executes: bool, active_exec_role: &mut Option<String>| -> Result<()> {
         match stmt {
             Statement::CreateRole { role_name, .. } => {
-                if executes && allow_in_body_create_role {
-                    created_in_body.insert(role_name.trim().to_ascii_lowercase());
+                if executes {
+                    saw_executing_create_role = true;
+                    let low = role_name.trim().to_ascii_lowercase();
+                    if apply_level >= crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES
+                        && !(allow_in_body_create_role && dropped_in_body.contains(&low))
+                        && db.role_origin_stored(role_name)?.is_some_and(|origin| {
+                            origin != crate::security::RoleOrigin::OidcScoped
+                        })
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "role '{role_name}' already exists"
+                        )));
+                    }
+                    if allow_in_body_create_role {
+                        created_in_body.insert(low);
+                    }
                 }
                 record_if_oidc_scoped(role_name)?;
             }
@@ -32897,8 +32993,13 @@ fn collect_sql_oidc_roles_and_precheck_grants(
                 }
                 record_if_oidc_scoped(role_name)?;
             }
-            Statement::DropRole { role_name }
-            | Statement::CreatePolicy { role_name, .. } => {
+            Statement::DropRole { role_name } => {
+                if executes && allow_in_body_create_role {
+                    dropped_in_body.insert(role_name.trim().to_ascii_lowercase());
+                }
+                record_if_oidc_scoped(role_name)?;
+            }
+            Statement::CreatePolicy { role_name, .. } => {
                 record_if_oidc_scoped(role_name)?;
             }
             Statement::SetRole { role_name } => {
@@ -33100,7 +33201,7 @@ fn collect_sql_oidc_roles_and_precheck_grants(
             }
         }
     }
-    Ok(())
+    Ok(saw_executing_create_role)
 }
 
 /// The refusal for a DML subquery that follows a statement that may change a schema in one
@@ -70438,6 +70539,1355 @@ mod tests {
             );
         }
     }
+
+    fn seed_signin_oidc_role_and_policy(
+        db: &TrajectDb,
+        role_name: &str,
+        policy_name: &str,
+        tenant: &str,
+        override_created_ns: Option<u64>,
+    ) {
+        db.store_oidc_pair_for_apply(&crate::engine::OidcRoleValues {
+            role_name: role_name.to_string(),
+            can_write: true,
+            policy: Some(crate::engine::OidcPolicyValues {
+                policy_name: policy_name.to_string(),
+                filter_column: "tenant_id".to_string(),
+                filter_value: tenant.to_string(),
+            }),
+        })
+        .unwrap();
+        if let Some(created_ns) = override_created_ns {
+            let role = crate::security::GrantedRole::from(crate::security::RoleDef {
+                role_name: role_name.to_string(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: None,
+                created_ns,
+            });
+            let mut inner = db.inner.write().unwrap();
+            inner
+                .wal
+                .append(
+                    crate::storage::wal::WalRecordType::RolePut,
+                    &role.encode_bin_with_origin(crate::security::RoleOrigin::OidcScoped),
+                )
+                .unwrap();
+            inner
+                .eval_lsm
+                .put_role_with_origin(&role, crate::security::RoleOrigin::OidcScoped)
+                .unwrap();
+        }
+    }
+
+    fn role_with_origin_for_test(
+        db: &TrajectDb,
+        role_name: &str,
+    ) -> Option<(crate::security::GrantedRole, crate::security::RoleOrigin)> {
+        db.list_roles_with_origin()
+            .unwrap()
+            .into_iter()
+            .find(|(r, _)| r.role_name.eq_ignore_ascii_case(role_name))
+    }
+
+    fn superuser_replicated_principal_for_test() -> ReplicatedPrincipal {
+        ReplicatedPrincipal {
+            actor: "admin@test.local".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: vec!["scope:admin".into()],
+            unscoped_single_tenant: false,
+            auth_method: "oidc_jwt".into(),
+        }
+    }
+
+    #[test]
+    fn create_role_over_signin_role_level3_all_paths_and_after_grants() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+
+        for after_grants in [false, true] {
+            for path_kind in ["execute_ddl", "http", "mcp", "execute"] {
+                let dir = temp_dir(&format!(
+                    "create_role_l3_{path_kind}_{}",
+                    if after_grants { "granted" } else { "raw" }
+                ));
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", None);
+                if after_grants {
+                    db.query(&format!("REVOKE ALL ON * FROM {role_name}")).unwrap();
+                    db.query(&format!("GRANT SELECT ON spans TO {role_name}")).unwrap();
+                    let (r_pre, orig_pre) = role_with_origin_for_test(&db, role_name).unwrap();
+                    assert_eq!(orig_pre, crate::security::RoleOrigin::OidcScoped);
+                    assert!(r_pre.allowed_tables.contains("spans"));
+                }
+
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:19981".to_string());
+                let mut cfg =
+                    ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+                cfg.snapshot_threshold = 0;
+                let follower = ShardRaftGroup::open(cfg).unwrap();
+                follower.runtime.lock().unwrap().active_apply_level = level;
+
+                let mut entries: Vec<RaftLogEntry> = Vec::new();
+                match path_kind {
+                    "execute_ddl" => {
+                        let cmd = MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: format!("CREATE ROLE {role_name}"),
+                            caller_role: None,
+                        };
+                        entries.push(RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes(level),
+                        });
+                    }
+                    "http" => {
+                        let body = format!(r#"{{"query":"CREATE ROLE {role_name}"}}"#);
+                        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/query".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(body.as_bytes()),
+                            headers: BTreeMap::from([(
+                                "content-type".into(),
+                                "application/json".into(),
+                            )]),
+                            auth_token: None,
+                            principal: Some(superuser_replicated_principal_for_test()),
+                        };
+                        entries.push(RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes(level),
+                        });
+                    }
+                    "mcp" => {
+                        let body = format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"CREATE ROLE {role_name}"}}}}}}"#
+                        );
+                        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/mcp".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(body.as_bytes()),
+                            headers: BTreeMap::from([(
+                                "content-type".into(),
+                                "application/json".into(),
+                            )]),
+                            auth_token: None,
+                            principal: Some(superuser_replicated_principal_for_test()),
+                        };
+                        entries.push(RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes(level),
+                        });
+                    }
+                    "execute" => {
+                        let prep = MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: format!("PREPARE p_cr_oidc AS CREATE ROLE {role_name}"),
+                            caller_role: None,
+                        };
+                        let exec = MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "EXECUTE p_cr_oidc".into(),
+                            caller_role: None,
+                        };
+                        entries.push(RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: prep.to_log_bytes(level),
+                        });
+                        entries.push(RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: exec.to_log_bytes(level),
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+
+                let last_idx = entries.len() as u64;
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries,
+                    leader_commit: last_idx,
+                };
+                let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success, "append failed for {path_kind} after_grants={after_grants}");
+                follower.apply_committed().unwrap();
+                assert_eq!(
+                    follower.last_applied_index(),
+                    last_idx,
+                    "follower halted for {path_kind} after_grants={after_grants}"
+                );
+                {
+                    let rt = follower.runtime.lock().unwrap();
+                    assert!(
+                        !rt.applied_errors.contains_key(&last_idx),
+                        "{path_kind} after_grants={after_grants}: unexpected apply_error {:?}",
+                        rt.applied_errors.get(&last_idx)
+                    );
+                    if let Some((status, resp_body)) = rt.applied_http_responses.get(&last_idx) {
+                        assert_eq!(
+                            *status,
+                            200,
+                            "{path_kind} after_grants={after_grants}: HTTP {status}: {}",
+                            String::from_utf8_lossy(resp_body)
+                        );
+                        if path_kind == "mcp" {
+                            let body_str = String::from_utf8_lossy(resp_body);
+                            assert!(
+                                !body_str.contains("already exists")
+                                    && !body_str.contains(r#""isError":true"#),
+                                "mcp after_grants={after_grants}: MCP returned error: {body_str}"
+                            );
+                        }
+                    }
+                }
+
+                let (role, origin) = role_with_origin_for_test(&db, role_name)
+                    .expect("role must still exist after CREATE ROLE");
+                assert_eq!(
+                    origin,
+                    crate::security::RoleOrigin::SqlManaged,
+                    "{path_kind} after_grants={after_grants}: origin must become SqlManaged"
+                );
+                assert!(
+                    !role.can_write
+                        && !role.is_superuser
+                        && !role.can_admin
+                        && role.allowed_tables.is_empty()
+                        && role.write_tables.is_empty(),
+                    "{path_kind} after_grants={after_grants}: role must have no rights, got {role:?}"
+                );
+                let policies = db.list_policies().unwrap();
+                let pol = policies
+                    .iter()
+                    .find(|p| p.policy_name.eq_ignore_ascii_case(policy_name))
+                    .expect("row policy must stay unchanged");
+                assert_eq!(pol.table_name, "*");
+                assert_eq!(pol.role_name, role_name);
+                assert_eq!(pol.filter_column, "tenant_id");
+                assert_eq!(pol.filter_value, "acme");
+                let read_err = db
+                    .query_as_role("SELECT count(*) FROM spans", Some(role_name))
+                    .unwrap_err();
+                assert!(
+                    matches!(read_err, DbError::PermissionDenied(_))
+                        || read_err.to_string().to_ascii_lowercase().contains("permission denied"),
+                    "{path_kind} after_grants={after_grants}: expected permission denied, got {read_err:?}"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn role_statements_level3_override_future_version_in_memory_and_flushed() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+
+        for flushed in [false, true] {
+            let dir = temp_dir(&format!(
+                "role_stmt_future_ver_{}",
+                if flushed { "flushed" } else { "mem" }
+            ));
+            let db_dir = dir.join("db");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let future_ns = crate::model::ids::now_unix_nanos() + 3_600_000_000_000;
+            seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", Some(future_ns));
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19982".to_string());
+            let mut cfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+            cfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let mut next_idx = 1u64;
+            let mut apply_ddl = |sql: &str| {
+                let prev = next_idx - 1;
+                let cmd = MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: sql.to_string(),
+                    caller_role: None,
+                };
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: prev,
+                    prev_log_term: if prev == 0 { 0 } else { 1 },
+                    entries: vec![RaftLogEntry {
+                        index: next_idx,
+                        term: 1,
+                        command: cmd.to_log_bytes(level),
+                    }],
+                    leader_commit: next_idx,
+                };
+                let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success, "flushed={flushed} sql=`{sql}` append failed");
+                follower.apply_committed().unwrap();
+                assert_eq!(
+                    follower.last_applied_index(),
+                    next_idx,
+                    "flushed={flushed} sql=`{sql}` halted"
+                );
+                let rt = follower.runtime.lock().unwrap();
+                assert!(
+                    !rt.applied_errors.contains_key(&next_idx),
+                    "flushed={flushed} sql=`{sql}` recorded error {:?}",
+                    rt.applied_errors.get(&next_idx)
+                );
+                next_idx += 1;
+            };
+
+            // 1. CREATE ROLE replaces 1h-ahead OidcScoped role.
+            apply_ddl(&format!("CREATE ROLE {role_name}"));
+            let (r1, o1) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(o1, crate::security::RoleOrigin::SqlManaged, "flushed={flushed}");
+            assert!(!r1.can_write && r1.allowed_tables.is_empty(), "flushed={flushed}: {r1:?}");
+            assert!(r1.definition.created_ns > future_ns, "flushed={flushed}");
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            // 2. GRANT INSERT ON spans takes effect over the bumped future version.
+            apply_ddl(&format!("GRANT INSERT ON spans TO {role_name}"));
+            let (r2, o2) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(o2, crate::security::RoleOrigin::SqlManaged, "flushed={flushed}");
+            assert!(r2.allows_write("spans"), "flushed={flushed}: GRANT lost: {r2:?}");
+            assert!(r2.definition.created_ns > r1.definition.created_ns);
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            // 3. REVOKE ALL ON spans takes effect over the bumped future version.
+            apply_ddl(&format!("REVOKE ALL ON spans FROM {role_name}"));
+            let (r3, _) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert!(
+                !r3.allows_write("spans") && r3.allowed_tables.is_empty(),
+                "flushed={flushed}: REVOKE lost: {r3:?}"
+            );
+            assert!(r3.definition.created_ns > r2.definition.created_ns);
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            // 4. DROP ROLE takes effect over the bumped future version.
+            apply_ddl(&format!("DROP ROLE {role_name}"));
+            assert!(
+                role_with_origin_for_test(&db, role_name).is_none(),
+                "flushed={flushed}: DROP ROLE lost"
+            );
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            // 5. CREATE ROLE again takes effect over the bumped future tombstone.
+            apply_ddl(&format!("CREATE ROLE {role_name}"));
+            let (r5, o5) = role_with_origin_for_test(&db, role_name)
+                .expect("second CREATE ROLE after DROP ROLE must take effect");
+            assert_eq!(o5, crate::security::RoleOrigin::SqlManaged, "flushed={flushed}");
+            assert!(
+                !r5.can_write && r5.allowed_tables.is_empty(),
+                "flushed={flushed}: second CREATE ROLE must have no rights: {r5:?}"
+            );
+            assert!(r5.definition.created_ns > r3.definition.created_ns);
+
+            drop(follower);
+            drop(db);
+
+            // Reopen from disk to confirm WAL + SST state matches.
+            let reopened = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            let (r_reopen, o_reopen) = role_with_origin_for_test(&reopened, role_name)
+                .expect("reopened DB must still have recreated role");
+            assert_eq!(o_reopen, crate::security::RoleOrigin::SqlManaged);
+            assert!(!r_reopen.can_write && r_reopen.allowed_tables.is_empty());
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn create_role_over_signin_role_refused_at_levels_1_2_no_raft_and_sql_managed_at_level3() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+
+        // 1. Levels 1 and 2: CREATE ROLE refuses existing OidcScoped sign-in role, unchanged.
+        for level in [1u32, 2u32] {
+            let dir = temp_dir(&format!("create_role_refused_l{level}"));
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", None);
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19984".to_string());
+            let mut cfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+            cfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("CREATE ROLE {role_name}"),
+                caller_role: None,
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+            let err_msg = follower
+                .runtime
+                .lock()
+                .unwrap()
+                .applied_errors
+                .get(&1)
+                .map(|e| format!("{e:?}"))
+                .unwrap_or_default();
+            assert!(
+                err_msg.contains("already exists"),
+                "level={level}: expected already exists error, got {err_msg}"
+            );
+            let (role, origin) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(origin, crate::security::RoleOrigin::OidcScoped);
+            assert!(role.can_write && role.allowed_tables.contains("*"));
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Outside Raft (direct SQL): refuses existing OidcScoped sign-in role, unchanged.
+        {
+            let dir = temp_dir("create_role_refused_no_raft");
+            let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+            seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", None);
+            let err = db.query(&format!("CREATE ROLE {role_name}")).unwrap_err();
+            assert!(
+                err.to_string().contains("already exists"),
+                "no-raft CREATE ROLE must fail with already exists, got {err:?}"
+            );
+            let (role, origin) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(origin, crate::security::RoleOrigin::OidcScoped);
+            assert!(role.can_write && role.allowed_tables.contains("*"));
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Hand-made (SqlManaged) role at level 3 without the carried role in the entry:
+        //    refuses with already exists, leaving grants unchanged.
+        {
+            let dir = temp_dir("create_role_refused_sql_managed_l3");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            db.query(&format!("CREATE ROLE {role_name}")).unwrap();
+            db.query(&format!("GRANT SELECT ON spans TO {role_name}")).unwrap();
+
+            let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19985".to_string());
+            let mut cfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+            cfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("CREATE ROLE {role_name}"),
+                caller_role: None,
+            };
+            let flags_without_role = LogEnvelopeFlags::default();
+            assert!(flags_without_role.oidc_roles.is_empty());
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes_issued(level, None, flags_without_role),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+            let err_msg = follower
+                .runtime
+                .lock()
+                .unwrap()
+                .applied_errors
+                .get(&1)
+                .map(|e| format!("{e:?}"))
+                .unwrap_or_default();
+            assert!(
+                err_msg.contains("already exists"),
+                "hand-made role at level 3 without carried role must fail with already exists, got {err_msg}"
+            );
+            let (role, origin) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(origin, crate::security::RoleOrigin::SqlManaged);
+            assert!(
+                !role.can_write && role.allowed_tables == HashSet::from(["spans".to_string()]),
+                "hand-made role grants must remain unchanged, got {role:?}"
+            );
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 4. Follower with SqlManaged vs CliManaged vs Legacy at level 3 when entry carries `x`:
+        //    SqlManaged is replaced (emptied); CliManaged and Legacy still fail with already exists.
+        for stored_origin in [
+            crate::security::RoleOrigin::SqlManaged,
+            crate::security::RoleOrigin::CliManaged,
+            crate::security::RoleOrigin::Legacy,
+        ] {
+            let dir = temp_dir(&format!("create_role_carried_l3_{stored_origin:?}"));
+            {
+                let seed_db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+                let seeded = crate::security::GrantedRole::from(crate::security::RoleDef {
+                    role_name: role_name.to_string(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: false,
+                    allowed_tables: HashSet::from(["spans".to_string()]),
+                    api_key: None,
+                    created_ns: crate::model::ids::now_unix_nanos(),
+                });
+                let mut inner = seed_db.inner.write().unwrap();
+                inner
+                    .wal
+                    .append(
+                        crate::storage::wal::WalRecordType::RolePut,
+                        &seeded.encode_bin_with_origin(stored_origin),
+                    )
+                    .unwrap();
+                inner
+                    .eval_lsm
+                    .put_role_with_origin(&seeded, stored_origin)
+                    .unwrap();
+            }
+            // Reopen so initial_auth_cache reflects the persisted role and origin.
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+
+            let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19986".to_string());
+            let mut cfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+            cfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let flags_with_role = LogEnvelopeFlags {
+                oidc_roles: vec![crate::engine::OidcRoleValues {
+                    role_name: role_name.to_string(),
+                    can_write: true,
+                    policy: Some(crate::engine::OidcPolicyValues {
+                        policy_name: policy_name.to_string(),
+                        filter_column: "tenant_id".to_string(),
+                        filter_value: "acme".to_string(),
+                    }),
+                }],
+                ..LogEnvelopeFlags::default()
+            };
+            let cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("CREATE ROLE {role_name}"),
+                caller_role: None,
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes_issued(level, None, flags_with_role),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+
+            let err_opt = follower
+                .runtime
+                .lock()
+                .unwrap()
+                .applied_errors
+                .get(&1)
+                .map(|e| format!("{e:?}"));
+            let (role, origin) = role_with_origin_for_test(&db, role_name).unwrap();
+            if stored_origin == crate::security::RoleOrigin::SqlManaged {
+                assert!(
+                    err_opt.is_none(),
+                    "carried role over SqlManaged at level 3 must succeed, got {err_opt:?}"
+                );
+                assert_eq!(origin, crate::security::RoleOrigin::SqlManaged);
+                assert!(
+                    !role.can_write
+                        && role.allowed_tables.is_empty()
+                        && role.write_tables.is_empty(),
+                    "carried role over SqlManaged must clear all grants, got {role:?}"
+                );
+            } else {
+                let err_msg = err_opt.unwrap_or_default();
+                assert!(
+                    err_msg.contains("already exists"),
+                    "{stored_origin:?} role at level 3 must still refuse even when carried, got {err_msg}"
+                );
+                assert_eq!(origin, stored_origin);
+                assert!(
+                    role.can_write && role.allowed_tables.contains("spans"),
+                    "{stored_origin:?} grants must stay unchanged, got {role:?}"
+                );
+            }
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn migration_checkpoint_create_role_over_signin_role_resumes_grant_only_spans() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let stmt1 = format!("CREATE ROLE {role_name}");
+        let stmt2 = format!("GRANT SELECT ON spans TO {role_name}");
+        let stmts = [stmt1.as_str(), stmt2.as_str()];
+        let body = migration_json_body("v_create_role_over_signin", "statements", &stmts);
+
+        for stop_pt in [
+            MigrationTestHookPoint::AfterEffect {
+                stmt_idx: 0,
+                action_idx: None,
+            },
+            MigrationTestHookPoint::AfterStateWrite {
+                stmt_idx: 1,
+                action_idx: None,
+            },
+        ] {
+            let (want, got) = run_migration_checkpoint_stop_case(
+                "create_role_over_signin_mig",
+                crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES,
+                LogEnvelopeFlags::default(),
+                |db| {
+                    seed_signin_oidc_role_and_policy(db, role_name, policy_name, "acme", None);
+                },
+                "/api/v1/admin/migrations/record",
+                &body,
+                stop_pt,
+                |db| {
+                    let role = role_with_origin_for_test(db, role_name).map(|(r, o)| {
+                        let mut allowed: Vec<String> = r.allowed_tables.iter().cloned().collect();
+                        allowed.sort();
+                        let mut writes: Vec<String> = r.write_tables.iter().cloned().collect();
+                        writes.sort();
+                        (o, r.can_write, allowed, writes)
+                    });
+                    let has_pol = db
+                        .list_policies()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p.policy_name.eq_ignore_ascii_case(policy_name));
+                    (role, has_pol)
+                },
+            );
+            assert_eq!(
+                want,
+                (
+                    Some((
+                        crate::security::RoleOrigin::SqlManaged,
+                        false,
+                        vec!["spans".to_string()],
+                        Vec::new(),
+                    )),
+                    true,
+                ),
+                "reference server must have only spans on SqlManaged role ({stop_pt:?})"
+            );
+            assert_eq!(
+                got, want,
+                "resumed server must match reference with only spans ({stop_pt:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_checkpoint_create_role_carried_over_sql_managed_resumes_cleanly() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let stmt0 = format!("CREATE ROLE {role_name}");
+        let stmt1 = "CREATE TABLE a (id Int64) ENGINE = MergeTree ORDER BY id";
+        let stmts = [stmt0.as_str(), stmt1];
+        let body = migration_json_body("v_create_role_carried_sql_managed", "statements", &stmts);
+        let flags = LogEnvelopeFlags {
+            oidc_roles: vec![crate::engine::OidcRoleValues {
+                role_name: role_name.to_string(),
+                can_write: true,
+                policy: Some(crate::engine::OidcPolicyValues {
+                    policy_name: policy_name.to_string(),
+                    filter_column: "tenant_id".to_string(),
+                    filter_value: "acme".to_string(),
+                }),
+            }],
+            ..LogEnvelopeFlags::default()
+        };
+
+        for stop_pt in [
+            MigrationTestHookPoint::AfterStateWrite {
+                stmt_idx: 0,
+                action_idx: None,
+            },
+            MigrationTestHookPoint::AfterEffect {
+                stmt_idx: 0,
+                action_idx: None,
+            },
+        ] {
+            let (want, got) = run_migration_checkpoint_stop_case(
+                "create_role_carried_sql_managed_mig",
+                crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES,
+                flags.clone(),
+                |db| {
+                    db.query(&format!("CREATE ROLE {role_name}")).unwrap();
+                    db.query(&format!("GRANT SELECT ON spans TO {role_name}"))
+                        .unwrap();
+                    db.query(&format!("GRANT INSERT ON spans TO {role_name}"))
+                        .unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &body,
+                stop_pt,
+                |db| {
+                    let role = role_with_origin_for_test(db, role_name).map(|(r, o)| {
+                        let mut allowed: Vec<String> = r.allowed_tables.iter().cloned().collect();
+                        allowed.sort();
+                        let mut writes: Vec<String> = r.write_tables.iter().cloned().collect();
+                        writes.sort();
+                        (o, r.can_write, allowed, writes)
+                    });
+                    let table_a_exists = db.query("SELECT count(*) FROM a").is_ok();
+                    (role, table_a_exists)
+                },
+            );
+            assert_eq!(
+                want,
+                (
+                    Some((
+                        crate::security::RoleOrigin::SqlManaged,
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                    )),
+                    true,
+                ),
+                "reference server must leave x without rights and create table a ({stop_pt:?})"
+            );
+            assert_eq!(
+                got, want,
+                "resumed server must leave x without rights and create table a ({stop_pt:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_after_target_grant_and_create_role_replay_leaves_no_rights() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+        let dir = temp_dir("snap_after_target_grant_create_role");
+
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_src"))).unwrap());
+        seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", None);
+
+        let peers_src: HashMap<u64, String> = [(2u64, "127.0.0.1:19987".to_string())].into();
+        let mut cfg_src =
+            ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers_src, dir.join("raft_src"), db.clone());
+        cfg_src.snapshot_threshold = 0;
+        let src = ShardRaftGroup::open(cfg_src).unwrap();
+        src.runtime.lock().unwrap().active_apply_level = level;
+
+        let oidc_flags = LogEnvelopeFlags {
+            oidc_roles: vec![crate::engine::OidcRoleValues {
+                role_name: role_name.to_string(),
+                can_write: true,
+                policy: Some(crate::engine::OidcPolicyValues {
+                    policy_name: policy_name.to_string(),
+                    filter_column: "tenant_id".to_string(),
+                    filter_value: "acme".to_string(),
+                }),
+            }],
+            ..LogEnvelopeFlags::default()
+        };
+
+        // Entry 1: baseline DDL so snapshot target index is 1.
+        let e1 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: "CREATE TABLE snap_role_base (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+                caller_role: None,
+            }
+            .to_log_bytes(level),
+        };
+        let (r1, _) = src
+            .handle_append_entries_deferred(&AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![e1],
+                leader_commit: 1,
+            })
+            .unwrap();
+        assert!(r1.success);
+        src.apply_committed().unwrap();
+        assert_eq!(src.last_applied_index(), 1);
+
+        // Entries 2 and 3 (behind snapshot target_idx=1): GRANT then CREATE ROLE carrying x.
+        let e2 = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("GRANT INSERT ON spans TO {role_name}"),
+                caller_role: None,
+            }
+            .to_log_bytes_issued(level, None, oidc_flags.clone()),
+        };
+        let e3 = RaftLogEntry {
+            index: 3,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("CREATE ROLE {role_name}"),
+                caller_role: None,
+            }
+            .to_log_bytes_issued(level, None, oidc_flags),
+        };
+        let ae_tail = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            entries: vec![e2, e3],
+            leader_commit: 3,
+        };
+
+        let src_for_hook = src.clone();
+        let expected_pdir = src.persist_dir.clone();
+        let ae_for_hook = ae_tail.clone();
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_c = hook_fired.clone();
+        let snap_idx = {
+            let _hook = AfterSnapshotTargetHookGuard::install(move |pdir, target_idx| {
+                if pdir == expected_pdir.as_path()
+                    && target_idx == 1
+                    && !hook_fired_c.swap(true, Ordering::SeqCst)
+                {
+                    let (r, _) = src_for_hook
+                        .handle_append_entries_deferred(&ae_for_hook)
+                        .unwrap();
+                    assert!(r.success);
+                    src_for_hook.apply_committed().unwrap();
+                }
+            });
+            src.force_compact_snapshot().unwrap()
+        };
+        assert!(hook_fired.load(Ordering::SeqCst), "after-snapshot-target hook must fire");
+        assert_eq!(snap_idx, 1, "snapshot must record last_included_index=1");
+        assert_eq!(src.last_applied_index(), 3);
+
+        // Install the snapshot onto a fresh follower; because entries 2 and 3 applied before the
+        // snapshot read storage, the follower starts with SqlManaged `x` at applied_index=1.
+        let db_f = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_dst"))).unwrap());
+        let peers_dst: HashMap<u64, String> = [(1u64, "127.0.0.1:19988".to_string())].into();
+        let mut cfg_dst =
+            ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers_dst, dir.join("raft_dst"), db_f.clone());
+        cfg_dst.snapshot_threshold = 0;
+        let dst = ShardRaftGroup::open(cfg_dst).unwrap();
+        dst.runtime.lock().unwrap().active_apply_level = level;
+
+        let (manifest, snap_term) = {
+            let rt = src.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        assert_eq!(manifest.applied_index, 1);
+        let cdir = PathBuf::from(&manifest.chunks_dir);
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(cdir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 1,
+                last_included_index: manifest.applied_index,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            assert!(
+                dst.handle_install_snapshot_chunk(
+                    &req,
+                    seq,
+                    manifest.chunk_count,
+                    seq + 1 == manifest.chunk_count,
+                )
+                .unwrap()
+                .success
+            );
+        }
+        assert_eq!(dst.last_applied_index(), 1);
+        let (_, pre_origin) = role_with_origin_for_test(&db_f, role_name)
+            .expect("snapshot must already include x from post-target apply");
+        assert_eq!(pre_origin, crate::security::RoleOrigin::SqlManaged);
+
+        // Replay both entries 2 (GRANT) and 3 (CREATE ROLE carrying x) on the follower:
+        // x must end with NO rights and zero apply errors.
+        let (r_tail, _) = dst.handle_append_entries_deferred(&ae_tail).unwrap();
+        assert!(r_tail.success);
+        dst.apply_committed().unwrap();
+        assert_eq!(dst.last_applied_index(), 3);
+        assert!(
+            dst.runtime.lock().unwrap().applied_errors.is_empty(),
+            "replay of GRANT + carried CREATE ROLE after snapshot install must not record errors: {:?}",
+            dst.runtime.lock().unwrap().applied_errors
+        );
+        let (role_after, origin_after) = role_with_origin_for_test(&db_f, role_name)
+            .expect("role must exist after replay");
+        assert_eq!(origin_after, crate::security::RoleOrigin::SqlManaged);
+        assert!(
+            !role_after.can_write
+                && !role_after.is_superuser
+                && !role_after.can_admin
+                && role_after.allowed_tables.is_empty()
+                && role_after.write_tables.is_empty(),
+            "replayed GRANT + CREATE ROLE must leave x without rights, got {role_after:?}"
+        );
+        assert!(
+            db_f.list_policies()
+                .unwrap()
+                .iter()
+                .any(|p| p.policy_name.eq_ignore_ascii_case(policy_name)),
+            "row policy must remain intact"
+        );
+
+        drop((dst, db_f, src, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_precheck_create_role_level3_refuses_non_oidc_and_respects_body_rules() {
+        let token = "create-role-precheck-admin";
+        let (dir, db, leader) = elected_leader_with_admin_key("cr_l3_precheck", token);
+        let level3 = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+
+        let set_level = |lvl: u32| {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = lvl;
+            rt.last_catalog_change_index = rt.persisted_applied_index;
+        };
+        let last_log_idx = || leader.runtime.lock().unwrap().node.last_log_index();
+
+        let sql_role = "oidc_writer_sql000000001";
+        let cli_role = "oidc_writer_cli000000002";
+        let legacy_role = "oidc_writer_leg000000003";
+        let oidc_role = "oidc_writer_oid000000004";
+        let absent_role = "oidc_writer_abs000000005";
+
+        // Seed SqlManaged, CliManaged, Legacy, and OidcScoped roles on the leader.
+        db.query(&format!("CREATE ROLE {sql_role}")).unwrap();
+        db.query(&format!("GRANT SELECT ON spans TO {sql_role}"))
+            .unwrap();
+        db.query(&format!("PREPARE p_cr_sql AS CREATE ROLE {sql_role}"))
+            .unwrap();
+        for (name, origin) in [
+            (cli_role, crate::security::RoleOrigin::CliManaged),
+            (legacy_role, crate::security::RoleOrigin::Legacy),
+        ] {
+            let r = crate::security::GrantedRole::from(crate::security::RoleDef {
+                role_name: name.to_string(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::from(["spans".to_string()]),
+                api_key: None,
+                created_ns: crate::model::ids::now_unix_nanos(),
+            });
+            let mut inner = db.inner.write().unwrap();
+            inner
+                .wal
+                .append(
+                    crate::storage::wal::WalRecordType::RolePut,
+                    &r.encode_bin_with_origin(origin),
+                )
+                .unwrap();
+            inner.eval_lsm.put_role_with_origin(&r, origin).unwrap();
+        }
+        db.set_api_key(vec![token.to_string()]).unwrap();
+        seed_signin_oidc_role_and_policy(&db, oidc_role, "oidc_rls_oid000000004", "acme", None);
+
+        // Verify role_exact_revision_ns reads zero SST blocks once RoleIndex is warm (including flushed tombstone).
+        {
+            db.query("CREATE ROLE role_rev_idx_check").unwrap();
+            db.drop_role("role_rev_idx_check").unwrap();
+            db.flush().unwrap();
+            // Warm role_index once after flush.
+            let _ = db.list_roles_with_origin().unwrap();
+            let blocks_before = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+            {
+                let inner = db.inner.read().unwrap();
+                assert!(inner.eval_lsm.role_exact_revision_ns(sql_role).unwrap().is_some());
+                assert!(
+                    inner
+                        .eval_lsm
+                        .role_exact_revision_ns("role_rev_idx_check")
+                        .unwrap()
+                        .is_some(),
+                    "flushed role tombstone revision must stay visible in RoleIndex"
+                );
+            }
+            assert_eq!(
+                crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - blocks_before,
+                0,
+                "warm RoleIndex must serve role_exact_revision_ns with zero SST block reads"
+            );
+        }
+
+        // 1. Level 3: SqlManaged, CliManaged, and Legacy are refused BEFORE append across
+        //    ExecuteDdl, HTTP /api/v1/query, /mcp, EXECUTE, and migration body.
+        set_level(level3);
+        let idx_before = last_log_idx();
+        for existing in [sql_role, cli_role, legacy_role] {
+            let err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: format!("CREATE ROLE {existing}"),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+                "ExecuteDdl CREATE ROLE {existing} must fail InvalidArgument already exists, got {err:?}"
+            );
+            let http_err = leader
+                .propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/query",
+                        &format!(r#"{{"query":"CREATE ROLE {existing}"}}"#),
+                    ),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(http_err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+                "HTTP CREATE ROLE {existing} must fail InvalidArgument already exists, got {http_err:?}"
+            );
+            let mcp_err = leader
+                .propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/mcp",
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"CREATE ROLE {existing}"}}}}}}"#
+                        ),
+                    ),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(mcp_err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+                "MCP CREATE ROLE {existing} must fail InvalidArgument already exists, got {mcp_err:?}"
+            );
+            let mig_body = migration_json_body(
+                &format!("v_refuse_{existing}"),
+                "statements",
+                &[&format!("CREATE ROLE {existing}")],
+            );
+            let mig_err = leader
+                .propose_cmd_local(
+                    admin_http_post(token, "/api/v1/admin/migrations/record", &mig_body),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(mig_err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+                "migration CREATE ROLE {existing} must fail InvalidArgument already exists, got {mig_err:?}"
+            );
+        }
+        let exec_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: "EXECUTE p_cr_sql".into(),
+                    caller_role: None,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(exec_err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+            "EXECUTE CREATE ROLE over SqlManaged must fail InvalidArgument already exists, got {exec_err:?}"
+        );
+        assert_eq!(
+            last_log_idx(),
+            idx_before,
+            "refused level-3 CREATE ROLE proposals must not append to Raft log"
+        );
+
+        // 2. EXPLAIN CREATE ROLE x (executes == false) is NOT refused by leader precheck.
+        set_level(level3);
+        let res_explain = leader
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: format!("EXPLAIN CREATE ROLE {sql_role}"),
+                    caller_role: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(res_explain.is_ok(), "EXPLAIN CREATE ROLE must be appended: {res_explain:?}");
+
+        // 3. Levels 1 and 2: leader does NOT refuse CREATE ROLE over SqlManaged.
+        for low_lvl in [1u32, 2u32] {
+            set_level(low_lvl);
+            let res_low = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: format!("CREATE ROLE {sql_role}"),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(
+                res_low.is_ok(),
+                "level {low_lvl} leader must not refuse CREATE ROLE over SqlManaged: {res_low:?}"
+            );
+        }
+
+        // 4. Level 3: earlier DROP ROLE in same migration body lifts the refusal on SqlManaged.
+        set_level(level3);
+        let drop_then_create = migration_json_body(
+            "v_drop_then_create",
+            "statements",
+            &[
+                &format!("DROP ROLE {sql_role}"),
+                &format!("CREATE ROLE {sql_role}"),
+            ],
+        );
+        let res_drop_create = leader
+            .propose_cmd_local(
+                admin_http_post(token, "/api/v1/admin/migrations/record", &drop_then_create),
+                None,
+            )
+            .unwrap();
+        assert!(
+            res_drop_create.is_ok(),
+            "migration DROP ROLE + CREATE ROLE must be appended: {res_drop_create:?}"
+        );
+
+        // 5. Level 3: second CREATE ROLE in same body without DROP — leader does not look at it;
+        //    Change 2 decides at apply:
+        //    (a) OidcScoped on leader -> entry carries role -> 200 on every server (emptied again).
+        //    (b) Absent on leader -> entry does NOT carry role -> already exists on every server.
+        set_level(level3);
+        let dup_oidc_body = migration_json_body(
+            "v_dup_create_oidc",
+            "statements",
+            &[
+                &format!("CREATE ROLE {oidc_role}"),
+                &format!("CREATE ROLE {oidc_role}"),
+            ],
+        );
+        let (idx_dup_oidc, _, _) = leader
+            .propose_cmd_local(
+                admin_http_post(token, "/api/v1/admin/migrations/record", &dup_oidc_body),
+                None,
+            )
+            .unwrap()
+            .expect("expected leader append for dup CREATE ROLE over OidcScoped");
+        let oidc_entry_bytes = {
+            let rt = leader.runtime.lock().unwrap();
+            rt.node
+                .log
+                .iter()
+                .find(|e| e.index == idx_dup_oidc)
+                .unwrap()
+                .command
+                .clone()
+        };
+        let (_, oidc_env) = MultiRaftCmd::decode_log_entry(&oidc_entry_bytes).unwrap();
+        assert!(
+            oidc_env
+                .oidc_roles
+                .iter()
+                .any(|r| r.role_name.eq_ignore_ascii_case(oidc_role)),
+            "entry must carry OidcScoped role"
+        );
+
+        set_level(level3);
+        let dup_abs_body = migration_json_body(
+            "v_dup_create_absent",
+            "statements",
+            &[
+                &format!("CREATE ROLE {absent_role}"),
+                &format!("CREATE ROLE {absent_role}"),
+            ],
+        );
+        let (idx_dup_abs, _, _) = leader
+            .propose_cmd_local(
+                admin_http_post(token, "/api/v1/admin/migrations/record", &dup_abs_body),
+                None,
+            )
+            .unwrap()
+            .expect("expected leader append for dup CREATE ROLE over absent role");
+        let abs_entry_bytes = {
+            let rt = leader.runtime.lock().unwrap();
+            rt.node
+                .log
+                .iter()
+                .find(|e| e.index == idx_dup_abs)
+                .unwrap()
+                .command
+                .clone()
+        };
+        let (_, abs_env) = MultiRaftCmd::decode_log_entry(&abs_entry_bytes).unwrap();
+        assert!(
+            abs_env.oidc_roles.is_empty(),
+            "absent role must not be carried in oidc_roles"
+        );
+
+        // Apply both entries on fresh level-3 followers (for dup_oidc, verify both OidcScoped and
+        // SqlManaged initial states yield HTTP 200 and an empty SqlManaged role; for dup_abs,
+        // verify HTTP 400 already exists).
+        for init_sql in [false, true] {
+            let fdir = temp_dir(&format!("dup_create_apply_sql_{init_sql}"));
+            let fdb = Arc::new(TrajectDb::open(DbConfig::new(fdir.join("db"))).unwrap());
+            fdb.set_api_key(vec![token.to_string()]).unwrap();
+            if init_sql {
+                fdb.query(&format!("CREATE ROLE {oidc_role}")).unwrap();
+                fdb.query(&format!("GRANT SELECT ON spans TO {oidc_role}"))
+                    .unwrap();
+            } else {
+                seed_signin_oidc_role_and_policy(
+                    &fdb,
+                    oidc_role,
+                    "oidc_rls_oid000000004",
+                    "acme",
+                    None,
+                );
+            }
+            let peers: HashMap<u64, String> = [(1u64, "127.0.0.1:19989".to_string())].into();
+            let mut fcfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, fdir.join("raft"), fdb.clone());
+            fcfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(fcfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level3;
+
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: oidc_entry_bytes.clone(),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: abs_entry_bytes.clone(),
+                    },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 2);
+
+            let rt = follower.runtime.lock().unwrap();
+            let (st1, b1) = rt.applied_http_responses.get(&1).expect("entry 1 response");
+            assert_eq!(
+                *st1,
+                200,
+                "init_sql={init_sql}: dup CREATE ROLE carrying x must answer 200, got {st1}: {}",
+                String::from_utf8_lossy(b1)
+            );
+            let (st2, b2) = rt.applied_http_responses.get(&2).expect("entry 2 response");
+            let b2_str = String::from_utf8_lossy(b2);
+            assert!(
+                *st2 != 200 && b2_str.contains("already exists"),
+                "init_sql={init_sql}: dup CREATE ROLE without carried x must fail with already exists, got HTTP {st2}: {b2_str}"
+            );
+            drop(rt);
+
+            let (r_oidc, o_oidc) = role_with_origin_for_test(&fdb, oidc_role).unwrap();
+            assert_eq!(o_oidc, crate::security::RoleOrigin::SqlManaged);
+            assert!(!r_oidc.can_write && r_oidc.allowed_tables.is_empty());
+
+            drop((follower, fdb));
+            let _ = fs::remove_dir_all(&fdir);
+        }
+
+        drop((leader, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn oidc_roles_envelope_accepts_empty_policy_fields_and_skips_blank_role_names() -> Result<()> {
