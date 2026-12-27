@@ -31,13 +31,22 @@ impl TrajectDb {
                 allow_reconcile &=
                     barriers.is_empty() && db.span_memtable.is_empty() && pins.is_empty();
                 let lww_dedup_needed = db.lww_read_dedup_needed.load(Ordering::Acquire);
-                let plan = db.columnar.plan_hot_merge_with_barriers(
+                let mut plan = db.columnar.plan_hot_merge_with_barriers(
                     true,
                     allow_reconcile,
                     lww_dedup_needed,
                     |id| pins.contains_key(&id),
                     &barriers,
                 )?;
+                if plan.report.fully_reconciled
+                    && db.columnar.write_order()
+                    && db.has_active_lww_tombstones()
+                {
+                    plan.set_lww_tombstones(
+                        db.active_lww_tombstone_snapshot(),
+                        db.config.resolved_key_ring(),
+                    );
+                }
                 (plan, db.data_generation.load(Ordering::Acquire))
             };
             let report = plan.report;
@@ -92,7 +101,10 @@ impl TrajectDb {
                 allow_reconcile = false;
                 continue;
             };
-            let reconciled = report.fully_reconciled && full_still_valid && !had_delta_tdv;
+            let reconciled = report.fully_reconciled
+                && full_still_valid
+                && !had_delta_tdv
+                && !output.lww_tombstone_lookup_failed;
 
             let tier_updates: Vec<_> = output
                 .segments

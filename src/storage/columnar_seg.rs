@@ -7752,6 +7752,48 @@ pub(crate) enum SwapRemoteSegmentsOutcome {
     ConcurrentRemoteMutation,
 }
 
+const LWW_TOMBSTONE_LOOKUP_BATCH: usize = 8_192;
+
+/// Look up active LWW delete marks for live non-zero `span_id` entries in `chunk` and push matching
+/// marks into their mergers as LWW barriers (recording superseded payload references).
+///
+/// Returns `false` if the snapshot lookup fails (for example when a concurrent checkpoint replaced
+/// an on-disk mark run); callers then keep the rows and leave read-time LWW dedup enabled.
+fn apply_lww_tombstone_marks<T>(
+    chunk: &mut [(SpanLwwKey, T)],
+    merger_ref: impl Fn(&T) -> &SpanLwwMerger,
+    mut merger_mut: impl FnMut(&mut T) -> &mut SpanLwwMerger,
+    tombs: &crate::engine::LwwTombstoneSnapshot,
+    tomb_kr: Option<&KeyRing>,
+    superseded_refs: &mut Vec<crate::model::ids::Hash256>,
+) -> bool {
+    let lookup_keys: Vec<&SpanLwwKey> = chunk
+        .iter()
+        .filter(|(k, item)| !k.span_id.is_zero() && !merger_ref(item).best_deleted())
+        .map(|(k, _)| k)
+        .collect();
+    if lookup_keys.is_empty() {
+        return true;
+    }
+    let Ok(resolved) = tombs.lookup_many(lookup_keys, tomb_kr) else {
+        return false;
+    };
+    if !resolved.is_empty() {
+        for (k, item) in chunk.iter_mut() {
+            if k.span_id.is_zero() {
+                continue;
+            }
+            let merger = merger_mut(item);
+            if !merger.best_deleted()
+                && let Some(&tv) = resolved.get(k)
+            {
+                merger.push_tracking_refs(tv, true, u128::MAX, Span::default(), superseded_refs);
+            }
+        }
+    }
+    true
+}
+
 mod hot_merge;
 
 /// Outcome of [`ColumnarStore::compact_all_with_report`] and
@@ -10371,6 +10413,7 @@ impl ColumnarStore {
                 watermark_barriers,
                 true,
                 None,
+                None,
             )?
             .0)
     }
@@ -10380,12 +10423,14 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
+        lww_tombstones: Option<(&crate::engine::LwwTombstoneSnapshot, Option<&KeyRing>)>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
             target_rows,
             watermark_barriers,
             lww_read_dedup_needed,
             None,
+            lww_tombstones,
         )
     }
 
@@ -10426,6 +10471,7 @@ impl ColumnarStore {
                     vec![idx],
                     true,
                     shutdown_cancel,
+                    None,
                 )?;
                 total_compacted += r.compacted;
                 all_superseded.extend(sup);
@@ -10440,6 +10486,7 @@ impl ColumnarStore {
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+        lww_tombstones: Option<(&crate::engine::LwwTombstoneSnapshot, Option<&KeyRing>)>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         if self.write_order() && lww_read_dedup_needed && !self.pending_cold.is_empty() {
             eprintln!(
@@ -10479,6 +10526,7 @@ impl ColumnarStore {
                 hot_indices,
                 false,
                 shutdown_cancel,
+                lww_tombstones,
             );
         }
 
@@ -10542,6 +10590,7 @@ impl ColumnarStore {
                 subset,
                 force_retain,
                 shutdown_cancel,
+                None,
             )?;
             total_compacted = total_compacted.saturating_add(r.compacted);
             all_superseded.extend(sup);
@@ -10603,6 +10652,7 @@ impl ColumnarStore {
                 subset,
                 multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
                 shutdown_cancel,
+                None,
             )?;
             total_compacted = total_compacted.saturating_add(r.compacted);
             all_superseded.extend(sup);
@@ -10622,6 +10672,7 @@ impl ColumnarStore {
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+        lww_tombstones: Option<(&crate::engine::LwwTombstoneSnapshot, Option<&KeyRing>)>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         let check_shutdown = || -> Result<()> {
             if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
@@ -10840,6 +10891,7 @@ impl ColumnarStore {
         // group means a key may have been merged in two groups, so the pass is not a full reconcile.
         let mut scope_group: HashMap<String, usize> = HashMap::new();
         let mut scope_split_across_groups = false;
+        let mut tombstone_lookup_failed = false;
 
         let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
         let build_res: Result<()> = (|| {
@@ -10922,22 +10974,53 @@ impl ColumnarStore {
                         }
                     }
                 }
-                let mut spans: Vec<Span> = merged
-                    .into_values()
-                    .filter_map(|merger| {
+                let mut spans: Vec<Span> = Vec::with_capacity(merged.len());
+                if !retain_tombstones
+                    && let Some((tombs, tomb_kr)) = lww_tombstones
+                    && !tombs.is_empty()
+                {
+                    let mut iter = merged.into_iter();
+                    loop {
+                        let cap = LWW_TOMBSTONE_LOOKUP_BATCH.min(iter.len());
+                        if cap == 0 {
+                            break;
+                        }
+                        let mut chunk: Vec<(SpanLwwKey, SpanLwwMerger)> = Vec::with_capacity(cap);
+                        chunk.extend(iter.by_ref().take(LWW_TOMBSTONE_LOOKUP_BATCH));
+                        if !tombstone_lookup_failed {
+                            check_shutdown()?;
+                            if !apply_lww_tombstone_marks(
+                                &mut chunk,
+                                |m| m,
+                                |m| m,
+                                tombs,
+                                tomb_kr,
+                                &mut superseded_refs,
+                            ) {
+                                tombstone_lookup_failed = true;
+                            }
+                        }
+                        for (_, merger) in chunk {
+                            let (_, del, _, sp) =
+                                merger.finalize_with_superseded_refs(&mut superseded_refs);
+                            if !del {
+                                spans.push(sp);
+                            }
+                        }
+                    }
+                } else {
+                    for merger in merged.into_values() {
                         let (_, del, _, sp) =
                             merger.finalize_with_superseded_refs(&mut superseded_refs);
                         if del {
                             if retain_tombstones {
-                                Some(sp.compact_tombstone_copy())
-                            } else {
-                                None
+                                spans.push(sp.compact_tombstone_copy());
                             }
                         } else {
-                            Some(sp)
+                            spans.push(sp);
                         }
-                    })
-                    .collect();
+                    }
+                }
                 if spans.is_empty() {
                     continue;
                 }
@@ -11127,8 +11210,10 @@ impl ColumnarStore {
                 }
             }
         }
-        let fully_reconciled =
-            !retain_tombstones && self.pending_cold.is_empty() && !scope_split_across_groups;
+        let fully_reconciled = !retain_tombstones
+            && self.pending_cold.is_empty()
+            && !scope_split_across_groups
+            && !tombstone_lookup_failed;
         Ok((
             HotCompactionReport {
                 compacted: compacted_count,

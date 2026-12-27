@@ -38425,12 +38425,17 @@ impl TrajectDb {
         let no_pinned_before = self.branches.pinned_segment_refcounts().is_empty();
         let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         let (segs_compacted, fully_reconciled, superseded_refs) = if no_pinned_before {
+            let lww_tombstones = (db.columnar.write_order() && db.has_active_lww_tombstones())
+                .then(|| (db.active_lww_tombstone_snapshot(), db.config.resolved_key_ring()));
             let (report, superseded_refs) = db
                 .columnar
                 .compact_tenant_partitioned_with_reclaim_and_barriers(
                     target_rows,
                     &barriers,
                     lww_dedup,
+                    lww_tombstones
+                        .as_ref()
+                        .map(|(snap, kr)| (snap, kr.as_ref())),
                 )?;
             (report.compacted, report.fully_reconciled, superseded_refs)
         } else {
@@ -38560,6 +38565,8 @@ impl TrajectDb {
             .map(|s| s.zonemap.segment_id)
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
+        let lww_tombstones = (db.columnar.write_order() && db.has_active_lww_tombstones())
+            .then(|| (db.active_lww_tombstone_snapshot(), db.config.resolved_key_ring()));
         let (report, superseded_refs) = db
             .columnar
             .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
@@ -38567,6 +38574,9 @@ impl TrajectDb {
                 &barriers,
                 true,
                 Some(&self.shutdown_cancel),
+                lww_tombstones
+                    .as_ref()
+                    .map(|(snap, kr)| (snap, kr.as_ref())),
             )?;
         if !superseded_refs.is_empty()
             && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)

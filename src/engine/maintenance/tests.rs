@@ -1886,3 +1886,346 @@ fn archive_to_tape_manifest_swap_error_preserves_segment_and_tier_records() {
     drop(reopened);
     fs::remove_dir_all(dir).unwrap();
 }
+
+fn lww_deleted_span(id: u64, version: i64, name: &str) -> Span {
+    let mut sp = span(id, version, name);
+    sp.attributes
+        .insert("is_deleted".into(), JsonValue::Bool(true));
+    sp
+}
+
+fn stored_segment_rows(db: &TrajectDb) -> usize {
+    let inner = db.inner.read().unwrap();
+    inner
+        .columnar
+        .segments
+        .iter()
+        .map(|s| s.zonemap.row_count as usize)
+        .sum()
+}
+
+fn lww_tombstone_test_cfg(dir: &Path) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg
+}
+
+fn seed_late_copy_after_lww_delete(db: &TrajectDb, use_lww_dedup: bool, vacuum_before_late: bool) {
+    let s_v1 = span(101, 1, "deleted_target");
+    let s_del_v2 = lww_deleted_span(101, 2, "deleted_target");
+    let other = unversioned_span(102, "u_other", "survivor");
+
+    db.ingest_spans(vec![s_v1.clone()]).unwrap();
+    if !use_lww_dedup {
+        db.flush().unwrap();
+    }
+    if use_lww_dedup {
+        db.ingest_spans_lww(vec![s_del_v2]).unwrap();
+    } else {
+        db.ingest_spans(vec![s_del_v2]).unwrap();
+        db.flush().unwrap();
+    }
+    if vacuum_before_late {
+        db.query("VACUUM").unwrap();
+    }
+    db.ingest_spans(vec![s_v1]).unwrap();
+    db.flush().unwrap();
+    db.ingest_spans(vec![other]).unwrap();
+    db.flush().unwrap();
+}
+
+fn assert_fully_reconciled_single_survivor(dir: &Path, db: &TrajectDb, label: &str) {
+    assert_eq!(count(db), 1, "{label}: visible span count must be 1");
+    assert_eq!(
+        stored_segment_rows(db),
+        1,
+        "{label}: stored segment row count must be 1"
+    );
+    assert_eq!(
+        db.inner.read().unwrap().columnar.total_rows(),
+        1,
+        "{label}: live segment row count must be 1"
+    );
+    assert!(
+        dir.join("lww_reconciled").exists(),
+        "{label}: lww_reconciled marker must exist on disk"
+    );
+    assert!(
+        !dir.join("lww_unreconciled").exists(),
+        "{label}: lww_unreconciled marker must be absent on disk"
+    );
+    assert!(
+        !db.inner
+            .read()
+            .unwrap()
+            .lww_read_dedup_needed
+            .load(Ordering::Acquire),
+        "{label}: lww_read_dedup_needed must be cleared"
+    );
+}
+
+#[test]
+fn lww_tombstone_late_copy_reconciled_across_full_compactions() {
+    for mode in ["vacuum", "compact", "final", "compact_tenant_partitioned"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-reconcile-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        seed_late_copy_after_lww_delete(&db, true, false);
+        assert_eq!(count(&db), 1, "{mode}: pre-compaction count must be 1");
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+            }
+            "compact" => {
+                db.compact().unwrap();
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            "compact_tenant_partitioned" => {
+                db.compact_tenant_partitioned(16_384).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_fully_reconciled_single_survivor(&dir, &db, mode);
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_fully_reconciled_single_survivor(&dir, &reopened, &format!("{mode} after reopen"));
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn lww_tombstone_late_copy_without_dedup_param_after_prior_vacuum() {
+    for mode in ["vacuum", "compact", "final", "compact_tenant_partitioned"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-plain-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        seed_late_copy_after_lww_delete(&db, false, true);
+        assert_eq!(count(&db), 1, "{mode}: pre-compaction count must be 1");
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+            }
+            "compact" => {
+                db.compact().unwrap();
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            "compact_tenant_partitioned" => {
+                db.compact_tenant_partitioned(16_384).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_fully_reconciled_single_survivor(&dir, &db, mode);
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_fully_reconciled_single_survivor(&dir, &reopened, &format!("{mode} after reopen"));
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn lww_tombstone_lookup_failure_during_merge_keeps_rows_and_unreconciled_flag() {
+    let dir = std::env::temp_dir().join(format!(
+        "lww-tomb-lookup-fail-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let cfg = lww_tombstone_test_cfg(&dir);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    seed_late_copy_after_lww_delete(&db, true, false);
+    assert_eq!(count(&db), 1);
+
+    let (entered, release) = hook(&db, "merge");
+    let worker_db = db.clone();
+    let worker = std::thread::spawn(move || worker_db.query("VACUUM"));
+
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.lww_tombstones.checkpoint(None, true).unwrap();
+    }
+    release.send(()).unwrap();
+    worker.join().unwrap().unwrap();
+
+    assert_eq!(
+        count(&db),
+        1,
+        "visible count must stay 1 when mark lookup fails during merge"
+    );
+    assert_eq!(
+        stored_segment_rows(&db),
+        2,
+        "late row must be retained on disk when mark lookup fails"
+    );
+    assert!(
+        dir.join("lww_unreconciled").exists(),
+        "lww_unreconciled marker must remain on disk when mark lookup fails"
+    );
+    assert!(
+        !dir.join("lww_reconciled").exists(),
+        "lww_reconciled marker must not be written when mark lookup fails"
+    );
+    assert!(
+        db.inner
+            .read()
+            .unwrap()
+            .lww_read_dedup_needed
+            .load(Ordering::Acquire),
+        "lww_read_dedup_needed must stay true when mark lookup fails"
+    );
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert_eq!(count(&reopened), 1);
+    assert!(dir.join("lww_unreconciled").exists());
+    drop(reopened);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn lww_tombstone_compaction_guards_newer_version_and_multi_raft_final() {
+    // Guard 1: A live version 3 of S (above delete mark v2) is shown once across VACUUM and FINAL,
+    // including when the v2 delete mark is still present in the tombstone store.
+    for mode in ["vacuum", "final"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-guard-v3-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        let s_v1 = span(201, 1, "old_v1");
+        let s_del_v2 = lww_deleted_span(201, 2, "del_v2");
+        let s_v3 = span(201, 3, "live_v3");
+
+        db.ingest_spans(vec![s_v1.clone()]).unwrap();
+        db.ingest_spans_lww(vec![s_del_v2.clone()]).unwrap();
+        db.ingest_spans(vec![s_v1]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![s_v3.clone()]).unwrap();
+        db.flush().unwrap();
+        // Ensure a v2 delete mark is present while v3 is on disk so lookup_many exercises ver > tv.
+        {
+            let mut inner = db.inner.write().unwrap();
+            let lsn = inner.wal.last_lsn();
+            inner
+                .lww_tombstones
+                .record_tombstone(&s_del_v2.lww_key(), 2, lsn, None)
+                .unwrap();
+            inner.lww_tombstones.checkpoint(None, false).unwrap();
+        }
+        assert_eq!(count(&db), 1);
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(count(&db), 1, "{mode}: live version 3 must be shown once");
+        let rows = db.query("SELECT name FROM spans").unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_str(), Some("live_v3"));
+        assert_eq!(stored_segment_rows(&db), 1);
+        assert!(dir.join("lww_reconciled").exists());
+        assert!(!dir.join("lww_unreconciled").exists());
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(count(&reopened), 1);
+        let rows = reopened.query("SELECT name FROM spans").unwrap().rows;
+        assert_eq!(rows[0][0].as_str(), Some("live_v3"));
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Guard 1b: A row with a zero span_id is never dropped by an LWW delete mark.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-guard-zero-sid-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg).unwrap();
+        let mut zero_sp = span(202, 1, "zero_sid_row");
+        zero_sp.span_id = SpanId([0u8; 8]);
+        let other = unversioned_span(203, "u_other", "survivor");
+        db.ingest_spans(vec![zero_sp.clone()]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![other]).unwrap();
+        db.flush().unwrap();
+        {
+            let mut inner = db.inner.write().unwrap();
+            let lsn = inner.wal.last_lsn();
+            inner
+                .lww_tombstones
+                .record_tombstone(&zero_sp.lww_key(), 2, lsn, None)
+                .unwrap();
+            inner.lww_tombstones.checkpoint(None, false).unwrap();
+        }
+        db.query("VACUUM").unwrap();
+        assert_eq!(count(&db), 2, "zero span_id row must not be dropped by mark");
+        assert_eq!(stored_segment_rows(&db), 2);
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Guard 2: FINAL with multi_raft_member = true keeps the late row on disk.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-guard-mr-final-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mut cfg = lww_tombstone_test_cfg(&dir);
+        cfg.multi_raft_member = true;
+        let db = TrajectDb::open(cfg).unwrap();
+        assert!(!db.inner.read().unwrap().columnar.write_order());
+        seed_late_copy_after_lww_delete(&db, true, false);
+        assert_eq!(count(&db), 1);
+
+        db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+        assert_eq!(
+            stored_segment_rows(&db),
+            2,
+            "FINAL with multi_raft_member=true must keep the late row on disk"
+        );
+        let mut has_late_target = false;
+        {
+            let inner = db.inner.read().unwrap();
+            let target_tid = TraceId((101u128).to_be_bytes());
+            let target_sid = SpanId(101u64.to_be_bytes());
+            for seg in &inner.columnar.segments {
+                seg.visit_live_span_bytes(|_, bytes| {
+                    let sp = Span::decode_bin(bytes)?;
+                    if sp.trace_id == target_tid && sp.span_id == target_sid {
+                        has_late_target = true;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+        assert!(
+            has_late_target,
+            "FINAL with multi_raft_member=true must retain the late span row in storage"
+        );
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
