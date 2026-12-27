@@ -5770,17 +5770,11 @@ impl MultiRaftCmd {
             {
                 let mut map = BTreeMap::new();
                 for (k, val) in obj {
-                    let clean = k.trim();
-                    if clean.is_empty() {
-                        return Err(DbError::InvalidArgument(format!(
-                            "Multi-Raft entry has an empty name in '{PREPARED_STATEMENTS_ENVELOPE_KEY}'"
-                        )));
-                    }
                     let entry = match val {
                         JsonValue::Null => None,
                         other => Some(StampedPreparedStatement::from_json(other)?),
                     };
-                    map.insert(clean.to_ascii_lowercase(), entry);
+                    map.insert(k.to_ascii_lowercase(), entry);
                 }
                 Some(map)
             }
@@ -21918,6 +21912,15 @@ impl ShardRaftGroup {
             let prepared_statements = if stamp_level
                 >= crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
             {
+                if (collected_prepared.first_missing.is_some()
+                    || !collected_prepared.entries.is_empty())
+                    && catalog_wait_term != Some(cur_term)
+                {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {}); retry the write",
+                        self.shard_id, rt.last_catalog_change_index
+                    )));
+                }
                 if let Some(ref missing_name) = collected_prepared.first_missing {
                     return Err(DbError::NotFound(format!(
                         "prepared statement '{missing_name}' not found"
@@ -143198,11 +143201,45 @@ mod shared_refusal_tests {
         let parsed_noop = json::parse(std::str::from_utf8(&noop_bytes).unwrap()).unwrap();
         assert!(parsed_noop.get(PREPARED_STATEMENTS_ENVELOPE_KEY).is_none());
 
-        // Malformed `prepared_statements` payloads fail decode with InvalidArgument.
+        // Empty name `""` and untrimmed names decode verbatim (lowercased only, never trimmed).
         let base_obj = parsed_l3.as_object().unwrap();
+        {
+            let mut mutated = base_obj.clone();
+            mutated.insert(
+                PREPARED_STATEMENTS_ENVELOPE_KEY.into(),
+                json::parse(
+                    r#"{"":{"sql":"SELECT 1","dialect":"standard","pg_dialect":false},"P ":{"sql":"SELECT 2","dialect":"standard","pg_dialect":false}}"#,
+                )
+                .unwrap(),
+            );
+            let raw = JsonValue::Object(mutated).to_canonical_string().into_bytes();
+            let (_, env_empty) = MultiRaftCmd::decode_log_entry(&raw)
+                .expect("empty and trailing-space prepared statement names must decode cleanly");
+            let decoded = env_empty
+                .prepared_statements
+                .expect("decoded prepared_statements map");
+            assert_eq!(
+                decoded.get(""),
+                Some(&Some(StampedPreparedStatement {
+                    sql_template: "SELECT 1".to_string(),
+                    sql_dialect: crate::query::lexer::SqlDialect::Standard,
+                    pg_dialect: false,
+                }))
+            );
+            assert_eq!(
+                decoded.get("p "),
+                Some(&Some(StampedPreparedStatement {
+                    sql_template: "SELECT 2".to_string(),
+                    sql_dialect: crate::query::lexer::SqlDialect::Standard,
+                    pg_dialect: false,
+                }))
+            );
+            assert!(!decoded.contains_key("p"));
+        }
+
+        // Malformed `prepared_statements` payloads fail decode with InvalidArgument.
         let bad_payloads: Vec<JsonValue> = vec![
             JsonValue::String("not-an-object".into()),
-            json::parse(r#"{"":{"sql":"SELECT 1","dialect":"standard","pg_dialect":false}}"#).unwrap(),
             json::parse(r#"{"p":123}"#).unwrap(),
             json::parse(r#"{"p":{"dialect":"standard","pg_dialect":false}}"#).unwrap(),
             json::parse(r#"{"p":{"sql":"SELECT 1","dialect":"unknown","pg_dialect":false}}"#).unwrap(),
@@ -143621,5 +143658,212 @@ mod shared_refusal_tests {
             log_len_before,
             "oversized stamped EXECUTE must not append to Raft log"
         );
+    }
+
+    #[test]
+    fn prepared_statements_migration_term_change_refused_before_append() {
+        let dir = sr_temp_dir("prep_mig_term_flip");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        );
+        cfg.heartbeat_ms = 40;
+        cfg.election_timeout_ms = 600;
+        let group = Arc::new(ShardRaftGroup::open(cfg).unwrap());
+        let _ = group.trigger_election().unwrap();
+        let noop_idx = group.status().unwrap().commit_index;
+        group.apply_committed().unwrap();
+        assert!(group.last_applied_index() >= noop_idx);
+
+        assert!(group.maybe_propose_apply_level_adoption().unwrap());
+        group.apply_committed().unwrap();
+        assert_eq!(
+            group.status().unwrap().apply_level,
+            crate::cluster::apply_level::LEVEL_PREPARED_TEXT_IN_ENTRY
+        );
+
+        let (c_idx, c_term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE TABLE audit_mig_term (id Int64, label String) ENGINE = MergeTree ORDER BY id"
+                        .into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(c_idx, c_term, 1, Duration::from_secs(5))
+            .unwrap();
+
+        let (i_idx, i_term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "INSERT INTO audit_mig_term (id, label) VALUES (1, 'old'), (2, 'new')".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(i_idx, i_term, 1, Duration::from_secs(5))
+            .unwrap();
+
+        let (p_idx, p_term, _) = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PREPARE p_mig AS DELETE FROM audit_mig_term WHERE label = 'old'".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        group
+            .wait_for_commit(p_idx, p_term, 1, Duration::from_secs(5))
+            .unwrap();
+
+        let mig_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"version":"mig_term_flip_v1","statements":["EXECUTE p_mig"]}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+
+        // 1. Term advances between collecting `p_mig` and appending the migration:
+        //    must refuse with retryable CATALOG_CHANGE_NOT_APPLIED_MSG without appending.
+        let term_before = group.runtime.lock().unwrap().node.current_term;
+        let log_len_before = group.runtime.lock().unwrap().node.log.len();
+        {
+            let grp_clone = group.clone();
+            let db_clone = db.clone();
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    {
+                        let mut rt = grp_clone.runtime.lock().unwrap();
+                        rt.node.step_down_quorum_lost();
+                    }
+                    // Simulate another leader committing a newer definition of `p_mig` in between.
+                    db_clone
+                        .prepare_statement_as_role_with_dialect(
+                            "p_mig",
+                            "DELETE FROM audit_mig_term WHERE label = 'new'",
+                            None,
+                            crate::query::lexer::SqlDialect::Standard,
+                            false,
+                        )
+                        .unwrap();
+                    grp_clone.trigger_election().unwrap();
+                    assert!(
+                        grp_clone.runtime.lock().unwrap().node.current_term > term_before,
+                        "re-election must advance term"
+                    );
+                }));
+            });
+        }
+        let err = group
+            .propose_cmd_local(mig_cmd.clone(), None)
+            .expect_err("migration carrying prepared text across term flip must be refused");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_))
+                && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+            "expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG refusal, got: {err}"
+        );
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&msg),
+            Some(ProposeRefusalClass::Unavailable),
+            "refusal must classify as retryable Unavailable: {msg}"
+        );
+        {
+            let rt = group.runtime.lock().unwrap();
+            assert!(
+                !rt.node.log[log_len_before..]
+                    .iter()
+                    .any(|e| String::from_utf8_lossy(&e.command).contains("mig_term_flip_v1")),
+                "refused migration must not have been appended to the Raft log"
+            );
+        }
+
+        // 2. Missing prepared statement in a migration also yields retryable refusal (before
+        //    `first_missing` NotFound) when the term changes before append.
+        let missing_mig_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"version":"mig_term_flip_missing_v1","statements":["EXECUTE p_mig_missing"]}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let term_before_missing = group.runtime.lock().unwrap().node.current_term;
+        {
+            let grp_clone = group.clone();
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    {
+                        let mut rt = grp_clone.runtime.lock().unwrap();
+                        rt.node.step_down_quorum_lost();
+                    }
+                    grp_clone.trigger_election().unwrap();
+                    assert!(
+                        grp_clone.runtime.lock().unwrap().node.current_term > term_before_missing,
+                        "re-election must advance term"
+                    );
+                }));
+            });
+        }
+        let missing_err = group
+            .propose_cmd_local(missing_mig_cmd, None)
+            .expect_err("missing prepared name across term flip must fail retryably");
+        let missing_msg = missing_err.to_string();
+        assert!(
+            matches!(missing_err, DbError::ResourceExhausted(_))
+                && missing_msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+            "term-change guard must run before first_missing NotFound, got: {missing_err}"
+        );
+
+        // 3. Retry in the current term succeeds and stamps the newer `p_mig` text (deleting 'new').
+        group.apply_committed().unwrap();
+        let (m_idx, m_term, _) = group
+            .propose_cmd_local(mig_cmd, None)
+            .expect("retry in stable term must succeed")
+            .expect("leader must append migration");
+        group
+            .wait_for_commit(m_idx, m_term, 1, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            sr_query_count(&db, "SELECT count() FROM audit_mig_term WHERE label = 'old'"),
+            1,
+            "retry must run the newer p_mig definition and keep 'old'"
+        );
+        assert_eq!(
+            sr_query_count(&db, "SELECT count() FROM audit_mig_term WHERE label = 'new'"),
+            0,
+            "retry must run the newer p_mig definition and delete 'new'"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

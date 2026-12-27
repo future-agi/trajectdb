@@ -10887,3 +10887,78 @@ fn test_level3_prepared_statement_explain_nosuch_4mib_and_levels_1_2_no_key() {
         }
     }
 }
+
+#[test]
+fn test_level3_prepared_statement_empty_name_three_servers() {
+    let c = spawn_prepared_stmt_coord_cluster("prep_l3_empty_name", 3, 60_000);
+    let addr = c.coord.addr.to_string();
+
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "CREATE TABLE audit (id Int64, label String) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(st, 200, "create audit: {body}");
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "INSERT INTO audit (id, label) VALUES (1, 'keep'), (2, 'drop_me')",
+    );
+    assert_eq!(st, 200, "seed audit: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    // Empty prepared statement name `''`: PREPARE '' AS SELECT 1 and EXECUTE '' both answer 200.
+    let (st, body) = prep_coord_sql(&addr, "PREPARE '' AS SELECT 1");
+    assert_eq!(st, 200, "PREPARE '' AS SELECT 1 must answer 200: {body}");
+    let (st, body) = prep_coord_sql(&addr, "EXECUTE ''");
+    assert_eq!(st, 200, "EXECUTE '' (SELECT 1) must answer 200: {body}");
+    prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    // Re-prepare `''` as a mutating statement and execute it across all 3 servers at level 3.
+    let (st, body) = prep_coord_sql(
+        &addr,
+        "PREPARE '' AS DELETE FROM audit WHERE label = 'drop_me'",
+    );
+    assert_eq!(st, 200, "PREPARE '' AS DELETE must answer 200: {body}");
+    let (st, body) = prep_coord_sql(&addr, "EXECUTE ''");
+    assert_eq!(st, 200, "EXECUTE '' (DELETE) must answer 200: {body}");
+    let exec_idx = prep_wait_all_caught_up(&c.nodes, Duration::from_secs(10));
+
+    // Confirm the committed level-3 Raft log entry stamped the empty key `""` and decoded cleanly.
+    let (leader_idx, _) = wait_for_shard_leader(&c.nodes, 0, Duration::from_secs(6));
+    let leader_node_id = c.nodes[leader_idx].node_id();
+    let shard_dir = c.dir.join(format!("node_{leader_node_id}/shard_0"));
+    let entries = prep_read_raft_log_entries(&shard_dir);
+    let (_, _, cmd_bytes) = entries
+        .into_iter()
+        .find(|(idx, _, _)| *idx == exec_idx)
+        .expect("committed EXECUTE '' entry in leader log");
+    let env = trajectdb::codec::json::parse(std::str::from_utf8(&cmd_bytes).unwrap()).unwrap();
+    let stamped_empty = env
+        .get("prepared_statements")
+        .and_then(|ps| ps.get(""))
+        .and_then(|entry| entry.get("sql"))
+        .and_then(JsonValue::as_str);
+    assert_eq!(
+        stamped_empty,
+        Some("DELETE FROM audit WHERE label = 'drop_me'"),
+        "level-3 EXECUTE '' must stamp empty key in prepared_statements: {env:?}"
+    );
+
+    // Nobody stops and all three replicas hold equal rows.
+    for i in 0..3 {
+        assert!(
+            !c.dbs[i].is_multi_raft_apply_halted(),
+            "replica {i}: must not halt on empty prepared statement name"
+        );
+        let status = c.nodes[i].shard_status(0).unwrap();
+        assert!(
+            status.last_apply_error.is_none(),
+            "replica {i}: must record no apply error: {:?}",
+            status.last_apply_error
+        );
+        assert_eq!(
+            prep_sorted_labels(&c.dbs[i], "audit"),
+            vec!["keep".to_string()],
+            "replica {i}: EXECUTE '' must leave identical rows across all 3 servers"
+        );
+    }
+}
