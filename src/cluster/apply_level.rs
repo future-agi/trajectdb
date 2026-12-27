@@ -933,6 +933,14 @@ pub const LEVEL_DATASET_PROMOTE_REPLY: u32 = 3;
 /// fresh randomness.
 pub const LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS: u32 = 3;
 
+/// First level at which Multi-Raft shards rank equal-version span copies by write order
+/// `(max_lsn, replaces_segment_id or segment_id, segment_id)` across reads, flushes, affinity
+/// bucket splits, local merges, single-file rewrites, and manifest-backed read-only servers
+/// (invalidating cached query results when a database's apply level changes). Below it (levels 1
+/// and 2), shard members and read-only servers keep `v1.13.2` `segment_id` order and `start_ns`
+/// flush order.
+pub const LEVEL_SPAN_WRITE_ORDER: u32 = 3;
+
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
 /// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
 ///   (unknown dictionary, unknown attribute, unparseable `FLAT` UInt64 key, or wrong key arity)

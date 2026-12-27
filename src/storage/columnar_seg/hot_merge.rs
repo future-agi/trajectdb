@@ -84,7 +84,7 @@ impl ColumnarStore {
         // Leave headroom below the shared `.tidx` reader cap so merged FST dictionaries and
         // optional TIXE envelopes stay safely inside the limit without wasted merge passes.
         let tidx_batch_budget = (max_tidx_file_bytes() / 4).saturating_mul(3).max(1);
-        let write_order = self.write_order();
+        let write_order = self.stores_in_write_order();
         let (active_batches, merging, reclaim) = if !write_order {
             let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
                 std::collections::BTreeMap::new();
