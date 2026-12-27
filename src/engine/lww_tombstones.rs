@@ -42,9 +42,13 @@ const LWW_TOMBSTONE_SPILL_THRESHOLD: usize = 65_536;
 const VIEW_MARK_TENANT_FIELDS: [&str; 4] = ["project_id", "tenant_id", "org_id", "workspace_id"];
 
 /// Input batch delivered to span view rebuild callbacks: either active delete marks (sent before
-/// the scan so newer live rows replace them) or scanned winning span batches.
+/// the scan so newer live rows replace them) or scanned winning span batches paired with any
+/// active eligible delete marks for spans in that batch.
 pub(crate) enum SpanRebuildInput<'a> {
-    Spans(&'a [Span]),
+    Spans {
+        spans: &'a [Span],
+        prior_marks: Option<&'a HashMap<SpanLwwKey, u64>>,
+    },
     DeleteMarks(&'a [(SpanLwwKey, u64)]),
 }
 

@@ -3996,7 +3996,10 @@ impl IncrementalRollupEngine {
                         return Ok(());
                     }
                     match input {
-                        crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch) => {
+                        crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                            spans: batch,
+                            ..
+                        } => {
                             for chunk in batch.chunks(1_024) {
                                 for (key, view) in &fresh.views {
                                     let mut state = view
@@ -6909,7 +6912,10 @@ mod record_store_tests {
             .collect();
         let err = eng
             .rebuild_from_spans(&snap, None, false, |update, _| {
-                update(crate::engine::lww_tombstones::SpanRebuildInput::Spans(&batch))?;
+                update(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                    spans: &batch,
+                    prior_marks: None,
+                })?;
                 assert!(
                     !run_files(&runs_dir).is_empty(),
                     "scan of 70,000 spans must spill a run before the error"

@@ -2427,21 +2427,30 @@ fn view_rebuild_omits_user_scoped_rls_delete_marks_from_view_files() -> Result<(
     db.mv_catalog().flush()?;
     drop(db);
 
-    let mut view_files = Vec::new();
-    collect_files_recursive(&dir.0.join("mv_states"), &mut view_files)?;
-    collect_files_recursive(&dir.0.join("rollup_records"), &mut view_files)?;
-    for name in ["incremental_mvs.timv", "rollup_views.snapshot"] {
-        let p = dir.0.join(name);
-        if p.is_file() {
-            view_files.push(p);
-        }
-    }
+    let mut mv_files = Vec::new();
+    collect_files_recursive(&dir.0.join("mv_states"), &mut mv_files)?;
     assert!(
-        !view_files.is_empty(),
-        "expected persisted view state files under {}",
-        dir.0.display()
+        !mv_files.is_empty(),
+        "expected persisted MV state files under {}",
+        dir.0.join("mv_states").display()
     );
-    for path in view_files {
+
+    let mut rollup_files = Vec::new();
+    let rollup_snap = dir.0.join("streaming").join("incremental_mvs.timv");
+    if rollup_snap.is_file() {
+        rollup_files.push(rollup_snap);
+    }
+    collect_files_recursive(
+        &dir.0.join("streaming").join("incremental_mvs.runs"),
+        &mut rollup_files,
+    )?;
+    assert!(
+        !rollup_files.is_empty(),
+        "expected persisted rollup view files under {}",
+        dir.0.join("streaming").display()
+    );
+
+    for path in mv_files.into_iter().chain(rollup_files) {
         let bytes = fs::read(&path)?;
         assert!(
             !bytes.windows(b"alice".len()).any(|w| w == b"alice"),

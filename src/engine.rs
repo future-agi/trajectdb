@@ -14614,16 +14614,13 @@ impl TrajectDb {
         (persisted != u32::MAX && persisted < level) || (active > 0 && active < level)
     }
 
-    /// Return `true` when span materialized views should filter out rows hidden by active delete
-    /// marks and keep eligible delete marks as delete records during rebuilds.
+    /// Return `true` when span materialized views and rollup views should filter out rows hidden
+    /// by active delete marks and keep eligible delete marks as delete records during rebuilds
+    /// (standalone servers only; Multi-Raft shards preserve `v1.13.2` rebuild behavior at every
+    /// apply level).
     #[inline]
     pub(crate) fn views_use_delete_marks(&self) -> bool {
-        crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
-        ) && (crate::cluster::apply_level::in_scoped_apply_level()
-            || !self.shard_apply_level_below(
-                crate::cluster::apply_level::LEVEL_VIEW_REBUILD_RESPECTS_DELETE_MARKS,
-            ))
+        !self.belongs_to_shard()
     }
 
     /// Active apply level advertised on HTTP `/health` (`APPLY_LEVEL_MAX` on standalone nodes, or
@@ -24033,7 +24030,7 @@ impl TrajectDb {
             return Ok(());
         }
         let mv_use_marks = self.views_use_delete_marks();
-        let rollup_use_marks = mv_use_marks && !self.belongs_to_shard();
+        let rollup_use_marks = mv_use_marks;
         let kr = self.unlocked_keyring_for(db)?;
         let rollups = self.has_rollup_views.load(Ordering::Acquire);
         self.mv_catalog.rebuild_span_views(kr.as_ref(), |update_mvs, mv_attr| {
@@ -24047,8 +24044,14 @@ impl TrajectDb {
                         for sp in batch.iter_mut() {
                             restore_stateless_inline_payloads(sp);
                         }
-                        update_mvs(crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch))?;
-                        update_rollups(crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch))
+                        update_mvs(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                            spans: batch,
+                            prior_marks: None,
+                        })?;
+                        update_rollups(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                            spans: batch,
+                            prior_marks: None,
+                        })
                     });
                 }
                 // View accessors read scalar fields and attributes, never the
@@ -24111,19 +24114,26 @@ impl TrajectDb {
                         hydrate_view_attributes(batch, &merkle, &mut attrs, |key| {
                             mv_attr(key) || rollup_attr(key)
                         })?;
-                        update_mvs(crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch))?;
+                        update_mvs(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                            spans: batch,
+                            prior_marks: None,
+                        })?;
                         return update_rollups(
-                            crate::engine::lww_tombstones::SpanRebuildInput::Spans(batch),
+                            crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                                spans: batch,
+                                prior_marks: None,
+                            },
                         );
                     }
-                    let hydrated_unfiltered = !rollup_use_marks && rollups;
+                    let hydrated_unfiltered = !rollup_use_marks;
                     if hydrated_unfiltered {
                         hydrate_view_attributes(batch, &merkle, &mut attrs, |key| {
                             mv_attr(key) || rollup_attr(key)
                         })?;
-                        update_rollups(crate::engine::lww_tombstones::SpanRebuildInput::Spans(
-                            batch,
-                        ))?;
+                        update_rollups(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                            spans: batch,
+                            prior_marks: None,
+                        })?;
                     }
                     let keys: Vec<SpanLwwKey> = batch
                         .iter()
@@ -24131,37 +24141,45 @@ impl TrajectDb {
                         .map(Span::lww_key)
                         .filter(crate::engine::lww_tombstones::view_uses_mark)
                         .collect();
-                    let filtered = if keys.is_empty() {
-                        batch
+                    let (filtered, batch_marks) = if keys.is_empty() {
+                        (batch, HashMap::new())
                     } else {
                         let tombs =
                             db.lookup_active_lww_tombstones(keys.iter(), tomb_kr.as_ref())?;
                         if tombs.is_empty() {
-                            batch
+                            (batch, tombs)
                         } else {
                             let mut keep_len = 0usize;
+                            let mut kept_marks: HashMap<SpanLwwKey, u64> = HashMap::new();
                             for idx in 0..batch.len() {
-                                let keep = if batch[idx].span_id.is_zero() {
-                                    true
+                                let (keep, prior_mark) = if batch[idx].span_id.is_zero() {
+                                    (true, None)
                                 } else {
                                     let key = batch[idx].lww_key();
-                                    !crate::engine::lww_tombstones::view_uses_mark(&key)
-                                        || tombs.get(&key).is_none_or(|&t| {
-                                            if batch[idx].is_lww_deleted() {
-                                                t <= span_lww_version(&batch[idx])
-                                            } else {
-                                                t < span_lww_version(&batch[idx])
-                                            }
-                                        })
+                                    if !crate::engine::lww_tombstones::view_uses_mark(&key) {
+                                        (true, None)
+                                    } else if let Some(&t) = tombs.get(&key) {
+                                        let keep = if batch[idx].is_lww_deleted() {
+                                            t <= span_lww_version(&batch[idx])
+                                        } else {
+                                            t < span_lww_version(&batch[idx])
+                                        };
+                                        (keep, keep.then_some((key, t)))
+                                    } else {
+                                        (true, None)
+                                    }
                                 };
                                 if keep {
+                                    if let Some((k, t)) = prior_mark {
+                                        kept_marks.insert(k, t);
+                                    }
                                     if keep_len != idx {
                                         batch.swap(keep_len, idx);
                                     }
                                     keep_len += 1;
                                 }
                             }
-                            &mut batch[..keep_len]
+                            (&mut batch[..keep_len], kept_marks)
                         }
                     };
                     if filtered.is_empty() {
@@ -24172,19 +24190,21 @@ impl TrajectDb {
                             mv_attr(key) || rollup_attr(key)
                         })?;
                     }
-                    update_mvs(crate::engine::lww_tombstones::SpanRebuildInput::Spans(
-                        filtered,
-                    ))?;
+                    update_mvs(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                        spans: filtered,
+                        prior_marks: (!batch_marks.is_empty()).then_some(&batch_marks),
+                    })?;
                     if rollup_use_marks {
-                        update_rollups(crate::engine::lww_tombstones::SpanRebuildInput::Spans(
-                            filtered,
-                        ))?;
+                        update_rollups(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                            spans: filtered,
+                            prior_marks: None,
+                        })?;
                     }
                     Ok(())
                 })
             })
         })?;
-        if rollups {
+        if rollups || self.has_rollup_views.load(Ordering::Acquire) {
             self.rollup_engine.save_snapshot(&self.rollup_snapshot_path(), kr.as_ref())?;
         }
         if let Some(s3) = self.stateless_s3() {
