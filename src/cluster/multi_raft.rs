@@ -132527,6 +132527,10 @@ mod routed_replication_tests {
         fs::create_dir_all(&dir).unwrap();
         let mut db_cfg = DbConfig::new(dir.join("db"));
         db_cfg.auth_required = true;
+        db_cfg.key_ring = Some(crate::crypto::aead::KeyRing::new(
+            1,
+            crate::crypto::aead::derive_key_from_secret("promote-native-audit-test-master"),
+        ));
         let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
 
         let tid_a = TraceId([0xa6; 16]);

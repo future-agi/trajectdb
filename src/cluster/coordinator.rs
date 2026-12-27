@@ -62645,10 +62645,24 @@ mod tests {
     fn dict_insert_multiraft_shard0_leader_silent_follower_answers_returns_503_no_write() {
         assert_eq!(DICT_EVAL_LEADER_TIMEOUT, Duration::from_secs(30));
 
-        // Silent shard-0 leader (dead port), live shard-0 follower, live shard-1 leader.
-        let dead_l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let silent_leader_addr = dead_l.local_addr().unwrap().to_string();
-        drop(dead_l);
+        // Silent shard-0 leader (accepts and closes without answering), live shard-0 follower,
+        // live shard-1 leader.
+        let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_leader_addr = silent_listener.local_addr().unwrap().to_string();
+        silent_listener.set_nonblocking(true).unwrap();
+        let silent_stop = Arc::new(AtomicBool::new(false));
+        let silent_stop_bg = silent_stop.clone();
+        let silent_thread = thread::spawn(move || {
+            while !silent_stop_bg.load(Ordering::Acquire) {
+                match silent_listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
 
         let (follower_addr, follower_seen) = spawn_recording_json_http(
             r#"{"shard_id":0,"node_id":2,"role":"FOLLOWER","current_term":1}"#.to_string(),
@@ -62718,10 +62732,13 @@ mod tests {
             &req,
             &sql,
             &[],
-            Duration::from_millis(200),
+            Duration::from_secs(1),
         )
         .expect("dict insert must be handled");
         let elapsed = started.elapsed();
+        drop(coord);
+        silent_stop.store(true, Ordering::Release);
+        let _ = silent_thread.join();
 
         let body_text = String::from_utf8_lossy(&resp.body);
         assert_eq!(resp.status, 503, "expected 503 when shard 0 has no leader: {body_text}");

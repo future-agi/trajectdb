@@ -172693,7 +172693,7 @@ mod tests {
             writer.write(&batch).unwrap();
             writer.close().unwrap();
         }
-        let pq_uri = pq_path.to_string_lossy().replace('\'', "''");
+        let pq_uri = crate::storage::iceberg::local_file_uri(&pq_path).replace('\'', "''");
 
         let make_span = |version_end_ns: u64| {
             let mut sp = Span {
