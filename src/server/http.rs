@@ -5225,7 +5225,17 @@ fn serve_single_http_request(
                     let rl_key_owned: String = db
                         .rate_limit_principal_key(supplied.as_deref())
                         .unwrap_or_else(|| format!("ip:{peer_ip}"));
-                    match rl.check(&rl_key_owned) {
+                    // Keep metadata-only table-routing probes in their own bucket at the same RPS
+                    // limit so coordinator probes do not consume the caller's data-query quota
+                    // while direct calls to `/api/v1/internal/resolve-tables` remain rate-limited.
+                    let effective_rl_key = if req.method == "POST"
+                        && req.path == "/api/v1/internal/resolve-tables"
+                    {
+                        format!("resolve-tables:{rl_key_owned}")
+                    } else {
+                        rl_key_owned
+                    };
+                    match rl.check(&effective_rl_key) {
                         Ok(()) => None,
                         Err(retry_secs) => Some(
                             HttpResponse::error_json(

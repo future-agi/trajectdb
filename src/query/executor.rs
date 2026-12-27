@@ -129662,28 +129662,74 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
         }
 
         // 3 & 4. Registered external lake tables and SQL external tables in `default`.
-        //        Live views, snapshot MVs, and relational user tables are checked under `db.inner`
-        //        ONLY when the name is in the external lake or SQL external table list, so
-        //        ordinary tables never touch `db.inner`.
+        //        Verify the caller's grant and tenant scope BEFORE taking `db.inner` so an
+        //        ungranted or other-tenant role receives `"not_found"` immediately instead of
+        //        `"busy"` during write-lock contention. Live views, snapshot MVs, and relational
+        //        user tables are checked under `db.inner` ONLY when the caller is authorized to
+        //        see an external lake or SQL external table with that name.
         if is_default_db {
-            if !lake_cat_loaded {
-                lake_cat_opt = db.external_lake_catalog_bounded(rem_timeout())?;
-                lake_cat_loaded = true;
+            let ext_sql_authorized = role_opt.as_ref().is_none_or(|r| {
+                r.is_superuser
+                    || r.can_admin
+                    || r.allowed_tables.contains("*")
+                    || r.allowed_tables.contains(&bare_low)
+            });
+            if !role_allows_object && !ext_sql_authorized {
+                out.insert(key, "not_found");
+                continue;
             }
-            let in_lake = match lake_cat_opt.as_ref() {
-                Some(cat) => match cat.has_table_name_ci_bounded(&bare_low, rem_timeout())? {
-                    Some(flag) => flag,
-                    None => {
-                        out.insert(key, "busy");
-                        continue;
+            let in_lake = if role_allows_object {
+                let scope_res = match (&role_opt, &policies_opt) {
+                    (Some(role), Some(policies)) => resolve_lake_tenant_scope_for_role(
+                        db,
+                        role,
+                        policies,
+                        None,
+                        Some(&bare_low),
+                    ),
+                    _ => Ok((None, true, None)),
+                };
+                match scope_res {
+                    Ok((scope_opt, is_super, _)) => {
+                        let lake_tenant = if is_super {
+                            Some(scope_opt.unwrap_or_else(|| "default".to_string()))
+                        } else {
+                            scope_opt
+                        };
+                        match lake_tenant {
+                            Some(t) => {
+                                if !lake_cat_loaded {
+                                    lake_cat_opt = db.external_lake_catalog_bounded(rem_timeout())?;
+                                    lake_cat_loaded = true;
+                                }
+                                match lake_cat_opt.as_ref() {
+                                    Some(cat) => match cat.resolve_table_ok_bounded(
+                                        &t,
+                                        is_super,
+                                        &bare_low,
+                                        rem_timeout(),
+                                    )? {
+                                        Some(flag) => flag,
+                                        None => {
+                                            out.insert(key, "busy");
+                                            continue;
+                                        }
+                                    },
+                                    None => {
+                                        out.insert(key, "busy");
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => false,
+                        }
                     }
-                },
-                None => {
-                    out.insert(key, "busy");
-                    continue;
+                    Err(_) => false,
                 }
+            } else {
+                false
             };
-            let in_ext_sql = if in_lake {
+            let in_ext_sql = if in_lake || !ext_sql_authorized {
                 false
             } else {
                 match db
@@ -129752,71 +129798,8 @@ pub(crate) fn resolve_table_routing_kinds_for_principal(
                     );
                     continue;
                 }
-                if in_lake {
-                    let lake_cat = lake_cat_opt.as_ref().unwrap();
-                    let resolved_lake = if !role_allows_object {
-                        Some(false)
-                    } else {
-                        let scope_res = match (&role_opt, &policies_opt) {
-                            (Some(role), Some(policies)) => resolve_lake_tenant_scope_for_role(
-                                db,
-                                role,
-                                policies,
-                                None,
-                                Some(&bare_low),
-                            ),
-                            _ => Ok((None, true, None)),
-                        };
-                        match scope_res {
-                            Ok((scope_opt, is_super, _)) => {
-                                let lake_tenant = if is_super {
-                                    Some(scope_opt.unwrap_or_else(|| "default".to_string()))
-                                } else {
-                                    scope_opt
-                                };
-                                match lake_tenant {
-                                    Some(t) => lake_cat.resolve_table_ok_bounded(
-                                        &t,
-                                        is_super,
-                                        &bare_low,
-                                        rem_timeout(),
-                                    )?,
-                                    None => Some(false),
-                                }
-                            }
-                            Err(_) => Some(false),
-                        }
-                    };
-                    match resolved_lake {
-                        Some(true) => {
-                            out.insert(key, "single_shard");
-                        }
-                        Some(false) => {
-                            out.insert(key, "not_found");
-                        }
-                        None => {
-                            out.insert(key, "busy");
-                        }
-                    }
-                    continue;
-                }
-                if in_ext_sql {
-                    let authorized = role_opt.as_ref().is_none_or(|r| {
-                        r.is_superuser
-                            || r.can_admin
-                            || r.allowed_tables.contains("*")
-                            || r.allowed_tables.contains(&bare_low)
-                    });
-                    out.insert(
-                        key,
-                        if authorized {
-                            "single_shard"
-                        } else {
-                            "not_found"
-                        },
-                    );
-                    continue;
-                }
+                out.insert(key, "single_shard");
+                continue;
             }
         }
 
@@ -155016,7 +154999,9 @@ mod tests {
         assert_eq!(a_res.get("priv_ct").copied(), Some("customer"));
         assert_eq!(a_res.get("priv_mv").copied(), Some("customer"));
         assert_eq!(a_res.get("priv_view").copied(), Some("not_found"));
-        assert_eq!(a_res.get("shadow_view_lake").copied(), Some("customer"));
+        // `shadow_view_lake` lake entry belongs to `tenant_b`, so `role_a` (`tenant_a`) skips
+        // `db.inner` without taking the lock and returns `"not_found"` (just like `priv_view`).
+        assert_eq!(a_res.get("shadow_view_lake").copied(), Some("not_found"));
         assert_eq!(a_res.get("generations").copied(), Some("customer"));
 
         // role_b MUST receive `"not_found"` for every non-builtin private role_a object and
@@ -155296,8 +155281,29 @@ mod tests {
             auth_method: "api_key",
             forwarding_credential: None,
         };
+        db.create_role(RoleDef {
+            role_name: "role_no_grant".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["orders".into()]),
+            api_key: Some("k_ng".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "pol_ng".into(),
+            table_name: "*".into(),
+            role_name: "role_no_grant".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "tenant_a".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
         let role_a_p = mk_p("role_a", "tenant_a");
         let role_b_p = mk_p("role_b", "tenant_b");
+        let role_ng_p = mk_p("role_no_grant", "tenant_a");
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let b_bg = Arc::clone(&barrier);
@@ -155330,6 +155336,29 @@ mod tests {
         assert_eq!(res_a.get("Dataset_Runs").copied(), Some("customer"));
         assert_eq!(res_b.get("orders").copied(), Some("not_found"));
         assert_eq!(res_b.get("Dataset_Runs").copied(), Some("denied"));
+
+        // Ungranted role and other-tenant role probing a lake table while `db.inner.write()` is
+        // held MUST return `"not_found"` immediately without touching `db.inner` (never `"busy"`).
+        for (label, p) in [("other_tenant", &role_b_p), ("no_grant", &role_ng_p)] {
+            let t_unauth = Instant::now();
+            let unauth_res = resolve_table_routing_kinds_for_principal(
+                &db,
+                p,
+                "default",
+                &["lake_tbl".to_string()],
+            )
+            .unwrap();
+            let dt = t_unauth.elapsed();
+            assert_eq!(
+                unauth_res.get("lake_tbl").copied(),
+                Some("not_found"),
+                "{label} must get 'not_found' immediately without taking lock: {unauth_res:?}"
+            );
+            assert!(
+                dt < Duration::from_millis(150),
+                "{label} must not wait for bounded lock, took {dt:?}"
+            );
+        }
 
         // Lake table probe while `db.inner.write()` is held MUST return "busy" after ~200 ms.
         let t1 = Instant::now();

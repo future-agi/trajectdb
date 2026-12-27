@@ -8136,24 +8136,6 @@ impl ExternalTableCatalog {
             .any(|e| e.name.eq_ignore_ascii_case(name)))
     }
 
-    /// Bounded metadata-only check for whether any tenant has registered an external lake table
-    /// with `name`. Returns `Ok(None)` if busy after `timeout`, or `Err(DbError::LockPoisoned)`.
-    pub(crate) fn has_table_name_ci_bounded(
-        &self,
-        name: &str,
-        timeout: std::time::Duration,
-    ) -> Result<Option<bool>> {
-        match crate::engine::try_read_bounded(&self.state, timeout)? {
-            crate::engine::TryReadTimed::Guard(guard) => Ok(Some(
-                guard
-                    .entries
-                    .values()
-                    .any(|e| e.name.eq_ignore_ascii_case(name)),
-            )),
-            crate::engine::TryReadTimed::Busy => Ok(None),
-        }
-    }
-
     /// Bounded tenant-scoped visibility check matching [`Self::resolve_table`].
     /// Returns `Ok(Some(true))` if visible, `Ok(Some(false))` if not visible/invalid,
     /// `Ok(None)` if busy after `timeout`, and `Err(DbError::LockPoisoned)` if poisoned.
