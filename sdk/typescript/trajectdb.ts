@@ -794,16 +794,21 @@ export function parseJsonLossless(raw: string): unknown {
   return result;
 }
 
-/**
- * Serialize a JS value to JSON, emitting `bigint` values as exact unquoted
- * JSON integer tokens instead of throwing `TypeError`.
- */
-export function stringifyJsonLossless(value: unknown): string {
+function stringifyJsonLosslessTracked(
+  value: unknown,
+  skipTopLevelBigIntKeys?: Set<string>
+): { json: string; hasBigInt: boolean } {
   const ancestors = new Set<object>();
-  const serialize = (val: unknown): string | undefined => {
+  let hasBigInt = false;
+  const serialize = (val: unknown, topLevelKey?: string): string | undefined => {
     if (val === null) return "null";
     const t = typeof val;
-    if (t === "bigint") return (val as bigint).toString();
+    if (t === "bigint") {
+      if (!topLevelKey || !skipTopLevelBigIntKeys?.has(topLevelKey)) {
+        hasBigInt = true;
+      }
+      return (val as bigint).toString();
+    }
     if (t === "boolean" || t === "string") return JSON.stringify(val);
     if (t === "number") return Number.isFinite(val as number) ? String(val) : "null";
     if (t === "undefined" || t === "function" || t === "symbol") return undefined;
@@ -812,7 +817,7 @@ export function stringifyJsonLossless(value: unknown): string {
       if (converted === val) {
         throw new TypeError("Converting circular structure to JSON");
       }
-      return serialize(converted);
+      return serialize(converted, topLevelKey);
     }
     if (val instanceof String) return JSON.stringify(val.valueOf());
     if (val instanceof Number) {
@@ -835,9 +840,10 @@ export function stringifyJsonLossless(value: unknown): string {
         return `[${parts.join(",")}]`;
       }
       const obj = val as Record<string, unknown>;
+      const isRoot = obj === value;
       const entries: string[] = [];
       for (const key of Object.keys(obj)) {
-        const s = serialize(obj[key]);
+        const s = serialize(obj[key], isRoot ? key : undefined);
         if (s !== undefined) {
           entries.push(`${JSON.stringify(key)}:${s}`);
         }
@@ -848,7 +854,15 @@ export function stringifyJsonLossless(value: unknown): string {
     }
   };
   const out = serialize(value);
-  return out === undefined ? "null" : out;
+  return { json: out === undefined ? "null" : out, hasBigInt };
+}
+
+/**
+ * Serialize a JS value to JSON, emitting `bigint` values as exact unquoted
+ * JSON integer tokens instead of throwing `TypeError`.
+ */
+export function stringifyJsonLossless(value: unknown): string {
+  return stringifyJsonLosslessTracked(value).json;
 }
 
 const I64_MAX = 9223372036854775807n;
@@ -893,15 +907,30 @@ function normalizeUInt64JsonField(
   return normalized;
 }
 
-function normalizeSpanPayload(span: SpanPayload): SpanPayload {
+function normalizeSpanPayloadWithInfo(span: SpanPayload): {
+  normalized: SpanPayload;
+  stringNormalizedKeys?: Set<string>;
+} {
   const out: SpanPayload = { ...span };
+  let stringNormalizedKeys: Set<string> | undefined;
   if (out.start_ns !== undefined) {
+    if (typeof out.start_ns === "string") {
+      stringNormalizedKeys = new Set(["start_ns"]);
+    }
     out.start_ns = normalizeUInt64JsonField(out.start_ns, "SpanPayload.start_ns");
   }
   if (out.end_ns !== undefined) {
+    if (typeof out.end_ns === "string") {
+      stringNormalizedKeys ??= new Set();
+      stringNormalizedKeys.add("end_ns");
+    }
     out.end_ns = normalizeUInt64JsonField(out.end_ns, "SpanPayload.end_ns");
   }
-  return out;
+  return { normalized: out, stringNormalizedKeys };
+}
+
+function normalizeSpanPayload(span: SpanPayload): SpanPayload {
+  return normalizeSpanPayloadWithInfo(span).normalized;
 }
 
 /**
@@ -991,8 +1020,13 @@ export class AmbiguousWriteError extends Error {
   }
 }
 
+interface QueuedSpanItem {
+  json: string;
+  hasBigInt: boolean;
+}
+
 interface PendingBatchState {
-  items: string[];
+  items: QueuedSpanItem[];
   idempotencyKey: string;
   retainedAtMs: number;
   lastErr: unknown;
@@ -1040,18 +1074,15 @@ function isRetryableOutageError(err: unknown): boolean {
   return false;
 }
 
-function isDecodedFieldMissingNullOrBlank(rec: Record<string, unknown>, key: string): boolean {
+function getDecodedNonBlankString(rec: Record<string, unknown>, key: string): string | undefined {
   if (!Object.prototype.hasOwnProperty.call(rec, key)) {
-    return true;
+    return undefined;
   }
   const v = rec[key];
-  if (v === undefined || v === null) {
-    return true;
+  if (typeof v !== "string" || v.trim().length === 0) {
+    return undefined;
   }
-  if (typeof v === "string") {
-    return v.trim().length === 0;
-  }
-  return false;
+  return v;
 }
 
 function normalizeHostnameForCompare(host: string): string {
@@ -1104,6 +1135,19 @@ function resolveParquetTargetPath(outPath: string): {
   exists: boolean;
   isRegular: boolean;
 } {
+  try {
+    const st = fs.statSync(outPath);
+    if (!st.isFile() && !st.isDirectory()) {
+      return {
+        targetPath: outPath,
+        targetStat: st,
+        exists: true,
+        isRegular: false,
+      };
+    }
+  } catch {
+    // Fall through to symlink and target resolution below.
+  }
   try {
     const resolved = fs.realpathSync(outPath);
     const st = fs.statSync(resolved);
@@ -1243,7 +1287,7 @@ export class BatchSpanProcessor {
   private readonly maxBatchAgeMs: number;
   private readonly onDrop?: (span: SpanPayload) => void;
   private readonly onExportError?: (batch: SpanPayload[], error: unknown) => void;
-  private readonly queue: string[] = [];
+  private readonly queue: QueuedSpanItem[] = [];
   private enqueuedCount = 0;
   private finishedCount = 0;
   private readonly flushWaiters: Array<{ target: number; resolve: () => void }> = [];
@@ -1293,13 +1337,15 @@ export class BatchSpanProcessor {
     }
   }
 
-  private parseSpansForCallback(rawItems: string[]): SpanPayload[] {
-    return rawItems.map((raw) => parseJsonLossless(raw) as SpanPayload);
+  private parseSpansForCallback(items: QueuedSpanItem[]): SpanPayload[] {
+    return items.map(
+      (item) => (item.hasBigInt ? parseJsonLossless(item.json) : JSON.parse(item.json)) as SpanPayload
+    );
   }
 
-  private notifyExportErrorRaw(rawItems: string[], err: unknown): void {
-    if (this.onExportError && rawItems.length > 0) {
-      this.notifyExportError(this.parseSpansForCallback(rawItems), err);
+  private notifyExportErrorRaw(items: QueuedSpanItem[], err: unknown): void {
+    if (this.onExportError && items.length > 0) {
+      this.notifyExportError(this.parseSpansForCallback(items), err);
     }
   }
 
@@ -1362,22 +1408,24 @@ export class BatchSpanProcessor {
       return false;
     }
     let frozenJson: string;
+    let hasBigInt = false;
     try {
-      const normalized = normalizeSpanPayload(span);
-      frozenJson = stringifyJsonLossless(normalized);
+      const { normalized, stringNormalizedKeys } = normalizeSpanPayloadWithInfo(span);
+      const serialized = stringifyJsonLosslessTracked(normalized, stringNormalizedKeys);
+      frozenJson = serialized.json;
+      hasBigInt = serialized.hasBigInt;
       const decoded = parseJsonLossless(frozenJson);
       if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
         const rec = decoded as Record<string, unknown>;
-        const needsTraceId = isDecodedFieldMissingNullOrBlank(rec, "trace_id");
-        const needsSpanId =
-          isDecodedFieldMissingNullOrBlank(rec, "span_id") &&
-          isDecodedFieldMissingNullOrBlank(rec, "id");
-        if (needsTraceId || needsSpanId) {
-          if (needsTraceId) {
+        const hasTraceId = getDecodedNonBlankString(rec, "trace_id") !== undefined;
+        const hasSpanId = getDecodedNonBlankString(rec, "span_id") !== undefined;
+        const idText = getDecodedNonBlankString(rec, "id");
+        if (!hasTraceId || !hasSpanId) {
+          if (!hasTraceId) {
             rec.trace_id = newTraceId();
           }
-          if (needsSpanId) {
-            rec.span_id = newSpanId();
+          if (!hasSpanId) {
+            rec.span_id = idText !== undefined ? idText : newSpanId();
           }
           frozenJson = stringifyJsonLossless(rec);
         }
@@ -1387,7 +1435,7 @@ export class BatchSpanProcessor {
       this.notifyExportError([span], err);
       return false;
     }
-    this.queue.push(frozenJson);
+    this.queue.push({ json: frozenJson, hasBigInt });
     this.enqueuedCount += 1;
     this.expirePendingBatchIfAgedOut();
     if (this.queue.length >= this.maxBatchSize && (!this.pendingBatch || Date.now() >= this.outageUntilMs)) {
@@ -1409,7 +1457,7 @@ export class BatchSpanProcessor {
         if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
           break;
         }
-        let items: string[];
+        let items: QueuedSpanItem[];
         let idempotencyKey: string;
         let retainedAtMs: number | undefined;
         if (this.pendingBatch !== undefined) {
@@ -1428,7 +1476,7 @@ export class BatchSpanProcessor {
             ? Math.max(20, deadlineMs - Date.now())
             : undefined;
         try {
-          const rawBody = `{"spans":[${items.join(",")}]}`;
+          const rawBody = `{"spans":[${items.map((item) => item.json).join(",")}]}`;
           await this.client._ingestSpansRawInternal(rawBody, {
             idempotencyKey,
             signal: controller.signal,
@@ -1612,13 +1660,13 @@ export class BatchSpanProcessor {
         }
       }
     }
-    const leftover: string[] = [];
+    let leftover: QueuedSpanItem[] = [];
     if (this.pendingBatch) {
-      leftover.push(...this.pendingBatch.items);
+      leftover = leftover.concat(this.pendingBatch.items);
       this.pendingBatch = undefined;
     }
     if (this.queue.length > 0) {
-      leftover.push(...this.queue.splice(0, this.queue.length));
+      leftover = leftover.concat(this.queue.splice(0, this.queue.length));
     }
     if (leftover.length > 0) {
       const err = new Error("TrajectDB BatchSpanProcessor closed with unsent spans");
@@ -1636,10 +1684,13 @@ export class TrajectClient {
   private readonly maxRetries: number;
   private readonly backoffBaseMs: number;
   private readonly backoffMaxMs: number;
-  private readonly tlsOptions: {
-    ca?: string | Buffer;
-    cert?: string | Buffer;
-    key?: string | Buffer;
+  private readonly tlsConfig: {
+    caCertPem?: string | Buffer;
+    caCertPath?: string;
+    clientCertPem?: string | Buffer;
+    clientCertPath?: string;
+    clientKeyPem?: string | Buffer;
+    clientKeyPath?: string;
     rejectUnauthorized: boolean;
   };
   private httpAgent?: http.Agent;
@@ -1653,19 +1704,18 @@ export class TrajectClient {
     this.maxRetries = Math.max(0, opts.maxRetries ?? 3);
     this.backoffBaseMs = Math.max(1, opts.backoffBaseMs ?? 200);
     this.backoffMaxMs = Math.max(this.backoffBaseMs, opts.backoffMaxMs ?? 10_000);
-    this.tlsOptions = {
-      ca: opts.caCertPem ?? (opts.caCertPath ? fs.readFileSync(opts.caCertPath) : undefined),
-      cert: opts.clientCertPem ?? (opts.clientCertPath ? fs.readFileSync(opts.clientCertPath) : undefined),
-      key: opts.clientKeyPem ?? (opts.clientKeyPath ? fs.readFileSync(opts.clientKeyPath) : undefined),
+    this.tlsConfig = {
+      caCertPem: opts.caCertPem,
+      caCertPath: opts.caCertPath,
+      clientCertPem: opts.clientCertPem,
+      clientCertPath: opts.clientCertPath,
+      clientKeyPem: opts.clientKeyPem,
+      clientKeyPath: opts.clientKeyPath,
       rejectUnauthorized: opts.rejectUnauthorized ?? true,
     };
 
     if (this.url.protocol === "https:") {
-      this.httpsAgent = new https.Agent({
-        keepAlive: true,
-        maxSockets: 16,
-        ...this.tlsOptions,
-      });
+      this.httpsAgent = this.buildHttpsAgent();
     } else {
       this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
     }
@@ -1682,14 +1732,27 @@ export class TrajectClient {
     }
   }
 
+  private buildHttpsAgent(): https.Agent {
+    return new https.Agent({
+      keepAlive: true,
+      maxSockets: 16,
+      ca:
+        this.tlsConfig.caCertPem ??
+        (this.tlsConfig.caCertPath ? fs.readFileSync(this.tlsConfig.caCertPath) : undefined),
+      cert:
+        this.tlsConfig.clientCertPem ??
+        (this.tlsConfig.clientCertPath ? fs.readFileSync(this.tlsConfig.clientCertPath) : undefined),
+      key:
+        this.tlsConfig.clientKeyPem ??
+        (this.tlsConfig.clientKeyPath ? fs.readFileSync(this.tlsConfig.clientKeyPath) : undefined),
+      rejectUnauthorized: this.tlsConfig.rejectUnauthorized,
+    });
+  }
+
   private getAgentForProtocol(protocol: string): http.Agent | https.Agent {
     if (protocol === "https:") {
       if (!this.httpsAgent) {
-        this.httpsAgent = new https.Agent({
-          keepAlive: true,
-          maxSockets: 16,
-          ...this.tlsOptions,
-        });
+        this.httpsAgent = this.buildHttpsAgent();
       }
       return this.httpsAgent;
     }
@@ -1826,7 +1889,7 @@ export class TrajectClient {
 
     const basePath = this.url.pathname.replace(/\/$/, "");
     const targetPath = `${basePath}${reqPath}`;
-    const initialUrl = new URL(targetPath, this.url.origin);
+    const initialUrl = new URL(this.url.origin + targetPath);
     const signal = extraOpts?.signal;
     const effTimeoutMs =
       extraOpts?.timeoutMs !== undefined ? Math.min(this.timeoutMs, extraOpts.timeoutMs) : this.timeoutMs;

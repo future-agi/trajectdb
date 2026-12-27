@@ -791,7 +791,7 @@ async function testEnqueuePreservesCustomJsonIdsAndIdField(): Promise<void> {
           }),
           true
         );
-        // 4. Span with `id` only (must NOT synthesize a random `span_id`)
+        // 4. Span with `id` only copies the same non-blank string to `span_id`
         assert.equal(
           client.enqueueSpan({
             trace_id: "c".repeat(32),
@@ -809,9 +809,37 @@ async function testEnqueuePreservesCustomJsonIdsAndIdField(): Promise<void> {
           }),
           true
         );
+        // 6. Numeric trace_id / span_id are replaced with valid string IDs
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: 123456 as unknown as string,
+            span_id: 789012 as unknown as string,
+            name: `numeric_ids_${label}`,
+          }),
+          true
+        );
+        // 7. Numeric `id` alone does not count as set; random 16-hex `span_id` is assigned
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: "c".repeat(32),
+            id: 42 as unknown as string,
+            name: `numeric_id_only_${label}`,
+          }),
+          true
+        );
+        // 8. Numeric `span_id` with non-blank string `id` copies `id` to `span_id`
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: "c".repeat(32),
+            span_id: 77 as unknown as string,
+            id: "fallback-id-99",
+            name: `numeric_span_id_string_id_${label}`,
+          }),
+          true
+        );
 
         assert.equal(await client.batchProcessor!.flush(3_000), true);
-        assert.equal(received.length, 5);
+        assert.equal(received.length, 8);
         assert.equal(received[0].trace_id, "0102030405060708090a0b0c0d0e0f10", `${label}: toJSON trace_id`);
         assert.equal(received[0].span_id, "a0a1a2a3a4a5a6a7", `${label}: toJSON span_id`);
         assert.equal(received[1].trace_id, namedTrace, `${label}: named trace_id`);
@@ -819,11 +847,18 @@ async function testEnqueuePreservesCustomJsonIdsAndIdField(): Promise<void> {
         assert.equal(received[2].trace_id, "aabbccddeeff00112233445566778899", `${label}: boxed trace_id`);
         assert.equal(received[2].span_id, "0011223344556677", `${label}: boxed span_id`);
         assert.equal(received[3].id, "span-via-id-only", `${label}: id preserved`);
-        assert.equal("span_id" in received[3], false, `${label}: id-only span must not gain random span_id`);
+        assert.equal(received[3].span_id, "span-via-id-only", `${label}: id-only span copies id to span_id`);
         assert.equal(typeof received[4].trace_id, "string");
         assert.equal((received[4].trace_id as string).length, 32);
         assert.equal(typeof received[4].span_id, "string");
         assert.equal((received[4].span_id as string).length, 16);
+        assert.equal(typeof received[5].trace_id, "string", `${label}: numeric trace_id replaced`);
+        assert.equal((received[5].trace_id as string).length, 32);
+        assert.equal(typeof received[5].span_id, "string", `${label}: numeric span_id replaced`);
+        assert.equal((received[5].span_id as string).length, 16);
+        assert.equal(typeof received[6].span_id, "string", `${label}: numeric id gets string span_id`);
+        assert.equal((received[6].span_id as string).length, 16);
+        assert.equal(received[7].span_id, "fallback-id-99", `${label}: numeric span_id falls back to string id`);
       } finally {
         await client.closeAsync(1_000);
       }
@@ -1144,6 +1179,59 @@ async function testParquetDirectFallbackAndBytesOnError(): Promise<void> {
         return true;
       }
     );
+
+    // 4. Writing to /dev/stdout when stdout is a pipe writes directly (both src and dist).
+    const targets: Array<[string, string[], string]> = [
+      ["src", ["--experimental-strip-types"], pathToFileURL(path.join(__dirname, "trajectdb.ts")).href],
+      ["dist", [], pathToFileURL(path.join(__dirname, "dist", "trajectdb.js")).href],
+    ];
+    for (const [label, extraFlags, modUrl] of targets) {
+      const code = `
+        import { TrajectClient } from ${JSON.stringify(modUrl)};
+        const c = new TrajectClient({ baseUrl: ${JSON.stringify(srv.url)}, maxRetries: 0 });
+        try {
+          await c.exportParquet("SELECT 1", "/dev/stdout");
+        } finally {
+          c.close();
+        }
+      `;
+      // Connect child stdout through an OS pipe (`| cat`) so /dev/stdout is a real pipe on Linux
+      // (Node's child_process pipe uses a Unix socketpair, which Linux rejects on open("/dev/stdout")).
+      const statusFile = path.join(tmpDir, `pipe_status_${label}`);
+      const child = spawn(
+        "sh",
+        [
+          "-c",
+          'sf="$1"; shift; ( "$@"; echo $? > "$sf" ) | cat; exit "$(cat "$sf")"',
+          "sh",
+          statusFile,
+          process.execPath,
+          ...extraFlags,
+          "--input-type=module",
+          "-e",
+          code,
+        ],
+        { stdio: ["ignore", "pipe", "pipe"] }
+      );
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", resolve);
+      });
+      assert.equal(
+        exitCode,
+        0,
+        `${label}: exportParquet(/dev/stdout pipe) failed: ${Buffer.concat(stderrChunks).toString("utf8")}`
+      );
+      assert.equal(
+        Buffer.concat(stdoutChunks).toString("utf8"),
+        "PAR1_TS_FALLBACK_PAR1",
+        `${label}: exportParquet(/dev/stdout pipe) output mismatch`
+      );
+    }
   } finally {
     try {
       fs.chmodSync(roDir, 0o755);
@@ -1153,6 +1241,293 @@ async function testParquetDirectFallbackAndBytesOnError(): Promise<void> {
     client.close();
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testHttpBaseUrlSkipsTlsCertFileReadsUntilHttps(): Promise<void> {
+  const srv = await startServer(async (req, res) => {
+    await readBody(req);
+    const out = Buffer.from(`{"accepted":1}`);
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": out.length });
+    res.end(out);
+  });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tdb-ts-tls-lazy-"));
+  const missingCa = path.join(tmpDir, "does-not-exist-ca.pem");
+  const missingCert = path.join(tmpDir, "does-not-exist-cert.pem");
+  const missingKey = path.join(tmpDir, "does-not-exist-key.pem");
+  const ctors = [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const;
+
+  try {
+    // 1. http:// baseUrl with missing caCertPath/clientCertPath/clientKeyPath constructs and sends a span cleanly.
+    for (const [label, ClientCtor] of ctors) {
+      const client = new ClientCtor({
+        baseUrl: srv.url,
+        caCertPath: missingCa,
+        clientCertPath: missingCert,
+        clientKeyPath: missingKey,
+        maxRetries: 0,
+      });
+      try {
+        const res = await client.ingestSpan({
+          trace_id: "a".repeat(32),
+          name: `http_missing_ca_${label}`,
+        });
+        assert.equal(res.accepted, 1, `${label}: http:// span with missing caCertPath must succeed`);
+      } finally {
+        client.close();
+      }
+
+      // 2. https:// baseUrl with missing caCertPath throws in constructor.
+      assert.throws(
+        () =>
+          new ClientCtor({
+            baseUrl: "https://127.0.0.1:4318",
+            caCertPath: missingCa,
+            maxRetries: 0,
+          }),
+        (err: unknown) => (err as NodeJS.ErrnoException)?.code === "ENOENT",
+        `${label}: https:// constructor must read caCertPath eagerly`
+      );
+    }
+
+    // 3. http:// baseUrl with valid caCertPath loads it lazily after a same-host 307 redirect to https://.
+    const certPair = generateSelfSignedCert(tmpDir);
+    if (certPair) {
+      const caPath = path.join(tmpDir, "cert.pem");
+      const tlsServer = https.createServer(
+        { cert: certPair.certPem, key: certPair.keyPem },
+        async (req, res) => {
+          await readBody(req);
+          const out = Buffer.from(`{"accepted":1}`);
+          res.writeHead(200, { "Content-Type": "application/json", "Content-Length": out.length });
+          res.end(out);
+        }
+      );
+      await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", () => resolve()));
+      const addr = tlsServer.address();
+      assert.ok(addr && typeof addr !== "string");
+      const redir = await startServer(async (req, res) => {
+        await readBody(req);
+        res.writeHead(307, { Location: `https://127.0.0.1:${addr.port}${req.url}` });
+        res.end();
+      });
+      try {
+        for (const [label, ClientCtor] of ctors) {
+          const client = new ClientCtor({
+            baseUrl: redir.url,
+            caCertPath: caPath,
+            maxRetries: 0,
+          });
+          try {
+            const res = await client.ingestSpan({
+              trace_id: "b".repeat(32),
+              name: `http_redir_https_ca_path_${label}`,
+            });
+            assert.equal(res.accepted, 1, `${label}: redirect to https:// must read caCertPath lazily`);
+          } finally {
+            client.close();
+          }
+        }
+      } finally {
+        await redir.close();
+        tlsServer.closeAllConnections();
+        await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
+      }
+    }
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testOnExportErrorPreservesNumberAndBigIntTypes(): Promise<void> {
+  const srv = await startServer(async (req, res) => {
+    await readBody(req);
+    const out = Buffer.from(`{"error":"bad request"}`);
+    res.writeHead(400, { "Content-Type": "application/json", "Content-Length": out.length });
+    res.end(out);
+  });
+  const ctors = [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const;
+
+  try {
+    for (const [label, ClientCtor] of ctors) {
+      const batches: SpanPayload[][] = [];
+      const client = new ClientCtor({
+        baseUrl: srv.url,
+        maxRetries: 0,
+        batchExport: true,
+        batchSize: 10,
+        batchFlushMs: 60_000,
+        onExportError: (batch) => {
+          batches.push(batch);
+        },
+      });
+      try {
+        // 1. Batch with large number (Date.now() * 1e6) only: arrives as number and JSON.stringify(batch) succeeds.
+        const numStartNs = Date.now() * 1e6;
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: "1".repeat(32),
+            span_id: "1".repeat(16),
+            name: `num_span_${label}`,
+            start_ns: numStartNs,
+          }),
+          true
+        );
+        assert.equal(await client.batchProcessor!.flush(3_000), true);
+        assert.equal(batches.length, 1, `${label}: expected 1 error batch for number span`);
+        assert.equal(batches[0].length, 1, `${label}: expected 1 span in number error batch`);
+        assert.equal(typeof batches[0][0].start_ns, "number", `${label}: number start_ns must arrive as number`);
+        assert.equal(batches[0][0].start_ns, numStartNs, `${label}: number start_ns value preserved`);
+        assert.doesNotThrow(
+          () => JSON.stringify(batches[0]),
+          `${label}: JSON.stringify(batch) on number span in onExportError must succeed`
+        );
+
+        // 2. Mixed batch with number span, bigint start_ns span, and nested bigint attribute span.
+        const bigStartNs = 1700000000000000123n;
+        const nestedBig = 9007199254740993n;
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: "1".repeat(32),
+            span_id: "a".repeat(16),
+            name: `mixed_num_${label}`,
+            start_ns: numStartNs,
+          }),
+          true
+        );
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: "2".repeat(32),
+            span_id: "2".repeat(16),
+            name: `bigint_span_${label}`,
+            start_ns: bigStartNs,
+          }),
+          true
+        );
+        assert.equal(
+          client.enqueueSpan({
+            trace_id: "3".repeat(32),
+            span_id: "3".repeat(16),
+            name: `nested_bigint_${label}`,
+            attributes: { exact_id: nestedBig },
+          }),
+          true
+        );
+
+        assert.equal(await client.batchProcessor!.flush(3_000), true);
+        assert.equal(batches.length, 2, `${label}: expected 2 error batches`);
+        assert.equal(batches[1].length, 3, `${label}: expected 3 spans in mixed error batch`);
+
+        const [mixedNumSpan, bigSpan, nestedBigSpan] = batches[1];
+        assert.equal(typeof mixedNumSpan.start_ns, "number", `${label}: mixed number span must arrive as number`);
+        assert.equal(mixedNumSpan.start_ns, numStartNs, `${label}: mixed number start_ns preserved`);
+        assert.doesNotThrow(
+          () => JSON.stringify([mixedNumSpan]),
+          `${label}: JSON.stringify on mixed number span must succeed`
+        );
+
+        assert.equal(typeof bigSpan.start_ns, "bigint", `${label}: bigint start_ns must arrive as bigint`);
+        assert.equal(bigSpan.start_ns, bigStartNs, `${label}: exact bigint start_ns preserved`);
+
+        const attrs = nestedBigSpan.attributes as Record<string, unknown>;
+        assert.equal(typeof attrs.exact_id, "bigint", `${label}: nested bigint must arrive as bigint`);
+        assert.equal(attrs.exact_id, nestedBig, `${label}: exact nested bigint preserved`);
+      } finally {
+        await client.closeAsync(1_000);
+      }
+    }
+  } finally {
+    await srv.close();
+  }
+}
+
+async function testDoubleSlashBasePathKeepsConfiguredOrigin(): Promise<void> {
+  const seen: Array<{ url: string; auth: string }> = [];
+  const srv = await startServer(async (req, res) => {
+    await readBody(req);
+    seen.push({
+      url: req.url ?? "",
+      auth: String(req.headers["authorization"] ?? ""),
+    });
+    const out = Buffer.from(`{"accepted":1}`);
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": out.length });
+    res.end(out);
+  });
+  const ctors = [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const;
+
+  try {
+    for (const [label, ClientCtor] of ctors) {
+      seen.length = 0;
+      const client = new ClientCtor({
+        baseUrl: `${srv.url}//other.invalid`,
+        apiKey: "origin-key-123",
+        maxRetries: 0,
+      });
+      try {
+        const res = await client.ingestSpan({
+          trace_id: "4".repeat(32),
+          name: `double_slash_${label}`,
+        });
+        assert.equal(res.accepted, 1);
+        assert.equal(seen.length, 1, `${label}: request must stay on configured origin`);
+        assert.equal(seen[0].url, "//other.invalid/api/v1/spans", `${label}: path must stay on origin`);
+        assert.equal(seen[0].auth, "Bearer origin-key-123");
+      } finally {
+        client.close();
+      }
+    }
+  } finally {
+    await srv.close();
+  }
+}
+
+async function testShutdownReportsLargeUnsentQueueWithoutStackOverflow(): Promise<void> {
+  const ctors = [
+    ["src", TrajectClient],
+    ["dist", DistTrajectClient as unknown as typeof TrajectClient],
+  ] as const;
+  const total = 150_000;
+
+  for (const [label, ClientCtor] of ctors) {
+    let reportedCount = 0;
+    let callbackCalls = 0;
+    let reportedErr: unknown;
+    const client = new ClientCtor({
+      baseUrl: "http://127.0.0.1:1",
+      maxRetries: 0,
+      batchExport: true,
+      batchSize: total + 1,
+      maxQueueSize: total + 1,
+      batchFlushMs: 60_000,
+      onExportError: (batch, err) => {
+        callbackCalls += 1;
+        reportedCount += batch.length;
+        reportedErr = err;
+      },
+    });
+    const tid = "5".repeat(32);
+    const sid = "5".repeat(16);
+    for (let i = 0; i < total; i++) {
+      assert.equal(
+        client.enqueueSpan({ trace_id: tid, span_id: sid, name: "bulk" }),
+        true
+      );
+    }
+    await client.closeAsync(0);
+    assert.equal(client.failedSpans, total, `${label}: failedSpans must count all unsent spans`);
+    assert.equal(callbackCalls, 1, `${label}: onExportError must be called once for leftover spans`);
+    assert.equal(reportedCount, total, `${label}: all ${total} unsent spans must be reported`);
+    assert.ok(reportedErr instanceof Error, `${label}: shutdown error must be passed`);
   }
 }
 
@@ -1173,6 +1548,10 @@ export async function runSdkHardeningTests(): Promise<void> {
   await testRedirect307And308SameHostPolicy();
   await testFlushTrueUnderSteadyTraffic();
   await testParquetDirectFallbackAndBytesOnError();
+  await testHttpBaseUrlSkipsTlsCertFileReadsUntilHttps();
+  await testOnExportErrorPreservesNumberAndBigIntTypes();
+  await testDoubleSlashBasePathKeepsConfiguredOrigin();
+  await testShutdownReportsLargeUnsentQueueWithoutStackOverflow();
 }
 
 const isMain =

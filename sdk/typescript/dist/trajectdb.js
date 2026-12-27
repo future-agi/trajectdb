@@ -385,18 +385,19 @@ export function parseJsonLossless(raw) {
     }
     return result;
 }
-/**
- * Serialize a JS value to JSON, emitting `bigint` values as exact unquoted
- * JSON integer tokens instead of throwing `TypeError`.
- */
-export function stringifyJsonLossless(value) {
+function stringifyJsonLosslessTracked(value, skipTopLevelBigIntKeys) {
     const ancestors = new Set();
-    const serialize = (val) => {
+    let hasBigInt = false;
+    const serialize = (val, topLevelKey) => {
         if (val === null)
             return "null";
         const t = typeof val;
-        if (t === "bigint")
+        if (t === "bigint") {
+            if (!topLevelKey || !skipTopLevelBigIntKeys?.has(topLevelKey)) {
+                hasBigInt = true;
+            }
             return val.toString();
+        }
         if (t === "boolean" || t === "string")
             return JSON.stringify(val);
         if (t === "number")
@@ -408,7 +409,7 @@ export function stringifyJsonLossless(value) {
             if (converted === val) {
                 throw new TypeError("Converting circular structure to JSON");
             }
-            return serialize(converted);
+            return serialize(converted, topLevelKey);
         }
         if (val instanceof String)
             return JSON.stringify(val.valueOf());
@@ -433,9 +434,10 @@ export function stringifyJsonLossless(value) {
                 return `[${parts.join(",")}]`;
             }
             const obj = val;
+            const isRoot = obj === value;
             const entries = [];
             for (const key of Object.keys(obj)) {
-                const s = serialize(obj[key]);
+                const s = serialize(obj[key], isRoot ? key : undefined);
                 if (s !== undefined) {
                     entries.push(`${JSON.stringify(key)}:${s}`);
                 }
@@ -447,7 +449,14 @@ export function stringifyJsonLossless(value) {
         }
     };
     const out = serialize(value);
-    return out === undefined ? "null" : out;
+    return { json: out === undefined ? "null" : out, hasBigInt };
+}
+/**
+ * Serialize a JS value to JSON, emitting `bigint` values as exact unquoted
+ * JSON integer tokens instead of throwing `TypeError`.
+ */
+export function stringifyJsonLossless(value) {
+    return stringifyJsonLosslessTracked(value).json;
 }
 const I64_MAX = 9223372036854775807n;
 function normalizeInt64Field(value, field) {
@@ -483,15 +492,26 @@ function normalizeUInt64JsonField(value, field) {
     }
     return normalized;
 }
-function normalizeSpanPayload(span) {
+function normalizeSpanPayloadWithInfo(span) {
     const out = { ...span };
+    let stringNormalizedKeys;
     if (out.start_ns !== undefined) {
+        if (typeof out.start_ns === "string") {
+            stringNormalizedKeys = new Set(["start_ns"]);
+        }
         out.start_ns = normalizeUInt64JsonField(out.start_ns, "SpanPayload.start_ns");
     }
     if (out.end_ns !== undefined) {
+        if (typeof out.end_ns === "string") {
+            stringNormalizedKeys ??= new Set();
+            stringNormalizedKeys.add("end_ns");
+        }
         out.end_ns = normalizeUInt64JsonField(out.end_ns, "SpanPayload.end_ns");
     }
-    return out;
+    return { normalized: out, stringNormalizedKeys };
+}
+function normalizeSpanPayload(span) {
+    return normalizeSpanPayloadWithInfo(span).normalized;
 }
 /**
  * Normalize positional array rows into label-keyed objects when all column
@@ -603,18 +623,15 @@ function isRetryableOutageError(err) {
     }
     return false;
 }
-function isDecodedFieldMissingNullOrBlank(rec, key) {
+function getDecodedNonBlankString(rec, key) {
     if (!Object.prototype.hasOwnProperty.call(rec, key)) {
-        return true;
+        return undefined;
     }
     const v = rec[key];
-    if (v === undefined || v === null) {
-        return true;
+    if (typeof v !== "string" || v.trim().length === 0) {
+        return undefined;
     }
-    if (typeof v === "string") {
-        return v.trim().length === 0;
-    }
-    return false;
+    return v;
 }
 function normalizeHostnameForCompare(host) {
     const clean = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
@@ -656,6 +673,20 @@ function resolveAllowedRedirect(currentUrl, status, locationHeader) {
     return nextUrl;
 }
 function resolveParquetTargetPath(outPath) {
+    try {
+        const st = fs.statSync(outPath);
+        if (!st.isFile() && !st.isDirectory()) {
+            return {
+                targetPath: outPath,
+                targetStat: st,
+                exists: true,
+                isRegular: false,
+            };
+        }
+    }
+    catch {
+        // Fall through to symlink and target resolution below.
+    }
     try {
         const resolved = fs.realpathSync(outPath);
         const st = fs.statSync(resolved);
@@ -847,12 +878,12 @@ export class BatchSpanProcessor {
             }
         }
     }
-    parseSpansForCallback(rawItems) {
-        return rawItems.map((raw) => parseJsonLossless(raw));
+    parseSpansForCallback(items) {
+        return items.map((item) => (item.hasBigInt ? parseJsonLossless(item.json) : JSON.parse(item.json)));
     }
-    notifyExportErrorRaw(rawItems, err) {
-        if (this.onExportError && rawItems.length > 0) {
-            this.notifyExportError(this.parseSpansForCallback(rawItems), err);
+    notifyExportErrorRaw(items, err) {
+        if (this.onExportError && items.length > 0) {
+            this.notifyExportError(this.parseSpansForCallback(items), err);
         }
     }
     expirePendingBatchIfAgedOut(nowMs = Date.now()) {
@@ -907,21 +938,24 @@ export class BatchSpanProcessor {
             return false;
         }
         let frozenJson;
+        let hasBigInt = false;
         try {
-            const normalized = normalizeSpanPayload(span);
-            frozenJson = stringifyJsonLossless(normalized);
+            const { normalized, stringNormalizedKeys } = normalizeSpanPayloadWithInfo(span);
+            const serialized = stringifyJsonLosslessTracked(normalized, stringNormalizedKeys);
+            frozenJson = serialized.json;
+            hasBigInt = serialized.hasBigInt;
             const decoded = parseJsonLossless(frozenJson);
             if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
                 const rec = decoded;
-                const needsTraceId = isDecodedFieldMissingNullOrBlank(rec, "trace_id");
-                const needsSpanId = isDecodedFieldMissingNullOrBlank(rec, "span_id") &&
-                    isDecodedFieldMissingNullOrBlank(rec, "id");
-                if (needsTraceId || needsSpanId) {
-                    if (needsTraceId) {
+                const hasTraceId = getDecodedNonBlankString(rec, "trace_id") !== undefined;
+                const hasSpanId = getDecodedNonBlankString(rec, "span_id") !== undefined;
+                const idText = getDecodedNonBlankString(rec, "id");
+                if (!hasTraceId || !hasSpanId) {
+                    if (!hasTraceId) {
                         rec.trace_id = newTraceId();
                     }
-                    if (needsSpanId) {
-                        rec.span_id = newSpanId();
+                    if (!hasSpanId) {
+                        rec.span_id = idText !== undefined ? idText : newSpanId();
                     }
                     frozenJson = stringifyJsonLossless(rec);
                 }
@@ -932,7 +966,7 @@ export class BatchSpanProcessor {
             this.notifyExportError([span], err);
             return false;
         }
-        this.queue.push(frozenJson);
+        this.queue.push({ json: frozenJson, hasBigInt });
         this.enqueuedCount += 1;
         this.expirePendingBatchIfAgedOut();
         if (this.queue.length >= this.maxBatchSize && (!this.pendingBatch || Date.now() >= this.outageUntilMs)) {
@@ -972,7 +1006,7 @@ export class BatchSpanProcessor {
                     ? Math.max(20, deadlineMs - Date.now())
                     : undefined;
                 try {
-                    const rawBody = `{"spans":[${items.join(",")}]}`;
+                    const rawBody = `{"spans":[${items.map((item) => item.json).join(",")}]}`;
                     await this.client._ingestSpansRawInternal(rawBody, {
                         idempotencyKey,
                         signal: controller.signal,
@@ -1152,13 +1186,13 @@ export class BatchSpanProcessor {
                 }
             }
         }
-        const leftover = [];
+        let leftover = [];
         if (this.pendingBatch) {
-            leftover.push(...this.pendingBatch.items);
+            leftover = leftover.concat(this.pendingBatch.items);
             this.pendingBatch = undefined;
         }
         if (this.queue.length > 0) {
-            leftover.push(...this.queue.splice(0, this.queue.length));
+            leftover = leftover.concat(this.queue.splice(0, this.queue.length));
         }
         if (leftover.length > 0) {
             const err = new Error("TrajectDB BatchSpanProcessor closed with unsent spans");
@@ -1175,7 +1209,7 @@ export class TrajectClient {
     maxRetries;
     backoffBaseMs;
     backoffMaxMs;
-    tlsOptions;
+    tlsConfig;
     httpAgent;
     httpsAgent;
     batchProcessor;
@@ -1186,18 +1220,17 @@ export class TrajectClient {
         this.maxRetries = Math.max(0, opts.maxRetries ?? 3);
         this.backoffBaseMs = Math.max(1, opts.backoffBaseMs ?? 200);
         this.backoffMaxMs = Math.max(this.backoffBaseMs, opts.backoffMaxMs ?? 10_000);
-        this.tlsOptions = {
-            ca: opts.caCertPem ?? (opts.caCertPath ? fs.readFileSync(opts.caCertPath) : undefined),
-            cert: opts.clientCertPem ?? (opts.clientCertPath ? fs.readFileSync(opts.clientCertPath) : undefined),
-            key: opts.clientKeyPem ?? (opts.clientKeyPath ? fs.readFileSync(opts.clientKeyPath) : undefined),
+        this.tlsConfig = {
+            caCertPem: opts.caCertPem,
+            caCertPath: opts.caCertPath,
+            clientCertPem: opts.clientCertPem,
+            clientCertPath: opts.clientCertPath,
+            clientKeyPem: opts.clientKeyPem,
+            clientKeyPath: opts.clientKeyPath,
             rejectUnauthorized: opts.rejectUnauthorized ?? true,
         };
         if (this.url.protocol === "https:") {
-            this.httpsAgent = new https.Agent({
-                keepAlive: true,
-                maxSockets: 16,
-                ...this.tlsOptions,
-            });
+            this.httpsAgent = this.buildHttpsAgent();
         }
         else {
             this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
@@ -1213,14 +1246,23 @@ export class TrajectClient {
             });
         }
     }
+    buildHttpsAgent() {
+        return new https.Agent({
+            keepAlive: true,
+            maxSockets: 16,
+            ca: this.tlsConfig.caCertPem ??
+                (this.tlsConfig.caCertPath ? fs.readFileSync(this.tlsConfig.caCertPath) : undefined),
+            cert: this.tlsConfig.clientCertPem ??
+                (this.tlsConfig.clientCertPath ? fs.readFileSync(this.tlsConfig.clientCertPath) : undefined),
+            key: this.tlsConfig.clientKeyPem ??
+                (this.tlsConfig.clientKeyPath ? fs.readFileSync(this.tlsConfig.clientKeyPath) : undefined),
+            rejectUnauthorized: this.tlsConfig.rejectUnauthorized,
+        });
+    }
     getAgentForProtocol(protocol) {
         if (protocol === "https:") {
             if (!this.httpsAgent) {
-                this.httpsAgent = new https.Agent({
-                    keepAlive: true,
-                    maxSockets: 16,
-                    ...this.tlsOptions,
-                });
+                this.httpsAgent = this.buildHttpsAgent();
             }
             return this.httpsAgent;
         }
@@ -1314,7 +1356,7 @@ export class TrajectClient {
         }
         const basePath = this.url.pathname.replace(/\/$/, "");
         const targetPath = `${basePath}${reqPath}`;
-        const initialUrl = new URL(targetPath, this.url.origin);
+        const initialUrl = new URL(this.url.origin + targetPath);
         const signal = extraOpts?.signal;
         const effTimeoutMs = extraOpts?.timeoutMs !== undefined ? Math.min(this.timeoutMs, extraOpts.timeoutMs) : this.timeoutMs;
         let outcomeAmbiguous = false;

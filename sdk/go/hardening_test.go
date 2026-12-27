@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -902,7 +903,7 @@ func TestEnqueuePreservesNonStringIDsAndIdField(t *testing.T) {
 	ptrSpan := "8877665544332211"
 	var nilTrace *string
 
-	// 4. Span with `id` only (must NOT synthesize a random `span_id`)
+	// 4. Span with `id` only copies the same non-blank string to `span_id`
 	idOnlyTrace := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 	spans := []map[string]any{
@@ -911,6 +912,9 @@ func TestEnqueuePreservesNonStringIDsAndIdField(t *testing.T) {
 		{"name": "pointer_set", "trace_id": &ptrTrace, "span_id": &ptrSpan},
 		{"name": "pointer_nil", "trace_id": nilTrace, "span_id": "   "},
 		{"name": "id_only", "trace_id": idOnlyTrace, "id": "custom-span-id-42"},
+		{"name": "numeric_ids", "trace_id": 123456, "span_id": 789012},
+		{"name": "numeric_id_only", "trace_id": idOnlyTrace, "id": 42},
+		{"name": "numeric_span_id_with_string_id", "trace_id": idOnlyTrace, "span_id": 77, "id": "fallback-id-99"},
 	}
 	for _, sp := range spans {
 		if !cli.EnqueueSpan(sp) {
@@ -941,11 +945,20 @@ func TestEnqueuePreservesNonStringIDsAndIdField(t *testing.T) {
 	if sid, ok := got[3]["span_id"].(string); !ok || len(sid) != 16 {
 		t.Fatalf("blank span_id should be populated with 16-hex span_id, got %#v", got[3]["span_id"])
 	}
-	if got[4]["trace_id"] != idOnlyTrace || got[4]["id"] != "custom-span-id-42" {
-		t.Fatalf("id_only span altered: %#v", got[4])
+	if got[4]["trace_id"] != idOnlyTrace || got[4]["id"] != "custom-span-id-42" || got[4]["span_id"] != "custom-span-id-42" {
+		t.Fatalf("id_only span must copy id to span_id: %#v", got[4])
 	}
-	if _, hasSpanID := got[4]["span_id"]; hasSpanID {
-		t.Fatalf("span with `id` must NOT have random `span_id` added: %#v", got[4])
+	if tid, ok := got[5]["trace_id"].(string); !ok || len(tid) != 32 {
+		t.Fatalf("numeric trace_id must be replaced with 32-hex string, got %#v", got[5]["trace_id"])
+	}
+	if sid, ok := got[5]["span_id"].(string); !ok || len(sid) != 16 {
+		t.Fatalf("numeric span_id must be replaced with 16-hex string, got %#v", got[5]["span_id"])
+	}
+	if sid, ok := got[6]["span_id"].(string); !ok || len(sid) != 16 {
+		t.Fatalf("numeric id must not prevent assigning 16-hex span_id, got %#v", got[6]["span_id"])
+	}
+	if got[7]["span_id"] != "fallback-id-99" {
+		t.Fatalf("numeric span_id with string id must copy id to span_id, got %#v", got[7])
 	}
 }
 
@@ -1598,5 +1611,31 @@ func TestGoSmallHardeningFixes(t *testing.T) {
 		if string(raw) != "PAR1_FALLBACK_PAR1" {
 			t.Fatalf("ExportParquet must return fetched bytes on write error, got %q", string(raw))
 		}
+
+		// Writing to /dev/stdout when stdout is a pipe writes directly without symlink resolution failure.
+		cmd := exec.Command(os.Args[0], "-test.run=^TestExportParquetStdoutPipeHelper$")
+		cmd.Env = append(os.Environ(), "TRAJECTDB_PARQUET_PIPE_HELPER_URL="+srv.URL)
+		pipedOut, pipeErr := cmd.Output()
+		if pipeErr != nil {
+			t.Fatalf("ExportParquet(/dev/stdout pipe) failed: %v", pipeErr)
+		}
+		if !strings.HasPrefix(string(pipedOut), "PAR1_FALLBACK_PAR1") {
+			t.Fatalf("ExportParquet(/dev/stdout pipe) stdout = %q, want prefix %q", string(pipedOut), "PAR1_FALLBACK_PAR1")
+		}
 	})
+}
+
+func TestExportParquetStdoutPipeHelper(t *testing.T) {
+	urlStr := os.Getenv("TRAJECTDB_PARQUET_PIPE_HELPER_URL")
+	if urlStr == "" {
+		return
+	}
+	cli, err := NewClient(ClientConfig{BaseURL: urlStr, DisableRetries: true})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer cli.Close()
+	if _, err := cli.ExportParquet(context.Background(), "SELECT 1", "/dev/stdout"); err != nil {
+		t.Fatalf("ExportParquet(/dev/stdout): %v", err)
+	}
 }

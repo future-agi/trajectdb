@@ -712,18 +712,19 @@ func buildRawSpansBatchPayload(items []json.RawMessage) []byte {
 	return buf.Bytes()
 }
 
-func isMissingNullOrBlank(m map[string]any, key string) bool {
+func decodedNonBlankString(m map[string]any, key string) (string, bool) {
 	if m == nil {
-		return true
+		return "", false
 	}
 	v, ok := m[key]
 	if !ok || v == nil {
-		return true
+		return "", false
 	}
-	if s, ok := v.(string); ok {
-		return strings.TrimSpace(s) == ""
+	s, ok := v.(string)
+	if !ok || strings.TrimSpace(s) == "" {
+		return "", false
 	}
-	return false
+	return s, true
 }
 
 func encodeSpanForQueue(span map[string]any) (json.RawMessage, error) {
@@ -738,16 +739,21 @@ func encodeSpanForQueue(span map[string]any) (json.RawMessage, error) {
 	if decoded == nil {
 		decoded = map[string]any{}
 	}
-	needsTraceID := isMissingNullOrBlank(decoded, "trace_id")
-	needsSpanID := isMissingNullOrBlank(decoded, "span_id") && isMissingNullOrBlank(decoded, "id")
-	if !needsTraceID && !needsSpanID {
+	_, hasTraceID := decodedNonBlankString(decoded, "trace_id")
+	_, hasSpanID := decodedNonBlankString(decoded, "span_id")
+	idText, hasID := decodedNonBlankString(decoded, "id")
+	if hasTraceID && hasSpanID {
 		return json.RawMessage(raw), nil
 	}
-	if needsTraceID {
+	if !hasTraceID {
 		decoded["trace_id"] = NewTraceID()
 	}
-	if needsSpanID {
-		decoded["span_id"] = NewSpanID()
+	if !hasSpanID {
+		if hasID {
+			decoded["span_id"] = idText
+		} else {
+			decoded["span_id"] = NewSpanID()
+		}
 	}
 	updated, err := json.Marshal(decoded)
 	if err != nil {
@@ -1941,6 +1947,9 @@ func (c *Client) QueryArrowIPC(ctx context.Context, sql string) ([]byte, error) 
 }
 
 func resolveParquetTargetPath(outPath string) (targetPath string, targetFi os.FileInfo, exists bool, isRegular bool, err error) {
+	if fi, statErr := os.Stat(outPath); statErr == nil && !fi.Mode().IsRegular() && !fi.IsDir() {
+		return outPath, fi, true, false, nil
+	}
 	if resolved, evalErr := filepath.EvalSymlinks(outPath); evalErr == nil {
 		fi, statErr := os.Stat(resolved)
 		if statErr != nil {

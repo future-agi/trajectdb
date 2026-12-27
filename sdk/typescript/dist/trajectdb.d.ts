@@ -457,11 +457,12 @@ export declare class TrajectClient {
     private readonly maxRetries;
     private readonly backoffBaseMs;
     private readonly backoffMaxMs;
-    private readonly tlsOptions;
+    private readonly tlsConfig;
     private httpAgent?;
     private httpsAgent?;
     readonly batchProcessor?: BatchSpanProcessor;
     constructor(opts?: TrajectClientOptions);
+    private buildHttpsAgent;
     private getAgentForProtocol;
     get failedSpans(): number;
     get droppedSpans(): number;
