@@ -113581,4 +113581,1119 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn multiraft_view_live_second_part_levels_1_2_3_restart_and_double_apply() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, load_apply_level_state, APPLY_LEVEL_STATE_FILE,
+            LEVEL_VIEW_FEED_JOINED_PARTS,
+        };
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let start_body = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}]"#;
+        let end_body = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}]"#;
+
+        let make_http_post = |path: &str, body: &str| -> MultiRaftCmd {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(admin.clone()),
+            }
+        };
+
+        let open_replica = |node_dir: &Path,
+                            node_id: u64,
+                            level: u32,
+                            write_state_before: bool|
+         -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let persist_dir = node_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            let state_path = persist_dir.join(APPLY_LEVEL_STATE_FILE);
+            if write_state_before {
+                fs::write(&state_path, encode_apply_level_state(level))?;
+            }
+            let mut cfg = DbConfig::new(node_dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            let db = Arc::new(TrajectDb::open(cfg)?);
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                HashMap::new(),
+                node_dir,
+                Arc::clone(&db),
+            );
+            rcfg.apply_level_max_override = Some(level);
+            rcfg.preserve_downgrade = level < LEVEL_VIEW_FEED_JOINED_PARTS;
+            let grp = ShardRaftGroup::open(rcfg)?;
+            assert_eq!(
+                load_apply_level_state(&state_path)?,
+                Some(level),
+                "apply_level.state must stay {level} after open"
+            );
+            assert_eq!(grp.apply_level(), level);
+            Ok((db, grp))
+        };
+
+        type ViewRows = Vec<(String, i64, i64)>;
+        let read_views = |db: &TrajectDb| -> Result<(ViewRows, ViewRows)> {
+            let r_rows: Vec<(String, i64, i64)> = db
+                .query("SELECT model, count, sum_input_tokens FROM rollup('r') ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap(),
+                        r[2].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            let m_rows: Vec<(String, i64, i64)> = db
+                .query("SELECT model, countMerge(c), sumMerge(t) FROM m_t GROUP BY model ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap(),
+                        r[2].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            Ok((r_rows, m_rows))
+        };
+
+        // 1. Levels 1, 2, 3 baseline two-replica check.
+        for (level, expected_model, expected_tokens) in [
+            (1u32, "gpt-4o", 100i64),
+            (2u32, "", 0i64),
+            (3u32, "gpt-4o", 100i64),
+        ] {
+            let dir = temp_dir(&format!("mr_two_part_l{level}"));
+            let (db_a, grp_a) = open_replica(&dir.join("a"), 1, level, true)?;
+            let (db_b, grp_b) = open_replica(&dir.join("b"), 2, level, true)?;
+
+            for (idx, cmd) in (1u64..).zip([
+                make_http_post(
+                    "/api/v1/query",
+                    r#"{"sql":"CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)"}"#,
+                ),
+                make_http_post(
+                    "/api/v1/query",
+                    r#"{"sql":"CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model"}"#,
+                ),
+                make_http_post("/api/v1/spans", start_body),
+                make_http_post("/api/v1/spans", end_body),
+            ]) {
+                let entry = RaftLogEntry {
+                    index: idx,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                };
+                assert!(grp_a.apply_single_entry(&entry, true)?.apply_error.is_none());
+                assert!(grp_b.apply_single_entry(&entry, false)?.apply_error.is_none());
+            }
+            db_a.wait_for_rollup_backfill("", "r");
+            db_b.wait_for_rollup_backfill("", "r");
+
+            let expected = vec![(expected_model.to_string(), 1, expected_tokens)];
+            assert_eq!(read_views(&db_a)?, (expected.clone(), expected.clone()), "L{level} replica_a");
+            assert_eq!(read_views(&db_b)?, (expected.clone(), expected), "L{level} replica_b");
+
+            drop((grp_a, grp_b, db_a, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Level 3: one replica restarts between parts, and also applies both parts twice.
+        {
+            let level = LEVEL_VIEW_FEED_JOINED_PARTS;
+            let dir = temp_dir("mr_two_part_l3_restart_double");
+            let (db_a, grp_a) = open_replica(&dir.join("a"), 1, level, true)?;
+            let (db_b, grp_b) = open_replica(&dir.join("b"), 2, level, true)?;
+
+            let mut idx = 1u64;
+            for cmd in [
+                make_http_post(
+                    "/api/v1/query",
+                    r#"{"sql":"CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)"}"#,
+                ),
+                make_http_post(
+                    "/api/v1/query",
+                    r#"{"sql":"CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model"}"#,
+                ),
+            ] {
+                let entry = RaftLogEntry {
+                    index: idx,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                };
+                idx += 1;
+                assert!(grp_a.apply_single_entry(&entry, true)?.apply_error.is_none());
+                assert!(grp_b.apply_single_entry(&entry, false)?.apply_error.is_none());
+            }
+            db_a.wait_for_rollup_backfill("", "r");
+            db_b.wait_for_rollup_backfill("", "r");
+
+            let e_start = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post("/api/v1/spans", start_body).to_log_bytes(level),
+            };
+            idx += 1;
+            assert!(grp_a.apply_single_entry(&e_start, true)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e_start, false)?.apply_error.is_none());
+
+            // Restart replica B between start and end (checking apply_level.state after reopen).
+            drop((grp_b, db_b));
+            let (db_b, grp_b) = open_replica(&dir.join("b"), 2, level, false)?;
+
+            let e_end = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post("/api/v1/spans", end_body).to_log_bytes(level),
+            };
+            idx += 1;
+            assert!(grp_a.apply_single_entry(&e_end, true)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e_end, false)?.apply_error.is_none());
+
+            let expected = vec![("gpt-4o".to_string(), 1, 100)];
+            assert_eq!(read_views(&db_a)?, (expected.clone(), expected.clone()), "after restart replica_a");
+            assert_eq!(read_views(&db_b)?, (expected.clone(), expected.clone()), "after restart replica_b");
+
+            // Apply start and end a second time on replica B (fresh log indices, simulating replay/retry).
+            let e_start2 = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post("/api/v1/spans", start_body).to_log_bytes(level),
+            };
+            idx += 1;
+            let e_end2 = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post("/api/v1/spans", end_body).to_log_bytes(level),
+            };
+            assert!(grp_b.apply_single_entry(&e_start2, false)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e_end2, false)?.apply_error.is_none());
+            assert_eq!(read_views(&db_b)?, (expected.clone(), expected), "after double apply replica_b");
+
+            drop((grp_a, grp_b, db_a, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multiraft_view_live_second_part_level3_parity_across_versions_compaction_and_vacuum()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, load_apply_level_state, APPLY_LEVEL_STATE_FILE,
+            LEVEL_VIEW_FEED_JOINED_PARTS,
+        };
+
+        let level = LEVEL_VIEW_FEED_JOINED_PARTS;
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let make_http_post = |path: &str, body: &str| -> MultiRaftCmd {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(admin.clone()),
+            }
+        };
+        let open_replica = |node_dir: &Path,
+                            node_id: u64,
+                            write_state_before: bool|
+         -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let persist_dir = node_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            let state_path = persist_dir.join(APPLY_LEVEL_STATE_FILE);
+            if write_state_before {
+                fs::write(&state_path, encode_apply_level_state(level))?;
+            }
+            let mut cfg = DbConfig::new(node_dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            let db = Arc::new(TrajectDb::open(cfg)?);
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                HashMap::new(),
+                node_dir,
+                Arc::clone(&db),
+            );
+            rcfg.apply_level_max_override = Some(level);
+            let grp = ShardRaftGroup::open(rcfg)?;
+            assert_eq!(load_apply_level_state(&state_path)?, Some(level));
+            assert_eq!(grp.apply_level(), level);
+            Ok((db, grp))
+        };
+        type ViewRows = Vec<(String, i64, i64)>;
+        let read_views = |db: &TrajectDb| -> Result<(ViewRows, ViewRows)> {
+            let r_rows: Vec<(String, i64, i64)> = db
+                .query("SELECT model, count, sum_input_tokens FROM rollup('r') ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap(),
+                        r[2].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            let m_rows: Vec<(String, i64, i64)> = db
+                .query("SELECT model, countMerge(c), sumMerge(t) FROM m_t GROUP BY model ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap(),
+                        r[2].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            Ok((r_rows, m_rows))
+        };
+        let init_views = |ga: &ShardRaftGroup, gb: &ShardRaftGroup, idx: &mut u64| -> Result<()> {
+            for sql in [
+                r#"{"sql":"CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)"}"#,
+                r#"{"sql":"CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model"}"#,
+            ] {
+                let entry = RaftLogEntry {
+                    index: *idx,
+                    term: 1,
+                    command: make_http_post("/api/v1/query", sql).to_log_bytes(level),
+                };
+                *idx += 1;
+                assert!(ga.apply_single_entry(&entry, true)?.apply_error.is_none());
+                assert!(gb.apply_single_entry(&entry, false)?.apply_error.is_none());
+            }
+            Ok(())
+        };
+
+        // (a) Versions 1, 2, restart of one replica, version 3 -> both replicas stay equal (no cross-version join).
+        {
+            let dir = temp_dir("mr_two_part_l3_ver123_restart");
+            let (db_a, grp_a) = open_replica(&dir.join("a"), 1, true)?;
+            let (db_b, grp_b) = open_replica(&dir.join("b"), 2, true)?;
+            let mut idx = 1u64;
+            init_views(&grp_a, &grp_b, &mut idx)?;
+            db_a.wait_for_rollup_backfill("", "r");
+            db_b.wait_for_rollup_backfill("", "r");
+
+            let v1 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000,"_version":1}]"#;
+            let v2 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"output":"mid","_version":2}]"#;
+            let v3 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"status":"OK","_version":3}]"#;
+
+            for body in [v1, v2] {
+                let entry = RaftLogEntry {
+                    index: idx,
+                    term: 1,
+                    command: make_http_post("/api/v1/spans", body).to_log_bytes(level),
+                };
+                idx += 1;
+                assert!(grp_a.apply_single_entry(&entry, true)?.apply_error.is_none());
+                assert!(grp_b.apply_single_entry(&entry, false)?.apply_error.is_none());
+            }
+            drop((grp_b, db_b));
+            let (db_b, grp_b) = open_replica(&dir.join("b"), 2, false)?;
+
+            let e3 = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post("/api/v1/spans", v3).to_log_bytes(level),
+            };
+            assert!(grp_a.apply_single_entry(&e3, true)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e3, false)?.apply_error.is_none());
+
+            let va = read_views(&db_a)?;
+            let vb = read_views(&db_b)?;
+            assert_eq!(va, vb, "v1/v2/restart/v3 must stay identical across replicas");
+            assert_eq!(va.0, vec![("".to_string(), 1, 0)], "different versions must NOT join");
+
+            drop((grp_a, grp_b, db_a, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // (b) Versions 1, 3, compaction of one replica, version 2 -> both replicas stay equal.
+        {
+            let dir = temp_dir("mr_two_part_l3_ver13_compact_2");
+            let (db_a, grp_a) = open_replica(&dir.join("a"), 1, true)?;
+            let (db_b, grp_b) = open_replica(&dir.join("b"), 2, true)?;
+            let mut idx = 1u64;
+            init_views(&grp_a, &grp_b, &mut idx)?;
+            db_a.wait_for_rollup_backfill("", "r");
+            db_b.wait_for_rollup_backfill("", "r");
+
+            let v1 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000,"_version":1}]"#;
+            let v3 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"status":"OK","_version":3}]"#;
+            let v2 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","model":"claude","input_tokens":50,"start_ns":1760000000000000000,"_version":2}]"#;
+
+            for body in [v1, v3] {
+                let entry = RaftLogEntry {
+                    index: idx,
+                    term: 1,
+                    command: make_http_post("/api/v1/spans", body).to_log_bytes(level),
+                };
+                idx += 1;
+                assert!(grp_a.apply_single_entry(&entry, true)?.apply_error.is_none());
+                assert!(grp_b.apply_single_entry(&entry, false)?.apply_error.is_none());
+                db_b.flush()?;
+            }
+            // Compact ONLY replica B before late v2 arrives.
+            db_b.compact()?;
+
+            let e2 = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post("/api/v1/spans", v2).to_log_bytes(level),
+            };
+            assert!(grp_a.apply_single_entry(&e2, true)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e2, false)?.apply_error.is_none());
+
+            assert_eq!(
+                read_views(&db_a)?,
+                read_views(&db_b)?,
+                "v1/v3/compaction/v2 must stay identical across replicas"
+            );
+
+            drop((grp_a, grp_b, db_a, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // (c) Unversioned parts with VACUUM on one replica only (two parts setting same field,
+        //     then VACUUM on replica B, then third part -> both replicas join identically!).
+        {
+            let dir = temp_dir("mr_two_part_l3_v0_vacuum");
+            let (db_a, grp_a) = open_replica(&dir.join("a"), 1, true)?;
+            let (db_b, grp_b) = open_replica(&dir.join("b"), 2, true)?;
+            let mut idx = 1u64;
+            init_views(&grp_a, &grp_b, &mut idx)?;
+            db_a.wait_for_rollup_backfill("", "r");
+            db_b.wait_for_rollup_backfill("", "r");
+
+            // Pad trace in segment 1 so deleting it gives VACUUM work to rewrite segment 1 with a
+            // higher segment_id than segment 2 (exercising write-order ranking on replica B!).
+            let p1 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"old-model","input_tokens":10,"start_ns":1760000000000000000},{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","span_id":"0000000000000001","name":"pad","model":"pad","input_tokens":1,"start_ns":1760000000000000001}]"#;
+            let p2 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}]"#;
+            let p3 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}]"#;
+
+            let e1 = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post("/api/v1/spans", p1).to_log_bytes(level),
+            };
+            idx += 1;
+            assert!(grp_a.apply_single_entry(&e1, true)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e1, false)?.apply_error.is_none());
+            db_a.flush()?;
+            db_b.flush()?;
+
+            let e2 = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post("/api/v1/spans", p2).to_log_bytes(level),
+            };
+            idx += 1;
+            assert!(grp_a.apply_single_entry(&e2, true)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e2, false)?.apply_error.is_none());
+            db_a.flush()?;
+            db_b.flush()?;
+
+            let e_del = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post(
+                    "/api/v1/query",
+                    r#"{"sql":"DELETE FROM spans WHERE trace_id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"}"#,
+                )
+                .to_log_bytes(level),
+            };
+            idx += 1;
+            assert!(grp_a.apply_single_entry(&e_del, true)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e_del, false)?.apply_error.is_none());
+
+            // Run VACUUM on replica B only (rewrites segment 1 with a newer segment_id while
+            // keeping older write-order key at apply level 3).
+            db_b.query("VACUUM")?;
+
+            let e3 = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: make_http_post("/api/v1/spans", p3).to_log_bytes(level),
+            };
+            assert!(grp_a.apply_single_entry(&e3, true)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e3, false)?.apply_error.is_none());
+
+            let expected = vec![("gpt-4o".to_string(), 1, 100)];
+            assert_eq!(read_views(&db_a)?, (expected.clone(), expected.clone()), "replica_a after p3");
+            assert_eq!(read_views(&db_b)?, (expected.clone(), expected), "replica_b after VACUUM + p3");
+
+            drop((grp_a, grp_b, db_a, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multiraft_level3_append_cost_parity_two_parts_across_auto_cost_estimation() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, load_apply_level_state, APPLY_LEVEL_STATE_FILE,
+            LEVEL_VIEW_FEED_JOINED_PARTS,
+        };
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        let level = LEVEL_VIEW_FEED_JOINED_PARTS;
+        let dir = temp_dir("mr_l3_two_part_cost_parity");
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        type ReplicaHandle = (Arc<TrajectDb>, Arc<ShardRaftGroup>);
+        let open_pair = |case: &str| -> Result<(ReplicaHandle, ReplicaHandle)> {
+            let open_one = |tag: &str, auto_cost: bool| -> Result<ReplicaHandle> {
+                let base = dir.join(format!("{case}_{tag}"));
+                let persist_dir = base.join("multi_raft").join("shard_0");
+                fs::create_dir_all(&persist_dir)?;
+                let state_path = persist_dir.join(APPLY_LEVEL_STATE_FILE);
+                fs::write(&state_path, encode_apply_level_state(level))?;
+                let mut cfg = DbConfig::new(&base);
+                cfg.auto_cost_estimation = auto_cost;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(cfg)?);
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    &base,
+                    Arc::clone(&db),
+                );
+                rcfg.apply_level_max_override = Some(level);
+                let grp = ShardRaftGroup::open(rcfg)?;
+                assert_eq!(load_apply_level_state(&state_path)?, Some(level));
+                assert_eq!(grp.apply_level(), level);
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_app_cost ENGINE = AggregatingMergeTree() ORDER BY model \
+                     AS SELECT model, countState() AS cnt, minState(cost_usd) AS min_c, \
+                     sumState(cost_usd) AS sum_c FROM spans GROUP BY model",
+                )?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_app_cost_flt ENGINE = AggregatingMergeTree() ORDER BY model \
+                     AS SELECT model, countState() AS cnt, sumState(cost_usd) AS sum_c \
+                     FROM spans WHERE cost_usd > 0.0001 GROUP BY model",
+                )?;
+                db.query(
+                    "CREATE MATERIALIZED VIEW mv_app_no_cost ENGINE = AggregatingMergeTree() ORDER BY model \
+                     AS SELECT model, countState() AS cnt, uniqState(user_id) AS u FROM spans GROUP BY model",
+                )?;
+                db.create_rollup_view(RollupViewDef {
+                    name: "rv_app_hll".into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                        RollupMetricSpec::uniq_hll("user_id"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })?;
+                Ok((db, grp))
+            };
+            Ok((open_one("auto_on", true)?, open_one("auto_off", false)?))
+        };
+
+        let post_raw = |grp_on: &ShardRaftGroup,
+                        grp_off: &ShardRaftGroup,
+                        idx: u64,
+                        body: &str|
+         -> Result<()> {
+            let entry = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/spans".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                }
+                .to_log_bytes(level),
+            };
+            assert!(grp_on.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(grp_off.apply_single_entry(&entry, false)?.apply_error.is_none());
+            Ok(())
+        };
+
+        // (a) Part 1 (no cost_usd field -> auto-estimated on auto_on, 0 on auto_off) + Part 2 (end, no cost_usd).
+        let est_price = {
+            let ((db_on, grp_on), (db_off, grp_off)) = open_pair("omit_two_parts")?;
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let p1 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"app_op","model":"gpt-4o","user_id":"u1","input_tokens":1000,"start_ns":1770000000000000000}}]"#,
+                tid.to_hex(),
+                sid.to_hex()
+            );
+            let p2 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","start_ns":1770000000000000000,"end_ns":1770000002000000000,"output_tokens":500,"status":"OK"}}]"#,
+                tid.to_hex(),
+                sid.to_hex()
+            );
+            post_raw(&grp_on, &grp_off, 1, &p1)?;
+            let est = db_on.query("SELECT SUM(cost_usd) FROM spans")?.rows[0][0]
+                .as_f64()
+                .unwrap();
+            assert!(est > 0.0);
+            post_raw(&grp_on, &grp_off, 2, &p2)?;
+
+            assert_eq!(
+                db_on.mv_catalog().mv_has_retraction("mv_app_cost"),
+                db_off.mv_catalog().mv_has_retraction("mv_app_cost"),
+                "mv_app_cost retraction parity"
+            );
+            assert_eq!(
+                db_on.mv_catalog().mv_has_retraction("mv_app_cost_flt"),
+                db_off.mv_catalog().mv_has_retraction("mv_app_cost_flt"),
+                "mv_app_cost_flt retraction parity"
+            );
+            assert!(!db_on.mv_catalog().mv_has_retraction("mv_app_no_cost"));
+            assert!(!db_off.mv_catalog().mv_has_retraction("mv_app_no_cost"));
+            assert_eq!(
+                db_on.query_rollup_view("rv_app_hll", "", None, None).is_ok(),
+                db_off.query_rollup_view("rv_app_hll", "", None, None).is_ok(),
+                "rv_app_hll readability parity"
+            );
+            for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                let no_cost = db.query("SELECT model, countMerge(cnt) FROM mv_app_no_cost GROUP BY model")?;
+                assert_eq!(no_cost.rows.len(), 1, "{label}: {:?}", no_cost.rows);
+                assert_eq!(no_cost.rows[0][0].as_str(), Some("gpt-4o"), "{label}");
+                assert_eq!(no_cost.rows[0][1].as_i64(), Some(1), "{label}");
+                let sql_sum = db.query("SELECT SUM(cost_usd) FROM spans")?.rows[0][0]
+                    .as_f64()
+                    .unwrap();
+                let mv_sum = db.query("SELECT sumMerge(sum_c) FROM mv_app_cost")?.rows[0][0]
+                    .as_f64()
+                    .unwrap();
+                assert!((mv_sum - sql_sum).abs() < 1e-12, "{label}: mv={mv_sum} sql={sql_sum}");
+            }
+            drop((grp_on, grp_off, db_on, db_off));
+            est
+        };
+
+        // (b) Part 1 explicit cost_usd 25.0 + Part 2 (end, no cost_usd): both inherit 25.0 cleanly.
+        {
+            let ((db_on, grp_on), (db_off, grp_off)) = open_pair("exp25_two_parts")?;
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let p1 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"app_op","model":"gpt-4o","user_id":"u1","input_tokens":1000,"cost_usd":25.0,"start_ns":1770000000000000000}}]"#,
+                tid.to_hex(),
+                sid.to_hex()
+            );
+            let p2 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","start_ns":1770000000000000000,"end_ns":1770000002000000000,"output_tokens":500,"status":"OK"}}]"#,
+                tid.to_hex(),
+                sid.to_hex()
+            );
+            post_raw(&grp_on, &grp_off, 1, &p1)?;
+            post_raw(&grp_on, &grp_off, 2, &p2)?;
+            for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                assert!(!db.mv_catalog().mv_has_retraction("mv_app_cost"), "{label}");
+                assert!(!db.mv_catalog().mv_has_retraction("mv_app_no_cost"), "{label}");
+                let hll = db.query_rollup_view("rv_app_hll", "", None, None)?;
+                assert_eq!(hll.rows.len(), 1, "{label}");
+                let mv_sum = db.query("SELECT sumMerge(sum_c) FROM mv_app_cost")?.rows[0][0]
+                    .as_f64()
+                    .unwrap();
+                assert!((mv_sum - 25.0).abs() < 1e-12, "{label}: {mv_sum}");
+            }
+            drop((grp_on, grp_off, db_on, db_off));
+        }
+
+        // (c) Part 1 explicit cost_usd 0.0 (BIT_COST_USD set, auto-estimated on auto_on) +
+        //     Part 2 (end, no cost_usd -> inherits Part 1's cost & provenance) +
+        //     Part 3 (explicit cost_usd == est_price) -> full parity across both replicas!
+        {
+            let ((db_on, grp_on), (db_off, grp_off)) = open_pair("zero_bit_two_parts_then_est")?;
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let p1 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"app_op","model":"gpt-4o","user_id":"u1","input_tokens":1000,"cost_usd":0.0,"start_ns":1770000000000000000}}]"#,
+                tid.to_hex(),
+                sid.to_hex()
+            );
+            let p2 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","start_ns":1770000000000000000,"end_ns":1770000002000000000,"output_tokens":500,"status":"OK"}}]"#,
+                tid.to_hex(),
+                sid.to_hex()
+            );
+            let p3 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","cost_usd":{},"start_ns":1770000000000000000}}]"#,
+                tid.to_hex(),
+                sid.to_hex(),
+                est_price
+            );
+            post_raw(&grp_on, &grp_off, 1, &p1)?;
+            post_raw(&grp_on, &grp_off, 2, &p2)?;
+            post_raw(&grp_on, &grp_off, 3, &p3)?;
+
+            assert_eq!(
+                db_on.mv_catalog().mv_has_retraction("mv_app_cost"),
+                db_off.mv_catalog().mv_has_retraction("mv_app_cost"),
+                "part3 mv_app_cost retraction parity"
+            );
+            assert_eq!(
+                db_on.mv_catalog().mv_has_retraction("mv_app_cost_flt"),
+                db_off.mv_catalog().mv_has_retraction("mv_app_cost_flt"),
+                "part3 mv_app_cost_flt retraction parity"
+            );
+            assert_eq!(
+                db_on.query_rollup_view("rv_app_hll", "", None, None).is_ok(),
+                db_off.query_rollup_view("rv_app_hll", "", None, None).is_ok(),
+                "part3 rv_app_hll readability parity"
+            );
+            for (label, db) in [("auto_on", &db_on), ("auto_off", &db_off)] {
+                let sql_sum = db.query("SELECT SUM(cost_usd) FROM spans")?.rows[0][0]
+                    .as_f64()
+                    .unwrap();
+                let mv_sum = db.query("SELECT sumMerge(sum_c) FROM mv_app_cost")?.rows[0][0]
+                    .as_f64()
+                    .unwrap();
+                assert!((sql_sum - est_price).abs() < 1e-12, "{label}: sql={sql_sum}");
+                assert!((mv_sum - est_price).abs() < 1e-12, "{label}: mv={mv_sum}");
+            }
+            drop((grp_on, grp_off, db_on, db_off));
+        }
+
+        // (d) Same-batch two parts `[p1 (omitted cost), p2 (omitted cost)]`: exact parity!
+        {
+            let ((db_on, grp_on), (db_off, grp_off)) = open_pair("same_batch_two_parts")?;
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let both = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"app_op","model":"gpt-4o","user_id":"u1","input_tokens":1000,"start_ns":1770000000000000000}},{{"trace_id":"{}","span_id":"{}","start_ns":1770000000000000000,"end_ns":1770000002000000000,"output_tokens":500,"status":"OK"}}]"#,
+                tid.to_hex(),
+                sid.to_hex(),
+                tid.to_hex(),
+                sid.to_hex()
+            );
+            post_raw(&grp_on, &grp_off, 1, &both)?;
+            assert_eq!(
+                db_on.mv_catalog().mv_has_retraction("mv_app_cost"),
+                db_off.mv_catalog().mv_has_retraction("mv_app_cost"),
+                "same-batch mv_app_cost retraction parity"
+            );
+            assert_eq!(
+                db_on.mv_catalog().mv_has_retraction("mv_app_cost_flt"),
+                db_off.mv_catalog().mv_has_retraction("mv_app_cost_flt"),
+                "same-batch mv_app_cost_flt retraction parity"
+            );
+            assert_eq!(
+                db_on.query_rollup_view("rv_app_hll", "", None, None).is_ok(),
+                db_off.query_rollup_view("rv_app_hll", "", None, None).is_ok(),
+                "same-batch rv_app_hll readability parity"
+            );
+            drop((grp_on, grp_off, db_on, db_off));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn multiraft_view_full_reads_v0_join_parity_levels_1_2_3() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, load_apply_level_state, APPLY_LEVEL_STATE_FILE,
+            LEVEL_VIEW_FEED_JOINED_PARTS,
+        };
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let make_http_post = |path: &str, body: &str| -> MultiRaftCmd {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(admin.clone()),
+            }
+        };
+
+        let open_replica = |node_dir: &Path,
+                            node_id: u64,
+                            level: u32,
+                            write_state_before: bool|
+         -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let persist_dir = node_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            let state_path = persist_dir.join(APPLY_LEVEL_STATE_FILE);
+            if write_state_before {
+                fs::write(&state_path, encode_apply_level_state(level))?;
+            }
+            let mut cfg = DbConfig::new(node_dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            let db = Arc::new(TrajectDb::open(cfg)?);
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                HashMap::new(),
+                node_dir,
+                Arc::clone(&db),
+            );
+            rcfg.apply_level_max_override = Some(level);
+            rcfg.preserve_downgrade = level < LEVEL_VIEW_FEED_JOINED_PARTS;
+            rcfg.snapshot_threshold = 0;
+            let grp = ShardRaftGroup::open(rcfg)?;
+            assert_eq!(load_apply_level_state(&state_path)?, Some(level));
+            assert_eq!(grp.apply_level(), level);
+            Ok((db, grp))
+        };
+
+        let query_rollup = |db: &TrajectDb, name: &str| -> Result<Vec<(String, i64, i64)>> {
+            Ok(db
+                .query(&format!(
+                    "SELECT model, count, sum_input_tokens FROM rollup('{name}') ORDER BY model"
+                ))?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap(),
+                        r[2].as_i64().unwrap(),
+                    )
+                })
+                .collect())
+        };
+        let query_mv = |db: &TrajectDb, target: &str| -> Result<Vec<(String, i64, i64)>> {
+            Ok(db
+                .query(&format!(
+                    "SELECT model, countMerge(c), sumMerge(t) FROM {target} GROUP BY model ORDER BY model"
+                ))?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap(),
+                        r[2].as_i64().unwrap(),
+                    )
+                })
+                .collect())
+        };
+
+        let tid_main = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let tid_purge = "11111111111111111111111111111111";
+        let tid_snap_drop = "22222222222222222222222222222222";
+
+        let start_body = format!(
+            r#"[{{"trace_id":"{tid_main}","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}}]"#
+        );
+        let end_body = format!(
+            r#"[{{"trace_id":"{tid_main}","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}}]"#
+        );
+        let other_traces_body = format!(
+            r#"[{{"trace_id":"{tid_purge}","span_id":"0000000000000001","name":"p","model":"other-purge","input_tokens":7,"start_ns":1760000000000000010,"end_ns":1760000000000000020,"status":"OK"}},{{"trace_id":"{tid_snap_drop}","span_id":"0000000000000002","name":"s","model":"other-snap","input_tokens":9,"start_ns":1760000000000000030,"end_ns":1760000000000000040,"status":"OK"}}]"#
+        );
+
+        for level in [1u32, 2u32, 3u32] {
+            let dir = temp_dir(&format!("mr_full_reads_v0_l{level}"));
+            let node_dir_a = dir.join("a");
+            let node_dir_b = dir.join("b");
+
+            let (db_a, grp_a) = open_replica(&node_dir_a, 1, level, true)?;
+            let (db_b, grp_b) = open_replica(&node_dir_b, 2, level, true)?;
+
+            let idx = std::cell::Cell::new(1u64);
+            let apply_both = |ga: &ShardRaftGroup, gb: &ShardRaftGroup, cmd: MultiRaftCmd| -> Result<()> {
+                let cur = idx.get();
+                idx.set(cur + 1);
+                let entry = RaftLogEntry {
+                    index: cur,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                };
+                assert!(ga.apply_single_entry(&entry, true)?.apply_error.is_none());
+                assert!(gb.apply_single_entry(&entry, false)?.apply_error.is_none());
+                Ok(())
+            };
+
+            apply_both(
+                &grp_a,
+                &grp_b,
+                make_http_post(
+                    "/api/v1/query",
+                    r#"{"sql":"CREATE ROLLUP VIEW r_init BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)"}"#,
+                ),
+            )?;
+            apply_both(
+                &grp_a,
+                &grp_b,
+                make_http_post(
+                    "/api/v1/query",
+                    r#"{"sql":"CREATE MATERIALIZED VIEW m_init TO m_init_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model"}"#,
+                ),
+            )?;
+            db_a.wait_for_rollup_backfill("", "r_init");
+            db_b.wait_for_rollup_backfill("", "r_init");
+
+            // Ingest two parts + two other traces, then flush both servers.
+            apply_both(&grp_a, &grp_b, make_http_post("/api/v1/spans", &start_body))?;
+            apply_both(&grp_a, &grp_b, make_http_post("/api/v1/spans", &end_body))?;
+            apply_both(&grp_a, &grp_b, make_http_post("/api/v1/spans", &other_traces_body))?;
+            db_a.flush()?;
+            db_b.flush()?;
+
+            let expected_main = if level >= LEVEL_VIEW_FEED_JOINED_PARTS {
+                ("gpt-4o".to_string(), 1i64, 100i64)
+            } else {
+                (String::new(), 1i64, 0i64)
+            };
+            let mut expected_with_snap_other = vec![
+                expected_main.clone(),
+                ("other-snap".to_string(), 1, 9),
+            ];
+            expected_with_snap_other.sort();
+
+            // (1) PURGE TRACE of another trace -> triggers try_finish_span_view_rebuild on both.
+            apply_both(
+                &grp_a,
+                &grp_b,
+                make_http_post(
+                    "/api/v1/query",
+                    &format!(r#"{{"sql":"PURGE TRACE '{tid_purge}'"}}"#),
+                ),
+            )?;
+            for (tag, db) in [("a", &db_a), ("b", &db_b)] {
+                assert_eq!(
+                    query_rollup(db, "r_init")?,
+                    expected_with_snap_other,
+                    "L{level} {tag} rollup after PURGE TRACE"
+                );
+                assert_eq!(
+                    query_mv(db, "m_init_t")?,
+                    expected_with_snap_other,
+                    "L{level} {tag} mv after PURGE TRACE"
+                );
+            }
+
+            // (2) Rebuild at start (open) on ONE server only (replica A).
+            drop((grp_a, db_a));
+            fs::write(node_dir_a.join("span_views.pending"), b"1")?;
+            let (db_a, grp_a) = open_replica(&node_dir_a, 1, level, false)?;
+            assert_eq!(
+                query_rollup(&db_a, "r_init")?,
+                expected_with_snap_other,
+                "L{level} replica_a rollup after open-time rebuild"
+            );
+            assert_eq!(
+                query_mv(&db_a, "m_init_t")?,
+                expected_with_snap_other,
+                "L{level} replica_a mv after open-time rebuild"
+            );
+            assert_eq!(query_rollup(&db_a, "r_init")?, query_rollup(&db_b, "r_init")?);
+            assert_eq!(query_mv(&db_a, "m_init_t")?, query_mv(&db_b, "m_init_t")?);
+
+            // (3) Installed snapshot copy on replica B that drops another trace (`tid_snap_drop`).
+            let main_tid = TraceId::from_hex(tid_main)?;
+            let snap_drop_tid = TraceId::from_hex(tid_snap_drop)?;
+            {
+                let mut rt_a = grp_a.runtime.lock().unwrap();
+                rt_a.owned_traces.insert(main_tid);
+                rt_a.owned_traces.insert(snap_drop_tid);
+            }
+            {
+                let mut rt_b = grp_b.runtime.lock().unwrap();
+                rt_b.owned_traces.insert(main_tid);
+                rt_b.owned_traces.insert(snap_drop_tid);
+            }
+            let drop_idx = idx.get();
+            idx.set(drop_idx + 1);
+            let e_drop = RaftLogEntry {
+                index: drop_idx,
+                term: 1,
+                command: make_http_post(
+                    "/api/v1/query",
+                    &format!(r#"{{"sql":"PURGE TRACE '{tid_snap_drop}'"}}"#),
+                )
+                .to_log_bytes(level),
+            };
+            assert!(grp_a.apply_single_entry(&e_drop, true)?.apply_error.is_none());
+            {
+                let mut rt_a = grp_a.runtime.lock().unwrap();
+                rt_a.owned_traces.remove(&snap_drop_tid);
+            }
+            // Advance replica A's Raft log metadata so force_compact_snapshot includes e_drop.
+            {
+                let mut rt = grp_a.runtime.lock().unwrap();
+                rt.node.current_term = rt.node.current_term.max(1);
+                let next_log_idx = rt.node.log.last().map_or(1, |e| e.index + 1);
+                for li in next_log_idx..=e_drop.index {
+                    rt.node.log.push(RaftLogEntry {
+                        index: li,
+                        term: 1,
+                        command: Vec::new(),
+                    });
+                }
+                rt.node.commit_index = rt.node.commit_index.max(e_drop.index);
+                rt.node.last_applied = rt.node.last_applied.max(e_drop.index);
+                rt.persisted_applied_index = rt.persisted_applied_index.max(e_drop.index);
+            }
+            let snap_idx = grp_a.force_compact_snapshot()?;
+            assert!(snap_idx >= e_drop.index);
+            let (manifest, snap_term) = {
+                let rt = grp_a.runtime.lock().unwrap();
+                (
+                    SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                        .expect("stream snapshot manifest"),
+                    rt.node.snapshot_term,
+                )
+            };
+            let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+            for seq in 0..manifest.chunk_count {
+                let disk = fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin")))?;
+                let bytes = decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)?;
+                let req = InstallSnapshotReq {
+                    term: snap_term.max(1),
+                    leader_id: 1,
+                    last_included_index: manifest.applied_index,
+                    last_included_term: snap_term,
+                    data: bytes,
+                };
+                assert!(
+                    grp_b
+                        .handle_install_snapshot_chunk(
+                            &req,
+                            seq,
+                            manifest.chunk_count,
+                            seq + 1 == manifest.chunk_count,
+                        )?
+                        .success,
+                    "L{level} snapshot chunk {seq} must install cleanly"
+                );
+            }
+            let expected_only_main = vec![expected_main.clone()];
+            for (tag, db) in [("a", &db_a), ("b", &db_b)] {
+                assert_eq!(
+                    query_rollup(db, "r_init")?,
+                    expected_only_main,
+                    "L{level} {tag} rollup after snapshot drop of other trace"
+                );
+                assert_eq!(
+                    query_mv(db, "m_init_t")?,
+                    expected_only_main,
+                    "L{level} {tag} mv after snapshot drop of other trace"
+                );
+            }
+
+            // (4) CREATE MATERIALIZED VIEW ... POPULATE on both servers.
+            apply_both(
+                &grp_a,
+                &grp_b,
+                make_http_post(
+                    "/api/v1/query",
+                    r#"{"sql":"CREATE MATERIALIZED VIEW m_pop TO m_pop_t POPULATE AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model"}"#,
+                ),
+            )?;
+            for (tag, db) in [("a", &db_a), ("b", &db_b)] {
+                assert_eq!(
+                    query_mv(db, "m_pop_t")?,
+                    expected_only_main,
+                    "L{level} {tag} POPULATE mv"
+                );
+            }
+
+            // (5) CREATE ROLLUP VIEW on both servers (background fill thread captures level at cut).
+            apply_both(
+                &grp_a,
+                &grp_b,
+                make_http_post(
+                    "/api/v1/query",
+                    r#"{"sql":"CREATE ROLLUP VIEW r_late BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)"}"#,
+                ),
+            )?;
+            db_a.wait_for_rollup_backfill("", "r_late");
+            db_b.wait_for_rollup_backfill("", "r_late");
+            for (tag, db) in [("a", &db_a), ("b", &db_b)] {
+                assert_eq!(
+                    query_rollup(db, "r_late")?,
+                    expected_only_main,
+                    "L{level} {tag} CREATE ROLLUP VIEW fill"
+                );
+            }
+
+            drop((grp_a, grp_b, db_a, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
 }

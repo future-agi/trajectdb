@@ -117,6 +117,7 @@ Record the binary digest, command flags, replication membership, table counts an
 - `LEVEL_UINT64_TRUTHINESS`: treating non-zero `UInt64` and wide-integer values as truthy.
 - `LEVEL_VECTOR_RANK_READS_ROWS`: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
 - `LEVEL_VECTOR_WIDTH_MISMATCH_ERROR`: vector ranking width mismatch errors with mixed-width coverage reporting.
+- `LEVEL_VIEW_FEED_JOINED_PARTS`: feeding joined version-0 span parts into rollup views and incremental materialized views on live ingest, open-time WAL replay, and full-scan view rebuilds, fills, and `POPULATE` when every stored row of the span is live with `_version` 0 and no delete mark exists. Two-part spans that were counted before level 3 stay under their last part until the views are created again. Until then a server that rebuilds alone shows other totals than the others, so create such views again right after the change to level 3.
 - `LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`: all-match tenant scope checks on existing voice sessions.
 - `LEVEL_VOICE_TELEMETRY_NULLS`: nullable/unknown voice telemetry defaults.
 - `LEVEL_WIDE_INT_TOPK`: wide-integer numeric Top-K and `OPTIMIZE` ordering.

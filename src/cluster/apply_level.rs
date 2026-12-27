@@ -805,6 +805,13 @@ pub const LEVEL_AUDIO_CEIL_END_MS: u32 = 3;
 /// during rolling upgrades.
 pub const LEVEL_VECTOR_WIDTH_MISMATCH_ERROR: u32 = 3;
 
+/// First level at which rollup views and incremental materialized views receive joined version-0
+/// span parts across live ingest, open-time WAL replay, and full-scan view rebuilds, fills, and
+/// `POPULATE` whenever all stored rows for the span are live with `_version == 0` and no delete
+/// mark exists. Below this level (levels 1 and 2), replicated apply feeds each span part as sent
+/// so rolling upgrades stay deterministic with `v1.13.2`.
+pub const LEVEL_VIEW_FEED_JOINED_PARTS: u32 = 3;
+
 /// First level at which Multi-Raft apply erases matching branch overlay spans, overlay evals, and
 /// trace-matching branch tombstones within the caller's authorized branch tenant namespaces during
 /// `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}` (while keeping main-store and

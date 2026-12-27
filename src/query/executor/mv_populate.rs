@@ -27,24 +27,66 @@ pub(super) fn backfill(
         })?;
         return Ok(count);
     }
+    let join_v0_parts = db.join_v0_parts_for_full_view_reads();
     let mut snapshot = QueryScratch::new(ctx);
-    let (segments, memory, merkle, write_order) = {
-        let db = db
+    let (segments, memory, merkle, write_order, kr, tomb_snap) = {
+        let inner = db
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         snapshot.reserve(
-            (db.columnar.segments.len() + db.total_memtable_len())
+            (inner.columnar.segments.len() + inner.total_memtable_len())
                 * std::mem::size_of::<Arc<Span>>(),
         )?;
+        let segs = if join_v0_parts {
+            inner.columnar.in_write_order_or_id()
+        } else {
+            inner.columnar.segments.clone()
+        };
+        let tomb_snap = (join_v0_parts && inner.has_active_lww_tombstones())
+            .then(|| inner.active_lww_tombstone_snapshot());
         (
-            db.columnar.segments.clone(),
-            db.snapshot_all_memtable(),
-            db.merkle.read_handle(),
-            db.columnar.write_order(),
+            segs,
+            inner.snapshot_all_memtable(),
+            inner.merkle.read_handle(),
+            inner.columnar.write_order(),
+            inner.config.resolved_key_ring(),
+            tomb_snap,
         )
     };
     drop(cut);
+    if join_v0_parts {
+        crate::engine::visible_delete::visit_view_span_rows(
+            db.storage_root(),
+            kr.as_ref(),
+            &segments,
+            &memory,
+            tomb_snap.as_ref().map(|t| (t, kr.as_ref())),
+            false,
+            || {
+                ctx.check()?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+            |batch| {
+                for sp in batch.iter_mut() {
+                    ctx.check()?;
+                    let mut row = QueryScratch::new(ctx);
+                    row.reserve(span_memory_bytes(sp))?;
+                    if !sp.is_lww_deleted() {
+                        row.reserve(crate::engine::hydrate_span_with_handle(sp, &merkle)?)?;
+                    }
+                    if visible(sp) {
+                        let accepted = build.spans(std::slice::from_ref(sp), true)?;
+                        if !sp.is_lww_deleted() {
+                            count += accepted;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        return Ok(count);
+    }
     type SourceOrder = (u8, crate::storage::columnar_seg::SegmentWriteOrderKey);
     let seg_source_order = |seg: &ColumnarSegment| -> SourceOrder {
         if write_order {

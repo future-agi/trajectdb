@@ -111,7 +111,7 @@ pub(super) fn pause_bg_flush_before_rollup_save(instance_id: u64) {
 }
 
 /// Returns `(paused, resume)` for the next background auto-flush on `db`.
-fn pause_next_bg_flush(db: &TrajectDb) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+pub(super) fn pause_next_bg_flush(db: &TrajectDb) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (reached_tx, reached_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
     BG_FLUSH_PAUSES

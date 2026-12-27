@@ -646,6 +646,13 @@ impl SpanLwwMerger {
         }
     }
 
+    /// Consume the merger and return the highest-ranked `(version, deleted, rank, span)` without
+    /// merging fields from older rows.
+    #[inline]
+    pub fn into_best(self) -> (u64, bool, u128, Span) {
+        (self.best.0, self.best.1, self.best.2, self.best.4)
+    }
+
     /// Finalize into `(winning_version, winning_deleted, winning_rank, merged_span)` with
     /// strictly version-DESC partial-field resolution independent of input scan order.
     pub fn finalize(mut self) -> (u64, bool, u128, Span) {

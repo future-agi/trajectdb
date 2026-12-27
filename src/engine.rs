@@ -7105,6 +7105,8 @@ impl TrajectDb {
         let belongs_to_shard = replay_apply_level.is_some() || raft_checkpoint.get().is_some();
         let allow_replay_eqver = replay_apply_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
+        let allow_replay_join_v0_parts = replay_apply_level
+            .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS);
         let mut mv_replay_spans: Vec<Span> = Vec::new();
         let mut rollup_replay_spans: Vec<(u64, Span)> = Vec::new();
         let mut pre_mv_wm_spans: Vec<Span> = Vec::new();
@@ -9140,6 +9142,17 @@ impl TrajectDb {
                     }
                 }
                 if !mv_replay_spans.is_empty() {
+                    if allow_replay_join_v0_parts {
+                        let ordered_segs = columnar.in_write_order_or_id();
+                        join_replay_spans_for_views(
+                            &mut mv_replay_spans,
+                            |sp| sp,
+                            &ordered_segs,
+                            &pre_mv_wm_spans,
+                            use_durable_lww_at_open.then_some((&lww_tombstones, active_master_kr)),
+                            (!use_durable_lww_at_open).then_some(&legacy_lww_tombstones),
+                        )?;
+                    }
                     // WAL frames carry Merkle pointers for large attributes. Live ingest
                     // fed the views raw values, so never group replayed rows by a pointer.
                     let mut attrs = HashMap::new();
@@ -9191,6 +9204,27 @@ impl TrajectDb {
                     }
                 }
                 if !rollup_replay_spans.is_empty() {
+                    if allow_replay_join_v0_parts {
+                        let ordered_segs = columnar.in_write_order_or_id();
+                        join_replay_spans_for_views(
+                            &mut rollup_replay_spans,
+                            |(_, sp)| sp,
+                            &ordered_segs,
+                            &pre_rollup_wm_spans,
+                            use_durable_lww_at_open.then_some((&lww_tombstones, active_master_kr)),
+                            (!use_durable_lww_at_open).then_some(&legacy_lww_tombstones),
+                        )?;
+                        let merkle_handle = merkle.read_handle();
+                        let mut attrs = HashMap::new();
+                        for (_, sp) in &mut rollup_replay_spans {
+                            hydrate_view_attributes(
+                                std::slice::from_mut(sp),
+                                &merkle_handle,
+                                &mut attrs,
+                                |key| rollup_engine.reads_attribute(key),
+                            )?;
+                        }
+                    }
                     matched = rollup_engine.replay_wal_spans(
                         &rollup_replay_spans,
                         has_global_rollup_views.load(Ordering::Acquire),
@@ -14759,6 +14793,24 @@ impl TrajectDb {
         (persisted != u32::MAX && persisted < level) || (active > 0 && active < level)
     }
 
+    #[inline]
+    pub(crate) fn storage_root(&self) -> &Path {
+        &self.storage_root
+    }
+
+    /// Whether full-scan view reads (erasure rebuilds, rollup fills, and `POPULATE`) should join
+    /// repeated live version-0 span parts without a delete mark (`LEVEL_VIEW_FEED_JOINED_PARTS`).
+    /// Uses the active replicated entry's apply level when present, else the shard's apply level;
+    /// always `true` on a standalone single-server database.
+    #[inline]
+    pub(crate) fn join_v0_parts_for_full_view_reads(&self) -> bool {
+        if let Some(level) = crate::cluster::apply_level::scoped_apply_level() {
+            level >= crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS
+        } else {
+            !self.shard_apply_level_below(crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS)
+        }
+    }
+
     /// Active apply level advertised on HTTP `/health` (`APPLY_LEVEL_MAX` on standalone nodes, or
     /// the minimum active Multi-Raft shard apply level when attached to Multi-Raft shards).
     #[inline]
@@ -17089,13 +17141,25 @@ impl TrajectDb {
         let allow_equal_ver_replace = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE,
         );
-        let (skip_identical_view_retries, ambiguous_eqver_view_indices) = if allow_equal_ver_replace
+        let join_v0_parts_for_views = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_VIEW_FEED_JOINED_PARTS,
+        );
+        let ViewRetryClassification {
+            skip: skip_identical_view_retries,
+            ambiguous_eqver: ambiguous_eqver_view_indices,
+            stored_parts: stored_view_parts,
+            merkle: view_join_merkle,
+        } = if allow_equal_ver_replace
             && !already_lww_reconciled
             && (has_spans_mvs || rollup_spans.is_some() || late_rollup_spans.is_some())
         {
-            self.identical_live_retry_indices_for_views(&prepared_spans, source)?
+            self.identical_live_retry_indices_for_views(
+                &prepared_spans,
+                source,
+                join_v0_parts_for_views,
+            )?
         } else {
-            (HashMap::new(), HashSet::new())
+            ViewRetryClassification::default()
         };
         if !already_lww_reconciled {
             // Clear transient internal hint on non-LWW incoming spans so external callers can
@@ -17132,6 +17196,47 @@ impl TrajectDb {
             }
             if let Some(ref mut lrs) = late_rollup_spans {
                 lrs[idx].replaced_eqver_ambiguous_cost = true;
+            }
+        }
+        // Step 4 (`LEVEL_VIEW_FEED_JOINED_PARTS`): build joined version-0 view rows AFTER the
+        // `replaced_eqver_ambiguous_cost` marker is stamped (so the marker stays on joined rows)
+        // and BEFORE Merkle offload mutates `prepared_spans`, leaving WAL and storage unchanged.
+        let mut joined_view_overrides: Vec<(usize, Span)> = Vec::new();
+        if join_v0_parts_for_views
+            && !already_lww_reconciled
+            && (has_spans_mvs || rollup_spans.is_some() || late_rollup_spans.is_some())
+        {
+            let mut earlier_in_batch: HashMap<SpanLwwKey, Vec<usize>> = HashMap::new();
+            for (idx, sp) in prepared_spans.iter().enumerate() {
+                if sp.span_id.is_zero() {
+                    continue;
+                }
+                let key = sp.lww_key();
+                if !skip_identical_view_retries.contains_key(&idx)
+                    && !span_is_deleted(sp)
+                    && span_lww_version(sp) == 0
+                {
+                    let stored_entry = stored_view_parts.get(&key);
+                    let ineligible = stored_entry.is_some_and(|e| e.ineligible_for_v0_join);
+                    if !ineligible {
+                        let mut older_refs: Vec<&Span> = Vec::new();
+                        if let Some(prev_indices) = earlier_in_batch.get(&key) {
+                            for &prev_idx in prev_indices.iter().rev() {
+                                older_refs.push(&prepared_spans[prev_idx]);
+                            }
+                        }
+                        if let Some(entry) = stored_entry {
+                            older_refs.extend(entry.v0_live_newest_first.iter());
+                        }
+                        if !older_refs.is_empty() {
+                            joined_view_overrides.push((
+                                idx,
+                                join_parts_for_views(sp, &older_refs, false),
+                            ));
+                        }
+                    }
+                }
+                earlier_in_batch.entry(key).or_default().push(idx);
             }
         }
         let mvs_need_payloads = has_spans_mvs
@@ -17225,6 +17330,36 @@ impl TrajectDb {
                 None
             }
         };
+
+        if !joined_view_overrides.is_empty() {
+            if let Some(ref merkle_handle) = view_join_merkle {
+                let mut attrs: HashMap<String, bool> = HashMap::new();
+                let need_mv = mv_spans.is_some();
+                let need_rollup = rollup_spans.is_some() || late_rollup_spans.is_some();
+                for (_, sp) in &mut joined_view_overrides {
+                    hydrate_view_attributes(
+                        std::slice::from_mut(sp),
+                        merkle_handle,
+                        &mut attrs,
+                        |key| {
+                            (need_mv && self.mv_catalog.spans_mvs_read_attribute(key))
+                                || (need_rollup && self.rollup_engine.reads_attribute(key))
+                        },
+                    )?;
+                }
+            }
+            for (idx, joined) in joined_view_overrides {
+                if let Some(ref mut ms) = mv_spans {
+                    ms[idx] = joined.clone();
+                }
+                if let Some(ref mut rs) = rollup_spans {
+                    rs[idx] = joined.clone();
+                }
+                if let Some(ref mut lrs) = late_rollup_spans {
+                    lrs[idx] = joined;
+                }
+            }
+        }
 
         if !skip_identical_view_retries.is_empty() {
             let filter_feed = |feed: &mut Option<Vec<Span>>| {
@@ -24452,13 +24587,34 @@ impl TrajectDb {
                 // The view registry is not locked during this scan, so use the copied predicates.
                 let merkle = db.merkle.read_handle();
                 let mut attrs: HashMap<String, bool> = HashMap::new();
-                self.visit_local_span_winners(db, kr.as_ref(), |batch| {
+                let join_v0 = self.join_v0_parts_for_full_view_reads();
+                let visit_batch = |batch: &mut [Span]| -> Result<()> {
                     hydrate_view_attributes(batch, &merkle, &mut attrs, |key| {
                         mv_attr(key) || rollup_attr(key)
                     })?;
                     update_mvs(batch)?;
                     update_rollups(batch)
-                })
+                };
+                if join_v0 {
+                    let mem = db.snapshot_all_memtable();
+                    let segs = db.columnar.in_write_order_or_id();
+                    let tomb_kr = db.config.resolved_key_ring();
+                    let tomb_snap = db
+                        .has_active_lww_tombstones()
+                        .then(|| db.active_lww_tombstone_snapshot());
+                    visible_delete::visit_view_span_rows(
+                        &self.storage_root,
+                        kr.as_ref(),
+                        &segs,
+                        &mem,
+                        tomb_snap.as_ref().map(|t| (t, tomb_kr.as_ref())),
+                        true,
+                        || Ok(std::ops::ControlFlow::Continue(())),
+                        visit_batch,
+                    )
+                } else {
+                    self.visit_local_span_winners(db, kr.as_ref(), visit_batch)
+                }
             })
         })?;
         if rollups {
@@ -42224,13 +42380,15 @@ impl TrajectDb {
         &self,
         spans: &[Span],
         source: SpanWriteSource,
+        join_v0_parts: bool,
     ) -> Result<ViewRetryClassification> {
         use crate::storage::columnar_seg::ColMask;
 
         let mut skip = HashMap::new();
         let mut ambiguous_eqver = HashSet::new();
+        let mut stored_parts: HashMap<SpanLwwKey, StoredSpanPartsForViews> = HashMap::new();
         if spans.is_empty() || self.is_stateless_s3() {
-            return Ok((skip, ambiguous_eqver));
+            return Ok(ViewRetryClassification::default());
         }
         let mut batch_id_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
         let mut trackable_indices: Vec<(usize, SpanLwwKey, u64, bool)> = Vec::new();
@@ -42243,20 +42401,22 @@ impl TrajectDb {
             trackable_indices.push((idx, key, span_lww_version(sp), span_is_deleted(sp)));
         }
         if trackable_indices.is_empty() {
-            return Ok((skip, ambiguous_eqver));
+            return Ok(ViewRetryClassification::default());
         }
         let candidate_keys: HashSet<SpanLwwKey> =
             trackable_indices.iter().map(|(_, k, _, _)| k.clone()).collect();
+        let batch_has_dup_key = trackable_indices.len() > candidate_keys.len();
 
         struct WinnerProbe {
             max_ver: u64,
             max_ver_has_tombstone: bool,
-            max_ver_from_memtable: bool,
+            /// Precedence of `max_ver_span`: 2 = active memtable, 1 = flushing memtable, 0 = segment.
+            max_ver_source_rank: u8,
             max_ver_span: Option<Span>,
         }
 
         let mut existing_state: HashMap<SpanLwwKey, WinnerProbe> = HashMap::new();
-        let (segments_snap, merkle_handle) = {
+        let (active_rows, flushing_snap, segments_snap, merkle_handle) = {
             let db = self
                 .inner
                 .read()
@@ -42267,12 +42427,18 @@ impl TrajectDb {
                     .lww_tombstones
                     .lookup_many(candidate_keys.iter(), tomb_kr.as_ref())?;
                 for (key, t_ver) in found_tombstones {
+                    if join_v0_parts {
+                        stored_parts
+                            .entry(key.clone())
+                            .or_default()
+                            .ineligible_for_v0_join = true;
+                    }
                     existing_state.insert(
                         key,
                         WinnerProbe {
                             max_ver: t_ver,
                             max_ver_has_tombstone: true,
-                            max_ver_from_memtable: false,
+                            max_ver_source_rank: 0,
                             max_ver_span: None,
                         },
                     );
@@ -42280,51 +42446,29 @@ impl TrajectDb {
             } else {
                 for key in &candidate_keys {
                     if let Some(&t_ver) = db.legacy_lww_tombstones.get(key) {
+                        if join_v0_parts {
+                            stored_parts
+                                .entry(key.clone())
+                                .or_default()
+                                .ineligible_for_v0_join = true;
+                        }
                         existing_state.insert(
                             key.clone(),
                             WinnerProbe {
                                 max_ver: t_ver,
                                 max_ver_has_tombstone: true,
-                                max_ver_from_memtable: false,
+                                max_ver_source_rank: 0,
                                 max_ver_span: None,
                             },
                         );
                     }
                 }
             }
-            for sp in &db.span_memtable.active_matching_id_pairs(&batch_id_pairs) {
-                let key = sp.lww_key();
-                if !candidate_keys.contains(&key) {
-                    continue;
-                }
-                let e_ver = span_lww_version(sp);
-                let e_del = span_is_deleted(sp);
-                existing_state
-                    .entry(key)
-                    .and_modify(|entry| {
-                        if e_ver > entry.max_ver {
-                            entry.max_ver = e_ver;
-                            entry.max_ver_has_tombstone = e_del;
-                            entry.max_ver_from_memtable = true;
-                            entry.max_ver_span = (!e_del).then(|| (**sp).clone());
-                        } else if e_ver == entry.max_ver {
-                            entry.max_ver_has_tombstone |= e_del;
-                            if !e_del {
-                                entry.max_ver_from_memtable = true;
-                                entry.max_ver_span = Some((**sp).clone());
-                            }
-                        }
-                    })
-                    .or_insert_with(|| WinnerProbe {
-                        max_ver: e_ver,
-                        max_ver_has_tombstone: e_del,
-                        max_ver_from_memtable: true,
-                        max_ver_span: (!e_del).then(|| (**sp).clone()),
-                    });
-            }
+            let active_rows = db.span_memtable.active_matching_id_pairs(&batch_id_pairs);
+            let flushing_snap = join_v0_parts.then(|| db.span_memtable.flushing_snapshot());
             let matching_segs: Vec<Arc<ColumnarSegment>> = db
                 .columnar
-                .in_write_order()
+                .in_write_order_or_id()
                 .into_iter()
                 .filter(|seg| {
                     seg.zonemap.row_count > 0
@@ -42334,16 +42478,103 @@ impl TrajectDb {
                         })
                 })
                 .collect();
-            (matching_segs, db.merkle.read_handle())
+            (active_rows, flushing_snap, matching_segs, db.merkle.read_handle())
         };
 
-        if existing_state.is_empty() && segments_snap.is_empty() {
-            return Ok((skip, ambiguous_eqver));
+        let record_existing = |existing_state: &mut HashMap<SpanLwwKey, WinnerProbe>,
+                               key: SpanLwwKey,
+                               sp: &Span,
+                               source_rank: u8| {
+            let e_ver = span_lww_version(sp);
+            let e_del = span_is_deleted(sp);
+            existing_state
+                .entry(key)
+                .and_modify(|entry| {
+                    if e_ver > entry.max_ver {
+                        entry.max_ver = e_ver;
+                        entry.max_ver_has_tombstone = e_del;
+                        entry.max_ver_source_rank = source_rank;
+                        entry.max_ver_span = (!e_del).then(|| sp.clone());
+                    } else if e_ver == entry.max_ver {
+                        entry.max_ver_has_tombstone |= e_del;
+                        if !e_del && source_rank >= entry.max_ver_source_rank {
+                            entry.max_ver_source_rank = source_rank;
+                            entry.max_ver_span = Some(sp.clone());
+                        }
+                    }
+                })
+                .or_insert_with(|| WinnerProbe {
+                    max_ver: e_ver,
+                    max_ver_has_tombstone: e_del,
+                    max_ver_source_rank: source_rank,
+                    max_ver_span: (!e_del).then(|| sp.clone()),
+                });
+        };
+
+        let mut record_stored_part_newest_first = |key: SpanLwwKey, sp: Span| {
+            let slot = stored_parts.entry(key).or_default();
+            if slot.ineligible_for_v0_join {
+                return;
+            }
+            if span_is_deleted(&sp) || span_lww_version(&sp) != 0 {
+                slot.ineligible_for_v0_join = true;
+                slot.v0_live_newest_first.clear();
+            } else {
+                slot.v0_live_newest_first.push(sp);
+            }
+        };
+
+        for sp in &active_rows {
+            let key = sp.lww_key();
+            if candidate_keys.contains(&key) {
+                record_existing(&mut existing_state, key, sp, 2);
+            }
+        }
+        if join_v0_parts {
+            for sp in active_rows.iter().rev() {
+                let key = sp.lww_key();
+                if candidate_keys.contains(&key) {
+                    record_stored_part_newest_first(key, (**sp).clone());
+                }
+            }
+            if let Some(ref flushing) = flushing_snap {
+                let mut flushing_matches: Vec<&Arc<Span>> = Vec::new();
+                for sp in flushing.iter() {
+                    if !sp.span_id.is_zero() && batch_id_pairs.contains(&(sp.trace_id, sp.span_id))
+                    {
+                        let key = sp.lww_key();
+                        if candidate_keys.contains(&key) {
+                            record_existing(&mut existing_state, key, sp, 1);
+                            flushing_matches.push(sp);
+                        }
+                    }
+                }
+                for sp in flushing_matches.into_iter().rev() {
+                    record_stored_part_newest_first(sp.lww_key(), (**sp).clone());
+                }
+            }
+        }
+
+        if existing_state.is_empty()
+            && segments_snap.is_empty()
+            && !(join_v0_parts && batch_has_dup_key)
+        {
+            return Ok(ViewRetryClassification {
+                skip,
+                ambiguous_eqver,
+                stored_parts,
+                merkle: join_v0_parts.then_some(merkle_handle),
+            });
         }
 
         let mut id_mask = ColMask::default();
         id_mask.add(ColMask::TRACE_ID);
         id_mask.add(ColMask::SPAN_ID);
+        let mut seg_matches: Vec<Vec<Span>> = if join_v0_parts {
+            Vec::with_capacity(segments_snap.len())
+        } else {
+            Vec::new()
+        };
         for seg in &segments_snap {
             let n = seg.zonemap.row_count as usize;
             let proj = seg.read_projected_columns(id_mask)?;
@@ -42361,36 +42592,30 @@ impl TrajectDb {
                 continue;
             }
             let seg_spans = seg.read_spans_at_rows(&matched_rows)?;
+            let mut kept_for_join = if join_v0_parts {
+                Vec::with_capacity(seg_spans.len())
+            } else {
+                Vec::new()
+            };
             for sp in seg_spans {
                 let key = sp.lww_key();
                 if !candidate_keys.contains(&key) {
                     continue;
                 }
-                let e_ver = span_lww_version(&sp);
-                let e_del = span_is_deleted(&sp);
-                match existing_state.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(mut occ) => {
-                        let entry = occ.get_mut();
-                        if e_ver > entry.max_ver {
-                            entry.max_ver = e_ver;
-                            entry.max_ver_has_tombstone = e_del;
-                            entry.max_ver_from_memtable = false;
-                            entry.max_ver_span = (!e_del).then_some(sp);
-                        } else if e_ver == entry.max_ver {
-                            entry.max_ver_has_tombstone |= e_del;
-                            if !e_del && !entry.max_ver_from_memtable {
-                                entry.max_ver_span = Some(sp);
-                            }
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(vac) => {
-                        vac.insert(WinnerProbe {
-                            max_ver: e_ver,
-                            max_ver_has_tombstone: e_del,
-                            max_ver_from_memtable: false,
-                            max_ver_span: (!e_del).then_some(sp),
-                        });
-                    }
+                record_existing(&mut existing_state, key, &sp, 0);
+                if join_v0_parts {
+                    kept_for_join.push(sp);
+                }
+            }
+            if join_v0_parts && !kept_for_join.is_empty() {
+                seg_matches.push(kept_for_join);
+            }
+        }
+        if join_v0_parts {
+            // Files of `in_write_order_or_id()` from last to first, and within each file last row first.
+            for seg_spans in seg_matches.into_iter().rev() {
+                for sp in seg_spans.into_iter().rev() {
+                    record_stored_part_newest_first(sp.lww_key(), sp);
                 }
             }
         }
@@ -42407,8 +42632,30 @@ impl TrajectDb {
         // equal-version replacement (live or tombstone) over a stored live span whose `cost_usd`
         // depended on node-local `auto_cost_estimation`, record `idx` in `ambiguous_eqver`.
         let mut mutated_in_batch: HashSet<SpanLwwKey> = HashSet::new();
+        let mut batch_prev_cost_dep: HashMap<SpanLwwKey, (u64, bool)> = HashMap::new();
         for (idx, key, in_ver, in_del) in trackable_indices {
             if mutated_in_batch.contains(&key) {
+                if join_v0_parts
+                    && let Some(&(prev_ver, prev_dep)) = batch_prev_cost_dep.get(&key)
+                    && prev_ver == in_ver
+                    && prev_dep
+                {
+                    ambiguous_eqver.insert(idx);
+                }
+                if join_v0_parts {
+                    let cur_dep = !in_del
+                        && crate::model::span::span_existing_cost_is_replica_dependent(&spans[idx]);
+                    batch_prev_cost_dep
+                        .entry(key)
+                        .and_modify(|e| {
+                            if in_ver > e.0 {
+                                *e = (in_ver, cur_dep);
+                            } else if in_ver == e.0 {
+                                e.1 |= cur_dep;
+                            }
+                        })
+                        .or_insert((in_ver, cur_dep));
+                }
                 continue;
             }
             let ex_eqver_live = existing_state.get(&key).and_then(|ex| {
@@ -42434,15 +42681,35 @@ impl TrajectDb {
             if let Some(ex_cost_prov) = matched_cost {
                 skip.insert(idx, ex_cost_prov);
             } else {
+                let stored_v0_cost_dep = join_v0_parts
+                    && in_ver == 0
+                    && stored_parts.get(&key).is_some_and(|st| {
+                        !st.ineligible_for_v0_join
+                            && st
+                                .v0_live_newest_first
+                                .iter()
+                                .any(crate::model::span::span_existing_cost_is_replica_dependent)
+                    });
                 if ex_eqver_live
                     .is_some_and(crate::model::span::span_existing_cost_is_replica_dependent)
+                    || stored_v0_cost_dep
                 {
                     ambiguous_eqver.insert(idx);
+                }
+                if join_v0_parts {
+                    let cur_dep = !in_del
+                        && crate::model::span::span_existing_cost_is_replica_dependent(&spans[idx]);
+                    batch_prev_cost_dep.insert(key.clone(), (in_ver, cur_dep || stored_v0_cost_dep));
                 }
                 mutated_in_batch.insert(key);
             }
         }
-        Ok((skip, ambiguous_eqver))
+        Ok(ViewRetryClassification {
+            skip,
+            ambiguous_eqver,
+            stored_parts,
+            merkle: join_v0_parts.then_some(merkle_handle),
+        })
     }
 
     /// Read-only pre-propose check used by a Multi-Raft shard leader while `active_apply_level <
@@ -51505,7 +51772,7 @@ mod lww_tombstones;
 mod secondary_rebuild;
 mod maintenance;
 mod ivf_delta;
-mod visible_delete;
+pub(crate) mod visible_delete;
 pub(crate) use visible_delete::JoinedSpanEvent;
 
 pub(crate) use lww_tombstones::{
@@ -63028,10 +63295,199 @@ fn span_has_unhydrated_refs(sp: &Span) -> bool {
         })
 }
 
-type ViewRetryClassification = (
-    HashMap<usize, (f64, crate::model::span::CostProvenance)>,
-    HashSet<usize>,
-);
+#[derive(Default)]
+struct StoredSpanPartsForViews {
+    /// True if any durable or legacy LWW delete mark exists for this key, or if any stored row
+    /// for this key is deleted or has `_version != 0`.
+    ineligible_for_v0_join: bool,
+    /// Stored live version-0 rows in newest-first order:
+    /// active memtable (last to first), flushing memtable (last to first), then segments of
+    /// `in_write_order_or_id()` from last to first (and within each segment last row to first).
+    v0_live_newest_first: Vec<Span>,
+}
+
+#[derive(Default)]
+struct ViewRetryClassification {
+    skip: HashMap<usize, (f64, crate::model::span::CostProvenance)>,
+    ambiguous_eqver: HashSet<usize>,
+    stored_parts: HashMap<SpanLwwKey, StoredSpanPartsForViews>,
+    merkle: Option<crate::storage::merkle_dag::MerkleReadHandle>,
+}
+
+/// Join a live version-0 span part with its older rows (`older_newest_first`) using
+/// [`SpanLwwMerger`] when `new_part` and every older row are live with `_version == 0` and no
+/// delete mark exists. Otherwise returns `new_part` unchanged.
+fn join_parts_for_views(
+    new_part: &Span,
+    older_newest_first: &[&Span],
+    has_delete_mark: bool,
+) -> Span {
+    if new_part.span_id.is_zero()
+        || has_delete_mark
+        || span_is_deleted(new_part)
+        || span_lww_version(new_part) != 0
+        || older_newest_first.is_empty()
+        || older_newest_first
+            .iter()
+            .any(|old| span_is_deleted(old) || span_lww_version(old) != 0)
+    {
+        return new_part.clone();
+    }
+    let total = older_newest_first.len() + 1;
+    let mut merger =
+        crate::model::span::SpanLwwMerger::new(0, false, total as u128, new_part.clone());
+    for (pos, &old) in older_newest_first.iter().enumerate() {
+        let rank = (older_newest_first.len() - pos) as u128;
+        merger.push(0, false, rank, old.clone());
+    }
+    let (_, _, _, mut joined) = merger.finalize();
+    let new_has_cost = new_part
+        .partial_mask()
+        .is_none_or(|m| m.has(crate::model::span::PartialSpanMask::BIT_COST_USD));
+    if !new_has_cost
+        && let Some(donor) = older_newest_first.iter().find(|old| {
+            old.partial_mask()
+                .is_none_or(|m| m.has(crate::model::span::PartialSpanMask::BIT_COST_USD))
+        })
+    {
+        joined.cost_provenance = donor.cost_provenance;
+    }
+    joined
+}
+
+/// Apply [`join_parts_for_views`] across open-time WAL replay span rows (in WAL order), using
+/// earlier replayed rows, pre-watermark log rows, and all attached segments (newest first),
+/// preserving `replaced_eqver_ambiguous_cost` already stamped on each row.
+fn join_replay_spans_for_views<T>(
+    replay_items: &mut [T],
+    mut get_span: impl FnMut(&mut T) -> &mut Span,
+    segments_in_write_order_or_id: &[Arc<ColumnarSegment>],
+    pre_wm_spans: &[Span],
+    durable_tombstones: Option<(&LwwTombstoneStore, Option<&KeyRing>)>,
+    legacy_tombstones: Option<&HashMap<SpanLwwKey, u64>>,
+) -> Result<()> {
+    use crate::storage::columnar_seg::ColMask;
+
+    let mut candidate_keys: HashSet<SpanLwwKey> = HashSet::new();
+    let mut id_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
+    for item in replay_items.iter_mut() {
+        let sp = get_span(item);
+        if !sp.span_id.is_zero() && !span_is_deleted(sp) && span_lww_version(sp) == 0 {
+            let key = sp.lww_key();
+            id_pairs.insert((key.trace_id, key.span_id));
+            candidate_keys.insert(key);
+        }
+    }
+    if candidate_keys.is_empty() {
+        return Ok(());
+    }
+
+    let mut stored_parts: HashMap<SpanLwwKey, StoredSpanPartsForViews> = HashMap::new();
+    if let Some((store, kr)) = durable_tombstones {
+        for (key, _) in store.lookup_many(candidate_keys.iter(), kr)? {
+            stored_parts.entry(key).or_default().ineligible_for_v0_join = true;
+        }
+    } else if let Some(legacy) = legacy_tombstones {
+        for key in &candidate_keys {
+            if legacy.contains_key(key) {
+                stored_parts
+                    .entry(key.clone())
+                    .or_default()
+                    .ineligible_for_v0_join = true;
+            }
+        }
+    }
+
+    let mut record_older = |sp: Span| {
+        let key = sp.lww_key();
+        if !candidate_keys.contains(&key) {
+            return;
+        }
+        let slot = stored_parts.entry(key).or_default();
+        if slot.ineligible_for_v0_join {
+            return;
+        }
+        if span_is_deleted(&sp) || span_lww_version(&sp) != 0 {
+            slot.ineligible_for_v0_join = true;
+            slot.v0_live_newest_first.clear();
+        } else {
+            slot.v0_live_newest_first.push(sp);
+        }
+    };
+
+    // Newest first: log rows before replay position (last to first), then attached files in
+    // `in_write_order_or_id()` from last to first (and within each file last row to first).
+    for sp in pre_wm_spans.iter().rev() {
+        if !sp.span_id.is_zero() && id_pairs.contains(&(sp.trace_id, sp.span_id)) {
+            record_older(sp.clone());
+        }
+    }
+
+    let mut id_mask = ColMask::default();
+    id_mask.add(ColMask::TRACE_ID);
+    id_mask.add(ColMask::SPAN_ID);
+    for seg in segments_in_write_order_or_id.iter().rev() {
+        if seg.zonemap.row_count == 0 || seg.live_row_count() == 0 {
+            continue;
+        }
+        if !id_pairs
+            .iter()
+            .any(|(tid, sid)| seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid))
+        {
+            continue;
+        }
+        let proj = seg.read_projected_columns(id_mask)?;
+        let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) else {
+            continue;
+        };
+        let limit = (seg.zonemap.row_count as usize)
+            .min(tids.len())
+            .min(sids.len());
+        let mut matched = Vec::new();
+        for i in 0..limit {
+            if !seg.is_row_deleted(i) && id_pairs.contains(&(tids[i], sids[i])) {
+                matched.push(i as u32);
+            }
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        let seg_spans = seg.read_spans_at_rows(&matched)?;
+        for sp in seg_spans.into_iter().rev() {
+            record_older(sp);
+        }
+    }
+
+    let mut earlier_replayed: HashMap<SpanLwwKey, Vec<Span>> = HashMap::new();
+    for item in replay_items.iter_mut() {
+        let sp = get_span(item);
+        if sp.span_id.is_zero() {
+            continue;
+        }
+        let key = sp.lww_key();
+        let raw_copy = sp.clone();
+        if candidate_keys.contains(&key) && !span_is_deleted(sp) && span_lww_version(sp) == 0 {
+            let stored_entry = stored_parts.get(&key);
+            let ineligible = stored_entry.is_some_and(|e| e.ineligible_for_v0_join);
+            if !ineligible {
+                let mut older_refs: Vec<&Span> = Vec::new();
+                if let Some(prev_list) = earlier_replayed.get(&key) {
+                    older_refs.extend(prev_list.iter().rev());
+                }
+                if let Some(entry) = stored_entry {
+                    older_refs.extend(entry.v0_live_newest_first.iter());
+                }
+                if !older_refs.is_empty() {
+                    *sp = join_parts_for_views(sp, &older_refs, false);
+                }
+            }
+        }
+        if candidate_keys.contains(&key) {
+            earlier_replayed.entry(key).or_default().push(raw_copy);
+        }
+    }
+    Ok(())
+}
 
 /// Controls how [`spans_logically_equal`] evaluates `cost_usd`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63953,6 +64409,13 @@ enum RollupFillSource {
         /// Main WAL tip LSN read under the same engine lock as the pinned spans (`None` while
         /// the WAL holds unfed span rows or when detached cold segments are missing).
         wal_lsn: Option<u64>,
+        /// Captured at the cut (`create_rollup_view`, `rebuild_rollup_views`): whether this fill
+        /// runs at apply level >= `LEVEL_VIEW_FEED_JOINED_PARTS` (or standalone) and therefore
+        /// joins repeated live version-0 span parts without a delete mark.
+        join_v0_parts: bool,
+        /// Snapshot of active LWW tombstones captured under the same engine lock at the cut for
+        /// the v0-join eligibility check (distinct from live fill-time delete detection).
+        pin_tomb_snap: Option<Box<(LwwTombstoneSnapshot, Option<KeyRing>)>>,
     },
     Stateless(Vec<crate::storage::stateless_ingest::StatelessSegmentMeta>),
 }
@@ -64370,17 +64833,13 @@ impl RollupBackfillRunner {
                 merkle,
                 misses_cold: _,
                 wal_lsn,
+                join_v0_parts,
+                pin_tomb_snap,
             } => {
                 let kr = self.require_unlocked_tde_keyring()?;
                 let mut attrs: HashMap<String, bool> = HashMap::new();
                 let stop_check = || is_stopped();
-                visit_pinned_span_winners_in(
-                    &self.storage_root,
-                    &segments,
-                    &mem,
-                    kr.as_ref(),
-                    Some(&stop_check),
-                    |batch| {
+                let process_batch = |batch: &mut [Span]| -> Result<()> {
                         if is_stopped() {
                             return Ok(());
                         }
@@ -64439,8 +64898,36 @@ impl RollupBackfillRunner {
                             fills.iter().any(|f| f.reads_attribute(key))
                         })?;
                         feed(kept.as_slice())
-                    },
-                )?;
+                    };
+                if join_v0_parts {
+                    visible_delete::visit_view_span_rows(
+                        &self.storage_root,
+                        kr.as_ref(),
+                        &segments,
+                        &mem,
+                        pin_tomb_snap
+                            .as_deref()
+                            .map(|(t, tkr)| (t, tkr.as_ref())),
+                        true,
+                        || {
+                            Ok(if is_stopped() {
+                                std::ops::ControlFlow::Break(())
+                            } else {
+                                std::ops::ControlFlow::Continue(())
+                            })
+                        },
+                        process_batch,
+                    )?;
+                } else {
+                    visit_pinned_span_winners_in(
+                        &self.storage_root,
+                        &segments,
+                        &mem,
+                        kr.as_ref(),
+                        Some(&stop_check),
+                        process_batch,
+                    )?;
+                }
                 if !is_stopped()
                     && let Some(lsn) = wal_lsn
                 {
@@ -65953,12 +66440,21 @@ impl TrajectDb {
         }
         let wal_lsn = (!misses_cold && !self.rollup_wal_has_unfed_rows.load(Ordering::Acquire))
             .then(|| db.wal.last_lsn());
+        let join_v0_parts = self.join_v0_parts_for_full_view_reads();
+        let pin_tomb_snap = (join_v0_parts && db.has_active_lww_tombstones()).then(|| {
+            Box::new((
+                db.active_lww_tombstone_snapshot(),
+                db.config.resolved_key_ring(),
+            ))
+        });
         Ok(RollupFillSource::Local {
             segments: db.columnar.in_write_order_or_id(),
             mem: db.snapshot_all_memtable(),
             merkle: db.merkle.read_handle(),
             misses_cold,
             wal_lsn,
+            join_v0_parts,
+            pin_tomb_snap,
         })
     }
 
@@ -89590,6 +90086,174 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn view_live_second_part_while_start_is_flushing() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_two_part_flushing_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let start_val = crate::codec::json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}"#,
+        )?;
+        let end_val = crate::codec::json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}"#,
+        )?;
+        let start = Span::from_json(&start_val)?;
+        let end = Span::from_json(&end_val)?;
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.span_memtable_flush_rows = 1_024;
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+        let db = TrajectDb::open(cfg)?;
+        db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")?;
+        db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model")?;
+
+        // Build 1,024 rows (`start` + 1,023 pad spans with model "pad") so auto-flush starts in
+        // the background and pauses with `start` sitting ONLY in `flushing_snapshot()`.
+        let mut first_batch = Vec::with_capacity(1_024);
+        first_batch.push(start);
+        for i in 0..1_023u64 {
+            let pad_json = format!(
+                r#"{{"trace_id":"11111111111111111111111111111111","span_id":"{:016x}","name":"pad","model":"pad","input_tokens":0,"start_ns":1760000000000000000,"end_ns":1760000000000000001,"status":"OK"}}"#,
+                0x10_000 + i
+            );
+            first_batch.push(Span::from_json(&crate::codec::json::parse(&pad_json)?)?);
+        }
+
+        let (paused, resume) = rollup_backfill_tests::pause_next_bg_flush(&db);
+        db.ingest_spans(first_batch)?;
+        paused
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("background auto-flush must pause with start in flushing_snapshot");
+
+        {
+            let inner = db.inner.read().unwrap();
+            assert!(
+                inner.span_memtable.active_is_empty(),
+                "active memtable must be empty while start is flushing"
+            );
+            assert!(
+                !inner.span_memtable.flushing_snapshot().is_empty(),
+                "flushing_snapshot must hold start while bg flush is paused"
+            );
+            assert!(
+                inner.columnar.segments.is_empty(),
+                "segment must not be installed yet while bg flush is paused"
+            );
+        }
+
+        // Ingest end while start lives ONLY in `flushing_snapshot()`.
+        db.ingest_spans(vec![end])?;
+
+        let check_views = |label: &str| -> Result<()> {
+            let r_qr = db.query(
+                "SELECT model, count, sum_input_tokens FROM rollup('r') WHERE model != 'pad' ORDER BY model",
+            )?;
+            assert_eq!(r_qr.rows.len(), 1, "{label}: rollup rows: {:?}", r_qr.rows);
+            assert_eq!(r_qr.rows[0][0].as_str(), Some("gpt-4o"), "{label}");
+            assert_eq!(r_qr.rows[0][1].as_i64(), Some(1), "{label}");
+            assert_eq!(r_qr.rows[0][2].as_i64(), Some(100), "{label}");
+
+            let m_qr = db.query(
+                "SELECT model, countMerge(c), sumMerge(t) FROM m_t WHERE model != 'pad' GROUP BY model ORDER BY model",
+            )?;
+            assert_eq!(m_qr.rows.len(), 1, "{label}: mv rows: {:?}", m_qr.rows);
+            assert_eq!(m_qr.rows[0][0].as_str(), Some("gpt-4o"), "{label}");
+            assert_eq!(m_qr.rows[0][1].as_i64(), Some(1), "{label}");
+            assert_eq!(m_qr.rows[0][2].as_i64(), Some(100), "{label}");
+            Ok(())
+        };
+
+        check_views("while start is flushing")?;
+        let _ = resume.send(());
+        db.wait_bg_flush_done()?;
+        db.flush()?;
+        check_views("after bg flush completes")?;
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn view_live_second_part_reopen_after_flush_stopped_before_rollup_save() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_two_part_flush_stop_rollup_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let start_val = crate::codec::json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","user_id":"u1","input_tokens":100,"start_ns":1760000000000000000}"#,
+        )?;
+        let end_val = crate::codec::json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}"#,
+        )?;
+        let start = Span::from_json(&start_val)?;
+        let end = Span::from_json(&end_val)?;
+
+        let open_cfg = || {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg
+        };
+
+        // 1. Create views and ingest start.
+        {
+            let db = TrajectDb::open(open_cfg())?;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens), MAX(input_tokens), HLL(user_id)")?;
+            db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model")?;
+            db.ingest_spans(vec![start])?;
+        }
+
+        // 2. Reopen (checkpoints rollup at start), ingest end, then flush with rollup save
+        //    skipped so the segment commits while rollups stay unsaved and WAL stays unpruned.
+        let timv = {
+            let db = TrajectDb::open(open_cfg())?;
+            let timv = db.rollup_snapshot_path();
+            db.ingest_spans(vec![end])?;
+            crate::streaming::incremental_mv::save_faults::set(&timv, true);
+            db.flush()?;
+            assert!(
+                !db.inner.read().unwrap().columnar.segments.is_empty(),
+                "flush must have committed the segment while rollup save was skipped"
+            );
+            assert!(
+                db.rollup_batches_since_checkpoint.load(Ordering::Acquire) > 0,
+                "rollup checkpoint must remain dirty after skipped save"
+            );
+            timv
+            // Drop db while fault is still active so shutdown cannot save the rollup snapshot.
+        };
+        crate::streaming::incremental_mv::save_faults::clear(&timv);
+
+        // 3. Reopen: replay feeds end against flushed [start, end] segment -> joined row gives
+        //    gpt-4o, 1, 100 and keeps non-retractable HLL/MAX rollup readable!
+        {
+            let db = TrajectDb::open(open_cfg())?;
+            let r_qr = db.query("SELECT model, count, sum_input_tokens, max_input_tokens, uniq_user_id FROM rollup('r') ORDER BY model")?;
+            assert_eq!(r_qr.rows.len(), 1, "rollup rows after reopen: {:?}", r_qr.rows);
+            assert_eq!(r_qr.rows[0][0].as_str(), Some("gpt-4o"));
+            assert_eq!(r_qr.rows[0][1].as_i64(), Some(1));
+            assert_eq!(r_qr.rows[0][2].as_i64(), Some(100));
+            assert_eq!(r_qr.rows[0][3].as_i64(), Some(100));
+            assert_eq!(r_qr.rows[0][4].as_i64(), Some(1));
+
+            let m_qr = db.query("SELECT model, countMerge(c), sumMerge(t) FROM m_t GROUP BY model ORDER BY model")?;
+            assert_eq!(m_qr.rows.len(), 1, "mv rows after reopen: {:?}", m_qr.rows);
+            assert_eq!(m_qr.rows[0][0].as_str(), Some("gpt-4o"));
+            assert_eq!(m_qr.rows[0][1].as_i64(), Some(1));
+            assert_eq!(m_qr.rows[0][2].as_i64(), Some(100));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }
