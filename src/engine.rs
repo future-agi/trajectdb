@@ -174,7 +174,8 @@ use crate::storage::relations::{
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
 use crate::storage::tiering::{
-    restore_tape_archive_checked_with_keyring_and_merge, write_tape_archive_with_hashes, RetentionPolicy,
+    restore_tape_archive_checked_with_keyring_and_merge, write_tape_archive_from_files_with_hashes,
+    RetentionPolicy,
     SegmentTierRecord, StorageTier, TapeArchiveReport, TierManager,
 };
 use crate::storage::trajectory::{TraceTree, TrajectoryPattern};
@@ -22305,7 +22306,7 @@ impl TrajectDb {
             db.tier_manager.save()?;
         }
 
-        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut sources: Vec<(String, PathBuf)> = Vec::new();
         let mut archived_seg_ids = Vec::new();
 
         for seg in &db.columnar.segments {
@@ -22325,25 +22326,34 @@ impl TrajectDb {
                 )));
             }
             if let Some(fname) = seg.path.file_name().and_then(|n| n.to_str()) {
-                let bytes = fs::read(&seg.path)?;
-                entries.push((format!("segments/{fname}"), bytes));
+                sources.push((format!("segments/{fname}"), seg.path.clone()));
                 archived_seg_ids.push(seg.zonemap.segment_id);
             }
         }
 
-        // Also include Merkle packfiles & dag_nodes so tape archive is 100% self-contained!
+        // Also include Merkle packfiles & dag_nodes so tape archive is 100% self-contained.
         let chunks_dir = db.config.data_dir.join("chunks");
         if chunks_dir.exists() {
+            let mut chunk_sources: Vec<(String, PathBuf)> = Vec::new();
             for e in fs::read_dir(&chunks_dir)? {
                 let p = e?.path();
                 if p.is_file()
-                    && let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                        entries.push((format!("chunks/{fname}"), fs::read(&p)?));
-                    }
+                    && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                {
+                    chunk_sources.push((format!("chunks/{fname}"), p));
+                }
             }
+            chunk_sources.sort_by(|a, b| a.0.cmp(&b.0));
+            sources.extend(chunk_sources);
         }
 
-        let (report, hashes) = write_tape_archive_with_hashes(&validated_tape, &entries)?;
+        let (report, hashes) =
+            write_tape_archive_from_files_with_hashes(&validated_tape, &sources)?;
+        if !report.healthy || report.blake3_verified != sources.len() {
+            return Err(DbError::Corruption(
+                "tape archive failed read-back verification; preserving local segments".into(),
+            ));
+        }
         let tp_str = validated_tape.to_string_lossy().into_owned();
         let now = now_unix_nanos();
 
@@ -22436,12 +22446,18 @@ impl TrajectDb {
 
         let segments_only = db.merkle.requires_segment_only_restore()?;
         let allow_chunk_merge = !segments_only && db.merkle.lww_repacked()?;
-        let (restore_res, any_chunk_written, _written_files, merge_chunks) =
+        let merge_dir = allow_chunk_merge.then(|| {
+            data_dir.join(format!(
+                ".tape-chunks-merge-{}",
+                SpanId::new_random().to_hex()
+            ))
+        });
+        let (restore_res, any_chunk_written, _written_files, any_merge_chunks) =
             restore_tape_archive_checked_with_keyring_and_merge(
                 &validated_tape,
                 &data_dir,
                 segments_only,
-                allow_chunk_merge,
+                merge_dir.as_deref(),
                 kr.as_ref(),
                 |name, bytes| {
                     // The archive has already passed CRC and BLAKE3 verification.
@@ -22553,26 +22569,23 @@ impl TrajectDb {
             }
         }
 
-        let report = restore_res?;
-
-        if !merge_chunks.is_empty() {
-            let merge_dir = data_dir.join(format!(
-                ".tape-chunks-merge-{}",
-                SpanId::new_random().to_hex()
-            ));
-            fs::create_dir_all(&merge_dir)?;
-            let merge_res = (|| -> Result<usize> {
-                for (rel, bytes) in merge_chunks {
-                    if let Some(name) = rel.strip_prefix("chunks/")
-                        && !name.is_empty()
-                        && !name.contains('/')
-                    {
-                        fs::write(merge_dir.join(name), &bytes)?;
-                    }
+        let report = match restore_res {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(ref mdir) = merge_dir {
+                    let _ = fs::remove_dir_all(mdir);
                 }
-                db.merkle.merge_missing_from(&merge_dir)
-            })();
-            let _ = fs::remove_dir_all(&merge_dir);
+                return Err(e);
+            }
+        };
+
+        if let Some(ref mdir) = merge_dir {
+            let merge_res = if any_merge_chunks {
+                db.merkle.merge_missing_from(mdir)
+            } else {
+                Ok(0)
+            };
+            let _ = fs::remove_dir_all(mdir);
             let merged = merge_res?;
             if merged > 0 {
                 let refreshed_mh = db.merkle.read_handle();
@@ -22829,7 +22842,7 @@ impl TrajectDb {
         // (sid, cold_key, use_attached_arc_queryable)
         let mut cold_uploaded: Vec<(u64, String, bool)> = Vec::new();
         let mut cold_meta_only: Vec<u64> = Vec::new();
-        let mut tape_entries = Vec::new();
+        let mut tape_sources: Vec<(String, PathBuf)> = Vec::new();
         let mut tape_sids = Vec::new();
         let mut expire_sids = Vec::new();
         let mut rule_eval_expire_sids = Vec::new();
@@ -22877,7 +22890,7 @@ impl TrajectDb {
                 }
                 StorageTier::ArchiveTape => {
                     if !is_pinned && del_cnt == 0 && path.exists() {
-                        tape_entries.push((format!("segments/{fname}"), fs::read(&path)?));
+                        tape_sources.push((format!("segments/{fname}"), path));
                         tape_sids.push(sid);
                     }
                 }
@@ -22893,12 +22906,19 @@ impl TrajectDb {
             }
         }
 
-        let (tape_path_written, tape_hashes) = if !tape_entries.is_empty() {
+        let (tape_path_written, tape_hashes) = if !tape_sources.is_empty() {
             let tdir = tape_dir
                 .map(|p| p.to_path_buf())
                 .unwrap_or(default_tape_dir);
             let tpath = tdir.join(format!("retention_{now}.ttape"));
-            let (_, hashes) = write_tape_archive_with_hashes(&tpath, &tape_entries)?;
+            let (report, hashes) =
+                write_tape_archive_from_files_with_hashes(&tpath, &tape_sources)?;
+            if !report.healthy || report.blake3_verified != tape_sources.len() {
+                return Err(DbError::Corruption(
+                    "retention tape archive failed read-back verification; preserving local segments"
+                        .into(),
+                ));
+            }
             (Some(tpath.to_string_lossy().into_owned()), hashes)
         } else {
             (None, Vec::new())
@@ -85678,5 +85698,167 @@ mod tests {
             .expect("OSP open must not count branch-only GdprPurgeTrace as needing remote upload coverage");
         drop(reopened_a);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archive_to_tape_offload_preserves_local_segments_when_verification_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_offload_guard_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tape = dir.join("backups").join("broken_offload.ttape");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            db.ingest_spans(vec![Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: "keep_on_verify_fail".into(),
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_000_000_100,
+                ..Span::default()
+            }])
+            .unwrap();
+            db.flush().unwrap();
+
+            let segs_before: Vec<PathBuf> = db
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .map(|s| s.path.clone())
+                .collect();
+            assert!(!segs_before.is_empty());
+
+            // Truncate the temp tape file right before read-back verification runs.
+            crate::storage::tiering::set_tape_before_verify_test_hook(Some(Box::new(
+                |tmp_path: &Path| {
+                    let f = std::fs::OpenOptions::new().write(true).open(tmp_path).unwrap();
+                    let len = f.metadata().unwrap().len();
+                    f.set_len(len.saturating_sub(17)).unwrap();
+                },
+            )));
+
+            let err = db
+                .archive_to_tape(&tape, None, true)
+                .expect_err("offload must fail when tape read-back verification fails");
+            assert!(
+                err.to_string().contains("magic") || err.to_string().contains("CRC32C"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                !tape.exists(),
+                "failed tape must not be published at target path"
+            );
+
+            // Every local .tseg segment, tier record, and span must remain intact and queryable.
+            for seg_path in &segs_before {
+                assert!(
+                    seg_path.exists(),
+                    "local segment {} must not be unlinked on failed tape verify",
+                    seg_path.display()
+                );
+            }
+            let tier_recs = db.tier_records().unwrap();
+            assert!(
+                tier_recs.iter().all(|r| r.tier != StorageTier::ArchiveTape && r.tape_path.is_none()),
+                "tier records must not transition to ArchiveTape on failed verify: {tier_recs:?}"
+            );
+            let qr = db.query("SELECT count(*) FROM spans").unwrap();
+            assert_eq!(qr.rows[0][0], JsonValue::Int(1));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_retention_tape_preserves_local_segments_when_verification_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_retention_tape_guard_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tape_dir = dir.join("tapes");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let old_ns = 1_700_000_000_000_000_000u64;
+            db.ingest_spans(vec![Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "retention_keep_on_verify_fail".into(),
+                start_ns: old_ns,
+                end_ns: old_ns + 100,
+                ..Span::default()
+            }])
+            .unwrap();
+            db.flush().unwrap();
+
+            db.set_retention_policy(RetentionPolicy {
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: Some(60),
+                expire_after_secs: None,
+                rules: Vec::new(),
+                ..RetentionPolicy::default()
+            })
+            .unwrap();
+
+            let segs_before: Vec<PathBuf> = db
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .map(|s| s.path.clone())
+                .collect();
+            assert!(!segs_before.is_empty());
+
+            // Corrupt the retention tape file right before read-back verification runs.
+            crate::storage::tiering::set_tape_before_verify_test_hook(Some(Box::new(
+                |tmp_path: &Path| {
+                    let mut b = fs::read(tmp_path).unwrap();
+                    let mid = b.len() / 2;
+                    b[mid] ^= 0x5A;
+                    fs::write(tmp_path, b).unwrap();
+                },
+            )));
+
+            let now_ns = old_ns + 3_600 * 1_000_000_000;
+            let err = db
+                .apply_retention(None, Some(&tape_dir), Some(now_ns))
+                .expect_err("retention must fail when tape read-back verification fails");
+            assert!(
+                err.to_string().contains("CRC32C"),
+                "unexpected retention verify error: {err}"
+            );
+
+            // No corrupt retention tape left behind, and all local segments remain queryable.
+            if tape_dir.exists() {
+                let leftovers: Vec<_> = fs::read_dir(&tape_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .collect();
+                assert!(
+                    leftovers.is_empty(),
+                    "failed retention tape write must leave no published or tmp tape: {leftovers:?}"
+                );
+            }
+            for seg_path in &segs_before {
+                assert!(
+                    seg_path.exists(),
+                    "local segment {} must remain intact after retention verify failure",
+                    seg_path.display()
+                );
+            }
+            let tier_recs = db.tier_records().unwrap();
+            assert!(
+                tier_recs.iter().all(|r| r.tier != StorageTier::ArchiveTape),
+                "tier records must not transition to ArchiveTape on retention verify failure: {tier_recs:?}"
+            );
+            let qr = db.query("SELECT count(*) FROM spans").unwrap();
+            assert_eq!(qr.rows[0][0], JsonValue::Int(1));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

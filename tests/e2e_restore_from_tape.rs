@@ -1038,3 +1038,154 @@ fn rejects_non_ascii_lookalike_chunk_paths() {
         b"live-pack-bytes"
     );
 }
+
+
+#[test]
+fn archive_to_tape_offload_and_restore_with_over_256mib_dag_nodes_log() {
+    let g = DirGuard(temp_dir("large_dag_log"));
+    let data_dir = g.0.join("data");
+    let fresh_dir = g.0.join("fresh");
+    let tape_dir = g.0.join("tapes");
+    fs::create_dir_all(&tape_dir).unwrap();
+    let tape_path = tape_dir.join("large_dag_offload.ttape");
+
+    let trace_id = TraceId::new_random();
+    let span_id = SpanId::new_random();
+    let out_text = format!("large-dag-output-{}", "Z".repeat(2048));
+    let msg_text = format!("large-dag-message-{}", "M".repeat(512));
+
+    // Step 1: ingest a span with Merkle-indexed input_messages so chunks/dag_nodes.log holds a
+    // valid 109-byte CRC32C-verified DagNode record, then close and extend dag_nodes.log past
+    // 256 MiB using repeated copies of that valid record.
+    {
+        let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+        db.ingest_spans(vec![Span {
+            trace_id,
+            span_id,
+            user_id: "alice".into(),
+            name: "oversized-dag-span".into(),
+            output_text: out_text.clone(),
+            input_messages: vec![ChatMessage {
+                role: "user".into(),
+                content: msg_text.clone(),
+                name: None,
+                tool_call_id: None,
+                parts: None,
+                tool_calls: Vec::new(),
+            }],
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_010_000_000,
+            ..Span::default()
+        }])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    let dag_log_path = data_dir.join("chunks").join("dag_nodes.log");
+    let initial_rec = fs::read(&dag_log_path).unwrap();
+    assert!(
+        initial_rec.len() >= 109 && initial_rec.len().is_multiple_of(109),
+        "unexpected initial dag_nodes.log length: {}",
+        initial_rec.len()
+    );
+    let rec = &initial_rec[..109];
+    let target_min = 257usize * 1024 * 1024;
+    let total_records = target_min.div_ceil(109);
+    let expected_dag_len = (total_records * 109) as u64;
+    {
+        let mut block = Vec::with_capacity(109 * 8192);
+        for _ in 0..8192 {
+            block.extend_from_slice(rec);
+        }
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&dag_log_path)
+            .unwrap();
+        let mut current = initial_rec.len() as u64;
+        while current < expected_dag_len {
+            let rem = (expected_dag_len - current) as usize;
+            let n = rem.min(block.len());
+            f.write_all(&block[..n]).unwrap();
+            current += n as u64;
+        }
+        f.sync_data().unwrap();
+    }
+    assert_eq!(fs::metadata(&dag_log_path).unwrap().len(), expected_dag_len);
+
+    // Step 2: reopen, run ARCHIVE TO TAPE ... OFFLOAD, confirm v2 verified archive and offload.
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.copy_allowed_dir = Some(tape_dir.clone());
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let archive_rep = db.archive_to_tape(&tape_path, None, true).unwrap();
+    assert!(archive_rep.healthy);
+    assert_eq!(archive_rep.blake3_verified, archive_rep.entries_count);
+    assert!(archive_rep.total_raw_bytes >= expected_dag_len);
+
+    let mut hdr = [0u8; 8];
+    fs::File::open(&tape_path)
+        .unwrap()
+        .read_exact(&mut hdr)
+        .unwrap();
+    assert_eq!(&hdr[0..4], b"TTAP");
+    assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 2);
+
+    let verify_rep = trajectdb::storage::tiering::verify_tape_archive(&tape_path).unwrap();
+    assert!(verify_rep.healthy);
+    assert_eq!(verify_rep.entries_count, archive_rep.entries_count);
+
+    // Hot segment was offloaded after verification.
+    let cnt_offloaded = db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(cnt_offloaded, 0);
+
+    // Step 3: restore the v2 tape into a fresh empty DB (streaming extraction of >256 MiB log).
+    {
+        let mut fcfg = DbConfig::new(&fresh_dir);
+        fcfg.copy_allowed_dir = Some(tape_dir.clone());
+        let fresh_db = TrajectDb::open(fcfg).unwrap();
+        let rrep = fresh_db.restore_from_tape(&tape_path).unwrap();
+        assert!(rrep.healthy);
+        assert_eq!(
+            fs::metadata(fresh_dir.join("chunks").join("dag_nodes.log"))
+                .unwrap()
+                .len(),
+            expected_dag_len
+        );
+        let spans = fresh_db.get_trace_spans_hydrated(&trace_id).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].output_text, out_text);
+        assert_eq!(spans[0].input_messages.len(), 1);
+        assert_eq!(spans[0].input_messages[0].content, msg_text);
+    }
+
+    // Step 4: trigger GDPR repack (`chunks/repacked`) so the original DB enters `segments_only`
+    // restore mode, then restore the offloaded segment from the >256 MiB v2 tape cleanly.
+    db.ingest_spans(vec![Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        user_id: "ephemeral_user".into(),
+        name: "ephemeral-span".into(),
+        output_text: "ephemeral-data".into(),
+        start_ns: 1_700_000_001_000_000_000,
+        end_ns: 1_700_000_001_010_000_000,
+        ..Span::default()
+    }])
+    .unwrap();
+    db.flush().unwrap();
+    db.query("DELETE USER 'ephemeral_user'").unwrap();
+    db.query("VACUUM").unwrap();
+    assert!(
+        data_dir.join("chunks").join("repacked").exists(),
+        "expected GDPR VACUUM to write chunks/repacked and activate segments_only tape restore"
+    );
+
+    let rrep_seg_only = db.restore_from_tape(&tape_path).unwrap();
+    assert!(rrep_seg_only.healthy);
+    let restored_spans = db.get_trace_spans_hydrated(&trace_id).unwrap();
+    assert_eq!(restored_spans.len(), 1);
+    assert_eq!(restored_spans[0].output_text, out_text);
+    assert_eq!(restored_spans[0].input_messages.len(), 1);
+    assert_eq!(restored_spans[0].input_messages[0].content, msg_text);
+}

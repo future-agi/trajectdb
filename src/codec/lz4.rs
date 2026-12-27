@@ -9,7 +9,7 @@ const MIN_MATCH: usize = 4;
 const LAST_LITERALS: usize = 5;
 const MFLIMIT: usize = 12;
 const MAX_DISTANCE: usize = 65535;
-const MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024; // 256 MiB safety cap
+pub const MAX_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024; // 256 MiB safety cap
 
 #[inline(always)]
 fn hash4(seq: u32) -> usize {
