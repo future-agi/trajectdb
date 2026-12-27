@@ -207,6 +207,8 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
    - Stop `trajectdb`, verify the latest off-box backup (`trajectdb verify-backup --backup ...`), and restore cleanly into a new directory (`trajectdb restore --backup ... --data-dir /var/lib/trajectdb-restored`). `RESTORE PITR` is a separate path that replays the complete main WAL from LSN 1 into its own target; it does not apply on top of a restored backup (see [Backup, Restore & PITR](backup-restore-pitr.md)).
 4. **If corruption is KMS-related (`encrypted chunk encountered without KMS KeyRing` or `AEAD error`):**
    - Verify `--kms-provider` / `--kms-key-file` and `kms/envelopes.json` match the key ring used to write the data before declaring disk bit-rot.
+5. **If a Multi-Raft shard refuses a damaged or plaintext `delete_subquery_cache.state` file (`ERR_STORAGE`):**
+   - Each shard directory stores precomputed subquery answers for in-flight replicated span `DELETE` statements in `delete_subquery_cache.state` beside `applied_index.state`, and stops the next replicated span `DELETE` with a subquery if that file is damaged, fails decryption, or is plaintext while encryption is enabled. Installing a snapshot from a healthy leader removes the file automatically. When no healthy leader can send a snapshot copy (for example in a single-voter group), stop the server, move `delete_subquery_cache.state` aside, and start again; the statement will then evaluate its subquery again and can select different spans than on other servers.
 
 **Permanent Prevention:**
 - Keep `--scrub-interval-secs 3600` enabled on every storage node and keep `TrajectDbBitRotCorruptionDetected` routed to critical paging.

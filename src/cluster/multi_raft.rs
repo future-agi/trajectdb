@@ -1614,6 +1614,7 @@ pub(crate) fn fire_migration_test_hook(point: MigrationTestHookPoint) -> Result<
 pub(crate) const DELETE_SUBQUERY_CACHE_FILE: &str = "delete_subquery_cache.state";
 const DELETE_SUBQUERY_CACHE_MAGIC: &[u8; 4] = b"DSQC";
 const DELETE_SUBQUERY_CACHE_FORMAT: u32 = 1;
+const DELETE_SUBQUERY_CACHE_RECOVERY_HINT: &str = "When no healthy leader can send a snapshot copy, stop the server, move this file aside, and start again; the statement will then evaluate its subquery again and can select different spans than on other servers.";
 
 fn delete_subquery_cache_aad(shard_id: u32) -> [u8; 31] {
     let mut aad = [0u8; 31];
@@ -1735,7 +1736,7 @@ fn decode_delete_subquery_cache(
 ) -> Result<HashMap<SpanDeleteSubqueryCacheKey, CachedSpanDeleteSubquery>> {
     let bad = |reason: &str| {
         DbError::Storage(format!(
-            "damaged span DELETE subquery cache '{}': {reason}",
+            "damaged span DELETE subquery cache '{}': {reason}. {DELETE_SUBQUERY_CACHE_RECOVERY_HINT}",
             path.display()
         ))
     };
@@ -1909,7 +1910,7 @@ fn load_delete_subquery_cache_file(
             DeleteSubqueryCacheKeyMode::Sealed(kr) => kr,
             DeleteSubqueryCacheKeyMode::Unencrypted => {
                 return Err(DbError::Storage(format!(
-                    "span DELETE subquery cache '{}' is encrypted but no active master key is available",
+                    "span DELETE subquery cache '{}' is encrypted but no active master key is available. {DELETE_SUBQUERY_CACHE_RECOVERY_HINT}",
                     path.display()
                 )));
             }
@@ -1917,7 +1918,7 @@ fn load_delete_subquery_cache_file(
         let aad = delete_subquery_cache_aad(shard_id);
         let mut plain = kr.decrypt(&aad, &raw).map_err(|e| {
             DbError::Storage(format!(
-                "failed to decrypt span DELETE subquery cache '{}': {e}",
+                "failed to decrypt span DELETE subquery cache '{}': {e}. {DELETE_SUBQUERY_CACHE_RECOVERY_HINT}",
                 path.display()
             ))
         })?;
@@ -1928,12 +1929,53 @@ fn load_delete_subquery_cache_file(
         && !allow_mixed_tde_migration
     {
         Err(DbError::Storage(format!(
-            "plaintext span DELETE subquery cache '{}' rejected while encryption is enabled",
+            "plaintext span DELETE subquery cache '{}' rejected while encryption is enabled. {DELETE_SUBQUERY_CACHE_RECOVERY_HINT}",
             path.display()
         )))
     } else {
         decode_delete_subquery_cache(path, &raw).map(Some)
     }
+}
+
+/// Remove a leftover plaintext `delete_subquery_cache.state` in an encryption-enabled shard
+/// directory during open when its CRC32C checksum and format are valid and every entry has
+/// `index <= persisted_applied`. Damaged or still-pending plaintext files remain refused.
+fn try_clear_applied_plaintext_delete_subquery_cache(
+    persist_dir: &Path,
+    path: &Path,
+    persisted_applied: u64,
+    group_kr: Option<&KeyRing>,
+    db_kr: Option<&KeyRing>,
+    skip_tde_for_preserve_downgrade: bool,
+) -> Result<bool> {
+    if !matches!(
+        resolve_delete_subquery_cache_key_mode(
+            persist_dir,
+            path,
+            group_kr,
+            db_kr,
+            skip_tde_for_preserve_downgrade,
+        ),
+        Ok(DeleteSubqueryCacheKeyMode::Sealed(_))
+    ) {
+        return Ok(false);
+    }
+    let mut raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(false),
+    };
+    if is_aead_envelope(&raw) {
+        return Ok(false);
+    }
+    let decoded = decode_delete_subquery_cache(path, &raw);
+    crate::crypto::aead::zeroize_bytes(&mut raw);
+    if let Ok(entries) = decoded
+        && entries.keys().all(|k| k.index <= persisted_applied)
+    {
+        clear_delete_subquery_cache_file(path)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn clear_delete_subquery_cache_file(path: &Path) -> Result<bool> {
@@ -10143,9 +10185,11 @@ impl ShardRaftGroup {
         }
         // Reload or prune any persisted span-DELETE subquery cache beside `applied_index.state`.
         // Valid entries with `index <= persisted_applied` are stale and removed immediately on
-        // open; an unreadable or damaged file is left untouched so a subsequent span DELETE with a
-        // subquery fails closed with `DbError::Storage` before deleting any spans, while snapshot
-        // install can still clear it and heal the shard.
+        // open (including a valid plaintext file left behind before Raft encryption was enabled on
+        // an older release when all of its entries are already applied); an unreadable, damaged,
+        // or still-pending plaintext file under encryption is left untouched so a subsequent span
+        // DELETE with a subquery fails closed with `DbError::Storage` before deleting any spans,
+        // while snapshot install can still clear it and heal the shard.
         let delete_subquery_cache_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
         let db_kr_for_cache = cfg.db.resolved_key_ring()?;
         let initial_delete_subquery_cache = match load_delete_subquery_cache_file(
@@ -10170,11 +10214,24 @@ impl ShardRaftGroup {
                 }
             }
             Ok(None) => SpanDeleteSubqueryCacheState::default(),
-            Err(_) => SpanDeleteSubqueryCacheState {
-                entries: HashMap::new(),
-                disk_synced: false,
-                has_file_on_disk: delete_subquery_cache_path.exists(),
-            },
+            Err(_) => {
+                if try_clear_applied_plaintext_delete_subquery_cache(
+                    &persist_dir,
+                    &delete_subquery_cache_path,
+                    persisted_applied,
+                    group_key_ring.as_ref(),
+                    db_kr_for_cache.as_ref(),
+                    skip_tde_for_preserve_downgrade,
+                )? {
+                    SpanDeleteSubqueryCacheState::default()
+                } else {
+                    SpanDeleteSubqueryCacheState {
+                        entries: HashMap::new(),
+                        disk_synced: false,
+                        has_file_on_disk: delete_subquery_cache_path.exists(),
+                    }
+                }
+            }
         };
 
         // Only track and persist per-shard `owned_keys` in shared-DB mode so single-group
@@ -30820,32 +30877,32 @@ fn migrate_plaintext_shard_files_to_kms(
     }
     let del_subq_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
     if del_subq_path.exists() {
-        let raw = fs::read(&del_subq_path).map_err(|e| {
+        let mut raw = fs::read(&del_subq_path).map_err(|e| {
             DbError::Storage(format!(
                 "failed to read span DELETE subquery cache '{}': {e}",
                 del_subq_path.display()
             ))
         })?;
-        if is_aead_envelope(&raw) {
-            let _ = load_delete_subquery_cache_file(
-                persist_dir,
-                &del_subq_path,
-                shard_id,
-                Some(kr),
-                None,
-                false,
-            )?;
-        } else {
-            let entries = decode_delete_subquery_cache(&del_subq_path, &raw)?;
-            persist_delete_subquery_cache_file(
-                persist_dir,
-                &del_subq_path,
-                shard_id,
-                &entries,
-                Some(kr),
-                None,
-                false,
-            )?;
+        if !is_aead_envelope(&raw) {
+            // Seal the raw bytes as-is without decoding so a damaged plaintext file never prevents
+            // the shard from opening during KMS switch-on: it becomes a sealed damaged file that
+            // still fails closed on the next span DELETE with a subquery and is cleared by
+            // snapshot install or operator removal.
+            let aad = delete_subquery_cache_aad(shard_id);
+            let sealed_res = kr.encrypt(&aad, &raw);
+            crate::crypto::aead::zeroize_bytes(&mut raw);
+            let sealed = sealed_res.map_err(|e| {
+                DbError::Storage(format!(
+                    "failed to seal span DELETE subquery cache '{}': {e}",
+                    del_subq_path.display()
+                ))
+            })?;
+            atomic_write_file(&del_subq_path, &sealed).map_err(|e| {
+                DbError::Storage(format!(
+                    "failed to write span DELETE subquery cache '{}': {e}",
+                    del_subq_path.display()
+                ))
+            })?;
         }
     }
     Ok(())
@@ -72298,6 +72355,10 @@ mod tests {
                         err.to_string().contains(DELETE_SUBQUERY_CACHE_FILE),
                         "level={level} mode={mode}: error must name cache file, got {err}"
                     );
+                    assert!(
+                        err.to_string().contains(DELETE_SUBQUERY_CACHE_RECOVERY_HINT),
+                        "level={level} mode={mode}: error must include move-aside recovery guidance, got {err}"
+                    );
                     assert_eq!(follower2.last_applied_index(), 0);
                     assert_eq!(
                         read_tokens(&db2),
@@ -72334,6 +72395,481 @@ mod tests {
                         !cache_path.exists(),
                         "level={level} mode={mode}: snapshot install must remove damaged cache file"
                     );
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Switching KMS encryption on over a legacy plaintext shard directory containing a damaged
+    /// `delete_subquery_cache.state` (one flipped byte) seals the raw bytes without failing open,
+    /// leaves no plaintext value anywhere in the shard folder, fails closed with `DbError::Storage`
+    /// and move-aside recovery guidance on the next span `DELETE` with a subquery, and lets the
+    /// `DELETE` proceed once the file is moved aside (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_cache_damaged_plaintext_tde_switchon_and_move_aside_levels_1_to_3() {
+        fn dir_contains_bytes(root: &Path, needle: &[u8]) -> Option<PathBuf> {
+            let Ok(entries) = fs::read_dir(root) else {
+                return None;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(found) = dir_contains_bytes(&path, needle) {
+                        return Some(found);
+                    }
+                } else if let Ok(bytes) = fs::read(&path)
+                    && bytes.windows(needle.len()).any(|w| w == needle)
+                {
+                    return Some(path);
+                }
+            }
+            None
+        }
+
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let master_key = [0x6Bu8; 32];
+        let canary = "alpha_damaged_canary_847291635";
+        let keep_b = "beta_keep_marker_111111111";
+        let keep_c = "gamma_keep_marker_222222222";
+        let del_sql = "DELETE FROM spans WHERE name = (SELECT min(name) FROM spans)";
+
+        let make_named_span = |name: &str, off: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.to_string(),
+            input_tokens: off,
+            start_ns: base_ns + off,
+            end_ns: base_ns + off + 10,
+            ..Span::default()
+        };
+        let read_names = |db: &TrajectDb| -> Vec<String> {
+            db.query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("del_subq_damaged_tde_switchon_l{level}"));
+            let cache_path;
+            let persist_dir;
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                for (idx, name) in [canary, keep_b, keep_c].iter().enumerate() {
+                    db.ingest_span(make_named_span(name, idx as u64 + 1)).unwrap();
+                }
+                db.flush().unwrap();
+
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(level);
+                let follower = ShardRaftGroup::open(cfg).unwrap();
+                follower.runtime.lock().unwrap().active_apply_level = level;
+
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                            .to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                assert!(follower.handle_append_entries_deferred(&ae).unwrap().0.success);
+
+                persist_dir = follower.persist_dir.clone();
+                let staging_path = persist_dir.join("applied_index.tmp");
+                cache_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                fs::create_dir(&staging_path).unwrap();
+                assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+                fs::remove_dir(&staging_path).unwrap();
+
+                let mut damaged = fs::read(&cache_path).unwrap();
+                assert!(damaged.starts_with(DELETE_SUBQUERY_CACHE_MAGIC));
+                assert!(
+                    damaged.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                    "level={level}: sanity check that plaintext cache holds canary before flip"
+                );
+                // Flip a single byte in the trailing CRC32C checksum.
+                let last = damaged.len() - 1;
+                damaged[last] ^= 0x01;
+                assert!(decode_delete_subquery_cache(&cache_path, &damaged).is_err());
+                fs::write(&cache_path, &damaged).unwrap();
+                assert_eq!(read_names(&db), vec![keep_b.to_string(), keep_c.to_string()]);
+            }
+
+            // Enable KMS encryption on reopen: shard must open cleanly, leave zero plaintext
+            // values anywhere in the shard directory, and stop the DELETE with DbError::Storage.
+            {
+                let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                let kr = KeyRing::new(1, master_key);
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db2.clone(),
+                )
+                .with_key_ring(kr);
+                cfg.migrate_legacy_plaintext_raft = true;
+                cfg.apply_level_max_override = Some(level);
+                let follower2 = ShardRaftGroup::open(cfg).unwrap();
+                follower2.runtime.lock().unwrap().active_apply_level = level;
+
+                assert!(persist_dir.join(RAFT_TDE_MARKER_FILE).exists());
+                assert!(!persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists());
+                assert!(cache_path.exists());
+                let raw_sealed = fs::read(&cache_path).unwrap();
+                assert!(
+                    is_aead_envelope(&raw_sealed),
+                    "level={level}: damaged plaintext cache must be sealed during TDE switch-on"
+                );
+                assert_eq!(
+                    dir_contains_bytes(&persist_dir, canary.as_bytes()),
+                    None,
+                    "level={level}: no plaintext value may remain anywhere in shard folder"
+                );
+                assert_eq!(follower2.delete_subquery_cache_len(), 0);
+
+                let ae_commit = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: Vec::new(),
+                    leader_commit: 1,
+                };
+                assert!(follower2
+                    .handle_append_entries_deferred(&ae_commit)
+                    .unwrap()
+                    .0
+                    .success);
+                let err = follower2
+                    .apply_committed()
+                    .expect_err("sealed damaged cache must refuse span DELETE with subquery");
+                assert!(
+                    matches!(err, DbError::Storage(_)),
+                    "level={level}: expected DbError::Storage, got {err:?}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(DELETE_SUBQUERY_CACHE_FILE),
+                    "level={level}: error must name cache file, got {msg}"
+                );
+                assert!(
+                    msg.contains(DELETE_SUBQUERY_CACHE_RECOVERY_HINT),
+                    "level={level}: error must include move-aside recovery guidance, got {msg}"
+                );
+                assert_eq!(follower2.last_applied_index(), 0);
+                assert_eq!(
+                    read_names(&db2),
+                    vec![keep_b.to_string(), keep_c.to_string()],
+                    "level={level}: failing closed must delete zero additional spans"
+                );
+            }
+
+            // Resuming an interrupted migration when the damaged file is already sealed must also
+            // succeed without bricking open.
+            {
+                fs::remove_file(persist_dir.join(RAFT_TDE_MARKER_FILE)).unwrap();
+                fs::write(
+                    persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE),
+                    b"TDE_MIGRATING1
+",
+                )
+                .unwrap();
+                let db_resume = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                let kr = KeyRing::new(1, master_key);
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db_resume.clone(),
+                )
+                .with_key_ring(kr);
+                cfg.migrate_legacy_plaintext_raft = true;
+                cfg.apply_level_max_override = Some(level);
+                let follower_resume = ShardRaftGroup::open(cfg).unwrap();
+                assert!(persist_dir.join(RAFT_TDE_MARKER_FILE).exists());
+                assert!(!persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists());
+                assert_eq!(follower_resume.delete_subquery_cache_len(), 0);
+            }
+
+            // Move the damaged file aside while stopped and start again: DELETE now succeeds.
+            fs::rename(&cache_path, dir.join("delete_subquery_cache.state.aside")).unwrap();
+            {
+                let db3 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                let kr = KeyRing::new(1, master_key);
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db3.clone(),
+                )
+                .with_key_ring(kr);
+                cfg.apply_level_max_override = Some(level);
+                let follower3 = ShardRaftGroup::open(cfg).unwrap();
+                follower3.runtime.lock().unwrap().active_apply_level = level;
+
+                let ae_commit = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: Vec::new(),
+                    leader_commit: 1,
+                };
+                assert!(follower3
+                    .handle_append_entries_deferred(&ae_commit)
+                    .unwrap()
+                    .0
+                    .success);
+                follower3.apply_committed().unwrap();
+                assert_eq!(follower3.last_applied_index(), 1);
+                assert!(!cache_path.exists());
+                assert_eq!(follower3.delete_subquery_cache_len(), 0);
+                // Because the cache was moved aside after the first attempt already removed
+                // `canary`, re-evaluating `min(name)` selects and removes `keep_b`.
+                assert_eq!(read_names(&db3), vec![keep_c.to_string()]);
+            }
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// On shard open with encryption enabled (`raft_tde.marker` present), a valid plaintext
+    /// `delete_subquery_cache.state` whose entries all have `index <= persisted_applied` is
+    /// removed automatically, whereas a plaintext file with any entry `index > persisted_applied`
+    /// or a bad CRC32C checksum stays refused with `DbError::Storage` and move-aside recovery
+    /// guidance (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_cache_plaintext_with_tde_marker_prunes_applied_and_refuses_pending_or_damaged_levels_1_to_3()
+    {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let master_key = [0x7Cu8; 32];
+        let del_sql =
+            "DELETE FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+
+        let make_span = |tokens: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("tok_{tokens}"),
+            input_tokens: tokens,
+            start_ns: base_ns + tokens,
+            end_ns: base_ns + tokens + 10,
+            ..Span::default()
+        };
+        let read_tokens = |db: &TrajectDb| -> Vec<i64> {
+            db.query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+        let make_entry = |index: u64, val: i64| {
+            (
+                SpanDeleteSubqueryCacheKey {
+                    index,
+                    term: 1,
+                    step: 0,
+                    call_within_step: 0,
+                    subquery_order: 0,
+                    sql_text_hash: [index as u8; 32],
+                },
+                CachedSpanDeleteSubquery {
+                    columns_len: 1,
+                    rows: Arc::new(vec![vec![JsonValue::Int(val)]]),
+                },
+            )
+        };
+
+        for level in [1u32, 2, 3] {
+            for case in ["applied_valid", "pending_valid", "applied_bad_crc"] {
+                let dir = temp_dir(&format!("del_subq_plain_tde_{case}_l{level}"));
+                let cache_path;
+                let persist_dir;
+                {
+                    let kr = KeyRing::new(1, master_key);
+                    let mut db_cfg = DbConfig::new(dir.join("db"));
+                    db_cfg.key_ring = Some(kr.clone());
+                    let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                    for tokens in [1u64, 2, 3] {
+                        db.ingest_span(make_span(tokens)).unwrap();
+                    }
+                    db.flush().unwrap();
+
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db.clone(),
+                    )
+                    .with_key_ring(kr);
+                    cfg.apply_level_max_override = Some(level);
+                    let follower = ShardRaftGroup::open(cfg).unwrap();
+                    follower.runtime.lock().unwrap().active_apply_level = level;
+
+                    // Apply entry 1 cleanly so `persisted_applied == 1` and `raft_tde.marker` exists.
+                    let ae1 = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                                .to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    assert!(follower.handle_append_entries_deferred(&ae1).unwrap().0.success);
+                    follower.apply_committed().unwrap();
+                    assert_eq!(follower.last_applied_index(), 1);
+                    assert_eq!(read_tokens(&db), vec![2, 3]);
+
+                    // Append entry 2 uncommitted so reopen keeps `persisted_applied == 1`.
+                    let ae2 = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 1,
+                        prev_log_term: 1,
+                        entries: vec![RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                                .to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    assert!(follower.handle_append_entries_deferred(&ae2).unwrap().0.success);
+
+                    persist_dir = follower.persist_dir.clone();
+                    cache_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                    assert!(persist_dir.join(RAFT_TDE_MARKER_FILE).exists());
+                    assert!(!cache_path.exists());
+
+                    let mut entries = HashMap::new();
+                    let (k1, v1) = make_entry(1, 1);
+                    entries.insert(k1, v1);
+                    if case == "pending_valid" {
+                        // Mix an applied entry (index 1) and a pending entry (index 2 > 1).
+                        let (k2, v2) = make_entry(2, 2);
+                        entries.insert(k2, v2);
+                    }
+                    let mut plain = encode_delete_subquery_cache(&entries).unwrap();
+                    if case == "applied_bad_crc" {
+                        let last = plain.len() - 1;
+                        plain[last] ^= 0x01;
+                    }
+                    assert!(!is_aead_envelope(&plain));
+                    fs::write(&cache_path, &plain).unwrap();
+                }
+
+                // Reopen encrypted shard directory with `raft_tde.marker` and plaintext file.
+                {
+                    let kr = KeyRing::new(1, master_key);
+                    let mut db_cfg = DbConfig::new(dir.join("db"));
+                    db_cfg.key_ring = Some(kr.clone());
+                    let db2 = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db2.clone(),
+                    )
+                    .with_key_ring(kr);
+                    cfg.apply_level_max_override = Some(level);
+                    let follower2 = ShardRaftGroup::open(cfg).unwrap();
+                    follower2.runtime.lock().unwrap().active_apply_level = level;
+
+                    let ae_commit2 = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 2,
+                        prev_log_term: 1,
+                        entries: Vec::new(),
+                        leader_commit: 2,
+                    };
+                    assert!(follower2
+                        .handle_append_entries_deferred(&ae_commit2)
+                        .unwrap()
+                        .0
+                        .success);
+
+                    if case == "applied_valid" {
+                        assert!(
+                            !cache_path.exists(),
+                            "level={level}: applied valid plaintext cache must be removed on open"
+                        );
+                        assert_eq!(follower2.delete_subquery_cache_len(), 0);
+                        follower2.apply_committed().unwrap();
+                        assert_eq!(follower2.last_applied_index(), 2);
+                        assert!(!cache_path.exists());
+                        assert_eq!(read_tokens(&db2), vec![3]);
+                    } else {
+                        assert!(
+                            cache_path.exists(),
+                            "level={level} case={case}: pending or bad-CRC plaintext cache must remain on disk"
+                        );
+                        let err = follower2
+                            .apply_committed()
+                            .expect_err("pending or damaged plaintext cache must stay refused");
+                        assert!(
+                            matches!(err, DbError::Storage(_)),
+                            "level={level} case={case}: expected DbError::Storage, got {err:?}"
+                        );
+                        let msg = err.to_string();
+                        assert!(
+                            msg.contains(DELETE_SUBQUERY_CACHE_FILE),
+                            "level={level} case={case}: error must name cache file, got {msg}"
+                        );
+                        assert!(
+                            msg.contains("plaintext"),
+                            "level={level} case={case}: error must report refused plaintext cache, got {msg}"
+                        );
+                        assert!(
+                            msg.contains(DELETE_SUBQUERY_CACHE_RECOVERY_HINT),
+                            "level={level} case={case}: error must include move-aside recovery guidance, got {msg}"
+                        );
+                        assert_eq!(follower2.last_applied_index(), 1);
+                        assert_eq!(read_tokens(&db2), vec![2, 3]);
+                    }
                 }
                 let _ = fs::remove_dir_all(&dir);
             }
