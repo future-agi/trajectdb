@@ -378,7 +378,7 @@ A remote segment that holds rows from both before and after a waiting erasure (f
 
 #### Recovery for a different `--node-id` (including `trajectdb scrub`)
 
-Starting with another `--node-id` while a waiting erasure exists is refused so another node does not alter the owning node's manifest. Because `trajectdb scrub` opens the directory using the default node ID, start the server once with its own `--node-id` to finish the waiting erasure, then run `scrub`.
+Starting with another `--node-id` while a waiting erasure exists is refused so another node does not alter the owning node's manifest. Because `trajectdb scrub` opens the directory using the default node ID, start the server once with its own `--node-id` to finish the waiting erasure, then run `scrub`. While an erasure waits in a data directory, do not start an empty directory with the same `--node-id` on the same prefix: when the old directory starts again, rows of the erased user that the new one wrote at lower log positions are removed too.
 
 #### Recovery for wrong flags or prefix
 

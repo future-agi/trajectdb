@@ -6608,6 +6608,815 @@ fn waiting_erasure_cleans_list() {
     }
 }
 
+struct SetupDState {
+    root: PathBuf,
+    data_dir: PathBuf,
+    store_dir: PathBuf,
+    reader_dir: PathBuf,
+    raw_store: Arc<dyn ObjectStore>,
+    prefix: String,
+    node_id: String,
+    d_key: String,
+    old_k_key: String,
+    k2_key: String,
+}
+
+fn build_setup_d(tag: &str, k_has_u1: bool, delete_old_k: bool) -> SetupDState {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::fst_index::tidx_key_for_segment_key;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "we-d-{tag}-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let reader_dir = root.join("reader");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p".to_string();
+    let node_id = "n1".to_string();
+    let base_start = waiting_erasure_base_hour_ns();
+    let d_key = format!("cold/{node_id}/segments/seg_00000001.tseg");
+
+    // 1. Run with `--object-store` only (without `--object-store-primary`) and offload file D
+    //    holding rows of u1 and u2 to `cold/n1/segments/...`.
+    {
+        let mut cfg = waiting_erasure_detached_cfg(&data_dir, &node_id, None);
+        cfg.cold_store = Some(Arc::clone(&raw_store));
+        let db = TrajectDb::open(cfg).unwrap();
+        let d_spans = vec![
+            waiting_erasure_span(1, "u1", "d_u1_1", base_start + 1_000, None),
+            waiting_erasure_span(2, "u1", "d_u1_2", base_start + 2_000, None),
+            waiting_erasure_span(101, "u2", "d_u2_1", base_start + 101_000, None),
+            waiting_erasure_span(102, "u2", "d_u2_2", base_start + 102_000, None),
+        ];
+        db.ingest_spans(d_spans).unwrap();
+        db.flush().unwrap();
+        {
+            let mut inner = db.inner.write().unwrap();
+            assert_eq!(inner.columnar.segments.len(), 1);
+            let seg_id = inner.columnar.segments[0].zonemap.segment_id;
+            let local_path = inner.columnar.segments[0].path.clone();
+            let raw_seg = fs::read(&local_path).unwrap();
+            raw_store.put(&d_key, &raw_seg).unwrap();
+            let tidx_local = inner.columnar.segments[0].tidx_path();
+            if tidx_local.exists() {
+                raw_store
+                    .put(&tidx_key_for_segment_key(&d_key), &fs::read(&tidx_local).unwrap())
+                    .unwrap();
+            }
+            assert!(
+                inner
+                    .columnar
+                    .mark_segment_cold(seg_id, d_key.clone(), Arc::clone(&raw_store))
+                    .unwrap()
+            );
+        }
+        drop(db);
+    }
+
+    // 2. Run as primary under prefix `P` (publishing K) while local MANIFEST still names D,
+    //    then make the bucket unreadable and run `DELETE USER u1`.
+    let entry_k = {
+        let cfg = waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&faulty_store),
+            &prefix,
+            &node_id,
+            None,
+        );
+        let db = TrajectDb::open(cfg).unwrap();
+        let mut k_spans = Vec::new();
+        if k_has_u1 {
+            k_spans.push(waiting_erasure_span(11, "u1", "k_u1_1", base_start + 11_000, None));
+            k_spans.push(waiting_erasure_span(12, "u1", "k_u1_2", base_start + 12_000, None));
+        }
+        k_spans.push(waiting_erasure_span(111, "u2", "k_u2_1", base_start + 111_000, None));
+        k_spans.push(waiting_erasure_span(112, "u2", "k_u2_2", base_start + 112_000, None));
+        db.ingest_spans(k_spans).unwrap();
+        db.flush().unwrap();
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), &prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 1);
+        let entry_k = segs[0].clone();
+
+        let manifest_txt = fs::read_to_string(data_dir.join("segments").join("MANIFEST")).unwrap();
+        assert!(
+            manifest_txt.contains(&entry_k.object_key) && manifest_txt.contains(&d_key),
+            "{tag}: local MANIFEST must name both K and D: {manifest_txt}"
+        );
+
+        fail_reads.store(true, Ordering::Release);
+        assert!(
+            db.delete_user_data("u1").is_err(),
+            "{tag}: delete_user_data must fail when bucket cannot be read"
+        );
+        entry_k
+    };
+
+    // 3. Start without the bucket, write a flush, and verify the note and both cold refs stay.
+    {
+        let detached = TrajectDb::open(waiting_erasure_detached_cfg(&data_dir, &node_id, None))
+            .unwrap();
+        assert!(
+            data_dir
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{tag}: detached start must keep waiting erasure note"
+        );
+        detached
+            .ingest_spans(vec![waiting_erasure_span(
+                502,
+                "u3",
+                "u3_1",
+                base_start + 501_000,
+                None,
+            )])
+            .unwrap();
+        detached.flush().unwrap();
+        drop(detached);
+
+        assert!(
+            data_dir
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{tag}: note must stay after detached flush"
+        );
+        let manifest_txt = fs::read_to_string(data_dir.join("segments").join("MANIFEST")).unwrap();
+        assert!(
+            manifest_txt.contains(&entry_k.object_key) && manifest_txt.contains(&d_key),
+            "{tag}: local MANIFEST must still name K and D after detached flush: {manifest_txt}"
+        );
+    }
+
+    // 4. Bucket readable again: retire K into K2 in prefix P's manifest list.
+    fail_reads.store(false, Ordering::Release);
+    let catalog = ManifestCatalog::new(Arc::clone(&raw_store), &prefix);
+    let mut entry_k2 = entry_k.clone();
+    entry_k2.object_key = format!("{prefix}/segments/seg_{:08}_k2.tseg", entry_k.segment_id);
+    raw_store
+        .put(&entry_k2.object_key, &raw_store.get(&entry_k.object_key).unwrap())
+        .unwrap();
+    let old_tidx = tidx_key_for_segment_key(&entry_k.object_key);
+    if raw_store.exists(&old_tidx).unwrap() {
+        raw_store
+            .put(
+                &tidx_key_for_segment_key(&entry_k2.object_key),
+                &raw_store.get(&old_tidx).unwrap(),
+            )
+            .unwrap();
+    }
+    catalog
+        .replace_segments_cas(
+            None,
+            std::slice::from_ref(&entry_k.object_key),
+            std::slice::from_ref(&entry_k2),
+            0,
+            16,
+        )
+        .unwrap();
+    if delete_old_k {
+        let _ = raw_store.delete(&entry_k.object_key);
+        let _ = raw_store.delete(&old_tidx);
+        assert!(!raw_store.exists(&entry_k.object_key).unwrap());
+    }
+
+    SetupDState {
+        root,
+        data_dir,
+        store_dir,
+        reader_dir,
+        raw_store,
+        prefix,
+        node_id,
+        d_key,
+        old_k_key: entry_k.object_key,
+        k2_key: entry_k2.object_key,
+    }
+}
+
+fn expected_setup_d_rows() -> Vec<(String, String)> {
+    vec![
+        ("u2".to_string(), "d_u2_1".to_string()),
+        ("u2".to_string(), "d_u2_2".to_string()),
+        ("u2".to_string(), "k_u2_1".to_string()),
+        ("u2".to_string(), "k_u2_2".to_string()),
+        ("u3".to_string(), "u3_1".to_string()),
+    ]
+}
+
+#[test]
+fn waiting_erasure_plain_cold_tier_cleans_both() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::fst_index::tidx_key_for_segment_key;
+
+    let st = build_setup_d("case1", true, true);
+    let note_path = st.data_dir.join("segments").join("deferred_gdpr_purges.ledger");
+    let manifest_path = st.data_dir.join("segments").join("MANIFEST");
+
+    let cfg = waiting_erasure_primary_cfg(
+        &st.data_dir,
+        Arc::clone(&st.raw_store),
+        &st.prefix,
+        &st.node_id,
+        None,
+    );
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(!note_path.exists(), "case 1: note must be gone after primary start");
+    assert_eq!(
+        waiting_erasure_query_rows(&db),
+        expected_setup_d_rows(),
+        "case 1: no row of u1 from K2 or D; u2 rows of D visible once"
+    );
+    assert!(
+        !st.raw_store.exists(&st.d_key).unwrap(),
+        "case 1: object D must be deleted from bucket"
+    );
+    assert!(
+        !st.raw_store.exists(&tidx_key_for_segment_key(&st.d_key)).unwrap(),
+        "case 1: object D .tidx must be deleted from bucket"
+    );
+    let manifest_txt = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        !manifest_txt.contains(&st.old_k_key) && !manifest_txt.contains(&st.d_key),
+        "case 1: local MANIFEST must name neither K nor D: {manifest_txt}"
+    );
+    let catalog = ManifestCatalog::new(Arc::clone(&st.raw_store), &st.prefix);
+    let listed = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(st.raw_store.as_ref())
+        .unwrap();
+    assert_eq!(listed.len(), 1, "case 1: K2' must be in list");
+    assert_ne!(listed[0].object_key, st.k2_key, "case 1: list must hold cleaned K2', not K2");
+    assert!(!st.raw_store.exists(&st.k2_key).unwrap(), "case 1: replaced K2 must be deleted");
+
+    let reader = TrajectDb::open(waiting_erasure_reader_cfg(
+        &st.reader_dir,
+        Arc::clone(&st.raw_store),
+        &st.prefix,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(
+        waiting_erasure_query_rows(&reader),
+        vec![
+            ("u2".to_string(), "k_u2_1".to_string()),
+            ("u2".to_string(), "k_u2_2".to_string()),
+        ]
+    );
+    drop(reader);
+    drop(db);
+
+    let db2 = TrajectDb::open(cfg).unwrap();
+    assert!(!note_path.exists());
+    assert_eq!(waiting_erasure_query_rows(&db2), expected_setup_d_rows());
+    drop(db2);
+    let _ = fs::remove_dir_all(&st.root);
+}
+
+#[test]
+fn waiting_erasure_plain_cold_tier_clean_list() {
+    let st = build_setup_d("case2", false, false);
+    let note_path = st.data_dir.join("segments").join("deferred_gdpr_purges.ledger");
+    let manifest_path = st.data_dir.join("segments").join("MANIFEST");
+
+    let db = TrajectDb::open(waiting_erasure_primary_cfg(
+        &st.data_dir,
+        Arc::clone(&st.raw_store),
+        &st.prefix,
+        &st.node_id,
+        None,
+    ))
+    .unwrap();
+    assert!(!note_path.exists(), "case 2: note must be gone");
+    assert_eq!(
+        waiting_erasure_query_rows(&db),
+        expected_setup_d_rows(),
+        "case 2: D cleaned, u2 rows visible once, zero u1 rows"
+    );
+    assert!(
+        !st.raw_store.exists(&st.d_key).unwrap(),
+        "case 2: object D must be deleted"
+    );
+    assert!(
+        !st.raw_store.exists(&st.old_k_key).unwrap(),
+        "case 2: retired old K must be deleted from waiting_erasure_refs"
+    );
+    let manifest_txt = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        !manifest_txt.contains(&st.old_k_key) && !manifest_txt.contains(&st.d_key),
+        "case 2: local MANIFEST must name neither K nor D: {manifest_txt}"
+    );
+    drop(db);
+
+    // Start with `--object-store` only (without `--object-store-primary`): no row of u1.
+    let mut cold_only_cfg = waiting_erasure_detached_cfg(&st.data_dir, &st.node_id, None);
+    cold_only_cfg.cold_store = Some(Arc::clone(&st.raw_store));
+    let cold_only = TrajectDb::open(cold_only_cfg).unwrap();
+    assert!(!note_path.exists());
+    assert_eq!(
+        waiting_erasure_query_rows(&cold_only),
+        expected_setup_d_rows(),
+        "case 2: cold-only restart must show zero rows of u1"
+    );
+    drop(cold_only);
+    let _ = fs::remove_dir_all(&st.root);
+}
+
+#[test]
+fn waiting_erasure_plain_cold_tier_unreadable_d() {
+    use crate::storage::compactor::ManifestCatalog;
+
+    struct FailKeyReadStore {
+        inner: Arc<dyn ObjectStore>,
+        blocked_key: String,
+        fail: Arc<AtomicBool>,
+    }
+    impl ObjectStore for FailKeyReadStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            if key == self.blocked_key && self.fail.load(Ordering::Acquire) {
+                return Err(DbError::Storage(format!("injected read error on {key}")));
+            }
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            if key == self.blocked_key && self.fail.load(Ordering::Acquire) {
+                return Err(DbError::Storage(format!("injected head error on {key}")));
+            }
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            if key == self.blocked_key && self.fail.load(Ordering::Acquire) {
+                return Err(DbError::Storage(format!("injected range error on {key}")));
+            }
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let st = build_setup_d("case5", true, true);
+    let note_path = st.data_dir.join("segments").join("deferred_gdpr_purges.ledger");
+    let manifest_path = st.data_dir.join("segments").join("MANIFEST");
+    let fail_d = Arc::new(AtomicBool::new(true));
+    let blocked_store: Arc<dyn ObjectStore> = Arc::new(FailKeyReadStore {
+        inner: Arc::clone(&st.raw_store),
+        blocked_key: st.d_key.clone(),
+        fail: Arc::clone(&fail_d),
+    });
+
+    // D cannot be read -> primary start must fail, keeping note and both D and K in MANIFEST.
+    assert!(
+        TrajectDb::open(waiting_erasure_primary_cfg(
+            &st.data_dir,
+            Arc::clone(&blocked_store),
+            &st.prefix,
+            &st.node_id,
+            None,
+        ))
+        .is_err(),
+        "case 5: primary start must fail when D cannot be read"
+    );
+    assert!(note_path.exists(), "case 5: note must stay after unreadable D");
+    let manifest_after_fail = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        manifest_after_fail.contains(&st.d_key) && manifest_after_fail.contains(&st.old_k_key),
+        "case 5: MANIFEST must still name D and K after failure: {manifest_after_fail}"
+    );
+
+    // Next start with readable D succeeds as in case 1.
+    fail_d.store(false, Ordering::Release);
+    let db = TrajectDb::open(waiting_erasure_primary_cfg(
+        &st.data_dir,
+        Arc::clone(&blocked_store),
+        &st.prefix,
+        &st.node_id,
+        None,
+    ))
+    .unwrap();
+    assert!(!note_path.exists(), "case 5: note must be gone after recovery");
+    assert_eq!(waiting_erasure_query_rows(&db), expected_setup_d_rows());
+    assert!(!st.raw_store.exists(&st.d_key).unwrap(), "case 5: object D must be gone");
+    let manifest_after_ok = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        !manifest_after_ok.contains(&st.old_k_key) && !manifest_after_ok.contains(&st.d_key),
+        "case 5: MANIFEST must name neither K nor D after recovery: {manifest_after_ok}"
+    );
+    let catalog = ManifestCatalog::new(Arc::clone(&st.raw_store), &st.prefix);
+    let listed = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(st.raw_store.as_ref())
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_ne!(listed[0].object_key, st.k2_key, "case 5: K2' must be in list");
+    drop(db);
+    let _ = fs::remove_dir_all(&st.root);
+}
+
+#[test]
+fn waiting_erasure_attach_crash_child() {
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let (Some(dir), Some(store_dir)) = (
+        std::env::var_os(WAITING_ERASURE_CRASH_DIR_ENV),
+        std::env::var_os(WAITING_ERASURE_CRASH_STORE_ENV),
+    ) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let store_dir = PathBuf::from(store_dir);
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let cfg = waiting_erasure_primary_cfg(&dir, store, "p", "n1", None);
+    match TrajectDb::open(cfg) {
+        Ok(_) => panic!("armed attach crash point was not reached (open succeeded)"),
+        Err(e) => panic!("armed attach crash point was not reached (open error: {e:?})"),
+    }
+}
+
+#[test]
+fn waiting_erasure_plain_cold_tier_stop_after_attach_manifest() {
+    use crate::storage::compactor::ManifestCatalog;
+
+    let st = build_setup_d("case6", true, true);
+    let note_path = st.data_dir.join("segments").join("deferred_gdpr_purges.ledger");
+    let manifest_path = st.data_dir.join("segments").join("MANIFEST");
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::waiting_erasure_attach_crash_child"),
+        None => "waiting_erasure_attach_crash_child".to_string(),
+    };
+
+    // Stop directly after attach has written MANIFEST (before step 8 finishes).
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(WAITING_ERASURE_CRASH_DIR_ENV, &st.data_dir)
+        .env(WAITING_ERASURE_CRASH_STORE_ENV, &st.store_dir)
+        .env(crate::fault_hooks::ABORT_AT_ENV, "attach_cold_after_manifest")
+        .output()
+        .expect("spawn attach crash child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && stderr.contains("crash point 'attach_cold_after_manifest' reached"),
+        "case 6: child must abort after attach MANIFEST write; status={:?}, stderr={stderr}",
+        out.status
+    );
+    assert!(note_path.exists(), "case 6: note must stay after crash");
+    let manifest_after_crash = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        manifest_after_crash.contains(&st.old_k_key) && !manifest_after_crash.contains(&st.d_key),
+        "case 6: post-attach MANIFEST must still name K (via waiting_erasure_refs) and drop D: {manifest_after_crash}"
+    );
+
+    // Start without the bucket: note stays, u1 stays absent from every answer.
+    {
+        let detached = TrajectDb::open(waiting_erasure_detached_cfg(
+            &st.data_dir,
+            &st.node_id,
+            None,
+        ))
+        .unwrap();
+        assert!(note_path.exists(), "case 6: detached start must keep waiting erasure note");
+        let rows = waiting_erasure_query_rows(&detached);
+        assert!(
+            rows.iter().all(|(u, _)| u != "u1"),
+            "case 6: u1 must stay away from every answer in detached start: {rows:?}"
+        );
+        assert_eq!(
+            rows,
+            vec![
+                ("u2".to_string(), "d_u2_1".to_string()),
+                ("u2".to_string(), "d_u2_2".to_string()),
+                ("u3".to_string(), "u3_1".to_string()),
+            ],
+            "case 6: detached start must show cleaned D's u2 rows and local flush"
+        );
+        drop(detached);
+        assert!(note_path.exists(), "case 6: note must remain after detached close");
+    }
+
+    // Primary start finishes cleanly as in case 1 (nothing names D even if D stayed in bucket).
+    let db = TrajectDb::open(waiting_erasure_primary_cfg(
+        &st.data_dir,
+        Arc::clone(&st.raw_store),
+        &st.prefix,
+        &st.node_id,
+        None,
+    ))
+    .unwrap();
+    assert!(!note_path.exists(), "case 6: note must be gone after primary start");
+    assert_eq!(
+        waiting_erasure_query_rows(&db),
+        expected_setup_d_rows(),
+        "case 6: u2 rows of D must appear once, zero u1 rows"
+    );
+    let manifest_final = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        !manifest_final.contains(&st.old_k_key) && !manifest_final.contains(&st.d_key),
+        "case 6: final MANIFEST must name neither K nor D: {manifest_final}"
+    );
+    let catalog = ManifestCatalog::new(Arc::clone(&st.raw_store), &st.prefix);
+    let listed = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(st.raw_store.as_ref())
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_ne!(listed[0].object_key, st.k2_key, "case 6: K2' must be in list");
+    drop(db);
+    let _ = fs::remove_dir_all(&st.root);
+}
+
+#[test]
+fn waiting_erasure_bg_refresh_mounts_concurrent_compact() {
+    use crate::storage::compactor::{ManifestCatalog, StatelessCompactor};
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    type CasHook = Arc<dyn Fn(&str) + Send + Sync>;
+    struct CleanCompactHookStore {
+        inner: Arc<dyn ObjectStore>,
+        on_before_manifest_cas: Mutex<Option<CasHook>>,
+    }
+    impl ObjectStore for CleanCompactHookStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            let is_manifest = key.contains("/manifests/v") && key.ends_with(".json");
+            if is_manifest {
+                let hook = self.on_before_manifest_cas.lock().unwrap().clone();
+                if let Some(h) = hook {
+                    h(key);
+                }
+            }
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "we-case11-bg-refresh-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let comp_dir = root.join("compactor");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p";
+    let node_id = "n1";
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let h1_start = waiting_erasure_base_hour_ns();
+    let h2_start = h1_start + hour_ns;
+
+    // Publish two clean files in hour H1 and one dirty file (holding u1 + u2) in hour H2 so
+    // `compact_once(2, 250_000)` deterministically compacts ONLY the two clean files!
+    let (clean_keys, dirty_key) = {
+        let cfg = waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&faulty_store),
+            prefix,
+            node_id,
+            None,
+        );
+        let db = TrajectDb::open(cfg).unwrap();
+        db.ingest_spans(vec![
+            waiting_erasure_span(101, "u2", "u2_c1_1", h1_start + 1_000, None),
+            waiting_erasure_span(102, "u2", "u2_c1_2", h1_start + 2_000, None),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        db.ingest_spans(vec![
+            waiting_erasure_span(103, "u2", "u2_c2_1", h1_start + 3_000, None),
+            waiting_erasure_span(104, "u2", "u2_c2_2", h1_start + 4_000, None),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        db.ingest_spans(vec![
+            waiting_erasure_span(1, "u1", "u1_1", h2_start + 1_000, None),
+            waiting_erasure_span(2, "u1", "u1_2", h2_start + 2_000, None),
+            waiting_erasure_span(201, "u2", "u2_d1_1", h2_start + 3_000, None),
+            waiting_erasure_span(202, "u2", "u2_d1_2", h2_start + 4_000, None),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 3);
+        let clean_keys: HashSet<String> = segs
+            .iter()
+            .filter(|s| s.min_start_ns < h2_start)
+            .map(|s| s.object_key.clone())
+            .collect();
+        assert_eq!(clean_keys.len(), 2);
+        let dirty_key = segs
+            .iter()
+            .find(|s| s.min_start_ns >= h2_start)
+            .unwrap()
+            .object_key
+            .clone();
+
+        fail_reads.store(true, Ordering::Release);
+        assert!(db.delete_user_data("u1").is_err());
+        (clean_keys, dirty_key)
+    };
+
+    // Detached open notes waiting erasure and flushes u3_1 locally.
+    {
+        let detached = TrajectDb::open(waiting_erasure_detached_cfg(&data_dir, node_id, None))
+            .unwrap();
+        detached
+            .ingest_spans(vec![waiting_erasure_span(
+                502,
+                "u3",
+                "u3_1",
+                h2_start + 500_000,
+                None,
+            )])
+            .unwrap();
+        detached.flush().unwrap();
+        drop(detached);
+    }
+
+    fail_reads.store(false, Ordering::Release);
+    let compactor = Arc::new(
+        StatelessCompactor::new("c1", Arc::clone(&raw_store), prefix, &comp_dir, None).unwrap(),
+    );
+    let hook_fired = Arc::new(AtomicBool::new(false));
+    let compactor_output_key: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let compactor_retired_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook_store = Arc::new(CleanCompactHookStore {
+        inner: Arc::clone(&raw_store),
+        on_before_manifest_cas: Mutex::new(None),
+    });
+    {
+        let comp = Arc::clone(&compactor);
+        let fired = Arc::clone(&hook_fired);
+        let out_slot = Arc::clone(&compactor_output_key);
+        let ret_slot = Arc::clone(&compactor_retired_keys);
+        *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_| {
+            if !fired.swap(true, Ordering::AcqRel) {
+                let rep = comp.compact_once(2, 250_000).unwrap();
+                assert!(rep.committed, "case 11: compact_once over two clean files must commit");
+                *out_slot.lock().unwrap() = rep.output_key;
+                *ret_slot.lock().unwrap() = rep.retired_keys;
+            }
+        }));
+    }
+
+    // Open primary with short background refresh poll interval so the background tailer picks up
+    // the compactor's merged clean file automatically after open finishes.
+    let hook_arc: Arc<dyn ObjectStore> = hook_store;
+    let mut cfg = waiting_erasure_primary_cfg(&data_dir, hook_arc, prefix, node_id, None);
+    cfg.manifest_poll_interval_ms = 25;
+    let db = TrajectDb::open(cfg).unwrap();
+    assert!(hook_fired.load(Ordering::Acquire), "case 11: compactor hook must have fired");
+    assert!(
+        !data_dir
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists(),
+        "case 11: note must be gone"
+    );
+
+    let merged_key = compactor_output_key
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("case 11: compactor must produce output key");
+    let retired_set: HashSet<String> = compactor_retired_keys
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        retired_set, clean_keys,
+        "case 11: compactor must have merged the two clean files, not the dirty file ({dirty_key})"
+    );
+
+    let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+    let final_manifest = catalog.load_latest().unwrap().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while db.reader_manifest_epoch() < final_manifest.epoch
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        db.reader_manifest_epoch(),
+        final_manifest.epoch,
+        "case 11: background refresh must advance to the newest epoch"
+    );
+
+    let mounted_remote_keys: HashSet<String> = {
+        let inner = db.inner.read().unwrap();
+        inner
+            .columnar
+            .segments
+            .iter()
+            .filter_map(|s| s.remote_key.clone())
+            .collect()
+    };
+    assert!(
+        mounted_remote_keys.contains(&merged_key),
+        "case 11: background refresh must mount compactor's output {merged_key}; mounted={mounted_remote_keys:?}"
+    );
+    for old_clean in &clean_keys {
+        assert!(
+            !mounted_remote_keys.contains(old_clean),
+            "case 11: retired clean file {old_clean} must be unmounted after background refresh"
+        );
+    }
+
+    let expected = vec![
+        ("u2".to_string(), "u2_c1_1".to_string()),
+        ("u2".to_string(), "u2_c1_2".to_string()),
+        ("u2".to_string(), "u2_c2_1".to_string()),
+        ("u2".to_string(), "u2_c2_2".to_string()),
+        ("u2".to_string(), "u2_d1_1".to_string()),
+        ("u2".to_string(), "u2_d1_2".to_string()),
+        ("u3".to_string(), "u3_1".to_string()),
+    ];
+    assert_eq!(
+        waiting_erasure_query_rows(&db),
+        expected,
+        "case 11: no row twice, none missing, zero u1 rows"
+    );
+    drop(db);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn waiting_erasure_same_name() {
     use crate::storage::compactor::{ManifestCatalog, StatelessCompactor};

@@ -5980,7 +5980,6 @@ impl TrajectDb {
         let mut initial_mounted_eval_keys: HashSet<String> = HashSet::new();
         let mut initial_ct_manifest_key: Option<String> = None;
         let mut note_waits = false;
-        let mut reconciled_dropped_keys: Vec<String> = Vec::new();
         let mut initial_mounted_manifest: Option<crate::storage::compactor::ObjectStoreManifest> =
             None;
         let mut has_local_wal_at_open = false;
@@ -5998,14 +5997,12 @@ impl TrajectDb {
                 && !read_only
                 && (columnar.has_pending_cold() || columnar.has_deferred_gdpr_purges())
             {
-                let (waits, dropped) = columnar.reconcile_primary_references(
+                note_waits = columnar.reconcile_primary_references(
                     cs.clone(),
                     &config.object_store_prefix,
                     &config.node_id,
                     has_local_wal,
                 )?;
-                note_waits = waits;
-                reconciled_dropped_keys = dropped;
             }
             let segs_before_open_attach: HashSet<(u64, PathBuf)> = columnar
                 .segments
@@ -8370,7 +8367,6 @@ impl TrajectDb {
                 &config.node_id,
                 has_local_wal_at_open,
                 initial_mounted_manifest.take(),
-                &reconciled_dropped_keys,
                 |dropped_ids| {
                     let batch_ids: HashSet<[u8; 24]> =
                         dropped_ids.iter().map(|&(packed, _)| packed).collect();
