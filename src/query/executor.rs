@@ -26148,6 +26148,29 @@ fn resolve_custom_pred_col<'a>(
     resolve_custom_pred_col_with_aliases(raw_col, schema, None)
 }
 
+/// Normalize 8-digit basic ISO date text (`YYYYMMDD` -> `YYYY-MM-DD`) for `Date`/`Date32`
+/// predicate list pushdown (`OR`, `IN`, `NOT IN`). Returns `None` when a converted date falls
+/// outside `CtTemporalKind::DateDays::str_to_ns_u64` (before 1970 or after 2262-04-11) so the
+/// caller pushes nothing and lets row-by-row evaluation decide.
+fn normalize_date_pred_str_list(
+    col_ty: Option<&CustomColType>,
+    strs: Vec<String>,
+) -> Option<Vec<String>> {
+    if !matches!(col_ty, Some(CustomColType::Date | CustomColType::Date32)) {
+        return Some(strs);
+    }
+    let mut out = Vec::with_capacity(strs.len());
+    for s in strs {
+        if let Some(norm) = crate::storage::custom_tables::normalize_basic_iso_date_str(&s) {
+            crate::storage::custom_tables::CtTemporalKind::DateDays.str_to_ns_u64(&norm)?;
+            out.push(norm);
+        } else {
+            out.push(s);
+        }
+    }
+    Some(out)
+}
+
 fn push_ct_cmp_pred(
     raw_col: &str,
     op: BinOp,
@@ -26240,6 +26263,19 @@ fn push_ct_cmp_pred(
             | CustomColType::DateTime64Tz(_, _),
         ) => match val {
             JsonValue::String(s) => {
+                if matches!(col_ty, Some(CustomColType::Date | CustomColType::Date32))
+                    && let Some(norm) =
+                        crate::storage::custom_tables::normalize_basic_iso_date_str(s)
+                {
+                    if crate::storage::custom_tables::CtTemporalKind::DateDays
+                        .str_to_ns_u64(&norm)
+                        .is_some()
+                    {
+                        push_str(col, op, norm, out);
+                        return is_declared;
+                    }
+                    return false;
+                }
                 if legacy_dml_temporal_apply() {
                     let has_iso_sep =
                         s.contains('T') || s.contains('t') || s.ends_with('Z') || s.ends_with('z');
@@ -26489,6 +26525,9 @@ fn collect_custom_ct_predicates_with_aliases(
                                 && !s.ends_with('z')
                         }) =>
                         {
+                            let Some(strs) = normalize_date_pred_str_list(col_ty, strs) else {
+                                return false;
+                            };
                             out.push(CtColPred::InStr(col, strs));
                             return is_declared;
                         }
@@ -26803,6 +26842,9 @@ fn collect_custom_ct_predicates_with_aliases(
                                 && !s.ends_with('z')
                         }) =>
                         {
+                            let Some(strs) = normalize_date_pred_str_list(col_ty, strs) else {
+                                return false;
+                            };
                             out.push(CtColPred::InStr(col, strs));
                             is_declared
                         }
@@ -26931,6 +26973,9 @@ fn collect_custom_ct_predicates_with_aliases(
                             && !s.ends_with('z')
                     }) =>
                     {
+                        let Some(strs) = normalize_date_pred_str_list(col_ty, strs) else {
+                            return false;
+                        };
                         out.push(CtColPred::NotInStr(col, strs));
                         is_declared
                     }
@@ -58976,6 +59021,39 @@ fn compare_sql_pred_exprs(
 }
 
 #[inline]
+fn col_type_is_date_days(ty: Option<&CustomColType>) -> bool {
+    ty.is_some_and(|ct| {
+        crate::storage::custom_tables::CtTemporalKind::from_col_type(ct)
+            == crate::storage::custom_tables::CtTemporalKind::DateDays
+    })
+}
+
+/// Convert a date-comparison operand to full-range `i128` UTC nanoseconds after an 8-digit basic
+/// ISO date text has been normalized: texts are parsed with `parse_strict_temporal_detailed`
+/// (supporting any calendar year, including pre-1970 and post-2262) while numeric values follow
+/// `temporal_operand_to_unix_ns`.
+#[inline]
+fn date_cmp_operand_to_unix_ns_i128(
+    val: &JsonValue,
+    own_ty: Option<&CustomColType>,
+    sibling_ty: Option<&CustomColType>,
+) -> Option<i128> {
+    match val {
+        JsonValue::String(s) => match crate::storage::custom_tables::parse_strict_temporal_detailed(s)
+        {
+            Ok(crate::storage::custom_tables::ParsedTemporal::DateTime { utc_ns, .. }) => {
+                Some(utc_ns)
+            }
+            _ => None,
+        },
+        JsonValue::Int(_) | JsonValue::Float(_) => {
+            temporal_operand_to_unix_ns(val, own_ty, sibling_ty, false)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
 fn compare_sql_pred_exprs_in_row(
     lv: &JsonValue,
     rv: &JsonValue,
@@ -58998,6 +59076,37 @@ fn compare_sql_pred_exprs_in_row(
     };
     let l_raw_ns = expr_is_already_unix_ns_in_ctx(left, ctx);
     let r_raw_ns = expr_is_already_unix_ns_in_ctx(right, ctx);
+    let mut lv_norm_owned: Option<JsonValue> = None;
+    let mut rv_norm_owned: Option<JsonValue> = None;
+    let l_is_date = !l_raw_ns && col_type_is_date_days(lt_ty);
+    let r_is_date = !r_raw_ns && col_type_is_date_days(rt_ty);
+    if !ctx.is_legacy_temporal_eval()
+        && ((l_is_date && (r_is_date || (rt_ty.is_none() && !r_raw_ns)))
+            || (r_is_date && (l_is_date || (lt_ty.is_none() && !l_raw_ns))))
+    {
+        if let JsonValue::String(s) = lv
+            && let Some(norm) = crate::storage::custom_tables::normalize_basic_iso_date_str(s)
+        {
+            lv_norm_owned = Some(JsonValue::String(norm));
+        }
+        if let JsonValue::String(s) = rv
+            && let Some(norm) = crate::storage::custom_tables::normalize_basic_iso_date_str(s)
+        {
+            rv_norm_owned = Some(JsonValue::String(norm));
+        }
+        if lv_norm_owned.is_some() || rv_norm_owned.is_some() {
+            let lv_eff = lv_norm_owned.as_ref().unwrap_or(lv);
+            let rv_eff = rv_norm_owned.as_ref().unwrap_or(rv);
+            if let (Some(na), Some(nb)) = (
+                date_cmp_operand_to_unix_ns_i128(lv_eff, lt_ty, rt_ty),
+                date_cmp_operand_to_unix_ns_i128(rv_eff, rt_ty, lt_ty),
+            ) {
+                return Some(SqlPredCmp::Ordered(na.cmp(&nb)));
+            }
+        }
+    }
+    let lv = lv_norm_owned.as_ref().unwrap_or(lv);
+    let rv = rv_norm_owned.as_ref().unwrap_or(rv);
     let is_ts = lt_ty.is_some()
         || rt_ty.is_some()
         || l_raw_ns
@@ -60177,17 +60286,50 @@ fn eval_literal_list(
     let lhs_is_ts = lhs_ty.is_some() || lhs_already_ns || expr_is_temporal_in_ctx(lhs, ctx);
     let is_ts = expr_is_timestamp_col(lhs) || active_declared_ts || lhs_is_ts;
     let lhs_raw_ns = expr_is_already_unix_ns_in_ctx(lhs, ctx);
+    let lhs_is_date =
+        !ctx.is_legacy_temporal_eval() && !lhs_raw_ns && col_type_is_date_days(lhs_ty);
+    let lhs_norm_owned = if lhs_is_date
+        && let JsonValue::String(s) = value
+    {
+        crate::storage::custom_tables::normalize_basic_iso_date_str(s).map(JsonValue::String)
+    } else {
+        None
+    };
+    let value = lhs_norm_owned.as_ref().unwrap_or(value);
     let lhs_ns = if lhs_is_ts && !ctx.is_legacy_temporal_eval() {
         temporal_operand_to_unix_ns(value, lhs_ty, lhs_ty, lhs_raw_ns)
     } else {
         None
     };
+    let mut lhs_date_ns: Option<Option<i128>> = None;
     let rhs_lit_expr = Expr::Literal(Literal::Null);
     let mut has_null = false;
     for item in list {
         if matches!(item, Literal::Null) {
             has_null = true;
             continue;
+        }
+        let item_norm_owned = if lhs_is_date
+            && let Literal::Str(s) = item
+        {
+            crate::storage::custom_tables::normalize_basic_iso_date_str(s).map(Literal::Str)
+        } else {
+            None
+        };
+        let item = item_norm_owned.as_ref().unwrap_or(item);
+        if lhs_is_date && (lhs_norm_owned.is_some() || item_norm_owned.is_some()) {
+            let l_date_ns = *lhs_date_ns
+                .get_or_insert_with(|| date_cmp_operand_to_unix_ns_i128(value, lhs_ty, None));
+            let item_v = ast_literal_to_json(item);
+            if let (Some(l_ns), Some(r_ns)) = (
+                l_date_ns,
+                date_cmp_operand_to_unix_ns_i128(&item_v, None, lhs_ty),
+            ) {
+                if l_ns == r_ns {
+                    return JsonValue::Bool(!negated);
+                }
+                continue;
+            }
         }
         if lhs_is_ts
             && let Some(l_ns) = lhs_ns
@@ -143512,6 +143654,104 @@ mod tests {
             vec![(1, "temporal_only".into()), (2, "orig".into())],
             "replicated level-2 ALTER TABLE must bind only temporal types, not Array/Map"
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn date_yyyymmdd_dml_filter_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DATE_YYYYMMDD_FILTER};
+        let dir = test_temp_dir("apply_level_date_yyyymmdd_dml");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let seed = |tbl: &str| {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, d Date, s String) ENGINE=MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, '2026-01-05', '20260105'), (2, '2027-03-01', '20270101')"
+            ))
+            .unwrap();
+        };
+        let remaining_ids = |tbl: &str| -> Vec<i64> {
+            db.query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // Unstamped replicated entry (level 1): 0 rows removed.
+        seed("t_unstamped");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 101, || {
+            db.query("DELETE FROM t_unstamped WHERE d >= '20270101'").unwrap();
+        });
+        assert_eq!(remaining_ids("t_unstamped"), vec![1, 2]);
+
+        // Level 1: 0 rows removed.
+        seed("t_l1");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 102, || {
+            let _level = ApplyLevelScope::enter(1);
+            db.query("DELETE FROM t_l1 WHERE d >= '20270101'").unwrap();
+        });
+        assert_eq!(remaining_ids("t_l1"), vec![1, 2]);
+
+        // Level 2: both rows removed (pre-level-3 numeric epoch seconds interpretation).
+        seed("t_l2");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 103, || {
+            let _level = ApplyLevelScope::enter(2);
+            db.query("DELETE FROM t_l2 WHERE d >= '20270101'").unwrap();
+        });
+        assert!(remaining_ids("t_l2").is_empty());
+
+        // Level 3: only row 2 removed.
+        seed("t_l3");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 104, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DATE_YYYYMMDD_FILTER);
+            db.query("DELETE FROM t_l3 WHERE d >= '20270101'").unwrap();
+        });
+        assert_eq!(remaining_ids("t_l3"), vec![1]);
+
+        // Subquery form `id IN (SELECT id FROM t WHERE d >= '20270101')` at levels 2 and 3,
+        // both before and after flush.
+        for (phase, flush) in [("memtable", false), ("flushed", true)] {
+            let t2 = format!("t_sub_l2_{phase}");
+            seed(&t2);
+            if flush {
+                db.custom_tables().flush_table(&t2).unwrap();
+            }
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 105, || {
+                let _level = ApplyLevelScope::enter(2);
+                db.query(&format!(
+                    "DELETE FROM {t2} WHERE id IN (SELECT id FROM {t2} WHERE d >= '20270101')"
+                ))
+                .unwrap();
+            });
+            assert!(
+                remaining_ids(&t2).is_empty(),
+                "[{phase}] level-2 subquery DELETE must remove both rows"
+            );
+
+            let t3 = format!("t_sub_l3_{phase}");
+            seed(&t3);
+            if flush {
+                db.custom_tables().flush_table(&t3).unwrap();
+            }
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 106, || {
+                let _level = ApplyLevelScope::enter(LEVEL_DATE_YYYYMMDD_FILTER);
+                db.query(&format!(
+                    "DELETE FROM {t3} WHERE id IN (SELECT id FROM {t3} WHERE d >= '20270101')"
+                ))
+                .unwrap();
+            });
+            assert_eq!(
+                remaining_ids(&t3),
+                vec![1],
+                "[{phase}] level-3 subquery DELETE must remove only row 2"
+            );
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
