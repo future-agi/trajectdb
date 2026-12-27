@@ -156888,9 +156888,10 @@ mod tests {
         cfg.enable_query_cache = false;
         let db = TrajectDb::open(cfg).unwrap();
 
+        let fixed_tid = TraceId([1u8; 16]);
         let mut s1 = Span {
-            trace_id: TraceId::new_random(),
-            span_id: SpanId::new_random(),
+            trace_id: fixed_tid,
+            span_id: SpanId(1u64.to_be_bytes()),
             name: "s1".into(),
             start_ns: 1_790_000_000_000_000_000,
             end_ns: 1_790_000_000_001_000_000,
@@ -156901,8 +156902,8 @@ mod tests {
         s1.attributes.insert("rank".into(), JsonValue::Int(9));
 
         let mut s2 = Span {
-            trace_id: TraceId::new_random(),
-            span_id: SpanId::new_random(),
+            trace_id: fixed_tid,
+            span_id: SpanId(2u64.to_be_bytes()),
             name: "s2".into(),
             start_ns: 1_790_000_001_000_000_000,
             end_ns: 1_790_000_001_001_000_000,
@@ -156916,12 +156917,12 @@ mod tests {
         db.flush().unwrap();
 
         let queries = [
-            ("SELECT name FROM spans ORDER BY attributes.$rank DESC LIMIT 1", false),
-            ("SELECT name, output_text FROM spans ORDER BY attributes.$rank DESC LIMIT 1", true),
-            ("SELECT name FROM spans ORDER BY tool_args.$rank DESC LIMIT 1", true),
+            "SELECT name FROM spans ORDER BY attributes.$rank DESC LIMIT 1",
+            "SELECT name, output_text FROM spans ORDER BY attributes.$rank DESC LIMIT 1",
+            "SELECT name FROM spans ORDER BY tool_args.$rank DESC LIMIT 1",
         ];
 
-        for (sql, check_legacy_s1) in queries {
+        for sql in queries {
             let direct = db
                 .query(sql)
                 .unwrap()
@@ -156931,23 +156932,21 @@ mod tests {
                 .to_string();
             assert_eq!(direct, "s2", "direct ({sql}): expected s2");
 
-            if check_legacy_s1 {
-                for level in [1u32, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
-                    let legacy = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
-                        0,
-                        970 + u64::from(level),
-                        || {
-                            let _lvl = ApplyLevelScope::enter(level);
-                            db.query(sql)
-                                .unwrap()
-                                .rows[0][0]
-                                .as_str()
-                                .unwrap()
-                                .to_string()
-                        },
-                    );
-                    assert_eq!(legacy, "s1", "level {level} ({sql}): expected s1");
-                }
+            for level in [1u32, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+                let legacy = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    970 + u64::from(level),
+                    || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        db.query(sql)
+                            .unwrap()
+                            .rows[0][0]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    },
+                );
+                assert_eq!(legacy, "s1", "level {level} ({sql}): expected s1");
             }
 
             let l3 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 973, || {
@@ -156961,6 +156960,16 @@ mod tests {
             });
             assert_eq!(l3, "s2", "level 3 ({sql}): expected s2");
         }
+
+        // Cover the aliased projection ORDER BY path where the alias matches the leading-`$` key.
+        let alias_sql = "SELECT attributes.$rank AS `$rank` FROM spans ORDER BY `$rank` DESC LIMIT 1";
+        let alias_direct = db.query(alias_sql).unwrap().rows[0][0].as_i64();
+        assert_eq!(alias_direct, Some(2), "direct ({alias_sql}): expected 2");
+        let alias_l3 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 974, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+            db.query(alias_sql).unwrap().rows[0][0].as_i64()
+        });
+        assert_eq!(alias_l3, Some(2), "level 3 ({alias_sql}): expected 2");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
