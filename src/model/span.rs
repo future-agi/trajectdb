@@ -2726,18 +2726,6 @@ impl Span {
             )
     }
 
-    fn skip_geo_stamp_attr_on_partial_merge(k: &str) -> bool {
-        matches!(
-            k,
-            crate::cluster::geo_replication::ATTR_GEO_HLC_TS_NS
-                | crate::cluster::geo_replication::ATTR_GEO_HLC_LOGICAL
-                | crate::cluster::geo_replication::ATTR_GEO_ORIGIN_REGION
-                | crate::cluster::geo_replication::ATTR_GEO_ORIGIN_LSN
-        ) && crate::cluster::apply_level::apply_semantics_at_least(
-            crate::cluster::apply_level::LEVEL_SPAN_DELETE_BEFORE_PART,
-        )
-    }
-
     /// Returns `true` when `older` has no field bit, user attribute, or cleared attribute that
     /// `self` lacks (a cleared attribute counts as present), so dropping `older` behind `self`
     /// cannot change the merged result of [`Self::merge_partial_from`].
@@ -2759,9 +2747,7 @@ impl Span {
             return false;
         }
         for k in older.attributes.keys() {
-            if Self::is_partial_attr_control_key(k)
-                || Self::skip_geo_stamp_attr_on_partial_merge(k)
-            {
+            if Self::is_partial_attr_control_key(k) {
                 continue;
             }
             if !self.attributes.contains_key(k) && !cur_mask.cleared_attrs.contains(k) {
@@ -2981,9 +2967,7 @@ impl Span {
         // Merge user attributes associatively while respecting explicit clears and clear-all.
         if !cur_mask.clear_all_attrs {
             for (k, v) in &older.attributes {
-                if Self::is_partial_attr_control_key(k)
-                    || Self::skip_geo_stamp_attr_on_partial_merge(k)
-                {
+                if Self::is_partial_attr_control_key(k) {
                     continue;
                 }
                 if !self.attributes.contains_key(k) && !cur_mask.cleared_attrs.contains(k) {
