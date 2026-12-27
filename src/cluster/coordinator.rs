@@ -73180,6 +73180,8 @@ mod erase_seq_backfill_tests {
                 dir.join(format!("raft_n{}", node.node_id())).join("shard_0"),
                 dbs[idx].clone(),
             );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
             // Cap this shard at apply level 2 (simulating a rolling upgrade where the coordinator
             // runs the newer binary ahead of shards).
             scfg.apply_level_max_override = Some(2);
@@ -73473,6 +73475,8 @@ mod erase_seq_backfill_tests {
                 dir.join(format!("p1_raft_n{nid}")).join("shard_0"),
                 dbs[idx].clone(),
             );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
             if nid == 3 {
                 scfg.apply_level_max_override = Some(2);
             }
@@ -73536,7 +73540,7 @@ mod erase_seq_backfill_tests {
             (1, raft_addrs[0].clone()),
             (2, raft_addrs[1].clone()),
         ]);
-        let scfg3 = crate::cluster::multi_raft::ShardRaftConfig::new(
+        let mut scfg3 = crate::cluster::multi_raft::ShardRaftConfig::new(
             0,
             3,
             addr3,
@@ -73544,6 +73548,8 @@ mod erase_seq_backfill_tests {
             dir.join("p1_raft_n3").join("shard_0"),
             dbs[2].clone(),
         );
+        scfg3.heartbeat_ms = 35;
+        scfg3.election_timeout_ms = 160;
         node3_upgraded.add_shard_with_config(scfg3).unwrap();
         nodes[2] = node3_upgraded;
         wait_until("p1 shard 0 adopts level 3 after rolling upgrade", || {
@@ -73633,6 +73639,8 @@ mod erase_seq_backfill_tests {
                 dir.join(format!("p2_raft_n{nid}")).join("shard_0"),
                 p2_dbs[idx].clone(),
             );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
             scfg.apply_level_max_override = Some(2);
             p2_nodes[idx].add_shard_with_config(scfg).unwrap();
         }
@@ -73739,7 +73747,7 @@ mod erase_seq_backfill_tests {
                 .filter(|&j| j != idx)
                 .map(|j| ((j + 1) as u64, p3_addrs[j].clone()))
                 .collect();
-            let scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
                 0,
                 nid,
                 p3_addrs[idx].clone(),
@@ -73747,6 +73755,8 @@ mod erase_seq_backfill_tests {
                 dir.join(format!("p3_raft_n{nid}")).join("shard_0"),
                 p3_dbs[idx].clone(),
             );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
             p3_nodes[idx].add_shard_with_config(scfg).unwrap();
         }
         wait_until("p3 shard 0 reaches level 3 on all 3 replicas", || {
@@ -73773,7 +73783,7 @@ mod erase_seq_backfill_tests {
                 .filter(|&j| j != idx)
                 .map(|j| ((j + 1) as u64, p3_addrs[j].clone()))
                 .collect();
-            let scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
                 0,
                 nid,
                 p3_addrs[idx].clone(),
@@ -73781,6 +73791,8 @@ mod erase_seq_backfill_tests {
                 dir.join(format!("p3_raft_n{nid}")).join("shard_0"),
                 p3_dbs[idx].clone(),
             );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
             node.add_shard_with_config(scfg).unwrap();
             p3_nodes.push(node);
         }
@@ -73972,6 +73984,8 @@ mod erase_seq_backfill_tests {
                 dir.join(format!("a_raft_n{}", node.node_id())).join("shard_0"),
                 a_dbs[idx].clone(),
             );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
             scfg.apply_level_max_override = Some(2);
             node.add_shard_with_config(scfg).unwrap();
         }
@@ -74138,7 +74152,7 @@ mod erase_seq_backfill_tests {
                 .filter(|n| n.node_id() != node.node_id())
                 .map(|n| (n.node_id(), n.addr().to_string()))
                 .collect();
-            let scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
+            let mut scfg = crate::cluster::multi_raft::ShardRaftConfig::new(
                 0,
                 node.node_id(),
                 node.addr().to_string(),
@@ -74146,6 +74160,8 @@ mod erase_seq_backfill_tests {
                 dir.join(format!("b_raft_n{}", node.node_id())).join("shard_0"),
                 b_dbs[idx].clone(),
             );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 160;
             node.add_shard_with_config(scfg).unwrap();
         }
         wait_until("cluster B shard 0 leader at level 3", || {
@@ -74426,6 +74442,8 @@ mod erase_seq_backfill_tests {
                     dir.join(format!("raft_n{nid}")).join(format!("shard_{sid}")),
                     dbs_by_shard[sid as usize][idx].clone(),
                 );
+                scfg.heartbeat_ms = 35;
+                scfg.election_timeout_ms = 160;
                 if nid == 3 {
                     scfg.apply_level_max_override = Some(2);
                 }
