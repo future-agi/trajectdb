@@ -17,8 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use trajectdb::cluster::coordinator::{
-    parse_api_keys_file_for_coordinator, parse_shard_spec, spawn_coordinator_with_config,
-    CoordinatorConfig, ReadRoutingPolicy,
+    coordinator_api_key_scope_warnings, parse_api_keys_file_for_coordinator, parse_shard_spec,
+    spawn_coordinator_with_config, CoordinatorConfig, ReadRoutingPolicy,
 };
 use trajectdb::cluster::multi_raft::{
     MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardReplicaEndpoint,
@@ -5893,6 +5893,9 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
                 trajectdb::cluster::coordinator::extract_first_admin_api_key(&normalized);
         }
         cfg = cfg.with_api_key_policies(combined);
+    }
+    for warning in coordinator_api_key_scope_warnings(&cfg.api_key_policies) {
+        eprintln!("[SECURITY WARNING] {warning}");
     }
 
     let startup_oidc = load_oidc_config(&parsed)?;

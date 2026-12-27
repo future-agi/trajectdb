@@ -82,6 +82,10 @@ Check [client setup](connect.md) before enabling additional listeners.
 
 Key names select broad permissions. Apply table and tenant policies separately. Protect both the keys and the generated header file.
 
+Shards refuse a repeated role name in `--api-keys-file` / `TRAJECTDB_API_KEYS`, and roles created from CLI keys start with access to all tables (`*`). Access to unneeded tables can be revoked with `REVOKE SELECT ON * FROM <role>` (or `REVOKE ALL ON * FROM <role>`) followed by explicit `GRANT` statements; see [Enterprise security](../operations/enterprise-security.md).
+
+On a cluster coordinator, the optional third metadata field (`role:key:project_id=<tenant>`) or JSON `tenant_scopes` belongs only in the coordinator's key configuration: shards split each line at the first `:` (so sharing a three-field line with a shard returns `401`), and in `TRAJECTDB_API_KEYS` multiple metadata parts must be separated with `;` (`role:key:project_id=tenant_a;org_id=org_1`) because `,` starts a new key entry. Coordinator tenant scopes apply only to keyed span, OTLP, score, and annotation writes (plus explicit branch tenant fields on span and OTLP ingest) and have no effect on admin keys; they do not restrict SQL reads, `/api/v1/branches/*` requests, `/api/v1/edge/sync`, forwarded SQL inserts, `UPDATE`, or `DELETE`. Only row-level security policies on the shards isolate tenants: configure plain `role:key` entries on every shard under the same role name (one role per tenant) and add a `CREATE POLICY` for each table the role may read. A shard started without API keys treats every caller as an administrator. The coordinator prints a `[SECURITY WARNING]` to stderr at startup whenever any configured API key sets a tenant scope.
+
 ## Not supported
 
 A client environment variable alone does not enable server authentication. A browser client cannot enforce server-side read-only access.
