@@ -37460,6 +37460,7 @@ struct DerivedSubstMeta {
     has_group_by: bool,
     has_attr_map_output: bool,
     single_attr_map_entry: Option<String>,
+    new_attr_name: std::cell::Cell<bool>,
 }
 
 struct DerivedSubst<'a> {
@@ -37670,6 +37671,14 @@ impl<'a> DerivedSubst<'a> {
 
     fn exact_dotted(&self, col: &str) -> Option<String> {
         self.exact_dotted_with_entry(col).map(|(_, rw)| rw)
+    }
+
+    fn write_exact_dotted(&self, col: &str) -> Option<String> {
+        let rw = self.exact_dotted(col)?;
+        if rw != col {
+            self.meta.new_attr_name.set(true);
+        }
+        Some(rw)
     }
 }
 
@@ -38999,7 +39008,7 @@ fn substitute_expr_columns(
             if let Some(repl) = subst.get(&low) {
                 return repl.clone();
             }
-            if let Some(dotted) = subst.exact_dotted(c) {
+            if let Some(dotted) = subst.write_exact_dotted(c) {
                 return Expr::Column(dotted);
             }
             expr.clone()
@@ -39012,6 +39021,36 @@ fn substitute_expr_columns(
             if let Some((new_col, new_written)) =
                 subst.exact_lookup(column, source_column, skip_aliases.is_some())
             {
+                let low = column.to_ascii_lowercase();
+                let old_col: &str = if let Some(skip) = skip_aliases
+                    && !column.contains('.')
+                    && skip.contains(&low)
+                {
+                    column.as_str()
+                } else if let Some(Expr::Column(rc)) = subst.get(&low) {
+                    rc.as_str()
+                } else {
+                    column.as_str()
+                };
+                fn strip_nested_qual<'a>(col: &'a str, meta: &DerivedSubstMeta) -> &'a str {
+                    if matches!(meta.inner_kind, DerivedInnerKind::NestedQuery) {
+                        let tq = meta.table_qual.as_str();
+                        if !tq.is_empty()
+                            && col.len() > tq.len()
+                            && col.is_char_boundary(tq.len())
+                            && col[..tq.len()].eq_ignore_ascii_case(tq)
+                            && col.as_bytes()[tq.len()] == b'.'
+                        {
+                            return &col[tq.len() + 1..];
+                        }
+                    }
+                    col
+                }
+                if !strip_nested_qual(&new_col, subst.meta)
+                    .eq_ignore_ascii_case(strip_nested_qual(old_col, subst.meta))
+                {
+                    subst.meta.new_attr_name.set(true);
+                }
                 return Expr::JsonExtract {
                     column: new_col,
                     path: path.clone(),
@@ -40239,7 +40278,11 @@ fn stmt_has_unrewritable_derived_ref(stmt: &SelectStmt, dsubst: &DerivedSubst<'_
 /// Flattens `SELECT ... FROM (SELECT ... FROM t1, t2 WHERE ...) AS sub ...` into a single
 /// flat `SelectStmt` whenever `inner` is a pure projection/filter/join (no GROUP BY, aggregates,
 /// DISTINCT, LIMIT/OFFSET, HAVING, window functions, set ops, CTEs, or derived column aliases).
-fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mut bool) -> bool {
+fn try_merge_derived_from_subquery_noting(
+    stmt: &mut SelectStmt,
+    used_exact_dotted: &mut bool,
+    skip_view: &mut bool,
+) -> bool {
     let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
     if !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
@@ -40513,6 +40556,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mu
         has_group_by: !stmt.group_by.is_empty() || !stmt.group_by_exprs.is_empty(),
         has_attr_map_output,
         single_attr_map_entry,
+        new_attr_name: std::cell::Cell::new(false),
     };
     let mut dsubst = DerivedSubst {
         subst: std::borrow::Cow::Owned(subst_map),
@@ -40863,7 +40907,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mu
                 new_group_by.push(g);
             }
             new_gb_exprs.push(repl.clone());
-        } else if let Some(dotted) = dsubst.exact_dotted(&g) {
+        } else if let Some(dotted) = dsubst.write_exact_dotted(&g) {
             new_gb_exprs.push(Expr::Column(dotted.clone()));
             new_group_by.push(dotted);
         } else {
@@ -40951,7 +40995,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mu
                     }
                     ob.expr = Some(repl.clone());
                 }
-            } else if let Some(dotted) = dsubst.exact_dotted(&ob.column) {
+            } else if let Some(dotted) = dsubst.write_exact_dotted(&ob.column) {
                 ob.column = dotted;
             }
         }
@@ -40994,7 +41038,15 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mu
     if round_uses_exact_dotted {
         *used_exact_dotted = true;
     }
+    if rename_clash || dsubst_meta.new_attr_name.get() {
+        *skip_view = true;
+    }
     true
+}
+
+#[cfg(test)]
+fn try_merge_derived_from_subquery(stmt: &mut SelectStmt, used_exact_dotted: &mut bool) -> bool {
+    try_merge_derived_from_subquery_noting(stmt, used_exact_dotted, &mut false)
 }
 
 /// Pass B — CNF Common-Conjunct Factoring:
@@ -49153,8 +49205,13 @@ fn execute_select_with_ctes_depth_inner(
     // the nesting cap fail-closed!
     let mut effective_depth = depth;
     let mut derived_used_exact_dotted = false;
+    let mut skip_view = false;
     while stmt.ctes.is_empty()
-        && try_merge_derived_from_subquery(&mut stmt, &mut derived_used_exact_dotted)
+        && try_merge_derived_from_subquery_noting(
+            &mut stmt,
+            &mut derived_used_exact_dotted,
+            &mut skip_view,
+        )
     {
         effective_depth += 1;
         if effective_depth > MAX_SELECT_DEPTH {
@@ -49211,7 +49268,11 @@ fn execute_select_with_ctes_depth_inner(
             );
         }
         // Also merge derived tables once local CTEs have been materialized into `merged_ctes`.
-        while try_merge_derived_from_subquery(&mut stmt, &mut derived_used_exact_dotted) {
+        while try_merge_derived_from_subquery_noting(
+            &mut stmt,
+            &mut derived_used_exact_dotted,
+            &mut skip_view,
+        ) {
             effective_depth += 1;
             if effective_depth > MAX_SELECT_DEPTH {
                 return Err(DbError::InvalidArgument(format!(
@@ -49356,6 +49417,7 @@ fn execute_select_with_ctes_depth_inner(
             session_id,
             qctx,
             depth,
+            skip_view,
         )?;
         for (op, right_sel) in trailing_set_ops {
             let rres = execute_select_with_ctes_depth(
@@ -49372,7 +49434,17 @@ fn execute_select_with_ctes_depth_inner(
         }
         return Ok(Box::new(acc));
     }
-    execute_select_leaf_boxed(db, stmt, ctes, start, active_role, session_id, qctx, depth)
+    execute_select_leaf_boxed(
+        db,
+        stmt,
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth,
+        skip_view,
+    )
 }
 
 #[inline(never)]
@@ -49386,6 +49458,7 @@ fn execute_select_leaf_boxed(
     session_id: &str,
     qctx: &QueryExecutionContext,
     depth: usize,
+    skip_view: bool,
 ) -> Result<Box<QueryResult>> {
     let mut redact_budget_errs = false;
     let res = execute_select_leaf_inner(
@@ -49397,6 +49470,7 @@ fn execute_select_leaf_boxed(
         session_id,
         qctx,
         depth,
+        skip_view,
         &mut redact_budget_errs,
     );
     let res = if redact_budget_errs {
@@ -49840,6 +49914,7 @@ fn execute_select_leaf_inner(
     session_id: &str,
     qctx: &QueryExecutionContext,
     depth: usize,
+    skip_view: bool,
     redact_budget_errs: &mut bool,
 ) -> Result<QueryResult> {
     qctx.check()?;
@@ -51086,7 +51161,8 @@ fn execute_select_leaf_inner(
         }
 
         // 0. AUTOMATIC TRANSPARENT MATERIALIZED VIEW QUERY REWRITE (< 0.5 ms rollups, ~2 ns bypass when no MVs!):
-        if qctx.min_lsn_exclusive.is_none()
+        if !skip_view
+            && qctx.min_lsn_exclusive.is_none()
             && qctx.max_lsn_inclusive.is_none()
             && !qctx.skip_memtable
             && !is_lww_now
@@ -173892,6 +173968,122 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_view_choice_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DERIVED_JSON_NO_MERGE};
+
+        let dir = test_temp_dir("nested_view_choice_apply_level");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE MATERIALIZED VIEW by_region ENGINE = AggregatingMergeTree() ORDER BY r \
+             AS SELECT attributes['region'] AS r, countState() AS c FROM spans GROUP BY attributes['region']",
+        )
+        .unwrap();
+
+        for idx in 1u64..=2 {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("region".into(), JsonValue::String("eu".into()));
+            let mut tb = [0u8; 16];
+            tb[8..16].copy_from_slice(&idx.to_be_bytes());
+            db.ingest_span(Span {
+                trace_id: TraceId(tb),
+                span_id: SpanId(idx.to_be_bytes()),
+                name: format!("s{idx}"),
+                start_ns: 1_700_000_000_000_000_000 + idx * 1_000,
+                end_ns: 1_700_000_000_000_001_000 + idx * 1_000,
+                attributes: attrs,
+                ..Span::default()
+            })
+            .unwrap();
+        }
+        assert!(db.mv_catalog().is_span_coverage_valid());
+
+        // Sanity check: by_region is actively used for direct queries before invalidation.
+        let ctrl = db
+            .query("SELECT attributes.region, count() FROM spans GROUP BY attributes.region")
+            .unwrap();
+        assert_eq!(
+            ctrl.extra_json.as_ref().and_then(|v| v.get("mv_rewrite")),
+            Some(&JsonValue::String("by_region".into()))
+        );
+
+        db.query("CREATE TABLE res (id Int64, r Nullable(String)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO res VALUES (1, 'init')").unwrap();
+
+        let query4 = "UPDATE res SET r = (SELECT max(t.region) FROM (SELECT s.attributes.region, count() AS c FROM (SELECT attributes FROM spans) AS s GROUP BY s.attributes.region) AS t) WHERE id = 1";
+
+        let read_r = || -> JsonValue {
+            db.query("SELECT r FROM res WHERE id = 1").unwrap().rows[0][0].clone()
+        };
+        let reset_r = || {
+            db.query("UPDATE res SET r = 'init' WHERE id = 1").unwrap();
+            assert_eq!(read_r(), JsonValue::String("init".into()));
+        };
+
+        // Levels 1 and 2 (guards): replicated apply produces 'eu' while view coverage is valid.
+        for level in [1u32, 2u32] {
+            reset_r();
+            assert!(db.mv_catalog().is_span_coverage_valid());
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                100 + level as u64,
+                || {
+                    let _lvl = ApplyLevelScope::enter(level);
+                    db.query_as_role_replicated_apply(query4, None).unwrap();
+                },
+            );
+            assert_eq!(
+                read_r(),
+                JsonValue::String("eu".into()),
+                "level {level} replicated apply must store 'eu'"
+            );
+        }
+
+        // Single-server migration outside any Raft entry and ApplyLevelScope: must store 'eu'.
+        reset_r();
+        assert!(db.mv_catalog().is_span_coverage_valid());
+        db.query_as_role_replicated_apply(query4, None).unwrap();
+        assert_eq!(
+            read_r(),
+            JsonValue::String("eu".into()),
+            "migration outside Raft entry and scope must store 'eu'"
+        );
+
+        // Level 3: run with valid view coverage, invalidate coverage, then run the same entry again.
+        // Both runs must store 'eu'.
+        reset_r();
+        assert!(db.mv_catalog().is_span_coverage_valid());
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 103, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_DERIVED_JSON_NO_MERGE);
+            db.query_as_role_replicated_apply(query4, None).unwrap();
+        });
+        assert_eq!(
+            read_r(),
+            JsonValue::String("eu".into()),
+            "level 3 replicated apply with valid view coverage must store 'eu'"
+        );
+
+        reset_r();
+        db.mv_catalog().invalidate_span_coverage();
+        assert!(!db.mv_catalog().is_span_coverage_valid());
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 104, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_DERIVED_JSON_NO_MERGE);
+            db.query_as_role_replicated_apply(query4, None).unwrap();
+        });
+        assert_eq!(
+            read_r(),
+            JsonValue::String("eu".into()),
+            "level 3 replicated apply after invalidate_span_coverage must also store 'eu'"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 #[cfg(test)]
