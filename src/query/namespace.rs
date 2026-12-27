@@ -199,9 +199,22 @@ impl Binder<'_> {
             Statement::DeleteFrom { database, table, where_clause } => {
                 self.check(table, database.as_deref())?;
                 self.filter(where_clause)?;
+                if table.eq_ignore_ascii_case("spans")
+                    && !crate::cluster::apply_level::legacy_pre_projection_limit_active()
+                    && let Some(where_clause) = where_clause
+                {
+                    let prefixes = self.dml_table_col_prefixes(database.as_deref(), table);
+                    strip_dml_expr_col_prefixes(where_clause, &prefixes);
+                }
             }
             Statement::AlterTable { database, table, actions } => {
                 self.check(table, database.as_deref())?;
+                let spans_delete_prefixes =
+                    (!crate::cluster::apply_level::legacy_pre_projection_limit_active()
+                        && self.db.custom_tables().sql_table_name(table).is_none()
+                        && super::executor::normalize_builtin_extensible_table(table)
+                            == Some("spans"))
+                    .then(|| self.dml_table_col_prefixes(database.as_deref(), table));
                 for action in actions {
                     match action {
                         AlterTableAction::AddColumn { column, .. } => self.column(column)?,
@@ -216,7 +229,12 @@ impl Binder<'_> {
                             for (_, value) in assignments { self.expr(value)?; }
                             self.expr(where_clause)?;
                         }
-                        AlterTableAction::DeleteWhere { where_clause } => self.expr(where_clause)?,
+                        AlterTableAction::DeleteWhere { where_clause } => {
+                            self.expr(where_clause)?;
+                            if let Some(ref prefixes) = spans_delete_prefixes {
+                                strip_dml_expr_col_prefixes(where_clause, prefixes);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -483,6 +501,26 @@ impl Binder<'_> {
         Ok(())
     }
 
+    fn dml_table_col_prefixes(&self, database: Option<&str>, table: &str) -> Vec<DbColPrefixRule> {
+        let eff_db = database.unwrap_or(self.active);
+        let mut rules = Vec::with_capacity(2);
+        if !eff_db.is_empty() && !table.is_empty() {
+            rules.push(DbColPrefixRule {
+                from_prefix: format!("{eff_db}.{table}."),
+                to_prefix: String::new(),
+                declared_cols: None,
+            });
+        }
+        if !table.is_empty() {
+            rules.push(DbColPrefixRule {
+                from_prefix: format!("{table}."),
+                to_prefix: String::new(),
+                declared_cols: None,
+            });
+        }
+        rules
+    }
+
     fn filter(&mut self, expr: &mut Option<Expr>) -> Result<()> {
         if let Some(e) = expr { self.expr(e)?; }
         Ok(())
@@ -541,7 +579,22 @@ struct DbColPrefixRule {
     declared_cols: Option<Vec<String>>,
 }
 
-fn strip_db_prefix_from_col(col: &mut String, prefixes: &[DbColPrefixRule]) {
+fn first_ident_part(col: &str) -> &str {
+    col.split('.').next().unwrap_or(col)
+}
+
+fn is_lambda_param(ident: &str, lambda_params: &[String]) -> bool {
+    lambda_params.iter().any(|p| p.eq_ignore_ascii_case(ident))
+}
+
+fn strip_db_prefix_from_col(
+    col: &mut String,
+    prefixes: &[DbColPrefixRule],
+    lambda_params: &[String],
+) {
+    if !lambda_params.is_empty() && is_lambda_param(first_ident_part(col), lambda_params) {
+        return;
+    }
     for rule in prefixes {
         let plen = rule.from_prefix.len();
         if col.len() > plen
@@ -555,6 +608,16 @@ fn strip_db_prefix_from_col(col: &mut String, prefixes: &[DbColPrefixRule]) {
                     continue;
                 }
             }
+            if !lambda_params.is_empty() {
+                let after_first = if rule.to_prefix.is_empty() {
+                    first_ident_part(&col[plen..])
+                } else {
+                    first_ident_part(&rule.to_prefix)
+                };
+                if is_lambda_param(after_first, lambda_params) {
+                    return;
+                }
+            }
             col.replace_range(..plen, &rule.to_prefix);
             return;
         }
@@ -562,12 +625,33 @@ fn strip_db_prefix_from_col(col: &mut String, prefixes: &[DbColPrefixRule]) {
 }
 
 fn strip_expr_db_col_prefixes(expr: &mut Expr, prefixes: &[DbColPrefixRule]) {
+    strip_expr_db_col_prefixes_inner(expr, prefixes, None);
+}
+
+fn strip_dml_expr_col_prefixes(expr: &mut Expr, prefixes: &[DbColPrefixRule]) {
+    let mut lambda_params = Vec::new();
+    strip_expr_db_col_prefixes_inner(expr, prefixes, Some(&mut lambda_params));
+}
+
+fn strip_expr_db_col_prefixes_inner(
+    expr: &mut Expr,
+    prefixes: &[DbColPrefixRule],
+    mut lambda_params: Option<&mut Vec<String>>,
+) {
     match expr {
-        Expr::Column(c) => strip_db_prefix_from_col(c, prefixes),
-        Expr::JsonExtract { column, .. } => strip_db_prefix_from_col(column, prefixes),
+        Expr::Column(c) => strip_db_prefix_from_col(
+            c,
+            prefixes,
+            lambda_params.as_deref().map_or(&[], Vec::as_slice),
+        ),
+        Expr::JsonExtract { column, .. } => strip_db_prefix_from_col(
+            column,
+            prefixes,
+            lambda_params.as_deref().map_or(&[], Vec::as_slice),
+        ),
         Expr::Function { args, .. } => {
             for arg in args {
-                strip_expr_db_col_prefixes(arg, prefixes);
+                strip_expr_db_col_prefixes_inner(arg, prefixes, lambda_params.as_deref_mut());
             }
         }
         Expr::Window {
@@ -577,35 +661,49 @@ fn strip_expr_db_col_prefixes(expr: &mut Expr, prefixes: &[DbColPrefixRule]) {
             order_by,
             ..
         } => {
+            let active = lambda_params.as_deref().map_or(&[][..], Vec::as_slice);
             for p in partition_by {
-                strip_db_prefix_from_col(p, prefixes);
+                strip_db_prefix_from_col(p, prefixes, active);
+            }
+            for ob in &mut *order_by {
+                strip_db_prefix_from_col(&mut ob.column, prefixes, active);
             }
             for arg in args.iter_mut().chain(partition_by_exprs) {
-                strip_expr_db_col_prefixes(arg, prefixes);
+                strip_expr_db_col_prefixes_inner(arg, prefixes, lambda_params.as_deref_mut());
             }
             for ob in order_by {
-                strip_db_prefix_from_col(&mut ob.column, prefixes);
                 if let Some(ref mut e) = ob.expr {
-                    strip_expr_db_col_prefixes(e, prefixes);
+                    strip_expr_db_col_prefixes_inner(e, prefixes, lambda_params.as_deref_mut());
                 }
             }
         }
         Expr::Binary { left, right, .. } => {
-            strip_expr_db_col_prefixes(left, prefixes);
-            strip_expr_db_col_prefixes(right, prefixes);
+            strip_expr_db_col_prefixes_inner(left, prefixes, lambda_params.as_deref_mut());
+            strip_expr_db_col_prefixes_inner(right, prefixes, lambda_params.as_deref_mut());
         }
-        Expr::Lambda { body: e, .. }
-        | Expr::Not(e)
+        Expr::Lambda { params, body } => {
+            if let Some(stack) = lambda_params.as_deref_mut() {
+                let saved = stack.len();
+                stack.extend(params.iter().cloned());
+                strip_expr_db_col_prefixes_inner(body, prefixes, Some(stack));
+                stack.truncate(saved);
+            } else {
+                strip_expr_db_col_prefixes_inner(body, prefixes, None);
+            }
+        }
+        Expr::Not(e)
         | Expr::UnaryNeg(e)
         | Expr::CountDistinct(e)
         | Expr::Cast { expr: e, .. }
         | Expr::IsNull { expr: e, .. }
         | Expr::InList { expr: e, .. }
-        | Expr::NotInList { expr: e, .. } => strip_expr_db_col_prefixes(e, prefixes),
+        | Expr::NotInList { expr: e, .. } => {
+            strip_expr_db_col_prefixes_inner(e, prefixes, lambda_params);
+        }
         Expr::Between { expr, low, high, .. } => {
-            strip_expr_db_col_prefixes(expr, prefixes);
-            strip_expr_db_col_prefixes(low, prefixes);
-            strip_expr_db_col_prefixes(high, prefixes);
+            strip_expr_db_col_prefixes_inner(expr, prefixes, lambda_params.as_deref_mut());
+            strip_expr_db_col_prefixes_inner(low, prefixes, lambda_params.as_deref_mut());
+            strip_expr_db_col_prefixes_inner(high, prefixes, lambda_params.as_deref_mut());
         }
         Expr::Case {
             operand,
@@ -613,20 +711,20 @@ fn strip_expr_db_col_prefixes(expr: &mut Expr, prefixes: &[DbColPrefixRule]) {
             else_expr,
         } => {
             if let Some(e) = operand {
-                strip_expr_db_col_prefixes(e, prefixes);
+                strip_expr_db_col_prefixes_inner(e, prefixes, lambda_params.as_deref_mut());
             }
             for (cond, value) in branches {
-                strip_expr_db_col_prefixes(cond, prefixes);
-                strip_expr_db_col_prefixes(value, prefixes);
+                strip_expr_db_col_prefixes_inner(cond, prefixes, lambda_params.as_deref_mut());
+                strip_expr_db_col_prefixes_inner(value, prefixes, lambda_params.as_deref_mut());
             }
             if let Some(e) = else_expr {
-                strip_expr_db_col_prefixes(e, prefixes);
+                strip_expr_db_col_prefixes_inner(e, prefixes, lambda_params.as_deref_mut());
             }
         }
         // Strip only the outer LHS expression; do not descend into subqueries because they bind
         // and rewrite their own FROM scope.
         Expr::InSubquery { expr, .. } | Expr::NotInSubquery { expr, .. } => {
-            strip_expr_db_col_prefixes(expr, prefixes);
+            strip_expr_db_col_prefixes_inner(expr, prefixes, lambda_params);
         }
         Expr::Exists(_)
         | Expr::ScalarSubquery(_)
@@ -657,7 +755,7 @@ fn strip_select_db_col_prefixes(sel: &mut SelectStmt, prefixes: &[DbColPrefixRul
         strip_expr_db_col_prefixes(w, prefixes);
     }
     for g in &mut sel.group_by {
-        strip_db_prefix_from_col(g, prefixes);
+        strip_db_prefix_from_col(g, prefixes, &[]);
     }
     for ge in &mut sel.group_by_exprs {
         strip_expr_db_col_prefixes(ge, prefixes);
@@ -666,7 +764,7 @@ fn strip_select_db_col_prefixes(sel: &mut SelectStmt, prefixes: &[DbColPrefixRul
         strip_expr_db_col_prefixes(h, prefixes);
     }
     for ob in &mut sel.order_by {
-        strip_db_prefix_from_col(&mut ob.column, prefixes);
+        strip_db_prefix_from_col(&mut ob.column, prefixes, &[]);
         if let Some(ref mut e) = ob.expr {
             strip_expr_db_col_prefixes(e, prefixes);
         }
@@ -755,5 +853,183 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn span_delete_strips_table_and_db_prefixes_and_preserves_lambda_params() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::engine::DbConfig;
+        use crate::model::ids::SpanId;
+        use crate::query::parser::parse_query;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ns_span_del_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let extract_where = |stmt: Statement| -> Expr {
+            match stmt {
+                Statement::DeleteFrom {
+                    where_clause: Some(w),
+                    ..
+                } => w,
+                Statement::AlterTable { actions, .. } => match actions.into_iter().next() {
+                    Some(AlterTableAction::DeleteWhere { where_clause }) => where_clause,
+                    other => panic!("expected DeleteWhere, got {other:?}"),
+                },
+                other => panic!("expected DeleteFrom or AlterTable DeleteWhere, got {other:?}"),
+            }
+        };
+        let raw_where = |sql: &str| extract_where(parse_query(sql).unwrap());
+        let bound_where = |sql: &str| {
+            let mut stmt = parse_query(sql).unwrap();
+            bind_statement(&db, &mut stmt, "default", false).unwrap();
+            extract_where(stmt)
+        };
+
+        // Bound WHERE equals the bare WHERE across CASE, BETWEEN, lambda, bracket, arrow,
+        // mapContains, and ALTER TABLE built-in span aliases.
+        for (qualified, bare) in [
+            (
+                "DELETE FROM spans WHERE CASE WHEN spans.environment IS NULL THEN spans.name ELSE default.spans.user_id END = 's1'",
+                "DELETE FROM spans WHERE CASE WHEN environment IS NULL THEN name ELSE user_id END = 's1'",
+            ),
+            (
+                "DELETE FROM spans WHERE CASE spans.environment WHEN 'prod' THEN spans.input_tokens ELSE 0 END > 0",
+                "DELETE FROM spans WHERE CASE environment WHEN 'prod' THEN input_tokens ELSE 0 END > 0",
+            ),
+            (
+                "DELETE FROM spans WHERE spans.input_tokens BETWEEN default.spans.output_tokens AND spans.total_tokens",
+                "DELETE FROM spans WHERE input_tokens BETWEEN output_tokens AND total_tokens",
+            ),
+            (
+                "DELETE FROM spans WHERE arrayExists(t -> t = spans.name, tags)",
+                "DELETE FROM spans WHERE arrayExists(t -> t = name, tags)",
+            ),
+            (
+                "DELETE FROM spans WHERE arrayExists(t -> t = default.spans.name, spans.tags)",
+                "DELETE FROM spans WHERE arrayExists(t -> t = name, tags)",
+            ),
+            (
+                "DELETE FROM spans WHERE spans.attributes['region'] IS NULL",
+                "DELETE FROM spans WHERE attributes['region'] IS NULL",
+            ),
+            (
+                "DELETE FROM spans WHERE default.spans.attributes['region'] IS NULL",
+                "DELETE FROM spans WHERE attributes['region'] IS NULL",
+            ),
+            (
+                "DELETE FROM spans WHERE spans.attributes->'region' IS NULL",
+                "DELETE FROM spans WHERE attributes->'region' IS NULL",
+            ),
+            (
+                "DELETE FROM spans WHERE default.spans.attributes->'region' IS NULL",
+                "DELETE FROM spans WHERE attributes->'region' IS NULL",
+            ),
+            (
+                "DELETE FROM spans WHERE NOT mapContains(spans.attrs_string, 'region')",
+                "DELETE FROM spans WHERE NOT mapContains(attrs_string, 'region')",
+            ),
+            (
+                "DELETE FROM spans WHERE NOT mapContains(default.spans.attrs_string, 'region')",
+                "DELETE FROM spans WHERE NOT mapContains(attrs_string, 'region')",
+            ),
+            (
+                "DELETE FROM spans WHERE spans.attributes.region IS NULL OR spans.name = 's1'",
+                "DELETE FROM spans WHERE attributes.region IS NULL OR name = 's1'",
+            ),
+            (
+                "ALTER TABLE observations DELETE WHERE observations.environment IS NULL",
+                "ALTER TABLE observations DELETE WHERE environment IS NULL",
+            ),
+            (
+                "ALTER TABLE default.observations DELETE WHERE default.observations.environment IS NULL",
+                "ALTER TABLE observations DELETE WHERE environment IS NULL",
+            ),
+            (
+                "ALTER TABLE tracer_observation_span DELETE WHERE tracer_observation_span.environment IS NULL",
+                "ALTER TABLE tracer_observation_span DELETE WHERE environment IS NULL",
+            ),
+            (
+                "ALTER TABLE tracer_observation_span_v2 DELETE WHERE tracer_observation_span_v2.environment IS NULL",
+                "ALTER TABLE tracer_observation_span_v2 DELETE WHERE environment IS NULL",
+            ),
+            (
+                "DELETE FROM spans WHERE arrayExists(name -> name = spans.name, tags) OR spans.name = 's1'",
+                "DELETE FROM spans WHERE arrayExists(name -> name = spans.name, tags) OR name = 's1'",
+            ),
+        ] {
+            assert_eq!(
+                bound_where(qualified),
+                raw_where(bare),
+                "bound WHERE for `{qualified}` must equal bare `{bare}`"
+            );
+        }
+
+        // Lambda parameters (current or outer, in any case, matching before or after the strip)
+        // and non-matching table prefixes stay untouched.
+        for unchanged in [
+            "DELETE FROM spans WHERE arrayExists(spans -> spans.name = 'x', events)",
+            "DELETE FROM spans WHERE arrayExists(SPANS -> spans.name = 'x', events)",
+            "DELETE FROM spans WHERE arrayExists(name -> name = spans.name, tags)",
+            "DELETE FROM spans WHERE arrayExists(NAME -> NAME = spans.name, tags)",
+            "DELETE FROM spans WHERE arrayExists(name -> arrayExists(t -> t = spans.name, tags), tags)",
+            "DELETE FROM spans WHERE arrayExists(spans -> arrayExists(t -> spans.name = t, tags), events)",
+            "DELETE FROM spans WHERE arrayExists(default -> default.spans.name = 'x', events)",
+            "DELETE FROM spans WHERE arrayExists(attributes -> attributes = spans.attributes['region'], tags)",
+            "DELETE FROM spans WHERE other.environment IS NULL",
+            "ALTER TABLE observations DELETE WHERE spans.environment IS NULL",
+        ] {
+            assert_eq!(
+                bound_where(unchanged),
+                raw_where(unchanged),
+                "bound WHERE for `{unchanged}` must stay unchanged"
+            );
+        }
+
+        // SELECT keeps its existing db.table.col -> table.col rewriting inside lambdas.
+        let mut sel_stmt = parse_query(
+            "SELECT 1 FROM default.spans WHERE arrayExists(spans -> default.spans.name = 'x', events)",
+        )
+        .unwrap();
+        bind_statement(&db, &mut sel_stmt, "default", false).unwrap();
+        let expected_sel = parse_query(
+            "SELECT 1 FROM spans WHERE arrayExists(spans -> spans.name = 'x', events)",
+        )
+        .unwrap();
+        match (sel_stmt, expected_sel) {
+            (Statement::Select(got), Statement::Select(want)) => {
+                assert_eq!(got.where_clause, want.where_clause);
+            }
+            other => panic!("expected Select, got {other:?}"),
+        }
+
+        // Apply-level gating: levels 1 and 2 keep legacy unstripped WHERE; level 3 strips it.
+        for sql in [
+            "DELETE FROM spans WHERE spans.environment IS NULL",
+            "ALTER TABLE observations DELETE WHERE observations.environment IS NULL",
+        ] {
+            for level in [1u32, 2u32] {
+                let _lvl = ApplyLevelScope::enter(level);
+                assert_eq!(
+                    bound_where(sql),
+                    raw_where(sql),
+                    "level {level} must not strip `{sql}`"
+                );
+            }
+            {
+                let _lvl = ApplyLevelScope::enter(3);
+                assert_eq!(
+                    bound_where(sql),
+                    raw_where("DELETE FROM spans WHERE environment IS NULL"),
+                    "level 3 must strip `{sql}`"
+                );
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
