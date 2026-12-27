@@ -382,7 +382,7 @@ export interface EnableWalOptions {
 }
 
 export interface OpenSnapshotOptions {
-  encryptionKeyHex?: string | null;
+  encryptionKeyHex?: string;
   autoFlushOnWrite?: boolean;
   autoFlushOnPageHide?: boolean;
 }
