@@ -960,6 +960,10 @@ pub(crate) struct SecondaryIndexes {
     /// `true` after an in-memory O(k) erasure (`PURGE TRACE`, `DELETE USER`, `DELETE FROM spans`)
     /// until secondary indexes are persisted or stale on-disk index files are invalidated.
     pub has_unpersisted_erasure: bool,
+    /// Highest watermark LSN loaded from or written to `indexes/watermark.lsn`, kept monotonic
+    /// across secondary-index saves so by-ID cleanup never regresses the saved watermark below
+    /// an earlier tombstone-only flush position.
+    pub persisted_watermark_lsn: u64,
 }
 
 /// Cap on distinct explicit non-primary embedding dimensions kept in per-dimension HNSW partitions.
@@ -1230,7 +1234,7 @@ impl AsyncIndexer {
                             if let Ok(mut idx) = indexes.write() {
                                 apply_index_work_items(&mut idx, items);
                                 if let Some(ids) = deferred_remove {
-                                    apply_remove_index_ids(&mut idx, &ids);
+                                    apply_remove_index_ids(&mut idx, &ids, true);
                                 }
                                 if !disable_inmem {
                                     ft_flag.store(
@@ -1252,7 +1256,7 @@ impl AsyncIndexer {
                         }
                         IndexMsg::Remove(ids) => {
                             if let Ok(mut idx) = indexes.write() {
-                                apply_remove_index_ids(&mut idx, &ids);
+                                apply_remove_index_ids(&mut idx, &ids, true);
                                 if !disable_inmem {
                                     ft_flag.store(
                                         idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
@@ -1877,7 +1881,11 @@ fn sketch_input_text(
     Ok(!text.trim().is_empty())
 }
 
-fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)]) -> bool {
+fn apply_remove_index_ids(
+    idx: &mut SecondaryIndexes,
+    ids: &[(TraceId, SpanId)],
+    update_ivf: bool,
+) -> bool {
     let mut removed = false;
     for &(tid, sid) in ids {
         if idx.fulltext.remove_document(tid, sid) {
@@ -1890,7 +1898,8 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
             removed = true;
         }
     }
-    if let Some(ref ivf) = idx.ivf_vector
+    if update_ivf
+        && let Some(ref ivf) = idx.ivf_vector
         && ivf.mark_deleted(ids) > 0
     {
         removed = true;
@@ -10391,6 +10400,7 @@ impl TrajectDb {
             ivf_delta_dirty,
             dirty: indexes_dirty,
             has_unpersisted_erasure: gdpr_replayed && !config.object_store_primary,
+            persisted_watermark_lsn: idx_watermark_lsn,
         }));
         if !read_only
             && ivf_delta_dirty
@@ -19443,7 +19453,7 @@ impl TrajectDb {
         } else if let Ok(mut idx) = db.indexes.write() {
             let had_superseded = !all_superseded_index_ids.is_empty();
             if had_superseded {
-                apply_remove_index_ids(&mut idx, &all_superseded_index_ids);
+                apply_remove_index_ids(&mut idx, &all_superseded_index_ids, true);
             }
             apply_index_work_items(&mut idx, all_work_items);
             if had_superseded && !db.config.disable_inmem_secondary_indexes {
@@ -25134,6 +25144,17 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut unrecorded = unrecorded;
 
+        let had_bucket_or_pending_cold_before = has_bucket_or_pending_cold(&db);
+        let no_id_can_have_two_versions = !db.lww_read_dedup_needed.load(Ordering::Acquire)
+            && !db.memtable_has_lww_attrs()
+            && !store_may_hold_lww_rows(&db.columnar)
+            && !db
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.may_have_duplicate_span_ids)
+            && !db.has_active_lww_tombstones();
+
         let mut phase3_sid_counts: HashMap<u64, u32> =
             HashMap::with_capacity(db.columnar.segments.len());
         for s in &db.columnar.segments {
@@ -25866,7 +25887,15 @@ impl TrajectDb {
                     visit_res.map_err(map_replicated_retention_read_error)?;
                 } else if need_ivf_ids {
                     visit_res?;
-                } else if visit_res.is_err() {
+                } else if let Err(err) = visit_res {
+                    let loc = seg
+                        .remote_key
+                        .as_deref()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| seg.path.display().to_string());
+                    eprintln!(
+                        "[trajectdb] warning: skipping unreadable expired segment '{loc}' while collecting expired span IDs; keeping existing secondary index entries: {err}"
+                    );
                     continue;
                 }
                 if is_full && !seg_full_ids.is_empty() {
@@ -26255,18 +26284,42 @@ impl TrajectDb {
             {
                 let _ = restore_ivf_exclusions_snapshot(&db.config.data_dir, snap, ret_kr.as_ref());
             }
+            let mut off_lock_dead_ids: Option<HashSet<[u8; 24]>> = None;
+            let mut index_cleanup_failed = false;
             if manifest_purge_committed {
-                if expired > 0
-                    && !committed_expired_ivf_ids.is_empty()
-                    && let Err(rebuild_err) = rebuild_secondary_indexes_inner_with_ivf_exclusions(
-                        &mut db,
-                        &committed_expired_ivf_ids,
-                        &HashSet::new(),
-                    )
-                {
-                    eprintln!(
-                        "[trajectdb] warning: secondary index rebuild after retention tier save failure failed: {rebuild_err}"
-                    );
+                if expired > 0 && !committed_expired_ivf_ids.is_empty() {
+                    if self.index_cleanup_by_id_active()
+                        && (had_bucket_or_pending_cold_before || has_bucket_or_pending_cold(&db))
+                    {
+                        let (dead_without_search, search_ids) = if no_id_can_have_two_versions {
+                            (committed_expired_ivf_ids.clone(), HashSet::new())
+                        } else {
+                            (HashSet::new(), committed_expired_ivf_ids.clone())
+                        };
+                        let (dead_ids, clean_res) = clean_indexes_after_expiry_split(
+                            &mut db,
+                            &dead_without_search,
+                            &search_ids,
+                        );
+                        if let Err(clean_err) = clean_res {
+                            eprintln!(
+                                "[trajectdb] warning: secondary index cleanup after retention tier save failure failed: {clean_err}"
+                            );
+                            index_cleanup_failed = true;
+                        }
+                        off_lock_dead_ids = Some(dead_ids);
+                    } else if let Err(rebuild_err) =
+                        rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                            &mut db,
+                            &committed_expired_ivf_ids,
+                            &HashSet::new(),
+                        )
+                    {
+                        eprintln!(
+                            "[trajectdb] warning: secondary index rebuild after retention tier save failure failed: {rebuild_err}"
+                        );
+                        index_cleanup_failed = true;
+                    }
                 }
                 db.data_generation.fetch_add(1, Ordering::Relaxed);
                 if expired > 0 {
@@ -26275,6 +26328,33 @@ impl TrajectDb {
             }
             drop(db);
             drop(_publish_guard);
+            if let Some(ref dead_ids) = off_lock_dead_ids
+                && let Err(compact_err) =
+                    self.finish_clean_indexes_after_expiry_off_lock(dead_ids)
+            {
+                eprintln!(
+                    "[trajectdb] warning: IVF compaction after retention tier save failure failed: {compact_err}"
+                );
+                index_cleanup_failed = true;
+            }
+            if manifest_purge_committed {
+                if index_cleanup_failed {
+                    self.retention_unconfirmed_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(expired_ivf_ids);
+                } else if committed_expired_ivf_ids.len() < expired_ivf_ids.len() {
+                    let mut guard = self
+                        .retention_unconfirmed_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for id in expired_ivf_ids {
+                        if !committed_expired_ivf_ids.contains(&id) {
+                            guard.insert(id);
+                        }
+                    }
+                }
+            }
             cleanup_stale_retention_artifacts(
                 stale_tape_path,
                 stale_cold_keys,
@@ -26464,15 +26544,40 @@ impl TrajectDb {
         }
 
         if let Err(transition_err) = transition_res {
+            let mut off_lock_dead_ids: Option<HashSet<[u8; 24]>> = None;
+            let mut index_cleanup_failed = false;
             if expired > 0 && !committed_expired_ivf_ids.is_empty() {
-                if let Err(rebuild_err) = rebuild_secondary_indexes_inner_with_ivf_exclusions(
-                    &mut db,
-                    &committed_expired_ivf_ids,
-                    &HashSet::new(),
-                ) {
+                if self.index_cleanup_by_id_active()
+                    && (had_bucket_or_pending_cold_before || has_bucket_or_pending_cold(&db))
+                {
+                    let (dead_without_search, search_ids) = if no_id_can_have_two_versions {
+                        (committed_expired_ivf_ids.clone(), HashSet::new())
+                    } else {
+                        (HashSet::new(), committed_expired_ivf_ids.clone())
+                    };
+                    let (dead_ids, clean_res) = clean_indexes_after_expiry_split(
+                        &mut db,
+                        &dead_without_search,
+                        &search_ids,
+                    );
+                    if let Err(clean_err) = clean_res {
+                        eprintln!(
+                            "[trajectdb] warning: secondary index cleanup after partial retention failed: {clean_err}"
+                        );
+                        index_cleanup_failed = true;
+                    }
+                    off_lock_dead_ids = Some(dead_ids);
+                } else if let Err(rebuild_err) =
+                    rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                        &mut db,
+                        &committed_expired_ivf_ids,
+                        &HashSet::new(),
+                    )
+                {
                     eprintln!(
                         "[trajectdb] warning: secondary index rebuild after partial retention failed: {rebuild_err}"
                     );
+                    index_cleanup_failed = true;
                 }
             } else if expired == 0
                 && !manifest_purge_committed
@@ -26497,6 +26602,33 @@ impl TrajectDb {
             }
             drop(db);
             drop(_publish_guard);
+            if let Some(ref dead_ids) = off_lock_dead_ids
+                && let Err(compact_err) =
+                    self.finish_clean_indexes_after_expiry_off_lock(dead_ids)
+            {
+                eprintln!(
+                    "[trajectdb] warning: IVF compaction after partial retention failed: {compact_err}"
+                );
+                index_cleanup_failed = true;
+            }
+            if expired > 0 || manifest_purge_committed {
+                if index_cleanup_failed {
+                    self.retention_unconfirmed_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(expired_ivf_ids);
+                } else if committed_expired_ivf_ids.len() < expired_ivf_ids.len() {
+                    let mut guard = self
+                        .retention_unconfirmed_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for id in expired_ivf_ids {
+                        if !committed_expired_ivf_ids.contains(&id) {
+                            guard.insert(id);
+                        }
+                    }
+                }
+            }
             cleanup_stale_retention_artifacts(
                 stale_tape_path,
                 stale_cold_keys,
@@ -26535,46 +26667,85 @@ impl TrajectDb {
             }
         }
 
-        let mut rebuild_ivf_ids: HashSet<[u8; 24]> = if expired > 0 {
-            expired_ivf_ids
-        } else {
-            HashSet::new()
-        };
-        let mut candidate_dead_ids: HashSet<[u8; 24]> = self
-            .retention_unconfirmed_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let has_dead_abandoned_ivf = if candidate_dead_ids.is_empty() {
-            false
-        } else {
-            candidate_dead_ids.retain(|id| !rebuild_ivf_ids.contains(id));
-            let dead_abandoned_ids = filter_non_living_span_ids(&db, candidate_dead_ids);
-            let has_dead = !dead_abandoned_ids.is_empty();
-            rebuild_ivf_ids.extend(dead_abandoned_ids);
-            has_dead
-        };
-
-        let retention_rebuild_res = if !rebuild_ivf_ids.is_empty() {
-            rebuild_secondary_indexes_inner_with_ivf_exclusions(
-                &mut db,
-                &rebuild_ivf_ids,
-                &HashSet::new(),
-            )
-        } else {
-            Ok(())
-        };
-        if retention_rebuild_res.is_ok() {
-            self.retention_unconfirmed_ids
+        let use_clean_by_id = self.index_cleanup_by_id_active()
+            && (had_bucket_or_pending_cold_before || has_bucket_or_pending_cold(&db));
+        let mut off_lock_dead_ids: Option<HashSet<[u8; 24]>> = None;
+        let mut attempted_cleanup_ids: HashSet<[u8; 24]> = HashSet::new();
+        let (has_dead_abandoned_ivf, mut retention_rebuild_res) = if use_clean_by_id {
+            let this_run_expired_ids: HashSet<[u8; 24]> = if expired > 0 {
+                expired_ivf_ids
+            } else {
+                HashSet::new()
+            };
+            // Pass the whole `retention_unconfirmed_ids` set (not only its dead IDs) so any
+            // living span still listed in `ivf_exclusions.bin` is re-indexed into `ivf_delta`,
+            // and always search `retention_unconfirmed_ids` even when no ID can have two versions.
+            let unconfirmed_ids: HashSet<[u8; 24]> = self
+                .retention_unconfirmed_ids
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            if !rebuild_ivf_ids.is_empty()
+                .clone();
+            let (dead_without_search, search_ids) = if no_id_can_have_two_versions {
+                let mut fast_dead = this_run_expired_ids.clone();
+                fast_dead.retain(|id| !unconfirmed_ids.contains(id));
+                (fast_dead, unconfirmed_ids)
+            } else {
+                let mut all_search = this_run_expired_ids.clone();
+                all_search.extend(unconfirmed_ids);
+                (HashSet::new(), all_search)
+            };
+            attempted_cleanup_ids.extend(dead_without_search.iter().copied());
+            attempted_cleanup_ids.extend(search_ids.iter().copied());
+            if !dead_without_search.is_empty() || !search_ids.is_empty() {
+                let (dead_ids, clean_res) = clean_indexes_after_expiry_split(
+                    &mut db,
+                    &dead_without_search,
+                    &search_ids,
+                );
+                let has_dead_abandoned = dead_ids
+                    .iter()
+                    .any(|id| !this_run_expired_ids.contains(id));
+                off_lock_dead_ids = Some(dead_ids);
+                (has_dead_abandoned, clean_res)
+            } else {
+                (false, Ok(()))
+            }
+        } else {
+            let mut rebuild_ivf_ids: HashSet<[u8; 24]> = if expired > 0 {
+                expired_ivf_ids
+            } else {
+                HashSet::new()
+            };
+            let mut candidate_dead_ids: HashSet<[u8; 24]> = self
+                .retention_unconfirmed_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let has_dead_abandoned_ivf = if candidate_dead_ids.is_empty() {
+                false
+            } else {
+                candidate_dead_ids.retain(|id| !rebuild_ivf_ids.contains(id));
+                let dead_abandoned_ids = filter_non_living_span_ids(&db, candidate_dead_ids);
+                let has_dead = !dead_abandoned_ids.is_empty();
+                rebuild_ivf_ids.extend(dead_abandoned_ids);
+                has_dead
+            };
+            attempted_cleanup_ids.extend(rebuild_ivf_ids.iter().copied());
+            let res = if !rebuild_ivf_ids.is_empty() {
+                rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                    &mut db,
+                    &rebuild_ivf_ids,
+                    &HashSet::new(),
+                )
+            } else {
+                Ok(())
+            };
+            if res.is_ok()
+                && !rebuild_ivf_ids.is_empty()
                 && !db.config.read_only
                 && db.config.stateless_s3.is_none()
                 && self.index_cleanup_by_id_active()
-                && !db.columnar.has_pending_cold()
-                && !db.columnar.segments.iter().any(|s| s.is_cold_remote())
+                && !has_bucket_or_pending_cold(&db)
                 && let Ok(mut idx) = db.indexes.write()
             {
                 let idx_dir = db.config.data_dir.join("indexes");
@@ -26588,7 +26759,8 @@ impl TrajectDb {
                     );
                 }
             }
-        }
+            (has_dead_abandoned_ivf, res)
+        };
 
         if moved_warm > 0
             || moved_cold > 0
@@ -26605,6 +26777,22 @@ impl TrajectDb {
         }
         drop(db);
         drop(_publish_guard);
+
+        if let Some(ref dead_ids) = off_lock_dead_ids {
+            let compact_res = self.finish_clean_indexes_after_expiry_off_lock(dead_ids);
+            retention_rebuild_res = retention_rebuild_res.and(compact_res);
+        }
+        if retention_rebuild_res.is_ok() {
+            self.retention_unconfirmed_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        } else if !attempted_cleanup_ids.is_empty() {
+            self.retention_unconfirmed_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(attempted_cleanup_ids);
+        }
 
         // Clean up any stale cold objects or tape archives whose segments were purged/compacted mid-flight,
         // then delete retired shared-manifest objects (best-effort; manifest GC reclaims any refused deletes)
@@ -28215,11 +28403,16 @@ impl TrajectDb {
                             &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
                         )
                         .is_ok();
+                        let wm_to_write =
+                            db.columnar.flushed_lsn.max(idx.persisted_watermark_lsn);
                         let wm_ok = write_watermark_atomic(
                             &idx_dir.join("watermark.lsn"),
-                            &format!("{}\n", db.columnar.flushed_lsn),
+                            &format!("{wm_to_write}\n"),
                         )
                         .is_ok();
+                        if wm_ok {
+                            idx.persisted_watermark_lsn = wm_to_write;
+                        }
                         if stamped && wm_ok {
                             let _ = fs::remove_file(osp_secondary_exclusions_path(
                                 &db.config.data_dir,
@@ -29981,8 +30174,15 @@ impl TrajectDb {
             }
             (sc, self.merge_eval_ssts(false, true)?)
         };
-        let rebuilt = self.rebuild_vacuum_indexes()?;
-        self.flush_internal(false, false)?;
+        let (rebuilt, save_indexes) = match self.rebuild_vacuum_indexes()? {
+            maintenance::VacuumIndexOutcome::Replaced => (true, false),
+            maintenance::VacuumIndexOutcome::KeptBucket => {
+                self.compact_local_ivf_off_lock(&HashSet::new(), &HashSet::new())?;
+                (true, true)
+            }
+            maintenance::VacuumIndexOutcome::Deferred => (false, false),
+        };
+        self.flush_internal(save_indexes, false)?;
         let pending = {
             let db = self
                 .inner
@@ -35610,7 +35810,7 @@ impl TrajectDb {
                                     .ivf_vector
                                     .as_ref()
                                     .is_some_and(|v| v.summary().is_remote);
-                                apply_remove_index_ids(&mut idx, &[(sp.trace_id, sp.span_id)]);
+                                apply_remove_index_ids(&mut idx, &[(sp.trace_id, sp.span_id)], true);
                             }
                             let mut excl = HashSet::with_capacity(1);
                             excl.insert(pack_ivf_id(sp.trace_id, sp.span_id));
@@ -49488,7 +49688,7 @@ impl TrajectDb {
                         db.indexer.enqueue_remove(tomb_ids);
                         need_indexer_sync = true;
                     } else if let Ok(mut idx) = db.indexes.write() {
-                        apply_remove_index_ids(&mut idx, &tomb_ids);
+                        apply_remove_index_ids(&mut idx, &tomb_ids, true);
                         db.indexer.fulltext_full.store(
                             idx.fulltext.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
                             Ordering::Relaxed,
@@ -51362,9 +51562,11 @@ fn save_secondary_index_files(
             &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
         );
     }
+    let wm_to_write = watermark.max(idx.persisted_watermark_lsn);
     let wm_final = idx_dir.join("watermark.lsn");
-    write_watermark_atomic(&wm_final, &format!("{watermark}\n"))?;
+    write_watermark_atomic(&wm_final, &format!("{wm_to_write}\n"))?;
     let _ = fs::remove_file(osp_secondary_exclusions_path(&db.config.data_dir));
+    idx.persisted_watermark_lsn = wm_to_write;
     idx.dirty = false;
     idx.has_unpersisted_erasure = false;
     Ok(())
@@ -55898,19 +56100,33 @@ fn restore_marked_ivf_delta(
     ivf_delta_tenants.extend(restored.tenants);
 }
 
+#[inline]
+pub(super) fn has_bucket_or_pending_cold(db: &DbInner) -> bool {
+    db.columnar.has_pending_cold() || db.columnar.segments.iter().any(|s| s.is_cold_remote())
+}
+
 /// Clean expired retention `ids` from secondary indexes under the engine write lock while
 /// preserving any surviving living version of those IDs (including in bucket-only cold-remote
 /// segments) and any living higher-version spans above active LWW delete marks.
 ///
-/// Always saves secondary index files (`columnar.flushed_lsn`) and `ivf_delta.bin`
-/// (`flushed_lsn.max(wal.last_lsn())`) before returning when writable and non-stateless, even if
-/// `prune_secondary_indexes_for_erasure` fails. Returns `(dead_ids, result)` so the caller can
-/// compact any local `.tivf` off-lock via [`TrajectDb::finish_clean_indexes_after_expiry_off_lock`].
-fn clean_indexes_after_expiry(
+/// Always saves secondary index files at the higher of `columnar.flushed_lsn` and
+/// `idx.persisted_watermark_lsn`, and `ivf_delta.bin` (`flushed_lsn.max(wal.last_lsn())`), before
+/// returning when writable and non-stateless, even if `prune_secondary_indexes_for_erasure` fails.
+/// Returns `(dead_ids, result)` so the caller can compact any local `.tivf` off-lock via
+/// [`TrajectDb::finish_clean_indexes_after_expiry_off_lock`].
+pub(super) fn clean_indexes_after_expiry(
     db: &mut DbInner,
     ids: &HashSet<[u8; 24]>,
 ) -> (HashSet<[u8; 24]>, Result<()>) {
-    if ids.is_empty() {
+    clean_indexes_after_expiry_split(db, &HashSet::new(), ids)
+}
+
+fn clean_indexes_after_expiry_split(
+    db: &mut DbInner,
+    dead_without_search: &HashSet<[u8; 24]>,
+    search_ids: &HashSet<[u8; 24]>,
+) -> (HashSet<[u8; 24]>, Result<()>) {
+    if dead_without_search.is_empty() && search_ids.is_empty() {
         return (HashSet::new(), Ok(()));
     }
     db.indexer.sync_barrier();
@@ -55921,44 +56137,54 @@ fn clean_indexes_after_expiry(
         .is_some_and(|idx| idx.has_unpersisted_erasure);
 
     let active_kr = db.config.resolved_key_ring();
-    let cand_pairs: HashSet<(TraceId, SpanId)> = ids.iter().map(ivf_delta::unpack).collect();
-    let tomb_snap = db.active_lww_tombstone_snapshot();
-    let scan_segs = db.columnar.in_write_order_or_id();
-    let mem_spans = db.span_memtable.snapshot_all();
-    let lookup = living_rows_for_ids(
-        &cand_pairs,
-        &scan_segs,
-        &mem_spans,
-        &tomb_snap,
-        active_kr.as_ref(),
-        true,
-    );
     let mut living_by_id: HashMap<[u8; 24], (LiveRowRank, Span)> = HashMap::new();
-    for (rank, sp) in lookup.living {
-        let packed = pack_ivf_id(sp.trace_id, sp.span_id);
-        if living_by_id
-            .get(&packed)
-            .is_none_or(|(cur_rank, _)| rank > *cur_rank)
-        {
-            living_by_id.insert(packed, (rank, sp));
+    let mut deleted_winner_ids: HashSet<[u8; 24]> = HashSet::new();
+    if !search_ids.is_empty() {
+        let cand_pairs: HashSet<(TraceId, SpanId)> =
+            search_ids.iter().map(ivf_delta::unpack).collect();
+        let tomb_snap = db.active_lww_tombstone_snapshot();
+        let scan_segs = db.columnar.in_write_order_or_id();
+        let mem_spans = db.span_memtable.snapshot_all();
+        let lookup = living_rows_for_ids(
+            &cand_pairs,
+            &scan_segs,
+            &mem_spans,
+            &tomb_snap,
+            active_kr.as_ref(),
+            true,
+        );
+        for (rank, sp) in lookup.living {
+            let packed = pack_ivf_id(sp.trace_id, sp.span_id);
+            if living_by_id
+                .get(&packed)
+                .is_none_or(|(cur_rank, _)| rank > *cur_rank)
+            {
+                living_by_id.insert(packed, (rank, sp));
+            }
         }
+        deleted_winner_ids = lookup.deleted_winner_ids;
     }
-    let dead_ids: HashSet<[u8; 24]> = ids
+
+    let mut all_ids: HashSet<[u8; 24]> =
+        HashSet::with_capacity(dead_without_search.len() + search_ids.len());
+    all_ids.extend(dead_without_search.iter().copied());
+    all_ids.extend(search_ids.iter().copied());
+
+    let dead_ids: HashSet<[u8; 24]> = all_ids
         .iter()
         .copied()
         .filter(|id| !living_by_id.contains_key(id))
         .collect();
-    let deleted_winner_ids = lookup.deleted_winner_ids;
 
-    let all_id_pairs: Vec<(TraceId, SpanId)> = ids.iter().map(ivf_delta::unpack).collect();
+    let all_id_pairs: Vec<(TraceId, SpanId)> = all_ids.iter().map(ivf_delta::unpack).collect();
     if let Ok(mut idx) = db.indexes.write() {
-        apply_remove_index_ids(&mut idx, &all_id_pairs);
+        apply_remove_index_ids(&mut idx, &all_id_pairs, true);
         idx.dirty = true;
         idx.has_unpersisted_erasure = true;
     }
 
     let empty_traces: HashSet<TraceId> = HashSet::new();
-    let prune_res = prune_secondary_indexes_for_erasure(db, ids, &empty_traces, &[]);
+    let prune_res = prune_secondary_indexes_for_erasure(db, &all_ids, &empty_traces, &[]);
 
     let mut mm_res = Ok(());
     if !deleted_winner_ids.is_empty() {
@@ -55966,7 +56192,7 @@ fn clean_indexes_after_expiry(
             deleted_winner_ids.iter().map(ivf_delta::unpack).collect();
         let del_pair_set: HashSet<(TraceId, SpanId)> = del_pairs_vec.iter().copied().collect();
         if let Ok(mut idx) = db.indexes.write() {
-            apply_remove_index_ids(&mut idx, &del_pairs_vec);
+            apply_remove_index_ids(&mut idx, &del_pairs_vec, true);
             let profile = idx.compression_profile;
             let auto_sketch = db.config.auto_sketch_embeddings;
             let SecondaryIndexes {
@@ -56069,7 +56295,7 @@ fn clean_indexes_after_expiry(
         );
         if !db.config.read_only && db.config.stateless_s3.is_none() {
             let idx_dir = db.config.data_dir.join("indexes");
-            let idx_wm = db.columnar.flushed_lsn;
+            let idx_wm = db.columnar.flushed_lsn.max(idx.persisted_watermark_lsn);
             let delta_wm = db.columnar.flushed_lsn.max(db.wal.last_lsn());
             let idx_save_res = fs::create_dir_all(&idx_dir)
                 .map_err(DbError::Io)
@@ -57638,7 +57864,7 @@ fn prune_secondary_indexes_for_erasure(
     let auto_sketch = db.config.auto_sketch_embeddings;
     if let Ok(mut idx) = db.indexes.write() {
         if !id_pairs.is_empty() {
-            apply_remove_index_ids(&mut idx, &id_pairs);
+            apply_remove_index_ids(&mut idx, &id_pairs, true);
         }
         if idx.remote_ivf_dim.is_some() {
             idx.remote_excluded_ids.extend(excluded_ids.iter().copied());
