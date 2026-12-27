@@ -50,7 +50,7 @@ fn count(db: &TrajectDb) -> i64 {
 }
 
 #[test]
-fn tra106_failed_sync_flush_is_retryable_without_duplicates() {
+fn failed_sync_flush_is_retryable_without_duplicates() {
     let root = Scratch::new();
     let dir = root.0.join("segments");
     let db = TrajectDb::open_path(&root.0).unwrap();
@@ -105,7 +105,7 @@ fn tra106_failed_sync_flush_is_retryable_without_duplicates() {
 }
 
 #[test]
-fn tra106_rejected_writes_leave_live_catalog_and_existing_files_untouched() {
+fn rejected_writes_leave_live_catalog_and_existing_files_untouched() {
     let root = Scratch::new();
     let mut store = ColumnarStore::open(&root.0).unwrap();
     let id = store
@@ -147,7 +147,7 @@ fn tra106_rejected_writes_leave_live_catalog_and_existing_files_untouched() {
 }
 
 #[test]
-fn tra106_failed_restore_does_not_publish_or_delete_the_source() {
+fn failed_restore_does_not_publish_or_delete_the_source() {
     let root = Scratch::new();
     let mut store = ColumnarStore::open(&root.0).unwrap();
     let source = ColumnarSegment::write(&root.0, 17, 1, 10, &[span()])
@@ -169,7 +169,7 @@ fn tra106_failed_restore_does_not_publish_or_delete_the_source() {
 }
 
 #[test]
-fn tra106_failed_restore_keeps_the_existing_cold_entry() {
+fn failed_restore_keeps_the_existing_cold_entry() {
     use std::sync::Arc;
     use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 
@@ -223,7 +223,7 @@ fn wal_fixture(dir: &Path, ty: WalRecordType) -> PathBuf {
 }
 
 #[test]
-fn tra119_a_later_valid_frame_prevents_destructive_tail_repair() {
+fn a_later_valid_frame_prevents_destructive_tail_repair() {
     let root = Scratch::new();
     let path = wal_fixture(&root.0, WalRecordType::Span);
     let original = fs::read(&path).unwrap();
@@ -252,7 +252,7 @@ fn tra119_a_later_valid_frame_prevents_destructive_tail_repair() {
 }
 
 #[test]
-fn tra119_torn_body_repairs_and_accepts_next_frame() {
+fn torn_body_repairs_and_accepts_next_frame() {
     let root = Scratch::new();
     let path = wal_fixture(&root.0, WalRecordType::Span);
     fs::OpenOptions::new()
@@ -276,7 +276,7 @@ fn tra119_torn_body_repairs_and_accepts_next_frame() {
 }
 
 #[test]
-fn tra119_db_stats_report_bytes_actually_repaired() {
+fn db_stats_report_bytes_actually_repaired() {
     let root = Scratch::new();
     let path = wal_fixture(&root.0.join("wal"), WalRecordType::FlushMarker);
     fs::OpenOptions::new()
@@ -298,7 +298,7 @@ fn tra119_db_stats_report_bytes_actually_repaired() {
 }
 
 #[test]
-fn tra119_repetitive_torn_body_and_valid_suffix_are_distinguished() {
+fn repetitive_torn_body_and_valid_suffix_are_distinguished() {
     let root = Scratch::new();
     let (mut wal, _, _) = WriteAheadLog::open(&root.0, 1024 * 1024, SyncMode::Always).unwrap();
     wal.append(WalRecordType::Span, b"prefix").unwrap();

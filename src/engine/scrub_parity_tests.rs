@@ -1,4 +1,4 @@
-//! `TRA-370` check 4: with no shutdown signal, a background scrub pass completes and checks as
+//! check 4: with no shutdown signal, a background scrub pass completes and checks as
 //! many segments as `trajectdb scrub` on the same directory. The background thread runs
 //! `verify_integrity_cancellable(Some(&shutdown))`. `trajectdb scrub` opens the directory with
 //! `DbConfig::new(dir)`, plus the object store for `--object-store-primary`, and runs
@@ -64,7 +64,7 @@ fn assert_parity(background: &ScrubReport, cli: &ScrubReport, mode: &str) {
 }
 
 #[test]
-fn tra370_uncancelled_background_pass_matches_cli_scrub_on_local_dir() {
+fn uncancelled_background_pass_matches_cli_scrub_on_local_dir() {
     let dir = Directory::new("local");
     let background = {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
@@ -80,7 +80,7 @@ fn tra370_uncancelled_background_pass_matches_cli_scrub_on_local_dir() {
 }
 
 #[test]
-fn tra370_uncancelled_background_pass_matches_cli_scrub_on_object_store_primary() {
+fn uncancelled_background_pass_matches_cli_scrub_on_object_store_primary() {
     let dir = Directory::new("osp");
     let store: Arc<dyn ObjectStore> =
         Arc::new(LocalFsObjectStore::new(dir.0.join("store")).unwrap());

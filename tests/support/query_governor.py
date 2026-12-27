@@ -1,4 +1,4 @@
-"""TRA-221. Run with TRAJECTDB_BIN=... python tests/support/query_governor.py.
+"""Run with TRAJECTDB_BIN=... python tests/support/query_governor.py.
 
 Requires pyarrow, protobuf, psycopg[binary], clickhouse-driver and psql.
 """

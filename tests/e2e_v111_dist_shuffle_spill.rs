@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for TrajectDB v1.11.0 Track 2:
+//! End-to-End Test Suite for TrajectDB v1.11.0:
 //! Distributed Cost-Based Broadcast/Shuffle Joins & Out-of-Core KMS-Encrypted NVMe Spill
 //! (`ExternalSpillGroupBy`, `ExternalMergeSort`, `BroadcastJoinExecutor`,
 //! `RepartitionedGraceShuffleJoin`, and `DistributedSpillAggregator`).

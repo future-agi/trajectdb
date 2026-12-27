@@ -1,4 +1,4 @@
-//! Compiled C++20 Edge SDK and ROS 2 recorder telemetry validation (TRA-259).
+//! Compiled C++20 Edge SDK and ROS 2 recorder telemetry validation.
 //! Requires a C++20 compiler rather than skipping when one is absent.
 
 use std::fs;

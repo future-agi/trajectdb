@@ -158,15 +158,21 @@ const ANALYTICS_REASON: &str = "this analysis needs every row in one place (dist
      change points, correlations, cohorts, KV-cache prefixes and agent loops span all traces), \
      so per-shard results cannot be combined into the single-node answer; use SQL aggregates \
      through /api/v1/query or run it on a single node";
-const ROLLOUT_FOREST_REASON: &str = "a rollout forest joins every trace of a prompt group, and \
+pub(crate) const ROLLOUT_FOREST_REASON: &str = "a rollout forest joins every trace of a prompt group, and \
      those traces live on different shards; use SQL ROLLOUT_FOREST on a single node";
+pub(crate) const RL_GROUP_SCORING_REASON: &str = "GRPO advantages and DPO pairs compare every \
+     rollout of a prompt group, and those rollouts live on different shards; run it on a single \
+     node that holds every trace";
+const RL_FLIGHT_GROUP_SCORING_REASON: &str = "GRPO advantages and DPO pairs compare every \
+     rollout of a prompt group, and those rollouts live on different shards; run it on a single \
+     node that holds every trace; mode SFT is scored per trace and is still served";
 const SCENARIO_MINING_REASON: &str = "scenario mining ranks matches across every episode, so \
      per-shard results cannot be combined into the single-node answer";
 const NODE_STREAM_REASON: &str = "this stream and its cursor belong to one node; connect to each \
      shard node's own listener";
 const BRANCH_DIFF_REASON: &str = "each shard keeps a branch over the rows it holds, so one \
      shard's branch diff is not the cluster answer; run the diff on each shard node";
-const ROLLUP_QUERY_REASON: &str = "a streaming rollup view aggregates the rows each shard \
+pub(crate) const ROLLUP_QUERY_REASON: &str = "a streaming rollup view aggregates the rows each shard \
      ingested, so one shard's view is not the cluster answer; query the base table with SQL \
      through /api/v1/query";
 const STREAM_SOURCE_REASON: &str = "each shard would run its own consumer; send the messages to \
@@ -433,6 +439,38 @@ pub fn key_field_label<'a>(paths: &[&'a str]) -> &'a str {
         .last()
         .and_then(|p| p.rsplit('.').next())
         .unwrap_or("key")
+}
+
+/// Refusal reason for RL mining and export routes whose scores compare every rollout of a prompt
+/// group across shards.
+///
+/// Checked only by a coordinator with more than one shard. Returns `None` for per-trace flight
+/// mode `SFT`, for malformed flight bodies (so the shard still answers `400`), and for unrelated
+/// routes.
+pub fn per_shard_scoring_refusal(
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Option<&'static str> {
+    if method != "POST" {
+        return None;
+    }
+    match path.trim_matches('/') {
+        "api/v1/rl/mine/dpo" | "api/v1/rl/mine/grpo" | "api/v1/training/dlpack/export" => {
+            Some(RL_GROUP_SCORING_REASON)
+        }
+        "api/v1/flight/rl" | "api/v1/arrow/rl" => {
+            let text = std::str::from_utf8(body).ok()?;
+            let val = json::parse(text).ok()?;
+            let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("GRPO");
+            if mode.trim().eq_ignore_ascii_case("SFT") {
+                None
+            } else {
+                Some(RL_FLIGHT_GROUP_SCORING_REASON)
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Body of the `501` answer for a refused route.
@@ -1061,6 +1099,79 @@ mod tests {
         assert!(msg.starts_with("POST /api/v1/merkle/bm25 is not served by a coordinator"));
         assert!(msg.contains("corpus-wide term statistics"));
         assert_eq!(v.get("route_class").and_then(|x| x.as_str()), Some("refused"));
+    }
+
+    #[test]
+    fn per_shard_scoring_refusal_table() {
+        assert!(!RL_GROUP_SCORING_REASON.contains("  "));
+        assert!(!RL_FLIGHT_GROUP_SCORING_REASON.contains("  "));
+        assert!(RL_FLIGHT_GROUP_SCORING_REASON.starts_with(RL_GROUP_SCORING_REASON));
+
+        for path in ["/api/v1/flight/rl", "/api/v1/arrow/rl"] {
+            for body in [
+                br#"{"mode":"GRPO"}"#.as_slice(),
+                br#"{"mode":"grpo"}"#.as_slice(),
+                br#"{"mode":"DPO"}"#.as_slice(),
+                br#"{"mode":"PPO"}"#.as_slice(),
+                br#"{}"#.as_slice(),
+                br#"[]"#.as_slice(),
+                br#"{"mode":7}"#.as_slice(),
+            ] {
+                assert_eq!(
+                    per_shard_scoring_refusal("POST", path, body),
+                    Some(RL_FLIGHT_GROUP_SCORING_REASON),
+                    "expected flight refusal for POST {path} {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+            for body in [
+                br#"{"mode":"SFT"}"#.as_slice(),
+                br#"{"mode":" sft "}"#.as_slice(),
+                b"not json".as_slice(),
+                b"".as_slice(),
+                b"\xff".as_slice(),
+            ] {
+                assert_eq!(
+                    per_shard_scoring_refusal("POST", path, body),
+                    None,
+                    "expected pass-through for POST {path} {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+        }
+
+        for path in [
+            "/api/v1/rl/mine/dpo",
+            "/api/v1/rl/mine/grpo",
+            "/api/v1/training/dlpack/export",
+            "/api/v1/training/dlpack/export/",
+        ] {
+            for body in [
+                br#"{}"#.as_slice(),
+                b"".as_slice(),
+                b"not json".as_slice(),
+                b"\xff".as_slice(),
+            ] {
+                assert_eq!(
+                    per_shard_scoring_refusal("POST", path, body),
+                    Some(RL_GROUP_SCORING_REASON),
+                    "expected refusal for POST {path} {:?}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+        }
+
+        for path in [
+            "/api/v1/flight/rl",
+            "/api/v1/arrow/rl",
+            "/api/v1/rl/mine/dpo",
+            "/api/v1/rl/mine/grpo",
+            "/api/v1/training/dlpack/export",
+        ] {
+            assert_eq!(per_shard_scoring_refusal("GET", path, b"{}"), None);
+        }
+        assert_eq!(per_shard_scoring_refusal("POST", "/api/v1/vectors/build", b"{}"), None);
+        assert_eq!(per_shard_scoring_refusal("POST", "/api/v1/iceberg/export", b"{}"), None);
     }
 
     #[test]

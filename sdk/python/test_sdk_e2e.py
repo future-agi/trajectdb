@@ -20,7 +20,7 @@ def free_port() -> int:
 
 
 def check_lost_reply_retry(port: int) -> None:
-    """TRA-302: after a lost reply the SDK retries with the same Idempotency-Key, and the
+    """After a lost reply the SDK retries with the same Idempotency-Key, and the
     server replays the first result instead of inserting again."""
     import http.client
     import http.server

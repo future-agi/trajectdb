@@ -220,7 +220,7 @@ impl EvalScore {
     }
 
     /// Unscoped LSM key keyed by the raw span ID (`trace_id:raw_span_id:name:score_id`), or
-    /// `None` when the span ID is canonical or absent (TRA-309).
+    /// `None` when the span ID is canonical or absent.
     ///
     /// [`Self::lsm_key`] keys a non-canonical span ID by its raw text, and earlier builds dropped
     /// the project of a score that carried a plain-text rationale. Such a commented row is stored
@@ -406,7 +406,7 @@ impl EvalScore {
         JsonValue::Object(m)
     }
 
-    /// Lossless JSON for Raft log entries, Raft snapshots and rebalance transfers (`TRA-309`).
+    /// Lossless JSON for Raft log entries, Raft snapshots and rebalance transfers.
     ///
     /// Same fields as [`Self::to_json`], except `rationale` is the stored value verbatim. The
     /// public form keeps only the user's text, which drops a `\n__meta__:{...}` suffix and with

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trajectdb::codec::json::JsonValue;
-use trajectdb::storage::custom_tables::ct_sota_fast_path_hits;
+use trajectdb::storage::custom_tables::columnar_accel_hits;
 use trajectdb::{DbConfig, TrajectDb};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -140,12 +140,12 @@ fn test_colagg_fd_group_by_key_elimination() {
         ),
     ];
 
-    let hits_before = ct_sota_fast_path_hits();
+    let hits_before = columnar_accel_hits();
     for (fast_sql, cte_sql) in queries {
         assert_sql_parity_with_cte(&db, "fd_events", fast_sql, cte_sql);
     }
     assert!(
-        ct_sota_fast_path_hits() > hits_before,
+        columnar_accel_hits() > hits_before,
         "FD group-by key elimination must engage on fd_events"
     );
 }
@@ -215,12 +215,12 @@ fn test_colagg_2phase_unordered_limit_exact_probe() {
     assert_eq!(full_map.len(), 25);
 
     // (a) Exact Q17 shape: `COUNT(*)` with `LIMIT 7` (no ORDER BY, no HAVING)
-    let hits_before = ct_sota_fast_path_hits();
+    let hits_before = columnar_accel_hits();
     let q17 = db
         .query("SELECT uid, phrase, COUNT(*) FROM multi_seg_hits GROUP BY uid, phrase LIMIT 7")
         .unwrap();
     assert!(
-        ct_sota_fast_path_hits() > hits_before,
+        columnar_accel_hits() > hits_before,
         "unordered 2-phase LIMIT probe must engage"
     );
     assert_eq!(q17.rows.len(), 7);
@@ -482,12 +482,12 @@ fn test_colagg_dict_local_preagg_q10_q11_q12_q14() {
             ),
         ];
 
-        let hits_before = ct_sota_fast_path_hits();
+        let hits_before = columnar_accel_hits();
         for (fast_sql, cte_sql) in queries {
             assert_sql_parity_with_cte(&db, table_name, &fast_sql, &cte_sql);
         }
         assert!(
-            ct_sota_fast_path_hits() > hits_before,
+            columnar_accel_hits() > hits_before,
             "columnar pre-agg / dict fast paths must engage on {table_name}"
         );
     }

@@ -398,7 +398,7 @@ fn test_pgwire_clickhouse_http_rls_cdc_replication_and_pitr() {
         Some(1),
         "API key bound to role_alice must enforce RLS over HTTP"
     );
-    // Restricted tenant role MUST be blocked from bypassing RLS via raw non-SQL endpoints!
+    // Restricted tenant role MUST be blocked from circumvention RLS via raw non-SQL endpoints!
     let (st_bypass, _) = http_call(
         &addr,
         "GET",

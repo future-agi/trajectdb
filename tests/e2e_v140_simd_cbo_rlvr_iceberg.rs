@@ -9,7 +9,7 @@
 //! - Pillar 6: First-class SQL `ROLLOUT_FOREST(...)`, HTTP JSON & zero-copy Arrow IPC, strict RLS isolation
 //! - Pillar 7: O(common_prefix) `DIFF TRAJECTORY`, `FAILURE_CLUSTER`, `MERKLE_LCA`/`DIVERGENCE_POINT`/`MERKLE_PREFIX_SHARE`, Fused Hybrid AI Planner & RLS/oracle safety
 //! - Pillar 8: Real-time `ANALYZE KV_CACHE`, `DETECT AGENT_LOOPS`, HTTP analytics & strict RLS isolation
-//! - Pillar 9: Live Bidirectional Apache Iceberg v2 REST Catalog (OCC + tenant ACL) & zero-copy `CREATE EXTERNAL TABLE` Parquet/Iceberg SQL + JOIN + adversarial traversal/SSRF rejection!
+//! - Pillar 9: Live Bidirectional Apache Iceberg v2 REST Catalog (OCC + tenant ACL) & zero-copy `CREATE EXTERNAL TABLE` Parquet/Iceberg SQL + JOIN + hardening traversal/destination-host validation rejection!
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -464,7 +464,7 @@ fn test_pillar6_rlvr_rollout_forest_sql_http_arrow_and_rls_isolation() {
     // Ingest 4 shared-prefix rollouts for tenant_a (group 'g1', 2 win=1.0, 2 fail=0.0)
     // and 2 rollouts for tenant_b (group 'g1', reward=1.0) to test strict tenant RLS isolation!
     let shared_a = vec![
-        ChatMessage::new("system", "You are a frontier coding agent for tenant A."),
+        ChatMessage::new("system", "You are a production coding agent for tenant A."),
         ChatMessage::new("user", "Fix concurrency bug in ring buffer."),
     ];
     for (i, reward) in [(0, 1.0), (1, 1.0), (2, 0.0), (3, 0.0)] {
@@ -522,7 +522,7 @@ fn test_pillar6_rlvr_rollout_forest_sql_http_arrow_and_rls_isolation() {
         );
     }
 
-    // 2. Adversarial RLS isolation via SQL: `role_ta` requesting `project_id = 'tenant_b'` MUST get 0 rows!
+    // 2. Hardening RLS isolation via SQL: `role_ta` requesting `project_id = 'tenant_b'` MUST get 0 rows!
     let leak_sql = db
         .query_as_role(
             "SELECT * FROM ROLLOUT_FOREST(prompt_group = 'g1', project_id = 'tenant_b', method = 'grpo')",
@@ -698,7 +698,7 @@ fn test_pillar7_merkle_branch_diff_failure_cluster_and_hybrid_ai_planner() {
         .unwrap();
     assert_eq!(fc_res.rows.len(), 1);
 
-    // 4. Adversarial RLS check: tenant_a CANNOT diff against tenant_b's trace AND cannot probe raw 64-hex hashes!
+    // 4. Hardening RLS check: tenant_a CANNOT diff against tenant_b's trace AND cannot probe raw 64-hex hashes!
     assert!(
         db.query_as_role(
             &format!(
@@ -897,7 +897,7 @@ fn test_pillar9_iceberg_v2_rest_catalog_and_external_parquet_iceberg_sql_join_se
     let (st_unauth, _, _) = raw_http_request(&srv.addr, "GET", "/v1/namespaces", &[], &[]);
     assert_eq!(st_unauth, 401);
 
-    // P0-1 Regression Guard: double-slash `//v1/namespaces` MUST be rejected (400), NEVER bypass auth!
+    // P0-1 Regression Guard: double-slash `//v1/namespaces` MUST be rejected (400), NEVER circumvention auth!
     let (st_dslash, _, _) = raw_http_request(&srv.addr, "GET", "//v1/namespaces/tenant_a/tables", &[], &[]);
     assert_eq!(st_dslash, 400);
     let (st_dslash_api, _, _) = raw_http_request(&srv.addr, "GET", "//api/v1/traces/00000000000000000000000000000001", &[], &[]);
@@ -1011,7 +1011,7 @@ fn test_pillar9_iceberg_v2_rest_catalog_and_external_parquet_iceberg_sql_join_se
     );
     assert_eq!(st_c2, 409);
 
-    // P0-4 / P1-4 Regression Guard: malicious SSRF / out-of-prefix manifest-list URI rejected!
+    // P0-4 / P1-4 Regression Guard: malicious destination-host validation / out-of-prefix manifest-list URI rejected!
     let ssrf_commit = br#"{"requirements":[{"type":"assert-ref-snapshot-id","snapshot-id":101}],"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":103,"manifest-list":"http://169.254.169.254/latest/meta-data/"}}]}"#;
     let (st_ssrf_snap, _, _) = raw_http_request(
         &srv.addr,
@@ -1091,7 +1091,7 @@ fn test_pillar9_iceberg_v2_rest_catalog_and_external_parquet_iceberg_sql_join_se
     assert_eq!(joined.rows[0][0], JsonValue::String("agent_run_1".into()));
     assert_eq!(joined.rows[0][1], JsonValue::String("gold".into()));
 
-    // 3. Adversarial Security Checks: path traversal, SSRF, non-admin DDL, and fail-closed external SELECT MUST ALL BE REJECTED!
+    // 3. Hardening Security Checks: path traversal, destination-host validation, non-admin DDL, and fail-closed external SELECT MUST ALL BE REJECTED!
     assert!(db
         .query("CREATE EXTERNAL TABLE evil_trav ENGINE = Parquet('../../etc/passwd')")
         .is_err());

@@ -290,17 +290,17 @@ fn tool_call() -> Attributes<'static> {
 }
 
 #[test]
-fn tra297_tool_call_json() {
+fn tool_call_json() {
     check_turns(tool_call(), false, false);
 }
 
 #[test]
-fn tra297_tool_call_protobuf() {
+fn tool_call_protobuf() {
     check_turns(tool_call(), false, true);
 }
 
 #[test]
-fn tra297_multipart() {
+fn multipart() {
     check_turns(
         vec![
             (
@@ -318,12 +318,12 @@ fn tra297_multipart() {
 }
 
 #[test]
-fn tra297_trailing_assistant() {
+fn trailing_assistant() {
     check_turns(vec![], true, false);
 }
 
 #[test]
-fn tra297_explicit_empty_control() {
+fn explicit_empty_control() {
     check_turns(
         vec![("llm.input_messages.2.message.content", "")],
         false,
@@ -332,7 +332,7 @@ fn tra297_explicit_empty_control() {
 }
 
 #[test]
-fn tra297_sparse_numeric_indices_and_missing_role() {
+fn sparse_numeric_indices_and_missing_role() {
     let (json, _) = request(
         TraceId::new_random(),
         &[vec![
@@ -360,7 +360,7 @@ fn tra297_sparse_numeric_indices_and_missing_role() {
 }
 
 #[test]
-fn tra297_gen_ai_precedence_control() {
+fn gen_ai_precedence_control() {
     let (json, _) = request(
         TraceId::new_random(),
         &[vec![
@@ -413,7 +413,7 @@ fn chat_turns(server: &Server, embeddings: bool, runaway: bool) -> String {
 }
 
 #[test]
-fn tra349_chat_and_embeddings() {
+fn chat_and_embeddings() {
     let server = Server::start();
     let trace = chat_turns(&server, true, false);
     let counts = server.rows("SELECT kind, count(*) AS n FROM spans GROUP BY kind ORDER BY kind");
@@ -433,7 +433,7 @@ fn tra349_chat_and_embeddings() {
 }
 
 #[test]
-fn tra349_chat_and_real_runaway_controls() {
+fn chat_and_real_runaway_controls() {
     let server = Server::start();
     let trace = chat_turns(&server, false, false);
     let counts = server.rows("SELECT kind, count(*) AS n FROM spans GROUP BY kind ORDER BY kind");
@@ -510,7 +510,7 @@ fn check_weather_calls(
 }
 
 #[test]
-fn tra350_distinct_calls_json() {
+fn distinct_calls_json() {
     check_weather_calls(
         CITIES.map(|c| vec![("input.value", c)]),
         Some(CITIES),
@@ -520,7 +520,7 @@ fn tra350_distinct_calls_json() {
 }
 
 #[test]
-fn tra350_distinct_calls_protobuf() {
+fn distinct_calls_protobuf() {
     check_weather_calls(
         CITIES.map(|c| vec![("input.value", c)]),
         Some(CITIES),
@@ -530,12 +530,12 @@ fn tra350_distinct_calls_protobuf() {
 }
 
 #[test]
-fn tra350_schema_only() {
+fn schema_only() {
     check_weather_calls([vec![], vec![], vec![]], Some([""; 3]), "", false);
 }
 
 #[test]
-fn tra350_identical_calls_control() {
+fn identical_calls_control() {
     // Identical calls must still trigger thrashing, regardless of schema.
     check_weather_calls(
         [CITIES[0]; 3].map(|c| vec![("input.value", c)]),
@@ -546,7 +546,7 @@ fn tra350_identical_calls_control() {
 }
 
 #[test]
-fn tra350_explicit_arguments_control() {
+fn explicit_arguments_control() {
     check_weather_calls(
         CITIES.map(|c| {
             vec![
@@ -623,19 +623,19 @@ fn check_traceloop(spans: &[trajectdb::Span]) {
 }
 
 #[test]
-fn tra298_json_decoder() {
+fn json_decoder() {
     let (json, _) = request(TraceId::new_random(), &traceloop_spans());
     check_traceloop(&trajectdb::ingest::otlp::parse_otlp_json(&json).unwrap());
 }
 
 #[test]
-fn tra298_protobuf_decoder() {
+fn protobuf_decoder() {
     let (_, proto) = request(TraceId::new_random(), &traceloop_spans());
     check_traceloop(&trajectdb::ingest::otlp::parse_otlp_protobuf(&proto).unwrap());
 }
 
 #[test]
-fn tra298_request_type_and_kind_precedence() {
+fn request_type_and_kind_precedence() {
     let mut attrs: Vec<_> = ["completion", "chat", "embedding", "rerank", "other"]
         .map(|request| {
             vec![
@@ -682,7 +682,7 @@ fn tra298_request_type_and_kind_precedence() {
 }
 
 #[test]
-fn tra298_sparse_prompts_and_completions() {
+fn sparse_prompts_and_completions() {
     let (json, _) = request(
         TraceId::new_random(),
         &[vec![
@@ -705,7 +705,7 @@ fn tra298_sparse_prompts_and_completions() {
 }
 
 #[test]
-fn tra298_mixed_instrumentation_controls() {
+fn mixed_instrumentation_controls() {
     let (json, _) = request(
         TraceId::new_random(),
         &[vec![
@@ -735,7 +735,7 @@ fn tra298_mixed_instrumentation_controls() {
 }
 
 #[test]
-fn tra298_integer_identity_fallback() {
+fn integer_identity_fallback() {
     let spans = trajectdb::ingest::otlp::parse_otlp_json(
         r#"{"resourceSpans":[{"scopeSpans":[{"spans":[
         {"name":"standard","attributes":[
@@ -803,17 +803,17 @@ fn check_purge(flush: bool, include_traceloop: bool) {
 }
 
 #[test]
-fn tra298_delete_user_memtable() {
+fn delete_user_memtable() {
     check_purge(false, true);
 }
 
 #[test]
-fn tra298_delete_user_segments() {
+fn delete_user_segments() {
     check_purge(true, true);
 }
 
 #[test]
-fn tra298_delete_user_control() {
+fn delete_user_control() {
     check_purge(false, false);
     check_purge(true, false);
 }

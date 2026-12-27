@@ -2,6 +2,8 @@
 //! Compiles with ZERO external crates (`--no-default-features --features edge --profile edge`)
 //! for Raspberry Pi, Jetson, robotics, laptops, and containers.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;

@@ -1,6 +1,6 @@
-//! Comprehensive E2E Verification Suite for TrajectDB v1.10.0 Track 3:
+//! Comprehensive E2E Verification Suite for TrajectDB v1.10.0:
 //! 1. Azure Key Vault REST API 7.4 over HTTPS/TLS 1.3 + Azure IMDS & Entra ID OAuth2 Token Refresh
-//! 2. OASIS KMIP 2.1 Binary TTLV HSM KMS Provider over Mandatory TLS 1.3 mTLS + DoS Defenses
+//! 2. OASIS KMIP 2.1 Binary TTLV HSM KMS Provider over Mandatory TLS 1.3 mTLS + resource-limit Defenses
 //! 3. AWS IMDSv2 / STS AssumeRole & GCP Metadata / OAuth2 / Service Account JWT Refresh + KmsDekCache
 //! 4. Confidential Computing TEE Attestation: Intel TDX DCAP Quote v4 & AMD SEV-SNP Report v2
 
@@ -295,7 +295,7 @@ fn format_future_iso8601_utc(offset_secs: i64) -> String {
 }
 
 // ============================================================================
-// TEST 1: Azure Key Vault REST API 7.4 (HTTPS TLS 1.3 + IMDS + OAuth2 + SSRF)
+// TEST 1: Azure Key Vault REST API 7.4 (HTTPS TLS 1.3 + IMDS + OAuth2 + destination-host validation)
 // ============================================================================
 
 #[test]
@@ -549,7 +549,7 @@ fn test_1_azure_key_vault_74_https_imds_oauth2_and_envelope_manager() {
     assert_eq!(da, ua2);
     assert_eq!(aad_calls.load(Ordering::Relaxed), 2);
 
-    // 1D. Path traversal, header injection, and SSRF fail-closed defenses
+    // 1D. Path traversal, header control-character validation, and destination-host validation fail-closed defenses
     assert!(AzureKeyVaultKmsProvider::new("http://evil.vault.azure.net", "tok").is_err());
     assert!(AzureKeyVaultKmsProvider::new("http://169.254.169.254", "tok").is_err());
     assert!(AzureKeyVaultKmsProvider::new(&kv_https_url, "tok\r\nX-Evil: 1").is_err());
@@ -630,7 +630,7 @@ fn test_1_azure_key_vault_74_https_imds_oauth2_and_envelope_manager() {
 }
 
 // ============================================================================
-// TEST 2: OASIS KMIP 2.1 Binary TTLV HSM over Mandatory mTLS + DoS Defenses
+// TEST 2: OASIS KMIP 2.1 Binary TTLV HSM over Mandatory mTLS + resource-limit Defenses
 // ============================================================================
 
 #[test]
@@ -966,7 +966,7 @@ fn test_2_kmip_21_ttlv_binary_mtls_hsm_and_dos_defenses() {
     assert!(encrypt_count.load(Ordering::Relaxed) >= 4);
     assert!(decrypt_count.load(Ordering::Relaxed) >= 4);
 
-    // 2B. Malicious KMIP TTLV Server DoS & Wire-Corruption Defenses!
+    // 2B. Malicious KMIP TTLV Server resource-limit & Wire-Corruption Defenses!
     // (i) Deeply nested TTLV (depth 20 > MAX_TTLV_DEPTH = 16) MUST be rejected!
     let mut deep_bytes = vec![
         0x42, 0x00, 0x0D, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
@@ -1006,7 +1006,7 @@ fn test_2_kmip_21_ttlv_binary_mtls_hsm_and_dos_defenses() {
     let hostile_srv = MockServerHandle::spawn(None, move |mut stream| {
         let mut sink = [0u8; 512];
         let _ = stream.read(&mut sink);
-        // Send depth-20 bomb over live TCP
+        // Send depth-20 nested payload over live TCP
         let _ = stream.write_all(&deep_bytes);
         let _ = stream.flush();
     });
@@ -1979,7 +1979,7 @@ fn test_4_intel_tdx_dcap_quote_v4_and_amd_sev_snp_v2_attestation() {
 }
 
 #[test]
-fn tra77_report_uses_current_verified_evidence_only() -> trajectdb::Result<()> {
+fn report_uses_current_verified_evidence_only() -> trajectdb::Result<()> {
     use trajectdb::security::compliance::{verify_compliance_bundle, COMPLIANCE_BUNDLE_VERSION};
 
     let dir = TempDirGuard::new("report_attestation");

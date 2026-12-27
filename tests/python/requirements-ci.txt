@@ -1,8 +1,8 @@
 # Python packages for the Rust test job in .github/workflows/rust-gate.yml (called by ci.yml,
 # release.yml and publish-private.yml). The job installs them into a venv whose bin directory
 # goes first on PATH, so tests that run bare `python3` see them. The Flight SQL transaction test
-# (tests/e2e_tra23_tx_scope.rs) uses this pyarrow through TRA23_PYTHON, and the Flight SQL
-# snapshot test (tests/e2e_tra269_flight_snapshots.rs) uses this pyarrow and protobuf through
+# (tests/e2e_tx_scope.rs) uses this pyarrow through TRA23_PYTHON, and the Flight SQL
+# snapshot test (tests/e2e_flight_snapshots.rs) uses this pyarrow and protobuf through
 # TRAJECTDB_TEST_PYTHON; the gate sets both variables to the venv's python3.
 #
 # Exact versions only. duckdb matches the version recorded by the committed benchmark artifacts

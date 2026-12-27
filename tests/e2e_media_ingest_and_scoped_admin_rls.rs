@@ -607,6 +607,7 @@ fn policy_bound_admin_role_is_scoped_across_http_engine_mv_and_clickhouse_tcp() 
         ("GET", "/api/v1/stream", "channel=errs&format=json", ""),
         ("GET", "/api/v1/internal/shard/export", "offset=0&limit=10", ""),
         ("GET", "/api/v1/internal/shard/export_scores", "", ""),
+        ("GET", "/api/v1/internal/shard/rebalance_inventory", "", ""),
         (
             "POST",
             "/api/v1/internal/shard/prune_traces",
@@ -655,6 +656,21 @@ fn policy_bound_admin_role_is_scoped_across_http_engine_mv_and_clickhouse_tcp() 
         403,
         "policy-bound admin must be refused on /api/v1/internal/dremel/query: {}",
         String::from_utf8_lossy(&dremel_resp.body)
+    );
+    let inv_uadmin = http_call(
+        &db,
+        "GET",
+        "/api/v1/internal/shard/rebalance_inventory",
+        "",
+        uadmin_key,
+        &[],
+        "",
+    );
+    assert_eq!(
+        inv_uadmin.status,
+        200,
+        "unscoped admin must receive 200 on /api/v1/internal/shard/rebalance_inventory: {}",
+        String::from_utf8_lossy(&inv_uadmin.body)
     );
     let dremel_uadmin = http_call(
         &db,

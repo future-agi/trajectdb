@@ -3293,6 +3293,9 @@ impl ViewRegistry {
 pub struct IncrementalRollupEngine {
     registry: RwLock<ViewRegistry>,
     /// Serializes saves, so a save never removes a run another save is about to list.
+    /// Erasure rebuilds ([`Self::rebuild_from_spans`]) also write and remove runs without
+    /// taking this lock: they hold the registry write lock (which blocks saves) and run under
+    /// `mv_catalog`'s `io_lock`, which the stateless catalog bundle publisher also takes.
     save_lock: Mutex<()>,
     /// Key ring of the last load or save, used to read encrypted record runs during ingest.
     record_key_ring: RwLock<Option<KeyRing>>,
@@ -3325,6 +3328,10 @@ pub struct IncrementalRollupEngine {
     /// Set at open before WAL replay and updated whenever the shard adopts a higher level so
     /// open-time replay, rebuilds, erasure rebuilds, and snapshot install match live apply limits.
     shard_apply_level: std::sync::atomic::AtomicU32,
+    /// Highest per-span hot record count observed in a view during [`Self::rebuild_from_spans`]
+    /// after a scan chunk and before spilling.
+    #[cfg(test)]
+    rebuild_peak_hot_records: AtomicUsize,
 }
 
 /// A rollup view in the filling state, from [`IncrementalRollupEngine::begin_backfill`] or
@@ -3382,6 +3389,8 @@ impl IncrementalRollupEngine {
             track_saved_hash: std::sync::atomic::AtomicBool::new(false),
             last_saved_hash: Mutex::new(None),
             shard_apply_level: std::sync::atomic::AtomicU32::new(u32::MAX),
+            #[cfg(test)]
+            rebuild_peak_hot_records: AtomicUsize::new(0),
         }
     }
 
@@ -3455,9 +3464,19 @@ impl IncrementalRollupEngine {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Return and reset the highest per-span hot record count seen during
+    /// [`Self::rebuild_from_spans`].
+    #[cfg(test)]
+    pub(crate) fn take_rebuild_peak_hot_records(&self) -> usize {
+        self.rebuild_peak_hot_records
+            .swap(0, std::sync::atomic::Ordering::AcqRel)
+    }
+
     /// Run `f` while no snapshot save runs, so `f` reads a snapshot file and the record runs
     /// it lists as one consistent set: a save replaces the file and removes the runs it no
-    /// longer lists.
+    /// longer lists. Erasure rebuilds ([`Self::rebuild_from_spans`]) also write and remove runs
+    /// without taking `save_lock`; callers that walk the runs directory concurrently (such as the
+    /// stateless catalog bundle publisher) also serialize on `mv_catalog`'s `io_lock`.
     pub fn with_saves_paused<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
         let _save = self
             .save_lock
@@ -3858,20 +3877,93 @@ impl IncrementalRollupEngine {
             .unwrap_or_default()
     }
 
+    /// Spill a rebuilding view's hot per-span records to an on-disk run, merging earlier rebuild
+    /// runs as needed and deleting any replaced run files. Every error, including
+    /// [`DbError::Corruption`], is returned to abort the rebuild without altering the active
+    /// registry.
+    fn spill_rebuild_view(
+        &self,
+        state: &mut ViewMutableState,
+        runs_dir: &Path,
+        kr: Option<&KeyRing>,
+    ) -> Result<()> {
+        let Some(plan) = state.seen.begin_spill(kr, false) else {
+            return Ok(());
+        };
+        let id = match state.records_id {
+            Some(id) => id,
+            None => {
+                let id = self
+                    .next_records_id
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                state.records_id = Some(id);
+                id
+            }
+        };
+        let name = records_store_name(id);
+        match plan.write(runs_dir, &name, kr, None) {
+            Ok(done) => {
+                let obsolete = state.seen.finish_spill(done);
+                state.recompute_hot_seen_bytes();
+                for path in obsolete {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(DbError::Io(e)),
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                state.seen.abort_spill();
+                state.recompute_hot_seen_bytes();
+                Err(e)
+            }
+        }
+    }
+
     /// Recompute even non-invertible sketches from surviving rows. Replace the
     /// registry as a unit, preserving the original filters, tenant scope and caps.
     /// `scan` also receives a predicate reporting whether any view reads an attribute.
+    ///
+    /// Runs under `mv_catalog`'s `io_lock` (acquired by `rebuild_span_views`), which the
+    /// stateless catalog bundle publisher also takes, without acquiring `save_lock`.
     pub(crate) fn rebuild_from_spans(
         &self,
+        snapshot_path: &Path,
+        kr: Option<&KeyRing>,
         scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
     ) -> Result<()> {
         let mut reg = self
             .registry
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        #[cfg(test)]
+        self.rebuild_peak_hot_records
+            .store(0, std::sync::atomic::Ordering::Release);
+        let runs_dir = rollup_record_runs_dir(snapshot_path);
+        let mut keep: HashSet<PathBuf> = HashSet::new();
+        if !reg.views.is_empty() {
+            for old in reg.views.values() {
+                let st = old
+                    .state
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                for run in st.seen.runs() {
+                    keep.insert(run.path().to_path_buf());
+                }
+            }
+            // Remove leftover run files from an earlier interrupted rebuild before writing new
+            // ones. After a save that wrote runs and then failed before replacing the snapshot
+            // file, the snapshot on disk can still list a replaced run removed here. That is safe
+            // because the durable span-view rebuild marker is already set before this scan runs,
+            // so nothing serves that snapshot and reopen rebuilds from stored spans.
+            if let Err(e) = remove_unlisted_runs(&runs_dir, &keep) {
+                eprintln!("[trajectdb] rollup record run cleanup before rebuild failed: {e}");
+            }
+        }
         let mut fresh = ViewRegistry::default();
         let mut scratch = Vec::with_capacity(64);
-        let kr = self.record_key_ring();
         let budget_mode = self.budget_mode();
         for (key, old) in &reg.views {
             let budget = fresh.tenant_budget(&key.0);
@@ -3890,25 +3982,67 @@ impl IncrementalRollupEngine {
                 .view_count
                 .store(count, Ordering::Release);
         }
-        scan(&mut |batch| {
-            for (key, view) in &fresh.views {
+        let rebuild_res: Result<()> = (|| {
+            scan(
+                &mut |batch| {
+                    if fresh.views.is_empty() {
+                        return Ok(());
+                    }
+                    for chunk in batch.chunks(1_024) {
+                        for (key, view) in &fresh.views {
+                            let mut state = view
+                                .state
+                                .write()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                            // Each LWW winner arrives once from the winner scan, so no lookup
+                            // against earlier spilled runs is needed here.
+                            for span in chunk {
+                                if !span.is_lww_deleted()
+                                    && (key.0.is_empty()
+                                        || key.0.as_str() == span.routing_tenant().as_ref())
+                                {
+                                    view.ingest_one_locked(&mut state, span, &mut scratch, budget_mode);
+                                }
+                            }
+                            let hot_len = state.seen.hot_len();
+                            #[cfg(test)]
+                            self.rebuild_peak_hot_records
+                                .fetch_max(hot_len, std::sync::atomic::Ordering::AcqRel);
+                            if hot_len >= ROLLUP_RECORD_SPILL_THRESHOLD
+                                || state.hot_seen_bytes >= MAX_INLINE_RECORD_BYTES
+                            {
+                                self.spill_rebuild_view(&mut state, &runs_dir, kr)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+                &|key: &str| fresh.views.values().any(|view| view.reads_attribute(key)),
+            )?;
+            for view in fresh.views.values() {
                 let mut state = view
                     .state
                     .write()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                // A fresh view has no runs, so this reads nothing. It keeps every ingest path
-                // resolving records the same way.
-                view.resolve_records_locked(&mut state, batch.iter(), kr.as_ref());
-                for span in batch {
-                    if !span.is_lww_deleted()
-                        && (key.0.is_empty() || key.0.as_str() == span.routing_tenant().as_ref())
-                    {
-                        view.ingest_one_locked(&mut state, span, &mut scratch, budget_mode);
-                    }
+                if state.seen.has_runs() && state.seen.hot_len() > 0 {
+                    self.spill_rebuild_view(&mut state, &runs_dir, kr)?;
                 }
             }
             Ok(())
-        }, &|key: &str| fresh.views.values().any(|view| view.reads_attribute(key)))?;
+        })();
+        if let Err(err) = rebuild_res {
+            if !reg.views.is_empty()
+                && let Err(clean_err) = remove_unlisted_runs(&runs_dir, &keep)
+            {
+                eprintln!(
+                    "[trajectdb] rollup record run cleanup after failed rebuild failed: {clean_err}"
+                );
+            }
+            return Err(err);
+        }
+        if let Ok(mut ring) = self.record_key_ring.write() {
+            *ring = kr.cloned();
+        }
         *reg = fresh;
         Ok(())
     }
@@ -5244,7 +5378,7 @@ impl IncrementalRollupEngine {
                 .store(count, Ordering::Release);
         }
 
-        // Decode optional trailing `RLWW01` / `RLWW02` LWW seen-span & retention state (`TRA-282`).
+        // Decode optional trailing `RLWW01` / `RLWW02` LWW seen-span & retention state.
         if pos + 6 <= raw.len()
             && (&raw[pos..pos + 6] == b"RLWW01" || &raw[pos..pos + 6] == b"RLWW02")
         {
@@ -6680,6 +6814,55 @@ mod record_store_tests {
             .unwrap();
         saver.join().unwrap().unwrap();
         assert_ne!(std::fs::read(dir.snapshot()).unwrap(), before);
+    }
+
+    /// A scan error after spilling during `rebuild_from_spans` leaves the previous registry
+    /// totals intact and leaves no new run files behind.
+    #[test]
+    fn rebuild_from_spans_scan_error_cleans_new_runs_and_keeps_old_totals() {
+        let dir = TempDir::new("rebuild_scan_error");
+        let snap = dir.snapshot();
+        let runs_dir = rollup_record_runs_dir(&snap);
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 1_000));
+        let initial: Vec<Span> = (0..5u64)
+            .map(|i| span(i, 0, "m1", 2.0, 1, false))
+            .collect();
+        feed(&eng, &initial);
+        eng.save_snapshot(&snap, None).unwrap();
+        assert_eq!(totals(&eng, "v"), (5, 10.0));
+        assert!(run_files(&runs_dir).is_empty());
+
+        let batch: Vec<Span> = (0..70_000u64)
+            .map(|i| span(1_000 + i, 0, "m1", 3.0, 1, false))
+            .collect();
+        let err = eng
+            .rebuild_from_spans(&snap, None, |update, _| {
+                update(&batch)?;
+                assert!(
+                    !run_files(&runs_dir).is_empty(),
+                    "scan of 70,000 spans must spill a run before the error"
+                );
+                Err(DbError::Storage("injected scan error".into()))
+            })
+            .expect_err("scan error must fail rebuild_from_spans");
+        assert!(err.to_string().contains("injected scan error"), "{err}");
+        assert_eq!(totals(&eng, "v"), (5, 10.0));
+        assert!(
+            run_files(&runs_dir).is_empty(),
+            "failed rebuild must not leave run files behind: {:?}",
+            run_files(&runs_dir)
+        );
+        let leftover_tmp: Vec<PathBuf> = std::fs::read_dir(&runs_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_str().is_some_and(|n| n.ends_with(".rrun.tmp")))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "failed rebuild must not leave temp run files behind: {leftover_tmp:?}"
+        );
     }
 }
 

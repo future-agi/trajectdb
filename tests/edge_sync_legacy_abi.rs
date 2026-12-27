@@ -1,4 +1,4 @@
-//! TRA-258. A legacy request must opt into paging before the ABI returns partial data.
+//! A legacy request must opt into paging before the ABI returns partial data.
 use std::ffi::CStr;
 use trajectdb::codec::json;
 use trajectdb::edge::{EdgeSyncDelta, TrajectEdgeDb};

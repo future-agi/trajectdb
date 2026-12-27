@@ -149,7 +149,7 @@ pub fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
 /// Returns `true` if `ip` is a link-local or cloud-metadata address (`169.254.0.0/16`,
 /// `100.100.100.200`, `fe80::/10`, `fd00:ec2::/32`, or IPv4-mapped/IPv4-compatible/NAT64
 /// embeddings thereof) that MUST remain permanently blocked even when
-/// `--allow-private-stream-brokers` / `allow_private_endpoints_for_test` is enabled (`TRA-4`).
+/// `--allow-private-stream-brokers` / `allow_private_endpoints_for_test` is enabled.
 pub fn is_permanently_blocked_ssrf_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -187,7 +187,7 @@ pub fn is_permanently_blocked_ssrf_ip(ip: IpAddr) -> bool {
 }
 
 /// Returns `true` if `host` is a cloud metadata hostname that MUST remain permanently blocked even
-/// when `--allow-private-stream-brokers` / `allow_private_endpoints_for_test` is enabled (`TRA-4`).
+/// when `--allow-private-stream-brokers` / `allow_private_endpoints_for_test` is enabled.
 pub fn is_permanently_blocked_ssrf_hostname(host: &str) -> bool {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
     lower == "metadata.google.internal"
@@ -233,7 +233,7 @@ pub fn validate_endpoint_host_syntax_and_policy(
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
     // Permanently block cloud metadata hostnames and link-local/IMDS literal IPs EVEN when
-    // `--allow-private-stream-brokers` / `allow_private_endpoints_for_test` is enabled (`TRA-4`).
+    // `--allow-private-stream-brokers` / `allow_private_endpoints_for_test` is enabled.
     if is_permanently_blocked_ssrf_hostname(unbracketed) {
         return Err(DbError::PermissionDenied(format!(
             "SSRF protection permanently blocked cloud metadata hostname '{trimmed}'"
@@ -324,7 +324,7 @@ pub fn resolve_and_validate_socket_addrs(
             "DNS resolve returned no addresses for '{host}:{port}'"
         )));
     }
-    // Permanently block link-local / cloud metadata resolved IPs EVEN when private brokers are allowed (`TRA-4`).
+    // Permanently block link-local / cloud metadata resolved IPs EVEN when private brokers are allowed.
     for sa in &addrs {
         if is_permanently_blocked_ssrf_ip(sa.ip()) {
             return Err(DbError::PermissionDenied(format!(

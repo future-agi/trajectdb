@@ -34,7 +34,7 @@ pub const UNMATCHED_ROW_SENTINEL: u32 = u32::MAX;
 pub const PROBE_PAIR_BYTES: usize = std::mem::size_of::<(u32, u32)>();
 
 /// Minimum growth, in pairs, of a fallible probe worker's pair buffer. Every growth is charged
-/// through the caller's check callback before it is allocated (`TRA-217`).
+/// through the caller's check callback before it is allocated.
 const PROBE_GROW_PAIRS: usize = 4_096;
 
 /// Number of radix partitions for parallel hash join builds (`64` keeps partitions L1/L2 resident).
@@ -268,6 +268,8 @@ impl ScopedWorkerPool {
                     if task_idx >= job.num_tasks {
                         break;
                     }
+                    // SAFETY: `job.ctx` points to the caller's live stack closure `F: Fn(usize) + Sync`
+                    // kept alive until `active_workers` reaches zero, and `task_idx < job.num_tasks`.
                     let res = catch_unwind(AssertUnwindSafe(|| unsafe {
                         (job.call)(job.ctx, task_idx);
                     }));
@@ -846,7 +848,7 @@ impl PartitionTable {
         matched
     }
 
-    /// [`Self::probe_matches`] for fallible probes (`TRA-217`). Before the pair buffer grows,
+    /// [`Self::probe_matches`] for fallible probes. Before the pair buffer grows,
     /// `check` is called with the bytes the growth will allocate, so one hot key's match chain
     /// cannot grow the buffer past the caller's budget. Returns `Ok(false)` when another worker
     /// has already failed (`abort` set), so the caller stops early.
@@ -1123,7 +1125,7 @@ impl ParallelMorselHashJoin {
         }
     }
 
-    /// Fallible, budget-charged INNER JOIN probe (`TRA-217`).
+    /// Fallible, budget-charged INNER JOIN probe.
     ///
     /// Emits the same pairs as [`Self::probe_inner`], but returns one pair list per worker
     /// (`probe_inner` concatenates them in this order) so the caller never holds a second merged
