@@ -114696,4 +114696,471 @@ mod routed_replication_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn multiraft_view_live_second_part_level2_catalog_order_skips_repeat() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_EQUAL_VERSION_SPAN_REPLACE,
+        };
+
+        let level = LEVEL_EQUAL_VERSION_SPAN_REPLACE;
+        let dir = temp_dir("mr_l2_catalog_order_74_10");
+        let persist_dir = dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir)?;
+        fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(level),
+        )?;
+
+        let mut cfg = DbConfig::new(&dir);
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg)?);
+        let mut rcfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            &dir,
+            Arc::clone(&db),
+        );
+        rcfg.apply_level_max_override = Some(level);
+        let grp = ShardRaftGroup::open(rcfg)?;
+        assert_eq!(grp.apply_level(), level);
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let mut next_idx = 1u64;
+        let mut post_spans = |body: &str| -> Result<()> {
+            let entry = RaftLogEntry {
+                index: next_idx,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/spans".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                }
+                .to_log_bytes(level),
+            };
+            next_idx += 1;
+            assert!(grp.apply_single_entry(&entry, false)?.apply_error.is_none());
+            Ok(())
+        };
+
+        db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")?;
+        db.query(
+            "CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model",
+        )?;
+
+        let part1 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1770000000000000000}]"#;
+        let part2 = r#"[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1770000000000000000,"end_ns":1770000002000000000,"output":"4","status":"OK"}]"#;
+
+        // Place part 1 in file 10 and part 2 in file 74, then arrange catalog [74, 10] as after
+        // a merge beside a flush.
+        db.inner.write().unwrap().columnar.set_next_segment_id(10);
+        post_spans(part1)?;
+        db.flush()?;
+        db.inner.write().unwrap().columnar.set_next_segment_id(74);
+        post_spans(part2)?;
+        db.flush()?;
+        {
+            let mut inner = db.inner.write().unwrap();
+            assert_eq!(inner.columnar.segments.len(), 2);
+            assert_eq!(inner.columnar.segments[0].zonemap.segment_id, 10);
+            assert_eq!(inner.columnar.segments[1].zonemap.segment_id, 74);
+            inner.columnar.segments.swap(0, 1);
+            assert_eq!(
+                inner
+                    .columnar
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect::<Vec<_>>(),
+                vec![74, 10]
+            );
+        }
+
+        type ViewRows = Vec<(String, i64, i64)>;
+        let read_views = || -> Result<(ViewRows, ViewRows)> {
+            let r_rows = db
+                .query("SELECT model, count, sum_input_tokens FROM rollup('r') ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap_or(0),
+                        r[2].as_i64().unwrap_or(0),
+                    )
+                })
+                .collect();
+            let m_rows = db
+                .query("SELECT model, countMerge(c), sumMerge(t) FROM m_t GROUP BY model ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap_or(0),
+                        r[2].as_i64().unwrap_or(0),
+                    )
+                })
+                .collect();
+            Ok((r_rows, m_rows))
+        };
+
+        let before = read_views()?;
+        assert_eq!(before.0, vec![(String::new(), 1, 0)]);
+        assert_eq!(before.1, vec![(String::new(), 1, 0)]);
+
+        // Re-sending part 1 at level 2 must match the last catalog file (file 10) and leave both
+        // views unchanged.
+        post_spans(part1)?;
+        let after = read_views()?;
+        assert_eq!(after, before, "level 2 repeat of part 1 must leave views unchanged");
+
+        drop((grp, db));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn multiraft_view_live_second_part_cost_marker_merged_and_single_batch() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_VIEW_FEED_JOINED_PARTS,
+        };
+
+        let level = LEVEL_VIEW_FEED_JOINED_PARTS;
+        let dir = temp_dir("mr_l3_cost_marker_p2");
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let open_node = |tag: &str| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let base = dir.join(tag);
+            let persist_dir = base.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )?;
+            let mut cfg = DbConfig::new(&base);
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            let db = Arc::new(TrajectDb::open(cfg)?);
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &base,
+                Arc::clone(&db),
+            );
+            rcfg.apply_level_max_override = Some(level);
+            let grp = ShardRaftGroup::open(rcfg)?;
+            Ok((db, grp))
+        };
+
+        let make_entry = |idx: u64, path: &str, body: &str| -> RaftLogEntry {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                    headers,
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                }
+                .to_log_bytes(level),
+            }
+        };
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let p1 = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"chat","model":"gpt-4o","input_tokens":1000,"start_ns":1770000000000000000}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        );
+        let p2 = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","start_ns":1770000000000000000,"end_ns":1770000002000000000,"output":"4","status":"OK"}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        );
+        let p3 = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","cost_usd":1.0,"start_ns":1770000000000000000}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        );
+        let create_rv = r#"{"sql":"CREATE ROLLUP VIEW rv_p2 BUCKET 60s GROUP BY model WHERE cost_usd > 0.0001 METRICS COUNT, MAX(input_tokens)"}"#;
+
+        // (a) Separate batches across two servers: server A merges parts 1+2 before the rollup is
+        //     created and part 3 arrives; server B keeps them unmerged. Both answer ("gpt-4o", 1, 1000).
+        {
+            let (db_merged, grp_merged) = open_node("merged")?;
+            let (db_unmerged, grp_unmerged) = open_node("unmerged")?;
+
+            for (idx, body) in [(1, format!("[{p1}]")), (2, format!("[{p2}]"))] {
+                let entry = make_entry(idx, "/api/v1/spans", &body);
+                assert!(grp_merged.apply_single_entry(&entry, false)?.apply_error.is_none());
+                assert!(grp_unmerged.apply_single_entry(&entry, false)?.apply_error.is_none());
+                db_merged.flush()?;
+                db_unmerged.flush()?;
+            }
+            // Merge parts 1 and 2 into one file on `db_merged` only.
+            db_merged.inner.write().unwrap().columnar.compact_all()?;
+            assert_eq!(db_merged.inner.read().unwrap().columnar.segments.len(), 1);
+            assert_eq!(db_unmerged.inner.read().unwrap().columnar.segments.len(), 2);
+
+            let e_ddl = make_entry(3, "/api/v1/query", create_rv);
+            assert!(grp_merged.apply_single_entry(&e_ddl, false)?.apply_error.is_none());
+            assert!(grp_unmerged.apply_single_entry(&e_ddl, false)?.apply_error.is_none());
+            db_merged.wait_for_rollup_backfill("", "rv_p2");
+            db_unmerged.wait_for_rollup_backfill("", "rv_p2");
+
+            let e_p3 = make_entry(4, "/api/v1/spans", &format!("[{p3}]"));
+            assert!(grp_merged.apply_single_entry(&e_p3, false)?.apply_error.is_none());
+            assert!(grp_unmerged.apply_single_entry(&e_p3, false)?.apply_error.is_none());
+
+            for (label, db) in [("merged", &db_merged), ("unmerged", &db_unmerged)] {
+                let qr = db.query(
+                    "SELECT model, count, max_input_tokens FROM rollup('rv_p2') ORDER BY model",
+                )?;
+                assert_eq!(qr.rows.len(), 1, "{label}: {:?}", qr.rows);
+                assert_eq!(qr.rows[0][0].as_str(), Some("gpt-4o"), "{label}");
+                assert_eq!(qr.rows[0][1].as_i64(), Some(1), "{label}");
+                assert_eq!(qr.rows[0][2].as_i64(), Some(1000), "{label}");
+            }
+            drop((grp_merged, grp_unmerged, db_merged, db_unmerged));
+        }
+
+        // (b) Parts 1 and 2 arrive in one batch before the rollup is created, then part 3 arrives:
+        //     both unmerged and merged storage answer ("gpt-4o", 1, 1000).
+        {
+            let (db_batch, grp_batch) = open_node("pair_batch_then_p3")?;
+            let e_12 = make_entry(1, "/api/v1/spans", &format!("[{p1},{p2}]"));
+            assert!(grp_batch.apply_single_entry(&e_12, false)?.apply_error.is_none());
+            db_batch.flush()?;
+
+            let e_ddl = make_entry(2, "/api/v1/query", create_rv);
+            assert!(grp_batch.apply_single_entry(&e_ddl, false)?.apply_error.is_none());
+            db_batch.wait_for_rollup_backfill("", "rv_p2");
+
+            let e_p3 = make_entry(3, "/api/v1/spans", &format!("[{p3}]"));
+            assert!(grp_batch.apply_single_entry(&e_p3, false)?.apply_error.is_none());
+
+            let qr = db_batch.query(
+                "SELECT model, count, max_input_tokens FROM rollup('rv_p2') ORDER BY model",
+            )?;
+            assert_eq!(qr.rows.len(), 1, "pair_batch_then_p3: {:?}", qr.rows);
+            assert_eq!(qr.rows[0][0].as_str(), Some("gpt-4o"));
+            assert_eq!(qr.rows[0][1].as_i64(), Some(1));
+            assert_eq!(qr.rows[0][2].as_i64(), Some(1000));
+            drop((grp_batch, db_batch));
+        }
+
+        // (c) All three parts arrive in one batch (and rollup is filled over the batch): answers
+        //     ("gpt-4o", 1, 1000).
+        {
+            let (db_all, grp_all) = open_node("all_three_one_batch")?;
+            let e_all = make_entry(1, "/api/v1/spans", &format!("[{p1},{p2},{p3}]"));
+            assert!(grp_all.apply_single_entry(&e_all, false)?.apply_error.is_none());
+
+            let e_ddl = make_entry(2, "/api/v1/query", create_rv);
+            assert!(grp_all.apply_single_entry(&e_ddl, false)?.apply_error.is_none());
+            db_all.wait_for_rollup_backfill("", "rv_p2");
+
+            let qr = db_all.query(
+                "SELECT model, count, max_input_tokens FROM rollup('rv_p2') ORDER BY model",
+            )?;
+            assert_eq!(qr.rows.len(), 1, "all_three_one_batch: {:?}", qr.rows);
+            assert_eq!(qr.rows[0][0].as_str(), Some("gpt-4o"));
+            assert_eq!(qr.rows[0][1].as_i64(), Some(1));
+            assert_eq!(qr.rows[0][2].as_i64(), Some(1000));
+            drop((grp_all, db_all));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn multiraft_view_live_second_part_cost_provenance_merge_parity() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_VIEW_FEED_JOINED_PARTS,
+        };
+        use crate::streaming::incremental_mv::{RollupMetricSpec, RollupViewDef};
+
+        let level = LEVEL_VIEW_FEED_JOINED_PARTS;
+        let dir = temp_dir("mr_l3_cost_prov_merge_p3");
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let open_node = |tag: &str, auto_cost: bool| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let base = dir.join(tag);
+            let persist_dir = base.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )?;
+            let mut cfg = DbConfig::new(&base);
+            cfg.auto_cost_estimation = auto_cost;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            let db = Arc::new(TrajectDb::open(cfg)?);
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &base,
+                Arc::clone(&db),
+            );
+            rcfg.apply_level_max_override = Some(level);
+            let grp = ShardRaftGroup::open(rcfg)?;
+            Ok((db, grp))
+        };
+
+        let make_spans_entry = |idx: u64, body: &str| -> RaftLogEntry {
+            RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/spans".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                }
+                .to_log_bytes(level),
+            }
+        };
+
+        for auto_cost in [true, false] {
+            let suffix = if auto_cost { "auto_on" } else { "auto_off" };
+            let (db_merged, grp_merged) = open_node(&format!("merged_{suffix}"), auto_cost)?;
+            let (db_unmerged, grp_unmerged) =
+                open_node(&format!("unmerged_{suffix}"), auto_cost)?;
+
+            let add_hll_view = |db: &TrajectDb, name: &str| -> Result<()> {
+                db.create_rollup_view(RollupViewDef {
+                    name: name.into(),
+                    tenant_id: String::new(),
+                    time_bucket_ns: 60_000_000_000,
+                    group_by_fields: vec!["model".into()],
+                    where_filters: Vec::new(),
+                    metrics: vec![
+                        RollupMetricSpec::count(),
+                        RollupMetricSpec::sum("cost_usd"),
+                        RollupMetricSpec::uniq_hll("user_id"),
+                    ],
+                    max_groups_per_view: 100,
+                    created_ns: 0,
+                })?;
+                Ok(())
+            };
+
+            add_hll_view(&db_merged, "rv_before")?;
+            add_hll_view(&db_unmerged, "rv_before")?;
+
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let p1 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"chat","model":"gpt-4o","user_id":"u1","input_tokens":1000,"cost_usd":0.0,"start_ns":1770000000000000000}}]"#,
+                tid.to_hex(),
+                sid.to_hex()
+            );
+            let p2 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","start_ns":1770000000000000000,"end_ns":1770000002000000000,"output":"4","status":"OK"}}]"#,
+                tid.to_hex(),
+                sid.to_hex()
+            );
+            let p3 = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","start_ns":1770000000000000000,"end_ns":1770000003000000000,"output":"5","status":"OK"}}]"#,
+                tid.to_hex(),
+                sid.to_hex()
+            );
+
+            for (idx, body) in [(1, &p1), (2, &p2)] {
+                let entry = make_spans_entry(idx, body);
+                assert!(grp_merged.apply_single_entry(&entry, false)?.apply_error.is_none());
+                assert!(grp_unmerged.apply_single_entry(&entry, false)?.apply_error.is_none());
+                db_merged.flush()?;
+                db_unmerged.flush()?;
+            }
+
+            // Merge parts 1 and 2 on `db_merged` only, then create a second HLL view (filled from
+            // the merged row on `db_merged` and from joined parts on `db_unmerged`).
+            db_merged.inner.write().unwrap().columnar.compact_all()?;
+            assert_eq!(db_merged.inner.read().unwrap().columnar.segments.len(), 1);
+            assert_eq!(db_unmerged.inner.read().unwrap().columnar.segments.len(), 2);
+
+            add_hll_view(&db_merged, "rv_after")?;
+            add_hll_view(&db_unmerged, "rv_after")?;
+
+            let e3 = make_spans_entry(3, &p3);
+            assert!(grp_merged.apply_single_entry(&e3, false)?.apply_error.is_none());
+            assert!(grp_unmerged.apply_single_entry(&e3, false)?.apply_error.is_none());
+
+            for view in ["rv_before", "rv_after"] {
+                let res_m = db_merged.query_rollup_view(view, "", None, None);
+                let res_u = db_unmerged.query_rollup_view(view, "", None, None);
+                assert_eq!(
+                    res_m.is_ok(),
+                    res_u.is_ok(),
+                    "{suffix}/{view}: merged={:?} unmerged={:?}",
+                    res_m,
+                    res_u
+                );
+                if let (Ok(qm), Ok(qu)) = (res_m, res_u) {
+                    assert_eq!(qm.rows, qu.rows, "{suffix}/{view} rows must match");
+                }
+            }
+
+            drop((grp_merged, grp_unmerged, db_merged, db_unmerged));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

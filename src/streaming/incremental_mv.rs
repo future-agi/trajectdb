@@ -3618,8 +3618,6 @@ impl IncrementalRollupEngine {
         (v != u32::MAX).then_some(v)
     }
 
-    /// Resolve the active rollup memory-budget mode for this engine.
-    #[inline]
     /// Returns `true` if any registered rollup view reads `key` (in `GROUP BY`, `WHERE`, or metrics).
     pub(crate) fn reads_attribute(&self, key: &str) -> bool {
         let Ok(reg) = self.registry.read() else {
@@ -3631,6 +3629,8 @@ impl IncrementalRollupEngine {
             .any(|v| v.reads_attribute(key))
     }
 
+    /// Resolve the active rollup memory-budget mode for this engine.
+    #[inline]
     pub(crate) fn budget_mode(&self) -> RollupBudgetMode {
         RollupBudgetMode::resolve(self.shard_apply_level())
     }

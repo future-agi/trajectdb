@@ -9103,7 +9103,7 @@ impl TrajectDb {
         };
         // Reapplying an acknowledged erasure to the base memtable must not rebuild
         // views again: erasures at or below `erasure_watermark` never set the flag.
-        let rebuild_views = pending_rebuild
+        let mut rebuild_views = pending_rebuild
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
@@ -9144,25 +9144,39 @@ impl TrajectDb {
                 if !mv_replay_spans.is_empty() {
                     if allow_replay_join_v0_parts {
                         let ordered_segs = columnar.in_write_order_or_id();
-                        join_replay_spans_for_views(
+                        if let Err(e) = join_replay_spans_for_views(
                             &mut mv_replay_spans,
                             |sp| sp,
                             &ordered_segs,
                             &pre_mv_wm_spans,
                             use_durable_lww_at_open.then_some((&lww_tombstones, active_master_kr)),
                             (!use_durable_lww_at_open).then_some(&legacy_lww_tombstones),
-                        )?;
+                        ) {
+                            eprintln!(
+                                "[trajectdb] MV WAL-replay span join error; scheduling span view rebuild: {e}"
+                            );
+                            rebuild_views = true;
+                        }
                     }
-                    // WAL frames carry Merkle pointers for large attributes. Live ingest
-                    // fed the views raw values, so never group replayed rows by a pointer.
-                    let mut attrs = HashMap::new();
-                    hydrate_view_attributes(
-                        &mut mv_replay_spans,
-                        &merkle.read_handle(),
-                        &mut attrs,
-                        |key| mv_catalog.spans_mvs_read_attribute(key),
-                    )?;
-                    mv_catalog.on_spans_ingested(&mv_replay_spans)?;
+                    if !rebuild_views {
+                        // WAL frames carry Merkle pointers for large attributes. Live ingest
+                        // fed the views raw values, so never group replayed rows by a pointer.
+                        let mut attrs = HashMap::new();
+                        if let Err(e) = hydrate_view_attributes(
+                            &mut mv_replay_spans,
+                            &merkle.read_handle(),
+                            &mut attrs,
+                            |key| mv_catalog.spans_mvs_read_attribute(key),
+                        ) {
+                            eprintln!(
+                                "[trajectdb] MV WAL-replay attribute hydration error; scheduling span view rebuild: {e}"
+                            );
+                            rebuild_views = true;
+                        }
+                    }
+                    if !rebuild_views {
+                        mv_catalog.on_spans_ingested(&mv_replay_spans)?;
+                    }
                 }
             }
             if !mv_replay_scores.is_empty() {
@@ -9206,32 +9220,47 @@ impl TrajectDb {
                 if !rollup_replay_spans.is_empty() {
                     if allow_replay_join_v0_parts {
                         let ordered_segs = columnar.in_write_order_or_id();
-                        join_replay_spans_for_views(
+                        if let Err(e) = join_replay_spans_for_views(
                             &mut rollup_replay_spans,
                             |(_, sp)| sp,
                             &ordered_segs,
                             &pre_rollup_wm_spans,
                             use_durable_lww_at_open.then_some((&lww_tombstones, active_master_kr)),
                             (!use_durable_lww_at_open).then_some(&legacy_lww_tombstones),
-                        )?;
-                        let merkle_handle = merkle.read_handle();
-                        let mut attrs = HashMap::new();
-                        for (_, sp) in &mut rollup_replay_spans {
-                            hydrate_view_attributes(
-                                std::slice::from_mut(sp),
-                                &merkle_handle,
-                                &mut attrs,
-                                |key| rollup_engine.reads_attribute(key),
-                            )?;
+                        ) {
+                            eprintln!(
+                                "[trajectdb] rollup WAL-replay span join error; scheduling span view rebuild: {e}"
+                            );
+                            rebuild_views = true;
+                        }
+                        if !rebuild_views {
+                            let merkle_handle = merkle.read_handle();
+                            let mut attrs = HashMap::new();
+                            for (_, sp) in &mut rollup_replay_spans {
+                                if let Err(e) = hydrate_view_attributes(
+                                    std::slice::from_mut(sp),
+                                    &merkle_handle,
+                                    &mut attrs,
+                                    |key| rollup_engine.reads_attribute(key),
+                                ) {
+                                    eprintln!(
+                                        "[trajectdb] rollup WAL-replay attribute hydration error; scheduling span view rebuild: {e}"
+                                    );
+                                    rebuild_views = true;
+                                    break;
+                                }
+                            }
                         }
                     }
-                    matched = rollup_engine.replay_wal_spans(
-                        &rollup_replay_spans,
-                        has_global_rollup_views.load(Ordering::Acquire),
-                    )?;
+                    if !rebuild_views {
+                        matched = rollup_engine.replay_wal_spans(
+                            &rollup_replay_spans,
+                            has_global_rollup_views.load(Ordering::Acquire),
+                        )?;
+                    }
                 }
             }
-            if !read_only && (matched > 0 || stale_rollup_fed_lsn > 0) {
+            if !rebuild_views && !read_only && (matched > 0 || stale_rollup_fed_lsn > 0) {
                 let wal_end = wal.last_lsn();
                 rollup_engine.advance_all_fed_lsn(wal_end)?;
                 if let Err(e) = rollup_engine.save_snapshot(&rollup_path, key_ring.as_ref()) {
@@ -9246,6 +9275,8 @@ impl TrajectDb {
                         &wal_end.to_string(),
                     );
                 }
+            } else if rebuild_views && !read_only && stale_rollup_fed_lsn > 0 {
+                wal.fast_forward_lsn(stale_rollup_fed_lsn);
             }
         } else if !read_only && stale_rollup_fed_lsn > 0 {
             wal.fast_forward_lsn(stale_rollup_fed_lsn);
@@ -24609,6 +24640,7 @@ impl TrajectDb {
                         &mem,
                         tomb_snap.as_ref().map(|t| (t, tomb_kr.as_ref())),
                         true,
+                        None,
                         || Ok(std::ops::ControlFlow::Continue(())),
                         visit_batch,
                     )
@@ -42466,18 +42498,20 @@ impl TrajectDb {
             }
             let active_rows = db.span_memtable.active_matching_id_pairs(&batch_id_pairs);
             let flushing_snap = join_v0_parts.then(|| db.span_memtable.flushing_snapshot());
-            let matching_segs: Vec<Arc<ColumnarSegment>> = db
-                .columnar
-                .in_write_order_or_id()
-                .into_iter()
-                .filter(|seg| {
-                    seg.zonemap.row_count > 0
-                        && seg.live_row_count() > 0
-                        && batch_id_pairs.iter().any(|(tid, sid)| {
-                            seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
-                        })
-                })
-                .collect();
+            let matching_segs: Vec<Arc<ColumnarSegment>> = if join_v0_parts {
+                db.columnar.in_write_order_or_id()
+            } else {
+                db.columnar.in_write_order()
+            }
+            .into_iter()
+            .filter(|seg| {
+                seg.zonemap.row_count > 0
+                    && seg.live_row_count() > 0
+                    && batch_id_pairs.iter().any(|(tid, sid)| {
+                        seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
+                    })
+            })
+            .collect();
             (active_rows, flushing_snap, matching_segs, db.merkle.read_handle())
         };
 
@@ -42651,7 +42685,7 @@ impl TrajectDb {
                             if in_ver > e.0 {
                                 *e = (in_ver, cur_dep);
                             } else if in_ver == e.0 {
-                                e.1 |= cur_dep;
+                                e.1 = cur_dep;
                             }
                         })
                         .or_insert((in_ver, cur_dep));
@@ -42681,25 +42715,15 @@ impl TrajectDb {
             if let Some(ex_cost_prov) = matched_cost {
                 skip.insert(idx, ex_cost_prov);
             } else {
-                let stored_v0_cost_dep = join_v0_parts
-                    && in_ver == 0
-                    && stored_parts.get(&key).is_some_and(|st| {
-                        !st.ineligible_for_v0_join
-                            && st
-                                .v0_live_newest_first
-                                .iter()
-                                .any(crate::model::span::span_existing_cost_is_replica_dependent)
-                    });
                 if ex_eqver_live
                     .is_some_and(crate::model::span::span_existing_cost_is_replica_dependent)
-                    || stored_v0_cost_dep
                 {
                     ambiguous_eqver.insert(idx);
                 }
                 if join_v0_parts {
                     let cur_dep = !in_del
                         && crate::model::span::span_existing_cost_is_replica_dependent(&spans[idx]);
-                    batch_prev_cost_dep.insert(key.clone(), (in_ver, cur_dep || stored_v0_cost_dep));
+                    batch_prev_cost_dep.insert(key.clone(), (in_ver, cur_dep));
                 }
                 mutated_in_batch.insert(key);
             }
@@ -63340,19 +63364,7 @@ fn join_parts_for_views(
         let rank = (older_newest_first.len() - pos) as u128;
         merger.push(0, false, rank, old.clone());
     }
-    let (_, _, _, mut joined) = merger.finalize();
-    let new_has_cost = new_part
-        .partial_mask()
-        .is_none_or(|m| m.has(crate::model::span::PartialSpanMask::BIT_COST_USD));
-    if !new_has_cost
-        && let Some(donor) = older_newest_first.iter().find(|old| {
-            old.partial_mask()
-                .is_none_or(|m| m.has(crate::model::span::PartialSpanMask::BIT_COST_USD))
-        })
-    {
-        joined.cost_provenance = donor.cost_provenance;
-    }
-    joined
+    merger.finalize().3
 }
 
 /// Apply [`join_parts_for_views`] across open-time WAL replay span rows (in WAL order), using
@@ -64843,7 +64855,7 @@ impl RollupBackfillRunner {
                         if is_stopped() {
                             return Ok(());
                         }
-                        let (mut kept, mut hidden_live): (Vec<Span>, Vec<Span>) = {
+                        let (kept, mut hidden_live): (Vec<Span>, Vec<Span>) = {
                             let (tomb_snap, tomb_kr) = {
                                 let db = self
                                     .inner
@@ -64855,7 +64867,7 @@ impl RollupBackfillRunner {
                                 )
                             };
                             if tomb_snap.is_empty() {
-                                (batch.to_vec(), Vec::new())
+                                (batch.iter_mut().map(std::mem::take).collect(), Vec::new())
                             } else {
                                 let keys: Vec<SpanLwwKey> = batch
                                     .iter()
@@ -64869,15 +64881,16 @@ impl RollupBackfillRunner {
                                 });
                                 let mut kept = Vec::with_capacity(batch.len());
                                 let mut hidden_live = Vec::new();
-                                for sp in batch.iter() {
+                                for slot in batch.iter_mut() {
+                                    let sp = std::mem::take(slot);
                                     let hidden = !sp.span_id.is_zero()
                                         && tombs
                                             .get(&sp.lww_key())
-                                            .is_some_and(|&t| t >= span_lww_version(sp));
+                                            .is_some_and(|&t| t >= span_lww_version(&sp));
                                     if !hidden {
-                                        kept.push(sp.clone());
+                                        kept.push(sp);
                                     } else if track_hidden && !sp.is_lww_deleted() {
-                                        hidden_live.push(sp.clone());
+                                        hidden_live.push(sp);
                                     }
                                 }
                                 (kept, hidden_live)
@@ -64894,10 +64907,33 @@ impl RollupBackfillRunner {
                                 return Ok(());
                             }
                         }
-                        hydrate_view_attributes(&mut kept, &merkle, &mut attrs, |key| {
-                            fills.iter().any(|f| f.reads_attribute(key))
-                        })?;
-                        feed(kept.as_slice())
+                        let reads_attr = |key: &str| fills.iter().any(|f| f.reads_attribute(key));
+                        let needs_attr_hydration = kept.iter().any(|sp| {
+                            !sp.is_lww_deleted()
+                                && sp.attributes.iter().any(|(k, v)| {
+                                    v.as_str().is_some_and(|s| {
+                                        s.starts_with(ATTR_CDC_STR_PREFIX)
+                                            || s.starts_with(ATTR_CDC_JSON_PREFIX)
+                                    }) && (view_scope_attribute(k) || reads_attr(k.as_str()))
+                                })
+                        });
+                        if needs_attr_hydration {
+                            for mut sp in kept {
+                                if is_stopped() {
+                                    return Ok(());
+                                }
+                                hydrate_view_attributes(
+                                    std::slice::from_mut(&mut sp),
+                                    &merkle,
+                                    &mut attrs,
+                                    reads_attr,
+                                )?;
+                                feed(std::slice::from_ref(&sp))?;
+                            }
+                            Ok(())
+                        } else {
+                            feed(kept.as_slice())
+                        }
                     };
                 if join_v0_parts {
                     visible_delete::visit_view_span_rows(
@@ -64909,6 +64945,7 @@ impl RollupBackfillRunner {
                             .as_deref()
                             .map(|(t, tkr)| (t, tkr.as_ref())),
                         true,
+                        None,
                         || {
                             Ok(if is_stopped() {
                                 std::ops::ControlFlow::Break(())
@@ -90253,6 +90290,296 @@ mod tests {
             assert_eq!(m_qr.rows[0][2].as_i64(), Some(100));
         }
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn view_live_second_part_unreadable_attached_file_at_open() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_two_part_unreadable_open_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let open_cfg = || {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            cfg
+        };
+
+        let start_a = Span::from_json(&crate::codec::json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}"#,
+        )?)?;
+        let end_a = Span::from_json(&crate::codec::json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}"#,
+        )?)?;
+        let span_b = Span::from_json(&crate::codec::json::parse(
+            r#"{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","span_id":"0000000000000002","name":"other","model":"claude-3","input_tokens":50,"start_ns":1760000000000000000,"end_ns":1760000001000000000,"status":"OK"}"#,
+        )?)?;
+
+        let corrupt_data_sections = |seg: &ColumnarSegment| -> Result<Vec<u8>> {
+            let orig = fs::read(&seg.path)?;
+            let mut broken = orig.clone();
+            let mut flipped = false;
+            for sec in ["col_trace_ids", "rg_0", "rows"] {
+                if let Some((off, len)) = seg.section_offset(sec)
+                    && len > 0
+                {
+                    let start = off as usize;
+                    let end = (start + (len as usize).min(16)).min(broken.len());
+                    for b in &mut broken[start..end] {
+                        *b ^= 0xFF;
+                    }
+                    flipped = true;
+                }
+            }
+            assert!(flipped, "segment must contain data sections to corrupt");
+            fs::write(&seg.path, &broken)?;
+            Ok(orig)
+        };
+
+        // 1. Seed a custom table, views, flushed segment 1 (trace A part 1), flushed segment 2
+        //    (trace B), and an unflushed WAL record for trace A part 2.
+        let (seg1, mv_wm_before, rollup_wm_before) = {
+            let db = TrajectDb::open(open_cfg())?;
+            db.query("CREATE TABLE notes (id INT, body TEXT)")?;
+            db.query("INSERT INTO notes (id, body) VALUES (1, 'ok')")?;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")?;
+            db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model")?;
+
+            db.ingest_spans(vec![start_a])?;
+            db.flush()?;
+            db.ingest_spans(vec![span_b])?;
+            db.flush()?;
+
+            let seg1 = Arc::clone(&db.inner.read().unwrap().columnar.segments[0]);
+            let mv_wm_before = fs::read_to_string(&db.mv_watermark_path).ok();
+            let rollup_wm_before = fs::read_to_string(&db.rollup_watermark_path).ok();
+
+            // Write trace A part 2 into the WAL without flushing so open-time replay must read
+            // segment 1 to join part 2 with part 1.
+            let timv = db.rollup_snapshot_path();
+            crate::streaming::incremental_mv::save_faults::set(&timv, true);
+            db.ingest_spans(vec![end_a])?;
+            drop(db);
+            crate::streaming::incremental_mv::save_faults::clear(&timv);
+            (seg1, mv_wm_before, rollup_wm_before)
+        };
+
+        // 2. Make attached segment 1's data sections unreadable while keeping its footer/zonemap
+        //    valid so the segment attaches at open and fails on first data read.
+        let seg1_path = seg1.path.clone();
+        let original_seg1 = corrupt_data_sections(&seg1)?;
+        drop(seg1);
+
+        // 3. Open must succeed, base tables must answer, views must stay closed with
+        //    `span_views.pending`, and watermarks must not advance.
+        {
+            let db = TrajectDb::open(open_cfg())?;
+            assert!(
+                dir.join(SPAN_VIEW_REBUILD_MARKER).is_file(),
+                "span_views.pending must exist while attached file is unreadable"
+            );
+            assert_eq!(
+                db.doctor_report().get("span_view_rebuild_pending"),
+                Some(&JsonValue::Bool(true))
+            );
+            assert_eq!(fs::read_to_string(&db.mv_watermark_path).ok(), mv_wm_before);
+            assert_eq!(
+                fs::read_to_string(&db.rollup_watermark_path).ok(),
+                rollup_wm_before
+            );
+
+            // Base tables (custom table and healthy span segment) still answer.
+            let notes = db.query("SELECT body FROM notes WHERE id = 1")?;
+            assert_eq!(notes.rows.len(), 1);
+            assert_eq!(notes.rows[0][0].as_str(), Some("ok"));
+            let base_b = db.query(
+                "SELECT model, input_tokens FROM spans WHERE trace_id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+            )?;
+            assert_eq!(base_b.rows.len(), 1);
+            assert_eq!(base_b.rows[0][0].as_str(), Some("claude-3"));
+            assert_eq!(base_b.rows[0][1].as_i64(), Some(50));
+
+            // Both span views stay fenced while rebuild is pending.
+            assert!(db.query("SELECT * FROM m_t").is_err());
+            assert!(db.query("SELECT * FROM rollup('r')").is_err());
+            assert!(db.query_rollup_view("r", "", None, None).is_err());
+        }
+
+        // 4. Restore the attached file and reopen: views rebuild and answer accurately.
+        fs::write(&seg1_path, &original_seg1)?;
+        {
+            let db = TrajectDb::open(open_cfg())?;
+            assert!(
+                !dir.join(SPAN_VIEW_REBUILD_MARKER).exists(),
+                "span_views.pending must clear after recovery"
+            );
+            assert_eq!(
+                db.doctor_report().get("span_view_rebuild_pending"),
+                Some(&JsonValue::Bool(false))
+            );
+
+            let expected = vec![
+                ("claude-3".to_string(), 1i64, 50i64),
+                ("gpt-4o".to_string(), 1i64, 100i64),
+            ];
+            let r_rows: Vec<(String, i64, i64)> = db
+                .query("SELECT model, count, sum_input_tokens FROM rollup('r') ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap_or(0),
+                        r[2].as_i64().unwrap_or(0),
+                    )
+                })
+                .collect();
+            assert_eq!(r_rows, expected, "rollup must recover joined parts after file restore");
+
+            let m_rows: Vec<(String, i64, i64)> = db
+                .query("SELECT model, countMerge(c), sumMerge(t) FROM m_t GROUP BY model ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or("").to_string(),
+                        r[1].as_i64().unwrap_or(0),
+                        r[2].as_i64().unwrap_or(0),
+                    )
+                })
+                .collect();
+            assert_eq!(m_rows, expected, "mv must recover joined parts after file restore");
+        }
+
+        // 5. Rollup-only open (no MV): rollup WAL-replay span join error takes the same
+        //    recovery path, starts the server, keeps the rollup closed with `span_views.pending`,
+        //    and recovers accurately once the file is restored.
+        {
+            let dir_r = std::env::temp_dir().join(format!(
+                "tdb_two_part_unreadable_open_rollup_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir_r);
+            let open_r = || {
+                let mut cfg = DbConfig::new(&dir_r);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg
+            };
+            let start_r = Span::from_json(&crate::codec::json::parse(
+                r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}"#,
+            )?)?;
+            let end_r = Span::from_json(&crate::codec::json::parse(
+                r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}"#,
+            )?)?;
+            let (seg1_r, rollup_wm_before_r) = {
+                let db = TrajectDb::open(open_r())?;
+                db.query("CREATE TABLE notes (id INT, body TEXT)")?;
+                db.query("INSERT INTO notes (id, body) VALUES (1, 'ok')")?;
+                db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")?;
+                db.ingest_spans(vec![start_r])?;
+                db.flush()?;
+                let seg1_r = Arc::clone(&db.inner.read().unwrap().columnar.segments[0]);
+                let wm = fs::read_to_string(&db.rollup_watermark_path).ok();
+                let timv = db.rollup_snapshot_path();
+                crate::streaming::incremental_mv::save_faults::set(&timv, true);
+                db.ingest_spans(vec![end_r])?;
+                drop(db);
+                crate::streaming::incremental_mv::save_faults::clear(&timv);
+                (seg1_r, wm)
+            };
+            let seg1_r_path = seg1_r.path.clone();
+            let orig_r = corrupt_data_sections(&seg1_r)?;
+            drop(seg1_r);
+            {
+                let db = TrajectDb::open(open_r())?;
+                assert!(dir_r.join(SPAN_VIEW_REBUILD_MARKER).is_file());
+                assert_eq!(
+                    fs::read_to_string(&db.rollup_watermark_path).ok(),
+                    rollup_wm_before_r
+                );
+                let notes = db.query("SELECT body FROM notes WHERE id = 1")?;
+                assert_eq!(notes.rows[0][0].as_str(), Some("ok"));
+                assert!(db.query("SELECT * FROM rollup('r')").is_err());
+            }
+            fs::write(&seg1_r_path, &orig_r)?;
+            {
+                let db = TrajectDb::open(open_r())?;
+                assert!(!dir_r.join(SPAN_VIEW_REBUILD_MARKER).exists());
+                let qr = db.query(
+                    "SELECT model, count, sum_input_tokens FROM rollup('r') ORDER BY model",
+                )?;
+                assert_eq!(qr.rows.len(), 1);
+                assert_eq!(qr.rows[0][0].as_str(), Some("gpt-4o"));
+                assert_eq!(qr.rows[0][1].as_i64(), Some(1));
+                assert_eq!(qr.rows[0][2].as_i64(), Some(100));
+            }
+            let _ = fs::remove_dir_all(&dir_r);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn view_live_second_part_single_batch_cost_marker_checks_immediate_predecessor() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_two_part_batch_cost_marker_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.auto_cost_estimation = false;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg)?;
+
+        let mut p1 = Span::from_json(&crate::codec::json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":1000,"start_ns":1770000000000000000}"#,
+        )?)?;
+        let mut p2 = Span::from_json(&crate::codec::json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1770000000000000000,"end_ns":1770000002000000000,"output":"4","status":"OK"}"#,
+        )?)?;
+        let mut p3 = Span::from_json(&crate::codec::json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","cost_usd":1.0,"start_ns":1770000000000000000}"#,
+        )?)?;
+        SpanWriteSource::Append.estimate_missing_cost(db.ingest_flags, &mut p1);
+        SpanWriteSource::Append.estimate_missing_cost(db.ingest_flags, &mut p2);
+        SpanWriteSource::Append.estimate_missing_cost(db.ingest_flags, &mut p3);
+        assert_eq!(
+            p1.cost_provenance,
+            crate::model::span::CostProvenance::OmittedLevel2
+        );
+        assert_eq!(
+            p2.cost_provenance,
+            crate::model::span::CostProvenance::ExplicitLevel2
+        );
+        assert_eq!(
+            p3.cost_provenance,
+            crate::model::span::CostProvenance::ExplicitLevel2
+        );
+
+        // Inside one batch [p1, p2, p3], only p2 (index 1, directly after p1) is marked
+        // ambiguous; p3 (index 2, directly after p2) must NOT inherit p1's cost marker.
+        let classified = db.identical_live_retry_indices_for_views(
+            &[p1, p2, p3],
+            SpanWriteSource::Append,
+            true,
+        )?;
+        assert!(classified.ambiguous_eqver.contains(&1));
+        assert!(
+            !classified.ambiguous_eqver.contains(&2),
+            "part 3 directly after part 2 must not inherit part 1's cost marker: {:?}",
+            classified.ambiguous_eqver
+        );
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
