@@ -40436,7 +40436,7 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let segs = db.columnar.in_write_order();
+        let segs = db.columnar.in_write_order_or_id();
         let mem = db.snapshot_all_memtable();
         let expected_live_rows = segs
             .iter()
@@ -40923,11 +40923,22 @@ impl TrajectDb {
         spans: Vec<Span>,
         bulk: bool,
         snap_apply_level: u32,
+        held_keys: Option<&HashSet<SpanLwwKey>>,
     ) -> Result<Vec<(TraceId, SpanId)>> {
         if spans.is_empty() {
             return Ok(Vec::new());
         }
         let skip_pii = snap_apply_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+        // When streaming chunks into a follower, allow equal-version replacement only for keys not
+        // already held locally before the install so split span parts and later equal-version rows
+        // across chunks merge cleanly without rewriting held keys.
+        let allow_replace: Option<HashSet<SpanLwwKey>> = held_keys.map(|held| {
+            spans
+                .iter()
+                .map(Span::lww_key)
+                .filter(|k| !held.contains(k))
+                .collect()
+        });
         if bulk {
             if let Ok(db) = self.inner.read()
                 && let Ok(mut idx) = db.indexes.write()
@@ -40940,9 +40951,9 @@ impl TrajectDb {
                 &[],
                 SpanWriteSource::SnapshotBulk,
                 None,
-                None,
+                allow_replace.as_ref(),
                 skip_pii,
-            None,
+                None,
             )?;
             return Ok(live_ids);
         }
@@ -40951,7 +40962,7 @@ impl TrajectDb {
             &[],
             SpanWriteSource::StoredRow,
             None,
-            None,
+            allow_replace.as_ref(),
             skip_pii,
             None,
         )?;
@@ -42091,6 +42102,7 @@ impl TrajectDb {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_spans_lww_inner_with_options(
         &self,
         spans: Vec<Span>,
@@ -74013,7 +74025,7 @@ mod tests {
                 .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())
                 .unwrap();
             assert_eq!(db_snap.span_clear_epoch.load(Ordering::Acquire), 1);
-            db_snap.import_stored_spans_for_snapshot(imported.clone(), false, 2).unwrap();
+            db_snap.import_stored_spans_for_snapshot(imported.clone(), false, 2, None).unwrap();
 
             assert_eq!(db_live.search_fulltext("1", 10).unwrap().len(), 0);
             assert_eq!(
@@ -74081,7 +74093,7 @@ mod tests {
             {
                 let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
                 db_l1
-                    .import_stored_spans_for_snapshot(vec![imported[0].clone()], false, 1)
+                    .import_stored_spans_for_snapshot(vec![imported[0].clone()], false, 1, None)
                     .unwrap();
             }
             assert_eq!(
@@ -74171,7 +74183,7 @@ mod tests {
             assert_eq!(db_legacy_snap.span_clear_epoch(), 0);
             {
                 let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
-                db_legacy_snap.import_stored_spans_for_snapshot(legacy_stored, false, 2).unwrap();
+                db_legacy_snap.import_stored_spans_for_snapshot(legacy_stored, false, 2, None).unwrap();
             }
             assert_eq!(
                 db_legacy_snap.search_fulltext("5", 10).unwrap().len(),

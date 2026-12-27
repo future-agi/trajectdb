@@ -11685,6 +11685,7 @@ impl ShardRaftGroup {
 
                     let mut stale_full_traces: HashSet<TraceId> = HashSet::new();
                     let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
+                    let mut held_keys: HashSet<SpanLwwKey> = HashSet::new();
                     let mut candidate_traces: HashSet<TraceId> = rt.owned_traces.clone();
                     candidate_traces.extend(local_span_traces.iter().copied());
                     // While cold segments are detached a trace purge refuses, so a purge here would fail
@@ -11725,6 +11726,8 @@ impl ShardRaftGroup {
                             .any(|key| !seen_span_keys.contains(key))
                         {
                             partially_deleted_traces.insert(tid);
+                        } else if !was_install_pending {
+                            held_keys.extend(local_keys);
                         }
                     }
 
@@ -11802,6 +11805,7 @@ impl ShardRaftGroup {
                                 part.spans,
                                 bulk_span_replay,
                                 session.apply_level,
+                                Some(&held_keys),
                             )?;
                         }
                         if !part.scores.is_empty() {
@@ -11905,10 +11909,12 @@ impl ShardRaftGroup {
                             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
                             );
+                            let empty_held_keys: HashSet<SpanLwwKey> = HashSet::new();
                             self.db.import_stored_spans_for_snapshot(
                                 part.spans,
                                 bulk_span_replay,
                                 session.apply_level,
+                                Some(&empty_held_keys),
                             )?;
                         }
                         if !part.scores.is_empty() {
@@ -12522,8 +12528,12 @@ impl ShardRaftGroup {
             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
             );
-            self.db
-                .import_stored_spans_for_snapshot(to_insert, false, snap_apply_level)?;
+            self.db.import_stored_spans_for_snapshot(
+                to_insert,
+                false,
+                snap_apply_level,
+                None,
+            )?;
         }
 
         // Reconcile and checkpoint durable LWW tombstones AFTER `import_stored_spans_for_snapshot` completes
@@ -37859,6 +37869,444 @@ mod tests {
             }
             let _ = fs::remove_dir_all(dir);
         }
+        Ok(())
+    }
+
+    fn make_stream_chunk_req(
+        seq: usize,
+        spans: Vec<Span>,
+        applied_index: u64,
+        apply_level: u32,
+    ) -> InstallSnapshotReq {
+        let chunk = SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 7,
+            chunk_seq: seq,
+            total_chunks: 0,
+            applied_index,
+            fencing_term: 1,
+            fencing_leader_id: 2,
+            spans,
+            scores: Vec::new(),
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            active_features: BTreeMap::new(),
+            catalog_part: None,
+            lww_tombstones: Vec::new(),
+            shredded_keys: None,
+        };
+        InstallSnapshotReq {
+            term: 1,
+            leader_id: 2,
+            last_included_index: applied_index,
+            last_included_term: 1,
+            data: chunk.to_bytes_at_level(Some(apply_level)),
+        }
+    }
+
+    /// A two-part span split across separate streamed snapshot chunks (0 and 1) must merge to
+    /// `chat`, `4`, `OK` (both live and after reopen) at apply levels 1, 2, and 3 on an empty
+    /// follower, a follower holding another span of the same trace, and a follower recovering from
+    /// an interrupted snapshot install.
+    #[test]
+    fn streamed_snapshot_split_two_part_span_across_chunks_all_levels() -> Result<()> {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let other_sid = "1111222233334444";
+        let part1 = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","input":"2+2?","start_ns":1760000000000000000}}"#
+        ))?)?;
+        let part2 = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"output":"4","status":"OK","end_ns":1760000001000000000}}"#
+        ))?)?;
+        let other_span = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{other_sid}","name":"sibling","start_ns":1759999999000000000,"end_ns":1759999999500000000}}"#
+        ))?)?;
+
+        let check_merged = |db: &TrajectDb, expect_sibling: bool, label: &str| -> Result<()> {
+            let rows = db
+                .query(&format!(
+                    "SELECT name, output_text, status, end_ns, attributes->'input' FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))?
+                .rows;
+            assert_eq!(rows.len(), 1, "{label}: expected 1 row, got {}", rows.len());
+            assert_eq!(rows[0][0].as_str(), Some("chat"), "{label}: name");
+            assert_eq!(rows[0][1].as_str(), Some("4"), "{label}: output_text");
+            assert_eq!(rows[0][2].as_str(), Some("OK"), "{label}: status");
+            assert_eq!(
+                rows[0][3].as_i64(),
+                Some(1_760_000_001_000_000_000),
+                "{label}: end_ns"
+            );
+            assert_eq!(rows[0][4].as_str(), Some("2+2?"), "{label}: input");
+            if expect_sibling {
+                let sib_rows = db
+                    .query(&format!(
+                        "SELECT name FROM spans WHERE trace_id = '{tid}' AND span_id = '{other_sid}'"
+                    ))?
+                    .rows;
+                assert_eq!(sib_rows.len(), 1, "{label}: sibling span must survive");
+                assert_eq!(sib_rows[0][0].as_str(), Some("sibling"), "{label}: sibling name");
+            }
+            Ok(())
+        };
+
+        for apply_level in [1u32, 2, 3] {
+            for mode in ["empty", "sibling_same_trace", "broken_install"] {
+                let dir = temp_dir(&format!("stream_split_parts_l{apply_level}_{mode}"));
+                let db_dir = dir.join("db");
+                let expect_sibling = mode == "sibling_same_trace";
+                {
+                    if mode == "broken_install" {
+                        // Simulate a prior interrupted install that wrote part 1 and left
+                        // `install_pending.state` on disk before reopening the shard group.
+                        let prep = purge_test_group(&dir)?;
+                        prep.db.ingest_spans(vec![part1.clone()])?;
+                        persist_install_pending(
+                            &prep.persist_dir.join(INSTALL_PENDING_STATE_FILE),
+                            2,
+                        )?;
+                        drop(prep);
+                    }
+                    let group = purge_test_group(&dir)?;
+                    if mode == "sibling_same_trace" {
+                        group.db.ingest_spans(vec![other_span.clone()])?;
+                    }
+                    if mode == "broken_install" {
+                        assert!(
+                            group.is_snapshot_install_pending(),
+                            "broken_install mode must start with install_pending active"
+                        );
+                    }
+
+                    let mut chunk0_spans = Vec::new();
+                    if expect_sibling {
+                        chunk0_spans.push(other_span.clone());
+                    }
+                    chunk0_spans.push(part1.clone());
+                    let first = make_stream_chunk_req(0, chunk0_spans, 2, apply_level);
+                    let second = make_stream_chunk_req(1, vec![part2.clone()], 2, apply_level);
+                    assert!(group.handle_install_snapshot_chunk(&first, 0, 2, false)?.success);
+                    assert!(group.handle_install_snapshot_chunk(&second, 1, 2, true)?.success);
+                    assert_eq!(group.status()?.snapshot_index, 2);
+                    assert!(!group.is_snapshot_install_pending());
+
+                    check_merged(&group.db, expect_sibling, &format!("live l{apply_level} {mode}"))?;
+                    drop(group);
+                }
+                {
+                    let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+                    check_merged(
+                        &reopened,
+                        expect_sibling,
+                        &format!("reopen l{apply_level} {mode}"),
+                    )?;
+                }
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// A two-part span with 3,000-byte plain `input` and 3,000-byte object attribute in part 1
+    /// split across streamed snapshot chunks 0 and 1 must preserve all values completely (both
+    /// unversioned and with `_version` 1 and 2) at apply levels 1, 2, and 3, live and after reopen.
+    #[test]
+    fn streamed_snapshot_split_long_values_across_chunks_all_levels() -> Result<()> {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let other_sid = "2222333344445555";
+        let other_span = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{other_sid}","name":"sibling","start_ns":1759999999000000000,"end_ns":1759999999500000000}}"#
+        ))?)?;
+
+        for apply_level in [1u32, 2, 3] {
+            for versioned in [false, true] {
+                let (part1, part2, long_a, long_b, long_c) =
+                    make_long_value_span_parts(tid, sid, versioned);
+                for mode in ["empty", "sibling_same_trace", "broken_install"] {
+                    let dir = temp_dir(&format!(
+                        "stream_split_long_l{apply_level}_v{}_{mode}",
+                        usize::from(versioned)
+                    ));
+                    let db_dir = dir.join("db");
+                    let expect_sibling = mode == "sibling_same_trace";
+                    {
+                        if mode == "broken_install" {
+                            let prep = purge_test_group(&dir)?;
+                            prep.db.ingest_spans(vec![part1.clone()])?;
+                            persist_install_pending(
+                                &prep.persist_dir.join(INSTALL_PENDING_STATE_FILE),
+                                2,
+                            )?;
+                            drop(prep);
+                        }
+                        let group = purge_test_group(&dir)?;
+                        if expect_sibling {
+                            group.db.ingest_spans(vec![other_span.clone()])?;
+                        }
+                        let mut chunk0_spans = Vec::new();
+                        if expect_sibling {
+                            chunk0_spans.push(other_span.clone());
+                        }
+                        chunk0_spans.push(part1.clone());
+                        let first = make_stream_chunk_req(0, chunk0_spans, 2, apply_level);
+                        let second = make_stream_chunk_req(1, vec![part2.clone()], 2, apply_level);
+                        assert!(group.handle_install_snapshot_chunk(&first, 0, 2, false)?.success);
+                        assert!(group.handle_install_snapshot_chunk(&second, 1, 2, true)?.success);
+
+                        assert_complete_long_value_span(
+                            &group.db,
+                            tid,
+                            sid,
+                            &long_a,
+                            &long_b,
+                            &long_c,
+                            &format!("live l{apply_level} versioned={versioned} {mode}"),
+                        )?;
+                        drop(group);
+                    }
+                    {
+                        let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+                        assert_complete_long_value_span(
+                            &reopened,
+                            tid,
+                            sid,
+                            &long_a,
+                            &long_b,
+                            &long_c,
+                            &format!("reopen l{apply_level} versioned={versioned} {mode}"),
+                        )?;
+                    }
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Streamed snapshot chunks carrying full rows `old` then `new` at the same version must keep
+    /// `new`, while a delete followed by a live row of the same version must stay deleted, at apply
+    /// levels 1, 2, and 3 (both live and after reopen).
+    #[test]
+    fn streamed_snapshot_full_rows_and_delete_then_live_same_version_all_levels() -> Result<()> {
+        let tid_full = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid_full = "00f067aa0ba902b7";
+        let old_row = Span {
+            trace_id: TraceId::from_hex(tid_full)?,
+            span_id: SpanId::from_hex(sid_full)?,
+            name: "old".into(),
+            output_text: "old_out".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_001_000_000_000,
+            ..Span::default()
+        };
+        let new_row = Span {
+            trace_id: TraceId::from_hex(tid_full)?,
+            span_id: SpanId::from_hex(sid_full)?,
+            name: "new".into(),
+            output_text: "new_out".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_002_000_000_000,
+            ..Span::default()
+        };
+
+        let tid_del = "5bf92f3577b34da6a3ce929d0e0e4736";
+        let sid_del = "10f067aa0ba902b7";
+        let mut del_row = Span {
+            trace_id: TraceId::from_hex(tid_del)?,
+            span_id: SpanId::from_hex(sid_del)?,
+            name: "deleted".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_001_000_000_000,
+            ..Span::default()
+        };
+        del_row
+            .attributes
+            .insert("is_deleted".into(), JsonValue::Bool(true));
+        let live_same_ver = Span {
+            trace_id: TraceId::from_hex(tid_del)?,
+            span_id: SpanId::from_hex(sid_del)?,
+            name: "live_same_ver".into(),
+            output_text: "should_not_resurrect".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_001_000_000_000,
+            ..Span::default()
+        };
+
+        let tid_del_v1 = "5cf92f3577b34da6a3ce929d0e0e4736";
+        let sid_del_v1 = "20f067aa0ba902b7";
+        let mut del_row_v1 = Span {
+            trace_id: TraceId::from_hex(tid_del_v1)?,
+            span_id: SpanId::from_hex(sid_del_v1)?,
+            name: "deleted_v1".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_001_000_000_000,
+            ..Span::default()
+        };
+        del_row_v1
+            .attributes
+            .insert("is_deleted".into(), JsonValue::Bool(true));
+        del_row_v1
+            .attributes
+            .insert("_version".into(), JsonValue::Int(1));
+        let mut live_same_ver_v1 = Span {
+            trace_id: TraceId::from_hex(tid_del_v1)?,
+            span_id: SpanId::from_hex(sid_del_v1)?,
+            name: "live_same_ver_v1".into(),
+            output_text: "should_not_resurrect_v1".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_001_000_000_000,
+            ..Span::default()
+        };
+        live_same_ver_v1
+            .attributes
+            .insert("_version".into(), JsonValue::Int(1));
+
+        let check = |db: &TrajectDb, label: &str| -> Result<()> {
+            let rows = db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE trace_id = '{tid_full}' AND span_id = '{sid_full}'"
+                ))?
+                .rows;
+            assert_eq!(rows.len(), 1, "{label}: expected 1 row for full update");
+            assert_eq!(rows[0][0].as_str(), Some("new"), "{label}: expected new name");
+            assert_eq!(rows[0][1].as_str(), Some("new_out"), "{label}: expected new output");
+
+            let del_rows = db
+                .query(&format!(
+                    "SELECT name FROM spans WHERE trace_id = '{tid_del}' AND span_id = '{sid_del}'"
+                ))?
+                .rows;
+            assert!(
+                del_rows.is_empty(),
+                "{label}: delete followed by live row of same version must stay deleted, got {del_rows:?}"
+            );
+            let del_v1_rows = db
+                .query(&format!(
+                    "SELECT name FROM spans WHERE trace_id = '{tid_del_v1}' AND span_id = '{sid_del_v1}'"
+                ))?
+                .rows;
+            assert!(
+                del_v1_rows.is_empty(),
+                "{label}: versioned delete followed by live row of same version must stay deleted, got {del_v1_rows:?}"
+            );
+            Ok(())
+        };
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("stream_full_and_del_l{apply_level}"));
+            let db_dir = dir.join("db");
+            {
+                let group = purge_test_group(&dir)?;
+                let first = make_stream_chunk_req(
+                    0,
+                    vec![old_row.clone(), del_row.clone(), del_row_v1.clone()],
+                    2,
+                    apply_level,
+                );
+                let second = make_stream_chunk_req(
+                    1,
+                    vec![
+                        new_row.clone(),
+                        live_same_ver.clone(),
+                        live_same_ver_v1.clone(),
+                    ],
+                    2,
+                    apply_level,
+                );
+                assert!(group.handle_install_snapshot_chunk(&first, 0, 2, false)?.success);
+                assert!(group.handle_install_snapshot_chunk(&second, 1, 2, true)?.success);
+                check(&group.db, &format!("live l{apply_level}"))?;
+                drop(group);
+            }
+            {
+                let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+                check(&reopened, &format!("reopen l{apply_level}"))?;
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    /// At apply level 2, when a follower already holds both parts of a span (`user_id` only in
+    /// part 2, one hour later) and has a flushed `HLL(user_id)` rollup view, installing a streamed
+    /// snapshot carrying those held parts and reopening must keep the rollup view readable.
+    #[test]
+    fn streamed_snapshot_held_two_part_span_preserves_hll_rollup_after_reopen() -> Result<()> {
+        let dir = temp_dir("stream_held_parts_hll_rollup");
+        let db_dir = dir.join("db");
+        let tid = "6bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "30f067aa0ba902b7";
+        let t0: u64 = 1_760_000_040_000_000_000;
+        let t1: u64 = t0 + 3_600 * 1_000_000_000;
+        let part1 = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","input":"2+2?","start_ns":{t0}}}"#
+        ))?)?;
+        let part2 = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"alice","output":"4","status":"OK","start_ns":{t1},"end_ns":{}}}"#,
+            t1 + 1_000_000_000
+        ))?)?;
+
+        {
+            let shard_dir = dir.join("multi_raft").join("shard_7");
+            fs::create_dir_all(&shard_dir)?;
+            persist_apply_level(&shard_dir, 2)?;
+            let group = purge_test_group(&dir)?;
+            assert_eq!(group.status()?.apply_level, 2);
+
+            group.db.ingest_spans(vec![part1.clone(), part2.clone()])?;
+            group
+                .db
+                .query("CREATE ROLLUP VIEW u BUCKET 60s METRICS HLL(user_id)")?;
+            let before = group.db.query("SELECT * FROM rollup('u')")?;
+            assert_eq!(before.rows.len(), 1, "rollup u must backfill before flush");
+            let before_hll = before.rows[0]
+                .last()
+                .and_then(|v| v.as_f64())
+                .expect("rollup u must report numeric HLL estimate");
+            assert!(
+                (before_hll - 1.0).abs() < 0.01,
+                "expected HLL(user_id) == 1 before install, got {before_hll}"
+            );
+            group.db.flush()?;
+            let lsn_before_install = group.db.stats()?.last_lsn;
+
+            let first = make_stream_chunk_req(0, vec![part1.clone()], 2, 2);
+            let second = make_stream_chunk_req(1, vec![part2.clone()], 2, 2);
+            assert!(group.handle_install_snapshot_chunk(&first, 0, 2, false)?.success);
+            assert!(group.handle_install_snapshot_chunk(&second, 1, 2, true)?.success);
+            assert_eq!(
+                group.db.stats()?.last_lsn,
+                lsn_before_install,
+                "installing held span parts must not append duplicate WAL records"
+            );
+            drop(group);
+        }
+
+        {
+            let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+            let res = reopened.query("SELECT * FROM rollup('u')")?;
+            assert_eq!(
+                res.rows.len(),
+                1,
+                "rollup u must still answer cleanly after snapshot install and reopen"
+            );
+            let after_hll = res.rows[0]
+                .last()
+                .and_then(|v| v.as_f64())
+                .expect("rollup u must report numeric HLL estimate after reopen");
+            assert!(
+                (after_hll - 1.0).abs() < 0.01,
+                "expected HLL(user_id) == 1 after reopen, got {after_hll}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
         Ok(())
     }
 
