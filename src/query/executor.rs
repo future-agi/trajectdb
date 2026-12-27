@@ -46342,7 +46342,7 @@ fn execute_select_leaf_inner(
                 let any_pre_vec_relaxed = pre_vec_pred.as_ref().is_some_and(|vp| {
                     matching_segs
                         .iter()
-                        .any(|seg| vec_pred_has_unindexed_attr(vp, seg))
+                        .any(|seg| vec_pred_has_unindexed_attr(vp, seg, seg_attr_unindexed))
                 });
                 // A conjunct withheld from `pre_vec_pred` because it reads a lossy, renamed or
                 // cleared extension column is NOT covered: it still needs the per-row check in
@@ -46537,7 +46537,7 @@ fn execute_select_leaf_inner(
                         }
                         let seg_vp = pre_vec_pred
                             .as_ref()
-                            .and_then(|vp| relax_vec_pred_for_seg(vp, seg));
+                            .and_then(|vp| relax_vec_pred_for_seg(vp, seg, seg_attr_unindexed));
                         let shredded = if seg_vp.is_none() || pre_filter_attrs.is_empty() {
                             HashMap::new()
                         } else if !seg.attrs_may_require_hydration() {
@@ -104323,9 +104323,10 @@ fn compile_trajectory_rls_pred(
         });
     }
     if let Some(ref rp) = rls_pred
-        && matching_segs
-            .iter()
-            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(rp, seg))
+        && matching_segs.iter().any(|seg| {
+            seg.attrs_may_require_hydration()
+                && vec_pred_has_unindexed_attr(rp, seg, seg_attr_unindexed)
+        })
     {
         return None;
     }
@@ -104463,9 +104464,10 @@ fn evaluate_trajectory_patterns_columnar(
     if strict_prefilter
         && let Some(ref p) = prefilter
     {
-        if scan_segs
-            .iter()
-            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(p, seg))
+        if scan_segs.iter().any(|seg| {
+            seg.attrs_may_require_hydration()
+                && vec_pred_has_unindexed_attr(p, seg, seg_attr_unindexed)
+        })
             || (!scan_segs.is_empty() && vec_pred_references_col(p, "conversation_id"))
         {
             return Ok(false);
@@ -104582,7 +104584,7 @@ fn evaluate_trajectory_patterns_columnar(
         } else {
             prefilter
                 .as_ref()
-                .and_then(|p| relax_vec_pred_for_seg(p, seg))
+                .and_then(|p| relax_vec_pred_for_seg(p, seg, seg_attr_unindexed))
         };
         let seg_pred = match (&rls_pred, seg_prefilter) {
             (Some(rp), Some(pp)) => Some(VecPred::And(Box::new(rp.clone()), Box::new(pp))),
@@ -105678,41 +105680,52 @@ fn is_json_composite_literal(s: &str) -> bool {
 #[inline]
 fn seg_attr_unindexed(seg: &ColumnarSegment, key: &str) -> bool {
     seg.attr_requires_hydration(key)
+        || (!crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+            && !is_shredded_path(key)
+            && seg.zonemap.has_unindexed_attr_prefix(key))
 }
 
-fn vec_pred_has_unindexed_attr(pred: &VecPred, seg: &ColumnarSegment) -> bool {
+fn vec_pred_has_unindexed_attr(
+    pred: &VecPred,
+    seg: &ColumnarSegment,
+    is_unindexed: fn(&ColumnarSegment, &str) -> bool,
+) -> bool {
     if !seg.attrs_may_require_hydration() {
         return false;
     }
     match pred {
         VecPred::And(l, r) | VecPred::Or(l, r) => {
-            vec_pred_has_unindexed_attr(l, seg) || vec_pred_has_unindexed_attr(r, seg)
+            vec_pred_has_unindexed_attr(l, seg, is_unindexed)
+                || vec_pred_has_unindexed_attr(r, seg, is_unindexed)
         }
-        VecPred::Not(inner) => vec_pred_has_unindexed_attr(inner, seg),
+        VecPred::Not(inner) => vec_pred_has_unindexed_attr(inner, seg, is_unindexed),
         VecPred::AttrIsNull { key, .. }
         | VecPred::AttrBoolCmp { key, .. }
         | VecPred::AttrStrCmp { key, .. }
         | VecPred::AttrStrIn { key, .. }
         | VecPred::AttrStrLike { key, .. }
         | VecPred::AttrStrRegex { key, .. }
-        | VecPred::AttrNumCmp { key, .. } => seg_attr_unindexed(seg, key),
+        | VecPred::AttrNumCmp { key, .. } => is_unindexed(seg, key),
         _ => false,
     }
 }
 
 /// Relax a prefilter [`VecPred`] into a 100% sound superset predicate for `seg` by dropping
-/// attribute predicates whose key is recorded in `seg.zonemap.unindexed_attr_val_keys`
-/// (nested JSON objects/arrays, FastCDC-interned blobs, or overflow keys).
+/// attribute predicates whose key is unindexed in `seg` according to `is_unindexed`.
 /// Returns `None` when the predicate relaxes to unconstrained (`AlwaysTrue`).
-fn relax_vec_pred_for_seg(pred: &VecPred, seg: &ColumnarSegment) -> Option<VecPred> {
+fn relax_vec_pred_for_seg(
+    pred: &VecPred,
+    seg: &ColumnarSegment,
+    is_unindexed: fn(&ColumnarSegment, &str) -> bool,
+) -> Option<VecPred> {
     if !seg.attrs_may_require_hydration() {
         return Some(pred.clone());
     }
     match pred {
         VecPred::AlwaysTrue => None,
         VecPred::And(l, r) => match (
-            relax_vec_pred_for_seg(l, seg),
-            relax_vec_pred_for_seg(r, seg),
+            relax_vec_pred_for_seg(l, seg, is_unindexed),
+            relax_vec_pred_for_seg(r, seg, is_unindexed),
         ) {
             (Some(la), Some(rb)) => Some(VecPred::And(Box::new(la), Box::new(rb))),
             (Some(la), None) => Some(la),
@@ -105720,14 +105733,14 @@ fn relax_vec_pred_for_seg(pred: &VecPred, seg: &ColumnarSegment) -> Option<VecPr
             (None, None) => None,
         },
         VecPred::Or(l, r) => match (
-            relax_vec_pred_for_seg(l, seg),
-            relax_vec_pred_for_seg(r, seg),
+            relax_vec_pred_for_seg(l, seg, is_unindexed),
+            relax_vec_pred_for_seg(r, seg, is_unindexed),
         ) {
             (Some(la), Some(rb)) => Some(VecPred::Or(Box::new(la), Box::new(rb))),
             _ => None,
         },
         VecPred::Not(inner) => {
-            if vec_pred_has_unindexed_attr(inner, seg) {
+            if vec_pred_has_unindexed_attr(inner, seg, is_unindexed) {
                 None
             } else {
                 Some(VecPred::Not(inner.clone()))
@@ -105740,7 +105753,7 @@ fn relax_vec_pred_for_seg(pred: &VecPred, seg: &ColumnarSegment) -> Option<VecPr
         | VecPred::AttrStrLike { key, .. }
         | VecPred::AttrStrRegex { key, .. }
         | VecPred::AttrNumCmp { key, .. } => {
-            if seg_attr_unindexed(seg, key) {
+            if is_unindexed(seg, key) {
                 None
             } else {
                 Some(pred.clone())
@@ -105772,7 +105785,7 @@ fn eval_seg_prefilter_rows(
     {
         return Ok(Some(Vec::new()));
     }
-    let relaxed_pred = pred.and_then(|vp| relax_vec_pred_for_seg(vp, seg));
+    let relaxed_pred = pred.and_then(|vp| relax_vec_pred_for_seg(vp, seg, seg_attr_unindexed));
     let Some(vp) = relaxed_pred.as_ref() else {
         // FST-only path (or SIMD predicate relaxed away due to unindexed/nested/CDC attributes):
         // preserve `.tidx` FST candidate rows when present, or fall back to full row-group scan.
@@ -123581,10 +123594,15 @@ fn try_fast_span_self_join_agg(
     };
     let same_filter = format!("{child_where:?}") == format!("{parent_where:?}");
 
-    // Bail cleanly if any filter attribute requires hydration
+    // Bail cleanly if any filter attribute requires hydration. Keep the direct key check
+    // here because compact JOIN rows do not materialize dotted attribute lookups.
     for seg in matching_segs {
-        if child_filter_attrs.iter().any(|k| seg_attr_unindexed(seg, k))
-            || parent_filter_attrs.iter().any(|k| seg_attr_unindexed(seg, k))
+        if child_filter_attrs
+            .iter()
+            .any(|k| seg.attr_requires_hydration(k))
+            || parent_filter_attrs
+                .iter()
+                .any(|k| seg.attr_requires_hydration(k))
         {
             return Ok(None);
         }
@@ -125282,7 +125300,7 @@ fn try_scan_spans_left_for_join(
         && !out_attrs.is_empty()
         && matching_segs
             .iter()
-            .any(|seg| out_attrs.iter().any(|k| seg_attr_unindexed(seg, k)))
+            .any(|seg| out_attrs.iter().any(|k| seg.attr_requires_hydration(k)))
     {
         return Ok(None);
     }
@@ -125296,9 +125314,9 @@ fn try_scan_spans_left_for_join(
         if n == 0 || seg.live_row_count() == 0 {
             return Ok(Vec::new());
         }
-        let seg_pred = compiled_pred
-            .as_ref()
-            .and_then(|p| relax_vec_pred_for_seg(p, seg));
+        let seg_pred = compiled_pred.as_ref().and_then(|p| {
+            relax_vec_pred_for_seg(p, seg, ColumnarSegment::attr_requires_hydration)
+        });
         let proj = seg.read_projected_columns(if needs_parent_span_id {
             filter_mask
         } else {
@@ -125316,7 +125334,7 @@ fn try_scan_spans_left_for_join(
         } else {
             let safe_attrs: Vec<String> = attrs_to_read
                 .iter()
-                .filter(|k| !seg_attr_unindexed(seg, k))
+                .filter(|k| !seg.attr_requires_hydration(k))
                 .cloned()
                 .collect();
             if safe_attrs.is_empty() {
@@ -143100,6 +143118,222 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dotted_array_position_filter_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let flushed_dir = test_temp_dir("dotted_array_pos_flushed");
+        let unflushed_dir = test_temp_dir("dotted_array_pos_unflushed");
+        let open_store = |dir: &std::path::Path, flush: bool| -> TrajectDb {
+            let mut cfg = DbConfig::new(dir);
+            cfg.enable_query_cache = true;
+            let db = TrajectDb::open(cfg).unwrap();
+            let mut sp = Span {
+                trace_id: TraceId::from_hex("66666666666666666666666666666666").unwrap(),
+                span_id: SpanId::from_hex("0000000000000001").unwrap(),
+                name: "arr_span".into(),
+                start_ns: 1_790_000_000_000_000_000,
+                end_ns: 1_790_000_000_001_000_000,
+                ..Default::default()
+            };
+            sp.attributes.insert(
+                "messages".into(),
+                JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                    "role".into(),
+                    JsonValue::String("user".into()),
+                )]))]),
+            );
+            db.ingest_spans(vec![sp]).unwrap();
+            if flush {
+                db.flush().unwrap();
+            }
+            db.query("CREATE TABLE t (id INT PRIMARY KEY, c BIGINT)")
+                .unwrap();
+            db.query("INSERT INTO t VALUES (1, -1), (2, -1), (3, -1)")
+                .unwrap();
+            db
+        };
+
+        let flushed_db = open_store(&flushed_dir, true);
+        let unflushed_db = open_store(&unflushed_dir, false);
+
+        let q_select = "SELECT count(*) FROM spans WHERE attributes.messages.0.role = 'user'";
+        let run_update = |db: &TrajectDb, row_id: usize| -> i64 {
+            db.query(&format!("UPDATE t SET c = -1 WHERE id = {row_id}"))
+                .unwrap();
+            db.query(&format!(
+                "UPDATE t SET c = ({q_select}) WHERE id = {row_id}"
+            ))
+            .unwrap();
+            db.query(&format!("SELECT c FROM t WHERE id = {row_id}"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+
+        let caller_tid = std::thread::current().id();
+        let assert_both = |exp_flushed: i64, exp_unflushed: i64, label: &str| {
+            assert_eq!(
+                run_update(&flushed_db, 1),
+                exp_flushed,
+                "{label}: flushed main thread"
+            );
+            assert_eq!(
+                run_update(&unflushed_db, 1),
+                exp_unflushed,
+                "{label}: unflushed main thread"
+            );
+
+            let barrier = std::sync::Barrier::new(2);
+            let pool_res = crate::query::morsel::run_scoped_map(2, 2, |idx| {
+                barrier.wait();
+                let row_id = idx + 2;
+                (
+                    std::thread::current().id(),
+                    run_update(&flushed_db, row_id),
+                    run_update(&unflushed_db, row_id),
+                )
+            });
+            assert!(
+                pool_res.iter().any(|&(tid, _, _)| tid != caller_tid),
+                "{label}: expected at least one task on a distinct pool worker thread"
+            );
+            for (tid, got_flushed, got_unflushed) in pool_res {
+                assert_eq!(
+                    got_flushed, exp_flushed,
+                    "{label}: flushed pool worker {tid:?}"
+                );
+                assert_eq!(
+                    got_unflushed, exp_unflushed,
+                    "{label}: unflushed pool worker {tid:?}"
+                );
+            }
+        };
+
+        // Direct queries and standalone migrations use the level-3 behaviour (1 and 1).
+        // Verify direct SELECT cache isolation across apply levels before DML runs.
+        assert_eq!(
+            flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+            1,
+            "direct select prime"
+        );
+        let hits_before = flushed_db.stats().unwrap().query_cache_hits;
+        assert_eq!(
+            flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+            1,
+            "direct select cached"
+        );
+        assert!(
+            flushed_db.stats().unwrap().query_cache_hits > hits_before,
+            "expected direct SELECT to hit warm query cache"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 912, || {
+            assert_eq!(
+                flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+                0,
+                "unstamped select must not reuse direct cached result"
+            );
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                assert_eq!(
+                    flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+                    0,
+                    "level_2 select must not reuse direct cached result"
+                );
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                assert_eq!(
+                    flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+                    1,
+                    "level_3 select"
+                );
+            }
+        });
+
+        assert_both(1, 1, "direct");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 912, || {
+            assert_both(0, 1, "unstamped");
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert_both(0, 1, "level_1");
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                assert_both(0, 1, "level_2");
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                assert_both(1, 1, "level_3");
+            }
+        });
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_both(1, 1, "standalone_migration");
+        }
+        assert_both(1, 1, "direct_after_legacy");
+
+        // Verify direct `seg_attr_unindexed` / `attr_requires_fast_path_fallback` invariants:
+        // - shredded nested object path (`user.name`) stays indexed even with `user` in `unindexed_attr_val_keys`
+        // - `attr_requires_fast_path_fallback` stays false for `messages.0.role` (fast count stays active)
+        let inv_dir = test_temp_dir("dotted_array_pos_invariants");
+        std::fs::create_dir_all(&inv_dir).unwrap();
+        let mut sp_inv = Span {
+            trace_id: TraceId::from_hex("77777777777777777777777777777777").unwrap(),
+            span_id: SpanId::from_hex("0000000000000001").unwrap(),
+            name: "inv".into(),
+            start_ns: 1_790_000_000_000_000_000,
+            end_ns: 1_790_000_000_001_000_000,
+            ..Default::default()
+        };
+        sp_inv.attributes.insert(
+            "messages".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                "role".into(),
+                JsonValue::String("user".into()),
+            )]))]),
+        );
+        sp_inv.attributes.insert(
+            "user".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "name".into(),
+                JsonValue::String("alice".into()),
+            )])),
+        );
+        sp_inv.attributes.insert(
+            "llm.input_messages.0.message.role".into(),
+            JsonValue::String("user".into()),
+        );
+        let seg = ColumnarSegment::write(&inv_dir, 9101, 1, 1, std::slice::from_ref(&sp_inv))
+            .unwrap();
+        assert!(!seg_attr_unindexed(&seg, "user.name"));
+        assert!(!seg_attr_unindexed(&seg, "llm.input_messages.0.message.role"));
+        assert!(seg_attr_unindexed(&seg, "messages.0.role"));
+        assert!(seg_attr_unindexed(&seg, "messages[0].role"));
+        assert!(!seg.attr_requires_fast_path_fallback("messages.0.role"));
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 913, || {
+            assert!(!seg_attr_unindexed(&seg, "messages.0.role"));
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                assert!(!seg_attr_unindexed(&seg, "messages.0.role"));
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                assert!(seg_attr_unindexed(&seg, "messages.0.role"));
+                assert!(!seg_attr_unindexed(&seg, "user.name"));
+                assert!(!seg_attr_unindexed(&seg, "llm.input_messages.0.message.role"));
+            }
+        });
+        drop(seg);
+        let _ = std::fs::remove_dir_all(&inv_dir);
+
+        drop(flushed_db);
+        drop(unflushed_db);
+        let _ = std::fs::remove_dir_all(&flushed_dir);
+        let _ = std::fs::remove_dir_all(&unflushed_dir);
     }
 
     #[test]

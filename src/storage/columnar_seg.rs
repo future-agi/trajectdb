@@ -996,6 +996,18 @@ impl SegmentZoneMap {
             })
     }
 
+    /// Returns `true` when any shorter prefix of `key`, cut at `.` or `[`, is present in
+    /// `unindexed_attr_val_keys` (where every array and object attribute is listed).
+    pub(crate) fn has_unindexed_attr_prefix(&self, key: &str) -> bool {
+        if self.unindexed_attr_val_keys.is_empty() || !key.contains(['.', '[']) {
+            return false;
+        }
+        let key_lower = key.to_ascii_lowercase();
+        key_lower
+            .match_indices(['.', '['])
+            .any(|(idx, _)| self.unindexed_attr_val_keys.contains(&key_lower[..idx]))
+    }
+
     /// O(1) ClickHouse `mapValues` attribute equality skip check (`attributes->'k' = 'v'`).
     pub fn may_match_attr_value(&self, key: &str, val: &str) -> bool {
         let k_low = key.to_ascii_lowercase();
@@ -14027,6 +14039,65 @@ mod tests {
             ..Default::default()
         };
         assert!(segment_may_match(&inverted, &range_hints, true));
+
+        drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_unindexed_attr_prefix_matches_dot_and_bracket_parents() {
+        use crate::codec::json::JsonValue;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_unindexed_prefix_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.attributes.insert(
+            "messages".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                "role".into(),
+                JsonValue::String("user".into()),
+            )]))]),
+        );
+        span.attributes.insert(
+            "nested".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "items".into(),
+                JsonValue::Array(vec![JsonValue::String("v".into())]),
+            )])),
+        );
+        span.attributes.insert(
+            "llm.input_messages.0.message.role".into(),
+            JsonValue::String("user".into()),
+        );
+
+        let seg = ColumnarSegment::write(&dir, 8204, 1, 1, std::slice::from_ref(&span)).unwrap();
+        let mut zm = seg.zonemap.clone();
+
+        assert!(zm.has_unindexed_attr_prefix("messages.0.role"));
+        assert!(zm.has_unindexed_attr_prefix("Messages.0.Role"));
+        assert!(zm.has_unindexed_attr_prefix("messages[0].role"));
+        assert!(zm.has_unindexed_attr_prefix("nested.items.0"));
+        assert!(zm.has_unindexed_attr_prefix("nested.items[0]"));
+        assert!(zm.has_unindexed_attr_prefix("messages."));
+        assert!(!zm.has_unindexed_attr_prefix("messages"));
+        assert!(!zm.has_unindexed_attr_prefix("llm.input_messages.0.message.role"));
+        assert!(!zm.has_unindexed_attr_prefix(".messages.0"));
+        assert!(!zm.has_unindexed_attr_prefix("[0].role"));
+
+        // Flat dotted prefix holding an array still matches a child path under that prefix.
+        zm.unindexed_attr_val_keys.insert("a.b".into());
+        assert!(zm.has_unindexed_attr_prefix("a.b.0.c"));
+        assert!(zm.has_unindexed_attr_prefix("a.b[0].c"));
+        assert!(!zm.has_unindexed_attr_prefix("a.bc.0"));
+
+        // Empty exception set never matches.
+        zm.unindexed_attr_val_keys.clear();
+        assert!(!zm.has_unindexed_attr_prefix("messages.0.role"));
+        assert!(!zm.has_unindexed_attr_prefix("messages[0].role"));
 
         drop(seg);
         let _ = fs::remove_dir_all(&dir);

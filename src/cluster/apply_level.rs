@@ -977,14 +977,21 @@ pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
 /// apply identically across every replica.
 pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 
-/// First level at which Multi-Raft apply suppresses built-in span column planner hints
-/// (zonemap/bloom equality and range hints, trigram bloom needles, and `trace_id` IN-list
-/// pruning) for dotted attribute names (`attributes.<key>`, `attrs_string.<key>`,
-/// `attrs_number.<key>`, `attrs_bool.<key>`), except `project_id`, `org_id`, and `workspace_id`
-/// string equality (whose segment index is built from those attributes). Below this level
-/// (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps the v1.13.2
-/// planner hint behaviour so entries committed under earlier builds produce identical results
-/// across mixed-version replicas.
+/// First level at which Multi-Raft apply:
+/// 1. Suppresses built-in span column planner hints (zonemap/bloom equality and range hints,
+///    trigram bloom needles, and `trace_id` IN-list pruning) for dotted attribute names
+///    (`attributes.<key>`, `attrs_string.<key>`, `attrs_number.<key>`, `attrs_bool.<key>`),
+///    except `project_id`, `org_id`, and `workspace_id` string equality (whose segment index is
+///    built from those attributes).
+/// 2. Treats array-indexed dotted attribute paths (`!is_shredded_path(key)`) whose shorter prefix
+///    (cut at `.` or `[`) is listed in a segment's `unindexed_attr_val_keys` as unindexed during
+///    columnar prefiltering, so flushed segments evaluate predicates against full spans and agree
+///    with unflushed memtable spans (while flat scalar keys and shredded object paths keep their
+///    columnar prefilter, and compact span JOIN scans keep their direct key check).
+///
+/// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
+/// the v1.13.2 planner hint and segment-prefilter behaviour so entries committed under earlier
+/// builds produce identical results across mixed-version replicas.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
 /// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging
@@ -1628,7 +1635,8 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 
 /// Returns `true` when dotted span attribute names (`attributes.<key>`, `attrs_string.<key>`,
 /// `attrs_number.<key>`, `attrs_bool.<key>`) must preserve pre-level-3 (`v1.13.2`) planner hint
-/// behaviour on this thread or on a scoped worker executing on its behalf.
+/// and flushed-segment prefilter behaviour on this thread or on a scoped worker executing on its
+/// behalf.
 ///
 /// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
 /// and Multi-Raft entries at or above [`LEVEL_DOTTED_ATTR_ROW_PATH`].
