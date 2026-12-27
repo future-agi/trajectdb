@@ -4283,6 +4283,7 @@ impl RaftCheckpointState {
             shard_id: self.shard_id,
             applied_index: self.applied_index.load(Ordering::Acquire),
             captured_ns,
+            apply_level: None,
         }
     }
 }
@@ -6057,15 +6058,18 @@ impl TrajectDb {
                 object_store_manifest_mounted = true;
                 if let Some(manifest) = mounted {
                     mounted_manifest_span_dedup = manifest.span_dedup_needed;
-                    if manifest.raft_checkpoint.is_some() {
+                    if let Some(cp) = manifest.raft_checkpoint {
                         columnar.set_manifest_has_raft_checkpoint(true);
-                    }
-                    if read_only && let Some(cp) = manifest.raft_checkpoint {
-                        let _ = raft_checkpoint.set(RaftCheckpointState::with_captured(
-                            cp.shard_id,
-                            cp.applied_index,
-                            cp.captured_ns,
-                        ));
+                        if read_only {
+                            if let Some(level) = cp.apply_level {
+                                columnar.set_manifest_raft_apply_level(Some(level));
+                            }
+                            let _ = raft_checkpoint.set(RaftCheckpointState::with_captured(
+                                cp.shard_id,
+                                cp.applied_index,
+                                cp.captured_ns,
+                            ));
+                        }
                     }
                     initial_manifest_epoch = manifest.epoch;
                     initial_manifest_created_ns = manifest.created_ns;
@@ -9853,7 +9857,7 @@ impl TrajectDb {
                             guard.columnar.key_ring_clone(),
                             guard.merkle.read_handle(),
                             guard.columnar.compression_profile(),
-                            guard.columnar.write_order(),
+                            guard.columnar.stores_in_write_order(),
                         )
                     };
                     // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
@@ -14892,7 +14896,16 @@ impl TrajectDb {
     }
 
     fn raft_checkpoint(&self) -> Option<RaftCheckpoint> {
-        self.raft_checkpoint.get().map(RaftCheckpointState::checkpoint)
+        self.raft_checkpoint.get().map(|state| {
+            let mut cp = state.checkpoint();
+            // Load the apply level after loading `applied_index` so any checkpoint that includes
+            // an adoption entry is guaranteed to observe the adopted level.
+            let lvl = self.raft_apply_level.load(Ordering::Acquire);
+            if lvl != u32::MAX {
+                cp.apply_level = Some(lvl);
+            }
+            cp
+        })
     }
 
     fn has_unpublished_raft_checkpoint(&self) -> bool {
@@ -15003,6 +15016,9 @@ impl TrajectDb {
         shards.insert(shard_id, level);
         self.raft_apply_level.store(new_min, Ordering::Release);
         self.rollup_engine.set_shard_apply_level(Some(new_min));
+        if new_min != prev_min {
+            self.bump_data_generation();
+        }
         Ok(())
     }
 
@@ -15518,8 +15534,13 @@ impl TrajectDb {
                 else {
                     unreachable!("can_swap_remote_segments verified under the same write lock");
                 };
-                if manifest.raft_checkpoint.is_some() {
+                if let Some(cp) = manifest.raft_checkpoint {
                     db.columnar.set_manifest_has_raft_checkpoint(true);
+                    if self.read_only
+                        && let Some(level) = cp.apply_level
+                    {
+                        db.columnar.set_manifest_raft_apply_level(Some(level));
+                    }
                 }
                 if manifest.span_dedup_needed == Some(true)
                     || (mounted_new
@@ -22696,7 +22717,7 @@ impl TrajectDb {
         // acceptance only on standalone non-cluster stores outside a replicated cluster log entry
         // (at every apply level and on stopped cluster replicas opened offline, cluster stores
         // preserve the existing apply rules).
-        let new_rules = db.columnar.write_order()
+        let new_rules = !db.columnar.in_shard()
             && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
             && !crate::cluster::apply_level::in_scoped_apply_level();
         let segments_only = db.merkle.requires_segment_only_restore()?;
@@ -38858,7 +38879,7 @@ impl TrajectDb {
         let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         let (segs_compacted, fully_reconciled, superseded_refs) = if no_pinned_before {
             let lww_tombstones = (lww_dedup
-                && db.columnar.write_order()
+                && !db.columnar.in_shard()
                 && db.has_active_lww_tombstones())
             .then(|| {
                 (
@@ -39007,7 +39028,7 @@ impl TrajectDb {
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
         let lww_tombstones = (lww_dedup
-            && db.columnar.write_order()
+            && !db.columnar.in_shard()
             && db.has_active_lww_tombstones())
         .then(|| {
             (

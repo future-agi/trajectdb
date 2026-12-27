@@ -2476,6 +2476,52 @@ fn lww_tombstone_compaction_guards_newer_version_and_multi_raft_final() {
         drop(db);
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    // Guard 2b: Shard at apply level 3 (write_order() == true, in_shard() == true) MUST ALSO keep
+    // the late row on disk during both FINAL and VACUUM (hot_merge).
+    for mode in ["final", "vacuum"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-guard-mr-l3-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("raft_apply_level.state"),
+            crate::cluster::apply_level::encode_apply_level_state(3),
+        )
+        .unwrap();
+        let mut cfg = lww_tombstone_test_cfg(&dir);
+        cfg.multi_raft_member = true;
+        let db = TrajectDb::open(cfg).unwrap();
+        {
+            let inner = db.inner.read().unwrap();
+            assert!(inner.columnar.write_order(), "{mode}: level-3 shard uses write_order");
+            assert!(inner.columnar.in_shard(), "{mode}: level-3 shard reports in_shard()");
+        }
+        seed_late_copy_after_lww_delete(&db, true, false);
+        assert_eq!(count(&db), 1);
+
+        if mode == "final" {
+            db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+        } else {
+            db.query("VACUUM").unwrap();
+        }
+        assert_eq!(
+            stored_segment_rows(&db),
+            2,
+            "{mode}: level-3 shard must keep the late row on disk"
+        );
+        assert!(
+            segment_contains_span_id(
+                &db,
+                TraceId((101u128).to_be_bytes()),
+                SpanId(101u64.to_be_bytes()),
+            ),
+            "{mode}: level-3 shard must retain the late span row in storage"
+        );
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 fn segment_contains_span_id(db: &TrajectDb, target_tid: TraceId, target_sid: SpanId) -> bool {

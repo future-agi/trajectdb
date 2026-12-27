@@ -2327,6 +2327,7 @@ fn manifest_raft_checkpoint_keeps_legacy_order_on_shard_reader_refresh_and_empty
         shard_id: 7,
         applied_index: 42,
         captured_ns: base_ns,
+        apply_level: None,
     });
     assert!(catalog.try_commit(&m2).unwrap());
 
@@ -2379,6 +2380,176 @@ fn manifest_raft_checkpoint_keeps_legacy_order_on_shard_reader_refresh_and_empty
         "reopened shard mounting manifest with raft_checkpoint must keep legacy order"
     );
     drop(shard_reopen_db);
+}
+
+#[test]
+fn manifest_raft_checkpoint_apply_level_3_switches_reader_to_write_order() {
+    use trajectdb::storage::compactor::{
+        ManifestCatalog, ManifestSegmentEntry, ObjectStoreManifest, RaftCheckpoint,
+    };
+
+    let tmp = DirGuard::new("manifest_raft_apply_level_order");
+    let obj_dir = tmp.0.join("obj");
+    let build_segs_dir = tmp.0.join("build_segs");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&build_segs_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let prefix = "raft-cp-level-order";
+    let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+    let tid = TraceId([0x79; 16]);
+    let sid = SpanId([0x7A; 8]);
+    let base_ns = 1_750_905_000_000_000_000u64;
+
+    // seg 1 has higher max_lsn (20) -> "newer_by_lsn"; seg 2 has higher segment_id (2) -> "older_by_lsn_higher_id".
+    let mut builder = trajectdb::storage::columnar_seg::ColumnarStore::open(&build_segs_dir).unwrap();
+    builder
+        .flush_spans(
+            &[plain_span(tid, sid, base_ns + 100, "newer_by_lsn", SpanStatus::Ok, "newer")],
+            10,
+            20,
+        )
+        .unwrap();
+    builder
+        .flush_spans(
+            &[plain_span(
+                tid,
+                sid,
+                base_ns,
+                "older_by_lsn_higher_id",
+                SpanStatus::Ok,
+                "older",
+            )],
+            1,
+            5,
+        )
+        .unwrap();
+    let seg1 = builder.segments[0].clone();
+    let seg2 = builder.segments[1].clone();
+
+    let mut entries = Vec::new();
+    for seg in [&seg1, &seg2] {
+        let key = format!("{prefix}/segments/seg_{:06}.tseg", seg.zonemap.segment_id);
+        let bytes = fs::read(&seg.path).unwrap();
+        store.put(&key, &bytes).unwrap();
+        let tidx_path = tidx_path_for_segment(&seg.path);
+        if tidx_path.exists() {
+            store
+                .put(
+                    &format!("{prefix}/segments/seg_{:06}.tidx", seg.zonemap.segment_id),
+                    &fs::read(&tidx_path).unwrap(),
+                )
+                .unwrap();
+        }
+        entries.push(ManifestSegmentEntry {
+            segment_id: seg.zonemap.segment_id,
+            filename: format!("seg_{:06}.tseg", seg.zonemap.segment_id),
+            object_key: key,
+            file_size_bytes: bytes.len() as u64,
+            row_count: seg.zonemap.row_count as u64,
+            min_start_ns: seg.zonemap.min_start_ns,
+            max_start_ns: seg.zonemap.max_start_ns,
+            min_lsn: seg.zonemap.min_lsn,
+            max_lsn: seg.zonemap.max_lsn,
+        });
+    }
+    drop(builder);
+
+    let query_name = |db: &TrajectDb| -> String {
+        single_string_cell(
+            db,
+            &format!(
+                "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                tid.to_hex(),
+                sid.to_hex()
+            ),
+        )
+    };
+
+    let make_manifest = |epoch: u64, apply_level: Option<u32>| -> ObjectStoreManifest {
+        let mut m = ObjectStoreManifest::empty("writer-a");
+        m.epoch = epoch;
+        m.parent_epoch = epoch.saturating_sub(1);
+        m.flushed_lsn = 20;
+        m.next_segment_id = 3;
+        m.commit_nonce = format!("nonce-{epoch}");
+        m.segments = entries.clone();
+        m.span_dedup_needed = Some(true);
+        m.raft_checkpoint = Some(RaftCheckpoint {
+            shard_id: 7,
+            applied_index: 42,
+            captured_ns: base_ns,
+            apply_level,
+        });
+        m
+    };
+
+    // Epoch 1: checkpoint without raft_apply_level -> JSON omits key, equality ignores apply_level,
+    // and reader uses legacy segment_id order (`older_by_lsn_higher_id`).
+    let m1 = make_manifest(1, None);
+    let m1_json = String::from_utf8(m1.to_json_bytes()).unwrap();
+    assert!(!m1_json.contains("raft_apply_level"), "unknown apply_level must be omitted from manifest JSON");
+    assert!(catalog.try_commit(&m1).unwrap());
+
+    let rr_dir = tmp.0.join("refresh_reader");
+    let mut rr_cfg = object_store_db_cfg(&rr_dir, store.clone(), prefix);
+    rr_cfg.read_only = true;
+    let refresh_reader = TrajectDb::open(rr_cfg).unwrap();
+    assert_eq!(query_name(&refresh_reader), "older_by_lsn_higher_id");
+
+    // Epoch 2: raft_apply_level = 2 -> reader still uses legacy segment_id order.
+    let m2 = make_manifest(2, Some(2));
+    assert_eq!(m2.raft_checkpoint, m1.raft_checkpoint, "RaftCheckpoint PartialEq must ignore apply_level");
+    let m2_decoded = ObjectStoreManifest::from_json_bytes(&m2.to_json_bytes()).unwrap();
+    assert_eq!(m2_decoded.raft_checkpoint.and_then(|c| c.apply_level), Some(2));
+    assert!(catalog.try_commit(&m2).unwrap());
+
+    assert_eq!(refresh_reader.refresh_object_store_manifest().unwrap(), 2);
+    assert_eq!(query_name(&refresh_reader), "older_by_lsn_higher_id");
+    {
+        let fresh_l2_dir = tmp.0.join("fresh_l2");
+        let mut cfg = object_store_db_cfg(&fresh_l2_dir, store.clone(), prefix);
+        cfg.read_only = true;
+        let fresh_l2 = TrajectDb::open(cfg).unwrap();
+        assert_eq!(query_name(&fresh_l2), "older_by_lsn_higher_id");
+    }
+
+    // Epoch 3: raft_apply_level = 3 -> both refreshed reader and fresh reader switch to write order (`newer_by_lsn`).
+    let m3 = make_manifest(3, Some(3));
+    let m3_json = String::from_utf8(m3.to_json_bytes()).unwrap();
+    assert!(m3_json.contains("\"raft_apply_level\":3"));
+    assert!(catalog.try_commit(&m3).unwrap());
+
+    assert_eq!(refresh_reader.refresh_object_store_manifest().unwrap(), 3);
+    assert_eq!(
+        query_name(&refresh_reader),
+        "newer_by_lsn",
+        "read-only reader refreshing to raft_apply_level=3 must switch to write order"
+    );
+    {
+        let fresh_l3_dir = tmp.0.join("fresh_l3");
+        let mut cfg = object_store_db_cfg(&fresh_l3_dir, store.clone(), prefix);
+        cfg.read_only = true;
+        let fresh_l3 = TrajectDb::open(cfg).unwrap();
+        assert_eq!(
+            query_name(&fresh_l3),
+            "newer_by_lsn",
+            "fresh read-only reader opening raft_apply_level=3 must use write order"
+        );
+    }
+
+    // Epoch 4: commit with missing raft_apply_level key (e.g. older compactor) -> reader keeps
+    // last seen level 3 and continues returning `newer_by_lsn`.
+    let m4 = make_manifest(4, None);
+    assert!(catalog.try_commit(&m4).unwrap());
+    assert_eq!(refresh_reader.refresh_object_store_manifest().unwrap(), 4);
+    assert_eq!(
+        query_name(&refresh_reader),
+        "newer_by_lsn",
+        "missing raft_apply_level key on a later manifest must keep the last seen level for that shard"
+    );
+
+    drop(refresh_reader);
 }
 
 
@@ -4323,14 +4494,22 @@ fn single_file_rewrite_cold_delete_user_file_two_preserves_write_order() {
 }
 
 #[test]
-fn single_file_rewrite_shards_apply_levels_1_to_3_keep_v1132_segment_id_order() {
-    use trajectdb::cluster::apply_level::encode_apply_level_state;
+fn single_file_rewrite_shards_switch_to_write_order_at_apply_level_3() {
+    use trajectdb::cluster::apply_level::{encode_apply_level_state, LEVEL_SPAN_WRITE_ORDER};
 
     let base_ns = now_unix_nanos_for_test().saturating_sub(5 * 86_400 * 1_000_000_000);
 
     for level in [1u32, 2, 3] {
-        // Case A: Rewriting cold file 2 on a shard at apply level `level` must NOT write tag 14,
-        // and reads (SELECT, POPULATE, vector search) keep v1.13.2 segment-ID order (higher ID wins).
+        let is_l3 = level >= LEVEL_SPAN_WRITE_ORDER;
+        let (exp_name, exp_out, exp_model, unexp_model) = if is_l3 {
+            ("x_new", "new_x_value", "model_new_x", "model_old_x")
+        } else {
+            ("x_old", "old_x_value", "model_old_x", "model_new_x")
+        };
+
+        // Case A: Rewriting cold file 2 on a shard at levels 1 and 2 omits tag 14 and keeps
+        // v1.13.2 segment-ID order (`x_old`); at level 3 it writes tag 14 (`Some(f2_id)`) and
+        // reads `x_new`.
         {
             let tmp = DirGuard::new(&format!("sfr_shard_write_l{level}"));
             let cold_dir = tmp.0.join("cold_store");
@@ -4351,7 +4530,6 @@ fn single_file_rewrite_shards_apply_levels_1_to_3_keep_v1132_segment_id_order() 
                 .expect("DELETE USER on shard");
             drop(db);
 
-            // Verify rewritten file 2 has higher ID than file 3 and `replaces_segment_id == None`.
             {
                 let mut store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
                 store.attach_cold_store(Arc::clone(&cold_store)).unwrap();
@@ -4360,9 +4538,10 @@ fn single_file_rewrite_shards_apply_levels_1_to_3_keep_v1132_segment_id_order() 
                     .iter()
                     .find(|s| s.zonemap.segment_id > fx.f3_id && s.zonemap.segment_id != 4)
                     .expect("rewritten file 2 must have highest segment ID");
+                let expected_replaces = is_l3.then_some(fx.f2_id);
                 assert_eq!(
-                    rewritten.zonemap.replaces_segment_id, None,
-                    "shard at level {level} must omit replaces_segment_id"
+                    rewritten.zonemap.replaces_segment_id, expected_replaces,
+                    "shard at level {level} replaces_segment_id mismatch"
                 );
             }
 
@@ -4373,18 +4552,18 @@ fn single_file_rewrite_shards_apply_levels_1_to_3_keep_v1132_segment_id_order() 
                 &db,
                 fx.tid_x,
                 fx.sid_x,
-                "x_old",
-                "old_x_value",
-                "model_old_x",
-                "model_new_x",
+                exp_name,
+                exp_out,
+                exp_model,
+                unexp_model,
                 fx.expected_live_without_victim,
                 &format!("mv_shard_w_l{level}"),
                 &format!("shard write+read at level {level}"),
             );
         }
 
-        // Case B: Even if a rewritten segment on disk ALREADY carries `replaces_segment_id = Some(2)`,
-        // opening as a shard at apply level 1..=3 ignores tag 14 and answers like v1.13.2.
+        // Case B: A rewritten segment on disk carrying `replaces_segment_id = Some(2)` is ignored
+        // at levels 1 and 2 (`x_old`) and honored at level 3 (`x_new`).
         {
             let tmp = DirGuard::new(&format!("sfr_shard_read_l{level}"));
             let fx = build_four_file_equal_max_lsn_fixture(&tmp.0, base_ns, None);
@@ -4430,13 +4609,13 @@ fn single_file_rewrite_shards_apply_levels_1_to_3_keep_v1132_segment_id_order() 
                 &db,
                 fx.tid_x,
                 fx.sid_x,
-                "x_old",
-                "old_x_value",
-                "model_old_x",
-                "model_new_x",
+                exp_name,
+                exp_out,
+                exp_model,
+                unexp_model,
                 fx.expected_live_without_victim,
                 &format!("mv_shard_r_l{level}"),
-                &format!("shard read ignoring tag 14 at level {level}"),
+                &format!("shard read over tag 14 at level {level}"),
             );
         }
     }

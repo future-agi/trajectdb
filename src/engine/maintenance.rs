@@ -67,7 +67,7 @@ impl TrajectDb {
                 )?;
                 if lww_dedup_needed
                     && plan.report.fully_reconciled
-                    && db.columnar.write_order()
+                    && !db.columnar.in_shard()
                     && db.has_active_lww_tombstones()
                 {
                     plan.set_lww_tombstones(

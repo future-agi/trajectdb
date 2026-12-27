@@ -2121,6 +2121,49 @@ fn restore_offline_cluster_replica_keeps_legacy_rules() -> Result<()> {
 }
 
 #[test]
+fn restore_offline_cluster_replica_at_level_3_keeps_legacy_rules() -> Result<()> {
+    use trajectdb::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+
+    for use_shard_subdir in [false, true] {
+        let f = Fixture::new()?;
+        if use_shard_subdir {
+            let shard_dir = f.root.join("data/multi_raft/shard_0");
+            fs::create_dir_all(&shard_dir)?;
+            fs::write(
+                shard_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(3),
+            )?;
+        } else {
+            fs::create_dir_all(f.root.join("data"))?;
+            fs::write(
+                f.root.join("data/raft_apply_level.state"),
+                encode_apply_level_state(3),
+            )?;
+        }
+
+        let db = f.open()?;
+        let span = f.spans[1].clone();
+        db.ingest_span(span.clone())?;
+        let tape = f.root.join("cluster_offline_l3_overlap.ttape");
+        db.archive_to_tape(&tape, None, true)?;
+        db.ingest_span(span)?;
+        db.query("FLUSH")?;
+
+        db.restore_from_tape(&tape)?;
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans")?.rows[0][0].as_i64(),
+            Some(2),
+            "offline restore on a level-3 cluster replica directory (subdir={use_shard_subdir}) must keep legacy non-dedup rules"
+        );
+        assert!(
+            !f.root.join("data/lww_unreconciled").exists(),
+            "offline restore on a level-3 cluster replica directory (subdir={use_shard_subdir}) must not write lww_unreconciled"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn restore_purged_span_reingested_keeps_dedup_off() -> Result<()> {
     let f = Fixture::new()?;
     let db = f.open()?;

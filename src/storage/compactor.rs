@@ -281,6 +281,10 @@ pub struct RaftCheckpoint {
     /// garbage collection carry it forward unchanged and a flush without new entries does not
     /// publish a new manifest just to refresh it.
     pub captured_ns: u64,
+    /// Multi-Raft apply level active on the writer when this checkpoint was captured, stored as
+    /// `raft_apply_level` in the manifest JSON and omitted when unknown (`None`). Ignored in
+    /// equality so compaction and GC carry it forward unchanged and earlier releases ignore it.
+    pub apply_level: Option<u32>,
 }
 
 impl PartialEq for RaftCheckpoint {
@@ -411,6 +415,9 @@ impl ObjectStoreManifest {
                     JsonValue::String(cp.captured_ns.to_string()),
                 );
             }
+            if let Some(level) = cp.apply_level {
+                m.insert("raft_apply_level".into(), JsonValue::Int(i64::from(level)));
+            }
         }
         m.insert("flushed_lsn".into(), JsonValue::Int(self.flushed_lsn as i64));
         m.insert(
@@ -493,6 +500,11 @@ impl ObjectStoreManifest {
                     .get("raft_checkpoint_ns")
                     .and_then(|t| t.as_str().and_then(|n| n.parse().ok()).or_else(|| t.as_u64()))
                     .unwrap_or(0),
+                // Advisory apply level; a missing or unreadable value means unknown.
+                apply_level: v
+                    .get("raft_apply_level")
+                    .and_then(|l| l.as_u64().or_else(|| l.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|n| u32::try_from(n).ok()),
             }),
             _ => return Err(DbError::Corruption("incomplete manifest Raft checkpoint".into())),
         };
@@ -1206,6 +1218,8 @@ impl ManifestCatalog {
                 && new_segments.is_empty()
                 && new_eval_ssts.is_empty()
                 && raft_checkpoint == base.raft_checkpoint
+                && raft_checkpoint.and_then(|cp| cp.apply_level)
+                    == base.raft_checkpoint.and_then(|cp| cp.apply_level)
             {
                 return Ok(base);
             }
@@ -3656,7 +3670,7 @@ where
             .unwrap_or(0)
     };
 
-    let write_order = columnar.write_order();
+    let write_order = columnar.stores_in_write_order();
     let snapshot = columnar.snapshot_segments();
     let total_segments_before = snapshot.len();
     let has_pending_cold = columnar.has_pending_cold();
@@ -3931,7 +3945,7 @@ where
     let snapshot = columnar.snapshot_segments();
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
-    let write_order = columnar.write_order();
+    let write_order = columnar.stores_in_write_order();
     let has_pending_cold = columnar.has_pending_cold();
     if write_order && lww_read_dedup_needed && has_pending_cold {
         eprintln!(
@@ -4748,7 +4762,7 @@ pub fn run_auto_compaction_pass_on_stores(
     }
 
     let snapshot = columnar.snapshot_segments();
-    let write_order = columnar.write_order();
+    let write_order = columnar.stores_in_write_order();
     let has_pending_cold = columnar.has_pending_cold();
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
@@ -7040,5 +7054,59 @@ mod tests {
             .all(|out| out.zonemap.replaces_segment_id.is_none()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_segments_publishes_empty_commit_when_raft_apply_level_changes() {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "raft-level-commit-test";
+        let base_catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let mut m1 = ObjectStoreManifest::empty("writer-a");
+        m1.epoch = 1;
+        m1.raft_checkpoint = Some(RaftCheckpoint {
+            shard_id: 7,
+            applied_index: 42,
+            captured_ns: 100,
+            apply_level: None,
+        });
+        assert!(base_catalog.try_commit(&m1).unwrap());
+
+        // Same shard_id and applied_index, but apply_level changes from None -> Some(3):
+        // must commit epoch 2 instead of short-circuiting.
+        let mut cat_l3 = ManifestCatalog::new(Arc::clone(&store), prefix);
+        cat_l3.raft_publish = Some((
+            RaftCheckpoint {
+                shard_id: 7,
+                applied_index: 42,
+                captured_ns: 100,
+                apply_level: Some(3),
+            },
+            false,
+        ));
+        let committed = cat_l3
+            .append_entries_cas_with_catalog_v3("writer-a", &[], &[], &[], 20, None, 4)
+            .unwrap();
+        assert_eq!(committed.epoch, 2);
+        assert_eq!(committed.raft_checkpoint.and_then(|c| c.apply_level), Some(3));
+
+        // Repeating with identical shard_id, applied_index, and apply_level=Some(3) returns base (epoch 2).
+        let mut cat_same = ManifestCatalog::new(Arc::clone(&store), prefix);
+        cat_same.raft_publish = Some((
+            RaftCheckpoint {
+                shard_id: 7,
+                applied_index: 42,
+                captured_ns: 200,
+                apply_level: Some(3),
+            },
+            false,
+        ));
+        let unchanged = cat_same
+            .append_entries_cas_with_catalog_v3("writer-a", &[], &[], &[], 20, None, 4)
+            .unwrap();
+        assert_eq!(unchanged.epoch, 2);
+        assert_eq!(unchanged.raft_checkpoint.and_then(|c| c.apply_level), Some(3));
     }
 }

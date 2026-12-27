@@ -8082,14 +8082,19 @@ pub struct ColumnarStore {
     /// Active columnar compression profile (`Fast`, `Balanced`, or `MaxRatio`).
     compression_profile: CompressionProfile,
     /// Shared lowest Multi-Raft apply level (`u32::MAX` when no Raft shard owns this store).
-    /// Controls [`Self::write_order`] so single-server stores order equal-version spans by
-    /// `(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id)` while cluster replicas
-    /// preserve legacy segment-ID order.
+    /// Controls [`Self::stores_in_write_order`] and [`Self::write_order`] so standalone stores and
+    /// shards at or above [`crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER`] order
+    /// equal-version spans by `(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id)`
+    /// while shards below that level preserve `v1.13.2` segment-ID order.
     raft_apply_level: Arc<std::sync::atomic::AtomicU32>,
-    /// Set whenever a mounted or refreshed remote manifest carries a `raft_checkpoint`, keeping
-    /// legacy segment-ID order on shards (even before their Raft group opens on an empty disk)
-    /// and read-only readers without writing into `raft_apply_level`.
+    /// Set whenever a mounted or refreshed remote manifest carries a `raft_checkpoint`, marking
+    /// the store as belonging to a Multi-Raft shard (even before its Raft group opens on an empty
+    /// disk or on read-only servers) without writing into `raft_apply_level`.
     manifest_has_raft_checkpoint: bool,
+    /// Last Multi-Raft apply level observed on a mounted or refreshed remote manifest's
+    /// `raft_checkpoint` on read-only servers (`None` when unknown or on writable servers).
+    /// A subsequent manifest commit that omits `raft_apply_level` preserves the last seen level.
+    manifest_raft_apply_level: Option<u32>,
     /// Set when the store is opened as a Multi-Raft cluster shard member so first-start logs and
     /// early reads before the Raft group attaches use legacy segment-ID order without writing into
     /// `raft_apply_level`.
@@ -8367,6 +8372,7 @@ impl ColumnarStore {
             compression_profile: CompressionProfile::Balanced,
             raft_apply_level: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             manifest_has_raft_checkpoint: false,
+            manifest_raft_apply_level: None,
             multi_raft_member: false,
             tde_retired_cold_objects: Vec::new(),
             held_remote_deletes,
@@ -8446,49 +8452,93 @@ impl ColumnarStore {
         self.manifest_has_raft_checkpoint = has_checkpoint;
     }
 
+    pub(crate) fn set_manifest_raft_apply_level(&mut self, level: Option<u32>) {
+        self.manifest_raft_apply_level = level;
+    }
+
     pub(crate) fn set_multi_raft_member(&mut self, is_member: bool) {
         self.multi_raft_member = is_member;
     }
 
-    /// True when this store writes and buckets flushed spans in write order. Unlike
-    /// [`Self::write_order`], this depends only on the store's own cluster/checkpoint state and
-    /// never on a thread-local forwarded apply level.
+    /// First known apply level for this store: the manifest's `raft_apply_level` on read-only
+    /// servers, then the store's own `raft_apply_level`.
     #[inline]
-    pub(crate) fn stores_in_write_order(&self) -> bool {
-        !self.multi_raft_member
-            && !self.manifest_has_raft_checkpoint
-            && self
-                .raft_apply_level
-                .load(std::sync::atomic::Ordering::Acquire)
-                == u32::MAX
+    fn known_store_apply_level(&self) -> Option<u32> {
+        if let Some(level) = self.manifest_raft_apply_level {
+            return Some(level);
+        }
+        let lvl = self
+            .raft_apply_level
+            .load(std::sync::atomic::Ordering::Acquire);
+        (lvl != u32::MAX).then_some(lvl)
     }
 
-    /// True when this store orders equal-version spans and compaction batches by write order
-    /// `(max_lsn, segment_id)`. Disabled whenever a Raft shard owns the store, a mounted/refreshed
-    /// manifest carries a `raft_checkpoint`, or a forwarded replicated apply level is active on
-    /// the current thread so cluster replicas preserve exact legacy ordering.
+    /// True when this store belongs to a Multi-Raft shard (explicit shard member, mounted or
+    /// refreshed manifest with a `raft_checkpoint`, known shard apply level, or an active
+    /// forwarded replicated apply level on the current thread), regardless of the apply level.
+    #[inline]
+    pub(crate) fn in_shard(&self) -> bool {
+        self.multi_raft_member
+            || self.manifest_has_raft_checkpoint
+            || self.manifest_raft_apply_level.is_some()
+            || self
+                .raft_apply_level
+                .load(std::sync::atomic::Ordering::Acquire)
+                != u32::MAX
+            || crate::cluster::apply_level::forwarded_apply_level().is_some()
+    }
+
+    /// True when this store writes, buckets, merges, and rewrites spans in write order. Unlike
+    /// [`Self::write_order`], this depends only on the store's own level/cluster state and never
+    /// on a thread-local forwarded apply level.
+    #[inline]
+    pub(crate) fn stores_in_write_order(&self) -> bool {
+        if let Some(level) = self.known_store_apply_level() {
+            level >= crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER
+        } else {
+            !self.multi_raft_member && !self.manifest_has_raft_checkpoint
+        }
+    }
+
+    /// True when readers order equal-version spans by write order
+    /// `(max_lsn, replaces_segment_id or segment_id, segment_id)`. Inside a replicated apply entry
+    /// (and on its scoped pool workers), follows the entry's forwarded apply level; otherwise
+    /// follows [`Self::stores_in_write_order`].
     #[inline]
     pub(crate) fn write_order(&self) -> bool {
-        self.stores_in_write_order()
-            && crate::cluster::apply_level::forwarded_apply_level().is_none()
+        if let Some(level) = crate::cluster::apply_level::forwarded_apply_level() {
+            level >= crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER
+        } else {
+            self.stores_in_write_order()
+        }
     }
 
     /// Describe the active span ordering mode and why it was chosen (for startup logging).
     pub(crate) fn write_order_startup_description(&self) -> (&'static str, String) {
-        if self.manifest_has_raft_checkpoint {
-            return ("segment_id", "manifest has raft_checkpoint".to_string());
+        let mode_for = |lvl: u32| {
+            if lvl >= crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER {
+                "write_order"
+            } else {
+                "segment_id"
+            }
+        };
+        if let Some(fwd) = crate::cluster::apply_level::forwarded_apply_level() {
+            return (mode_for(fwd), format!("forwarded_apply_level={fwd}"));
+        }
+        if let Some(lvl) = self.manifest_raft_apply_level {
+            return (mode_for(lvl), format!("manifest raft_apply_level={lvl}"));
         }
         let lvl = self
             .raft_apply_level
             .load(std::sync::atomic::Ordering::Acquire);
         if lvl != u32::MAX {
-            return ("segment_id", format!("raft_apply_level={lvl}"));
+            return (mode_for(lvl), format!("raft_apply_level={lvl}"));
+        }
+        if self.manifest_has_raft_checkpoint {
+            return ("segment_id", "manifest has raft_checkpoint".to_string());
         }
         if self.multi_raft_member {
             return ("segment_id", "multi-raft shard".to_string());
-        }
-        if let Some(fwd) = crate::cluster::apply_level::forwarded_apply_level() {
-            return ("segment_id", format!("forwarded_apply_level={fwd}"));
         }
         ("write_order", "standalone store".to_string())
     }
@@ -10343,7 +10393,7 @@ impl ColumnarStore {
         allow_mmap: bool,
     ) -> Result<ColumnarSegment> {
         let replaces_segment_id = self
-            .write_order()
+            .stores_in_write_order()
             .then(|| old.zonemap.replaces_segment_id.unwrap_or(old.zonemap.segment_id));
         ColumnarSegment::write_with_segment_options_order(
             &self.dir,
@@ -10781,7 +10831,7 @@ impl ColumnarStore {
             LwwTombstoneMergePolicy,
         )>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
-        if self.write_order() && lww_read_dedup_needed && !self.pending_cold.is_empty() {
+        if self.stores_in_write_order() && lww_read_dedup_needed && !self.pending_cold.is_empty() {
             eprintln!(
                 "[trajectdb] compaction (compact_tenant_partitioned): merging waits until the cold store is attached ({} pending cold segment(s))",
                 self.pending_cold.len()
@@ -10799,7 +10849,7 @@ impl ColumnarStore {
         let covers_all = watermark_barriers.is_empty()
             && self.pending_cold.is_empty()
             && self.segments.iter().all(|s| !s.is_cold_remote());
-        if !self.write_order() || covers_all {
+        if !self.stores_in_write_order() || covers_all {
             if !watermark_barriers.is_empty() {
                 return self.compact_tenant_partitioned_by_watermark_buckets(
                     target_rows,
@@ -10988,7 +11038,7 @@ impl ColumnarStore {
         if hot_indices.is_empty() {
             return Ok((HotCompactionReport::default(), Vec::new()));
         }
-        let use_write_order = self.write_order();
+        let use_write_order = self.stores_in_write_order();
         if use_write_order {
             hot_indices.sort_by_key(|&idx| segment_write_order_key(&self.segments[idx]));
         } else {
@@ -15150,11 +15200,13 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(!store.in_shard());
         assert!(
             store.write_order(),
             "empty folder defaults to write_order without multi_raft_member"
         );
         store.set_multi_raft_member(true);
+        assert!(store.in_shard());
         assert!(
             !store.write_order(),
             "empty folder with multi_raft_member=true must use segment_id order"
@@ -15164,6 +15216,49 @@ mod tests {
             ("segment_id", "multi-raft shard".to_string()),
             "write_order_startup_description must report segment_id for multi-raft shard"
         );
+
+        // Apply level 2: shard stays in segment_id order.
+        let level_atomic = Arc::new(std::sync::atomic::AtomicU32::new(2));
+        store.set_raft_apply_level(Arc::clone(&level_atomic));
+        assert!(store.in_shard());
+        assert!(!store.stores_in_write_order());
+        assert!(!store.write_order());
+        assert_eq!(
+            store.write_order_startup_description(),
+            ("segment_id", "raft_apply_level=2".to_string()),
+            "apply level 2 must report segment_id"
+        );
+
+        // Apply level 3: shard switches to write_order while remaining in_shard().
+        level_atomic.store(3, std::sync::atomic::Ordering::Release);
+        assert!(store.in_shard());
+        assert!(store.stores_in_write_order());
+        assert!(store.write_order());
+        assert_eq!(
+            store.write_order_startup_description(),
+            ("write_order", "raft_apply_level=3".to_string()),
+            "apply level 3 must report write_order"
+        );
+
+        // Read-only manifest level takes precedence over raft_apply_level when set.
+        store.set_manifest_has_raft_checkpoint(true);
+        store.set_manifest_raft_apply_level(Some(2));
+        assert!(store.in_shard());
+        assert!(!store.stores_in_write_order());
+        assert!(!store.write_order());
+        assert_eq!(
+            store.write_order_startup_description(),
+            ("segment_id", "manifest raft_apply_level=2".to_string()),
+        );
+        store.set_manifest_raft_apply_level(Some(3));
+        assert!(store.in_shard());
+        assert!(store.stores_in_write_order());
+        assert!(store.write_order());
+        assert_eq!(
+            store.write_order_startup_description(),
+            ("write_order", "manifest raft_apply_level=3".to_string()),
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -15377,8 +15472,37 @@ mod tests {
             );
         }
         store.set_multi_raft_member(true);
+        assert!(store.in_shard());
         assert!(!store.stores_in_write_order());
         assert!(!store.write_order());
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+            assert!(
+                !store.stores_in_write_order(),
+                "stores_in_write_order must follow store level, not forwarded level 3"
+            );
+            assert!(
+                store.write_order(),
+                "write_order must follow forwarded apply level 3 even on an unknown-level shard"
+            );
+            assert!(store.in_shard());
+        }
+        store.set_raft_apply_level(Arc::new(std::sync::atomic::AtomicU32::new(3)));
+        assert!(store.stores_in_write_order());
+        assert!(store.write_order());
+        assert!(store.in_shard());
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            assert!(
+                store.stores_in_write_order(),
+                "stores_in_write_order must stay true on a level-3 shard during a level-2 entry"
+            );
+            assert!(
+                !store.write_order(),
+                "write_order must return false inside a level-2 entry on a level-3 shard"
+            );
+            assert!(store.in_shard());
+        }
 
         let tid = TraceId::new_random();
         let sid = SpanId::new_random();

@@ -100567,6 +100567,739 @@ mod routed_replication_tests {
         Ok(())
     }
 
+    /// Two servers in a shard receive two copies of the same span where the later copy has an
+    /// earlier `start_ns` (P1 then P2 via plain `POST /api/v1/spans`). Server A stays in memory
+    /// while Server B exercises one flush, a flush after each copy, `VACUUM`, and restart.
+    /// At apply level 3 every query on both servers returns `(chat, 4, OK)`. At apply levels 1
+    /// and 2, Server B preserves `v1.13.2` `start_ns`-ordered flush behavior (`ERROR` after one
+    /// flush, `OK` after separate flushes).
+    #[test]
+    fn copies_rank_alike() -> Result<()> {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let post_span_cmd = |json_body: &str| -> MultiRaftCmd {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(json_body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(admin.clone()),
+            }
+        };
+
+        let read_triple = |db: &TrajectDb, tid: TraceId, sid: SpanId| -> (String, String, String) {
+            let res = db
+                .query(&format!(
+                    "SELECT name, output_text, status FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid.to_hex(),
+                    sid.to_hex()
+                ))
+                .unwrap();
+            assert_eq!(res.rows.len(), 1, "expected 1 span row, got {:?}", res.rows);
+            let s = |v: &JsonValue| match v {
+                JsonValue::String(s) => s.clone(),
+                other => panic!("expected String, got {other:?}"),
+            };
+            (s(&res.rows[0][0]), s(&res.rows[0][1]), s(&res.rows[0][2]))
+        };
+
+        let open_db_cfg = |db_dir: &Path| -> DbConfig {
+            let mut db_cfg = DbConfig::new(db_dir);
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.auto_cost_estimation = false;
+            db_cfg.async_secondary_indexing = false;
+            db_cfg.enable_query_cache = false;
+            db_cfg.span_memtable_flush_rows = 10_000_000;
+            db_cfg.span_memtable_flush_bytes = usize::MAX;
+            db_cfg
+        };
+
+        for level in [1u32, 2u32, 3u32] {
+            for split_flush in [false, true] {
+                let tag = if split_flush { "each_flush" } else { "one_flush" };
+                let dir = temp_dir(&format!("copies_rank_alike_l{level}_{tag}"));
+                let db_dir_a = dir.join("replica_a/db");
+                let db_dir_b = dir.join("replica_b/db");
+                let raft_dir_a = dir.join("replica_a/raft");
+                let raft_dir_b = dir.join("replica_b/raft");
+
+                let open_replica = |db_dir: &Path, raft_dir: &Path, node_id: u64, seed_state: bool| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+                    if seed_state {
+                        let persist_dir = raft_dir.join("multi_raft").join("shard_7");
+                        fs::create_dir_all(&persist_dir)?;
+                        fs::write(
+                            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                            encode_apply_level_state(level),
+                        )?;
+                    }
+                    let db = Arc::new(TrajectDb::open(open_db_cfg(db_dir))?);
+                    let mut cfg = ShardRaftConfig::new(
+                        7,
+                        node_id,
+                        "127.0.0.1:0",
+                        HashMap::new(),
+                        raft_dir,
+                        Arc::clone(&db),
+                    );
+                    cfg.apply_level_max_override = Some(level);
+                    let group = ShardRaftGroup::open(cfg)?;
+                    assert_eq!(group.apply_level(), level);
+                    Ok((db, group))
+                };
+
+                let (db_a, group_a) = open_replica(&db_dir_a, &raft_dir_a, 1, true)?;
+                let (db_b, group_b) = open_replica(&db_dir_b, &raft_dir_b, 2, true)?;
+
+                let mut next_idx = 1u64;
+                let mut apply_both = |cmd: MultiRaftCmd| -> Result<()> {
+                    let entry = RaftLogEntry {
+                        index: next_idx,
+                        term: 1,
+                        command: cmd.to_log_bytes(level),
+                    };
+                    next_idx += 1;
+                    let ra = group_a.apply_single_entry(&entry, true)?;
+                    assert!(ra.apply_error.is_none(), "replica_a L{level} error: {:?}", ra.apply_error);
+                    let rb = group_b.apply_single_entry(&entry, false)?;
+                    assert!(rb.apply_error.is_none(), "replica_b L{level} error: {:?}", rb.apply_error);
+                    Ok(())
+                };
+
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                let tid_hex = tid.to_hex();
+                let sid_hex = sid.to_hex();
+                let p1 = format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","status":"ERROR","start_ns":1700000009000000000}}"#
+                );
+                let p2 = format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","output":"4","status":"OK","start_ns":1700000001000000000}}"#
+                );
+                let neighbor_sid = SpanId::new_random().to_hex();
+                let neighbor = format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{neighbor_sid}","name":"neighbor","status":"OK","start_ns":1700000005000000000}}"#
+                );
+
+                // Server A stays in memory; Server B flushes per scenario.
+                apply_both(post_span_cmd(&p1))?;
+                if split_flush {
+                    db_b.flush()?;
+                }
+                apply_both(post_span_cmd(&p2))?;
+                db_b.flush()?;
+
+                let expected_a = ("chat".to_string(), "4".to_string(), "OK".to_string());
+                let expected_b = if level >= crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER || split_flush {
+                    ("chat".to_string(), "4".to_string(), "OK".to_string())
+                } else {
+                    ("chat".to_string(), "4".to_string(), "ERROR".to_string())
+                };
+
+                assert_eq!(
+                    read_triple(&db_a, tid, sid),
+                    expected_a,
+                    "L{level} {tag}: server A (in memory)"
+                );
+                assert_eq!(
+                    read_triple(&db_b, tid, sid),
+                    expected_b,
+                    "L{level} {tag}: server B after flush"
+                );
+
+                // Add a second segment on B and run VACUUM only on B (A remains in memory).
+                apply_both(post_span_cmd(&neighbor))?;
+                db_b.flush()?;
+                db_b.query("VACUUM")?;
+                assert_eq!(
+                    read_triple(&db_a, tid, sid),
+                    expected_a,
+                    "L{level} {tag}: server A after B VACUUM"
+                );
+                assert_eq!(
+                    read_triple(&db_b, tid, sid),
+                    expected_b,
+                    "L{level} {tag}: server B after VACUUM"
+                );
+
+                // Restart Server B and verify identical ranking after reopen.
+                drop(group_b);
+                drop(db_b);
+                let (db_b, group_b) = open_replica(&db_dir_b, &raft_dir_b, 2, false)?;
+                assert_eq!(
+                    read_triple(&db_b, tid, sid),
+                    expected_b,
+                    "L{level} {tag}: server B after restart"
+                );
+
+                drop((group_a, group_b, db_a, db_b));
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reclaimed older segment gets a higher `segment_id` than the newest unmerged file when
+    /// `VACUUM` runs only on Server B. At apply level 3, both Server A and Server B rank the
+    /// newer copy (`new`) first on direct `SELECT` and through replicated `INSERT ... SELECT`.
+    #[test]
+    fn newest_file_left_out() -> Result<()> {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+        use crate::storage::fst_index::{
+            override_max_tidx_file_bytes_for_test, tidx_path_for_segment,
+        };
+
+        let base_ns = 1_750_710_000_000_000_000u64;
+        let tid_a = TraceId::new_random();
+        let sid_a = SpanId::new_random();
+        let tid_del = TraceId::new_random();
+        let sid_del = SpanId::new_random();
+
+        let make_span = |tid: TraceId, sid: SpanId, ts: u64, name: &str, out: &str| Span {
+            trace_id: tid,
+            span_id: sid,
+            name: name.into(),
+            output_text: out.into(),
+            start_ns: ts,
+            end_ns: ts + 100,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+
+        let mut seg1_spans = vec![
+            make_span(tid_a, sid_a, base_ns, "target_old", "old"),
+            make_span(tid_del, sid_del, base_ns + 50, "victim_del", "delete_me"),
+        ];
+        for i in 0..120u64 {
+            seg1_spans.push(make_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                base_ns + 1_000 + i,
+                &format!("pad_{i}"),
+                &format!("unique_left_out_lexeme_{i:04}_tau_{}", i * 31),
+            ));
+        }
+        let seg2_spans = vec![make_span(tid_a, sid_a, base_ns + 5_000, "target_new", "new")];
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let http_ingest_cmd = |spans: &[Span]| -> MultiRaftCmd {
+            let body = JsonValue::Array(spans.iter().map(Span::to_json).collect())
+                .to_canonical_string();
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(admin.clone()),
+            }
+        };
+
+        let query_single_string = |db: &TrajectDb, sql: &str| -> String {
+            let res = db.query(sql).unwrap();
+            assert_eq!(res.rows.len(), 1, "expected 1 row for `{sql}`, got {:?}", res.rows);
+            match &res.rows[0][0] {
+                JsonValue::String(s) => s.clone(),
+                other => panic!("expected String for `{sql}`, got {other:?}"),
+            }
+        };
+
+        let level = crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER;
+        let dir = temp_dir("newest_file_left_out");
+        let db_dir_a = dir.join("replica_a/db");
+        let db_dir_b = dir.join("replica_b/db");
+        let raft_dir_a = dir.join("replica_a/raft");
+        let raft_dir_b = dir.join("replica_b/raft");
+
+        let open_replica = |db_dir: &Path, raft_dir: &Path, node_id: u64| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let persist_dir = raft_dir.join("multi_raft").join("shard_7");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )?;
+            let db = Arc::new(TrajectDb::open(DbConfig::new(db_dir))?);
+            let mut cfg = ShardRaftConfig::new(
+                7,
+                node_id,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                Arc::clone(&db),
+            );
+            cfg.apply_level_max_override = Some(level);
+            let group = ShardRaftGroup::open(cfg)?;
+            assert_eq!(group.apply_level(), level);
+            Ok((db, group))
+        };
+
+        let (db_a, group_a) = open_replica(&db_dir_a, &raft_dir_a, 1)?;
+        let (db_b, group_b) = open_replica(&db_dir_b, &raft_dir_b, 2)?;
+
+        let mut next_idx = 1u64;
+        let mut apply_both = |cmd: MultiRaftCmd| -> Result<()> {
+            let entry = RaftLogEntry {
+                index: next_idx,
+                term: 1,
+                command: cmd.to_log_bytes(level),
+            };
+            next_idx += 1;
+            let ra = group_a.apply_single_entry(&entry, true)?;
+            assert!(ra.apply_error.is_none(), "replica_a error: {:?}", ra.apply_error);
+            let rb = group_b.apply_single_entry(&entry, false)?;
+            assert!(rb.apply_error.is_none(), "replica_b error: {:?}", rb.apply_error);
+            Ok(())
+        };
+
+        apply_both(http_ingest_cmd(&seg1_spans))?;
+        db_a.flush()?;
+        db_b.flush()?;
+        apply_both(http_ingest_cmd(&seg2_spans))?;
+        db_a.flush()?;
+        db_b.flush()?;
+
+        // Measure seg1 vs seg2 `.tidx` sizes on replica_b so VACUUM leaves seg2 out and reclaims
+        // seg1 into seg3 (higher segment_id, lower max_lsn).
+        let mut tidx_sizes: Vec<(u64, u64)> = Vec::new();
+        for entry in fs::read_dir(db_dir_b.join("segments"))? {
+            let p = entry?.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("tseg") {
+                let id: u64 = p
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim_start_matches("seg_")
+                    .trim_end_matches(".tseg")
+                    .parse()
+                    .unwrap();
+                let sz = fs::metadata(tidx_path_for_segment(&p))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                tidx_sizes.push((id, sz));
+            }
+        }
+        tidx_sizes.sort_by_key(|&(id, _)| id);
+        assert_eq!(tidx_sizes.len(), 2);
+        let (sz1, sz2) = (tidx_sizes[0].1, tidx_sizes[1].1);
+        assert!(sz1 > sz2 * 2, "seg1 .tidx ({sz1}) must exceed 2x seg2 ({sz2})");
+        let target_budget = sz2 + (sz1 - sz2) / 2;
+        let cap = (target_budget.saturating_mul(4) / 3).saturating_add(4);
+
+        apply_both(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: format!("DELETE FROM spans WHERE trace_id = '{}'", tid_del.to_hex()),
+            caller_role: None,
+        })?;
+
+        // Run VACUUM ONLY on replica_b (never on replica_a).
+        {
+            let _guard = override_max_tidx_file_bytes_for_test(cap);
+            db_b.query("VACUUM")?;
+        }
+        {
+            let gb = db_b.inner.read().unwrap();
+            let mut by_id: Vec<(u64, u64)> = gb
+                .columnar
+                .segments
+                .iter()
+                .map(|seg| (seg.zonemap.segment_id, seg.zonemap.max_lsn))
+                .collect();
+            by_id.sort_by_key(|&(id, _)| id);
+            assert!(
+                by_id.len() >= 2 && by_id.last().unwrap().1 < by_id[0].1,
+                "replica_b reclaimed older segment must have higher segment_id but lower max_lsn: {by_id:?}"
+            );
+        }
+
+        let select_sql = format!(
+            "SELECT output_text FROM spans WHERE trace_id = '{}'",
+            tid_a.to_hex()
+        );
+        assert_eq!(query_single_string(&db_a, &select_sql), "new");
+        assert_eq!(query_single_string(&db_b, &select_sql), "new");
+
+        // Verify replicated DML subquery copy and materialized view backfill also see `new` on both A and B.
+        apply_both(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "CREATE TABLE copied_spans (id Int64, output_text String) ENGINE = MergeTree ORDER BY id".into(),
+            caller_role: None,
+        })?;
+        apply_both(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "INSERT INTO copied_spans VALUES (1, 'init')".into(),
+            caller_role: None,
+        })?;
+        apply_both(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: format!(
+                "ALTER TABLE copied_spans UPDATE output_text = (SELECT output_text FROM spans WHERE trace_id = '{}' LIMIT 1) WHERE id = 1",
+                tid_a.to_hex()
+            ),
+            caller_role: None,
+        })?;
+        apply_both(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: format!(
+                "CREATE MATERIALIZED VIEW mv_left_out AS SELECT output_text FROM spans WHERE trace_id = '{}'",
+                tid_a.to_hex()
+            ),
+            caller_role: None,
+        })?;
+        assert_eq!(
+            query_single_string(&db_a, "SELECT output_text FROM copied_spans"),
+            "new",
+            "replica_a DML copy at level 3 must copy new"
+        );
+        assert_eq!(
+            query_single_string(&db_b, "SELECT output_text FROM copied_spans"),
+            "new",
+            "replica_b DML copy at level 3 must copy new even after VACUUM left newest file out"
+        );
+        assert_eq!(
+            query_single_string(&db_a, "SELECT output_text FROM mv_left_out"),
+            "new",
+            "replica_a MV AS SELECT at level 3 must store new"
+        );
+        assert_eq!(
+            query_single_string(&db_b, "SELECT output_text FROM mv_left_out"),
+            "new",
+            "replica_b MV AS SELECT at level 3 must store new even after VACUUM left newest file out"
+        );
+
+        drop((group_a, group_b, db_a, db_b));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Adopting apply level 3 immediately switches span copy ranking and invalidates cached query
+    /// results without any intervening data write. Also verifies that a partial copy sent after
+    /// adoption (`{"output":"5"}`) ranks above pre-adoption copies on both replicas regardless of
+    /// pre-adoption flush differences (without asserting inherited pre-adoption `status`).
+    #[test]
+    fn adoption_switches_order() -> Result<()> {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+        use crate::storage::fst_index::{
+            override_max_tidx_file_bytes_for_test, tidx_path_for_segment,
+        };
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let post_spans_cmd = |json_body: &str| -> MultiRaftCmd {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(json_body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(admin.clone()),
+            }
+        };
+        let query_single_string = |db: &TrajectDb, sql: &str| -> String {
+            let res = db.query(sql).unwrap();
+            assert_eq!(res.rows.len(), 1, "expected 1 row for `{sql}`, got {:?}", res.rows);
+            match &res.rows[0][0] {
+                JsonValue::String(s) => s.clone(),
+                other => panic!("expected String for `{sql}`, got {other:?}"),
+            }
+        };
+
+        // Part A: reclaimed older file at level 2 -> cached SELECT returns `old` -> adopt level 3
+        // with no data write -> exact same SELECT immediately returns `new`.
+        {
+            let base_ns = 1_750_720_000_000_000_000u64;
+            let tid_a = TraceId::new_random();
+            let sid_a = SpanId::new_random();
+            let tid_del = TraceId::new_random();
+            let sid_del = SpanId::new_random();
+            let make_span = |tid: TraceId, sid: SpanId, ts: u64, name: &str, out: &str| Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.into(),
+                output_text: out.into(),
+                start_ns: ts,
+                end_ns: ts + 100,
+                status: crate::model::span::SpanStatus::Ok,
+                ..Span::default()
+            };
+            let mut seg1_spans = vec![
+                make_span(tid_a, sid_a, base_ns, "target_old", "old"),
+                make_span(tid_del, sid_del, base_ns + 50, "victim_del", "delete_me"),
+            ];
+            for i in 0..120u64 {
+                seg1_spans.push(make_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    base_ns + 1_000 + i,
+                    &format!("pad_{i}"),
+                    &format!("unique_adopt_lexeme_{i:04}_tau_{}", i * 31),
+                ));
+            }
+            let seg2_spans = [make_span(tid_a, sid_a, base_ns + 5_000, "target_new", "new")];
+
+            let dir = temp_dir("adoption_switches_order_cache");
+            let db_dir_a = dir.join("replica_a/db");
+            let db_dir_b = dir.join("replica_b/db");
+            let raft_dir_a = dir.join("replica_a/raft");
+            let raft_dir_b = dir.join("replica_b/raft");
+
+            let open_l2 = |db_dir: &Path, raft_dir: &Path, node_id: u64| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+                let persist_dir = raft_dir.join("multi_raft").join("shard_7");
+                fs::create_dir_all(&persist_dir)?;
+                fs::write(
+                    persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(2),
+                )?;
+                let mut db_cfg = DbConfig::new(db_dir);
+                db_cfg.enable_query_cache = true;
+                db_cfg.auto_sketch_embeddings = false;
+                db_cfg.auto_cost_estimation = false;
+                db_cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(db_cfg)?);
+                let cfg = ShardRaftConfig::new(
+                    7,
+                    node_id,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir,
+                    Arc::clone(&db),
+                );
+                let group = ShardRaftGroup::open(cfg)?;
+                assert_eq!(group.apply_level(), 2);
+                Ok((db, group))
+            };
+
+            let (db_a, group_a) = open_l2(&db_dir_a, &raft_dir_a, 1)?;
+            let (db_b, group_b) = open_l2(&db_dir_b, &raft_dir_b, 2)?;
+
+            let mut next_idx = 1u64;
+            let mut apply_both = |cmd: MultiRaftCmd, entry_level: u32| -> Result<()> {
+                let entry = RaftLogEntry {
+                    index: next_idx,
+                    term: 1,
+                    command: cmd.to_log_bytes(entry_level),
+                };
+                next_idx += 1;
+                let ra = group_a.apply_single_entry(&entry, true)?;
+                assert!(ra.apply_error.is_none(), "replica_a error: {:?}", ra.apply_error);
+                let rb = group_b.apply_single_entry(&entry, false)?;
+                assert!(rb.apply_error.is_none(), "replica_b error: {:?}", rb.apply_error);
+                Ok(())
+            };
+
+            let seg1_body = JsonValue::Array(seg1_spans.iter().map(Span::to_json).collect())
+                .to_canonical_string();
+            let seg2_body = JsonValue::Array(seg2_spans.iter().map(Span::to_json).collect())
+                .to_canonical_string();
+            apply_both(post_spans_cmd(&seg1_body), 2)?;
+            db_a.flush()?;
+            db_b.flush()?;
+            apply_both(post_spans_cmd(&seg2_body), 2)?;
+            db_a.flush()?;
+            db_b.flush()?;
+
+            let mut tidx_sizes: Vec<(u64, u64)> = Vec::new();
+            for entry in fs::read_dir(db_dir_b.join("segments"))? {
+                let p = entry?.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("tseg") {
+                    let id: u64 = p
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .trim_start_matches("seg_")
+                        .trim_end_matches(".tseg")
+                        .parse()
+                        .unwrap();
+                    let sz = fs::metadata(tidx_path_for_segment(&p))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    tidx_sizes.push((id, sz));
+                }
+            }
+            tidx_sizes.sort_by_key(|&(id, _)| id);
+            let (sz1, sz2) = (tidx_sizes[0].1, tidx_sizes[1].1);
+            let target_budget = sz2 + (sz1 - sz2) / 2;
+            let cap = (target_budget.saturating_mul(4) / 3).saturating_add(4);
+
+            apply_both(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: format!("DELETE FROM spans WHERE trace_id = '{}'", tid_del.to_hex()),
+                    caller_role: None,
+                },
+                2,
+            )?;
+            {
+                let _guard = override_max_tidx_file_bytes_for_test(cap);
+                db_b.query("VACUUM")?;
+            }
+
+            let select_sql = format!(
+                "SELECT output_text FROM spans WHERE trace_id = '{}'",
+                tid_a.to_hex()
+            );
+            // Populate query cache on replica_b and confirm a cache hit returning `old`.
+            assert_eq!(query_single_string(&db_b, &select_sql), "old");
+            let hits_before = db_b.stats()?.query_cache_hits;
+            assert_eq!(query_single_string(&db_b, &select_sql), "old");
+            assert!(
+                db_b.stats()?.query_cache_hits > hits_before,
+                "second SELECT at level 2 must hit query cache before adoption"
+            );
+
+            // Adopt apply level 3 with zero data writes.
+            apply_both(MultiRaftCmd::AdoptApplyLevel { level: 3 }, 3)?;
+            assert_eq!(group_a.apply_level(), 3);
+            assert_eq!(group_b.apply_level(), 3);
+
+            // The exact same SELECT must bypass the stale level-2 cache entry and return `new`.
+            assert_eq!(
+                query_single_string(&db_b, &select_sql),
+                "new",
+                "adoption to level 3 must invalidate cached query results and switch to write order"
+            );
+            assert_eq!(query_single_string(&db_a, &select_sql), "new");
+
+            drop((group_a, group_b, db_a, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Part B: P1 and P2 applied at level 2, one flush only on B, adopt level 3, then send
+        // `{"output":"5"}`: both A and B show `5` (do not assert inherited `status`).
+        {
+            let dir = temp_dir("adoption_switches_order_partial");
+            let db_dir_a = dir.join("replica_a/db");
+            let db_dir_b = dir.join("replica_b/db");
+            let raft_dir_a = dir.join("replica_a/raft");
+            let raft_dir_b = dir.join("replica_b/raft");
+
+            let open_l2 = |db_dir: &Path, raft_dir: &Path, node_id: u64| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+                let persist_dir = raft_dir.join("multi_raft").join("shard_7");
+                fs::create_dir_all(&persist_dir)?;
+                fs::write(
+                    persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(2),
+                )?;
+                let mut db_cfg = DbConfig::new(db_dir);
+                db_cfg.auto_sketch_embeddings = false;
+                db_cfg.auto_cost_estimation = false;
+                db_cfg.async_secondary_indexing = false;
+                db_cfg.enable_query_cache = true;
+                db_cfg.span_memtable_flush_rows = 10_000_000;
+                db_cfg.span_memtable_flush_bytes = usize::MAX;
+                let db = Arc::new(TrajectDb::open(db_cfg)?);
+                let cfg = ShardRaftConfig::new(
+                    7,
+                    node_id,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    raft_dir,
+                    Arc::clone(&db),
+                );
+                let group = ShardRaftGroup::open(cfg)?;
+                assert_eq!(group.apply_level(), 2);
+                Ok((db, group))
+            };
+
+            let (db_a, group_a) = open_l2(&db_dir_a, &raft_dir_a, 1)?;
+            let (db_b, group_b) = open_l2(&db_dir_b, &raft_dir_b, 2)?;
+
+            let mut next_idx = 1u64;
+            let mut apply_both = |cmd: MultiRaftCmd, entry_level: u32| -> Result<()> {
+                let entry = RaftLogEntry {
+                    index: next_idx,
+                    term: 1,
+                    command: cmd.to_log_bytes(entry_level),
+                };
+                next_idx += 1;
+                let ra = group_a.apply_single_entry(&entry, true)?;
+                assert!(ra.apply_error.is_none(), "replica_a error: {:?}", ra.apply_error);
+                let rb = group_b.apply_single_entry(&entry, false)?;
+                assert!(rb.apply_error.is_none(), "replica_b error: {:?}", rb.apply_error);
+                Ok(())
+            };
+
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let tid_hex = tid.to_hex();
+            let sid_hex = sid.to_hex();
+            let p1 = format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","status":"ERROR","start_ns":1700000009000000000}}"#
+            );
+            let p2 = format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","output":"4","status":"OK","start_ns":1700000001000000000}}"#
+            );
+            let p3 = format!(
+                r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","output":"5"}}"#
+            );
+
+            apply_both(post_spans_cmd(&p1), 2)?;
+            apply_both(post_spans_cmd(&p2), 2)?;
+            // One flush only on B (A stays in memory).
+            db_b.flush()?;
+
+            // Adopt level 3, then send the post-adoption partial update `{"output":"5"}`.
+            apply_both(MultiRaftCmd::AdoptApplyLevel { level: 3 }, 3)?;
+            apply_both(post_spans_cmd(&p3), 3)?;
+
+            let sql = format!(
+                "SELECT output_text FROM spans WHERE trace_id = '{tid_hex}' AND span_id = '{sid_hex}'"
+            );
+            assert_eq!(query_single_string(&db_a, &sql), "5");
+            assert_eq!(query_single_string(&db_b, &sql), "5");
+
+            // Flushing B after adoption also keeps `5`.
+            db_b.flush()?;
+            assert_eq!(query_single_string(&db_a, &sql), "5");
+            assert_eq!(query_single_string(&db_b, &sql), "5");
+
+            drop((group_a, group_b, db_a, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn follower_apply_allows_large_migration_savepoints_and_staged_bytes_at_levels_1_and_2() {
         let dir = temp_dir("mig_tx_limits_replicated_apply");
@@ -107118,7 +107851,7 @@ mod routed_replication_tests {
     /// `CREATE MATERIALIZED VIEW` reproduce exact legacy segment-ID order deterministically across
     /// all replicas.
     #[test]
-    fn cluster_write_order_disabled_across_apply_levels_1_2_and_3() -> Result<()> {
+    fn cluster_write_order_switches_at_apply_level_3() -> Result<()> {
         use crate::storage::fst_index::{
             override_max_tidx_file_bytes_for_test, tidx_path_for_segment,
         };
@@ -107379,25 +108112,30 @@ mod routed_replication_tests {
                 },
             )?;
 
+            let expected = if level >= crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER {
+                "new"
+            } else {
+                "old"
+            };
             assert_eq!(
                 query_single_string(&db_a, "SELECT output_text FROM t"),
-                "old",
-                "replica_a custom table at level {level} must match legacy segment-ID copy"
+                expected,
+                "replica_a custom table at level {level}"
             );
             assert_eq!(
                 query_single_string(&db_b, "SELECT output_text FROM t"),
-                "old",
-                "restarted replica_b custom table at level {level} must match legacy segment-ID copy"
+                expected,
+                "restarted replica_b custom table at level {level}"
             );
             assert_eq!(
                 query_single_string(&db_a, "SELECT output_text FROM mv_copy"),
-                "old",
-                "replica_a MV backfill at level {level} must match legacy segment-ID copy"
+                expected,
+                "replica_a MV backfill at level {level}"
             );
             assert_eq!(
                 query_single_string(&db_b, "SELECT output_text FROM mv_copy"),
-                "old",
-                "restarted replica_b MV backfill at level {level} must match legacy segment-ID copy"
+                expected,
+                "restarted replica_b MV backfill at level {level}"
             );
             assert_eq!(
                 query_single_string(
@@ -107407,8 +108145,8 @@ mod routed_replication_tests {
                         tid_a.to_hex()
                     )
                 ),
-                "old",
-                "replica_a direct SELECT at level {level} must match legacy segment-ID copy"
+                expected,
+                "replica_a direct SELECT at level {level}"
             );
             assert_eq!(
                 query_single_string(
@@ -107418,8 +108156,8 @@ mod routed_replication_tests {
                         tid_a.to_hex()
                     )
                 ),
-                "old",
-                "restarted replica_b direct SELECT at level {level} must match legacy segment-ID copy"
+                expected,
+                "restarted replica_b direct SELECT at level {level}"
             );
 
             drop(group_a);
