@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import http.server
 import ipaddress
@@ -29,6 +30,7 @@ import secrets
 import socketserver
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -139,15 +141,19 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def load_profiles(default_target: str) -> list[dict[str, Any]]:
-    p = profiles_path()
-    if p.exists():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, list) and data:
-                return data
-        except Exception:
-            pass
+_PROFILES_LOCK = threading.Lock()
+
+
+class ProfileStoreError(RuntimeError):
+    """Raised when an existing connections.json file cannot be read or parsed."""
+
+
+def profiles_revision(profiles: list[dict[str, Any]]) -> str:
+    canonical = json.dumps(profiles, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:32]
+
+
+def _default_profiles(default_target: str) -> list[dict[str, Any]]:
     return [
         {
             "id": "local-default",
@@ -159,6 +165,27 @@ def load_profiles(default_target: str) -> list[dict[str, Any]]:
             "color": "#38bdf8",
         }
     ]
+
+
+def load_profiles(default_target: str) -> list[dict[str, Any]]:
+    p = profiles_path()
+    if p.exists():
+        try:
+            raw = p.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ProfileStoreError(f"Unable to read Studio profiles file {p}: {exc}") from exc
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ProfileStoreError(f"Invalid JSON in Studio profiles file {p}: {exc}") from exc
+        if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+            raise ProfileStoreError(
+                f"Studio profiles file {p} must contain a JSON array of profile objects."
+            )
+        if not data:
+            return _default_profiles(default_target)
+        return data
+    return _default_profiles(default_target)
 
 
 def sanitize_profiles_for_client(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -189,13 +216,27 @@ def save_profiles(profiles: list[dict[str, Any]]) -> None:
     except OSError:
         pass
     ppath = profiles_path()
-    tmp = ppath.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".connections.", suffix=".tmp", dir=str(sdir))
+    tmp = Path(tmp_name)
     try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    tmp.replace(ppath)
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(profiles, indent=2))
+            fh.flush()
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, ppath)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def resolve_allowed_target(
@@ -209,7 +250,8 @@ def resolve_allowed_target(
     """
     target_base = validate_target_url(raw_target)
     want_key = canonical_target_key(target_base)
-    profiles = load_profiles(default_target)
+    with _PROFILES_LOCK:
+        profiles = load_profiles(default_target)
 
     matched_profile: dict[str, Any] | None = None
     allowed = want_key == canonical_target_key(default_target)
@@ -409,9 +451,19 @@ def make_handler(
             if path == "/studio-api/profiles":
                 if not self._require_auth():
                     return
+                try:
+                    with _PROFILES_LOCK:
+                        loaded = load_profiles(default_target)
+                        rev = profiles_revision(loaded)
+                except ProfileStoreError as exc:
+                    self._send_json(500, {"error": str(exc)})
+                    return
                 self._send_json(
                     200,
-                    {"profiles": sanitize_profiles_for_client(load_profiles(default_target))},
+                    {
+                        "profiles": sanitize_profiles_for_client(loaded),
+                        "revision": rev,
+                    },
                 )
                 return
 
@@ -430,58 +482,84 @@ def make_handler(
                     return
                 try:
                     payload = json.loads(self._read_body().decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError("request body must be a JSON object")
                     profiles = payload.get("profiles")
-                    if not isinstance(profiles, list):
-                        raise ValueError("profiles must be a list")
-                    existing_by_id = {
-                        str(ep.get("id") or ""): ep
-                        for ep in load_profiles(default_target)
-                        if isinstance(ep, dict)
-                    }
-                    cleaned = []
-                    for p in profiles:
-                        if not isinstance(p, dict):
-                            continue
-                        url = validate_target_url(str(p.get("url", "")))
-                        pid = str(p.get("id") or f"srv-{len(cleaned)+1}")
-                        auth_type = str(p.get("authType") or "none")
-                        if auth_type == "none" or p.get("clearToken"):
-                            token = ""
-                        elif "token" in p and str(p.get("token") or "") != "":
-                            token = str(p.get("token"))
-                        else:
-                            # Preserve saved token ONLY when the canonical target URL is unchanged;
-                            # rebinding a profile ID to a different host/port/base path clears it.
-                            prev = existing_by_id.get(pid)
-                            prev_same_target = False
-                            if prev:
-                                try:
-                                    prev_same_target = canonical_target_key(
-                                        str(prev.get("url") or "")
-                                    ) == canonical_target_key(url)
-                                except ValueError:
-                                    prev_same_target = False
-                            token = str(prev.get("token") or "") if (prev and prev_same_target) else ""
-                        cleaned.append(
-                            {
-                                "id": pid,
-                                "name": str(p.get("name") or url)[:80],
-                                "url": url,
-                                "database": str(p.get("database") or "default")[:80],
-                                "authType": auth_type,
-                                "token": token,
-                                "color": str(p.get("color") or "#38bdf8")[:20],
-                            }
-                        )
-                    save_profiles(cleaned)
+                    if not isinstance(profiles, list) or not profiles:
+                        raise ValueError("profiles must be a non-empty list")
+                    expected_rev = payload.get("expectedRevision")
+                    with _PROFILES_LOCK:
+                        existing_profiles = load_profiles(default_target)
+                        current_rev = profiles_revision(existing_profiles)
+                        if expected_rev is not None and str(expected_rev) != current_rev:
+                            self._send_json(
+                                409,
+                                {
+                                    "error": (
+                                        "Saved connections changed in another tab or session. "
+                                        "Reloaded the latest profile list; please retry your change."
+                                    ),
+                                    "code": "revision_conflict",
+                                    "revision": current_rev,
+                                    "profiles": sanitize_profiles_for_client(existing_profiles),
+                                },
+                            )
+                            return
+                        existing_by_id = {
+                            str(ep.get("id") or ""): ep
+                            for ep in existing_profiles
+                            if isinstance(ep, dict)
+                        }
+                        cleaned = []
+                        for p in profiles:
+                            if not isinstance(p, dict):
+                                continue
+                            url = validate_target_url(str(p.get("url", "")))
+                            pid = str(p.get("id") or f"srv-{len(cleaned)+1}")
+                            auth_type = str(p.get("authType") or "none")
+                            if auth_type == "none" or p.get("clearToken"):
+                                token = ""
+                            elif "token" in p and str(p.get("token") or "") != "":
+                                token = str(p.get("token"))
+                            else:
+                                # Preserve saved token ONLY when the canonical target URL is unchanged;
+                                # rebinding a profile ID to a different host/port/base path clears it.
+                                prev = existing_by_id.get(pid)
+                                prev_same_target = False
+                                if prev:
+                                    try:
+                                        prev_same_target = canonical_target_key(
+                                            str(prev.get("url") or "")
+                                        ) == canonical_target_key(url)
+                                    except ValueError:
+                                        prev_same_target = False
+                                token = str(prev.get("token") or "") if (prev and prev_same_target) else ""
+                            cleaned.append(
+                                {
+                                    "id": pid,
+                                    "name": str(p.get("name") or url)[:80],
+                                    "url": url,
+                                    "database": str(p.get("database") or "default")[:80],
+                                    "authType": auth_type,
+                                    "token": token,
+                                    "color": str(p.get("color") or "#38bdf8")[:20],
+                                }
+                            )
+                        if not cleaned:
+                            raise ValueError("profiles must contain at least one valid profile object")
+                        save_profiles(cleaned)
+                        new_rev = profiles_revision(cleaned)
                     self._send_json(
                         200,
                         {
                             "ok": True,
                             "count": len(cleaned),
+                            "revision": new_rev,
                             "profiles": sanitize_profiles_for_client(cleaned),
                         },
                     )
+                except ProfileStoreError as exc:
+                    self._send_json(500, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -494,6 +572,9 @@ def make_handler(
                     raw_target = str(payload.get("url") or default_target)
                     profile_id = str(payload.get("profileId") or "") or None
                     resolved = resolve_allowed_target(raw_target, default_target, profile_id)
+                except ProfileStoreError as exc:
+                    self._send_json(500, {"error": str(exc)})
+                    return
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
@@ -572,6 +653,10 @@ def make_handler(
             profile_id = self.headers.get("X-TrajectDB-Profile-Id") or None
             try:
                 resolved = resolve_allowed_target(raw_target, default_target, profile_id)
+            except ProfileStoreError as exc:
+                self.close_connection = True
+                self._send_json(500, {"error": str(exc)}, extra_headers={"Connection": "close"})
+                return
             except ValueError as exc:
                 self.close_connection = True
                 self._send_json(400, {"error": str(exc)}, extra_headers={"Connection": "close"})
