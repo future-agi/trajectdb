@@ -35603,8 +35603,8 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
 
     // Detect before mutating `stmt` whether rewriting GROUP BY / HAVING / ORDER BY / LIMIT BY
     // introduces a derived column whose name clashes with `shadow_aliases`. When it does (outside
-    // legacy level 1/2, window queries, wildcards, and lookups directly on a shadowed alias),
-    // keep merging by renaming shadowed outer projections to internal positional aliases
+    // legacy level 1/2, window queries, WITH ROLLUP, wildcards, and lookups directly on a shadowed
+    // alias), keep merging by renaming shadowed outer projections to internal positional aliases
     // (`__out_<pos>`) and restoring visible names in `execute_select_with_ctes_depth`.
     let has_star = stmt.projections.iter().any(|p| match p {
         SelectItem::Wildcard => true,
@@ -35613,6 +35613,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
     let rename_clash = if exact_active
         && !shadow_aliases.is_empty()
         && !stmt_has_window(stmt)
+        && !stmt.with_rollup
         && !has_star
     {
         let has_alias_lookup = stmt.group_by.iter().any(|g| {
@@ -35640,6 +35641,8 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         if has_alias_lookup {
             false
         } else {
+            let has_group_by = !stmt.group_by.is_empty() || !stmt.group_by_exprs.is_empty();
+            let pre_keep = DerivedAliasMap::Keep(&pre_outer_select_aliases);
             let gb_clash = if !stmt.group_by_exprs.is_empty() {
                 stmt.group_by_exprs.iter().any(|ge| {
                     derived_clause_expr_clashes_shadow(
@@ -35661,12 +35664,58 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
                     }
                 })
             };
+            // In a statement with GROUP BY, a nested column in HAVING or ORDER BY is a clash
+            // only when it is itself a GROUP BY key; otherwise it has no independent value in
+            // the group and v1.13.2 resolves it to the projected output (keeping columnar scans).
+            let having_order_shadow_owned: HashSet<String>;
+            let having_order_shadow: &HashSet<String> = if has_group_by {
+                let mut gb_key_cols: HashSet<String> = HashSet::new();
+                if !stmt.group_by_exprs.is_empty() {
+                    for ge in &stmt.group_by_exprs {
+                        if matches!(
+                            ge,
+                            Expr::Column(c)
+                                if !c.contains('.')
+                                    && pre_outer_select_aliases.contains(&c.to_ascii_lowercase())
+                        ) {
+                            continue;
+                        }
+                        let rw = substitute_expr_columns(ge, &dsubst, Some(&pre_keep));
+                        if let Expr::Column(rc) = rw
+                            && !rc.contains('.')
+                        {
+                            gb_key_cols.insert(rc.to_ascii_lowercase());
+                        }
+                    }
+                } else {
+                    for g in &stmt.group_by {
+                        let low = g.to_ascii_lowercase();
+                        if !g.contains('.') && pre_outer_select_aliases.contains(&low) {
+                            continue;
+                        }
+                        if let Some(Expr::Column(rc)) = dsubst.get(&low) {
+                            if !rc.contains('.') {
+                                gb_key_cols.insert(rc.to_ascii_lowercase());
+                            }
+                        } else if !g.contains('.') {
+                            gb_key_cols.insert(low);
+                        }
+                    }
+                }
+                having_order_shadow_owned = shadow_aliases
+                    .intersection(&gb_key_cols)
+                    .cloned()
+                    .collect();
+                &having_order_shadow_owned
+            } else {
+                &shadow_aliases
+            };
             let having_clash = stmt.having.as_ref().is_some_and(|h| {
                 derived_clause_expr_clashes_shadow(
                     h,
                     &dsubst,
                     &pre_outer_select_aliases,
-                    &shadow_aliases,
+                    having_order_shadow,
                 )
             });
             let order_clash = stmt.order_by.iter().any(|ob| {
@@ -35675,14 +35724,14 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
                         oe,
                         &dsubst,
                         &pre_outer_select_aliases,
-                        &shadow_aliases,
+                        having_order_shadow,
                     )
                 } else if !ob.column.is_empty() {
                     derived_clause_expr_clashes_shadow(
                         &Expr::Column(ob.column.clone()),
                         &dsubst,
                         &pre_outer_select_aliases,
-                        &shadow_aliases,
+                        having_order_shadow,
                     )
                 } else {
                     false
@@ -35690,7 +35739,6 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
             });
             let lb_clash = stmt.limit_by.as_ref().is_some_and(|(_, lb_exprs)| {
                 let lb_subst = dsubst.with_limit_by();
-                let pre_keep = DerivedAliasMap::Keep(&pre_outer_select_aliases);
                 lb_exprs.iter().any(|lbe| {
                     if matches!(lbe, Expr::Column(c) if !c.contains('.') && pre_outer_select_aliases.contains(&c.to_ascii_lowercase())) {
                         return false;
@@ -35854,18 +35902,19 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
     for ob in &mut stmt.order_by {
         if let Some(ref mut oe) = ob.expr {
-            let was_renamed_alias = rename_clash
-                && matches!(
-                    oe,
-                    Expr::Column(c)
-                        if !c.contains('.')
-                            && alias_to_expr
-                                .get(&c.to_ascii_lowercase())
-                                .is_some_and(Option::is_some)
-                );
+            let renamed_internal = if rename_clash {
+                match oe {
+                    Expr::Column(c) if !c.contains('.') => {
+                        alias_to_internal.get(&c.to_ascii_lowercase()).cloned()
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             *oe = substitute_expr_columns(oe, &dsubst, alias_mode_expr);
-            if was_renamed_alias {
-                ob.column.clear();
+            if let Some(internal) = renamed_internal {
+                ob.column = internal;
             } else if let Expr::Column(ref c) = *oe {
                 ob.column = c.clone();
             } else if !legacy_ordinals && !matches!(oe, Expr::Ordinal(_)) {
@@ -35879,9 +35928,11 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         } else if !ob.column.is_empty() {
             let low = ob.column.to_ascii_lowercase();
             if !ob.column.contains('.') && outer_select_aliases.contains(&low) {
-                if let Some(Some(repl)) = alias_to_expr.get(&low) {
-                    ob.column.clear();
-                    ob.expr = Some(repl.clone());
+                if let Some(internal) = alias_to_internal.get(&low) {
+                    ob.column = internal.clone();
+                    if let Some(Some(repl)) = alias_to_expr.get(&low) {
+                        ob.expr = Some(repl.clone());
+                    }
                 }
             } else if let Some(repl) = dsubst.get(&low) {
                 if let Expr::Column(rc) = repl {
@@ -55242,19 +55293,103 @@ fn finish_select_with_scratch(
             } else {
                 qctx.map(QueryScratch::new)
             };
+            let exact_limit_by_qual =
+                !crate::cluster::apply_level::legacy_derived_json_no_merge_active();
+            let limit_by_has_wildcard = stmt.projections.iter().any(|p| match p {
+                SelectItem::Wildcard => true,
+                SelectItem::Expr { expr, .. } => is_wildcard_expr(expr),
+            });
             let mut kept = Vec::with_capacity(result_rows.len().min(4096));
             for (vals, pa, sa) in result_rows {
                 let key: Vec<TypedGroupKey> = by_exprs
                     .iter()
                     .map(|e| {
-                        let ob = OrderByItem {
-                            column: default_expr_name(e),
-                            desc: false,
-                            expr: Some(e.clone()),
-                            nulls_first: None,
+                        let val = if exact_limit_by_qual
+                            && let Expr::Column(col) = e
+                            && col.contains('.')
+                        {
+                            let matches_select_item = stmt.projections.iter().any(|p| {
+                                matches!(p, SelectItem::Expr { expr, .. } if expr == e)
+                            });
+                            if matches_select_item {
+                                let ob = OrderByItem {
+                                    column: if limit_by_has_wildcard {
+                                        default_expr_name(e)
+                                    } else {
+                                        String::new()
+                                    },
+                                    desc: false,
+                                    expr: Some(e.clone()),
+                                    nulls_first: None,
+                                };
+                                eval_order_key(
+                                    &ob,
+                                    None,
+                                    &vals,
+                                    &pa,
+                                    &sa,
+                                    &columns,
+                                    &stmt.projections,
+                                    ctx,
+                                )
+                            } else {
+                                let short = col.rsplit('.').next().unwrap_or(col);
+                                let head_is_col = col.split_once('.').is_some_and(|(h, _)| {
+                                    sa.contains_key(h) || is_derived_attr_map_name(h)
+                                });
+                                if let Some(v) = sa.get(col) {
+                                    v.clone()
+                                } else if let Some((_, v)) =
+                                    sa.iter().find(|(k, _)| k.eq_ignore_ascii_case(col))
+                                {
+                                    v.clone()
+                                } else if let Some(v) = resolve_dot_path_in_row(&sa, col) {
+                                    v
+                                } else if !head_is_col
+                                    && let Some(v) = sa.get(short)
+                                {
+                                    v.clone()
+                                } else {
+                                    let ob = OrderByItem {
+                                        column: if head_is_col {
+                                            String::new()
+                                        } else {
+                                            short.to_string()
+                                        },
+                                        desc: false,
+                                        expr: Some(e.clone()),
+                                        nulls_first: None,
+                                    };
+                                    eval_order_key(
+                                        &ob,
+                                        None,
+                                        &vals,
+                                        &pa,
+                                        &sa,
+                                        &columns,
+                                        &stmt.projections,
+                                        ctx,
+                                    )
+                                }
+                            }
+                        } else {
+                            let ob = OrderByItem {
+                                column: default_expr_name(e),
+                                desc: false,
+                                expr: Some(e.clone()),
+                                nulls_first: None,
+                            };
+                            eval_order_key(
+                                &ob,
+                                None,
+                                &vals,
+                                &pa,
+                                &sa,
+                                &columns,
+                                &stmt.projections,
+                                ctx,
+                            )
                         };
-                        let val =
-                            eval_order_key(&ob, None, &vals, &pa, &sa, &columns, &stmt.projections, ctx);
                         to_group_key(&val)
                     })
                     .collect();
@@ -123347,10 +123482,11 @@ fn rowmap_get_order_key<'a>(row: &'a RowMap, col: &str) -> &'a JsonValue {
 /// those cases only the projection-aware final ordering can discard rows.
 fn span_order_uses_raw_columns(stmt: &SelectStmt) -> bool {
     stmt.order_by.iter().all(|ob| {
-        if ob
-            .expr
-            .as_ref()
-            .is_some_and(|e| !matches!(e, Expr::Column(_)))
+        if ob.column.is_empty()
+            || ob
+                .expr
+                .as_ref()
+                .is_some_and(|e| !matches!(e, Expr::Column(_)))
         {
             return false;
         }
@@ -153014,6 +153150,85 @@ mod tests {
             ],
             "REFRESH MATERIALIZED VIEW at level 3 must produce 2 rows"
         );
+
+        // Verify non-renaming exceptions and non-key ORDER BY beside GROUP BY keep visible aliases.
+        for (label, sql, expected_alias) in [
+            (
+                "GROUP BY alias with non-key ORDER BY nested col",
+                "SELECT toStartOfHour(s.start_ns) AS start_ns, count() FROM (SELECT start_ns FROM spans) AS s GROUP BY start_ns ORDER BY s.start_ns",
+                "start_ns",
+            ),
+            (
+                "WITH ROLLUP exception",
+                "SELECT lower(s.name) AS name, count() FROM (SELECT name FROM spans) AS s GROUP BY lower(s.name) WITH ROLLUP HAVING name = 'a'",
+                "name",
+            ),
+            (
+                "window function exception",
+                "SELECT upper(s.name) AS name, count() FROM (SELECT name FROM spans) AS s GROUP BY s.name ORDER BY row_number() OVER (ORDER BY count())",
+                "name",
+            ),
+            (
+                "lookup on shadowed alias exception",
+                "SELECT s.doc AS x, s.k FROM (SELECT k, x, doc FROM t_json) AS s ORDER BY x->'v', s.x",
+                "x",
+            ),
+        ] {
+            let mut sel = parse_select(sql);
+            assert!(try_merge_derived_from_subquery(&mut sel), "{label} must merge");
+            match &sel.projections[0] {
+                SelectItem::Expr { alias: Some(al), .. } => {
+                    assert_eq!(
+                        al, expected_alias,
+                        "{label} must skip internal renaming and keep alias {expected_alias}"
+                    );
+                }
+                other => panic!("{label}: unexpected projection 0 {other:?}"),
+            }
+        }
+
+        // Verify span_order_uses_raw_columns returns false for empty ob.column and internal aliases.
+        let mut sel_ord_lim = parse_select(
+            "SELECT s.start_ns AS ts, upper(s.name) AS name FROM (SELECT name, start_ns FROM spans) AS s ORDER BY ts DESC, s.name LIMIT 10",
+        );
+        assert!(try_merge_derived_from_subquery(&mut sel_ord_lim));
+        assert!(
+            !span_order_uses_raw_columns(&sel_ord_lim),
+            "ORDER BY renamed alias ts must not take raw-column early top-k"
+        );
+        let mut sel_empty_ob = parse_select("SELECT name FROM spans ORDER BY name LIMIT 5");
+        sel_empty_ob.order_by[0].column.clear();
+        assert!(
+            !span_order_uses_raw_columns(&sel_empty_ob),
+            "empty ob.column must never count as a raw span column"
+        );
+
+        // Verify LIMIT BY over nested LEFT JOIN respects apply level (levels 1/2 keep v1.13.2,
+        // level 3 returns 2 rows).
+        db.query("CREATE TABLE lj_orders (id Int64, customer_id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO lj_orders VALUES (101, 1), (102, 1), (103, 2)")
+            .unwrap();
+        db.query("CREATE TABLE lj_customers (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO lj_customers VALUES (1, 'same'), (2, 'same')")
+            .unwrap();
+        let q_lj = "SELECT s.oid, s.label AS id FROM (SELECT o.id AS oid, c.id, c.label FROM lj_orders AS o LEFT JOIN lj_customers AS c ON o.customer_id = c.id) AS s LIMIT 1 BY s.id";
+        assert_eq!(db.query(q_lj).unwrap().rows.len(), 2, "direct nested LEFT JOIN LIMIT BY");
+        for level in [1u32, 2u32] {
+            let legacy_cnt = {
+                let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                db.query(q_lj).unwrap().rows.len()
+            };
+            assert_eq!(legacy_cnt, 1, "level {level} must preserve v1.13.2 LIMIT BY behavior");
+        }
+        let l3_cnt = {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+            db.query(q_lj).unwrap().rows.len()
+        };
+        assert_eq!(l3_cnt, 2, "level 3 replicated apply must return 2 rows");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
