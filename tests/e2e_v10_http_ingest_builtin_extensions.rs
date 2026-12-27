@@ -2802,3 +2802,356 @@ fn test_select_added_column_default_case_7_plan_hints() {
         );
     }
 }
+
+
+#[test]
+fn test_select_added_column_default_case_13_fast_joins_renamed_and_cleared() {
+    use trajectdb::{EvalScore, ScoreSource, SpanId, TraceId};
+
+    // 1. Renamed column (`billed_cost` -> `cost`): spans with `billed_cost = 25` and `cost_usd = 0`
+    //    must match `s.cost > 10` in both `spans INNER JOIN scores` (without `s.output_text != ''`)
+    //    and `spans INNER JOIN spans` self-joins, and project `25` from `s.cost`, before & after FLUSH.
+    for flush_before_rename in [false, true] {
+        let tdb = open_no_cache_db("case13_renamed_joins", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+        });
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN billed_cost Float64")
+            .unwrap();
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'prod'")
+            .unwrap();
+
+        let tid = TraceId([0xD3; 16]);
+        let parent_hi = SpanId(1u64.to_be_bytes());
+        let parent_lo = SpanId(3u64.to_be_bytes());
+
+        let mut sp_parent_hi = make_default_filter_span(
+            tid,
+            1,
+            None,
+            "parent_hi",
+            "gpt-4o",
+            START_LLM_NS,
+            "parent hi",
+            &[("billed_cost", JsonValue::Float(25.0))],
+        );
+        sp_parent_hi.cost_usd = 0.0;
+
+        let mut sp_child_hi = make_default_filter_span(
+            tid,
+            2,
+            Some(parent_hi),
+            "child_hi",
+            "gpt-4o",
+            START_RERANK_NS,
+            "child hi",
+            &[("billed_cost", JsonValue::Float(25.0))],
+        );
+        sp_child_hi.cost_usd = 0.0;
+
+        let mut sp_parent_lo = make_default_filter_span(
+            tid,
+            3,
+            None,
+            "parent_lo",
+            "gpt-4o",
+            START_GEN_NS,
+            "parent lo",
+            &[
+                ("billed_cost", JsonValue::Float(1.0)),
+                ("environment", JsonValue::String("staging".into())),
+            ],
+        );
+        sp_parent_lo.cost_usd = 99.0;
+
+        let mut sp_child_lo = make_default_filter_span(
+            tid,
+            4,
+            Some(parent_lo),
+            "child_lo",
+            "gpt-4o",
+            START_GEN_NS + 1_000,
+            "child lo",
+            &[
+                ("billed_cost", JsonValue::Float(1.0)),
+                ("environment", JsonValue::String("staging".into())),
+            ],
+        );
+        sp_child_lo.cost_usd = 99.0;
+
+        tdb.db
+            .ingest_spans(vec![sp_parent_hi, sp_child_hi, sp_parent_lo, sp_child_lo])
+            .unwrap();
+        tdb.db
+            .put_score(EvalScore {
+                score_id: "sc-c13-hi".into(),
+                trace_id: tid,
+                span_id: Some(parent_hi),
+                name: "quality".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: START_LLM_NS + 500,
+                version_ns: START_LLM_NS + 500,
+            })
+            .unwrap();
+        tdb.db
+            .put_score(EvalScore {
+                score_id: "sc-c13-lo".into(),
+                trace_id: tid,
+                span_id: Some(parent_lo),
+                name: "quality".into(),
+                value_num: Some(0.2),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: START_GEN_NS + 500,
+                version_ns: START_GEN_NS + 500,
+            })
+            .unwrap();
+
+        if flush_before_rename {
+            flush_to_segments(&tdb, "case13_renamed_pre");
+        }
+        tdb.db
+            .query("ALTER TABLE spans RENAME COLUMN billed_cost TO cost")
+            .unwrap();
+
+        for flushed in [false, true] {
+            if flushed && !flush_before_rename {
+                flush_to_segments(&tdb, "case13_renamed_post");
+            }
+            if !flushed && flush_before_rename {
+                continue;
+            }
+            let ctx_tag = format!("renamed(pre={flush_before_rename}, flushed={flushed})");
+
+            // Scores join WITHOUT `AND s.output_text != ''`
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost > 10",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: scores join count"
+            );
+
+            // Projection of `s.name, s.cost`
+            let proj = tdb
+                .db
+                .query(
+                    "SELECT s.name, s.cost FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost > 10",
+                )
+                .unwrap();
+            assert_eq!(proj.rows.len(), 1, "{ctx_tag}: scores join projection len");
+            assert_eq!(proj.rows[0][0].as_str(), Some("parent_hi"), "{ctx_tag}: name");
+            assert_eq!(proj.rows[0][1].as_f64(), Some(25.0), "{ctx_tag}: cost");
+
+            // Wildcard (`SELECT *` and `SELECT s.*`) and `ON` / `GROUP BY` / `ORDER BY`
+            let star = tdb
+                .db
+                .query(
+                    "SELECT * FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost > 10",
+                )
+                .unwrap();
+            assert_eq!(star.rows.len(), 1, "{ctx_tag}: SELECT * len");
+            let s_star = tdb
+                .db
+                .query(
+                    "SELECT s.* FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost > 10",
+                )
+                .unwrap();
+            assert_eq!(s_star.rows.len(), 1, "{ctx_tag}: SELECT s.* len");
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id AND s.cost > 10",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: ON s.cost > 10"
+            );
+            let gb_ob = tdb
+                .db
+                .query(
+                    "SELECT s.cost, count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id GROUP BY s.cost ORDER BY s.cost DESC",
+                )
+                .unwrap();
+            assert_eq!(
+                gb_ob
+                    .rows
+                    .iter()
+                    .map(|r| (r[0].as_f64(), r[1].as_i64()))
+                    .collect::<Vec<_>>(),
+                vec![(Some(25.0), Some(1)), (Some(1.0), Some(1))],
+                "{ctx_tag}: GROUP BY / ORDER BY s.cost"
+            );
+
+            // Spans self-join (`c.parent_span_id = p.span_id`) with `c.cost > 10` and `p.cost > 10`
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.cost > 10",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: self-join c.cost > 10"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE p.cost > 10",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: self-join p.cost > 10"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.cost > 10 AND p.cost > 10",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: self-join c.cost > 10 AND p.cost > 10"
+            );
+
+            // Unrelated defaulted column (`environment`) with no mention of renamed `cost`
+            // keeps both fast joins working.
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count(*) FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.environment = 'prod'",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: non-renamed column keeps scores fast join"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.environment = 'prod'",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: non-renamed column keeps self fast join"
+            );
+        }
+    }
+
+    // 2. Cleared column (`cost Float64 DEFAULT 0`, `cost_usd = 50`, `s.cost < 1` -> 1)
+    for flush_before_clear in [false, true] {
+        let tdb = open_no_cache_db("case13_cleared_joins", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+        });
+        let tid = TraceId([0xD4; 16]);
+        let parent_sid = SpanId(11u64.to_be_bytes());
+        let mut sp_parent = make_default_filter_span(
+            tid,
+            11,
+            None,
+            "p_cleared",
+            "gpt-4o",
+            START_LLM_NS,
+            "parent",
+            &[],
+        );
+        sp_parent.cost_usd = 50.0;
+        let mut sp_child = make_default_filter_span(
+            tid,
+            12,
+            Some(parent_sid),
+            "c_cleared",
+            "gpt-4o",
+            START_RERANK_NS,
+            "child",
+            &[],
+        );
+        sp_child.cost_usd = 50.0;
+        tdb.db.ingest_spans(vec![sp_parent, sp_child]).unwrap();
+        tdb.db
+            .put_score(EvalScore {
+                score_id: "sc-c13-clr".into(),
+                trace_id: tid,
+                span_id: Some(parent_sid),
+                name: "quality".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: START_LLM_NS + 500,
+                version_ns: START_LLM_NS + 500,
+            })
+            .unwrap();
+        if flush_before_clear {
+            flush_to_segments(&tdb, "case13_cleared_pre");
+        }
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN cost Float64 DEFAULT 0")
+            .unwrap();
+        tdb.db.query("ALTER TABLE spans CLEAR COLUMN cost").unwrap();
+
+        for flushed in [false, true] {
+            if flushed && !flush_before_clear {
+                flush_to_segments(&tdb, "case13_cleared_post");
+            }
+            if !flushed && flush_before_clear {
+                continue;
+            }
+            let ctx_tag = format!("cleared(pre={flush_before_clear}, flushed={flushed})");
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost < 1",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: cleared scores join count"
+            );
+            let proj = tdb
+                .db
+                .query(
+                    "SELECT s.name, s.cost FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost < 1",
+                )
+                .unwrap();
+            assert_eq!(proj.rows.len(), 1, "{ctx_tag}: cleared projection len");
+            assert_eq!(proj.rows[0][0].as_str(), Some("p_cleared"), "{ctx_tag}: name");
+            assert_eq!(proj.rows[0][1].as_f64(), Some(0.0), "{ctx_tag}: cost");
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.cost < 1",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: cleared self-join c.cost < 1"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE p.cost < 1",
+                )
+                .unwrap(),
+                1,
+                "{ctx_tag}: cleared self-join p.cost < 1"
+            );
+        }
+    }
+}

@@ -29853,6 +29853,213 @@ fn is_log_entry_hint_blocker_ext(ext: &BuiltinColumnExtension) -> bool {
             .is_some_and(crate::storage::custom_tables::is_volatile_default_expr)
 }
 
+/// Return `true` when `stmt` must skip `try_fast_span_self_join_agg` and
+/// `try_scan_spans_left_for_join` because it references a renamed or cleared `spans` added column
+/// (in `SELECT`, a `spans` wildcard, `WHERE`, `ON`/`USING`, `GROUP BY`, `HAVING`, `ORDER BY`, or
+/// `LIMIT BY`).
+///
+/// Uses the same level-3 / covered-step / log-entry gate as [`reduced_where_for_plan_hints`]:
+/// active at `LEVEL_SPAN_SELECT_ADDED_COLUMNS` when `!alter_step_covered`, and unchanged inside a
+/// replicated log entry for any column cleared at level 1 (or carrying a volatile `DEFAULT`).
+/// Statements that only name added columns that are neither renamed nor cleared keep both fast
+/// joins.
+fn fast_span_join_blocked_by_renamed_or_cleared_ext(
+    stmt: &SelectStmt,
+    exts: &[BuiltinColumnExtension],
+    alter_step_covered: bool,
+) -> bool {
+    if exts.is_empty() {
+        return false;
+    }
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_SPAN_SELECT_ADDED_COLUMNS,
+    ) || alter_step_covered
+    {
+        return false;
+    }
+
+    let in_log_entry = crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        || crate::cluster::apply_level::forwarded_apply_level().is_some();
+
+    let mut has_renamed_or_cleared = false;
+    let mut has_log_entry_blocker = false;
+    for ext in exts {
+        if is_renamed_or_cleared_span_ext(ext) {
+            has_renamed_or_cleared = true;
+        }
+        if in_log_entry && is_log_entry_hint_blocker_ext(ext) {
+            has_log_entry_blocker = true;
+        }
+    }
+    if !has_renamed_or_cleared {
+        return false;
+    }
+
+    let mut spans_qualifiers: HashSet<String> = HashSet::new();
+    spans_qualifiers.insert("spans".to_string());
+    if let Some(ref alias) = stmt.from_alias {
+        spans_qualifiers.insert(alias.to_ascii_lowercase());
+    }
+    if let Some(ref raw) = stmt.from_raw_name {
+        spans_qualifiers.insert(implicit_alias(raw).to_ascii_lowercase());
+    }
+    for j in &stmt.joins {
+        if matches!(j.table, TableRef::Spans) {
+            if let Some(ref alias) = j.alias {
+                spans_qualifiers.insert(alias.to_ascii_lowercase());
+            }
+            if let Some(ref raw) = j.table_raw_name {
+                spans_qualifiers.insert(implicit_alias(raw).to_ascii_lowercase());
+            }
+        }
+    }
+    let is_spans_star = |target: &str| -> bool {
+        target == "*"
+            || target
+                .strip_suffix(".*")
+                .is_some_and(|pfx| spans_qualifiers.contains(&pfx.to_ascii_lowercase()))
+    };
+
+    let mentions_target = std::cell::Cell::new(false);
+    let mentions_blocker = std::cell::Cell::new(false);
+    let check_raw = |raw: &str| -> bool {
+        let Some(bare) = span_hint_col_bare(raw) else {
+            return false;
+        };
+        if has_log_entry_blocker
+            && exts.iter().any(|ext| {
+                is_log_entry_hint_blocker_ext(ext) && bare.eq_ignore_ascii_case(&ext.name)
+            })
+        {
+            mentions_blocker.set(true);
+            return true;
+        }
+        if exts.iter().any(|ext| {
+            is_renamed_or_cleared_span_ext(ext) && bare.eq_ignore_ascii_case(&ext.name)
+        }) {
+            mentions_target.set(true);
+        }
+        false
+    };
+    let check_expr = |expr: &Expr| -> bool {
+        expr_any_col(
+            expr,
+            &mut |col| check_raw(col),
+            &mut |json_col| check_raw(json_col),
+        )
+    };
+    let mark_star = |excluded: &[&str]| -> bool {
+        for ext in exts {
+            if excluded.iter().any(|ex| ex.eq_ignore_ascii_case(&ext.name)) {
+                continue;
+            }
+            if has_log_entry_blocker && is_log_entry_hint_blocker_ext(ext) {
+                mentions_blocker.set(true);
+                return true;
+            }
+            if is_renamed_or_cleared_span_ext(ext) {
+                mentions_target.set(true);
+            }
+        }
+        false
+    };
+
+    for item in &stmt.projections {
+        match item {
+            SelectItem::Wildcard => {
+                if mark_star(&[]) {
+                    return false;
+                }
+            }
+            SelectItem::Expr {
+                expr: Expr::Column(c),
+                ..
+            } if is_spans_star(c) => {
+                if mark_star(&[]) {
+                    return false;
+                }
+            }
+            SelectItem::Expr {
+                expr: Expr::Function { name, args },
+                ..
+            } if name == "__WILDCARD_EXCEPT__" => {
+                let spans_target = matches!(
+                    args.first(),
+                    Some(Expr::Column(c)) if is_spans_star(c)
+                );
+                if spans_target {
+                    let excluded: Vec<&str> = args[1..]
+                        .iter()
+                        .filter_map(|a| match a {
+                            Expr::Literal(Literal::Str(s)) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    if mark_star(&excluded) {
+                        return false;
+                    }
+                }
+            }
+            SelectItem::Expr { expr, .. } => {
+                if check_expr(expr) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(ref w) = stmt.where_clause
+        && check_expr(w)
+    {
+        return false;
+    }
+    for j in &stmt.joins {
+        if let Some(ref on) = j.on
+            && check_expr(on)
+        {
+            return false;
+        }
+        for u in &j.using_cols {
+            if check_raw(u) {
+                return false;
+            }
+        }
+    }
+    for g in &stmt.group_by {
+        if check_raw(g) {
+            return false;
+        }
+    }
+    for ge in &stmt.group_by_exprs {
+        if check_expr(ge) {
+            return false;
+        }
+    }
+    if let Some(ref h) = stmt.having
+        && check_expr(h)
+    {
+        return false;
+    }
+    for ob in &stmt.order_by {
+        if check_raw(&ob.column) {
+            return false;
+        }
+        if let Some(ref e) = ob.expr
+            && check_expr(e)
+        {
+            return false;
+        }
+    }
+    if let Some((_, ref by_exprs)) = stmt.limit_by {
+        for e in by_exprs {
+            if check_expr(e) {
+                return false;
+            }
+        }
+    }
+
+    !mentions_blocker.get() && mentions_target.get()
+}
+
 /// Compute the reduced `WHERE` expression used to recompute `spans` [`PushdownHints`]
 /// (`LEVEL_SPAN_SELECT_ADDED_COLUMNS`).
 ///
@@ -49347,6 +49554,11 @@ fn execute_select_leaf_inner(
             && !stmt.distinct
             && !stmt_has_window(&stmt)
             && rls_policies.is_empty()
+            && !fast_span_join_blocked_by_renamed_or_cleared_ext(
+                &stmt,
+                &span_extensions,
+                ctx.span_alter_step_covered,
+            )
             && let Some(res) = try_fast_span_self_join_agg(
                 &stmt,
                 &matching_segs,
@@ -49372,6 +49584,11 @@ fn execute_select_leaf_inner(
                 .iter()
                 .all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Left))
             && !bm25_from_corpus
+            && !fast_span_join_blocked_by_renamed_or_cleared_ext(
+                &stmt,
+                &span_extensions,
+                ctx.span_alter_step_covered,
+            )
             && let Some(rows) = try_scan_spans_left_for_join(
                 &stmt,
                 &matching_segs,
@@ -147492,6 +147709,299 @@ mod tests {
                     .unwrap(),
                 1,
                 "direct query with volatile rid + defaulted project_id must reduce hints"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn added_column_fast_joins_in_log_entry_follow_apply_level_and_guards() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+        use crate::model::eval::{EvalScore, ScoreSource};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+        use std::collections::BTreeMap;
+
+        let setup_renamed_store = |label: &str, with_version_span: bool, flush: bool| {
+            let dir = test_temp_dir(label);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE TABLE join_out (id Int64, cnt Int64)").unwrap();
+            db.query("INSERT INTO join_out VALUES (1, -1), (2, -1)").unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN billed_cost Float64")
+                .unwrap();
+
+            let tid = TraceId([0x71; 16]);
+            let parent_sid = SpanId(1u64.to_be_bytes());
+            let child_sid = SpanId(2u64.to_be_bytes());
+            let mut p_attrs = BTreeMap::new();
+            p_attrs.insert("billed_cost".into(), JsonValue::Float(25.0));
+            let mut c_attrs = BTreeMap::new();
+            c_attrs.insert("billed_cost".into(), JsonValue::Float(25.0));
+            let mut spans = vec![
+                Span {
+                    trace_id: tid,
+                    span_id: parent_sid,
+                    name: "parent".into(),
+                    model: "gpt-4".into(),
+                    start_ns: 1_700_000_000_000_000_000,
+                    end_ns: 1_700_000_001_000_000_000,
+                    cost_usd: 0.0,
+                    attributes: p_attrs,
+                    ..Default::default()
+                },
+                Span {
+                    trace_id: tid,
+                    span_id: child_sid,
+                    parent_span_id: Some(parent_sid),
+                    name: "child".into(),
+                    model: "gpt-4".into(),
+                    start_ns: 1_700_000_002_000_000_000,
+                    end_ns: 1_700_000_003_000_000_000,
+                    cost_usd: 0.0,
+                    attributes: c_attrs,
+                    ..Default::default()
+                },
+            ];
+            if with_version_span {
+                let mut v_attrs = BTreeMap::new();
+                v_attrs.insert("_version".into(), JsonValue::Int(1));
+                v_attrs.insert("billed_cost".into(), JsonValue::Float(1.0));
+                spans.push(Span {
+                    trace_id: tid,
+                    span_id: SpanId(3u64.to_be_bytes()),
+                    name: "ver_other".into(),
+                    model: "gpt-4".into(),
+                    start_ns: 1_700_000_004_000_000_000,
+                    end_ns: 1_700_000_005_000_000_000,
+                    cost_usd: 0.0,
+                    attributes: v_attrs,
+                    ..Default::default()
+                });
+            }
+            db.ingest_spans(spans).unwrap();
+            db.put_score(EvalScore {
+                score_id: "sc-fj-1".into(),
+                trace_id: tid,
+                span_id: Some(parent_sid),
+                name: "quality".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: 1_700_000_001_500_000_000,
+                version_ns: 1_700_000_001_500_000_000,
+            })
+            .unwrap();
+            if flush {
+                db.flush().unwrap();
+            }
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 770, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                db.query("ALTER TABLE spans RENAME COLUMN billed_cost TO cost")
+                    .unwrap();
+            });
+            (dir, db)
+        };
+
+        let scores_join_update = "UPDATE join_out SET cnt = (SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost > 10) WHERE id = 1";
+        let self_join_update = "UPDATE join_out SET cnt = (SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.cost > 10) WHERE id = 2";
+
+        // 1. At level 3 inside a log entry, plain store and `_version` store store identical
+        //    numbers (1) for both joins, before and after flush.
+        for flush in [false, true] {
+            let (dir_plain, db_plain) = setup_renamed_store("fj_l3_plain", false, flush);
+            let (dir_ver, db_ver) = setup_renamed_store("fj_l3_ver", true, flush);
+
+            for (label, db) in [("plain", &db_plain), ("versioned", &db_ver)] {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 771, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    db.query(scores_join_update).unwrap();
+                    db.query(self_join_update).unwrap();
+                });
+                let stored: Vec<i64> = db
+                    .query("SELECT cnt FROM join_out ORDER BY id ASC")
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .map(|r| r[0].as_i64().unwrap())
+                    .collect();
+                assert_eq!(
+                    stored,
+                    vec![1, 1],
+                    "level 3 log entry ({label}, flush={flush}): both joins must store 1"
+                );
+            }
+
+            // 2. At level 2 inside a log entry, plain store keeps the pre-level-3 fast-join
+            //    behavior (0) while covered ALTER step at level 3 (entry 770) also stays 0.
+            let (l2_scores, l2_self) =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 772, || {
+                    let _l2 = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS - 1);
+                    let a = db_plain
+                        .query("SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let b = db_plain
+                        .query("SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    (a, b)
+                });
+            let cov_scores =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 770, || {
+                    let _l3 = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(db_plain.builtin_alter_raft_step_covered());
+                    db_plain
+                        .query("SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap()
+                });
+            let cov_self =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 770, || {
+                    let _l3 = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(db_plain.builtin_alter_raft_step_covered());
+                    db_plain
+                        .query("SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap()
+                });
+            assert_eq!(
+                (l2_scores, l2_self),
+                (0, 0),
+                "level 2 log entry (flush={flush}): fast joins stay unchanged"
+            );
+            assert_eq!(
+                (cov_scores, cov_self),
+                (0, 0),
+                "covered ALTER step at level 3 (flush={flush}): fast joins stay unchanged"
+            );
+
+            drop(db_plain);
+            drop(db_ver);
+            let _ = std::fs::remove_dir_all(&dir_plain);
+            let _ = std::fs::remove_dir_all(&dir_ver);
+        }
+
+        // 3. Column cleared at level 1 (`cleared_at_epoch == 0 && cleared_before_ns.is_some()`):
+        //    unchanged inside a log entry at level 3, while direct queries take the general join.
+        {
+            let dir = test_temp_dir("fj_l1_clear");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let tid = TraceId([0x72; 16]);
+            let parent_sid = SpanId(10u64.to_be_bytes());
+            let child_sid = SpanId(11u64.to_be_bytes());
+            db.ingest_spans(vec![
+                Span {
+                    trace_id: tid,
+                    span_id: parent_sid,
+                    name: "parent".into(),
+                    model: "gpt-4".into(),
+                    start_ns: 1_700_000_000_000_000_000,
+                    end_ns: 1_700_000_001_000_000_000,
+                    cost_usd: 50.0,
+                    ..Default::default()
+                },
+                Span {
+                    trace_id: tid,
+                    span_id: child_sid,
+                    parent_span_id: Some(parent_sid),
+                    name: "child".into(),
+                    model: "gpt-4".into(),
+                    start_ns: 1_700_000_002_000_000_000,
+                    end_ns: 1_700_000_003_000_000_000,
+                    cost_usd: 50.0,
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+            db.put_score(EvalScore {
+                score_id: "sc-fj-l1".into(),
+                trace_id: tid,
+                span_id: Some(parent_sid),
+                name: "quality".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: 1_700_000_001_500_000_000,
+                version_ns: 1_700_000_001_500_000_000,
+            })
+            .unwrap();
+            db.flush().unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN cost Float64 DEFAULT 0")
+                .unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 773, || {
+                let _l1 = ApplyLevelScope::enter(1);
+                db.query("ALTER TABLE spans CLEAR COLUMN cost").unwrap();
+            });
+            let exts = db.builtin_table_extensions("spans");
+            let cost_ext = exts.iter().find(|e| e.name == "cost").unwrap();
+            assert_eq!(cost_ext.cleared_at_epoch, 0);
+            assert!(cost_ext.cleared_before_ns.is_some());
+
+            let (entry_scores, entry_self) =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 774, || {
+                    let _l3 = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    let a = db
+                        .query("SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost < 1")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let b = db
+                        .query("SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.cost < 1")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    (a, b)
+                });
+            assert_eq!(
+                (entry_scores, entry_self),
+                (0, 0),
+                "level-1 cleared column must stay unchanged inside a log entry at level 3"
+            );
+
+            assert_eq!(
+                db.query("SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost < 1")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap(),
+                1,
+                "direct scores join must read cleared cost as 0"
+            );
+            assert_eq!(
+                db.query("SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.cost < 1")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap(),
+                1,
+                "direct self-join must read cleared cost as 0"
             );
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
