@@ -964,6 +964,61 @@ fn coordinator_wildcard_order_by_matches_single_node() {
         let got_ids = extract_column_strings(&doc, "span_id", sql);
         assert_eq!(got_ids, *want_ids, "{label}: exact top-N mismatch for `{sql}`");
     }
+
+    let want_top5_off2: Vec<String> = (3..=7u64).map(|id| format!("{id:016x}")).collect();
+    let want_bottom5: Vec<String> = (196..=200u64).rev().map(|id| format!("{id:016x}")).collect();
+    let mut want_union_desc_asc = want_top5.clone();
+    want_union_desc_asc.extend(want_bottom5);
+
+    let paren_queries = [
+        (
+            "paren_single_qualified_flanked_order_by",
+            "(SELECT s.*, s.attributes.cost, s.* FROM spans s ORDER BY s.attributes.cost DESC LIMIT 5)",
+            &want_top5,
+        ),
+        (
+            "paren_nested_qualified_flanked_order_by",
+            "((SELECT s.*, s.attributes.cost, s.* FROM spans s ORDER BY s.attributes.cost DESC LIMIT 5))",
+            &want_top5,
+        ),
+        (
+            "paren_single_qualified_flanked_order_by_offset",
+            "(SELECT s.*, s.attributes.cost, s.* FROM spans s ORDER BY s.attributes.cost DESC LIMIT 5 OFFSET 2)",
+            &want_top5_off2,
+        ),
+        (
+            "paren_single_plain_star_flanked_order_by",
+            "(SELECT *, attributes.cost, * FROM spans ORDER BY attributes.cost DESC LIMIT 5)",
+            &want_top5,
+        ),
+        (
+            "paren_single_qualified_star_hidden_expr_order_by",
+            "(SELECT s.* FROM spans s ORDER BY s.attributes.cost * 2 DESC LIMIT 5)",
+            &want_top5,
+        ),
+        (
+            "paren_union_all_qualified_flanked_order_by",
+            "(SELECT s.*, s.attributes.cost, s.* FROM spans s ORDER BY s.attributes.cost DESC LIMIT 5) UNION ALL (SELECT s.*, s.attributes.cost, s.* FROM spans s ORDER BY s.attributes.cost ASC LIMIT 5)",
+            &want_union_desc_asc,
+        ),
+        (
+            "paren_union_all_plain_star_flanked_order_by",
+            "(SELECT *, attributes.cost, * FROM spans ORDER BY attributes.cost DESC LIMIT 5) UNION ALL (SELECT *, attributes.cost, * FROM spans ORDER BY attributes.cost ASC LIMIT 5)",
+            &want_union_desc_asc,
+        ),
+        (
+            "paren_union_all_qualified_star_hidden_expr_order_by",
+            "(SELECT s.* FROM spans s ORDER BY s.attributes.cost * 2 DESC LIMIT 5) UNION ALL (SELECT s.* FROM spans s ORDER BY s.attributes.cost * 2 ASC LIMIT 5)",
+            &want_union_desc_asc,
+        ),
+    ];
+
+    for (label, sql, want_ids) in paren_queries {
+        assert_rows_parity(&coord, &single, sql, label);
+        let doc = run_sql_ok(&coord, sql);
+        let got_ids = extract_column_strings(&doc, "span_id", sql);
+        assert_eq!(got_ids, *want_ids, "{label}: exact top-N mismatch for `{sql}`");
+    }
 }
 
 #[test]
@@ -1065,4 +1120,171 @@ fn coordinator_wildcard_limit_by_matches_single_node() {
         let got_ids = extract_column_strings(&doc, "span_id", sql);
         assert_eq!(got_ids, want_ids, "{label}: exact LIMIT BY mismatch for `{sql}`");
     }
+
+    let mut want_union_ids = want_ids.clone();
+    want_union_ids.extend(want_ids.clone());
+    let paren_limit_by_queries = [
+        (
+            "paren_single_qualified_flanked_limit_by",
+            "(SELECT s.*, s.attributes.team, s.* FROM spans s ORDER BY s.span_id LIMIT 1 BY s.attributes.team)",
+            &want_ids,
+        ),
+        (
+            "paren_nested_qualified_flanked_limit_by",
+            "((SELECT s.*, s.attributes.team, s.* FROM spans s ORDER BY s.span_id LIMIT 1 BY s.attributes.team))",
+            &want_ids,
+        ),
+        (
+            "paren_single_plain_star_flanked_limit_by",
+            "(SELECT *, attributes.team, * FROM spans ORDER BY span_id LIMIT 1 BY attributes.team)",
+            &want_ids,
+        ),
+        (
+            "paren_union_all_qualified_flanked_limit_by",
+            "(SELECT s.*, s.attributes.team, s.* FROM spans s ORDER BY s.span_id LIMIT 1 BY s.attributes.team) UNION ALL (SELECT s.*, s.attributes.team, s.* FROM spans s ORDER BY s.span_id LIMIT 1 BY s.attributes.team)",
+            &want_union_ids,
+        ),
+        (
+            "paren_union_all_plain_star_flanked_limit_by",
+            "(SELECT *, attributes.team, * FROM spans ORDER BY span_id LIMIT 1 BY attributes.team) UNION ALL (SELECT *, attributes.team, * FROM spans ORDER BY span_id LIMIT 1 BY attributes.team)",
+            &want_union_ids,
+        ),
+    ];
+
+    for (label, sql, expected) in paren_limit_by_queries {
+        assert_rows_parity(&coord, &single, sql, label);
+        let doc = run_sql_ok(&coord, sql);
+        let got_ids = extract_column_strings(&doc, "span_id", sql);
+        assert_eq!(got_ids, *expected, "{label}: exact LIMIT BY mismatch for `{sql}`");
+    }
+
+    // Exact unordered UNION ALL parenthesized LIMIT 1 BY form: both branches must succeed and
+    // return 1 row per team (2 rows per branch, 4 rows total) matching single-node team counts.
+    for (label, sql) in [
+        (
+            "paren_union_all_qualified_flanked_limit_by_no_order",
+            "(SELECT s.*, s.attributes.team, s.* FROM spans s LIMIT 1 BY s.attributes.team) UNION ALL (SELECT s.*, s.attributes.team, s.* FROM spans s LIMIT 1 BY s.attributes.team)",
+        ),
+        (
+            "paren_union_all_plain_star_flanked_limit_by_no_order",
+            "(SELECT *, attributes.team, * FROM spans LIMIT 1 BY attributes.team) UNION ALL (SELECT *, attributes.team, * FROM spans LIMIT 1 BY attributes.team)",
+        ),
+    ] {
+        let c_doc = run_sql_ok(&coord, sql);
+        let s_doc = run_sql_ok(&single, sql);
+        let mut c_teams = extract_column_strings(&c_doc, "team", sql);
+        let mut s_teams = extract_column_strings(&s_doc, "team", sql);
+        c_teams.sort();
+        s_teams.sort();
+        assert_eq!(
+            c_teams,
+            vec!["a", "a", "b", "b"],
+            "{label}: coordinator team counts mismatch for `{sql}`"
+        );
+        assert_eq!(
+            c_teams, s_teams,
+            "{label}: coordinator vs single-node team counts mismatch for `{sql}`"
+        );
+    }
+}
+
+#[test]
+fn coordinator_distinct_flanked_wildcard_order_by_matches_single_node() {
+    let dir = make_temp_dir("coord_distinct_flanked_wildcard");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    let ddl = "CREATE TABLE t (a Int64, b Int64) ENGINE = MergeTree() ORDER BY a";
+    run_sql_ok(&coord, ddl);
+    run_sql_ok(&single, ddl);
+
+    // Place interleaved rows (plus cross-shard duplicates) directly on shard 0 and shard 1 so
+    // DISTINCT must deduplicate across shards and an unsorted merge cannot match ORDER BY.
+    let mut s0_ndjson = String::new();
+    let mut s1_ndjson = String::new();
+    for a in 1..=20i64 {
+        let b = 100 + a;
+        let line = format!(r#"{{"a":{a},"b":{b}}}"#);
+        if a % 2 == 1 {
+            let _ = writeln!(s0_ndjson, "{line}");
+            if a == 1 || a == 11 {
+                let _ = writeln!(s1_ndjson, "{line}");
+            }
+        } else {
+            let _ = writeln!(s1_ndjson, "{line}");
+            if a == 2 || a == 10 {
+                let _ = writeln!(s0_ndjson, "{line}");
+            }
+        }
+    }
+    post_json_each_row(&a0, "t", &s0_ndjson);
+    post_json_each_row(&a1, "t", &s1_ndjson);
+    post_json_each_row(&single, "t", &format!("{s0_ndjson}{s1_ndjson}"));
+
+    let s0_bounds = extract_rows(
+        &run_sql_ok(&a0, "SELECT count(*) AS n, min(a) AS lo, max(a) AS hi FROM t"),
+        "s0_bounds",
+    );
+    let s1_bounds = extract_rows(
+        &run_sql_ok(&a1, "SELECT count(*) AS n, min(a) AS lo, max(a) AS hi FROM t"),
+        "s1_bounds",
+    );
+    let (s0_n, s0_lo, s0_hi) = (
+        s0_bounds[0][0].as_i64().unwrap_or(0),
+        s0_bounds[0][1].as_i64().unwrap_or(0),
+        s0_bounds[0][2].as_i64().unwrap_or(0),
+    );
+    let (s1_n, s1_lo, s1_hi) = (
+        s1_bounds[0][0].as_i64().unwrap_or(0),
+        s1_bounds[0][1].as_i64().unwrap_or(0),
+        s1_bounds[0][2].as_i64().unwrap_or(0),
+    );
+    assert!(
+        s0_n >= 10 && s1_n >= 10 && s0_hi > s1_lo && s1_hi > s0_lo,
+        "rows must be interleaved across both shards: s0=({s0_n},{s0_lo}..={s0_hi}), s1=({s1_n},{s1_lo}..={s1_hi})"
+    );
+
+    let queries = [
+        (
+            "distinct_flanked_expr_asc",
+            "SELECT DISTINCT * EXCEPT (b), a * 2, * FROM t ORDER BY a * 2",
+        ),
+        (
+            "distinct_flanked_expr_desc",
+            "SELECT DISTINCT * EXCEPT (b), a * 2, * FROM t ORDER BY a * 2 DESC",
+        ),
+        (
+            "distinct_flanked_expr_desc_limit5",
+            "SELECT DISTINCT * EXCEPT (b), a * 2, * FROM t ORDER BY a * 2 DESC LIMIT 5",
+        ),
+        (
+            "distinct_flanked_expr_aliased_desc",
+            "SELECT DISTINCT * EXCEPT (b), a * 2 AS doubled, * FROM t ORDER BY a * 2 DESC",
+        ),
+        (
+            "distinct_flanked_neg_expr_asc",
+            "SELECT DISTINCT * EXCEPT (b), -a, * FROM t ORDER BY -a",
+        ),
+        (
+            "distinct_flanked_expr_limit_by",
+            "SELECT DISTINCT * EXCEPT (b), a % 3, * FROM t ORDER BY a LIMIT 1 BY a % 3",
+        ),
+    ];
+
+    for (label, sql) in queries {
+        assert_rows_parity(&coord, &single, sql, label);
+    }
+
+    // Ambiguous duplicate output column name (`a` from `* EXCEPT (b)` and `a % 3 AS a`) must not
+    // guess the wrong column for `LIMIT 1 BY a % 3`; fail closed with 400.
+    let (ambig_st, ambig_resp) = run_sql_status(
+        &coord,
+        "SELECT DISTINCT * EXCEPT (b), a % 3 AS a, * FROM t ORDER BY a LIMIT 1 BY a % 3",
+    );
+    assert_eq!(
+        ambig_st, 400,
+        "ambiguous duplicate output name in LIMIT BY must fail closed (got {ambig_st}): {ambig_resp}"
+    );
 }

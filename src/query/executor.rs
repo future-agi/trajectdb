@@ -69919,7 +69919,7 @@ pub(crate) fn expr_contains_agg(expr: &Expr) -> bool {
     }
 }
 
-fn default_expr_name(expr: &Expr) -> String {
+pub(crate) fn default_expr_name(expr: &Expr) -> String {
     match expr {
         Expr::Column(c) => {
             if c.ends_with(".*") {

@@ -20469,19 +20469,13 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                         }
                     }
                     if let Some(be_sql) = format_expr_sql(be).map(|s| s.to_ascii_lowercase())
-                        && let Some(idx) =
-                            proj_expr_sqls.iter().enumerate().find_map(|(item, pe)| {
-                                (pe.as_deref() == Some(be_sql.as_str()))
-                                    .then(|| {
-                                        crate::query::executor::select_item_position(
-                                            &sel.projections,
-                                            item,
-                                            projected_width,
-                                        )
-                                    })
-                                    .flatten()
-                                    .filter(|&idx| idx < columns.len())
-                            })
+                        && let Some(idx) = resolve_projected_expr_column_index(
+                            sel,
+                            &proj_expr_sqls,
+                            &be_sql,
+                            &columns,
+                            projected_width,
+                        )
                     {
                         return Some(idx);
                     }
@@ -32692,6 +32686,111 @@ fn format_expr_with_mode(
     }
 }
 
+/// Strip redundant balanced parentheses wrapping an entire SQL statement (e.g.
+/// `(SELECT ... FROM ...)` or `((SELECT ...))`), skipping strings, quoted identifiers, and
+/// comments while leaving multi-branch forms like `(SELECT ...) UNION ALL (SELECT ...)` intact.
+fn strip_enclosing_parens(mut s: &str, ch_bs: bool) -> &str {
+    s = s.trim();
+    while s.starts_with('(') && s.ends_with(')') {
+        let bytes = s.as_bytes();
+        let mut depth = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut in_backtick = false;
+        let mut wraps_whole = true;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if ch_bs && b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if b == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_backtick {
+                if b == b'`' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    in_backtick = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    wraps_whole = false;
+                    break;
+                }
+                continue;
+            }
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'`' => in_backtick = true,
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        wraps_whole = false;
+                        break;
+                    }
+                    depth -= 1;
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_whole = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if wraps_whole && depth == 0 && !in_single && !in_double && !in_backtick {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 /// Inject hidden trailing `SELECT` projections right before the top-level `FROM` keyword
 /// (ignoring quoted literals and parenthesized subqueries) for global Top-K sorting on
 /// non-projected `ORDER BY` columns.
@@ -32704,7 +32803,7 @@ fn inject_extra_select_items_with_dialect(
         return Some(sql.to_string());
     }
     let ch_bs = dialect == crate::query::lexer::SqlDialect::ClickHouse;
-    let trimmed = sql.trim().trim_end_matches(';');
+    let trimmed = strip_enclosing_parens(sql.trim().trim_end_matches(';'), ch_bs);
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -37122,6 +37221,67 @@ fn reduce_prepartitioned_simple_agg(
     out
 }
 
+/// Resolve a projected expression matching `target_expr_sql` to its output column index.
+/// Prefers an unambiguous wildcard-aware position via `select_item_position`; when an equal
+/// SELECT item exists but none has a computable position (e.g. wildcard-flanked expressions under
+/// `SELECT DISTINCT`), falls back to the unique visible output column matching that item's output
+/// name (returning `None` if zero or multiple columns share the name).
+fn resolve_projected_expr_column_index(
+    sel: &crate::query::ast::SelectStmt,
+    proj_expr_sqls: &[Option<String>],
+    target_expr_sql: &str,
+    columns: &[String],
+    projected_width: usize,
+) -> Option<usize> {
+    if let Some(idx) = proj_expr_sqls.iter().enumerate().find_map(|(item, pe)| {
+        (pe.as_deref() == Some(target_expr_sql))
+            .then(|| {
+                crate::query::executor::select_item_position(
+                    &sel.projections,
+                    item,
+                    projected_width,
+                )
+            })
+            .flatten()
+            .filter(|&idx| idx < columns.len())
+    }) {
+        return Some(idx);
+    }
+    let visible_cols = &columns[..projected_width.min(columns.len())];
+    proj_expr_sqls.iter().enumerate().find_map(|(item, pe)| {
+        if pe.as_deref() != Some(target_expr_sql) {
+            return None;
+        }
+        let crate::query::ast::SelectItem::Expr { expr, alias } = &sel.projections[item] else {
+            return None;
+        };
+        let out_name = alias
+            .clone()
+            .unwrap_or_else(|| crate::query::executor::default_expr_name(expr));
+        let mut exact_match: Option<usize> = None;
+        let mut exact_count = 0usize;
+        let mut ci_match: Option<usize> = None;
+        let mut ci_count = 0usize;
+        for (idx, col) in visible_cols.iter().enumerate() {
+            if col == &out_name {
+                exact_match = Some(idx);
+                exact_count += 1;
+            }
+            if col.eq_ignore_ascii_case(&out_name) {
+                ci_match = Some(idx);
+                ci_count += 1;
+            }
+        }
+        if exact_count == 1 {
+            exact_match
+        } else if exact_count == 0 && ci_count == 1 {
+            ci_match
+        } else {
+            None
+        }
+    })
+}
+
 /// Resolve `SELECT ... ORDER BY` clauses to `(column_idx, desc, nulls_first)` tuples matching
 /// ordinals, hidden order aliases, column names/aliases, and projected expression SQL.
 fn resolve_select_order_by_specs(
@@ -37168,18 +37328,13 @@ fn resolve_select_order_by_specs(
                 .as_ref()
                 .and_then(format_expr_sql)
                 .map(|s| s.to_ascii_lowercase())
-                && let Some(idx) = proj_expr_sqls.iter().enumerate().find_map(|(item, pe)| {
-                    (pe.as_deref() == Some(ob_sql.as_str()))
-                        .then(|| {
-                            crate::query::executor::select_item_position(
-                                &sel.projections,
-                                item,
-                                projected_width,
-                            )
-                        })
-                        .flatten()
-                        .filter(|&idx| idx < columns.len())
-                })
+                && let Some(idx) = resolve_projected_expr_column_index(
+                    sel,
+                    &proj_expr_sqls,
+                    &ob_sql,
+                    columns,
+                    projected_width,
+                )
             {
                 return Some((idx, ob.desc, ob.nulls_first));
             }
@@ -60676,8 +60831,9 @@ mod route_fence_cutover_tests {
             vec![(4, true, None)]
         );
 
-        // Stars on both sides leave the projected position indeterminate unless a hidden order
-        // alias is supplied.
+        // Stars on both sides fall back to the matching item's unique output column name when no
+        // hidden order alias is present, prefer the hidden order alias when supplied, and return
+        // empty when multiple output columns share that name.
         let Statement::Select(sel_flanked) = crate::query::parser::parse_query(
             "SELECT s.*, s.attributes.cost, s.* FROM spans s ORDER BY s.attributes.cost DESC",
         )
@@ -60686,6 +60842,16 @@ mod route_fence_cutover_tests {
         };
         assert_eq!(
             resolve_select_order_by_specs(&sel_flanked, &cols, &[], cols.len()),
+            vec![(4, true, None)]
+        );
+        let dup_cost_cols = vec![
+            "trace_id".to_string(),
+            "cost".to_string(),
+            "span_id".to_string(),
+            "cost".to_string(),
+        ];
+        assert_eq!(
+            resolve_select_order_by_specs(&sel_flanked, &dup_cost_cols, &[], dup_cost_cols.len()),
             Vec::new()
         );
         let mut cols_with_ord = cols.clone();
@@ -60698,6 +60864,76 @@ mod route_fence_cutover_tests {
                 cols_with_ord.len().saturating_sub(1),
             ),
             vec![(5, true, None)]
+        );
+
+        // DISTINCT with an expression between two stars gets no hidden column; fall back to the
+        // unique output column name (`a * 2`) while refusing ambiguous duplicate names (`a`).
+        let Statement::Select(sel_distinct_expr) = crate::query::parser::parse_query(
+            "SELECT DISTINCT * EXCEPT (b), a * 2, * FROM t ORDER BY a * 2",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        let t_cols = vec!["a".to_string(), "a * 2".to_string(), "b".to_string()];
+        assert_eq!(
+            resolve_select_order_by_specs(&sel_distinct_expr, &t_cols, &[], t_cols.len()),
+            vec![(1, false, None)]
+        );
+        let t_proj_sqls: Vec<Option<String>> = sel_distinct_expr
+            .projections
+            .iter()
+            .map(|p| match p {
+                crate::query::ast::SelectItem::Expr { expr, .. } => {
+                    format_expr_sql(expr).map(|s| s.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resolve_projected_expr_column_index(
+                &sel_distinct_expr,
+                &t_proj_sqls,
+                "(a * 2)",
+                &t_cols,
+                t_cols.len(),
+            ),
+            Some(1)
+        );
+        let Statement::Select(sel_distinct_ambig) = crate::query::parser::parse_query(
+            "SELECT DISTINCT * EXCEPT (b), a * 2 AS a, * FROM t ORDER BY a * 2",
+        )
+        .unwrap() else {
+            panic!("expected select");
+        };
+        let t_ambig_cols = vec!["a".to_string(), "a".to_string(), "b".to_string()];
+        assert_eq!(
+            resolve_select_order_by_specs(
+                &sel_distinct_ambig,
+                &t_ambig_cols,
+                &[],
+                t_ambig_cols.len(),
+            ),
+            Vec::new()
+        );
+        let t_ambig_proj_sqls: Vec<Option<String>> = sel_distinct_ambig
+            .projections
+            .iter()
+            .map(|p| match p {
+                crate::query::ast::SelectItem::Expr { expr, .. } => {
+                    format_expr_sql(expr).map(|s| s.to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resolve_projected_expr_column_index(
+                &sel_distinct_ambig,
+                &t_ambig_proj_sqls,
+                "(a * 2)",
+                &t_ambig_cols,
+                t_ambig_cols.len(),
+            ),
+            None
         );
 
         // Out-of-bounds width never panics or resolves past `columns.len()`.
@@ -60762,6 +60998,58 @@ mod route_fence_cutover_tests {
                 crate::query::lexer::SqlDialect::Standard,
             )
             .is_none()
+        );
+
+        // Whole-statement enclosing parentheses (single or nested, including `)` in strings or
+        // comments) are unwrapped before locating `FROM`, while multi-branch set operations whose
+        // opening `(` closes before `UNION ALL` are not unwrapped.
+        let rewritten_paren = inject_extra_select_items_with_dialect(
+            "(SELECT s.*, s.attributes.team, s.* FROM spans s LIMIT 1 BY s.attributes.team)",
+            &["s.attributes.team AS __tdb_lb_0".to_string()],
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("single parenthesized statement must rewrite");
+        assert_eq!(
+            rewritten_paren,
+            "SELECT s.*, s.attributes.team, s.*, s.attributes.team AS __tdb_lb_0 FROM spans s LIMIT 1 BY s.attributes.team"
+        );
+        let rewritten_nested_paren = inject_extra_select_items_with_dialect(
+            "((SELECT s.* FROM spans s WHERE name = ')' /* ) */ ORDER BY s.attributes.cost * 2 DESC LIMIT 5));",
+            &["(s.attributes.cost * 2) AS __tdb_ord_0".to_string()],
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("nested parenthesized statement must rewrite");
+        assert_eq!(
+            rewritten_nested_paren,
+            "SELECT s.*, (s.attributes.cost * 2) AS __tdb_ord_0 FROM spans s WHERE name = ')' /* ) */ ORDER BY s.attributes.cost * 2 DESC LIMIT 5"
+        );
+        let rewritten_ch_escape = inject_extra_select_items_with_dialect(
+            "(SELECT s.* FROM spans s WHERE name = '\\')' ORDER BY s.attributes.cost DESC LIMIT 5)",
+            &["s.attributes.cost AS __tdb_ord_0".to_string()],
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+        .expect("ClickHouse escaped quote with paren must rewrite");
+        assert_eq!(
+            rewritten_ch_escape,
+            "SELECT s.*, s.attributes.cost AS __tdb_ord_0 FROM spans s WHERE name = '\\')' ORDER BY s.attributes.cost DESC LIMIT 5"
+        );
+        assert!(
+            inject_extra_select_items_with_dialect(
+                "(SELECT s.* FROM spans s) UNION ALL (SELECT s.* FROM spans s)",
+                &extras,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .is_none(),
+            "UNION ALL branches must not have outer parens stripped across the operator"
+        );
+        assert!(
+            inject_extra_select_items_with_dialect(
+                "((SELECT s.* FROM spans s) UNION ALL (SELECT s.* FROM spans s))",
+                &extras,
+                crate::query::lexer::SqlDialect::Standard,
+            )
+            .is_none(),
+            "nested UNION ALL must still return None"
         );
 
         // Unprojected `LIMIT n BY` on DISTINCT or GROUP BY must be rejected (fail-closed)
