@@ -1152,6 +1152,13 @@ pub const LEVEL_SPAN_DELETE_BEFORE_PART: u32 = 3;
 /// unconditionally; below level 3 (levels 1 and 2), replicated apply keeps the v1.13.2 behaviour.
 pub const LEVEL_PARTIAL_KEEP_DELETE_MARK: u32 = 3;
 
+/// First level at which Multi-Raft apply uses the log entry's leader timestamp (`purge_floor_ns`,
+/// when positive) as the default `start_ns` when parsing spans pushed through
+/// `POST /api/v1/edge/sync` without a start time and when replacing a zero `start_ns` during span
+/// ingestion. Below this level (levels 1 and 2, plus unstamped entries), replicated apply keeps
+/// the `v1.13.2` local-clock default so mixed-version rolling upgrades stay deterministic.
+pub const LEVEL_SPAN_ENTRY_TIME: u32 = 3;
+
 /// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
 /// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
 /// level (levels 1 and 2), replicated apply preserves the v1.13.2 behaviour so rolling upgrades
@@ -5168,6 +5175,49 @@ mod tests {
         {
             let _level = ApplyLevelScope::enter(LEVEL_TAPE_LARGE_ENTRY_RESTORE);
             assert!(!replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
+        }
+    }
+
+    #[test]
+    fn span_entry_time_gate_uses_level_3() {
+        const ENTRY_TIME: u64 = 1_760_000_000_000_000_000;
+        assert_eq!(LEVEL_SPAN_ENTRY_TIME, 3);
+        const {
+            assert!(LEVEL_SPAN_ENTRY_TIME <= APPLY_LEVEL_MAX);
+        }
+        // Outside replicated apply: None.
+        assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        // Replicated purge floor without a Multi-Raft apply scope: None.
+        {
+            let _floor = crate::engine::ReplicatedApplyGuard::enter(ENTRY_TIME);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        }
+        // Unstamped Raft entry (counts as level 1): None.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 43, || {
+            let _floor = crate::engine::ReplicatedApplyGuard::enter(ENTRY_TIME);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        });
+        // Explicit levels 1 and 2: None.
+        for legacy_lvl in [1u32, 2u32] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            let _floor = crate::engine::ReplicatedApplyGuard::enter(ENTRY_TIME);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        }
+        // Level 3 without floor (e.g. direct IngestSpanBatch) or with floor 0: None.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_SPAN_ENTRY_TIME);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+            let _zero = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(crate::engine::replicated_span_entry_time_ns(), None);
+        }
+        // Level 3 with positive floor: Some(ENTRY_TIME).
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_SPAN_ENTRY_TIME);
+            let _floor = crate::engine::ReplicatedApplyGuard::enter(ENTRY_TIME);
+            assert_eq!(
+                crate::engine::replicated_span_entry_time_ns(),
+                Some(ENTRY_TIME)
+            );
         }
     }
 }

@@ -61577,6 +61577,340 @@ mod tests {
 
         Ok(())
     }
+    /// Replicated `POST /api/v1/edge/sync` pushes without a start time (or whose start time
+    /// resolves to 0 during parse or partial merge) use the Raft log entry's leader timestamp at
+    /// [`LEVEL_SPAN_ENTRY_TIME`] (level 3) and keep the local server clock below level 3 (levels 1
+    /// and 2, including unstamped entries). Explicit timestamps and status-only updates preserve
+    /// their existing start and end times.
+    #[test]
+    fn edge_sync_span_without_time_uses_entry_time_at_level_3() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_SPAN_ENTRY_TIME;
+        use crate::codec::base64::base64_encode;
+
+        const T: u64 = 1_760_000_000_000_000_000;
+        const ONE_SEC_NS: u64 = 1_000_000_000;
+        const FIFTY_MS_NS: u64 = 50_000_000;
+
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let make_edge_entry = |index: u64, body: &str, floor_ns: u64, apply_level: Option<u32>| {
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/edge/sync".into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin.clone()),
+            };
+            let mut value = cmd.to_json();
+            if let JsonValue::Object(fields) = &mut value {
+                fields.insert("purge_floor_ns".into(), JsonValue::Int(floor_ns as i64));
+                if let Some(level) = apply_level {
+                    fields.insert(
+                        crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(),
+                        JsonValue::Int(i64::from(level)),
+                    );
+                }
+            }
+            RaftLogEntry {
+                index,
+                term: 1,
+                command: value.to_canonical_string().into_bytes(),
+            }
+        };
+
+        let query_times = |db: &TrajectDb, trace_id: &str, span_id: &str| -> Result<Vec<(u64, u64, String)>> {
+            let sql = format!(
+                "SELECT start_ns, end_ns, status FROM spans \
+                 WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+            );
+            let rows = db.query(&sql)?.rows;
+            Ok(rows
+                .into_iter()
+                .map(|r| {
+                    let s = r[0].as_u64().expect("start_ns u64");
+                    let e = r[1].as_u64().expect("end_ns u64");
+                    let st = r[2].as_str().unwrap_or("").to_string();
+                    (s, e, st)
+                })
+                .collect())
+        };
+
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+        // 1. Level 3: all missing/zero-start variants resolve to entry time T.
+        {
+            let dir = temp_dir("edge_span_entry_time_l3");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            let mut cfg = ShardRaftConfig::new(21, 1, "127.0.0.1:0", HashMap::new(), &dir, db);
+            cfg.apply_level_max_override = Some(LEVEL_SPAN_ENTRY_TIME);
+            let group = ShardRaftGroup::open(cfg)?;
+
+            let mut idx = 1u64;
+            let single_cases: &[(&str, &str, &str, u64, u64)] = &[
+                (
+                    "no_time",
+                    "00f067aa0ba90201",
+                    r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba90201","name":"plan"}"#,
+                    T,
+                    T,
+                ),
+                (
+                    "start_ns_null",
+                    "00f067aa0ba90202",
+                    r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba90202","name":"plan","start_ns":null}"#,
+                    T,
+                    T,
+                ),
+                (
+                    "start_ns_zero",
+                    "00f067aa0ba90203",
+                    r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba90203","name":"plan","start_ns":0}"#,
+                    T,
+                    T,
+                ),
+                (
+                    "timestamp_ms_zero",
+                    "00f067aa0ba90204",
+                    r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba90204","name":"plan","timestamp_ms":0}"#,
+                    T,
+                    T,
+                ),
+                (
+                    "end_ns_zero",
+                    "00f067aa0ba90205",
+                    r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba90205","name":"plan","end_ns":0}"#,
+                    T,
+                    T,
+                ),
+                (
+                    "no_time_latency_50ms",
+                    "00f067aa0ba90206",
+                    r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba90206","name":"plan","latency_ms":50}"#,
+                    T,
+                    T + FIFTY_MS_NS,
+                ),
+            ];
+            for &(label, sid, span_json, exp_start, exp_end) in single_cases {
+                let body = format!(r#"{{"mode":"push","spans":[{span_json}]}}"#);
+                let entry = make_edge_entry(idx, &body, T, Some(LEVEL_SPAN_ENTRY_TIME));
+                idx += 1;
+                let out = group.apply_single_entry(&entry, false)?;
+                assert_eq!(out.http_response.as_ref().map(|(s, _)| *s), Some(200), "{label}");
+                let rows = query_times(&group.db, trace_id, sid)?;
+                assert_eq!(rows.len(), 1, "{label}: row count");
+                assert_eq!(rows[0].0, exp_start, "{label}: start_ns");
+                assert_eq!(rows[0].1, exp_end, "{label}: end_ns");
+            }
+
+            // Two spans with the same IDs and no start in one push, the second with `"end_ns":0`:
+            // partial merge copies end_ns (0) into start_ns before engine ingest restores T.
+            {
+                let sid = "00f067aa0ba90207";
+                let body = format!(
+                    r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"{sid}","name":"plan"}},{{"trace_id":"{trace_id}","span_id":"{sid}","name":"plan","end_ns":0}}]}}"#
+                );
+                let entry = make_edge_entry(idx, &body, T, Some(LEVEL_SPAN_ENTRY_TIME));
+                idx += 1;
+                let out = group.apply_single_entry(&entry, false)?;
+                assert_eq!(out.http_response.as_ref().map(|(s, _)| *s), Some(200), "two_spans_in_one_push");
+                let rows = query_times(&group.db, trace_id, sid)?;
+                assert_eq!(rows.len(), 1, "two_spans_in_one_push: row count");
+                assert_eq!(rows[0].0, T, "two_spans_in_one_push: start_ns");
+                assert_eq!(rows[0].1, T, "two_spans_in_one_push: end_ns");
+            }
+
+            // Push without a time at T, then same IDs with `_version: 1, "end_ns": 0` in an entry
+            // 1s later: partial merge resets start_ns to 0 and engine ingest stamps T + 1s.
+            {
+                let sid = "00f067aa0ba90208";
+                let body1 = format!(
+                    r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"{sid}","name":"plan"}}]}}"#
+                );
+                let body2 = format!(
+                    r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"{sid}","_version":1,"end_ns":0}}]}}"#
+                );
+                let e1 = make_edge_entry(idx, &body1, T, Some(LEVEL_SPAN_ENTRY_TIME));
+                idx += 1;
+                let e2 = make_edge_entry(idx, &body2, T + ONE_SEC_NS, Some(LEVEL_SPAN_ENTRY_TIME));
+                idx += 1;
+                assert_eq!(
+                    group.apply_single_entry(&e1, false)?.http_response.as_ref().map(|(s, _)| *s),
+                    Some(200),
+                    "v0 push without time"
+                );
+                assert_eq!(
+                    group.apply_single_entry(&e2, false)?.http_response.as_ref().map(|(s, _)| *s),
+                    Some(200),
+                    "v1 end_ns:0 push"
+                );
+                let rows = query_times(&group.db, trace_id, sid)?;
+                assert_eq!(rows.len(), 1, "v1_end_zero: row count");
+                assert_eq!(rows[0].0, T + ONE_SEC_NS, "v1_end_zero: start_ns");
+                assert_eq!(rows[0].1, T + ONE_SEC_NS, "v1_end_zero: end_ns");
+            }
+
+            // Same entry applied twice: still 1 row with start_ns and end_ns equal to T.
+            {
+                let sid = "00f067aa0ba90209";
+                let body = format!(
+                    r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"{sid}","name":"plan"}}]}}"#
+                );
+                let entry = make_edge_entry(idx, &body, T, Some(LEVEL_SPAN_ENTRY_TIME));
+                idx += 1;
+                for attempt in ["first", "second"] {
+                    let out = group.apply_single_entry(&entry, false)?;
+                    assert_eq!(
+                        out.http_response.as_ref().map(|(s, _)| *s),
+                        Some(200),
+                        "replay {attempt}"
+                    );
+                }
+                let rows = query_times(&group.db, trace_id, sid)?;
+                assert_eq!(rows.len(), 1, "replay: row count");
+                assert_eq!(rows[0].0, T, "replay: start_ns");
+                assert_eq!(rows[0].1, T, "replay: end_ns");
+            }
+
+            // Control: push with explicit start_ns and end_ns, then same IDs with
+            // `_version: 1, "status": "OK"` at T + 1s -> status changes, both times stay.
+            {
+                let sid = "00f067aa0ba9020a";
+                let explicit_start: u64 = 1_750_000_000_000_000_000;
+                let explicit_end: u64 = 1_750_000_005_000_000_000;
+                let body1 = format!(
+                    r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"{sid}","name":"plan","start_ns":{explicit_start},"end_ns":{explicit_end}}}]}}"#
+                );
+                let body2 = format!(
+                    r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"{sid}","_version":1,"status":"OK"}}]}}"#
+                );
+                let e1 = make_edge_entry(idx, &body1, T, Some(LEVEL_SPAN_ENTRY_TIME));
+                idx += 1;
+                let e2 = make_edge_entry(idx, &body2, T + ONE_SEC_NS, Some(LEVEL_SPAN_ENTRY_TIME));
+                idx += 1;
+                assert_eq!(
+                    group.apply_single_entry(&e1, false)?.http_response.as_ref().map(|(s, _)| *s),
+                    Some(200),
+                    "explicit start+end push"
+                );
+                assert_eq!(
+                    group.apply_single_entry(&e2, false)?.http_response.as_ref().map(|(s, _)| *s),
+                    Some(200),
+                    "status OK update push"
+                );
+                let rows = query_times(&group.db, trace_id, sid)?;
+                assert_eq!(rows.len(), 1, "status_update_control: row count");
+                assert_eq!(rows[0].0, explicit_start, "status_update_control: start_ns preserved");
+                assert_eq!(rows[0].1, explicit_end, "status_update_control: end_ns preserved");
+                assert_eq!(rows[0].2, "OK", "status_update_control: status updated");
+            }
+
+            // Control: positive timestamp_ms and real end_ns are left unchanged at level 3.
+            {
+                let sid_ts = "00f067aa0ba9020b";
+                let ts_ms: u64 = 1_750_000_000_000;
+                let body_ts = format!(
+                    r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"{sid_ts}","name":"plan","timestamp_ms":{ts_ms}}}]}}"#
+                );
+                let e_ts = make_edge_entry(idx, &body_ts, T, Some(LEVEL_SPAN_ENTRY_TIME));
+                idx += 1;
+                assert_eq!(
+                    group.apply_single_entry(&e_ts, false)?.http_response.as_ref().map(|(s, _)| *s),
+                    Some(200),
+                    "timestamp_ms control"
+                );
+                let rows_ts = query_times(&group.db, trace_id, sid_ts)?;
+                assert_eq!(rows_ts.len(), 1);
+                assert_eq!(rows_ts[0].0, ts_ms * 1_000_000, "timestamp_ms: start_ns");
+                assert_eq!(rows_ts[0].1, ts_ms * 1_000_000, "timestamp_ms: end_ns");
+
+                let sid_end = "00f067aa0ba9020c";
+                let real_end_ns: u64 = 1_750_000_005_000_000_000;
+                let body_end = format!(
+                    r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"{sid_end}","name":"plan","end_ns":{real_end_ns}}}]}}"#
+                );
+                let e_end = make_edge_entry(idx, &body_end, T, Some(LEVEL_SPAN_ENTRY_TIME));
+                let _ = idx;
+                assert_eq!(
+                    group.apply_single_entry(&e_end, false)?.http_response.as_ref().map(|(s, _)| *s),
+                    Some(200),
+                    "real end_ns control"
+                );
+                let rows_end = query_times(&group.db, trace_id, sid_end)?;
+                assert_eq!(rows_end.len(), 1);
+                assert_eq!(rows_end[0].0, real_end_ns, "real_end_ns: start_ns");
+                assert_eq!(rows_end[0].1, real_end_ns, "real_end_ns: end_ns");
+            }
+
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 2. Controls for unstamped (level 1), explicit level 1, and level 2:
+        //    200, 1 row, stored start_ns/end_ns come from the server's clock (not T).
+        for (tag, shard_id, apply_level, max_override) in [
+            ("unstamped_l1", 22u32, None, 2u32),
+            ("explicit_l1", 23u32, Some(1u32), 2u32),
+            ("explicit_l2", 24u32, Some(2u32), 2u32),
+        ] {
+            let dir = temp_dir(&format!("edge_span_entry_time_{tag}"));
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+            let mut cfg =
+                ShardRaftConfig::new(shard_id, 1, "127.0.0.1:0", HashMap::new(), &dir, db);
+            cfg.apply_level_max_override = Some(max_override);
+            let group = ShardRaftGroup::open(cfg)?;
+
+            for (idx, sid, span_json) in [
+                (
+                    1u64,
+                    "00f067aa0ba90211",
+                    r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba90211","name":"plan"}"#,
+                ),
+                (
+                    2u64,
+                    "00f067aa0ba90212",
+                    r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba90212","name":"plan","end_ns":0}"#,
+                ),
+            ] {
+                let body = format!(r#"{{"mode":"push","spans":[{span_json}]}}"#);
+                let entry = make_edge_entry(idx, &body, T, apply_level);
+                let before_ns = now_unix_nanos();
+                let out = group.apply_single_entry(&entry, false)?;
+                let after_ns = now_unix_nanos();
+                assert_eq!(
+                    out.http_response.as_ref().map(|(s, _)| *s),
+                    Some(200),
+                    "{tag} idx={idx}"
+                );
+                let rows = query_times(&group.db, trace_id, sid)?;
+                assert_eq!(rows.len(), 1, "{tag} idx={idx}: row count");
+                assert_ne!(rows[0].0, T, "{tag} idx={idx}: must not use entry time T");
+                assert!(
+                    rows[0].0 >= before_ns && rows[0].0 <= after_ns,
+                    "{tag} idx={idx}: expected server clock in [{before_ns}, {after_ns}], got {}",
+                    rows[0].0
+                );
+                assert_eq!(rows[0].1, rows[0].0, "{tag} idx={idx}: end_ns == start_ns");
+            }
+
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        Ok(())
+    }
+
 
     #[test]
     fn tra312_multiraft_leader_allocates_unapplied_versions_and_enforces_auth_first() {

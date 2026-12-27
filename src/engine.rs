@@ -3045,6 +3045,20 @@ pub(crate) fn replicated_apply_floor_ns() -> Option<u64> {
     REPLICATED_PURGE_FLOOR.get()
 }
 
+/// Leader timestamp (Unix nanoseconds) from the replicated entry applied on this thread when the
+/// entry's apply level is at least [`crate::cluster::apply_level::LEVEL_SPAN_ENTRY_TIME`] and the
+/// entry carries a positive timestamp (`> 0`). Returns `None` outside a Multi-Raft apply scope,
+/// below level 3, or when the entry carries no timestamp (including direct `ingest_span_batch`
+/// entries).
+pub(crate) fn replicated_span_entry_time_ns() -> Option<u64> {
+    if !crate::cluster::apply_level::scoped_apply_level()
+        .is_some_and(|l| l >= crate::cluster::apply_level::LEVEL_SPAN_ENTRY_TIME)
+    {
+        return None;
+    }
+    REPLICATED_PURGE_FLOOR.get().filter(|&ns| ns > 0)
+}
+
 /// Replicated apply position `[shard, index, step, leader_time_ns]` for tape offload tracking,
 /// or `None` outside a Multi-Raft log entry.
 pub(crate) fn current_tape_apply_stamp() -> Option<[u64; 4]> {
@@ -17941,7 +17955,7 @@ impl TrajectDb {
         let skip_vec_sketch = self.indexer.vector_full.load(Ordering::Relaxed)
             || source == SpanWriteSource::SnapshotBulk;
         let clear_epoch = self.span_clear_epoch.load(Ordering::Acquire);
-        let now_ns_batch = now_unix_nanos();
+        let now_ns_batch = replicated_span_entry_time_ns().unwrap_or_else(now_unix_nanos);
         // Capture replicated apply level on the caller thread before any `std::thread::scope`
         // worker fan-out, because `CURRENT_APPLY_LEVEL` is thread-local.
         let use_v1_pricing = crate::cluster::apply_level::replicated_apply_below(
