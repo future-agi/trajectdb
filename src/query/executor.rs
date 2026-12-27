@@ -515,8 +515,12 @@ impl Drop for QueryDeadlineCapScope {
     }
 }
 
+pub(crate) fn query_deadline_cap() -> Option<Instant> {
+    QUERY_DEADLINE_CAP.with(std::cell::Cell::get)
+}
+
 pub(crate) fn clamp_query_deadline(deadline: Option<Instant>) -> Option<Instant> {
-    let cap = QUERY_DEADLINE_CAP.with(std::cell::Cell::get);
+    let cap = query_deadline_cap();
     match (deadline, cap) {
         (Some(d), Some(c)) => Some(d.min(c)),
         (Some(d), None) => Some(d),
@@ -10908,6 +10912,13 @@ pub(crate) fn execute_statement_inner(
     Ok(res)
 }
 
+fn is_spans_check_table_name(table: &str) -> bool {
+    matches!(
+        table.to_ascii_lowercase().as_str(),
+        "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2"
+    )
+}
+
 fn execute_statement_inner_body(
     db: &TrajectDb,
     mut stmt: Statement,
@@ -10920,7 +10931,14 @@ fn execute_statement_inner_body(
         .then(crate::cluster::multi_raft::ScopedRaftApplyStatement::enter);
     let _active_qctx_guard = ActiveQueryExecCtxGuard::enter(qctx);
     let start = Instant::now();
-    if matches!(stmt, Statement::CopyFrom { .. }) {
+    if matches!(
+        stmt,
+        Statement::CopyFrom { .. } | Statement::VerifyIntegrity | Statement::VerifyCompliance
+    ) || matches!(
+        &stmt,
+        Statement::CheckTable { table, .. }
+            if is_spans_check_table_name(table) && resolve_custom_table_name(db, table).is_none()
+    ) {
         qctx.check_shutdown_or_cancel()?;
     } else {
         qctx.check()?;
@@ -17341,19 +17359,16 @@ fn execute_statement_inner_body(
                         caller.tenant_scope.as_deref(),
                     )?;
                     db.custom_tables().check_table(&actual)?
-                } else if matches!(
-                    table.to_ascii_lowercase().as_str(),
-                    "spans"
-                        | "observations"
-                        | "tracer_observation_span"
-                        | "tracer_observation_span_v2"
-                ) {
+                } else if is_spans_check_table_name(&table) {
                     if !caller.is_admin {
                         return Err(DbError::PermissionDenied(
                             "CHECK TABLE spans requires admin privileges".into(),
                         ));
                     }
-                    db.check_spans_integrity_with_deadline(Some(&qctx.cancel), qctx.deadline)?
+                    db.check_spans_integrity_with_deadline(
+                        Some(&qctx.cancel),
+                        query_deadline_cap(),
+                    )?
                 } else {
                     return Err(DbError::NotFound(format!("table '{table}' not found")));
                 };
@@ -17805,7 +17820,7 @@ fn execute_statement_inner_body(
             })
         }
         Statement::VerifyIntegrity => {
-            let rep = db.verify_integrity_for_query(Some(&qctx.cancel), qctx.deadline)?;
+            let rep = db.verify_integrity_for_query(Some(&qctx.cancel), query_deadline_cap())?;
             Ok(QueryResult {
                 columns: vec![
                     "healthy".into(),
@@ -132404,7 +132419,8 @@ fn execute_v111_admin_statement(
             })
         }
         Statement::VerifyCompliance => {
-            let bundle = db.verify_compliance_for_query(Some(&qctx.cancel), qctx.deadline)?;
+            let bundle =
+                db.verify_compliance_for_query(Some(&qctx.cancel), query_deadline_cap())?;
             let bundle_json = bundle.to_json();
             let extra = bundle.to_json_value();
             Ok(QueryResult {
@@ -156461,17 +156477,32 @@ mod tests {
             crate::model::ids::SpanId::new_random().to_hex()
         ));
         let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
         let mut expired = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
-        expired.deadline = Some(Instant::now() - Duration::from_millis(1));
+        expired.deadline = Some(past);
         for sql in ["VERIFY INTEGRITY", "VERIFY COMPLIANCE", "CHECK TABLE spans"] {
             let stmt = crate::query::parser::parse_query(sql).unwrap();
-            let err = execute_statement_with_ctx(&db, stmt, None, "deadline_test", &expired)
-                .expect_err(&format!("{sql} must fail with Timeout on expired deadline"));
+            let res = execute_statement_with_ctx(&db, stmt, None, "deadline_test", &expired);
             assert!(
-                matches!(err, DbError::Timeout(_)),
-                "{sql}: expected DbError::Timeout, got {err:?}"
+                res.is_ok(),
+                "{sql}: expected Ok without QueryDeadlineCapScope, got {res:?}"
             );
         }
+
+        let uncapped = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+        assert!(uncapped.deadline.is_none());
+        let _cap = QueryDeadlineCapScope::enter(past);
+        for sql in ["VERIFY INTEGRITY", "VERIFY COMPLIANCE", "CHECK TABLE spans"] {
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            let res = execute_statement_with_ctx(&db, stmt, None, "deadline_test", &uncapped);
+            assert!(
+                matches!(res, Err(DbError::Timeout(_))),
+                "{sql}: expected DbError::Timeout inside QueryDeadlineCapScope, got {res:?}"
+            );
+        }
+        drop(_cap);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
