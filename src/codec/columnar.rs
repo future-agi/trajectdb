@@ -66,7 +66,7 @@ pub const ZDF3_COL_MAGIC: &[u8; 5] = b"\x00ZDF3";
 /// v1.11.0 Frequency-sorted Dictionary + `BP128` IDs string column framing magic.
 pub const FDBP_COL_MAGIC: &[u8; 5] = b"\x00FDBP";
 /// Default tile granularity (rows per tile) for `ZDF3` trained Zstd dictionary string blocks.
-/// 64 rows/tile keeps per-tile random access ultra-fast (~4–12 KiB/tile) while letting the shared
+/// 64 rows/tile keeps per-tile random access fast (~4–12 KiB/tile) while letting the shared
 /// 16–32 KiB trained Zstd dictionary shrink repetitive prefixes/templates/schemas 15–40% further
 /// than plain per-tile Zstd or LZ4!
 pub const ZDF3_DEFAULT_TILE_ROWS: usize = 64;

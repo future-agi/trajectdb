@@ -253,7 +253,7 @@ pub struct NamedKeyInfo {
 }
 
 /// Password-KDF record stored in the sealed named-key vault next to a key version derived by
-/// `CREATE/ROTATE ENCRYPTION KEY ... FROM SECRET` (TRA-153): KDF id, iteration count and the
+/// `CREATE/ROTATE ENCRYPTION KEY... FROM SECRET`: KDF id, iteration count and the
 /// per-version OS-RNG salt. The derived key itself is sealed too, so nothing re-derives it on
 /// open; the record documents how the version was made. Vault JSON per version:
 /// `"kdf": {"<kid>": {"algorithm": .., "iterations": .., "salt_b64": ..}}`. Older builds ignore
@@ -2223,7 +2223,7 @@ impl KeyRing {
                     "KMS vault active_kid {active_kid} missing for '{clean}'"
                 )));
             }
-            // Optional (TRA-153); vaults written before it have no `kdf` field.
+            // Optional; vaults written before it have no `kdf` field.
             let mut kdf = HashMap::new();
             if let Some(kdf_val) = entry.get("kdf") {
                 let kdf_obj = kdf_val.as_object().ok_or_else(|| {
@@ -2739,7 +2739,7 @@ mod tests {
 
     #[test]
     fn test_aead_encrypt_decrypt_and_tamper_rejection() {
-        let key = derive_key_from_secret("frontier-lab-kms-root-key");
+        let key = derive_key_from_secret("test-kms-root-key");
         let pt = b"Confidential agent trajectory with PII & proprietary weights";
         let aad = b"tenant=openai:seg=42";
         let sealed = encrypt_aead(&key, aad, pt).unwrap();

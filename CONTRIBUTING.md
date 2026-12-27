@@ -28,7 +28,7 @@ make helm-lint
 ## Engineering Standards
 
 1. **Zero-Warning Policy:** Every PR must pass `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --all-targets`. Changes to edge modules must also pass `cargo test --locked --no-default-features --features edge`; examples and test suites that need the full engine declare `required-features = ["full"]` in `Cargo.toml` so this build skips them.
-2. **Fail-Closed Security:** Never accept unauthenticated network binds, plaintext TLS downgrades, or SQL/RBAC/RLS bypasses. Every security fix requires a regression test in `tests/frontier_v3_holistic_e2e.rs`.
+2. **Fail-Closed Security:** Never accept unauthenticated network binds, plaintext TLS downgrades, or SQL/RBAC/RLS bypasses. Every security fix requires a regression test in `tests/e2e_wire_protocol_and_coordinator_parity.rs`.
 3. **Deterministic Simulation Testing (DST):** Storage, WAL, S3 CAS, and Raft consensus changes must preserve 100% pass rate on `tests/dst_fault_injection.rs`.
 4. **Minimal Audited Dependencies:** New crates require permissive licenses matching `deny.toml` and passing `cargo-audit` / `cargo-deny`.
 5. **Commit Style:** Prefer Conventional Commits (`feat:`, `fix:`, `perf:`, `security:`, `docs:`, `ci:`).

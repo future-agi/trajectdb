@@ -530,7 +530,7 @@ fn test_jsonbench_all_5_official_queries_single_segment_fast_lanes() {
 #[test]
 fn test_jsonbench_many_segments_gt_workers_parity() {
     // Regression guard: ingest 24 segments (> typical 16-vCPU worker count) so `num_tasks > max_workers`
-    // in `ct_radix_agg.rs` multi-segment Q2/Q3/Q4/Q5 fast paths is always exercised in CI!
+    // in `columnar_radix_agg.rs` multi-segment Q2/Q3/Q4/Q5 fast paths is always exercised in CI!
     let dir = temp_test_dir("q1_to_q5_24segs");
     let db = open_db(&dir, None);
     db.query("CREATE TABLE bluesky (data JSON) ENGINE = MergeTree")

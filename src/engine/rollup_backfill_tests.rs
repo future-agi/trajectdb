@@ -721,3 +721,360 @@ fn replicated_create_rollup_view_returns_without_stalling_and_survives_restart_m
     assert_eq!(db.rollup_engine.views_needing_rebuild(), 0);
     assert_eq!(totals(&db), (15, 30.0, 2.0));
 }
+
+/// Span `i` owned by `user_id` at LWW version `version`, in one minute bucket and one `model` group.
+fn span_for_user(i: u64, user_id: &str, version: i64, cost: f64) -> Span {
+    let mut sp = span(i, version, cost);
+    sp.user_id = user_id.into();
+    sp
+}
+
+/// Highest record-run sequence currently present in the engine's rollup runs directory.
+fn highest_run_seq(db: &TrajectDb) -> u64 {
+    let runs_dir =
+        crate::streaming::incremental_mv::rollup_record_runs_dir(&db.rollup_snapshot_path());
+    let Ok(rd) = std::fs::read_dir(&runs_dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let fname = name.to_str()?;
+            crate::storage::seen_store::parse_run_file_name(fname).map(|(_, seq)| seq)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn count_sum_view_def() -> RollupViewDef {
+    RollupViewDef {
+        name: "per_min_cs".into(),
+        tenant_id: String::new(),
+        time_bucket_ns: 60_000_000_000,
+        group_by_fields: vec!["model".into()],
+        where_filters: Vec::new(),
+        metrics: vec![RollupMetricSpec::count(), RollupMetricSpec::sum("cost_usd")],
+        max_groups_per_view: crate::streaming::incremental_mv::DEFAULT_MAX_GROUPS_PER_VIEW,
+        created_ns: 0,
+    }
+}
+
+fn count_sum_totals(db: &TrajectDb) -> (u64, f64) {
+    let res = db.query_rollup_view("per_min_cs", "", None, None).unwrap();
+    let col = |name: &str| res.columns.iter().position(|c| c == name).unwrap();
+    let (c, s) = (col("count"), col("sum_cost_usd"));
+    let count = res.rows.iter().filter_map(|r| r[c].as_u64()).sum();
+    let sum = res.rows.iter().filter_map(|r| r[s].as_f64()).sum();
+    (count, sum)
+}
+
+/// An erasure rebuild over three times the spill threshold of surviving spans moves its
+/// per-span records to on-disk runs as the scan progresses instead of holding all of them in
+/// memory until the final save. Totals stay exact across reopen and duplicate resend.
+#[test]
+fn an_erasure_rebuild_moves_its_records_to_runs_as_it_goes() {
+    const IN_SEGMENTS: u64 = 3 * ROLLUP_RECORD_SPILL_THRESHOLD as u64;
+    const SURVIVORS: u64 = IN_SEGMENTS + 1_000;
+    let dir = Directory::new("erasure_rebuild_budget");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.create_rollup_view(view_def()).unwrap();
+
+    for start in (0..IN_SEGMENTS).step_by(8_192) {
+        let end = (start + 8_192).min(IN_SEGMENTS);
+        db.ingest_spans((start..end).map(|i| span(i, 1, 2.0)).collect())
+            .unwrap();
+    }
+    db.ingest_spans(
+        (0..100u64)
+            .map(|i| span_for_user(1_000_000 + i, "erase-me", 1, 9.0))
+            .collect(),
+    )
+    .unwrap();
+    db.flush().unwrap();
+    db.ingest_spans((IN_SEGMENTS..SURVIVORS).map(|i| span(i, 1, 2.0)).collect())
+        .unwrap();
+
+    db.delete_user_data("erase-me").unwrap();
+    let seq = highest_run_seq(&db);
+    let peak = db.rollup_engine.take_rebuild_peak_hot_records();
+    assert!(
+        seq >= 3,
+        "erasure rebuild of {SURVIVORS} survivors should have spilled incrementally (highest run seq {seq}, peak {peak})"
+    );
+    assert!(peak > 0, "erasure rebuild observed no chunks");
+    assert!(
+        peak < ROLLUP_RECORD_SPILL_THRESHOLD + 1_024,
+        "erasure rebuild of {SURVIVORS} survivors held {peak} per-span records in memory"
+    );
+    assert_eq!(totals(&db), (197_608, 395_216.0, 2.0));
+    drop(db);
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    assert_eq!(totals(&db), (197_608, 395_216.0, 2.0));
+    // Rebuilt records survive reopen: resending span 0 changes nothing.
+    db.ingest_spans(vec![span(0, 1, 2.0)]).unwrap();
+    assert_eq!(totals(&db), (197_608, 395_216.0, 2.0));
+}
+
+/// Erasure rebuilds spill incrementally with identical totals under replicated apply levels 1, 2,
+/// and 3.
+#[test]
+fn an_erasure_rebuild_spills_under_replicated_apply_levels_1_2_3() {
+    const IN_SEGMENTS: u64 = 2 * ROLLUP_RECORD_SPILL_THRESHOLD as u64;
+    const SURVIVORS: u64 = IN_SEGMENTS + 1_000;
+    let mut results = Vec::new();
+    for level in [1u32, 2u32, 3u32] {
+        let dir = Directory::new(&format!("erasure_rebuild_apply_l{level}"));
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.create_rollup_view(view_def()).unwrap();
+        for start in (0..IN_SEGMENTS).step_by(8_192) {
+            let end = (start + 8_192).min(IN_SEGMENTS);
+            db.ingest_spans((start..end).map(|i| span(i, 1, 2.0)).collect())
+                .unwrap();
+        }
+        db.ingest_spans(
+            (0..50u64)
+                .map(|i| span_for_user(1_000_000 + i, "erase-me", 1, 9.0))
+                .collect(),
+        )
+        .unwrap();
+        db.flush().unwrap();
+        db.ingest_spans((IN_SEGMENTS..SURVIVORS).map(|i| span(i, 1, 2.0)).collect())
+            .unwrap();
+
+        {
+            let _apply = ReplicatedApplyGuard::enter(0);
+            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+            db.delete_user_data("erase-me").unwrap();
+        }
+        let seq = highest_run_seq(&db);
+        let peak = db.rollup_engine.take_rebuild_peak_hot_records();
+        assert!(
+            seq >= 2,
+            "apply level {level}: erasure rebuild should have spilled incrementally (highest run seq {seq}, peak {peak})"
+        );
+        assert!(peak > 0, "apply level {level}: erasure rebuild observed no chunks");
+        assert!(
+            peak < ROLLUP_RECORD_SPILL_THRESHOLD + 1_024,
+            "apply level {level}: erasure rebuild held {peak} per-span records in memory"
+        );
+        let got = totals(&db);
+        assert_eq!(got, (SURVIVORS, 2.0 * SURVIVORS as f64, 2.0));
+        results.push(got);
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[1], results[2]);
+}
+
+/// In stateless S3 mode, segments arrive whole during an erasure rebuild. Feeding each segment in
+/// 1,024-span slices keeps peak in-memory per-span records below threshold plus one slice, spills
+/// incrementally, and publishes exact totals readable by a fresh node.
+#[test]
+fn a_stateless_erasure_rebuild_feeds_each_segment_in_slices_and_spills() {
+    const SURVIVORS: u64 = 3 * ROLLUP_RECORD_SPILL_THRESHOLD as u64;
+    const PER_SEGMENT: u64 = 50_000;
+    const PREFIX: &str = "rollup-erasure-rebuild-stateless";
+    let dir = Directory::new("erasure_rebuild_stateless");
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+    let db = TrajectDb::open_stateless_s3(
+        Arc::clone(&store),
+        crate::storage::stateless_ingest::StatelessS3Config::new(PREFIX, dir.0.join("writer"))
+            .with_manifest_poll_ttl_ms(0),
+        None,
+    )
+    .unwrap();
+    db.create_rollup_view(view_def()).unwrap();
+
+    for start in (0..SURVIVORS).step_by(PER_SEGMENT as usize) {
+        let end = (start + PER_SEGMENT).min(SURVIVORS);
+        db.ingest_spans((start..end).map(|i| span(i, 1, 2.0)).collect())
+            .unwrap();
+    }
+    db.ingest_spans(
+        (0..100u64)
+            .map(|i| span_for_user(1_000_000 + i, "erase-me", 1, 9.0))
+            .collect(),
+    )
+    .unwrap();
+    let largest = db
+        .stateless_s3()
+        .expect("a stateless engine")
+        .refresh_manifest()
+        .unwrap()
+        .and_then(|m| m.segments.iter().map(|s| s.row_count).max())
+        .unwrap_or(0);
+    assert!(
+        largest >= PER_SEGMENT,
+        "expected large stateless segment, got {largest}"
+    );
+
+    db.delete_user_data("erase-me").unwrap();
+    let seq = highest_run_seq(&db);
+    let peak = db.rollup_engine.take_rebuild_peak_hot_records();
+    assert!(
+        seq >= 3,
+        "stateless erasure rebuild should have spilled incrementally (highest run seq {seq}, peak {peak})"
+    );
+    assert!(peak > 0, "stateless erasure rebuild observed no chunks");
+    assert!(
+        peak < ROLLUP_RECORD_SPILL_THRESHOLD + 1_024,
+        "stateless erasure rebuild of {SURVIVORS} survivors held {peak} per-span records in memory"
+    );
+    assert_eq!(totals(&db), (SURVIVORS, 2.0 * SURVIVORS as f64, 2.0));
+
+    let reader = TrajectDb::open_stateless_s3(
+        Arc::clone(&store),
+        crate::storage::stateless_ingest::StatelessS3Config::new(PREFIX, dir.0.join("reader"))
+            .with_manifest_poll_ttl_ms(0),
+        None,
+    )
+    .unwrap();
+    assert_eq!(totals(&reader), (SURVIVORS, 2.0 * SURVIVORS as f64, 2.0));
+}
+
+/// Erasure rebuilds resolve winners across segments and memtable once per span, keep every
+/// surviving LWW version across spilled runs, and retract accurately on later updates.
+#[test]
+fn an_erasure_rebuild_keeps_lww_versions_across_spilled_runs() {
+    const SURVIVORS: u64 = ROLLUP_RECORD_SPILL_THRESHOLD as u64 + 2_000;
+    let dir = Directory::new("erasure_rebuild_versions");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.create_rollup_view(count_sum_view_def()).unwrap();
+
+    for start in (0..SURVIVORS).step_by(8_192) {
+        let end = (start + 8_192).min(SURVIVORS);
+        db.ingest_spans((start..end).map(|i| span(i, 1, 2.0)).collect())
+            .unwrap();
+    }
+    db.ingest_spans(vec![span_for_user(1_000_000, "erase-me", 1, 9.0)])
+        .unwrap();
+    db.flush().unwrap();
+    // Unflushed version 2 for spans 0..100 at cost 3.0.
+    db.ingest_spans((0..100u64).map(|i| span(i, 2, 3.0)).collect())
+        .unwrap();
+
+    db.delete_user_data("erase-me").unwrap();
+    assert_eq!(count_sum_totals(&db), (67_536, 135_172.0));
+
+    // Span 50,000 lives in a spilled run: updating it to version 2, cost 3.0 adds +1.0 to SUM.
+    db.ingest_spans(vec![span(50_000, 2, 3.0)]).unwrap();
+    assert_eq!(count_sum_totals(&db), (67_536, 135_173.0));
+}
+
+/// A spill failure during an erasure rebuild fails the erasure, refuses view reads while keeping
+/// base rows readable, and recovers to exact totals once the runs directory is restored and the
+/// erasure is retried.
+#[test]
+fn a_spill_error_during_erasure_rebuild_blocks_view_reads_and_recovers_on_retry() {
+    const SURVIVORS: u64 = ROLLUP_RECORD_SPILL_THRESHOLD as u64 + 10;
+    let dir = Directory::new("erasure_rebuild_spill_err");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    db.create_rollup_view(view_def()).unwrap();
+
+    for start in (0..SURVIVORS).step_by(8_192) {
+        let end = (start + 8_192).min(SURVIVORS);
+        db.ingest_spans((start..end).map(|i| span(i, 1, 2.0)).collect())
+            .unwrap();
+    }
+    db.ingest_spans(
+        (0..10u64)
+            .map(|i| span_for_user(1_000_000 + i, "erase-me", 1, 9.0))
+            .collect(),
+    )
+    .unwrap();
+    db.flush().unwrap();
+
+    let runs_dir =
+        crate::streaming::incremental_mv::rollup_record_runs_dir(&db.rollup_snapshot_path());
+    assert!(runs_dir.is_dir(), "expected runs directory after flush");
+    let saved_runs = dir.0.join("saved_runs");
+    std::fs::rename(&runs_dir, &saved_runs).unwrap();
+    std::fs::write(&runs_dir, b"blocker").unwrap();
+
+    assert!(
+        db.delete_user_data("erase-me").is_err(),
+        "erasure must fail when spilling to the runs directory fails"
+    );
+    assert!(
+        db.query_rollup_view("per_min", "", None, None).is_err(),
+        "view reads must be refused while rebuild is pending"
+    );
+    let base = db.query("SELECT count() FROM spans").unwrap();
+    assert_eq!(base.rows[0][0].as_i64(), Some(SURVIVORS as i64));
+
+    std::fs::remove_file(&runs_dir).unwrap();
+    std::fs::rename(&saved_runs, &runs_dir).unwrap();
+    db.delete_user_data("erase-me").unwrap();
+    assert_eq!(totals(&db), (SURVIVORS, 2.0 * SURVIVORS as f64, 2.0));
+}
+
+/// With encryption enabled, an erasure rebuild spills encrypted runs incrementally so no run file
+/// contains plaintext group keys, and totals stay exact across reopen and resend.
+#[test]
+fn an_encrypted_erasure_rebuild_spills_encrypted_runs() {
+    const IN_SEGMENTS: u64 = 3 * ROLLUP_RECORD_SPILL_THRESHOLD as u64;
+    const SURVIVORS: u64 = IN_SEGMENTS + 1_000;
+    let dir = Directory::new("erasure_rebuild_encrypted");
+    let kr = KeyRing::new(1, [0x5a; 32]);
+    let open = || {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.key_ring = Some(kr.clone());
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let db = open();
+    db.create_rollup_view(view_def()).unwrap();
+    for start in (0..IN_SEGMENTS).step_by(8_192) {
+        let end = (start + 8_192).min(IN_SEGMENTS);
+        db.ingest_spans((start..end).map(|i| span(i, 1, 2.0)).collect())
+            .unwrap();
+    }
+    db.ingest_spans(
+        (0..100u64)
+            .map(|i| span_for_user(1_000_000 + i, "erase-me", 1, 9.0))
+            .collect(),
+    )
+    .unwrap();
+    db.flush().unwrap();
+    db.ingest_spans((IN_SEGMENTS..SURVIVORS).map(|i| span(i, 1, 2.0)).collect())
+        .unwrap();
+
+    db.delete_user_data("erase-me").unwrap();
+    let seq = highest_run_seq(&db);
+    let peak = db.rollup_engine.take_rebuild_peak_hot_records();
+    assert!(
+        seq >= 3,
+        "encrypted erasure rebuild should have spilled incrementally (highest run seq {seq}, peak {peak})"
+    );
+    assert!(peak > 0, "encrypted erasure rebuild observed no chunks");
+    assert!(
+        peak < ROLLUP_RECORD_SPILL_THRESHOLD + 1_024,
+        "encrypted erasure rebuild held {peak} per-span records in memory"
+    );
+    assert_eq!(totals(&db), (197_608, 395_216.0, 2.0));
+
+    let runs_dir =
+        crate::streaming::incremental_mv::rollup_record_runs_dir(&db.rollup_snapshot_path());
+    let run_files: Vec<PathBuf> = std::fs::read_dir(&runs_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_str().is_some_and(|n| n.ends_with(".rrun")))
+        .collect();
+    assert!(!run_files.is_empty(), "expected encrypted run files on disk");
+    for run in &run_files {
+        let bytes = std::fs::read(run).unwrap();
+        assert!(
+            !bytes.windows(5).any(|w| w == b"gpt-x"),
+            "encrypted run file {} must not contain plaintext group key",
+            run.display()
+        );
+    }
+    drop(db);
+
+    let db = open();
+    assert_eq!(totals(&db), (197_608, 395_216.0, 2.0));
+    db.ingest_spans(vec![span(0, 1, 2.0)]).unwrap();
+    assert_eq!(totals(&db), (197_608, 395_216.0, 2.0));
+}

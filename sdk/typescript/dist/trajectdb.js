@@ -37,6 +37,7 @@ function encodePathSegment(value, label = "path segment") {
     return encodeURIComponent(value);
 }
 const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+const EXPLICIT_RETRY_AFTER_STATUS = new Set([429, 503]);
 const READ_ONLY_POST_PATHS = new Set([
     "/api/v1/export/parquet",
     "/api/v1/flight/query",
@@ -796,14 +797,15 @@ export class TrajectClient {
         const upperMethod = method.toUpperCase();
         let mutating = upperMethod === "PUT" || upperMethod === "PATCH" || upperMethod === "DELETE";
         let idempotencyKey = extraOpts?.idempotencyKey;
-        let canRetryAfterSend = true;
+        const retryOnlyExplicitRetryAfter = Boolean(extraOpts?.retryOnlyExplicitRetryAfter);
+        let canRetryAfterSend = !retryOnlyExplicitRetryAfter;
         if (upperMethod === "POST") {
             const cls = classifyPostRoute(reqPath, body);
             mutating = cls.mutating;
             if (!idempotencyKey && cls.serverDeduped) {
                 idempotencyKey = crypto.randomUUID();
             }
-            canRetryAfterSend = cls.autoRetryable || Boolean(idempotencyKey);
+            canRetryAfterSend = !retryOnlyExplicitRetryAfter && (cls.autoRetryable || Boolean(idempotencyKey));
         }
         const basePath = this.url.pathname.replace(/\/$/, "");
         const targetPath = `${basePath}${reqPath}`;
@@ -907,7 +909,7 @@ export class TrajectClient {
                 const hasRetryAfter = typeof retryAfterRaw === "string"
                     ? retryAfterRaw.trim().length > 0
                     : Array.isArray(retryAfterRaw) && retryAfterRaw.some((v) => v.trim().length > 0);
-                const isInflight409 = res.status === 409 && Boolean(idempotencyKey) && hasRetryAfter;
+                const isInflight409 = !retryOnlyExplicitRetryAfter && res.status === 409 && Boolean(idempotencyKey) && hasRetryAfter;
                 if (isInflight409) {
                     outcomeAmbiguous = true;
                     if (attempt < this.maxRetries) {
@@ -924,7 +926,10 @@ export class TrajectClient {
                     throw new AmbiguousWriteError(`TrajectDB write outcome unknown after ${attempt + 1} attempts on ${reqPath} ` +
                         `(HTTP 409 in-flight conflict, Idempotency-Key=${idempotencyKey}): ${bodyStr}`, { idempotencyKey: idempotencyKey, path: reqPath, status: 409, body: bodyStr });
                 }
-                if (RETRYABLE_STATUS.has(res.status) && canRetryAfterSend && attempt < this.maxRetries) {
+                const retryableStatusAfterSend = retryOnlyExplicitRetryAfter
+                    ? EXPLICIT_RETRY_AFTER_STATUS.has(res.status) && hasRetryAfter
+                    : RETRYABLE_STATUS.has(res.status) && canRetryAfterSend;
+                if (retryableStatusAfterSend && attempt < this.maxRetries) {
                     const parsedDelay = parseRetryAfterMs(retryAfterRaw, this.backoffMaxMs);
                     const delayMs = parsedDelay !== undefined
                         ? parsedDelay
@@ -1630,7 +1635,8 @@ export class TrajectClient {
         if (opts.if_exists)
             params.push("if_exists=true");
         const qs = params.length > 0 ? `?${params.join("&")}` : "";
-        const r = await this.requestRaw("DELETE", `/api/v1/streaming/rollups/${nameEnc}${qs}`);
+        const hasTenant = typeof opts.tenant_id === "string" && opts.tenant_id.trim().length > 0;
+        const r = await this.requestRaw("DELETE", `/api/v1/streaming/rollups/${nameEnc}${qs}`, undefined, undefined, { retryOnlyExplicitRetryAfter: !hasTenant });
         return parseJsonLossless(r.data.toString("utf8"));
     }
     async listStreamSources(tenantId) {
@@ -1800,7 +1806,7 @@ export class TrajectClient {
         if (opts.if_exists)
             params.push("if_exists=true");
         const qs = params.length > 0 ? `?${params.join("&")}` : "";
-        const r = await this.requestRaw("DELETE", `/api/v1/lake/external-tables/${nameEnc}${qs}`);
+        const r = await this.requestRaw("DELETE", `/api/v1/lake/external-tables/${nameEnc}${qs}`, undefined, undefined, { retryOnlyExplicitRetryAfter: true });
         return parseJsonLossless(r.data.toString("utf8"));
     }
     // Snake-case ergonomic aliases matching Python SDK method names

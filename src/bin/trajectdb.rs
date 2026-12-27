@@ -3,6 +3,8 @@
 //! Stateless S3 Compactor (`compactor`), Deferred S3 GC (`gc`), Native Probes (`healthcheck`, `flush`),
 //! Interactive SQL/ATQL Shell, Demo & Benchmarks.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -83,6 +85,8 @@ unsafe extern "C" {
 fn install_signal_handlers() {
     SIGNAL_STOP.store(false, Ordering::SeqCst);
     #[cfg(unix)]
+    // SAFETY: `handle_posix_signal` is an async-signal-safe `extern "C"` handler that only sets
+    // an atomic flag, and `2`/`15` are standard POSIX `SIGINT`/`SIGTERM` signal numbers.
     unsafe {
         // SIGINT = 2, SIGTERM = 15 on POSIX (Linux & macOS)
         signal(2, handle_posix_signal);
@@ -1826,7 +1830,7 @@ fn parse_raft_peers(spec: &str, self_id: u64) -> Result<HashMap<u64, String>> {
 }
 
 /// Read a minimal HTTP/1.1 request `(method, path, body)` from any `Read` stream (plaintext or TLS),
-/// bounded to 64 KiB headers and 1 MiB body, for Raft `/topology` & `POST /propose` listeners (`TRA-66`).
+/// bounded to 64 KiB headers and 1 MiB body, for Raft `/topology` & `POST /propose` listeners.
 fn read_simple_http_request<R: io::Read>(stream: &mut R) -> Option<(String, String, Vec<u8>)> {
     read_simple_http_request_with(stream, |_, _| true)
 }
@@ -1913,8 +1917,8 @@ fn read_simple_http_request_with<R: io::Read>(
 }
 
 /// Spawn a minimal plaintext `/healthz`, `/readyz`, optional `/topology`, and optional `POST /propose` HTTP listener for Raft or Compactor pods.
-#[allow(clippy::type_complexity)]
-type HealthCallback = Arc<dyn Fn() -> std::result::Result<String, String> + Send + Sync>;
+type HealthCallbackFn = dyn Fn() -> std::result::Result<String, String> + Send + Sync;
+type HealthCallback = Arc<HealthCallbackFn>;
 type ProposeCallback = Arc<dyn Fn(&[u8]) -> (u16, String) + Send + Sync>;
 type MetricsCallback = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -1965,7 +1969,7 @@ fn spawn_simple_health_server_with_metrics(
     )
 }
 
-/// Connections a raft or compactor `--health-bind` listener holds at once (`TRA-111`).
+/// Connections a raft or compactor `--health-bind` listener holds at once.
 const SIMPLE_HEALTH_MAX_CONNS: usize = 256;
 /// Connections one non-loopback peer address may hold on that listener.
 const SIMPLE_HEALTH_MAX_CONNS_PER_IP: usize = 64;
@@ -2259,7 +2263,7 @@ fn simple_health_response(
 }
 
 /// A probe socket reader that marks the connection as having sent data as soon as any read
-/// returns bytes (`TRA-111`). A request that arrives whole in the first read is then never
+/// returns bytes. A request that arrives whole in the first read is then never
 /// taken for a silent connection and evicted while it is being answered.
 struct MarkOnRead<'a> {
     stream: &'a mut TcpStream,
@@ -2304,7 +2308,7 @@ fn serve_simple_health_conn(
     drop(slot);
 }
 
-/// Accept probe connections on `listener` until `shutdown` is set (`TRA-111`). The accept loop
+/// Accept probe connections on `listener` until `shutdown` is set. The accept loop
 /// never reads from a connection: each one is served on its own thread, so a client that sends
 /// slowly or not at all, a slow `/metrics` scrape or a `/propose` waiting for a Raft commit
 /// never delays another probe. Every connection has one first-byte and one header deadline
@@ -2350,15 +2354,16 @@ fn spawn_simple_health_listener(
     Ok(j)
 }
 
+type TopologyProposeFn = Arc<dyn Fn(&[u8]) -> (u16, String) + Send + Sync>;
+
 /// Dedicated concurrent mTLS/HTTPS `/topology` server for Raft control-plane nodes so shard ring
 /// updates are NEVER served over plaintext HTTP when TLS is active, and slow/idle sockets never
 /// stall healthy Coordinators (bounded 16-worker pool + 128-slot queue + 1s handshake deadline).
-#[allow(clippy::type_complexity)]
 fn spawn_tls_topology_server(
     bind: &str,
     tls_srv: TlsServerConfig,
-    topology_fn: Arc<dyn Fn() -> std::result::Result<String, String> + Send + Sync>,
-    propose_fn: Arc<dyn Fn(&[u8]) -> (u16, String) + Send + Sync>,
+    topology_fn: HealthCallback,
+    propose_fn: TopologyProposeFn,
     shutdown: Arc<AtomicBool>,
 ) -> Result<thread::JoinHandle<()>> {
     let listener = TcpListener::bind(bind).map_err(|e| {
@@ -2898,7 +2903,7 @@ struct CoordinatorPgWireHandle {
 impl CoordinatorPgWireHandle {
     fn begin_drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
-        // [RT2-P1-14] Never fall back silently to 127.0.0.1:5432 if `self.addr` is unparseable!
+        // Never fall back silently to 127.0.0.1:5432 if `self.addr` is unparseable!
         if let Ok(sock_addr) = self.addr.parse::<std::net::SocketAddr>() {
             let _ = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(100));
         }
@@ -3002,7 +3007,7 @@ fn handle_coordinator_pg_session(
     let _ = raw_stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut stream = MaybeTlsStream::Plain(raw_stream);
 
-    // Handle at most one optional SSLRequest before StartupMessage (`[RT2-P1-14]`)
+    // Handle at most one optional SSLRequest before StartupMessage
     let mut startup_params: HashMap<String, String> = HashMap::new();
     let mut startup_gucs: Vec<(String, String)> = Vec::new();
     let mut negotiated_tls = false;
@@ -3229,7 +3234,7 @@ fn handle_coordinator_pg_session(
     let mut session_role_locked = false;
 
     // Once `draining` is set, allow any in-flight query to complete cleanly and stop accepting
-    // any subsequent queries (`[RT2-P1-14]`).
+    // any subsequent queries.
     while !shutdown.load(Ordering::Acquire) && !draining.load(Ordering::Acquire) {
         let frame_deadline = Instant::now() + Duration::from_secs(30);
         let mut tag = [0u8; 1];
@@ -3463,7 +3468,6 @@ fn spawn_coordinator_pgwire_server_with_budget(
 /// closed; with the reject share used up as well, the listener stops accepting and new clients
 /// wait in the kernel backlog. This keeps a PGwire flood from using up the descriptors the
 /// coordinator needs for its shard connections.
-#[allow(clippy::too_many_arguments)]
 fn spawn_coordinator_pgwire_server_with_fd_budget(
     bind: &str,
     handler: Arc<dyn ClickHouseTcpHandler>,
@@ -3552,6 +3556,7 @@ fn spawn_coordinator_pgwire_server_with_fd_budget(
                         cc.fetch_add(1, Ordering::AcqRel);
                         let spawned = thread::Builder::new()
                             .name("trajectdb-coord-pgwire-sess".into())
+                            .stack_size(8 * 1024 * 1024)
                             .spawn(move || {
                                 // Held until the session returns and its socket is closed.
                                 let _fd_permit = fd_permit;
@@ -4146,7 +4151,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         ));
     }
     // The WAN mesh, and with it every peer sender, starts only under `--wan-bind`. Refuse peers
-    // without it instead of accepting them and replicating nothing (`TRA-85`).
+    // without it instead of accepting them and replicating nothing.
     if !wan_peer_specs.is_empty() && wan_bind.is_none() {
         return Err(DbError::InvalidArgument(
             "--wan-peers requires --wan-bind (or TRAJECTDB_WAN_BIND); without it no WAN replication starts and the peers would be ignored".into(),
@@ -4517,7 +4522,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(3600);
     // Enforce fail-closed external-write guard BEFORE spawning stream consumers or HTTP/OTLP/PG/
-    // gRPC/CH-TCP listeners whenever this node participates in a Multi-Raft shard group (`TRA-4`/`TRA-15`).
+    // gRPC/CH-TCP listeners whenever this node participates in a Multi-Raft shard group.
     if multi_raft_setup.is_some() {
         db.set_multi_raft_replica_guard(true);
     }
@@ -6122,7 +6127,7 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     cfg.state_dir_is_temp_fallback = explicit_state_dir.is_none()
         && cfg.control_plane.is_none()
         && cfg.raft_http_endpoints.is_empty();
-    // TRA-66: deployments whose temp directory is not persistent (the Helm chart's `/tmp`
+    // deployments whose temp directory is not persistent (the Helm chart's `/tmp`
     // emptyDir) set this so live rebalance is refused unless an explicit --state-dir is given.
     cfg.rebalance_requires_explicit_state_dir = env::var("TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR")
         .ok()
@@ -6137,7 +6142,7 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     // state from the Raft catalog, so neither gets an implicit directory. A standalone one keeps
     // its journal under the OS temp dir, scoped by the bind address AND a hash of the seed ring
     // (--shards / --multi-raft-shards), so an independent cluster that later reuses this port
-    // starts with its own journal instead of recovering this cluster's cut-over ring (TRA-66).
+    // starts with its own journal instead of recovering this cluster's cut-over ring.
     // A legacy journal in the bind-only directory is reused only when its sources match.
     cfg.state_dir = explicit_state_dir;
     if cfg.state_dir_is_temp_fallback {
@@ -6334,12 +6339,12 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         })?;
         cfg = cfg.with_broadcast_join_threshold_bytes(mb.saturating_mul(1024 * 1024));
     }
-    // Wire KMS spill encryption KeyRing into CoordinatorConfig (`[RT2-P0-2]`)!
+    // Wire KMS spill encryption KeyRing into CoordinatorConfig!
     if let Some(spill_kr) = coordinator_ring {
         cfg = cfg.with_spill_key_ring(spill_kr);
     }
     let spill_tde_enabled = cfg.spill_key_ring.is_some();
-    // TRA-27: opt-in automatic span split onto one empty spare shard. Its journal is recovered
+    // opt-in automatic span split onto one empty spare shard. Its journal is recovered
     // here, before any listener binds, so the coordinator never serves a ring it has moved past.
     let spare = parsed.val_or_env("--auto-split-target", "TRAJECTDB_AUTO_SPLIT_TARGET");
     if spare.is_some() && parsed.val_or_env("--state-dir", "TRAJECTDB_STATE_DIR").is_none() {
@@ -6527,7 +6532,7 @@ fn cmd_raft(args: &[String]) -> Result<()> {
             "raft refusing non-loopback bind without mutual TLS (--tls-cert, --tls-key, AND --tls-client-ca); pass --allow-insecure-bind for isolated dev".into(),
         ));
     }
-    // TRA-371: the plaintext `/topology` + `POST /propose` listeners carry no authentication, so
+    // the plaintext `/topology` + `POST /propose` listeners carry no authentication, so
     // they follow the same loopback rule as `--bind`. `--topology-bind` exists only to serve them,
     // so a non-loopback plaintext topology bind is refused outright.
     let topology_bind = parsed.val_or_env("--topology-bind", "TRAJECTDB_TOPOLOGY_BIND");
@@ -6615,7 +6620,7 @@ fn cmd_raft(args: &[String]) -> Result<()> {
     let health_join = if let Some(hb) = parsed.val_or_env("--health-bind", "TRAJECTDB_HEALTH_BIND") {
         let n_ready = node.clone();
         // NEVER expose `/topology` or `/propose` over plaintext HTTP when TLS is active!
-        // TRA-371: without TLS they carry no authentication, and the container images set
+        // without TLS they carry no authentication, and the container images set
         // `TRAJECTDB_HEALTH_BIND=0.0.0.0:8081` for every subcommand. Serve them on the probe
         // listener only for a loopback health bind or with an explicit `--allow-insecure-bind`;
         // otherwise the listener answers `/healthz`, `/readyz` and `/metrics` only.
@@ -7040,7 +7045,7 @@ fn cmd_gc(args: &[String]) -> Result<()> {
     })?;
     let prefixes =
         with_stateless_env_prefix(resolve_object_store_prefixes(&parsed, default_prefix)?)?;
-    // [RT2-P1-16] Wire KMS KeyRing into both StatelessCompactor and ManifestCatalog so GC can
+    // Wire KMS KeyRing into both StatelessCompactor and ManifestCatalog so GC can
     // decrypt KMS-encrypted CATV3 roots and reclaim obsolete CATL3 leaves!
     let keyring = load_keyring(&parsed)?;
     let gc_grace_secs = parsed
@@ -9237,7 +9242,7 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
     let public_key_opt = parsed.val("--public-key");
     let force_fetch = parsed.bools.contains("--fetch-attestation-key");
     // `--bundle` with an explicit `--url` flag (never TRAJECTDB_URL) also asks that node whether
-    // the bundle's audit tip is still in its verified ledger (`TRA-72`).
+    // the bundle's audit tip is still in its verified ledger.
     let ledger_url = if bundle_opt.is_some() {
         parsed.val("--url")
     } else {
@@ -9337,7 +9342,7 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
         }
         let report = json::parse(&body)?;
 
-        // Fail-closed cryptographic verification of the signed Hybrid PQ ComplianceEvidenceBundle (`[RT5-P0-5]`)!
+        // Fail-closed cryptographic verification of the signed Hybrid PQ ComplianceEvidenceBundle!
         // Never trust a bare unsigned `{"all_passed": true}` JSON response.
         let bundle_val = report.get("bundle").ok_or_else(|| {
             DbError::Corruption(
@@ -9463,7 +9468,7 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
 }
 
 /// Ask the node at `url` to re-check a stored, already offline-verified bundle against its own
-/// audit ledger (`POST /api/v1/security/compliance-report/verify`, `TRA-72`). Returns the base URL
+/// audit ledger (`POST /api/v1/security/compliance-report/verify`). Returns the base URL
 /// and the server's answer. A signature the node rejects and a missing audit tip are reported
 /// as separate errors.
 fn cli_check_compliance_bundle_in_ledger(
@@ -12942,7 +12947,7 @@ mod tests {
         }
     }
 
-    /// TRA-111: the raft and compactor `--health-bind` listener. The old listener read each
+    /// the raft and compactor `--health-bind` listener. The old listener read each
     /// connection inline on its one accept thread with a fresh 5 s timeout per read, so one
     /// client sending a header line every 200 ms, or a few silent sockets, held every probe for
     /// seconds, and a slow `/metrics` callback did too. Every probe below must answer within
@@ -13051,7 +13056,7 @@ mod tests {
         accept.join().unwrap();
     }
 
-    /// TRA-394 A-9: `serve` and `reader` pass these flags through `http_admission_overrides`
+    /// A-9: `serve` and `reader` pass these flags through `http_admission_overrides`
     /// with `?`, so a malformed or zero value stops startup with InvalidArgument instead of
     /// falling back to the derived default.
     #[test]
@@ -15339,7 +15344,7 @@ mod tests {
             .expect_err("unexpected unsigned top-level field must be rejected");
         assert!(format!("{err_extra}").contains("forged_claim"));
 
-        // 4. TRA-72: the unsigned `ledger_check` that `--bundle --url --json` adds to its report is
+        // 4. the unsigned `ledger_check` that `--bundle --url --json` adds to its report is
         // not bundle input either; an envelope carrying one is rejected like any unknown field.
         let mut ledger_check_map = valid_map.clone();
         let mut ledger_check = BTreeMap::new();
@@ -15353,7 +15358,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-72: `serve` shutdown must anchor buffered read outcomes even when the storage flush
+    /// `serve` shutdown must anchor buffered read outcomes even when the storage flush
     /// fails, and must still report that flush error.
     #[test]
     fn tra72_shutdown_audit_checkpoint_runs_when_storage_flush_fails() {

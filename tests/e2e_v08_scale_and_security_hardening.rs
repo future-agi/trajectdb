@@ -289,7 +289,7 @@ fn test_1_tenant_write_scope_duplicate_role_reject_and_per_thread_set_role() {
         "rejected batch must not half-mutate earlier spans"
     );
 
-    // Case-spoofing bypass attempt (`Project_ID = 'tenant_b'`) MUST ALSO be rejected!
+    // Case-spoofing circumvention attempt (`Project_ID = 'tenant_b'`) MUST ALSO be rejected!
     let mut case_spoof = make_span("case_spoof", "u1", None, base_ns + 2_000);
     case_spoof.attributes.insert(
         "Project_ID".to_string(),

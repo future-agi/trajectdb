@@ -245,12 +245,14 @@ impl HotMergePlan {
             let mut emitted = out.segments.len();
             let pairs = ColumnarSegment::write_bounded_segments_returning_order(
                 &self.dir,
-                min_lsn,
-                max_lsn,
                 spans,
-                self.key_ring.clone(),
-                self.merkle.as_ref(),
-                self.compression_profile,
+                super::BoundedSegmentWriteOptions {
+                    min_lsn,
+                    max_lsn,
+                    key_ring: self.key_ring.clone(),
+                    merkle_handle: self.merkle.as_ref(),
+                    profile: self.compression_profile,
+                },
                 || {
                     if *next_off >= self.reserved_ids {
                         return Ok(None);

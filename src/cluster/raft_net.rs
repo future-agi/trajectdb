@@ -286,7 +286,7 @@ impl ClusterCatalogStateMachine {
 
     /// The control-plane `/propose` reply: `ok` and the committed catalog `epoch`, written as a
     /// JSON integer through `i64::MAX` and as a decimal string above it, so it never turns
-    /// negative (`TRA-65`).
+    /// negative.
     pub fn proposal_json(epoch: u64) -> JsonValue {
         JsonValue::Object(BTreeMap::from([
             ("ok".to_string(), JsonValue::Bool(true)),

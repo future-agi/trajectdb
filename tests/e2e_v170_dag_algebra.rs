@@ -1,4 +1,4 @@
-//! End-to-End Parity, Scale, Determinism, and Adversarial Security Tests for
+//! End-to-End Parity, Scale, Determinism, and Hardening Security Tests for
 //! TrajectDB v1.7.0 Factorized Homomorphic Merkle-DAG Query Algebra (`src/query/dag_algebra.rs`).
 
 use std::collections::{HashMap, HashSet};

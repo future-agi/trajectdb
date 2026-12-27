@@ -8,7 +8,7 @@
 //! 2. `.tdv` Roaring Deletion Vector integration + graceful legacy `.tseg` compatibility (`Ok(None)`)
 //!    + retired `.tidx` sidecar cleanup on drop/compaction.
 //! 3. S3 byte-range coalescing (`12 -> 2` GETs), range-only term queries without full-file load,
-//!    `TIX1` CRC32C tamper rejection & zip-bomb guards, and S3 ObjectStore publish/mount lifecycle.
+//!    `TIX1` CRC32C tamper rejection & oversized compressed payload guards, and S3 ObjectStore publish/mount lifecycle.
 //! 4. Overflow-row mathematical soundness (`RoaringBitmap32` guarantees 0 false negatives on 100 KB
 //!    oversized spans & unresolved Merkle-DAG refs while still pruning >99% of normal spans).
 
@@ -569,7 +569,7 @@ fn test_3_s3_range_coalescing_corrupt_safety_and_object_store_publish_mount() {
         Err(DbError::Corruption(_))
     ));
 
-    // 4. Craft a zip-bomb `TIX1` buffer with VALID footer CRC + VALID full-file CRC claiming
+    // 4. Craft a oversized compressed payload `TIX1` buffer with VALID footer CRC + VALID full-file CRC claiming
     //    500,000 anchor blocks inside a tiny 100-byte payload!
     let empty_ov = DeletionVector::new(1).encode();
     let mut bomb_foot_body = Vec::new();
@@ -970,7 +970,7 @@ fn test_5_kms_encrypted_tidx_envelope_rotation_s3_and_downgrade_protection() {
         2 // indices 9 and 64 in spans[0..100]
     );
 
-    // 3. Security checks: wrong key, missing key, 1-bit tamper, cross-segment swap, & downgrade attack!
+    // 3. Security checks: wrong key, missing key, 1-bit tamper, cross-segment swap, & downgrade malformed input!
     assert!(matches!(
         SegmentFstIndex::open_with_keyring(seg1.tidx_path(), Some(&wrong_ring)),
         Err(DbError::Corruption(_))
@@ -995,7 +995,7 @@ fn test_5_kms_encrypted_tidx_envelope_rotation_s3_and_downgrade_protection() {
         ColumnarSegment::open_footer_only_with_keyring(&seg2.path, Some(key_ring.clone())),
         Err(DbError::Corruption(_))
     ));
-    // Downgrade attack: replace encrypted seg2.tidx with plaintext TIX1 -> MUST be rejected!
+    // Downgrade malformed input: replace encrypted seg2.tidx with plaintext TIX1 -> MUST be rejected!
     let plain_refs: Vec<&Span> = spans[0..100].iter().collect();
     let plain_tix1 = SegmentFstIndex::build_bytes(102, &plain_refs, None).unwrap();
     fs::write(seg2.tidx_path(), &plain_tix1).unwrap();
