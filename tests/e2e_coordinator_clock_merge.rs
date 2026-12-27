@@ -931,3 +931,280 @@ fn coordinator_aggregate_alias_queries_preserve_baseline_behavior() {
         assert_eq!(rows.len(), expected_rows, "row count for `{sql}`: {rows:?}");
     }
 }
+
+/// Compare 3-shard coordinator vs 1-server reference where `clock_col` holds a per-row
+/// evaluated clock expression (such as `CAST('now' AS DateTime)` or `now('UTC')`) alongside
+/// `*` / `s.*` expanded columns:
+/// - Column names, row count, and every non-clock column match the single server exactly.
+/// - Every row's clock value is a non-null timestamp within `clock_tol_ns` of the single server.
+fn assert_per_row_clock_query_matches(
+    fx: &ClusterFixture,
+    sql: &str,
+    clock_col: usize,
+    clock_tol_ns: i64,
+) {
+    let (c_cols, mut c_rows) = query_ok(fx.coord_addr(), sql);
+    let (r_cols, mut r_rows) = query_ok(fx.ref_addr(), sql);
+    assert_eq!(c_cols, r_cols, "column names differ for `{sql}`");
+    assert_eq!(
+        c_rows.len(),
+        r_rows.len(),
+        "row count differs for `{sql}`: coord={c_rows:?} ref={r_rows:?}"
+    );
+    assert!(!c_rows.is_empty(), "expected non-empty rows for `{sql}`");
+
+    c_rows.sort_by_key(|r| sort_key(r, Some(clock_col)));
+    r_rows.sort_by_key(|r| sort_key(r, Some(clock_col)));
+
+    for (ri, (cr, rr)) in c_rows.iter().zip(r_rows.iter()).enumerate() {
+        for ci in 0..cr.len() {
+            if ci == clock_col {
+                match (&cr[ci], &rr[ci]) {
+                    (JsonValue::Int(cv), JsonValue::Int(rv)) => {
+                        let diff = (cv - rv).abs();
+                        assert!(
+                            diff <= clock_tol_ns,
+                            "clock drift too large for `{sql}` row {ri}: coord={cv} ref={rv} diff={diff}"
+                        );
+                    }
+                    (a, b) => panic!("clock type mismatch for `{sql}`: coord={a:?} ref={b:?}"),
+                }
+            } else {
+                assert!(
+                    json_approx_eq(&cr[ci], &rr[ci], 0.0),
+                    "col {ci} ({}) mismatch for `{sql}` row {ri}: coord={:?} ref={:?}",
+                    c_cols[ci], cr[ci], rr[ci]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn coordinator_shuffle_star_and_unaliased_clock_names_match_single_server() {
+    let fx = ClusterFixture::new("tdb_clock_shuffle_star_names");
+    fx.populate_three_shard_dataset();
+    let tol = 30 * (SEC_NS as i64);
+    let now = now_unix_nanos();
+
+    // Populate two users with distinct conversation_count values across two shards.
+    for (shard, user_id, conv_count) in [(0usize, "user_alpha", 2usize), (1usize, "user_beta", 5usize)] {
+        for c in 0..conv_count {
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "user_conv".into(),
+                model: "alpha".into(),
+                user_id: user_id.into(),
+                conversation_id: format!("{user_id}_conv_{c}"),
+                start_ns: now.saturating_sub(300 * SEC_NS) + (c as u64) * SEC_NS,
+                end_ns: now.saturating_sub(300 * SEC_NS) + (c as u64) * SEC_NS + 100_000_000,
+                ..Span::default()
+            };
+            fx.shard_dbs[shard].ingest_span(span.clone()).unwrap();
+            fx.reference.ingest_span(span).unwrap();
+        }
+    }
+
+    // SELECT *, CAST('now' AS DateTime) AS ts FROM users preserves every user's
+    // own conversation_count (and every other expanded column) matching single-server output.
+    let users_sql = "SELECT *, CAST('now' AS DateTime) AS ts FROM users";
+    let (u_cols, u_rows) = query_ok(fx.coord_addr(), users_sql);
+    let ts_col = u_cols
+        .iter()
+        .position(|c| c == "ts")
+        .expect("ts column in users query");
+    let uid_col = u_cols
+        .iter()
+        .position(|c| c == "user_id")
+        .expect("user_id column in users query");
+    let conv_col = u_cols
+        .iter()
+        .position(|c| c == "conversation_count")
+        .expect("conversation_count column in users query");
+    assert_per_row_clock_query_matches(&fx, users_sql, ts_col, tol);
+    let mut conv_by_user = std::collections::BTreeMap::new();
+    for row in &u_rows {
+        let uid = row[uid_col].as_str().unwrap_or("").to_string();
+        let conv = row[conv_col].as_i64().unwrap();
+        conv_by_user.insert(uid, conv);
+    }
+    assert_eq!(conv_by_user.get("user_alpha"), Some(&2), "user_alpha conversation_count: {u_rows:?}");
+    assert_eq!(conv_by_user.get("user_beta"), Some(&5), "user_beta conversation_count: {u_rows:?}");
+
+    // Folded 0-arg now() alongside SELECT * FROM users keeps every column intact with one unified ts.
+    let users_now_sql = "SELECT *, now() AS ts FROM users";
+    assert_clock_query_matches(&fx, users_now_sql, ts_col, false, 0.0, tol);
+
+    // SELECT s.*, now('UTC') AS ts over a shuffled join preserves every span's own
+    // columns (notably column 1 `span_id`) without overwriting them.
+    let assert_join_star_preserves_span_cols = |sql: &str, expect_unified_ts: bool| {
+        let (c_cols, c_rows) = query_ok(fx.coord_addr(), sql);
+        let (r_cols, r_rows) = query_ok(fx.ref_addr(), sql);
+        assert_eq!(
+            c_rows.len(),
+            r_rows.len(),
+            "row count differs for `{sql}`"
+        );
+        assert!(!c_rows.is_empty(), "expected non-empty rows for `{sql}`");
+
+        let c_idx = |name: &str| {
+            c_cols
+                .iter()
+                .position(|c| c == name)
+                .unwrap_or_else(|| panic!("missing coord column `{name}` for `{sql}`"))
+        };
+        let r_idx = |name: &str| {
+            r_cols
+                .iter()
+                .position(|c| c == name)
+                .unwrap_or_else(|| panic!("missing ref column `{name}` for `{sql}`"))
+        };
+
+        let c_tid = c_idx("trace_id");
+        let c_sid = c_idx("span_id");
+        let c_ts = c_idx("ts");
+        let r_tid = r_idx("trace_id");
+        let r_sid = r_idx("span_id");
+        let r_ts = r_idx("ts");
+
+        // Every joined row must keep its own distinct span_id (column 1 in `s.*`).
+        let distinct_spans: BTreeSet<String> = c_rows
+            .iter()
+            .map(|r| r[c_sid].to_canonical_string())
+            .collect();
+        assert_eq!(
+            distinct_spans.len(),
+            c_rows.len(),
+            "span_id column overwritten in `{sql}`: {distinct_spans:?}"
+        );
+
+        if expect_unified_ts {
+            let distinct_ts: BTreeSet<String> = c_rows
+                .iter()
+                .map(|r| r[c_ts].to_canonical_string())
+                .collect();
+            assert_eq!(
+                distinct_ts.len(),
+                1,
+                "expected single unified ts for `{sql}`, got {distinct_ts:?}"
+            );
+        }
+
+        let mut ref_by_key = std::collections::BTreeMap::new();
+        for row in &r_rows {
+            let key = (
+                row[r_tid].to_canonical_string(),
+                row[r_sid].to_canonical_string(),
+            );
+            ref_by_key.insert(key, row);
+        }
+
+        for row in &c_rows {
+            let key = (
+                row[c_tid].to_canonical_string(),
+                row[c_sid].to_canonical_string(),
+            );
+            let r_row = ref_by_key
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing ref row for key {key:?} in `{sql}`"));
+            for col in [
+                "trace_id",
+                "span_id",
+                "name",
+                "model",
+                "start_ns",
+                "end_ns",
+                "input_tokens",
+                "output_tokens",
+                "cost_usd",
+            ] {
+                let cv = &row[c_idx(col)];
+                let rv = &r_row[r_idx(col)];
+                assert!(
+                    json_approx_eq(cv, rv, 0.0),
+                    "col `{col}` mismatch for `{sql}` key {key:?}: coord={cv:?} ref={rv:?}"
+                );
+            }
+            match (&row[c_ts], &r_row[r_ts]) {
+                (JsonValue::Int(cv), JsonValue::Int(rv)) => {
+                    assert!(
+                        (cv - rv).abs() <= tol,
+                        "ts drift too large for `{sql}` key {key:?}: coord={cv} ref={rv}"
+                    );
+                }
+                (a, b) => panic!("ts type mismatch for `{sql}`: coord={a:?} ref={b:?}"),
+            }
+        }
+    };
+
+    assert_join_star_preserves_span_cols(
+        "SELECT s.*, now('UTC') AS ts FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id",
+        false,
+    );
+    assert_join_star_preserves_span_cols(
+        "SELECT s.*, now() AS ts FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id",
+        true,
+    );
+
+    // Unaliased `now() - s.start_ns` over a shuffled join keeps default_expr_name
+    // `NOW() - start_ns` and evaluates against one coordinator clock reading.
+    let join_diff_sql =
+        "SELECT s.trace_id, now() - s.start_ns FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id";
+    let (jd_cols, mut jd_c_rows) = query_ok(fx.coord_addr(), join_diff_sql);
+    let (_, mut jd_r_rows) = query_ok(fx.ref_addr(), join_diff_sql);
+    assert_eq!(
+        jd_cols,
+        vec!["trace_id".to_string(), "NOW() - start_ns".to_string()],
+        "unexpected column names for `{join_diff_sql}`"
+    );
+    assert_eq!(jd_c_rows.len(), jd_r_rows.len(), "row count differs for `{join_diff_sql}`");
+    assert!(!jd_c_rows.is_empty());
+    jd_c_rows.sort_by_key(|r| sort_key(r, Some(1)));
+    jd_r_rows.sort_by_key(|r| sort_key(r, Some(1)));
+    let mut jd_deltas: BTreeSet<i64> = BTreeSet::new();
+    for (cr, rr) in jd_c_rows.iter().zip(jd_r_rows.iter()) {
+        assert_eq!(cr[0], rr[0], "trace_id mismatch for `{join_diff_sql}`");
+        let cv = cr[1].as_i64().expect("int clock diff on coordinator");
+        let rv = rr[1].as_i64().expect("int clock diff on reference");
+        let delta = cv - rv;
+        assert!(delta.abs() <= tol, "clock diff drift too large: coord={cv} ref={rv}");
+        jd_deltas.insert(delta);
+    }
+    assert_eq!(
+        jd_deltas.len(),
+        1,
+        "join rows used different clock readings for `{join_diff_sql}`: {jd_deltas:?}"
+    );
+
+    // Unaliased `now() - INTERVAL 1 HOUR` over a shuffled join keeps default_expr_name
+    // `NOW() - INTERVAL(1,'HOUR')` and returns a single unified clock value across all rows.
+    let join_interval_sql =
+        "SELECT s.trace_id, now() - INTERVAL 1 HOUR FROM spans s JOIN scores sc ON s.trace_id = sc.trace_id";
+    let (ji_cols, mut ji_c_rows) = query_ok(fx.coord_addr(), join_interval_sql);
+    let (_, mut ji_r_rows) = query_ok(fx.ref_addr(), join_interval_sql);
+    assert_eq!(
+        ji_cols,
+        vec!["trace_id".to_string(), "NOW() - INTERVAL(1,'HOUR')".to_string()],
+        "unexpected column names for `{join_interval_sql}`"
+    );
+    assert_eq!(ji_c_rows.len(), ji_r_rows.len(), "row count differs for `{join_interval_sql}`");
+    assert!(!ji_c_rows.is_empty());
+    let ji_distinct_clocks: BTreeSet<String> = ji_c_rows
+        .iter()
+        .map(|r| r[1].to_canonical_string())
+        .collect();
+    assert_eq!(
+        ji_distinct_clocks.len(),
+        1,
+        "cluster returned multiple clock values for `{join_interval_sql}`: {ji_distinct_clocks:?}"
+    );
+    ji_c_rows.sort_by_key(|r| sort_key(r, Some(1)));
+    ji_r_rows.sort_by_key(|r| sort_key(r, Some(1)));
+    for (cr, rr) in ji_c_rows.iter().zip(ji_r_rows.iter()) {
+        assert_eq!(cr[0], rr[0], "trace_id mismatch for `{join_interval_sql}`");
+        let cv = cr[1].as_i64().expect("int clock interval on coordinator");
+        let rv = rr[1].as_i64().expect("int clock interval on reference");
+        assert!((cv - rv).abs() <= tol, "clock interval drift too large: coord={cv} ref={rv}");
+    }
+}

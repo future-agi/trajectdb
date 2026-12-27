@@ -18720,7 +18720,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                         )
                     {
                         if alias.is_none() {
-                            *alias = format_expr_label(expr);
+                            *alias = Some(crate::query::executor::default_expr_name(expr));
                         }
                         let taken = std::mem::replace(
                             expr,
@@ -18738,7 +18738,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                         *ge = crate::query::executor::fold_query_clock_consts(taken, shuffle_now_ns);
                     }
                 }
-                let mut qr = if can_shuffle_join {
+                let qr = if can_shuffle_join {
                     {
                         // Use the physical name as the merge key as well as the scan
                         // target across top-level sources, derived subqueries, and CTEs,
@@ -18869,7 +18869,6 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 } else {
                     exchange.execute_entity_shuffle_query(sel, start)?
                 };
-                unify_pure_clock_columns(&mut qr.rows, sel);
                 return Ok(MergedQueryResult {
                     columns: qr.columns,
                     rows: qr.rows.into_iter().map(JsonValue::Array).collect(),
