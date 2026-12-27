@@ -4392,6 +4392,28 @@ pub fn check_uniform_binary_versions(
 /// appending to Raft so an `adopt_apply_level` between probe and propose fails closed with HTTP 503.
 pub const EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY: &str = "expected_spans_clear_apply_level";
 
+/// Optional top-level boolean key on `/raft/group/<sid>/propose` asking the shard leader to run a
+/// read-only trial of the query part of a replicated DELETE, UPDATE, ALTER TABLE, view, REFRESH,
+/// PROMOTE, EXECUTE, migration, or rollback before appending it to the Raft log. Older leaders
+/// ignore the key; without it (older coordinator) the leader skips the trial.
+pub const LEADER_TRIAL_KEY: &str = "leader_trial";
+
+/// Exact message prefix returned inside [`DbError::ResourceExhausted`] when a shard leader refuses
+/// a write during its pre-append query trial (nothing was appended to the Raft log on this shard).
+pub(crate) const LEADER_TRIAL_REFUSAL_PREFIX: &str =
+    "refused before the log, this attempt wrote nothing on this shard: ";
+
+/// `true` when `msg` is a shard leader's pre-append query trial refusal text.
+pub(crate) fn is_leader_trial_refusal_msg(msg: &str) -> bool {
+    msg.starts_with(LEADER_TRIAL_REFUSAL_PREFIX)
+}
+
+/// `true` when `err` is a shard leader's pre-append query trial refusal ([`DbError::ResourceExhausted`]
+/// carrying [`LEADER_TRIAL_REFUSAL_PREFIX`]).
+pub(crate) fn is_leader_trial_refusal_error(err: &DbError) -> bool {
+    matches!(err, DbError::ResourceExhausted(msg) if is_leader_trial_refusal_msg(msg))
+}
+
 /// Check that every shard participating in `ALTER TABLE spans CLEAR COLUMN` uses the same
 /// clear-column apply semantics (all below `LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`, or all at or
 /// above it). Returns `Ok(None)` for `<= 1` shard, `Ok(Some(1))` when all shards are at level 1,
@@ -10189,6 +10211,49 @@ impl Drop for ProposerHttpIdempGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct LeaderTrialPlan {
+    apply_level: u32,
+    sql_texts: Vec<(String, crate::query::lexer::SqlDialect)>,
+    role: Option<String>,
+    active_database: Option<String>,
+    branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaderTrialMode {
+    /// Caller did not request a leader trial.
+    Disabled,
+    /// First pass: run all pre-checks, then return `TrialNeeded` if the statement has a reading
+    /// part to try before appending.
+    CheckAndRequest,
+    /// Second pass after the trial completed without refusal: skip requesting another trial and
+    /// pin `pre_check_apply_level` to the tried level.
+    AlreadyTried(u32),
+}
+
+#[derive(Debug)]
+enum LocalProposeStep {
+    Done(LocalProposeResult),
+    TrialNeeded(LeaderTrialPlan),
+}
+
+struct LeaderTrialSlotGuard<'a> {
+    group: &'a ShardRaftGroup,
+}
+
+impl Drop for LeaderTrialSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .group
+            .leader_trial_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = false;
+        self.group.leader_trial_cv.notify_one();
+    }
+}
+
 #[derive(Debug)]
 enum LocalProposeResult {
     Appended {
@@ -10245,6 +10310,11 @@ pub struct ShardRaftGroup {
     /// No schema change is then appended between another write's pre-check and that write's
     /// append. Acquire it before `runtime`.
     catalog_order: RwLock<()>,
+    /// Serializes pre-append leader query trials on this shard (one trial per shard at a time;
+    /// others wait in line up to half of their proposal's time). Never acquired while holding
+    /// `catalog_order`, `apply_lock`, or `runtime`, and never held across shard-lock acquisition.
+    leader_trial_lock: Mutex<bool>,
+    leader_trial_cv: Condvar,
     /// `ShardRaftConfig::apply_level_max_override`, entered as a
     /// `crate::cluster::apply_level::SupportedApplyLevelScope` wherever this group checks or
     /// advertises apply levels.
@@ -10803,6 +10873,8 @@ impl ShardRaftGroup {
             snapshot_threshold: cfg.snapshot_threshold,
             key_ring: group_key_ring,
             catalog_order: RwLock::new(()),
+            leader_trial_lock: Mutex::new(false),
+            leader_trial_cv: Condvar::new(),
             apply_level_max_override: cfg.apply_level_max_override,
             auto_snapshot_repair_delay_ms: cfg.auto_snapshot_repair_delay_ms,
             preserve_downgrade: cfg.preserve_downgrade,
@@ -18374,6 +18446,160 @@ impl ShardRaftGroup {
     /// handed to the Raft log. An error returned while it is still `false` is the leader's own
     /// refusal of the command; nothing was appended, so the refusal is the definite answer and a
     /// retry of the same command gets it again.
+    /// Retryable refusal returned when a proposal's time runs out after a leader trial and
+    /// before anything is appended to the Raft log. Uses the schema-wait refusal text so
+    /// [`ProposeRefusalClass::of_refusal`] marks it `unavailable` rather than reporting an
+    /// unknown outcome via `Timeout`.
+    fn leader_trial_no_time_left_refusal(&self) -> DbError {
+        let last_cat_idx = self
+            .runtime
+            .lock()
+            .map(|rt| rt.last_catalog_change_index)
+            .unwrap_or(0);
+        DbError::ResourceExhausted(format!(
+            "shard {}: the leader has not yet applied an earlier schema change              (log index {}); retry the write",
+            self.shard_id, last_cat_idx
+        ))
+    }
+
+    /// Run a read-only leader trial for `plan` with NO shard lock held, serialized per shard.
+    ///
+    /// Waiting in line and running the trial share at most half of the proposal's time
+    /// (`half_deadline`). Refuses with [`DbError::ResourceExhausted`] prefixed by
+    /// [`LEADER_TRIAL_REFUSAL_PREFIX`] when the trial meets the memory limit `T`, runs longer
+    /// than `max_query_ms`, or is ended by shutdown or cancel. In every other case (finished,
+    /// deterministic apply-recordable error, or only the half-time budget elapsed while
+    /// `max_query_ms` allowed more), returns `Ok(())` so the caller proceeds to append — unless
+    /// `proposal_deadline` has already expired, in which case it returns the retryable
+    /// schema-wait refusal.
+    fn run_leader_trial(
+        &self,
+        plan: &LeaderTrialPlan,
+        half_deadline: Instant,
+        proposal_deadline: Instant,
+    ) -> Result<()> {
+        let mut active = self
+            .leader_trial_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active {
+            if self.shutdown.load(Ordering::Acquire)
+                || self.db.shutdown_cancel_flag().load(Ordering::Acquire)
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "{LEADER_TRIAL_REFUSAL_PREFIX}server is shutting down"
+                )));
+            }
+            let now = Instant::now();
+            if now >= half_deadline {
+                drop(active);
+                if Instant::now() >= proposal_deadline {
+                    return Err(self.leader_trial_no_time_left_refusal());
+                }
+                return Ok(());
+            }
+            let wait_step = (half_deadline - now).min(Duration::from_millis(25));
+            active = self
+                .leader_trial_cv
+                .wait_timeout(active, wait_step)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        if self.shutdown.load(Ordering::Acquire)
+            || self.db.shutdown_cancel_flag().load(Ordering::Acquire)
+        {
+            return Err(DbError::ResourceExhausted(format!(
+                "{LEADER_TRIAL_REFUSAL_PREFIX}server is shutting down"
+            )));
+        }
+        let trial_start = Instant::now();
+        if trial_start >= half_deadline {
+            drop(active);
+            if trial_start >= proposal_deadline {
+                return Err(self.leader_trial_no_time_left_refusal());
+            }
+            return Ok(());
+        }
+        *active = true;
+        drop(active);
+        let _slot_guard = LeaderTrialSlotGuard { group: self };
+
+        let max_query_ms = self.db.configured_max_query_ms();
+        let query_deadline = max_query_ms.map(|ms| trial_start + Duration::from_millis(ms));
+        let trial_end_time = match query_deadline {
+            Some(qd) => qd.min(half_deadline),
+            None => half_deadline,
+        };
+        let t_bytes = self.db.effective_entry_memory_limit_bytes(plan.apply_level);
+
+        let (trial_res, recorded_by_apply) = {
+            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(plan.apply_level);
+            let _replicated = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _trial = crate::engine::LeaderTrialGuard::enter(crate::engine::LeaderTrial {
+                memory_limit_bytes: t_bytes,
+                deadline: Some(trial_end_time),
+                cancel: Some(Arc::clone(&self.shutdown)),
+            });
+            let res = crate::query::executor::try_statement_batch_queries(
+                &self.db,
+                &plan.sql_texts,
+                plan.role.as_deref(),
+                plan.active_database.as_deref(),
+                plan.branch.as_deref(),
+            );
+            let recorded = res
+                .as_ref()
+                .err()
+                .is_some_and(|e| AppliedEntryError::from_apply_error(e, true).is_some());
+            (res, recorded)
+        };
+
+        let now = Instant::now();
+        let shutting_down = self.shutdown.load(Ordering::Acquire)
+            || self.db.shutdown_cancel_flag().load(Ordering::Acquire);
+        if shutting_down {
+            return Err(DbError::ResourceExhausted(format!(
+                "{LEADER_TRIAL_REFUSAL_PREFIX}server is shutting down"
+            )));
+        }
+        if let Err(ref err) = trial_res {
+            match err {
+                DbError::QueryCancelled(m) => {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "{LEADER_TRIAL_REFUSAL_PREFIX}{m}"
+                    )));
+                }
+                DbError::Unavailable {
+                    reason: "server_shutdown",
+                    msg,
+                    ..
+                } => {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "{LEADER_TRIAL_REFUSAL_PREFIX}{msg}"
+                    )));
+                }
+                DbError::ResourceExhausted(m) if !recorded_by_apply => {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "{LEADER_TRIAL_REFUSAL_PREFIX}{m}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if let Some(qd) = query_deadline
+            && now >= qd
+        {
+            let ms = max_query_ms.unwrap_or(0);
+            return Err(DbError::ResourceExhausted(format!(
+                "{LEADER_TRIAL_REFUSAL_PREFIX}query exceeded max_query_ms ({ms} ms)"
+            )));
+        }
+        if now >= proposal_deadline {
+            return Err(self.leader_trial_no_time_left_refusal());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn propose_cmd_local_within(
         &self,
@@ -18392,6 +18618,8 @@ impl ShardRaftGroup {
             issuer,
             &[],
             catalog_wait,
+            None,
+            false,
             reached_log,
             enable_http_idemp,
         )
@@ -18406,45 +18634,94 @@ impl ShardRaftGroup {
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
+        proposal_budget: Option<(Instant, Duration)>,
+        leader_trial: bool,
         reached_log: &mut bool,
         enable_http_idemp: bool,
     ) -> Result<LocalProposeResult> {
-        let catalog_deadline = Instant::now() + catalog_wait;
-        // Only clone `cmd` while the shard is still below `APPLY_LEVEL_MAX`, so steady-state
-        // proposals avoid extra allocation while a proposal whose apply level advances between
-        // pre-check and append repeats its pre-checks once at the adopted level before refusing.
-        let retry_cmd = (self.apply_level() < crate::cluster::apply_level::APPLY_LEVEL_MAX)
+        let call_start = Instant::now();
+        let catalog_deadline = call_start + catalog_wait;
+        let (proposal_deadline, half_deadline) = match proposal_budget {
+            Some((start, total)) => (start + total, start + (total / 2)),
+            None => (
+                call_start + catalog_wait.saturating_mul(2),
+                call_start + catalog_wait,
+            ),
+        };
+        let mut saved_cmd = (leader_trial
+            || self.apply_level() < crate::cluster::apply_level::APPLY_LEVEL_MAX)
             .then(|| cmd.clone());
-        let mut level_changed = false;
-        let first = self.propose_cmd_local_within_with_hints_once(
-            cmd,
-            expected_fencing_term,
-            expected_spans_clear_apply_level,
-            issuer,
-            rpc_omitted_start_hints,
-            catalog_wait,
-            reached_log,
-            enable_http_idemp,
-            &mut level_changed,
-        );
-        if level_changed
-            && !*reached_log
-            && let Some(orig_cmd) = retry_cmd
-        {
-            let mut ignored = false;
-            return self.propose_cmd_local_within_with_hints_once(
-                orig_cmd,
+        let mut cur_cmd = cmd;
+        let mut cur_catalog_wait = catalog_wait;
+        let mut trial_mode = if leader_trial {
+            LeaderTrialMode::CheckAndRequest
+        } else {
+            LeaderTrialMode::Disabled
+        };
+        let mut level_retried = false;
+
+        loop {
+            let mut level_changed = false;
+            match self.propose_cmd_local_within_with_hints_once(
+                cur_cmd,
                 expected_fencing_term,
                 expected_spans_clear_apply_level,
                 issuer,
                 rpc_omitted_start_hints,
-                catalog_deadline.saturating_duration_since(Instant::now()),
+                cur_catalog_wait,
+                trial_mode,
                 reached_log,
                 enable_http_idemp,
-                &mut ignored,
-            );
+                &mut level_changed,
+            ) {
+                Ok(LocalProposeStep::Done(res)) => return Ok(res),
+                Ok(LocalProposeStep::TrialNeeded(plan)) => {
+                    self.run_leader_trial(&plan, half_deadline, proposal_deadline)?;
+                    let remaining = proposal_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(self.leader_trial_no_time_left_refusal());
+                    }
+                    let Some(orig_cmd) = saved_cmd.clone() else {
+                        return Err(DbError::Storage(
+                            "leader trial missing saved command for re-entry".into(),
+                        ));
+                    };
+                    cur_cmd = orig_cmd;
+                    cur_catalog_wait = catalog_change_wait_within(remaining);
+                    trial_mode = LeaderTrialMode::AlreadyTried(plan.apply_level);
+                }
+                Err(e) => {
+                    if level_changed
+                        && !*reached_log
+                        && !level_retried
+                        && let Some(orig_cmd) = saved_cmd.take()
+                    {
+                        level_retried = true;
+                        let rem = if leader_trial {
+                            let r = proposal_deadline.saturating_duration_since(Instant::now());
+                            if r.is_zero() {
+                                return Err(self.leader_trial_no_time_left_refusal());
+                            }
+                            catalog_change_wait_within(r)
+                        } else {
+                            catalog_deadline.saturating_duration_since(Instant::now())
+                        };
+                        if leader_trial {
+                            saved_cmd = Some(orig_cmd.clone());
+                        }
+                        cur_cmd = orig_cmd;
+                        cur_catalog_wait = rem;
+                        trial_mode = if leader_trial {
+                            LeaderTrialMode::CheckAndRequest
+                        } else {
+                            LeaderTrialMode::Disabled
+                        };
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
         }
-        first
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -18456,10 +18733,11 @@ impl ShardRaftGroup {
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
+        leader_trial_mode: LeaderTrialMode,
         reached_log: &mut bool,
         enable_http_idemp: bool,
         apply_level_changed: &mut bool,
-    ) -> Result<LocalProposeResult> {
+    ) -> Result<LocalProposeStep> {
         // The wait for `catalog_order` below counts against `catalog_wait` as well.
         let catalog_deadline = Instant::now() + catalog_wait;
         // Hard-reject stale explicit fencing token EVEN on followers!
@@ -18516,7 +18794,7 @@ impl ShardRaftGroup {
                     leader_hint: self.leader_addr_hint(rt.node.leader_id),
                     current_term: rt.node.current_term,
                 };
-                return Ok(LocalProposeResult::NotLeader(nl));
+                return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(nl)));
             }
         }
         // Order this proposal against schema changes (`CatalogEffect`): hold `catalog_order` from
@@ -18619,7 +18897,11 @@ impl ShardRaftGroup {
         // REST retention stamping). Checked under the runtime lock against
         // `rt.effective_apply_level()` before appending so an adoption or truncation between
         // pre-check and stamp fails retryably instead of mis-stamping the entry.
-        let mut pre_check_apply_level: Option<u32> = None;
+        let mut pre_check_apply_level: Option<u32> = match leader_trial_mode {
+            LeaderTrialMode::AlreadyTried(lvl) => Some(lvl),
+            LeaderTrialMode::Disabled | LeaderTrialMode::CheckAndRequest => None,
+        };
+        let mut trial_candidate: Option<LeaderTrialPlan> = None;
         let mut caller_oidc_role: Option<crate::engine::OidcRoleValues> = None;
         let mut sql_oidc_roles: Vec<crate::engine::OidcRoleValues> = Vec::new();
         // Deferred refusal from leader pre-checks for edge-sync/dictionary object writes, plain
@@ -18703,7 +18985,7 @@ impl ShardRaftGroup {
                     ddl_outcome,
                     crate::query::executor::DdlPreCheckOutcome::ExistingRelationNoOp { .. }
                 ) {
-                    return self.existing_relation_noop_receipt(None);
+                    return self.existing_relation_noop_receipt(None).map(LocalProposeStep::Done);
                 }
                 if let Some(role) = caller_role.as_deref()
                     && let Some(vals) = self.db.oidc_role_values_if_oidc_scoped(role)?
@@ -18839,6 +19121,27 @@ impl ShardRaftGroup {
                 // (e.g. `ALTER TABLE ... UPDATE col = now()`).
                 if materialized != *sql {
                     *sql = materialized;
+                }
+                if matches!(leader_trial_mode, LeaderTrialMode::CheckAndRequest) {
+                    let sql_texts =
+                        vec![(sql.clone(), crate::query::lexer::SqlDialect::Standard)];
+                    let has_work = {
+                        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
+                        crate::query::executor::sql_batch_has_leader_trial_work(
+                            &self.db,
+                            &sql_texts,
+                            caller_role.as_deref(),
+                        )
+                    };
+                    if has_work {
+                        trial_candidate = Some(LeaderTrialPlan {
+                            apply_level: kms_level,
+                            sql_texts,
+                            role: caller_role.clone(),
+                            active_database: None,
+                            branch: None,
+                        });
+                    }
                 }
             }
             MultiRaftCmd::IngestSpanBatch {
@@ -19202,7 +19505,7 @@ impl ShardRaftGroup {
                                 _ => format!("CREATE TABLE {table_name}\t0\n").into_bytes(),
                             }
                         };
-                        return self.existing_relation_noop_receipt(Some((200, resp_body)));
+                        return self.existing_relation_noop_receipt(Some((200, resp_body))).map(LocalProposeStep::Done);
                     }
                 }
                 if verified.auth_method == "oidc_jwt" {
@@ -19271,7 +19574,7 @@ impl ShardRaftGroup {
                         && let Some(replayed) =
                             self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
                     {
-                        return Ok(replayed);
+                        return Ok(LocalProposeStep::Done(replayed));
                     }
                     let _level =
                         crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
@@ -19929,6 +20232,55 @@ impl ShardRaftGroup {
                     }
                     pending_lww_spans = Some(extracted);
                 }
+                if matches!(leader_trial_mode, LeaderTrialMode::CheckAndRequest)
+                    && deferred_http_write_precheck_err.is_none()
+                    && auth_req.path.trim_end_matches('/') != "/mcp"
+                {
+                    let mut trial_req = auth_req.clone();
+                    if let Ok(final_body) = crate::codec::base64::base64_decode(body_b64) {
+                        trial_req.body = final_body;
+                    }
+                    let sql_texts = replicated_http_write_sql_texts_with_dialect(
+                        &self.db,
+                        &trial_req,
+                        effective_level,
+                    )?;
+                    if !sql_texts.is_empty() {
+                        let has_work = {
+                            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                effective_level,
+                            );
+                            crate::query::executor::sql_batch_has_leader_trial_work(
+                                &self.db,
+                                &sql_texts,
+                                verified.resolved_role.as_deref(),
+                            )
+                        };
+                        if has_work {
+                            let active_database =
+                                crate::server::routes::resolve_clickhouse_http_database(&trial_req)
+                                    .ok()
+                                    .and_then(|(db_name, has_explicit)| {
+                                        (has_explicit && !db_name.eq_ignore_ascii_case("default"))
+                                            .then_some(db_name)
+                                    });
+                            let body_json = std::str::from_utf8(&trial_req.body)
+                                .ok()
+                                .and_then(|txt| json::parse(txt).ok());
+                            let branch = crate::server::routes::resolve_request_branch_opt(
+                                &trial_req,
+                                body_json.as_ref(),
+                            );
+                            trial_candidate = Some(LeaderTrialPlan {
+                                apply_level: effective_level,
+                                sql_texts,
+                                role: verified.resolved_role.clone(),
+                                active_database,
+                                branch,
+                            });
+                        }
+                    }
+                }
             }
             MultiRaftCmd::EpochFence { .. } | MultiRaftCmd::Noop => {}
             MultiRaftCmd::ActivateFeature { .. } => {
@@ -19951,6 +20303,16 @@ impl ShardRaftGroup {
                         .into(),
                 ));
             }
+        }
+
+        if let Some(plan) = trial_candidate {
+            if let Some(ref ck) = http_idemp_key
+                && let Some(replayed) =
+                    self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
+            {
+                return Ok(LocalProposeStep::Done(replayed));
+            }
+            return Ok(LocalProposeStep::TrialNeeded(plan));
         }
 
         // Resolve trace tenants authoritatively on the leader BEFORE acquiring `runtime` so lock
@@ -20156,7 +20518,7 @@ impl ShardRaftGroup {
                     leader_hint: self.leader_addr_hint(rt.node.leader_id),
                     current_term: rt.node.current_term,
                 };
-                return Ok(LocalProposeResult::NotLeader(nl));
+                return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(nl)));
             }
             // Stamp the shard's effective apply level (its recorded level, or an already-appended
             // `adopt_apply_level` entry ahead of this entry in the log), read once under the
@@ -20421,12 +20783,12 @@ impl ShardRaftGroup {
                     .or_else(|| self.fencing_guard.highest_observed(self.shard_id))
                     .map(|t| t.leader_id)
                     .filter(|&lid| lid != 0 && lid != self.node_id);
-                return Ok(LocalProposeResult::NotLeader(NotLeader {
+                return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(NotLeader {
                     shard_id: self.shard_id,
                     leader_id: hint_lid,
                     leader_hint: self.leader_addr_hint(hint_lid),
                     current_term: rt.node.current_term.max(highest),
-                }));
+                })));
             }
             let custom_op_id = match &cmd {
                 MultiRaftCmd::InsertCustomRows { op_id: Some(oid), .. } => Some(oid.clone()),
@@ -20437,19 +20799,19 @@ impl ShardRaftGroup {
             {
                 if existing_term == cur_term && rt.node.term_at(existing_idx) == existing_term {
                     let span_count = cmd.span_count_hint();
-                    return Ok(LocalProposeResult::Appended {
+                    return Ok(LocalProposeStep::Done(LocalProposeResult::Appended {
                         index: existing_idx,
                         term: existing_term,
                         span_count,
                         http_idemp: None,
-                    });
+                    }));
                 }
                 rt.in_flight_custom_ops.remove(oid);
             }
             if let Some(ref ck) = http_idemp_key {
                 match self.begin_proposer_http_idemp(ck, cur_term) {
                     ProposerHttpIdempCheck::Replay(cached) => {
-                        return Ok(LocalProposeResult::Replayed(cached));
+                        return Ok(LocalProposeStep::Done(LocalProposeResult::Replayed(cached)));
                     }
                     ProposerHttpIdempCheck::InFlight => {
                         return Err(DbError::Conflict(
@@ -20765,12 +21127,12 @@ impl ShardRaftGroup {
         let http_idemp = idemp_guard
             .as_mut()
             .and_then(ProposerHttpIdempGuard::disarm);
-        Ok(LocalProposeResult::Appended {
+        Ok(LocalProposeStep::Done(LocalProposeResult::Appended {
             index: idx,
             term,
             span_count,
             http_idemp,
-        })
+        }))
     }
 
     /// `true` when `req` is a `POST /api/v1/admin/migrations/record` for a version already
@@ -22142,6 +22504,7 @@ impl ShardRaftGroup {
     fn mark_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.commit_cv.notify_all();
+        self.leader_trial_cv.notify_all();
     }
 }
 
@@ -22387,6 +22750,7 @@ impl MultiRaftManager {
             expected_spans_clear_apply_level,
             issuer,
             &[],
+            false,
             timeout,
         )
     }
@@ -22400,9 +22764,11 @@ impl MultiRaftManager {
         expected_spans_clear_apply_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         omitted_start_hints: &[(usize, bool)],
+        leader_trial: bool,
         timeout: Duration,
     ) -> ClassifiedProposal {
-        let deadline = Instant::now() + timeout;
+        let proposal_start = Instant::now();
+        let deadline = proposal_start + timeout;
         let mut reached_log = false;
         match group.propose_cmd_local_within_with_hints(
             cmd,
@@ -22411,6 +22777,8 @@ impl MultiRaftManager {
             issuer,
             omitted_start_hints,
             catalog_change_wait_within(timeout),
+            Some((proposal_start, timeout)),
+            leader_trial,
             &mut reached_log,
             true,
         ) {
@@ -24111,6 +24479,10 @@ impl MultiRaftTransport {
                     .get("omitted_start_hints")
                     .map(parse_omitted_start_hints)
                     .unwrap_or_default();
+                let leader_trial = v
+                    .get(LEADER_TRIAL_KEY)
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
                 let op_name = cmd.op_name();
                 let ClassifiedProposal {
                     result,
@@ -24123,6 +24495,7 @@ impl MultiRaftTransport {
                     expected_spans_clear_apply_level,
                     issuer.as_ref(),
                     &omitted_start_hints,
+                    leader_trial,
                     Duration::from_millis(timeout_ms),
                 );
                 match result {
@@ -27222,7 +27595,7 @@ impl ShardLeaderRouter {
         if let Some(a) = assertion {
             fields.push(("admin_assertion", a.to_json()));
         }
-        self.propose_cmd_with_failover_inner(shard_id, &cmd, None, &fields, timeout, false)
+        self.propose_cmd_with_failover_inner(shard_id, &cmd, None, &fields, timeout, false, false)
     }
 
     /// `true` when `err` is the error a non-retrying propose returns after an attempt whose
@@ -27389,13 +27762,32 @@ impl ShardLeaderRouter {
         extra_fields: &[(&str, JsonValue)],
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
+        let already_has_trial = extra_fields
+            .iter()
+            .any(|(k, v)| *k == LEADER_TRIAL_KEY && v.as_bool() == Some(true));
+        let wants_trial = already_has_trial || cmd_wants_leader_trial(cmd);
+        let owned_fields: Vec<(&str, JsonValue)>;
+        let effective_fields: &[(&str, JsonValue)] = if wants_trial && !already_has_trial {
+            let mut v = extra_fields.to_vec();
+            v.push((LEADER_TRIAL_KEY, JsonValue::Bool(true)));
+            owned_fields = v;
+            &owned_fields
+        } else {
+            extra_fields
+        };
+        let effective_timeout = if wants_trial {
+            timeout.max(Duration::from_secs(120))
+        } else {
+            timeout
+        };
         self.propose_cmd_with_failover_inner(
             shard_id,
             cmd,
             expected_fencing_term,
-            extra_fields,
-            timeout,
+            effective_fields,
+            effective_timeout,
             cmd.retry_after_ambiguous(),
+            wants_trial,
         )
     }
 
@@ -27404,6 +27796,7 @@ impl ShardLeaderRouter {
     /// error for which [`Self::is_propose_outcome_unknown`] is `true`, instead of resending the
     /// command. `NotLeader` redirects are still followed, and a replica that fails a connection
     /// check before the send (nothing was sent to it) is skipped for the next one.
+    #[allow(clippy::too_many_arguments)]
     fn propose_cmd_with_failover_inner(
         &self,
         shard_id: u32,
@@ -27412,6 +27805,7 @@ impl ShardLeaderRouter {
         extra_fields: &[(&str, JsonValue)],
         timeout: Duration,
         retry_after_ambiguous: bool,
+        give_attempt_all_time_left: bool,
     ) -> Result<ProposeReceipt> {
         // Checked before the mixed-version gate, which would otherwise report a shard with no
         // registered replicas as a replica that lacks the op.
@@ -27486,7 +27880,7 @@ impl ShardLeaderRouter {
                     // the whole remaining budget, so a slow commit is not cut short and reported
                     // as unknown.
                     let per_attempt_budget = |rem: Duration| {
-                        if retry_after_ambiguous {
+                        if retry_after_ambiguous && !give_attempt_all_time_left {
                             rem.min(attempt_cap)
                         } else {
                             rem
@@ -27924,6 +28318,148 @@ fn is_unknown_op_refusal(msg: &str, op: &str) -> bool {
 /// refused the write as unavailable in `consecutive` rounds in a row (counted from 1): 50 ms,
 /// doubling each round up to 1 s, plus up to half of that again taken from `jitter_seed`, so
 /// that routers refused at the same moment do not all retry at the same moment.
+/// `true` when `cmd` carries a statement covered by the leader query trial (`DELETE`/`UPDATE`/
+/// `ALTER TABLE` first action with subqueries, `CREATE MATERIALIZED VIEW name AS ...` excluding
+/// `CreateClickHouseMv`, `REFRESH`, `PROMOTE TO DATASET`, `EXECUTE`, a migration, or a rollback).
+fn cmd_wants_leader_trial(cmd: &MultiRaftCmd) -> bool {
+    use crate::query::lexer::SqlDialect;
+
+    let sql_wants_trial = |sql: &str, dialect: SqlDialect| -> bool {
+        let parsed = crate::query::parser::parse_query_with_dialect(sql, dialect).or_else(|e| {
+            if dialect == SqlDialect::ClickHouse {
+                let _legacy = crate::query::lexer::LegacyClickHouseEscapes::enter();
+                crate::query::parser::parse_query_with_dialect(sql, dialect)
+            } else {
+                Err(e)
+            }
+        });
+        parsed
+            .as_ref()
+            .is_ok_and(crate::query::executor::stmt_wants_leader_trial)
+    };
+
+    match cmd {
+        MultiRaftCmd::ExecuteDdl { sql, .. } => sql_wants_trial(sql, SqlDialect::Standard),
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            method,
+            path,
+            query,
+            body_b64,
+            headers,
+            ..
+        } => {
+            let norm = path.trim_end_matches('/');
+            if norm == "/mcp" {
+                return false;
+            }
+            let batch_wants_trial = |stmts: &[String]| -> bool {
+                for sql in stmts {
+                    let Ok(parsed) =
+                        crate::query::parser::parse_query_with_dialect(sql, SqlDialect::Standard)
+                    else {
+                        return false;
+                    };
+                    match parsed {
+                        crate::query::ast::Statement::PrepareStmt { .. }
+                        | crate::query::ast::Statement::CreateTable { .. }
+                        | crate::query::ast::Statement::CreateCustomTable { .. } => continue,
+                        _ => {
+                            return crate::query::executor::stmt_wants_leader_trial(&parsed);
+                        }
+                    }
+                }
+                false
+            };
+            if norm == "/api/v1/admin/migrations/record" {
+                let Ok(body) = crate::codec::base64::base64_decode(body_b64) else {
+                    return false;
+                };
+                let Ok(s) = std::str::from_utf8(&body) else {
+                    return false;
+                };
+                let Ok(parsed) = json::parse(s) else {
+                    return false;
+                };
+                if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
+                    let stmts: Vec<String> = arr
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    return batch_wants_trial(&stmts);
+                }
+                if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+                    return [1u32, crate::cluster::apply_level::APPLY_LEVEL_MAX]
+                        .into_iter()
+                        .any(|lvl| {
+                            crate::storage::migrations::split_migration_sql_at(lvl, sql)
+                                .is_ok_and(|stmts| batch_wants_trial(&stmts))
+                        });
+                }
+                return false;
+            }
+            if norm == "/api/v1/admin/migrations/rollback" {
+                let Ok(body) = crate::codec::base64::base64_decode(body_b64) else {
+                    return false;
+                };
+                let Ok(s) = std::str::from_utf8(&body) else {
+                    return false;
+                };
+                let Ok(parsed) = json::parse(s) else {
+                    return false;
+                };
+                let stmts: Vec<String> = parsed
+                    .get("inverse_sqls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return batch_wants_trial(&stmts);
+            }
+            let Ok(body) = crate::codec::base64::base64_decode(body_b64) else {
+                return false;
+            };
+            let hdr_map: HashMap<String, String> = headers
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                .collect();
+            let req = HttpRequest {
+                method: method.clone(),
+                path: path.clone(),
+                query: query.clone(),
+                headers: hdr_map,
+                body,
+            };
+            if req.path == "/" {
+                if let Some(Ok(sql)) =
+                    crate::server::routes::clickhouse_http_substituted_sql(&req, false)
+                        .or_else(|| {
+                            crate::server::routes::clickhouse_http_handler_sql(&req).map(Ok)
+                        })
+                {
+                    return sql_wants_trial(&sql, SqlDialect::ClickHouse);
+                }
+                return false;
+            }
+            if norm == "/api/v1/query"
+                && let Some((sql, dialect)) = replicated_query_body_sql(&req)
+            {
+                return sql_wants_trial(&sql, dialect);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn propose_unavailable_backoff(consecutive: u32, jitter_seed: u64) -> Duration {
     let base_ms = 50u64
         .saturating_mul(1u64 << consecutive.saturating_sub(1).min(5))
@@ -120837,6 +121373,688 @@ mod routed_replication_tests {
             drop(follower);
             drop(db);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_leader_trial_manager(dir: &Path, group: &Arc<ShardRaftGroup>) -> Arc<MultiRaftManager> {
+        let mgr = Arc::new(MultiRaftManager::new(1, dir.join("mgr"), "127.0.0.1:0"));
+        mgr.groups.write().unwrap().insert(0, Arc::clone(group));
+        mgr
+    }
+
+    fn dispatch_propose_cmd(
+        mgr: &MultiRaftManager,
+        cmd: &MultiRaftCmd,
+        leader_trial: Option<bool>,
+        timeout_ms: u64,
+    ) -> (u16, JsonValue, String) {
+        let mut obj = BTreeMap::new();
+        obj.insert("cmd".into(), cmd.to_json());
+        obj.insert("timeout_ms".into(), JsonValue::Int(timeout_ms as i64));
+        if let Some(lt) = leader_trial {
+            obj.insert(LEADER_TRIAL_KEY.into(), JsonValue::Bool(lt));
+        }
+        let body = JsonValue::Object(obj).to_canonical_string().into_bytes();
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/raft/group/0/propose".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body,
+        };
+        let resp = MultiRaftTransport::dispatch_http_request(mgr, &req);
+        let text = String::from_utf8_lossy(&resp.body).to_string();
+        let val = parse_json_bytes(&resp.body).unwrap_or(JsonValue::Null);
+        (resp.status, val, text)
+    }
+
+    fn seed_300_heavy_spans(db: &TrajectDb, versions: u32) -> Vec<TraceId> {
+        let mut tids = Vec::with_capacity(300);
+        for i in 0..300u32 {
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[0] = 0x77;
+            tid_bytes[12..16].copy_from_slice(&(i + 1).to_be_bytes());
+            tids.push(TraceId(tid_bytes));
+        }
+        for ver in 1..=versions {
+            for (i, &tid) in tids.iter().enumerate() {
+                let start_ns = 1_700_000_000_000_000_000
+                    + (i as u64) * 1_000
+                    + u64::from(ver) * 10;
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::from_hex(&format!("{:016x}", (i as u64) + 1)).unwrap(),
+                    name: format!("trial_span_{i}_v{ver}"),
+                    model: "x".into(),
+                    start_ns,
+                    end_ns: start_ns + 500,
+                    ..Span::default()
+                };
+                if versions > 1 {
+                    sp.attributes
+                        .insert("_version".into(), JsonValue::Int(i64::from(ver)));
+                }
+                db.ingest_span(sp).unwrap();
+            }
+            db.flush().unwrap();
+        }
+        tids
+    }
+
+    fn mk_http_cmd(path: &str, body: &str) -> MultiRaftCmd {
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        }
+    }
+
+    #[test]
+    fn leader_trial_refuses() {
+        let dir = temp_dir("leader_trial_refuses");
+
+        for level in [1u32, 2u32, 3u32] {
+            let mut cfg = DbConfig::new(dir.join(format!("db_l{level}")));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, group) = open_single_leader_at_level(&dir, &format!("l{level}"), level, cfg);
+            if level >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT {
+                db.set_test_entry_memory_floor_bytes(Some(64 * 1024));
+            }
+            let mgr = make_leader_trial_manager(&dir, &group);
+
+            // Seed schema, pre-existing empty MV for REFRESH, prepared stmt, and recorded migration
+            // for rollback BEFORE flushing the 300 heavy spans.
+            let setup_sqls = [
+                "CREATE TABLE t (trace_id String, v Int64) ENGINE = MergeTree ORDER BY trace_id",
+                "INSERT INTO t (trace_id, v) VALUES ('seed_keep', 0)",
+                "CREATE MATERIALIZED VIEW m_ref AS SELECT trace_id FROM spans WHERE model = 'x'",
+                "PREPARE p_heavy AS DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')",
+            ];
+            for sql in setup_sqls {
+                let (st, v, txt) = dispatch_propose_cmd(
+                    &mgr,
+                    &MultiRaftCmd::execute_ddl(1, sql.into(), None),
+                    Some(true),
+                    10_000,
+                );
+                assert_eq!(st, 200, "level {level} setup `{sql}` failed: {txt}");
+                assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+            }
+            let (st, _, txt) = dispatch_propose_cmd(
+                &mgr,
+                &mk_http_cmd(
+                    "/api/v1/admin/migrations/record",
+                    r#"{"version":"v_rb_base","statements":["SELECT 1"]}"#,
+                ),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 200, "level {level} base migration failed: {txt}");
+
+            // Flush 300 spans (model = 'x', each its own trace -> 300 * 256B = 76.8 KiB > 64 KiB).
+            let tids = seed_300_heavy_spans(&db, 1);
+            let t0 = tids[0].to_hex();
+
+            // Positive control: CreateClickHouseMv must NOT be refused by leader trial.
+            let (st_ch, _, txt_ch) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "CREATE MATERIALIZED VIEW ch_mv ENGINE = MergeTree ORDER BY trace_id AS SELECT trace_id FROM spans WHERE model = 'x'".into(),
+                    None,
+                ),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_ch, 200,
+                "level {level}: CreateClickHouseMv must not run leader trial: {txt_ch}"
+            );
+
+            let heavy_del =
+                "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let heavy_upd =
+                "UPDATE t SET v = 1 WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let heavy_mv =
+                "CREATE MATERIALIZED VIEW m_heavy AS SELECT trace_id FROM spans WHERE model = 'x'";
+            let heavy_refresh = "REFRESH MATERIALIZED VIEW m_ref";
+            let heavy_promote =
+                "PROMOTE TO DATASET 'ds_heavy' FROM TRACES WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let heavy_explain = format!("EXPLAIN ANALYZE {heavy_del}");
+            let heavy_execute = "EXECUTE p_heavy";
+            let heavy_alter =
+                "ALTER TABLE t DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let heavy_mig_body =
+                format!(r#"{{"version":"v_heavy","statements":["{heavy_del}"]}}"#);
+            let heavy_rb_body =
+                format!(r#"{{"version":"v_rb_base","inverse_sqls":["{heavy_del}"]}}"#);
+
+            let cases: Vec<(&str, MultiRaftCmd)> = vec![
+                ("DELETE", MultiRaftCmd::execute_ddl(1, heavy_del.into(), None)),
+                ("UPDATE", MultiRaftCmd::execute_ddl(1, heavy_upd.into(), None)),
+                ("CREATE MATERIALIZED VIEW", MultiRaftCmd::execute_ddl(1, heavy_mv.into(), None)),
+                ("REFRESH", MultiRaftCmd::execute_ddl(1, heavy_refresh.into(), None)),
+                ("PROMOTE", MultiRaftCmd::execute_ddl(1, heavy_promote.into(), None)),
+                ("EXPLAIN ANALYZE", MultiRaftCmd::execute_ddl(1, heavy_explain, None)),
+                ("EXECUTE", MultiRaftCmd::execute_ddl(1, heavy_execute.into(), None)),
+                ("ALTER TABLE DELETE", MultiRaftCmd::execute_ddl(1, heavy_alter.into(), None)),
+                ("migration", mk_http_cmd("/api/v1/admin/migrations/record", &heavy_mig_body)),
+                ("rollback", mk_http_cmd("/api/v1/admin/migrations/rollback", &heavy_rb_body)),
+            ];
+
+            for (idx_case, (label, cmd)) in cases.into_iter().enumerate() {
+                let log_before = group.status().unwrap().log_len;
+                let (st, v, txt) = dispatch_propose_cmd(&mgr, &cmd, Some(true), 10_000);
+                // Propose call MUST return 503 (never 429) with the leader-trial refusal text.
+                assert_eq!(
+                    st, 503,
+                    "level {level} {label}: propose RPC must return 503 (never 429), got {st}: {txt}"
+                );
+                let err_msg = v.get("error").and_then(|x| x.as_str()).unwrap_or("");
+                assert!(
+                    is_leader_trial_refusal_msg(err_msg),
+                    "level {level} {label}: expected leader trial refusal prefix, got: {txt}"
+                );
+                let status_after = group.status().unwrap();
+                assert_eq!(
+                    status_after.log_len, log_before,
+                    "level {level} {label}: Raft log length must be unchanged after refusal"
+                );
+                assert!(
+                    status_after.last_apply_error.is_none(),
+                    "level {level} {label}: shard must not halt: {:?}",
+                    status_after.last_apply_error
+                );
+
+                // Next INSERT applies cleanly.
+                let ins_sql = format!(
+                    "INSERT INTO t (trace_id, v) VALUES ('ok_{level}_{idx_case}', {idx_case})"
+                );
+                let (st_ins, _, txt_ins) = dispatch_propose_cmd(
+                    &mgr,
+                    &MultiRaftCmd::execute_ddl(1, ins_sql, None),
+                    Some(true),
+                    10_000,
+                );
+                assert_eq!(
+                    st_ins, 200,
+                    "level {level} {label}: subsequent INSERT must apply: {txt_ins}"
+                );
+            }
+
+            // Two versions per span + `model = 'none'`: LWW dedup scans all span versions
+            // (>= 512B each), exceeding 64 KiB even though `model = 'none'` matches 0 rows.
+            let _ = seed_300_heavy_spans(&db, 2);
+            let del_none =
+                "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'none')";
+            let log_before = group.status().unwrap().log_len;
+            let (st_none, v_none, txt_none) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, del_none.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_none, 503,
+                "level {level} 2-version model='none' must refuse before log: {txt_none}"
+            );
+            assert!(
+                is_leader_trial_refusal_msg(
+                    v_none.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "level {level} 2-version model='none' wrong refusal text: {txt_none}"
+            );
+            assert_eq!(group.status().unwrap().log_len, log_before);
+            let (st_ins2, _, txt_ins2) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    format!("INSERT INTO t (trace_id, v) VALUES ('{t0}', 99)"),
+                    Some(false).and(None),
+                ),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st_ins2, 200, "level {level} post-2ver INSERT failed: {txt_ins2}");
+
+            // Without the `leader_trial` key: behaves as today (appends to log and apply stops).
+            let log_before_nokey = group.status().unwrap().log_len;
+            let (st_nk, v_nk, txt_nk) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, heavy_del.into(), None),
+                None,
+                5_000,
+            );
+            assert_ne!(
+                st_nk, 200,
+                "level {level} without leader_trial key must fail on apply: {txt_nk}"
+            );
+            assert!(
+                !is_leader_trial_refusal_msg(
+                    v_nk.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "level {level} without leader_trial key must NOT run trial: {txt_nk}"
+            );
+            let st_after_nk = group.status().unwrap();
+            assert!(
+                st_after_nk.log_len > log_before_nokey,
+                "level {level} without key must have appended to log"
+            );
+            assert!(
+                group.runtime.lock().unwrap().apply_halted,
+                "level {level} without key must halt apply as today"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_counts_like_an_entry() {
+        let dir = temp_dir("leader_trial_bm25");
+        for level in [1u32, 2u32] {
+            let mut cfg = DbConfig::new(dir.join(format!("db_l{level}")));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, group) = open_single_leader_at_level(&dir, &format!("l{level}"), level, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+
+            let tid = TraceId::new_random();
+            for i in 0..120u32 {
+                let extra_tokens: Vec<String> = (0..24)
+                    .map(|j| format!("prefx{:03}_{:02}_{}", i, j, "z".repeat(24)))
+                    .collect();
+                let output_text = if i == 0 {
+                    let mut top_tokens = extra_tokens;
+                    for j in 24..32 {
+                        top_tokens.push(format!("prefx000_{:02}_{}", j, "z".repeat(24)));
+                    }
+                    top_tokens.join(" ")
+                } else {
+                    extra_tokens.join(" ")
+                };
+                let start_ns = 1_700_000_000_000_000_000 + u64::from(i) * 1_000;
+                db.ingest_span(Span {
+                    trace_id: tid,
+                    span_id: SpanId::from_hex(&format!("{:016x}", i + 1)).unwrap(),
+                    name: format!("doc_{i}"),
+                    output_text,
+                    start_ns,
+                    end_ns: start_ns + 500,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            db.flush().unwrap();
+
+            // Verify direct query STILL exceeds 64 KiB (proving the trial must NOT run as an ordinary query).
+            let direct_res = db.query(
+                "SELECT name FROM spans ORDER BY BM25_SCORE(output_text, 'prefx*') DESC LIMIT 5",
+            );
+            assert!(
+                matches!(direct_res, Err(DbError::ResourceExhausted(_))),
+                "level {level}: direct BM25 query must exceed 64 KiB, got {direct_res:?}"
+            );
+
+            db.query("CREATE TABLE bm25_hits (name String) ENGINE = MergeTree ORDER BY name")
+                .unwrap();
+            db.query("INSERT INTO bm25_hits (name) VALUES ('doc_0'), ('untouched')")
+                .unwrap();
+
+            let del_sql = "DELETE FROM bm25_hits WHERE name IN (SELECT name FROM spans ORDER BY BM25_SCORE(output_text, 'prefx*') DESC LIMIT 5)";
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, del_sql.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st, 200,
+                "level {level}: leader trial must accept entry-allowed BM25 DELETE: {txt}"
+            );
+            assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+            assert_eq!(
+                db.query("SELECT name FROM bm25_hits").unwrap().rows,
+                vec![vec![JsonValue::String("untouched".into())]]
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_time() {
+        let dir = temp_dir("leader_trial_time");
+        let small_del =
+            "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+
+        // 1. max_query_ms = Some(200) with a paused trial (> 200ms): refused, log unchanged, next trial runs.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_200ms"));
+            cfg.max_query_ms = Some(200);
+            let (db, group) = open_single_leader_at_level(&dir, "t200", 3, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+            db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+                .unwrap();
+            db.query("INSERT INTO t (trace_id) VALUES ('a')").unwrap();
+
+            let pause = Arc::new(AtomicBool::new(true));
+            let pause_c = Arc::clone(&pause);
+            db.set_test_leader_trial_hook(Some(Arc::new(move || {
+                if pause_c.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(260));
+                }
+            })));
+
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st, 503, "paused trial > max_query_ms must refuse: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(v.get("error").and_then(|x| x.as_str()).unwrap_or("")),
+                "expected leader trial refusal text: {txt}"
+            );
+            assert_eq!(group.status().unwrap().log_len, log_before);
+
+            // Clear pause: next trial runs and succeeds.
+            pause.store(false, Ordering::Release);
+            let (st_ok, _, txt_ok) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st_ok, 200, "next trial after timeout refusal must succeed: {txt_ok}");
+        }
+
+        // 2. max_query_ms = Some(0): 0 ends at once (NOT unlimited).
+        {
+            let mut cfg = DbConfig::new(dir.join("db_0ms"));
+            cfg.max_query_ms = Some(0);
+            let (_db, group) = open_single_leader_at_level(&dir, "t0", 3, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+            let (st_ct, _, txt_ct) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id".into(),
+                    None,
+                ),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st_ct, 200, "setup CREATE TABLE t failed: {txt_ct}");
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st, 503, "max_query_ms = Some(0) must end immediately: {txt}");
+            assert!(is_leader_trial_refusal_msg(
+                v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+            ));
+            assert_eq!(group.status().unwrap().log_len, log_before);
+        }
+
+        // 3. Shutdown during a paused trial: refused, log unchanged, next trial runs once un-shutdown.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_sd"));
+            cfg.max_query_ms = Some(10_000);
+            let (db, group) = open_single_leader_at_level(&dir, "tsd", 3, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+            db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+                .unwrap();
+
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_c = Arc::clone(&entered);
+            let release_c = Arc::clone(&release);
+            db.set_test_leader_trial_hook(Some(Arc::new(move || {
+                {
+                    let mut g = entered_c.0.lock().unwrap();
+                    *g = true;
+                    entered_c.1.notify_all();
+                }
+                let mut r = release_c.0.lock().unwrap();
+                while !*r {
+                    r = release_c.1.wait(r).unwrap();
+                }
+            })));
+
+            let log_before = group.status().unwrap().log_len;
+            let mgr_t = Arc::clone(&mgr);
+            let handle = thread::spawn(move || {
+                dispatch_propose_cmd(
+                    &mgr_t,
+                    &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                    Some(true),
+                    5_000,
+                )
+            });
+
+            {
+                let mut g = entered.0.lock().unwrap();
+                while !*g {
+                    g = entered.1.wait(g).unwrap();
+                }
+            }
+            group.mark_shutdown();
+            {
+                let mut r = release.0.lock().unwrap();
+                *r = true;
+                release.1.notify_all();
+            }
+            let (st, v, txt) = handle.join().unwrap();
+            assert_eq!(st, 503, "shutdown during trial must refuse: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(v.get("error").and_then(|x| x.as_str()).unwrap_or("")),
+                "expected leader trial refusal text on shutdown: {txt}"
+            );
+            assert_eq!(group.status().unwrap().log_len, log_before);
+
+            // Clear shutdown and hook: slot was freed cleanly, so next trial runs and succeeds.
+            group.shutdown.store(false, Ordering::SeqCst);
+            db.set_test_leader_trial_hook(None);
+            let (st_next, _, txt_next) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st_next, 200, "next trial after shutdown refusal must run: {txt_next}");
+        }
+
+        // 4. max_query_ms = None and a trial longer than half of proposal time: statement is appended as today.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_none"));
+            cfg.max_query_ms = None;
+            let (db, group) = open_single_leader_at_level(&dir, "tnone", 3, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+            db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+                .unwrap();
+            db.set_test_leader_trial_hook(Some(Arc::new(|| {
+                // Proposal timeout = 1200ms -> half = 600ms; sleep 700ms (> half, < full).
+                thread::sleep(Duration::from_millis(700));
+            })));
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                1_200,
+            );
+            assert_eq!(
+                st, 200,
+                "max_query_ms: None with trial > half must append as today: {txt}"
+            );
+            assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+            assert!(group.status().unwrap().log_len > log_before);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_in_line() {
+        let dir = temp_dir("leader_trial_in_line");
+        let cfg = DbConfig::new(dir.join("db"));
+        let (db, group) = open_single_leader_at_level(&dir, "inline", 3, cfg);
+        let mgr = make_leader_trial_manager(&dir, &group);
+        db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+            .unwrap();
+        for i in 0..9u32 {
+            db.query(&format!("INSERT INTO t (trace_id) VALUES ('k_{i}')"))
+                .unwrap();
+        }
+
+        let first_only = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_only_c = Arc::clone(&first_only);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        db.set_test_leader_trial_hook(Some(Arc::new(move || {
+            if first_only_c.swap(false, Ordering::AcqRel) {
+                {
+                    let mut g = entered_c.0.lock().unwrap();
+                    *g = true;
+                    entered_c.1.notify_all();
+                }
+                let mut r = release_c.0.lock().unwrap();
+                while !*r {
+                    r = release_c.1.wait(r).unwrap();
+                }
+            }
+        })));
+
+        // Start paused trial statement.
+        let mgr_first = Arc::clone(&mgr);
+        let first_handle = thread::spawn(move || {
+            dispatch_propose_cmd(
+                &mgr_first,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'none_0')".into(),
+                    None,
+                ),
+                Some(true),
+                10_000,
+            )
+        });
+
+        // Wait until first trial is paused (holding trial slot, NO shard lock).
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        // CREATE TABLE commits DURING the paused trial!
+        let (st_ct, v_ct, txt_ct) = dispatch_propose_cmd(
+            &mgr,
+            &MultiRaftCmd::execute_ddl(
+                1,
+                "CREATE TABLE created_during_trial (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+                None,
+            ),
+            Some(true),
+            5_000,
+        );
+        assert_eq!(
+            st_ct, 200,
+            "CREATE TABLE must commit during a paused trial without waiting on it: {txt_ct}"
+        );
+        assert_eq!(v_ct.get("committed").and_then(|x| x.as_bool()), Some(true));
+
+        // Queue eight small DELETEs with subqueries in line behind the paused trial.
+        let mut del_handles = Vec::new();
+        for i in 1..=8u32 {
+            let mgr_i = Arc::clone(&mgr);
+            del_handles.push(thread::spawn(move || {
+                dispatch_propose_cmd(
+                    &mgr_i,
+                    &MultiRaftCmd::execute_ddl(
+                        1,
+                        format!(
+                            "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'none_{i}')"
+                        ),
+                        None,
+                    ),
+                    Some(true),
+                    10_000,
+                )
+            }));
+        }
+        thread::sleep(Duration::from_millis(50));
+
+        // Release the paused trial: first statement AND all 8 small DELETEs succeed.
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+
+        let (st_first, _, txt_first) = first_handle.join().unwrap();
+        assert_eq!(st_first, 200, "first trial statement must succeed: {txt_first}");
+        for (i, h) in del_handles.into_iter().enumerate() {
+            let (st_d, _, txt_d) = h.join().unwrap();
+            assert_eq!(st_d, 200, "queued small DELETE #{} must succeed: {txt_d}", i + 1);
+        }
+        assert_eq!(db.test_leader_trial_runs(), 9);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_first_write() {
+        let dir = temp_dir("leader_trial_first_write");
+        let cfg = DbConfig::new(dir.join("db"));
+        let (db, group) = open_single_leader_at_level(&dir, "first_write", 3, cfg);
+        let mgr = make_leader_trial_manager(&dir, &group);
+        db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+            .unwrap();
+
+        // 1. Migration with two DELETEs with subqueries: counter shows 1 trial.
+        db.reset_test_leader_trial_runs();
+        let mig_body = r#"{"version":"v_two_dels","statements":["DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'm1')","DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'm2')"]}"#;
+        let (st_m, _, txt_m) = dispatch_propose_cmd(
+            &mgr,
+            &mk_http_cmd("/api/v1/admin/migrations/record", mig_body),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_m, 200, "migration with two DELETEs failed: {txt_m}");
+        assert_eq!(
+            db.test_leader_trial_runs(),
+            1,
+            "migration with two DELETEs must run exactly 1 trial"
+        );
+
+        // 2. ALTER TABLE with two DELETE WHERE actions with subqueries: counter shows 1 trial.
+        db.reset_test_leader_trial_runs();
+        let alter_sql = "ALTER TABLE t DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'a1'), DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'a2')";
+        let (st_a, _, txt_a) = dispatch_propose_cmd(
+            &mgr,
+            &MultiRaftCmd::execute_ddl(1, alter_sql.into(), None),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_a, 200, "ALTER TABLE with two actions failed: {txt_a}");
+        assert_eq!(
+            db.test_leader_trial_runs(),
+            1,
+            "ALTER TABLE with two actions must run exactly 1 trial (first action only)"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

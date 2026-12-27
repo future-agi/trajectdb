@@ -5546,3 +5546,250 @@ fn test_12_policy_only_on_leader_failover_restart_migrations_and_redrop_oidc() {
         );
     }
 }
+
+
+/// E2E test for leader pre-append query trial at apply level 2:
+/// three `trajectdb serve` replicas pinned at apply level 2 with `--max-query-memory-mb 1` behind
+/// a `trajectdb coordinator`. A heavy replicated `DELETE` whose subquery exceeds 1 MiB is refused
+/// by the shard leader before appending to the Raft log (coordinator returns HTTP 429), all three
+/// servers stay ready (`/readyz` 200, zero apply errors), and a subsequent `INSERT` applies across
+/// all three replicas.
+#[test]
+fn e2e_leader_trial_refuses_heavy_delete_at_level_2_and_servers_stay_ready() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("leader_trial_l2");
+    let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    // Pre-pin every server's shard 0 to apply level 2 and keep it there via
+    // `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE=1`.
+    let mut shards: Vec<ChildGuard> = Vec::with_capacity(3);
+    for idx in 0..3usize {
+        let nid = idx + 1;
+        let data_dir = dir.join(format!("s{nid}"));
+        let shard_dir = data_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_dir).expect("create shard_0 dir");
+        fs::write(
+            shard_dir.join(trajectdb::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+            trajectdb::cluster::apply_level::encode_apply_level_state(2),
+        )
+        .expect("write level 2 apply_level.state");
+        let child = Command::new(bin)
+            .env("TRAJECTDB_RAFT_PRESERVE_DOWNGRADE", "1")
+            .args([
+                "serve",
+                "--data",
+                data_dir.to_str().unwrap(),
+                "--bind",
+                &http_addrs[idx],
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--wal-fsync-every",
+                "1",
+                "--max-query-memory-mb",
+                "1",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                &raft_addrs[idx],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "100",
+                "--multi-raft-election-timeout-ms",
+                "1000",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn level-2 shard");
+        shards.push(ChildGuard::new(child));
+    }
+
+    let _coord = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &mr_spec,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn coordinator"),
+    );
+
+    // Wait for coordinator and all 3 servers to be ready at apply level 2 with an elected leader.
+    wait_until(
+        Duration::from_secs(20),
+        "3 servers ready at apply level 2 with elected leader",
+        || {
+            if http_req(&coord_addr, "GET", "/readyz", &[], None)
+                .ok().map(|(st, _)| st)
+                != Some(200)
+            {
+                return false;
+            }
+            let mut has_leader = false;
+            for idx in 0..3usize {
+                if http_req(&http_addrs[idx], "GET", "/readyz", &[], None)
+                    .ok().map(|(st, _)| st)
+                    != Some(200)
+                {
+                    return false;
+                }
+                let Some(st) = raft_group_status_json(&raft_addrs[idx], 0) else {
+                    return false;
+                };
+                if st.get("apply_level").and_then(JsonValue::as_i64) != Some(2) {
+                    return false;
+                }
+                if st.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                    && st.get("commit_index").and_then(JsonValue::as_i64).unwrap_or(0) >= 1
+                {
+                    has_leader = true;
+                }
+            }
+            has_leader
+        },
+    );
+
+    // Create target table and seed a row via coordinator.
+    let (st, b) = sql_exec(
+        &coord_addr,
+        &[],
+        "CREATE TABLE t_lt (trace_id String) ENGINE = MergeTree ORDER BY trace_id",
+    );
+    assert_eq!(st, 200, "CREATE TABLE t_lt: {b}");
+    let (st, b) = sql_exec(
+        &coord_addr,
+        &[],
+        "INSERT INTO t_lt (trace_id) VALUES ('keep_row')",
+    );
+    assert_eq!(st, 200, "initial INSERT: {b}");
+
+    // Ingest 4,500 spans with model = 'x' (4,500 * 256B = 1.15 MiB > 1 MiB limit), each its own trace.
+    const TOTAL_SPANS: usize = 4_500;
+    const BATCH: usize = 500;
+    for batch_start in (0..TOTAL_SPANS).step_by(BATCH) {
+        let mut items = Vec::with_capacity(BATCH);
+        for i in batch_start..(batch_start + BATCH).min(TOTAL_SPANS) {
+            let tid = format!("aa0000000000000000000000{:08x}", i + 1);
+            let sid = format!("{:016x}", i + 1);
+            let start_ns = 1_700_000_000_000_000_000u64 + (i as u64) * 1_000;
+            let mut m = BTreeMap::new();
+            m.insert("trace_id".into(), JsonValue::String(tid));
+            m.insert("span_id".into(), JsonValue::String(sid));
+            m.insert("name".into(), JsonValue::String(format!("sp_{i}")));
+            m.insert("model".into(), JsonValue::String("x".into()));
+            m.insert("start_ns".into(), JsonValue::Int(start_ns as i64));
+            m.insert("end_ns".into(), JsonValue::Int((start_ns + 500) as i64));
+            items.push(JsonValue::Object(m));
+        }
+        let body = JsonValue::Array(items).to_canonical_string();
+        let (st, resp) = http_req(&coord_addr, "POST", "/api/v1/spans", &[], Some(body.as_bytes()))
+            .expect("POST /api/v1/spans");
+        assert!(st == 200 || st == 201, "span ingest batch {batch_start}: HTTP {st}: {resp}");
+    }
+
+    // Flush every replica so spans are flushed to columnar segments.
+    for addr in &http_addrs {
+        let (st, resp) = http_req(addr, "POST", "/api/v1/admin/flush", &[], None)
+            .expect("flush replica");
+        assert_eq!(st, 200, "flush {addr}: {resp}");
+    }
+
+    // Wait for all 3 replicas to apply the latest commit index.
+    let target_ci = max_raft_commit_index(&raft_addrs, 0);
+    wait_until(Duration::from_secs(15), "all 3 replicas caught up before heavy DELETE", || {
+        raft_addrs.iter().all(|a| {
+            raft_group_status_json(a, 0)
+                .and_then(|st| st.get("last_applied").and_then(JsonValue::as_i64))
+                .unwrap_or(0) as u64
+                >= target_ci
+        })
+    });
+
+    // Issue the heavy replicated DELETE through the coordinator: must be refused with HTTP 429
+    // before anything is written to the Raft log.
+    let (st_del, body_del) = sql_exec(
+        &coord_addr,
+        &[],
+        "DELETE FROM t_lt WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')",
+    );
+    assert_eq!(
+        st_del, 429,
+        "coordinator must answer HTTP 429 on leader-trial refusal: {body_del}"
+    );
+    assert!(
+        body_del.contains("refused before the log, this attempt wrote nothing on this shard:"),
+        "expected leader-trial refusal text in 429 body: {body_del}"
+    );
+
+    // Subsequent INSERT succeeds and replicates to all 3 replicas.
+    let (st_ins, body_ins) = sql_exec(
+        &coord_addr,
+        &[],
+        "INSERT INTO t_lt (trace_id) VALUES ('after_refusal')",
+    );
+    assert_eq!(st_ins, 200, "INSERT after refusal must succeed: {body_ins}");
+
+    let post_ci = max_raft_commit_index(&raft_addrs, 0);
+    wait_until(Duration::from_secs(15), "all 3 replicas apply post-refusal INSERT", || {
+        raft_addrs.iter().all(|a| {
+            raft_group_status_json(a, 0)
+                .and_then(|st| st.get("last_applied").and_then(JsonValue::as_i64))
+                .unwrap_or(0) as u64
+                >= post_ci
+        })
+    });
+
+    // All three servers remain ready at apply level 2 with zero apply errors and hold both rows.
+    for idx in 0..3usize {
+        let (rz, rz_body) =
+            http_req(&http_addrs[idx], "GET", "/readyz", &[], None).expect("readyz");
+        assert_eq!(rz, 200, "server {idx} must stay ready: {rz_body}");
+        let st = raft_group_status_json(&raft_addrs[idx], 0).expect("raft status");
+        assert_eq!(st.get("apply_level").and_then(JsonValue::as_i64), Some(2));
+        assert_eq!(
+            st.get("apply_error_count").and_then(JsonValue::as_i64),
+            Some(0),
+            "server {idx} must have 0 apply errors: {}",
+            st.to_canonical_string()
+        );
+        assert!(
+            st.get("last_apply_error").is_none(),
+            "server {idx} must have no last_apply_error: {}",
+            st.to_canonical_string()
+        );
+        let (qst, qbody) = sql_exec(&http_addrs[idx], &[], "SELECT trace_id FROM t_lt ORDER BY trace_id");
+        assert_eq!(qst, 200, "server {idx} SELECT t_lt: {qbody}");
+        assert!(
+            qbody.contains("keep_row") && qbody.contains("after_refusal"),
+            "server {idx} missing expected rows: {qbody}"
+        );
+    }
+
+    drop(_coord);
+    drop(shards);
+    let _ = fs::remove_dir_all(&dir);
+}

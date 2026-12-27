@@ -33019,6 +33019,620 @@ fn precompute_dml_subqueries(
     Ok(())
 }
 
+/// `true` when `stmt` (after unwrapping `EXPLAIN ANALYZE`) is a statement for which a Multi-Raft
+/// router asks the shard leader to run a read-only trial before appending to the Raft log:
+/// `DELETE`/`UPDATE` with subqueries, `ALTER TABLE` whose first action is `UPDATE`/`DELETE` with
+/// subqueries, `CREATE MATERIALIZED VIEW name AS ...` (never `CreateClickHouseMv`), `REFRESH`,
+/// `PROMOTE TO DATASET`, or `EXECUTE`.
+pub(crate) fn stmt_wants_leader_trial(stmt: &Statement) -> bool {
+    match unwrap_explain_analyze(stmt) {
+        Statement::DeleteFrom { where_clause, .. } => {
+            where_clause.as_ref().is_some_and(expr_has_dml_subquery)
+        }
+        Statement::UpdateTable {
+            assignments,
+            where_clause,
+            ..
+        } => {
+            assignments.iter().any(|(_, e)| expr_has_dml_subquery(e))
+                || where_clause.as_ref().is_some_and(expr_has_dml_subquery)
+        }
+        Statement::AlterTable { actions, .. } => match actions.first() {
+            Some(AlterTableAction::DeleteWhere { where_clause }) => {
+                expr_has_dml_subquery(where_clause)
+            }
+            Some(AlterTableAction::Update {
+                assignments,
+                where_clause,
+            }) => {
+                assignments.iter().any(|(_, e)| expr_has_dml_subquery(e))
+                    || expr_has_dml_subquery(where_clause)
+            }
+            _ => false,
+        },
+        Statement::CreateMaterializedView { .. }
+        | Statement::RefreshMaterializedView { .. }
+        | Statement::PromoteDataset { .. }
+        | Statement::ExecutePrepared { .. } => true,
+        _ => false,
+    }
+}
+
+fn resolved_stmt_has_leader_trial(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::DeleteFrom { where_clause, .. } => {
+            where_clause.as_ref().is_some_and(expr_has_dml_subquery)
+        }
+        Statement::UpdateTable {
+            assignments,
+            where_clause,
+            ..
+        } => {
+            assignments.iter().any(|(_, e)| expr_has_dml_subquery(e))
+                || where_clause.as_ref().is_some_and(expr_has_dml_subquery)
+        }
+        Statement::AlterTable { actions, .. } => match actions.first() {
+            Some(AlterTableAction::DeleteWhere { where_clause }) => {
+                expr_has_dml_subquery(where_clause)
+            }
+            Some(AlterTableAction::Update {
+                assignments,
+                where_clause,
+            }) => {
+                assignments.iter().any(|(_, e)| expr_has_dml_subquery(e))
+                    || expr_has_dml_subquery(where_clause)
+            }
+            _ => false,
+        },
+        Statement::CreateMaterializedView { .. }
+        | Statement::RefreshMaterializedView { .. }
+        | Statement::PromoteDataset { .. } => true,
+        _ => false,
+    }
+}
+
+fn parse_trial_statement(
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<Statement> {
+    crate::query::parser::parse_query_with_dialect(sql, dialect).or_else(|e| {
+        if dialect == crate::query::lexer::SqlDialect::ClickHouse {
+            let _legacy = crate::query::lexer::LegacyClickHouseEscapes::enter();
+            crate::query::parser::parse_query_with_dialect(sql, dialect)
+        } else {
+            Err(e)
+        }
+    })
+}
+
+/// `true` when an ordered SQL batch (single statement, migration, or rollback) reaches a
+/// statement whose reading part should be tried on the leader before appending.
+///
+/// Walks past `PREPARE` (tracking pending prepared templates) and `CREATE TABLE`, and stops
+/// after the first other statement.
+pub(crate) fn sql_batch_has_leader_trial_work(
+    db: &TrajectDb,
+    sql_texts: &[(String, crate::query::lexer::SqlDialect)],
+    active_role: Option<&str>,
+) -> bool {
+    let mut pending_prepared: HashMap<String, Option<String>> = HashMap::new();
+    for (sql, dialect) in sql_texts {
+        let Ok(stmt) = parse_trial_statement(sql, *dialect) else {
+            return false;
+        };
+        match unwrap_explain_analyze(&stmt) {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+                continue;
+            }
+            Statement::CreateTable { .. } | Statement::CreateCustomTable { .. } => {
+                continue;
+            }
+            _ => {
+                return resolve_pre_check_statement(
+                    db,
+                    &stmt,
+                    active_role,
+                    Some(&pending_prepared),
+                )
+                .is_some_and(|resolved| resolved_stmt_has_leader_trial(&resolved));
+            }
+        }
+    }
+    false
+}
+
+/// Run only the reading part of a statement that will execute in a replicated log entry,
+/// dropping the rows. Resolves `EXPLAIN ANALYZE` and `EXECUTE` via
+/// [`resolve_pre_check_statement`].
+///
+/// Covers:
+/// - `DELETE` and `UPDATE` subqueries
+/// - `ALTER TABLE` first action `UPDATE`/`DELETE` subqueries only (later actions read changed data)
+/// - `CREATE MATERIALIZED VIEW name AS ...` body (never `CreateClickHouseMv`)
+/// - `REFRESH MATERIALIZED VIEW` stored body as its owner, after the permission check
+/// - `PROMOTE TO DATASET` `SELECT`
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_statement_queries(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    active_database: Option<&str>,
+    branch: Option<&str>,
+    dialect: crate::query::lexer::SqlDialect,
+    pending_prepared: Option<&HashMap<String, Option<String>>>,
+) -> Result<()> {
+    let Some(resolved) = resolve_pre_check_statement(db, stmt, active_role, pending_prepared)
+    else {
+        return Ok(());
+    };
+    if !resolved_stmt_has_leader_trial(&resolved) {
+        return Ok(());
+    }
+
+    let qctx = db.leader_trial_query_ctx(active_database, branch, dialect);
+    let start = Instant::now();
+    let session_id = "";
+
+    #[cfg(test)]
+    db.record_test_leader_trial_run();
+    qctx.check()?;
+
+    match resolved {
+        Statement::DeleteFrom {
+            table,
+            mut where_clause,
+            ..
+        } => {
+            let caller = resolve_caller_identity(db, active_role)?;
+            let _rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            let is_spans = table.eq_ignore_ascii_case("spans");
+            let custom_target = if is_spans {
+                None
+            } else {
+                resolve_custom_table_name(db, &table)
+            };
+            let mut comparison_sources = ComparisonSources::default();
+            let mut custom_schema: Option<CustomTableSchema> = None;
+            if let Some(ref actual_name) = custom_target {
+                let schema = db.custom_tables().describe_table(actual_name)?;
+                comparison_sources.bind_custom(&schema, actual_name);
+                schema.check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )?;
+                bind_custom_table_map_subscripts(
+                    &schema,
+                    &[actual_name.as_str(), table.as_str()],
+                    where_clause.iter_mut(),
+                );
+                if let Some(w) = &mut where_clause {
+                    coerce_numeric_predicates(w, &|col| numeric_custom_column(&schema, col))?;
+                    validate_temporal_predicates(w, &|col| temporal_custom_column(&schema, col))?;
+                }
+                custom_schema = Some(schema);
+            }
+            if let Some(ref wc) = where_clause {
+                validate_constant_regexes_in_expr(wc)?;
+            }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
+            let mut ctx = EvalContext {
+                dictionaries: Some(Arc::clone(db.dictionaries())),
+                caller_tenant: caller.tenant_scope.clone(),
+                is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
+                active_role: active_role.map(str::to_string),
+                normalize_otel_trace_id: is_spans,
+                comparison_sources: ComparisonSources {
+                    bare_spans: is_spans,
+                    ..comparison_sources
+                },
+                extras: eval_ctx_extras_from_qctx(&qctx),
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+                ..EvalContext::default()
+            };
+            let legacy_temporal = legacy_dml_temporal_apply();
+            if legacy_temporal {
+                ctx.extras
+                    .get_or_insert_with(Default::default)
+                    .legacy_temporal_eval = true;
+            }
+            if let (Some(actual_name), Some(schema)) =
+                (custom_target.as_deref(), custom_schema.as_ref())
+            {
+                ctx.bind_subscript_types(schema, actual_name);
+                if !legacy_temporal && !table.eq_ignore_ascii_case(actual_name) {
+                    ctx.bind_subscript_types(schema, &table);
+                }
+            }
+            let outer_target = if is_spans {
+                "spans"
+            } else {
+                custom_target.as_deref().unwrap_or(&table)
+            };
+            if let Some(ref wc) = where_clause {
+                precompute_dml_subqueries(
+                    db,
+                    outer_target,
+                    wc,
+                    &mut ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    &qctx,
+                )?;
+            }
+            drop(ctx);
+            qctx.check()?;
+            Ok(())
+        }
+        Statement::UpdateTable {
+            table,
+            mut assignments,
+            mut where_clause,
+            ..
+        } => {
+            let caller = resolve_caller_identity(db, active_role)?;
+            let _rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            let custom_target = resolve_custom_table_name(db, &table);
+            let mut comparison_sources = ComparisonSources::default();
+            let mut custom_schema: Option<CustomTableSchema> = None;
+            if let Some(ref actual_name) = custom_target {
+                let schema = db.custom_tables().describe_table(actual_name)?;
+                comparison_sources.bind_custom(&schema, actual_name);
+                schema.check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )?;
+                bind_custom_table_map_subscripts(
+                    &schema,
+                    &[actual_name.as_str(), table.as_str()],
+                    where_clause
+                        .iter_mut()
+                        .chain(assignments.iter_mut().map(|(_, e)| e)),
+                );
+                if let Some(w) = &mut where_clause {
+                    coerce_numeric_predicates(w, &|col| numeric_custom_column(&schema, col))?;
+                    validate_temporal_predicates(w, &|col| temporal_custom_column(&schema, col))?;
+                }
+                custom_schema = Some(schema);
+            }
+            if let Some(ref wc) = where_clause {
+                validate_constant_regexes_in_expr(wc)?;
+            }
+            for (_, expr) in &assignments {
+                validate_constant_regexes_in_expr(expr)?;
+            }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
+            let mut ctx = EvalContext {
+                dictionaries: Some(Arc::clone(db.dictionaries())),
+                caller_tenant: caller.tenant_scope.clone(),
+                is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
+                active_role: active_role.map(str::to_string),
+                normalize_otel_trace_id: false,
+                comparison_sources,
+                extras: eval_ctx_extras_from_qctx(&qctx),
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+                ..EvalContext::default()
+            };
+            let legacy_temporal = legacy_dml_temporal_apply();
+            if legacy_temporal {
+                ctx.extras
+                    .get_or_insert_with(Default::default)
+                    .legacy_temporal_eval = true;
+            }
+            if let (Some(actual_name), Some(schema)) =
+                (custom_target.as_deref(), custom_schema.as_ref())
+            {
+                ctx.bind_subscript_types(schema, actual_name);
+                if !legacy_temporal && !table.eq_ignore_ascii_case(actual_name) {
+                    ctx.bind_subscript_types(schema, &table);
+                }
+            }
+            let outer_target = custom_target.as_deref().unwrap_or(&table);
+            if let Some(ref wc) = where_clause {
+                precompute_dml_subqueries(
+                    db,
+                    outer_target,
+                    wc,
+                    &mut ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    &qctx,
+                )?;
+            }
+            for (_, expr) in &assignments {
+                precompute_dml_subqueries(
+                    db,
+                    outer_target,
+                    expr,
+                    &mut ctx,
+                    start,
+                    active_role,
+                    session_id,
+                    &qctx,
+                )?;
+            }
+            drop(ctx);
+            qctx.check()?;
+            Ok(())
+        }
+        Statement::AlterTable {
+            table, mut actions, ..
+        } => {
+            let Some(first_action) = actions.first_mut() else {
+                return Ok(());
+            };
+            let caller = resolve_caller_identity(db, active_role)?;
+            let _rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
+            let is_spans_alias = is_spans_table_alias(&table);
+            let mut ctx = EvalContext {
+                dictionaries: Some(Arc::clone(db.dictionaries())),
+                caller_tenant: caller.tenant_scope.clone(),
+                is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
+                active_role: active_role.map(str::to_string),
+                normalize_otel_trace_id: is_spans_alias,
+                comparison_sources: ComparisonSources {
+                    bare_spans: is_spans_alias,
+                    ..Default::default()
+                },
+                extras: eval_ctx_extras_from_qctx(&qctx),
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+                ..EvalContext::default()
+            };
+            let legacy_temporal = legacy_dml_temporal_apply();
+            let custom_target = resolve_custom_table_name(db, &table);
+            let outer_target = if let Some(ref actual_name) = custom_target {
+                let schema = db.custom_tables().describe_table(actual_name)?;
+                schema.check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )?;
+                ctx.comparison_sources = ComparisonSources::default();
+                ctx.comparison_sources.bind_custom(&schema, actual_name);
+                if let Some(extras) = ctx.extras.as_deref_mut() {
+                    extras.subscript_column_types = None;
+                    extras.legacy_temporal_eval = legacy_temporal;
+                } else if legacy_temporal {
+                    ctx.extras = Some(Box::new(EvalContextExtras {
+                        legacy_temporal_eval: true,
+                        ..Default::default()
+                    }));
+                }
+                if !legacy_temporal {
+                    if custom_map_subscript_binding_skipped() {
+                        ctx.bind_temporal_subscript_types(&schema, actual_name);
+                        if !table.eq_ignore_ascii_case(actual_name) {
+                            ctx.bind_temporal_subscript_types(&schema, &table);
+                        }
+                    } else {
+                        ctx.bind_subscript_types(&schema, actual_name);
+                        if !table.eq_ignore_ascii_case(actual_name) {
+                            ctx.bind_subscript_types(&schema, &table);
+                        }
+                    }
+                }
+                match first_action {
+                    AlterTableAction::Update {
+                        assignments,
+                        where_clause,
+                    } => {
+                        bind_alter_custom_map_subscripts(
+                            &mut ctx,
+                            &schema,
+                            &[actual_name.as_str(), table.as_str()],
+                            std::iter::once(where_clause)
+                                .chain(assignments.iter_mut().map(|(_, e)| e)),
+                        );
+                    }
+                    AlterTableAction::DeleteWhere { where_clause } => {
+                        bind_alter_custom_map_subscripts(
+                            &mut ctx,
+                            &schema,
+                            &[actual_name.as_str(), table.as_str()],
+                            std::iter::once(where_clause),
+                        );
+                    }
+                    _ => {}
+                }
+                match first_action {
+                    AlterTableAction::Update { where_clause, .. }
+                    | AlterTableAction::DeleteWhere { where_clause } => {
+                        coerce_numeric_predicates(where_clause, &|c| {
+                            numeric_custom_column(&schema, c)
+                        })?;
+                        validate_temporal_predicates(where_clause, &|c| {
+                            temporal_custom_column(&schema, c)
+                        })?;
+                    }
+                    _ => {}
+                }
+                actual_name.as_str()
+            } else if is_spans_alias {
+                if let AlterTableAction::DeleteWhere { where_clause } = first_action {
+                    coerce_numeric_predicates(where_clause, &|c| {
+                        numeric_builtin_column(&TableRef::Spans, c)
+                    })?;
+                }
+                "spans"
+            } else {
+                table.as_str()
+            };
+            match first_action {
+                AlterTableAction::Update {
+                    assignments,
+                    where_clause,
+                } => {
+                    validate_constant_regexes_in_expr(where_clause)?;
+                    for (_, expr) in assignments.iter() {
+                        validate_constant_regexes_in_expr(expr)?;
+                    }
+                    precompute_dml_subqueries(
+                        db,
+                        outer_target,
+                        where_clause,
+                        &mut ctx,
+                        start,
+                        active_role,
+                        session_id,
+                        &qctx,
+                    )?;
+                    for (_, expr) in assignments.iter() {
+                        precompute_dml_subqueries(
+                            db,
+                            outer_target,
+                            expr,
+                            &mut ctx,
+                            start,
+                            active_role,
+                            session_id,
+                            &qctx,
+                        )?;
+                    }
+                }
+                AlterTableAction::DeleteWhere { where_clause } => {
+                    validate_constant_regexes_in_expr(where_clause)?;
+                    precompute_dml_subqueries(
+                        db,
+                        outer_target,
+                        where_clause,
+                        &mut ctx,
+                        start,
+                        active_role,
+                        session_id,
+                        &qctx,
+                    )?;
+                }
+                _ => {}
+            }
+            drop(ctx);
+            qctx.check()?;
+            Ok(())
+        }
+        Statement::CreateMaterializedView { name, query_sql } => {
+            let stored_mv_sql = if dialect == crate::query::lexer::SqlDialect::ClickHouse
+                && !query_sql.starts_with(CH_DIALECT_VIEW_PREFIX)
+            {
+                format!("{CH_DIALECT_VIEW_PREFIX}{query_sql}")
+            } else {
+                query_sql
+            };
+            db.try_create_materialized_view_query(
+                &name,
+                &stored_mv_sql,
+                active_role,
+                active_database,
+                branch,
+            )?;
+            qctx.check()?;
+            Ok(())
+        }
+        Statement::RefreshMaterializedView { name } => {
+            db.try_refresh_materialized_view_query(&name, active_role, active_database, branch)?;
+            qctx.check()?;
+            Ok(())
+        }
+        Statement::PromoteDataset { where_clause, .. } => {
+            let sel = SelectStmt {
+                ctes: Vec::new(),
+                distinct: false,
+                projections: vec![SelectItem::Expr {
+                    expr: Expr::Column("trace_id".into()),
+                    alias: None,
+                }],
+                from: TableRef::Traces,
+                from_raw_name: None,
+                final_modifier: false,
+                from_alias: None,
+                from_column_aliases: Vec::new(),
+                time_travel: None,
+                branch: None,
+                joins: Vec::new(),
+                array_joins: Vec::new(),
+                sample: None,
+                where_clause,
+                group_by: Vec::new(),
+                group_by_exprs: Vec::new(),
+                with_rollup: false,
+                having: None,
+                order_by: Vec::new(),
+                limit_by: None,
+                limit: None,
+                offset: 0,
+                set_ops: Vec::new(),
+            };
+            let res = execute_select(db, sel, start, active_role, session_id, &qctx)?;
+            drop(res);
+            qctx.check()?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Walk a single statement, migration, or rollback in order for a leader trial: proceed past
+/// `PREPARE` (tracking pending prepared templates) and `CREATE TABLE`, try the first other
+/// statement via [`try_statement_queries`], and stop immediately after it.
+pub(crate) fn try_statement_batch_queries(
+    db: &TrajectDb,
+    sql_texts: &[(String, crate::query::lexer::SqlDialect)],
+    active_role: Option<&str>,
+    active_database: Option<&str>,
+    branch: Option<&str>,
+) -> Result<()> {
+    let mut pending_prepared: HashMap<String, Option<String>> = HashMap::new();
+    for (sql, dialect) in sql_texts {
+        let stmt = parse_trial_statement(sql, *dialect)?;
+        match unwrap_explain_analyze(&stmt) {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+                continue;
+            }
+            Statement::CreateTable { .. } | Statement::CreateCustomTable { .. } => {
+                continue;
+            }
+            _ => {
+                try_statement_queries(
+                    db,
+                    &stmt,
+                    active_role,
+                    active_database,
+                    branch,
+                    *dialect,
+                    Some(&pending_prepared),
+                )?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `true` when a subquery in `exprs` refers to the row of DML target `table`, judged the way
 /// [`precompute_dml_subqueries`] judges it for that target.
 fn dml_exprs_have_correlated_subquery(db: &TrajectDb, table: &str, exprs: &[&Expr]) -> bool {

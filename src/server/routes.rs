@@ -29056,7 +29056,7 @@ fn exec_manage_branch_json(
     }
 }
 
-fn resolve_request_branch_opt(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
+pub(crate) fn resolve_request_branch_opt(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
     parse_query_param(&req.query, "branch")
         .or_else(|| req.headers.get("x-trajectdb-branch").cloned())
         .or_else(|| {
