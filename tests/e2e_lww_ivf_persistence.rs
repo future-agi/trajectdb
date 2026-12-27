@@ -1286,6 +1286,13 @@ fn explicit_non_default_dim_hnsw_mixed_and_cross_width_updates() {
         !h3.hits.iter().any(|h| h.span_id == s2),
         "tombstoned span must not resurface after restart"
     );
+    assert!(
+        db2.search_vector_raw(&[1.0, 0.0, 0.0], 5)
+            .unwrap()
+            .iter()
+            .all(|h| h.span_id != s2),
+        "tombstoned span must stay absent from raw HNSW after restart"
+    );
 }
 
 #[test]
@@ -1338,6 +1345,13 @@ fn replicated_wal_and_pitr_unified_vector_updates_same_and_cross_width() {
     assert_eq!(f3_new.hits[0].span_id, s1);
     assert!(f3_new.hits[0].distance < 1e-5);
     assert!(!f3_new.hits.iter().any(|h| h.span_id == s2 || h.span_id == s3));
+    assert!(
+        follower
+            .search_vector_raw(&[0.0, 1.0, 0.0], 5)
+            .unwrap()
+            .iter()
+            .all(|h| h.span_id != s2 && h.span_id != s3)
+    );
     let f4 = follower
         .search_vector_index(&[0.0, 0.0, 1.0, 0.0], 5, 4, None, false)
         .unwrap()
@@ -1357,6 +1371,13 @@ fn replicated_wal_and_pitr_unified_vector_updates_same_and_cross_width() {
         .unwrap();
     assert_eq!(r3.hits[0].span_id, s1);
     assert!(!r3.hits.iter().any(|h| h.span_id == s3));
+    assert!(
+        restored
+            .search_vector_raw(&[0.0, 1.0, 0.0], 5)
+            .unwrap()
+            .iter()
+            .all(|h| h.span_id != s3)
+    );
     let r4 = restored
         .search_vector_index(&[0.0, 0.0, 1.0, 0.0], 5, 4, None, false)
         .unwrap()
