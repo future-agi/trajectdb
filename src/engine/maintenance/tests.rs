@@ -2225,6 +2225,21 @@ fn lww_tombstone_compaction_guards_newer_version_and_multi_raft_final() {
             has_late_target,
             "FINAL with multi_raft_member=true must retain the late span row in storage"
         );
+        assert_eq!(
+            count(&db),
+            1,
+            "FINAL with multi_raft_member=true at default level 3 must still hide the late row"
+        );
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire),
+            "FINAL with multi_raft_member=true at default level 3 must keep lww_read_dedup_needed ON"
+        );
+        assert!(dir.join("lww_unreconciled").exists());
+        assert!(!dir.join("lww_reconciled").exists());
         drop(db);
         fs::remove_dir_all(&dir).unwrap();
     }

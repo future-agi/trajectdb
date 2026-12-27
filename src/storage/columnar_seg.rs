@@ -7753,19 +7753,68 @@ pub(crate) enum SwapRemoteSegmentsOutcome {
 }
 
 const LWW_TOMBSTONE_LOOKUP_BATCH: usize = 8_192;
+const LWW_TOMBSTONE_LOG_SAMPLE_LIMIT: usize = 32;
 
-/// Look up active LWW delete marks for live non-zero `span_id` entries in `chunk` and push matching
-/// marks into their mergers as LWW barriers (recording superseded payload references).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LwwTombstoneCompactionMode {
+    /// Standalone (`write_order()`): drop live rows at or below an active LWW delete mark
+    /// (excluding zero `span_id`) and record superseded payload references.
+    DropMatched,
+    /// Multi-Raft shard at apply level >= `LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`: keep matched
+    /// live rows on disk so replicated `DELETE` statements evaluate identical stored rows across
+    /// replicas, leave read-time LWW dedup enabled, and log affected span IDs.
+    KeepAndPreserveDedup,
+}
+
+pub(crate) struct TenantPartitionedCompactionOutput {
+    pub report: HotCompactionReport,
+    pub superseded_refs: Vec<crate::model::ids::Hash256>,
+    pub kept_lww_tombstone_rows: bool,
+}
+
+pub(crate) fn log_kept_lww_tombstone_rows(
+    caller: &str,
+    total_kept: usize,
+    sample_ids: &[String],
+) {
+    if total_kept == 0 {
+        return;
+    }
+    let extra = total_kept.saturating_sub(sample_ids.len());
+    if extra > 0 {
+        eprintln!(
+            "[trajectdb] compaction ({caller}): retained {total_kept} late span(s) at or below active LWW delete marks and kept read-time LWW dedup enabled (sample: [{}], +{extra} more); run DELETE FROM spans WHERE span_id = '...' through the Coordinator, then OPTIMIZE TABLE spans FINAL on each server",
+            sample_ids.join(", ")
+        );
+    } else {
+        eprintln!(
+            "[trajectdb] compaction ({caller}): retained {total_kept} late span(s) at or below active LWW delete marks and kept read-time LWW dedup enabled ({}); run DELETE FROM spans WHERE span_id = '...' through the Coordinator, then OPTIMIZE TABLE spans FINAL on each server",
+            sample_ids.join(", ")
+        );
+    }
+}
+
+/// Look up active LWW delete marks for live non-zero `span_id` entries in `chunk`.
+///
+/// - In [`LwwTombstoneCompactionMode::DropMatched`], matching marks are pushed into each entry's
+///   merger as LWW barriers (recording superseded payload references).
+/// - In [`LwwTombstoneCompactionMode::KeepAndPreserveDedup`], matching live rows (`best_ver <= tv`)
+///   are left untouched on disk while counting and sampling their IDs so the caller leaves
+///   read-time LWW dedup enabled and logs the affected span IDs.
 ///
 /// Returns `false` if the snapshot lookup fails (for example when a concurrent checkpoint replaced
 /// an on-disk mark run); callers then keep the rows and leave read-time LWW dedup enabled.
+#[allow(clippy::too_many_arguments)]
 fn apply_lww_tombstone_marks<T>(
     chunk: &mut [(SpanLwwKey, T)],
     merger_ref: impl Fn(&T) -> &SpanLwwMerger,
     mut merger_mut: impl FnMut(&mut T) -> &mut SpanLwwMerger,
     tombs: &crate::engine::LwwTombstoneSnapshot,
     tomb_kr: Option<&KeyRing>,
+    mode: LwwTombstoneCompactionMode,
     superseded_refs: &mut Vec<crate::model::ids::Hash256>,
+    kept_late_count: &mut usize,
+    kept_late_sample: &mut Vec<String>,
 ) -> bool {
     let lookup_keys: Vec<&SpanLwwKey> = chunk
         .iter()
@@ -7787,7 +7836,32 @@ fn apply_lww_tombstone_marks<T>(
             if !merger.best_deleted()
                 && let Some(&tv) = resolved.get(k)
             {
-                merger.push_tracking_refs(tv, true, u128::MAX, Span::default(), superseded_refs);
+                match mode {
+                    LwwTombstoneCompactionMode::DropMatched => {
+                        merger.push_tracking_refs(
+                            tv,
+                            true,
+                            u128::MAX,
+                            Span::default(),
+                            superseded_refs,
+                        );
+                    }
+                    LwwTombstoneCompactionMode::KeepAndPreserveDedup => {
+                        if merger.best_ver() <= tv {
+                            *kept_late_count = kept_late_count.saturating_add(1);
+                            if kept_late_sample.len() < LWW_TOMBSTONE_LOG_SAMPLE_LIMIT {
+                                let sid = k
+                                    .raw_span_id
+                                    .clone()
+                                    .unwrap_or_else(|| k.span_id.to_hex());
+                                kept_late_sample.push(format!(
+                                    "span_id={sid} (trace_id={})",
+                                    k.trace_id.to_hex()
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -10415,7 +10489,7 @@ impl ColumnarStore {
                 None,
                 None,
             )?
-            .0)
+            .report)
     }
 
     pub(crate) fn compact_tenant_partitioned_with_reclaim_and_barriers(
@@ -10423,8 +10497,12 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
-        lww_tombstones: Option<(&crate::engine::LwwTombstoneSnapshot, Option<&KeyRing>)>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneCompactionMode,
+        )>,
+    ) -> Result<TenantPartitionedCompactionOutput> {
         self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
             target_rows,
             watermark_barriers,
@@ -10466,15 +10544,15 @@ impl ColumnarStore {
                 .iter()
                 .position(|s| s.zonemap.segment_id == seg_id)
             {
-                let (r, sup) = self.compact_tenant_partitioned_hot_indices(
+                let out = self.compact_tenant_partitioned_hot_indices(
                     16_384,
                     vec![idx],
                     true,
                     shutdown_cancel,
                     None,
                 )?;
-                total_compacted += r.compacted;
-                all_superseded.extend(sup);
+                total_compacted += out.report.compacted;
+                all_superseded.extend(out.superseded_refs);
             }
         }
         Ok((total_compacted, all_superseded))
@@ -10486,8 +10564,12 @@ impl ColumnarStore {
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-        lww_tombstones: Option<(&crate::engine::LwwTombstoneSnapshot, Option<&KeyRing>)>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneCompactionMode,
+        )>,
+    ) -> Result<TenantPartitionedCompactionOutput> {
         if self.write_order() && lww_read_dedup_needed && !self.pending_cold.is_empty() {
             eprintln!(
                 "[trajectdb] compaction (compact_tenant_partitioned): merging waits until the cold store is attached ({} pending cold segment(s))",
@@ -10495,13 +10577,14 @@ impl ColumnarStore {
             );
             let (compacted, superseded) =
                 self.retire_fully_deleted_local_segments(|_| false, shutdown_cancel)?;
-            return Ok((
-                HotCompactionReport {
+            return Ok(TenantPartitionedCompactionOutput {
+                report: HotCompactionReport {
                     compacted,
                     fully_reconciled: false,
                 },
-                superseded,
-            ));
+                superseded_refs: superseded,
+                kept_lww_tombstone_rows: false,
+            });
         }
         let covers_all = watermark_barriers.is_empty()
             && self.pending_cold.is_empty()
@@ -10585,23 +10668,24 @@ impl ColumnarStore {
             if subset.is_empty() {
                 continue;
             }
-            let (r, sup) = self.compact_tenant_partitioned_hot_indices(
+            let out = self.compact_tenant_partitioned_hot_indices(
                 target_rows,
                 subset,
                 force_retain,
                 shutdown_cancel,
                 None,
             )?;
-            total_compacted = total_compacted.saturating_add(r.compacted);
-            all_superseded.extend(sup);
+            total_compacted = total_compacted.saturating_add(out.report.compacted);
+            all_superseded.extend(out.superseded_refs);
         }
-        Ok((
-            HotCompactionReport {
+        Ok(TenantPartitionedCompactionOutput {
+            report: HotCompactionReport {
                 compacted: total_compacted,
                 fully_reconciled: false,
             },
-            all_superseded,
-        ))
+            superseded_refs: all_superseded,
+            kept_lww_tombstone_rows: false,
+        })
     }
 
     fn compact_tenant_partitioned_by_watermark_buckets(
@@ -10609,7 +10693,7 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+    ) -> Result<TenantPartitionedCompactionOutput> {
         let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
         for s in &self.segments {
             if s.is_cold_remote() {
@@ -10647,23 +10731,24 @@ impl ColumnarStore {
             if subset.is_empty() {
                 continue;
             }
-            let (r, sup) = self.compact_tenant_partitioned_hot_indices(
+            let out = self.compact_tenant_partitioned_hot_indices(
                 target_rows,
                 subset,
                 multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
                 shutdown_cancel,
                 None,
             )?;
-            total_compacted = total_compacted.saturating_add(r.compacted);
-            all_superseded.extend(sup);
+            total_compacted = total_compacted.saturating_add(out.report.compacted);
+            all_superseded.extend(out.superseded_refs);
         }
-        Ok((
-            HotCompactionReport {
+        Ok(TenantPartitionedCompactionOutput {
+            report: HotCompactionReport {
                 compacted: total_compacted,
                 fully_reconciled: false,
             },
-            all_superseded,
-        ))
+            superseded_refs: all_superseded,
+            kept_lww_tombstone_rows: false,
+        })
     }
 
     fn compact_tenant_partitioned_hot_indices(
@@ -10672,8 +10757,12 @@ impl ColumnarStore {
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-        lww_tombstones: Option<(&crate::engine::LwwTombstoneSnapshot, Option<&KeyRing>)>,
-    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneCompactionMode,
+        )>,
+    ) -> Result<TenantPartitionedCompactionOutput> {
         let check_shutdown = || -> Result<()> {
             if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
                 return Err(DbError::unavailable(
@@ -10689,7 +10778,17 @@ impl ColumnarStore {
         let target_rows = target_rows.clamp(16_384, 524_288);
         let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
         if hot_indices.is_empty() {
-            return Ok((HotCompactionReport::default(), Vec::new()));
+            let fully_reconciled = !force_retain_tombstones
+                && self.segments.is_empty()
+                && self.pending_cold.is_empty();
+            return Ok(TenantPartitionedCompactionOutput {
+                report: HotCompactionReport {
+                    compacted: 0,
+                    fully_reconciled,
+                },
+                superseded_refs: Vec::new(),
+                kept_lww_tombstone_rows: false,
+            });
         }
         let use_write_order = self.write_order();
         if use_write_order {
@@ -10892,6 +10991,8 @@ impl ColumnarStore {
         let mut scope_group: HashMap<String, usize> = HashMap::new();
         let mut scope_split_across_groups = false;
         let mut tombstone_lookup_failed = false;
+        let mut kept_late_count = 0usize;
+        let mut kept_late_sample: Vec<String> = Vec::new();
 
         let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
         let build_res: Result<()> = (|| {
@@ -10976,7 +11077,7 @@ impl ColumnarStore {
                 }
                 let mut spans: Vec<Span> = Vec::with_capacity(merged.len());
                 if !retain_tombstones
-                    && let Some((tombs, tomb_kr)) = lww_tombstones
+                    && let Some((tombs, tomb_kr, mode)) = lww_tombstones
                     && !tombs.is_empty()
                 {
                     let mut iter = merged.into_iter();
@@ -10995,7 +11096,10 @@ impl ColumnarStore {
                                 |m| m,
                                 tombs,
                                 tomb_kr,
+                                mode,
                                 &mut superseded_refs,
+                                &mut kept_late_count,
+                                &mut kept_late_sample,
                             ) {
                                 tombstone_lookup_failed = true;
                             }
@@ -11210,17 +11314,27 @@ impl ColumnarStore {
                 }
             }
         }
+        let kept_lww_tombstone_rows = kept_late_count > 0;
+        if kept_lww_tombstone_rows {
+            log_kept_lww_tombstone_rows(
+                "compact_tenant_partitioned",
+                kept_late_count,
+                &kept_late_sample,
+            );
+        }
         let fully_reconciled = !retain_tombstones
             && self.pending_cold.is_empty()
             && !scope_split_across_groups
-            && !tombstone_lookup_failed;
-        Ok((
-            HotCompactionReport {
+            && !tombstone_lookup_failed
+            && !kept_lww_tombstone_rows;
+        Ok(TenantPartitionedCompactionOutput {
+            report: HotCompactionReport {
                 compacted: compacted_count,
                 fully_reconciled,
             },
             superseded_refs,
-        ))
+            kept_lww_tombstone_rows,
+        })
     }
 
     pub fn total_disk_bytes(&self) -> u64 {

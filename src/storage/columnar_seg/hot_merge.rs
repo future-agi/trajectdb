@@ -26,7 +26,11 @@ pub(crate) struct HotMergePlan {
     compression_profile: CompressionProfile,
     write_order: bool,
     lww_read_dedup_needed: bool,
-    lww_tombstones: Option<(crate::engine::LwwTombstoneSnapshot, Option<KeyRing>)>,
+    lww_tombstones: Option<(
+        crate::engine::LwwTombstoneSnapshot,
+        Option<KeyRing>,
+        LwwTombstoneCompactionMode,
+    )>,
 }
 
 pub(crate) struct HotMergeOutput {
@@ -37,6 +41,8 @@ pub(crate) struct HotMergeOutput {
     row_sources: Vec<Vec<(u64, u32)>>,
     pub dropped_tombstones: usize,
     pub lww_tombstone_lookup_failed: bool,
+    pub lww_tombstone_kept_late_count: usize,
+    pub lww_tombstone_kept_late_sample: Vec<String>,
 }
 
 struct MergedRow {
@@ -254,8 +260,9 @@ impl HotMergePlan {
         &mut self,
         snapshot: crate::engine::LwwTombstoneSnapshot,
         key_ring: Option<KeyRing>,
+        mode: LwwTombstoneCompactionMode,
     ) {
-        self.lww_tombstones = Some((snapshot, key_ring));
+        self.lww_tombstones = Some((snapshot, key_ring, mode));
     }
 
     pub(crate) fn has_barrier_conflict(&self, watermark_barriers: &[u64]) -> bool {
@@ -436,6 +443,8 @@ impl HotMergePlan {
             row_sources: Vec::new(),
             dropped_tombstones: 0,
             lww_tombstone_lookup_failed: false,
+            lww_tombstone_kept_late_count: 0,
+            lww_tombstone_kept_late_sample: Vec::new(),
         };
         let mut next_offset = 0u64;
         let write_bounded = |out: &mut HotMergeOutput,
@@ -571,7 +580,7 @@ impl HotMergePlan {
             }
             let mut entries: Vec<(Span, (u64, u32))> = Vec::with_capacity(merged.len());
             if !retain_tombstones
-                && let Some((ref tombs, ref tomb_kr)) = self.lww_tombstones
+                && let Some((ref tombs, ref tomb_kr, mode)) = self.lww_tombstones
                 && !tombs.is_empty()
             {
                 let mut iter = merged.into_iter();
@@ -591,7 +600,10 @@ impl HotMergePlan {
                             |r| &mut r.merger,
                             tombs,
                             tomb_kr.as_ref(),
+                            mode,
                             &mut output.superseded_refs,
+                            &mut output.lww_tombstone_kept_late_count,
+                            &mut output.lww_tombstone_kept_late_sample,
                         ) {
                             lookup_failed = true;
                         }

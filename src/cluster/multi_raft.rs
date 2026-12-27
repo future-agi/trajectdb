@@ -13764,6 +13764,13 @@ impl ShardRaftGroup {
             self.db.set_multi_raft_apply_level(cur_level)?;
             return Ok(());
         }
+        // When adopting `LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP` (level 3), ensure read-time LWW
+        // dedup is durably enabled if active LWW delete marks exist BEFORE persisting the new
+        // apply level, so a replica that cleared the flag at level 2 stops surfacing late rows
+        // once level 3 takes effect (including across an intervening crash).
+        if level >= crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP {
+            self.db.ensure_lww_dedup_enabled_if_active_tombstones()?;
+        }
         // Checkpoint MVs and rollups and advance both watermarks to the current WAL tip before
         // persisting the higher apply level to either `raft_apply_level.state` or
         // `apply_level.state`, so open-time WAL replay never replays pre-adoption records under
@@ -101518,5 +101525,788 @@ mod routed_replication_tests {
         drop(leader_db);
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Helper for the Raft LWW-tombstone full-merge tests: build a replicated
+    /// `POST /api/v1/spans/batch` entry (with optional `dedup_span_id=1`), stamped at `level`.
+    fn lww_spans_batch_entry(
+        index: u64,
+        level: u32,
+        dedup: bool,
+        body_json: &str,
+    ) -> RaftLogEntry {
+        RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans/batch".into(),
+                query: if dedup {
+                    "dedup_span_id=1".into()
+                } else {
+                    String::new()
+                },
+                body_b64: base64_encode(body_json.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(ReplicatedPrincipal {
+                    actor: "admin".into(),
+                    resolved_role: None,
+                    is_admin: true,
+                    is_superuser: true,
+                    can_write: true,
+                    tenant_scopes: Vec::new(),
+                    unscoped_single_tenant: false,
+                    auth_method: "none".into(),
+                }),
+            }
+            .to_log_bytes(level),
+        }
+    }
+
+    fn lww_ddl_entry(index: u64, level: u32, sql: &str) -> RaftLogEntry {
+        RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: sql.into(),
+                caller_role: None,
+            }
+            .to_log_bytes(level),
+        }
+    }
+
+    fn lww_adopt_entry(index: u64, stamp_level: u32, target_level: u32) -> RaftLogEntry {
+        RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::AdoptApplyLevel {
+                level: target_level,
+            }
+            .to_log_bytes(stamp_level),
+        }
+    }
+
+    fn query_i64_values(db: &TrajectDb, sql: &str) -> Vec<i64> {
+        db.query(sql)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect()
+    }
+
+    fn stored_span_row_count(db: &TrajectDb) -> usize {
+        db.inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.zonemap.row_count as usize)
+            .sum()
+    }
+
+    fn open_lww_two_replicas(
+        label: &str,
+        initial_level: u32,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        Arc<TrajectDb>,
+        Arc<ShardRaftGroup>,
+        Arc<TrajectDb>,
+        Arc<ShardRaftGroup>,
+    ) {
+        let dir = temp_dir(label);
+        let dir_a = dir.join("db_a");
+        let dir_b = dir.join("db_b");
+        let mut cfg_a = DbConfig::new(&dir_a);
+        cfg_a.auto_sketch_embeddings = false;
+        let mut cfg_b = DbConfig::new(&dir_b);
+        cfg_b.auto_sketch_embeddings = false;
+        let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+        let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+        let group_a = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft_a"),
+            Arc::clone(&db_a),
+        ))
+        .unwrap();
+        let group_b = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft_b"),
+            Arc::clone(&db_b),
+        ))
+        .unwrap();
+        if initial_level > 1 {
+            group_a.record_active_apply_level(initial_level).unwrap();
+            group_b.record_active_apply_level(initial_level).unwrap();
+        }
+        (dir, dir_a, db_a, group_a, db_b, group_b)
+    }
+
+    #[test]
+    fn apply_level_3_lww_tombstone_final_on_one_replica_keeps_replicas_aligned() {
+        let tid = "11111111111111111111111111111101";
+        let sid = "1111111111111101";
+        let s_v1 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"target","status":"OK","start_ns":1700000001000000000,"end_ns":1700000001100000000,"_version":1}}]"#
+        );
+        let s_del_v2 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"target","status":"OK","start_ns":1700000001000000000,"end_ns":1700000001100000000,"is_deleted":true,"_version":2}}]"#
+        );
+
+        let apply_both =
+            |ga: &ShardRaftGroup, gb: &ShardRaftGroup, entry: &RaftLogEntry, ctx: &str| {
+                let oa = ga.apply_single_entry(entry, true).unwrap();
+                assert!(
+                    oa.apply_error.is_none(),
+                    "{ctx} replica A error: {:?}",
+                    oa.apply_error
+                );
+                if let Some((status, ref body)) = oa.http_response {
+                    assert!(
+                        (200..300).contains(&status),
+                        "{ctx} replica A HTTP {status}: {}",
+                        String::from_utf8_lossy(body)
+                    );
+                }
+                let ob = gb.apply_single_entry(entry, false).unwrap();
+                assert!(
+                    ob.apply_error.is_none(),
+                    "{ctx} replica B error: {:?}",
+                    ob.apply_error
+                );
+                if let Some((status, ref body)) = ob.http_response {
+                    assert!(
+                        (200..300).contains(&status),
+                        "{ctx} replica B HTTP {status}: {}",
+                        String::from_utf8_lossy(body)
+                    );
+                }
+            };
+
+        // 1. Level 3: FINAL on replica A keeps the late row on disk, leaves dedup ON, and both
+        //    replicas record count 0 into `t`. Then replicated DELETE + FINAL clears dedup cleanly.
+        {
+            let (dir, dir_a, db_a, ga, db_b, gb) =
+                open_lww_two_replicas("lww_tomb_final_l3", 3);
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    1,
+                    3,
+                    "CREATE TABLE t (id Int64, cnt Int64) ENGINE = MergeTree ORDER BY id",
+                ),
+                "l3 create t",
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(2, 3, "INSERT INTO t VALUES (1, -1)"),
+                "l3 seed t",
+            );
+            apply_both(&ga, &gb, &lww_spans_batch_entry(3, 3, false, &s_v1), "l3 step 1");
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(4, 3, true, &s_del_v2),
+                "l3 step 2",
+            );
+            apply_both(&ga, &gb, &lww_spans_batch_entry(5, 3, false, &s_v1), "l3 step 3");
+
+            db_a.query("OPTIMIZE TABLE spans FINAL").unwrap();
+
+            assert_eq!(
+                stored_span_row_count(&db_a),
+                1,
+                "level-3 FINAL on Raft shard must keep the late row on disk"
+            );
+            assert!(
+                db_a.inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire),
+                "level-3 FINAL must leave lww_read_dedup_needed ON when a late row matched a mark"
+            );
+            assert!(
+                dir_a.join("lww_unreconciled").exists(),
+                "level-3 FINAL must keep lww_unreconciled on disk"
+            );
+            assert!(
+                !dir_a.join("lww_reconciled").exists(),
+                "level-3 FINAL must not write lww_reconciled while late row remains"
+            );
+
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    6,
+                    3,
+                    "ALTER TABLE t UPDATE cnt = (SELECT count() FROM spans) WHERE id = 1",
+                ),
+                "l3 record count",
+            );
+            assert_eq!(query_i64_values(&db_a, "SELECT cnt FROM t"), vec![0]);
+            assert_eq!(query_i64_values(&db_b, "SELECT cnt FROM t"), vec![0]);
+
+            // Ops runbook recovery: DELETE through Raft removes the stored late copy on both
+            // replicas, and a subsequent FINAL clears read-time dedup even while the mark remains.
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    7,
+                    3,
+                    &format!("DELETE FROM spans WHERE span_id = '{sid}'"),
+                ),
+                "l3 delete late copy",
+            );
+            db_a.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            assert_eq!(stored_span_row_count(&db_a), 0);
+            assert!(
+                !db_a
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire),
+                "FINAL after deleting the late row must clear lww_read_dedup_needed even though the mark still exists"
+            );
+            assert!(dir_a.join("lww_reconciled").exists());
+            assert!(!dir_a.join("lww_unreconciled").exists());
+
+            drop(ga);
+            drop(gb);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Level 2 with FINAL on replica A, then level 3 adopted next: `record_active_apply_level`
+        //    must durably re-enable `lww_read_dedup_needed` before persisting level 3 so both
+        //    replicas record count 0 into `t` (and restart preserves the restored flag).
+        {
+            let (dir, dir_a, db_a, ga, db_b, gb) =
+                open_lww_two_replicas("lww_tomb_final_l2_then_l3", 2);
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    1,
+                    2,
+                    "CREATE TABLE t (id Int64, cnt Int64) ENGINE = MergeTree ORDER BY id",
+                ),
+                "l2->l3 create t",
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(2, 2, "INSERT INTO t VALUES (1, -1)"),
+                "l2->l3 seed t",
+            );
+            apply_both(&ga, &gb, &lww_spans_batch_entry(3, 2, false, &s_v1), "l2->l3 step 1");
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(4, 2, true, &s_del_v2),
+                "l2->l3 step 2",
+            );
+            apply_both(&ga, &gb, &lww_spans_batch_entry(5, 2, false, &s_v1), "l2->l3 step 3");
+
+            db_a.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            assert!(
+                !db_a
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire),
+                "at level 2, FINAL must keep v1.13.2 behavior and switch dedup off"
+            );
+            assert!(dir_a.join("lww_reconciled").exists());
+            // Warm query cache at level 2 (showing 1) to verify adoption invalidates cached reads.
+            assert_eq!(query_i64_values(&db_a, "SELECT count() FROM spans"), vec![1]);
+
+            apply_both(&ga, &gb, &lww_adopt_entry(6, 2, 3), "adopt level 3");
+            assert!(
+                db_a.inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire),
+                "adopting level 3 must re-enable lww_read_dedup_needed when marks exist"
+            );
+            assert!(dir_a.join("lww_unreconciled").exists());
+            assert!(!dir_a.join("lww_reconciled").exists());
+
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    7,
+                    3,
+                    "ALTER TABLE t UPDATE cnt = (SELECT count() FROM spans) WHERE id = 1",
+                ),
+                "l2->l3 record count",
+            );
+            assert_eq!(query_i64_values(&db_a, "SELECT cnt FROM t"), vec![0]);
+            assert_eq!(query_i64_values(&db_b, "SELECT cnt FROM t"), vec![0]);
+
+            // Restart replica A to confirm durability of `lww_unreconciled`.
+            drop(ga);
+            drop(db_a);
+            let mut reopen_cfg = DbConfig::new(&dir_a);
+            reopen_cfg.auto_sketch_embeddings = false;
+            let reopened_a = TrajectDb::open(reopen_cfg).unwrap();
+            assert!(
+                reopened_a
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire)
+            );
+            assert_eq!(
+                query_i64_values(&reopened_a, "SELECT count() FROM spans"),
+                vec![0]
+            );
+
+            drop(reopened_a);
+            drop(gb);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Levels 1 and 2 (without adopting level 3): unchanged as today (replica A sees 1,
+        //    replica B sees 0).
+        for level in [1u32, 2] {
+            let (dir, _dir_a, db_a, ga, db_b, gb) =
+                open_lww_two_replicas(&format!("lww_tomb_final_legacy_l{level}"), level);
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    1,
+                    level,
+                    "CREATE TABLE t (id Int64, cnt Int64) ENGINE = MergeTree ORDER BY id",
+                ),
+                &format!("l{level} create t"),
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(2, level, "INSERT INTO t VALUES (1, -1)"),
+                &format!("l{level} seed t"),
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(3, level, false, &s_v1),
+                &format!("l{level} step 1"),
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(4, level, true, &s_del_v2),
+                &format!("l{level} step 2"),
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(5, level, false, &s_v1),
+                &format!("l{level} step 3"),
+            );
+
+            db_a.query("OPTIMIZE TABLE spans FINAL").unwrap();
+
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    6,
+                    level,
+                    "ALTER TABLE t UPDATE cnt = (SELECT count() FROM spans) WHERE id = 1",
+                ),
+                &format!("l{level} record count"),
+            );
+            assert_eq!(
+                query_i64_values(&db_a, "SELECT cnt FROM t"),
+                vec![1],
+                "level {level}: replica A after FINAL must preserve v1.13.2 behavior"
+            );
+            assert_eq!(
+                query_i64_values(&db_b, "SELECT cnt FROM t"),
+                vec![0],
+                "level {level}: replica B without FINAL must stay 0"
+            );
+
+            drop(ga);
+            drop(gb);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn apply_level_3_lww_tombstone_optimize_entry_with_flushed_replica_keeps_replicas_aligned() {
+        let tid = "22222222222222222222222222222201";
+        let sid = "2222222222222201";
+        let s_v1 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"target","status":"OK","start_ns":1700000002000000000,"end_ns":1700000002100000000,"_version":1}}]"#
+        );
+        let s_del_v2 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"target","status":"OK","start_ns":1700000002000000000,"end_ns":1700000002100000000,"is_deleted":true,"_version":2}}]"#
+        );
+
+        let apply_both =
+            |ga: &ShardRaftGroup, gb: &ShardRaftGroup, entry: &RaftLogEntry, ctx: &str| {
+                let oa = ga.apply_single_entry(entry, true).unwrap();
+                assert!(
+                    oa.apply_error.is_none(),
+                    "{ctx} replica A error: {:?}",
+                    oa.apply_error
+                );
+                if let Some((status, ref body)) = oa.http_response {
+                    assert!(
+                        (200..300).contains(&status),
+                        "{ctx} replica A HTTP {status}: {}",
+                        String::from_utf8_lossy(body)
+                    );
+                }
+                let ob = gb.apply_single_entry(entry, false).unwrap();
+                assert!(
+                    ob.apply_error.is_none(),
+                    "{ctx} replica B error: {:?}",
+                    ob.apply_error
+                );
+                if let Some((status, ref body)) = ob.http_response {
+                    assert!(
+                        (200..300).contains(&status),
+                        "{ctx} replica B HTTP {status}: {}",
+                        String::from_utf8_lossy(body)
+                    );
+                }
+            };
+
+        for level in [1u32, 2, 3] {
+            let (dir, dir_a, db_a, ga, db_b, gb) =
+                open_lww_two_replicas(&format!("lww_tomb_opt_entry_l{level}"), level);
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    1,
+                    level,
+                    "CREATE TABLE t (id Int64, cnt Int64) ENGINE = MergeTree ORDER BY id",
+                ),
+                &format!("l{level} create t"),
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(2, level, "INSERT INTO t VALUES (1, -1)"),
+                &format!("l{level} seed t"),
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(3, level, false, &s_v1),
+                &format!("l{level} step 1"),
+            );
+            db_a.flush().unwrap();
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(4, level, true, &s_del_v2),
+                &format!("l{level} step 2"),
+            );
+            db_a.flush().unwrap();
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(5, level, false, &s_v1),
+                &format!("l{level} step 3"),
+            );
+            db_a.flush().unwrap();
+            // Step 2 eagerly retired replica A's single-row segment 1; flush a second late retry
+            // on replica A so replica A has 2 hot segments (triggering a full merge on OPTIMIZE)
+            // while replica B still has only memtable rows (flushing into 1 segment on OPTIMIZE).
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(6, level, false, &s_v1),
+                &format!("l{level} step 3 retry"),
+            );
+            db_a.flush().unwrap();
+
+            assert!(
+                db_a.inner.read().unwrap().columnar.segments.len() >= 2,
+                "level {level}: replica A must have >= 2 segments so OPTIMIZE runs a full merge"
+            );
+
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(7, level, "OPTIMIZE TABLE spans"),
+                &format!("l{level} optimize"),
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    8,
+                    level,
+                    "ALTER TABLE t UPDATE cnt = (SELECT count() FROM spans) WHERE id = 1",
+                ),
+                &format!("l{level} record count"),
+            );
+
+            if level >= 3 {
+                assert_eq!(
+                    query_i64_values(&db_a, "SELECT cnt FROM t"),
+                    vec![0],
+                    "level 3: flushed replica A must still hide deleted span after OPTIMIZE TABLE spans"
+                );
+                assert_eq!(
+                    query_i64_values(&db_b, "SELECT cnt FROM t"),
+                    vec![0],
+                    "level 3: replica B must stay 0"
+                );
+                assert_eq!(
+                    stored_span_row_count(&db_a),
+                    1,
+                    "level 3: OPTIMIZE TABLE spans on Raft shard must keep the late row on disk"
+                );
+                assert!(
+                    db_a.inner
+                        .read()
+                        .unwrap()
+                        .lww_read_dedup_needed
+                        .load(Ordering::Acquire),
+                    "level 3: lww_read_dedup_needed must stay ON"
+                );
+                assert!(dir_a.join("lww_unreconciled").exists());
+                assert!(!dir_a.join("lww_reconciled").exists());
+            } else {
+                assert_eq!(
+                    query_i64_values(&db_a, "SELECT cnt FROM t"),
+                    vec![1],
+                    "level {level}: replica A after OPTIMIZE TABLE spans must preserve v1.13.2 behavior"
+                );
+                assert_eq!(
+                    query_i64_values(&db_b, "SELECT cnt FROM t"),
+                    vec![0],
+                    "level {level}: replica B must stay 0"
+                );
+            }
+
+            drop(ga);
+            drop(gb);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Entry-level precedence guard: on a shard whose active level is 3, an `OPTIMIZE TABLE
+        // spans` entry stamped at level 2 MUST follow the entry's level (2), not the shard's (3).
+        {
+            let (dir, _dir_a, db_a, ga, db_b, gb) =
+                open_lww_two_replicas("lww_tomb_opt_entry_l2_on_l3_shard", 3);
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    1,
+                    2,
+                    "CREATE TABLE t (id Int64, cnt Int64) ENGINE = MergeTree ORDER BY id",
+                ),
+                "l2-on-l3 create t",
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(2, 2, "INSERT INTO t VALUES (1, -1)"),
+                "l2-on-l3 seed t",
+            );
+            apply_both(&ga, &gb, &lww_spans_batch_entry(3, 2, false, &s_v1), "l2-on-l3 step 1");
+            db_a.flush().unwrap();
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(4, 2, true, &s_del_v2),
+                "l2-on-l3 step 2",
+            );
+            db_a.flush().unwrap();
+            apply_both(&ga, &gb, &lww_spans_batch_entry(5, 2, false, &s_v1), "l2-on-l3 step 3");
+            db_a.flush().unwrap();
+            apply_both(
+                &ga,
+                &gb,
+                &lww_spans_batch_entry(6, 2, false, &s_v1),
+                "l2-on-l3 step 3 retry",
+            );
+            db_a.flush().unwrap();
+            assert!(
+                db_a.inner.read().unwrap().columnar.segments.len() >= 2,
+                "l2-on-l3: replica A must have >= 2 segments so OPTIMIZE runs a full merge"
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(7, 2, "OPTIMIZE TABLE spans"),
+                "l2-on-l3 optimize stamped at level 2",
+            );
+            apply_both(
+                &ga,
+                &gb,
+                &lww_ddl_entry(
+                    8,
+                    2,
+                    "ALTER TABLE t UPDATE cnt = (SELECT count() FROM spans) WHERE id = 1",
+                ),
+                "l2-on-l3 record count",
+            );
+            assert_eq!(
+                query_i64_values(&db_a, "SELECT cnt FROM t"),
+                vec![1],
+                "level-2 OPTIMIZE entry on level-3 shard must use the entry's level (2)"
+            );
+            assert_eq!(query_i64_values(&db_b, "SELECT cnt FROM t"), vec![0]);
+
+            drop(ga);
+            drop(gb);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn apply_level_3_lww_tombstone_full_merge_clears_dedup_when_no_late_row_matches() {
+        let tid_del = "33333333333333333333333333333301";
+        let sid_del = "3333333333333301";
+        let tid_v3 = "33333333333333333333333333333302";
+        let sid_v3 = "3333333333333302";
+        let tid_other = "33333333333333333333333333333303";
+        let sid_other = "3333333333333303";
+
+        let s_del_v1 = format!(
+            r#"[{{"trace_id":"{tid_del}","span_id":"{sid_del}","name":"gone","status":"OK","start_ns":1700000003000000000,"end_ns":1700000003100000000,"_version":1}}]"#
+        );
+        let s_del_v2 = format!(
+            r#"[{{"trace_id":"{tid_del}","span_id":"{sid_del}","name":"gone","status":"OK","start_ns":1700000003000000000,"end_ns":1700000003100000000,"is_deleted":true,"_version":2}}]"#
+        );
+        let s_v3_del_v2 = format!(
+            r#"[{{"trace_id":"{tid_v3}","span_id":"{sid_v3}","name":"reborn","status":"OK","start_ns":1700000003200000000,"end_ns":1700000003300000000,"is_deleted":true,"_version":2}}]"#
+        );
+        let s_v3_live = format!(
+            r#"[{{"trace_id":"{tid_v3}","span_id":"{sid_v3}","name":"reborn","status":"OK","start_ns":1700000003200000000,"end_ns":1700000003300000000,"_version":3}}]"#
+        );
+        let s_other = format!(
+            r#"[{{"trace_id":"{tid_other}","span_id":"{sid_other}","name":"survivor","status":"OK","start_ns":1700000003400000000,"end_ns":1700000003500000000}}]"#
+        );
+
+        for mode in ["optimize_entry", "final_direct"] {
+            let (dir, dir_a, db_a, ga, db_b, gb) =
+                open_lww_two_replicas(&format!("lww_tomb_no_late_{mode}"), 3);
+
+            // Create active delete mark for sid_del (no late copy follows), plus a v2 delete mark
+            // for sid_v3 followed by a strictly newer live v3 row, plus an unrelated live span.
+            for (idx, dedup, body) in [
+                (1u64, false, s_del_v1.as_str()),
+                (2, true, s_del_v2.as_str()),
+                (3, true, s_v3_del_v2.as_str()),
+                (4, false, s_v3_live.as_str()),
+                (5, false, s_other.as_str()),
+            ] {
+                let entry = lww_spans_batch_entry(idx, 3, dedup, body);
+                let oa = ga.apply_single_entry(&entry, true).unwrap();
+                assert!(
+                    oa.apply_error.is_none(),
+                    "{mode} idx {idx} A err: {:?}",
+                    oa.apply_error
+                );
+                if let Some((status, ref b)) = oa.http_response {
+                    assert!(
+                        (200..300).contains(&status),
+                        "{mode} idx {idx} A HTTP {status}: {}",
+                        String::from_utf8_lossy(b)
+                    );
+                }
+                let ob = gb.apply_single_entry(&entry, false).unwrap();
+                assert!(
+                    ob.apply_error.is_none(),
+                    "{mode} idx {idx} B err: {:?}",
+                    ob.apply_error
+                );
+                if let Some((status, ref b)) = ob.http_response {
+                    assert!(
+                        (200..300).contains(&status),
+                        "{mode} idx {idx} B HTTP {status}: {}",
+                        String::from_utf8_lossy(b)
+                    );
+                }
+                if idx == 4 || idx == 5 {
+                    db_a.flush().unwrap();
+                }
+            }
+            assert!(
+                db_a.inner.read().unwrap().has_active_lww_tombstones(),
+                "{mode}: active LWW delete marks must still exist"
+            );
+            assert!(
+                db_a.inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire),
+                "{mode}: dedup must be ON before full merge"
+            );
+
+            match mode {
+                "optimize_entry" => {
+                    let opt = lww_ddl_entry(6, 3, "OPTIMIZE TABLE spans");
+                    ga.apply_single_entry(&opt, true).unwrap();
+                    gb.apply_single_entry(&opt, false).unwrap();
+                }
+                "final_direct" => {
+                    db_a.query("OPTIMIZE TABLE spans FINAL").unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            assert!(
+                !db_a
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire),
+                "{mode}: full merge must clear lww_read_dedup_needed when marks exist but NO live row is at or below its mark"
+            );
+            assert!(dir_a.join("lww_reconciled").exists());
+            assert!(!dir_a.join("lww_unreconciled").exists());
+            assert_eq!(query_i64_values(&db_a, "SELECT count() FROM spans"), vec![2]);
+
+            drop(ga);
+            drop(gb);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

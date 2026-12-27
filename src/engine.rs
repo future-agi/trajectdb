@@ -14575,6 +14575,74 @@ impl TrajectDb {
         (persisted != u32::MAX && persisted < level) || (active > 0 && active < level)
     }
 
+    /// Effective Multi-Raft shard apply level when executing outside a stamped log entry:
+    /// takes the minimum of active (`multi_raft_active_apply_level > 0`) and persisted
+    /// (`raft_apply_level != u32::MAX`) shard levels, or [`APPLY_LEVEL_MAX`] if neither is set.
+    #[inline]
+    pub(crate) fn raft_shard_effective_apply_level(&self) -> u32 {
+        let persisted = self.raft_apply_level.load(Ordering::Acquire);
+        let active = self.multi_raft_active_apply_level.load(Ordering::Acquire);
+        match (persisted != u32::MAX, active > 0) {
+            (true, true) => persisted.min(active),
+            (true, false) => persisted,
+            (false, true) => active,
+            (false, false) => crate::cluster::apply_level::APPLY_LEVEL_MAX,
+        }
+    }
+
+    /// Active LWW tombstone snapshot, key ring, and reconciliation mode for a full hot-segment
+    /// merge:
+    /// - Standalone stores (`db.columnar.write_order()`) drop live rows at or below their mark.
+    /// - Multi-Raft shards (`!db.columnar.write_order()`) check active marks starting at
+    ///   [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] (using the entry's apply level inside a
+    ///   replicated entry, else the shard's active/persisted apply level), keeping matched rows
+    ///   on disk while keeping read-time LWW dedup enabled and logging affected span IDs.
+    /// - Below that level (levels 1 and 2), Multi-Raft shards preserve `v1.13.2` compaction
+    ///   behaviour and skip mark lookups during full merges.
+    pub(crate) fn full_merge_lww_tombstones(
+        &self,
+        db: &DbInner,
+    ) -> Option<(
+        LwwTombstoneSnapshot,
+        Option<KeyRing>,
+        crate::storage::columnar_seg::LwwTombstoneCompactionMode,
+    )> {
+        if !db.has_active_lww_tombstones() {
+            return None;
+        }
+        let mode = if db.columnar.write_order() {
+            crate::storage::columnar_seg::LwwTombstoneCompactionMode::DropMatched
+        } else {
+            let level = crate::cluster::apply_level::forwarded_apply_level()
+                .unwrap_or_else(|| self.raft_shard_effective_apply_level());
+            if level < crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP {
+                return None;
+            }
+            crate::storage::columnar_seg::LwwTombstoneCompactionMode::KeepAndPreserveDedup
+        };
+        Some((
+            db.active_lww_tombstone_snapshot(),
+            db.config.resolved_key_ring(),
+            mode,
+        ))
+    }
+
+    /// When a Multi-Raft shard adopts [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`], durably re-enable
+    /// read-time LWW dedup if any active LWW delete marks exist. Called before persisting the new
+    /// apply level so a replica that cleared the flag at level 2 stops surfacing late rows once
+    /// level 3 takes effect (including across crashes, cached queries, or concurrent merges).
+    pub(crate) fn ensure_lww_dedup_enabled_if_active_tombstones(&self) -> Result<()> {
+        let (_flush_write_guard, db) = self.lock_for_lww_clear_decision()?;
+        if db.has_active_lww_tombstones() || !db.lww_tombstones.is_empty() {
+            set_lww_dedup_needed_durable(&db);
+            db.data_generation.fetch_add(1, Ordering::Release);
+            if let Ok(mut qc) = db.query_cache.lock() {
+                qc.clear();
+            }
+        }
+        Ok(())
+    }
+
     /// Active apply level advertised on HTTP `/health` (`APPLY_LEVEL_MAX` on standalone nodes, or
     /// the minimum active Multi-Raft shard apply level when attached to Multi-Raft shards).
     #[inline]
@@ -38455,33 +38523,38 @@ impl TrajectDb {
         let barriers = self.active_iceberg_watermark_barriers();
         let no_pinned_before = self.branches.pinned_segment_refcounts().is_empty();
         let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
-        let (segs_compacted, fully_reconciled, superseded_refs) = if no_pinned_before {
-            let lww_tombstones = (db.columnar.write_order() && db.has_active_lww_tombstones())
-                .then(|| (db.active_lww_tombstone_snapshot(), db.config.resolved_key_ring()));
-            let (report, superseded_refs) = db
-                .columnar
-                .compact_tenant_partitioned_with_reclaim_and_barriers(
-                    target_rows,
-                    &barriers,
-                    lww_dedup,
-                    lww_tombstones
-                        .as_ref()
-                        .map(|(snap, kr)| (snap, kr.as_ref())),
-                )?;
-            (report.compacted, report.fully_reconciled, superseded_refs)
-        } else {
-            let merkle_handle = db.merkle.read_handle();
-            let (compacted, superseded_refs) =
-                compact_local_tenant_partitioned_unpinned_with_reclaim_and_barriers(
-                    &mut db.columnar,
-                    Some(&merkle_handle),
-                    target_rows,
-                    |seg_id| self.branches.is_segment_pinned(seg_id),
-                    &barriers,
-                    lww_dedup,
-                )?;
-            (compacted, false, superseded_refs)
-        };
+        let (segs_compacted, fully_reconciled, kept_lww_tombstone_rows, superseded_refs) =
+            if no_pinned_before {
+                let lww_tombstones = self.full_merge_lww_tombstones(&db);
+                let out = db
+                    .columnar
+                    .compact_tenant_partitioned_with_reclaim_and_barriers(
+                        target_rows,
+                        &barriers,
+                        lww_dedup,
+                        lww_tombstones
+                            .as_ref()
+                            .map(|(snap, kr, mode)| (snap, kr.as_ref(), *mode)),
+                    )?;
+                (
+                    out.report.compacted,
+                    out.report.fully_reconciled,
+                    out.kept_lww_tombstone_rows,
+                    out.superseded_refs,
+                )
+            } else {
+                let merkle_handle = db.merkle.read_handle();
+                let (compacted, superseded_refs) =
+                    compact_local_tenant_partitioned_unpinned_with_reclaim_and_barriers(
+                        &mut db.columnar,
+                        Some(&merkle_handle),
+                        target_rows,
+                        |seg_id| self.branches.is_segment_pinned(seg_id),
+                        &barriers,
+                        lww_dedup,
+                    )?;
+                (compacted, false, false, superseded_refs)
+            };
         if !superseded_refs.is_empty()
             && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
         {
@@ -38505,12 +38578,16 @@ impl TrajectDb {
             propagate_ivf_coverage_across_compaction(&db, &removed, &added);
         }
         let had_unreconciled_lww = db.lww_read_dedup_needed.load(Ordering::Acquire);
-        clear_lww_dedup_if_fully_reconciled(
-            &db,
-            fully_reconciled
-                && no_pinned_before
-                && self.branches.pinned_segment_refcounts().is_empty(),
-        );
+        if kept_lww_tombstone_rows {
+            set_lww_dedup_needed_durable(&db);
+        } else {
+            clear_lww_dedup_if_fully_reconciled(
+                &db,
+                fully_reconciled
+                    && no_pinned_before
+                    && self.branches.pinned_segment_refcounts().is_empty(),
+            );
+        }
         let cleared_unreconciled_lww =
             had_unreconciled_lww && !db.lww_read_dedup_needed.load(Ordering::Acquire);
         let ssts_compacted = db.eval_lsm.compact_all()?;
@@ -38596,9 +38673,8 @@ impl TrajectDb {
             .map(|s| s.zonemap.segment_id)
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
-        let lww_tombstones = (db.columnar.write_order() && db.has_active_lww_tombstones())
-            .then(|| (db.active_lww_tombstone_snapshot(), db.config.resolved_key_ring()));
-        let (report, superseded_refs) = db
+        let lww_tombstones = self.full_merge_lww_tombstones(&db);
+        let out = db
             .columnar
             .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
                 LWW_FULL_RECONCILE_TARGET_ROWS,
@@ -38607,8 +38683,11 @@ impl TrajectDb {
                 Some(&self.shutdown_cancel),
                 lww_tombstones
                     .as_ref()
-                    .map(|(snap, kr)| (snap, kr.as_ref())),
+                    .map(|(snap, kr, mode)| (snap, kr.as_ref(), *mode)),
             )?;
+        let report = out.report;
+        let superseded_refs = out.superseded_refs;
+        let kept_lww_tombstone_rows = out.kept_lww_tombstone_rows;
         if !superseded_refs.is_empty()
             && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
         {
@@ -38628,7 +38707,11 @@ impl TrajectDb {
             propagate_ivf_coverage_across_compaction(&db, &removed, &added);
         }
         let had_unreconciled_lww = db.lww_read_dedup_needed.load(Ordering::Acquire);
-        clear_lww_dedup_if_fully_reconciled(&db, report.fully_reconciled);
+        if kept_lww_tombstone_rows {
+            set_lww_dedup_needed_durable(&db);
+        } else {
+            clear_lww_dedup_if_fully_reconciled(&db, report.fully_reconciled);
+        }
         let dedup_cleared = !db.lww_read_dedup_needed.load(Ordering::Acquire);
         check_shutdown()?;
         let ssts_compacted = db

@@ -129,9 +129,12 @@ Set the client's (and any proxy's) request timeout above the duration of that st
 - the node runs in object-store-primary or stateless S3 mode;
 - an incremental Iceberg schedule on `spans` holds a watermark barrier;
 - merges are paused (`SYSTEM STOP MERGES`);
-- one tenant scope's rows land in more than one project group of the pass.
+- one tenant scope's rows land in more than one project group of the pass;
+- on a Multi-Raft shard (apply level 3 and above), the full merge retains one or more late span copies at or below an active LWW delete mark (the merge logs the affected `span_id` values and keeps those rows on disk so replicated `DELETE` statements evaluate the same stored rows on every replica), or the mark snapshot lookup fails during the merge.
 
-In the first two cases the statement skips the full rewrite and runs only the ordinary compaction, which still merges small segments. With an incremental Iceberg schedule, FINAL rewrites the files on each side of the watermark separately, leaves files that cross it unchanged, and no ordinary compaction follows. While merges are paused, the statement merges nothing at all: the full rewrite is skipped and the ordinary compaction does nothing either. In the last case the full pass has already rewritten every local hot segment, so no ordinary compaction follows; dedup stays on and reads stay correct.
+In the first two cases the statement skips the full rewrite and runs only the ordinary compaction, which still merges small segments. With an incremental Iceberg schedule, FINAL rewrites the files on each side of the watermark separately, leaves files that cross it unchanged, and no ordinary compaction follows. While merges are paused, the statement merges nothing at all: the full rewrite is skipped and the ordinary compaction does nothing either. In the last two cases the full pass has already rewritten every local hot segment, so no ordinary compaction follows; dedup stays on and reads stay correct.
+
+On a Multi-Raft shard, even one late copy keeps read-time dedup on—and therefore keeps reads slower—until you run `DELETE FROM spans WHERE span_id = '...'` through the Coordinator and then run `OPTIMIZE TABLE spans FINAL` on each server, one node at a time.
 
 #### Offline alternative
 
