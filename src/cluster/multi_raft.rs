@@ -69740,6 +69740,7 @@ mod tests {
         let (want, got, _status) = run_migration_checkpoint_stop_case_with_before_reopen(
             tag,
             level,
+            flags,
             setup,
             path,
             body,
@@ -69757,6 +69758,7 @@ mod tests {
     fn run_migration_checkpoint_stop_case_with_before_reopen<T>(
         tag: &str,
         level: u32,
+        flags: LogEnvelopeFlags,
         setup: impl Fn(&TrajectDb),
         path: &str,
         body: &str,
@@ -73792,6 +73794,7 @@ mod tests {
                 let (want_2hop, got_2hop) = run_migration_checkpoint_stop_case(
                     "mig_rename_tbl_case_2hop",
                     level,
+                    LogEnvelopeFlags::default(),
                     |db| {
                         db.query("CREATE TABLE events (id Int64) ENGINE = MergeTree ORDER BY id")
                             .unwrap();
@@ -75946,6 +75949,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_basic_after_effect",
                 level,
+                LogEnvelopeFlags::default(),
                 setup_b1,
                 "/api/v1/admin/migrations/record",
                 &basic_body,
@@ -75970,6 +75974,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_pre_table_after_effect",
                 level,
+                LogEnvelopeFlags::default(),
                 setup_b1,
                 "/api/v1/admin/migrations/record",
                 &pre_body,
@@ -76003,6 +76008,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_deleted_source_after_effect",
                 level,
+                LogEnvelopeFlags::default(),
                 setup_b1,
                 "/api/v1/admin/migrations/record",
                 &basic_body,
@@ -76033,6 +76039,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_free_after_state_write",
                 level,
+                LogEnvelopeFlags::default(),
                 setup_b1,
                 "/api/v1/admin/migrations/record",
                 &basic_body,
@@ -76061,6 +76068,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_preexisting_old_bin_after_state_write",
                 level,
+                LogEnvelopeFlags::default(),
                 |db| {
                     setup_b1(db);
                     let r1 = checkpoint_db_data_dir(db).join("backups").join("r1");
@@ -76152,6 +76160,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_explain_after_effect",
                 level,
+                LogEnvelopeFlags::default(),
                 setup_b1,
                 "/api/v1/admin/migrations/record",
                 &explain_body,
@@ -76178,6 +76187,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_prepare_after_effect",
                 level,
+                LogEnvelopeFlags::default(),
                 setup_b1,
                 "/api/v1/admin/migrations/record",
                 &prepare_body,
@@ -76204,6 +76214,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_base_after_effect",
                 level,
+                LogEnvelopeFlags::default(),
                 |db| {
                     db.ingest_span(make_checkpoint_pitr_span("pitr_s1")).unwrap();
                     assert_eq!(db.wal_last_lsn(), 1);
@@ -76238,6 +76249,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_rollback_after_effect",
                 level,
+                LogEnvelopeFlags::default(),
                 |db| {
                     setup_b1(db);
                     checkpoint_record_migration_before_rollback(db, "011_items");
@@ -76417,6 +76429,7 @@ mod tests {
                 let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                     &format!("{tag}_interrupted"),
                     level,
+                    LogEnvelopeFlags::default(),
                     setup_span,
                     "/api/v1/admin/migrations/record",
                     body,
@@ -76438,6 +76451,7 @@ mod tests {
                 let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                     &format!("{tag}_after_effect"),
                     level,
+                    LogEnvelopeFlags::default(),
                     setup_span,
                     "/api/v1/admin/migrations/record",
                     body,
@@ -76475,6 +76489,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "bak_rb_interrupted",
                 level,
+                LogEnvelopeFlags::default(),
                 |db| {
                     setup_span(db);
                     checkpoint_record_migration_before_rollback(db, "010_items");
@@ -76499,6 +76514,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "bak_rb_after_effect",
                 level,
+                LogEnvelopeFlags::default(),
                 |db| {
                     setup_span(db);
                     checkpoint_record_migration_before_rollback(db, "010_items");
@@ -76539,6 +76555,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "bak_preexisting_complete",
                 level,
+                LogEnvelopeFlags::default(),
                 |db| {
                     setup_span(db);
                     db.query("BACKUP TO 'before_010'").unwrap();
@@ -76580,6 +76597,7 @@ mod tests {
             let (want, got, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "bak_preexisting_tmp",
                 level,
+                LogEnvelopeFlags::default(),
                 |db| {
                     setup_span(db);
                     let dst = checkpoint_db_data_dir(db).join("backups").join("before_010");
@@ -76939,6 +76957,7 @@ mod tests {
             let (want_span, got_span, status) = run_migration_checkpoint_stop_case_with_before_reopen(
                 "pitr_skip_span_ids_rec",
                 level,
+                LogEnvelopeFlags::default(),
                 setup_b1,
                 "/api/v1/admin/migrations/record",
                 &span_rec_body,
@@ -76957,6 +76976,7 @@ mod tests {
                 run_migration_checkpoint_stop_case_with_before_reopen(
                     "pitr_skip_score_id_rec",
                     level,
+                    LogEnvelopeFlags::default(),
                     setup_b1,
                     "/api/v1/admin/migrations/record",
                     &score_rec_body,
@@ -76975,6 +76995,7 @@ mod tests {
                 run_migration_checkpoint_stop_case_with_before_reopen(
                     "pitr_skip_span_ids_rb",
                     level,
+                    LogEnvelopeFlags::default(),
                     |db| {
                         setup_b1(db);
                         checkpoint_record_migration_before_rollback(db, "012_span_rb");
@@ -76999,6 +77020,7 @@ mod tests {
                 run_migration_checkpoint_stop_case_with_before_reopen(
                     "pitr_skip_score_id_rb",
                     level,
+                    LogEnvelopeFlags::default(),
                     |db| {
                         setup_b1(db);
                         checkpoint_record_migration_before_rollback(db, "012_score_rb");
