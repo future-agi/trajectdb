@@ -2032,6 +2032,7 @@ fn four_long_leader_local_reads_allow_insert_and_refuse_fifth_then_succeed() {
         assert_eq!(st.apply_error_count, 0, "node {} apply error: {:?}", n.node_id(), st.last_apply_error);
     }
     drop(nodes);
+    drop(dbs);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2232,6 +2233,7 @@ fn leader_loses_lead_during_local_read_client_gets_new_leader_answer() {
         assert_eq!(st.apply_error_count, 0, "node {} apply error: {:?}", n.node_id(), st.last_apply_error);
     }
     drop(nodes);
+    drop(dbs);
     let _ = fs::remove_dir_all(&dir);
 }
 
