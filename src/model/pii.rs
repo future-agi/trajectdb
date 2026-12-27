@@ -571,27 +571,38 @@ fn is_email_local(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
 }
 
+/// Decode one `\uXXXX` code unit behind one or more backslashes.
+fn decode_u_unit(bytes: &[u8], start: usize) -> Option<(u16, usize)> {
+    let u = start + bytes[start..].iter().take_while(|&&b| b == b'\\').count();
+    if u == start || bytes.get(u) != Some(&b'u') {
+        return None;
+    }
+    let hex = bytes
+        .get(u + 1..u + 5)
+        .filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+    Some((
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?,
+        u + 5,
+    ))
+}
+
 /// Decode one `\uXXXX` escape, or two that form a surrogate pair, each behind one or more backslashes.
 fn decode_u_escape(bytes: &[u8], start: usize) -> Option<(char, usize)> {
-    let unit = |from: usize| {
-        let u = from + bytes[from..].iter().take_while(|&&b| b == b'\\').count();
-        if u == from || bytes.get(u) != Some(&b'u') {
-            return None;
-        }
-        let hex = bytes
-            .get(u + 1..u + 5)
-            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
-        Some((
-            u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?,
-            u + 5,
-        ))
-    };
-    let (first, end) = unit(start)?;
+    let (first, end) = decode_u_unit(bytes, start)?;
     if let Some(ch) = char::from_u32(u32::from(first)) {
         return Some((ch, end));
     }
-    let (second, end) = unit(end)?;
+    let (second, end) = decode_u_unit(bytes, end)?;
     Some((char::decode_utf16([first, second]).next()?.ok()?, end))
+}
+
+/// Invisible format, replacement, or lone-surrogate `\uXXXX` code units accepted only when
+/// continuing an email local part directly before `@`.
+fn is_email_trailing_at_escape_code(code: u16) -> bool {
+    matches!(
+        code,
+        0x00AD | 0x200B..=0x200D | 0x2060 | 0xFEFF | 0xFFFD | 0xD800..=0xDFFF
+    )
 }
 
 /// Marks inside a name that `char::is_alphanumeric` leaves out.
@@ -701,6 +712,14 @@ fn match_email(
         } else if json_escape_boundaries
             && let Some(end) = match_email_local_unicode_escape(bytes, j, ascii_name)
             && end <= at
+        {
+            j = end;
+            local_chars += 1;
+        } else if json_escape_boundaries
+            && j > i
+            && let Some((code, end)) = decode_u_unit(bytes, j)
+            && end == at
+            && is_email_trailing_at_escape_code(code)
         {
             j = end;
             local_chars += 1;
@@ -1657,7 +1676,19 @@ mod tests {
                 r"\u5f20[REDACTED_EMAIL]",
             ),
             ("sixty_five_cjk_before_ascii", &sixty_five_in, &sixty_five_out),
-            // An emoji is not a letter of a local part, so the text stays unchanged on purpose.
+            // Escaped invisible format, replacement, or lone-surrogate directly before `@`
+            // still masks the full address when continuing an existing local part (`j > i`).
+            ("zwsp_directly_before_at", r"alice\u200b@example.com", M),
+            ("replacement_directly_before_at", r"andr\ufffd@firma.com", M),
+            ("lone_surrogate_directly_before_at", r"andr\udce9@firma.com", M),
+            // Not directly before `@`: leading prose stays, only the address behind it masks.
+            (
+                "zwsp_separating_prose_and_address",
+                r"hello\u200balice@example.com",
+                r"hello\u200b[REDACTED_EMAIL]",
+            ),
+            // An emoji is not a letter of a local part, so the text stays unchanged on purpose
+            // (its first half does not end at `@`).
             (
                 "emoji_inside_local_unchanged",
                 r"alice\ud83d\ude00@example.com",
