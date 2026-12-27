@@ -614,7 +614,10 @@ fn strip_db_prefix_from_col(
                 } else {
                     first_ident_part(&rule.to_prefix)
                 };
-                if is_lambda_param(after_first, lambda_params) {
+                if is_lambda_param(after_first, lambda_params)
+                    || super::executor::canonical_span_alias(after_first)
+                        .is_some_and(|canon| is_lambda_param(canon, lambda_params))
+                {
                     return;
                 }
             }
@@ -909,6 +912,10 @@ mod tests {
                 "DELETE FROM spans WHERE arrayExists(t -> t = name, tags)",
             ),
             (
+                "DELETE FROM spans WHERE arrayExists(t -> t = spans.id, tags)",
+                "DELETE FROM spans WHERE arrayExists(t -> t = id, tags)",
+            ),
+            (
                 "DELETE FROM spans WHERE arrayExists(t -> t = default.spans.name, spans.tags)",
                 "DELETE FROM spans WHERE arrayExists(t -> t = name, tags)",
             ),
@@ -968,13 +975,20 @@ mod tests {
             );
         }
 
-        // Lambda parameters (current or outer, in any case, matching before or after the strip)
-        // and non-matching table prefixes stay untouched.
+        // Lambda parameters (current or outer, in any case, matching before or after the strip,
+        // or via canonical span alias) and non-matching table prefixes stay untouched.
         for unchanged in [
             "DELETE FROM spans WHERE arrayExists(spans -> spans.name = 'x', events)",
             "DELETE FROM spans WHERE arrayExists(SPANS -> spans.name = 'x', events)",
             "DELETE FROM spans WHERE arrayExists(name -> name = spans.name, tags)",
             "DELETE FROM spans WHERE arrayExists(NAME -> NAME = spans.name, tags)",
+            "DELETE FROM spans WHERE arrayExists(span_id -> span_id = spans.id, tags)",
+            "DELETE FROM spans WHERE arrayExists(SPAN_ID -> SPAN_ID = spans.id, tags)",
+            "DELETE FROM spans WHERE arrayExists(Span_Id -> Span_Id = spans.ID, tags)",
+            "DELETE FROM spans WHERE arrayExists(user_id -> user_id = spans.end_user_id, tags)",
+            "DELETE FROM spans WHERE arrayExists(kind -> kind = spans.observation_type, tags)",
+            "DELETE FROM spans WHERE arrayExists(span_id -> arrayExists(t -> t = default.spans.id, tags), tags)",
+            "ALTER TABLE observations DELETE WHERE arrayExists(span_id -> span_id = observations.id, tags)",
             "DELETE FROM spans WHERE arrayExists(name -> arrayExists(t -> t = spans.name, tags), tags)",
             "DELETE FROM spans WHERE arrayExists(spans -> arrayExists(t -> spans.name = t, tags), events)",
             "DELETE FROM spans WHERE arrayExists(default -> default.spans.name = 'x', events)",

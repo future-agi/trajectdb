@@ -1516,6 +1516,8 @@ fn span_qualified_name_delete_and_alter_flushed_unflushed_and_restart() {
                 ("spans.attributes->'region' IS NULL", 1, vec!["s1", "s2"]),
                 ("NOT mapContains(spans.attrs_string, 'region')", 1, vec!["s1", "s2"]),
                 ("arrayExists(name -> name = spans.name, tags)", 0, vec!["s1", "s2", "s3"]),
+                ("arrayExists(span_id -> span_id = spans.id, tags)", 0, vec!["s1", "s2", "s3"]),
+                ("arrayExists(user_id -> user_id = spans.end_user_id, tags)", 0, vec!["s1", "s2", "s3"]),
             ];
 
             for (case_idx, (pred, want_removed, want_remaining)) in cases.into_iter().enumerate() {

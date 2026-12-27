@@ -26301,7 +26301,7 @@ fn resolve_builtin_ext_value(
     JsonValue::Null
 }
 
-fn canonical_span_alias(bare: &str) -> Option<&'static str> {
+pub(crate) fn canonical_span_alias(bare: &str) -> Option<&'static str> {
     match bare.to_ascii_lowercase().as_str() {
         "start_time" => Some("start_ns"),
         "end_time" => Some("end_ns"),
