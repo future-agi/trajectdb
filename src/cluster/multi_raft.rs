@@ -98403,6 +98403,456 @@ mod routed_replication_tests {
     }
 
     #[test]
+    fn test_entry_query_memory_limit_bytes_floor_rules() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+        assert_eq!(crate::engine::entry_query_memory_limit_bytes(0), 0);
+        assert_eq!(
+            crate::engine::entry_query_memory_limit_bytes(256 * MIB),
+            GIB
+        );
+        assert_eq!(crate::engine::entry_query_memory_limit_bytes(GIB), GIB);
+        assert_eq!(
+            crate::engine::entry_query_memory_limit_bytes(2 * GIB),
+            2 * GIB
+        );
+    }
+
+    #[test]
+    fn test_apply_level_3_entry_memory_limit_floor_and_legacy_parity() {
+        const DELETE_SQL: &str =
+            "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+        const CREATE_MV_SQL: &str =
+            "CREATE MATERIALIZED VIEW m AS SELECT trace_id FROM spans WHERE model = 'x'";
+        const REFRESH_MV_SQL: &str = "REFRESH MATERIALIZED VIEW m";
+
+        let make_span = |i: u32| -> Span {
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[0] = 0x55;
+            tid_bytes[12..16].copy_from_slice(&(i + 1).to_be_bytes());
+            let start_ns = 1_700_000_000_000_000_000 + u64::from(i) * 1_000;
+            Span {
+                trace_id: TraceId(tid_bytes),
+                span_id: SpanId::from_hex(&format!("{:016x}", u64::from(i) + 1)).unwrap(),
+                name: format!("entry_mem_span_{i}"),
+                model: "x".into(),
+                start_ns,
+                end_ns: start_ns + 500,
+                ..Span::default()
+            }
+        };
+        let base_spans: Vec<Span> = (0..300u32).map(make_span).collect();
+        let t0 = base_spans[0].trace_id.to_hex();
+        let t1 = base_spans[1].trace_id.to_hex();
+        let seed_t_sql = format!(
+            "INSERT INTO t (trace_id) VALUES ('{t0}'), ('{t1}'), ('keep_trace')"
+        );
+        let reinsert_t0_sql = format!("INSERT INTO t (trace_id) VALUES ('{t0}')");
+        let mig_record_cmd = |version: &str| {
+            let body = format!(
+                r#"{{"version":"{version}","statements":["{DELETE_SQL}"]}}"#
+            );
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            }
+        };
+
+        let dir = temp_dir("entry_mem_limit_l3");
+
+        // 1. Level 3 with 64 KiB limit: DELETE, CREATE MATERIALIZED VIEW, REFRESH MATERIALIZED VIEW,
+        //    and a migration running DELETE all succeed, and the next entry applies.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_l3_64k"));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, follower) = open_drop_choice_test_follower_with_cfg(&dir, "l3_64k", cfg);
+
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &base_spans).to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id"
+                                .into(),
+                            None,
+                        )
+                        .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, seed_t_sql.clone(), None)
+                            .to_log_bytes(3),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+
+            // Direct query still hits the 64 KiB limit.
+            assert!(matches!(
+                db.query(DELETE_SQL),
+                Err(DbError::ResourceExhausted(_))
+            ));
+
+            // Statement 1 (DELETE), Statement 2 (CREATE MV), extra span + REFRESH MV,
+            // re-insert + migration with Statement 1, and a following entry all apply at level 3.
+            let extra_span = make_span(300);
+            append_commit_on_follower(
+                &follower,
+                3,
+                1,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, DELETE_SQL.into(), None)
+                            .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 5,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, CREATE_MV_SQL.into(), None)
+                            .to_log_bytes(3),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id").unwrap().rows,
+                vec![vec![JsonValue::String("keep_trace".into())]]
+            );
+            let mv_after_create = db
+                .list_materialized_views()
+                .unwrap()
+                .into_iter()
+                .find(|v| v.name == "m")
+                .expect("view m created at level 3");
+            assert_eq!(mv_after_create.rows.len(), 300);
+
+            append_commit_on_follower(
+                &follower,
+                5,
+                1,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 6,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[extra_span]).to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 7,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, REFRESH_MV_SQL.into(), None)
+                            .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 8,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, reinsert_t0_sql.clone(), None)
+                            .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 9,
+                        term: 1,
+                        command: mig_record_cmd("m_entry_mem_l3").to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 10,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "INSERT INTO t (trace_id) VALUES ('after_next')".into(),
+                            None,
+                        )
+                        .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 11,
+                        term: 1,
+                        command: MultiRaftCmd::Noop.to_log_bytes(3),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 11);
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+            let mv_after_refresh = db
+                .list_materialized_views()
+                .unwrap()
+                .into_iter()
+                .find(|v| v.name == "m")
+                .expect("view m refreshed at level 3");
+            assert_eq!(mv_after_refresh.rows.len(), 301);
+            assert!(
+                db.migrations()
+                    .get_applied("m_entry_mem_l3")
+                    .unwrap()
+                    .is_some(),
+                "level-3 replicated migration must be recorded"
+            );
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id").unwrap().rows,
+                vec![
+                    vec![JsonValue::String("after_next".into())],
+                    vec![JsonValue::String("keep_trace".into())],
+                ]
+            );
+            drop(follower);
+            drop(db);
+        }
+
+        // 2. Levels 1 and 2 with 64 KiB limit: ResourceExhausted on first and second runs;
+        //    no row is deleted.
+        for level in [1u32, 2u32] {
+            let label = format!("legacy_l{level}");
+            let mut cfg = DbConfig::new(dir.join(format!("db_{label}")));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, follower) = open_drop_choice_test_follower_with_cfg(&dir, &label, cfg);
+
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &base_spans).to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id"
+                                .into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, seed_t_sql.clone(), None)
+                            .to_log_bytes(level),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+
+            let expected_rows = db
+                .query("SELECT trace_id FROM t ORDER BY trace_id")
+                .unwrap()
+                .rows;
+            assert_eq!(expected_rows.len(), 3);
+
+            append_commit_on_follower(
+                &follower,
+                3,
+                1,
+                1,
+                vec![RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, DELETE_SQL.into(), None)
+                        .to_log_bytes(level),
+                }],
+            );
+            for attempt in 1..=2 {
+                let err = follower.apply_committed().unwrap_err();
+                assert!(
+                    matches!(err, DbError::ResourceExhausted(_)),
+                    "level {level} attempt {attempt}: expected ResourceExhausted, got {err:?}"
+                );
+                assert_eq!(follower.last_applied_index(), 3);
+                assert_eq!(
+                    db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                        .unwrap()
+                        .rows,
+                    expected_rows,
+                    "level {level} attempt {attempt}: no row may be deleted"
+                );
+            }
+            drop(follower);
+            drop(db);
+        }
+
+        // 3. Level 3: servers with 64 KiB and 256 MiB produce equal rows.
+        {
+            let run_server = |label: &str, mem_bytes: usize| -> (Vec<Vec<JsonValue>>, Vec<String>) {
+                let mut cfg = DbConfig::new(dir.join(format!("db_{label}")));
+                cfg.max_query_memory_bytes = mem_bytes;
+                let (db, follower) = open_drop_choice_test_follower_with_cfg(&dir, label, cfg);
+                append_commit_on_follower(
+                    &follower,
+                    0,
+                    0,
+                    1,
+                    vec![
+                        RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::from_spans(1, &base_spans).to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id"
+                                    .into(),
+                                None,
+                            )
+                            .to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, seed_t_sql.clone(), None)
+                                .to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 4,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, DELETE_SQL.into(), None)
+                                .to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 5,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, CREATE_MV_SQL.into(), None)
+                                .to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 6,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, REFRESH_MV_SQL.into(), None)
+                                .to_log_bytes(3),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                let t_rows = db
+                    .query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows;
+                let mut m_rows: Vec<String> = db
+                    .list_materialized_views()
+                    .unwrap()
+                    .into_iter()
+                    .find(|v| v.name == "m")
+                    .expect("view m must exist")
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].to_canonical_string())
+                    .collect();
+                m_rows.sort();
+                drop(follower);
+                drop(db);
+                (t_rows, m_rows)
+            };
+
+            let (t_64k, m_64k) = run_server("parity_64k", 64 * 1024);
+            let (t_256m, m_256m) = run_server("parity_256m", 256 * 1024 * 1024);
+            assert_eq!(t_64k, vec![vec![JsonValue::String("keep_trace".into())]]);
+            assert_eq!(t_64k, t_256m);
+            assert_eq!(m_64k.len(), 300);
+            assert_eq!(m_64k, m_256m);
+        }
+
+        // 4. Single server with 64 KiB limit: statement 1 alone AND in a migration return HTTP 429.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_single_64k"));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.ingest_spans(base_spans.clone()).unwrap();
+            db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+                .unwrap();
+            db.query(&seed_t_sql).unwrap();
+
+            let su_principal = admin_replicated_principal().into_principal();
+
+            let resp_direct = crate::server::routes::handle_request_with_principal(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: format!(r#"{{"query":"{DELETE_SQL}"}}"#).into_bytes(),
+                },
+                su_principal.clone(),
+            );
+            assert_eq!(
+                resp_direct.status,
+                429,
+                "single-server DELETE alone must answer 429, got {}: {}",
+                resp_direct.status,
+                String::from_utf8_lossy(&resp_direct.body)
+            );
+
+            let resp_mig = crate::server::routes::handle_request_with_principal(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: format!(
+                        r#"{{"version":"single_mem_429","statements":["{DELETE_SQL}"]}}"#
+                    )
+                    .into_bytes(),
+                },
+                su_principal,
+            );
+            assert_eq!(
+                resp_mig.status,
+                429,
+                "single-server migration with DELETE must answer 429, got {}: {}",
+                resp_mig.status,
+                String::from_utf8_lossy(&resp_mig.body)
+            );
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows
+                    .len(),
+                3,
+                "single-server 429 must not delete any row"
+            );
+            assert!(
+                db.migrations()
+                    .get_applied("single_mem_429")
+                    .unwrap()
+                    .is_none(),
+                "failed single-server migration must not be recorded"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_apply_level_3_ivf_vector_budgeted_search_during_replicated_apply() {
         use crate::storage::ivf_vector::{IvfBuildConfig, IvfQuantBits, IvfVectorItem};
         use crate::storage::vector::DistanceMetric;
@@ -108970,8 +109420,10 @@ mod routed_replication_tests {
     }
 
     /// Across apply levels 1, 2, and 3, an MCP `trajectdb_query_sql` read (`SELECT * FROM spans`)
-    /// that exceeds `max_query_memory_bytes` returns a normal MCP tool error result without
-    /// halting Multi-Raft apply; apply advances through the following `Noop`.
+    /// under a small local `max_query_memory_bytes` never halts Multi-Raft apply; apply advances
+    /// through the following `Noop`. At levels 1 and 2 the configured 4 KiB budget triggers a normal
+    /// MCP tool error reply, whereas at level 3 (`LEVEL_ENTRY_MEMORY_LIMIT`) the 1 GiB replicated
+    /// entry floor allows the query to succeed and return rows.
     #[test]
     fn drop_choice_mcp_query_memory_limit_does_not_halt_apply_at_all_levels() {
         let dir = temp_dir("drop_choice_mcp_mem");
@@ -109019,14 +109471,21 @@ mod routed_replication_tests {
                 command: mcp_query_sql_cmd("SELECT * FROM spans").to_log_bytes(level),
             };
             let direct_out = follower.apply_single_entry(&mcp_entry, true).unwrap();
-            let (status, body) = direct_out.http_response.expect("MCP tool error reply");
+            let (status, body) = direct_out.http_response.expect("MCP tool reply");
             let body_str = String::from_utf8_lossy(&body);
             assert_eq!(status, 200);
-            assert!(
-                body_str.contains(r#""isError":true"#)
-                    && body_str.contains("max_query_memory_bytes"),
-                "level {level}: expected MCP tool memory error reply, got {body_str}"
-            );
+            if level < crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT {
+                assert!(
+                    body_str.contains(r#""isError":true"#)
+                        && body_str.contains("max_query_memory_bytes"),
+                    "level {level}: expected MCP tool memory error reply, got {body_str}"
+                );
+            } else {
+                assert!(
+                    !body_str.contains(r#""isError":true"#) && body_str.contains("mem_span_0"),
+                    "level {level}: expected MCP tool rows under level-3 1 GiB entry floor, got {body_str}"
+                );
+            }
 
             append_commit_on_follower(
                 &follower,
