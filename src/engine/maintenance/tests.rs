@@ -5625,3 +5625,457 @@ fn duplicate_segment_id_delete_user_table_across_apply_levels() {
     drop(solo_db);
     fs::remove_dir_all(solo_dir).unwrap();
 }
+
+struct HotMergeTogglePutFailStore {
+    inner: crate::storage::object_store::InMemoryObjectStore,
+    fail_puts: std::sync::atomic::AtomicBool,
+}
+
+impl crate::storage::object_store::ObjectStore for HotMergeTogglePutFailStore {
+    fn uri_root(&self) -> Result<Option<String>> {
+        self.inner.uri_root()
+    }
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        if self.fail_puts.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DbError::Storage("injected put failure".into()));
+        }
+        self.inner.put(key, bytes)
+    }
+    fn put_if_none_match(&self, key: &str, bytes: &[u8]) -> Result<bool> {
+        if self.fail_puts.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DbError::Storage("injected cas failure".into()));
+        }
+        self.inner.put_if_none_match(key, bytes)
+    }
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+    fn head_size(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.head_size(key)
+    }
+    fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.last_modified_secs(key)
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, start, end_inclusive)
+    }
+    fn exists(&self, key: &str) -> Result<bool> {
+        self.inner.exists(key)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+struct ReleaseHookOnDrop(Option<mpsc::Sender<()>>);
+
+impl ReleaseHookOnDrop {
+    fn release(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for ReleaseHookOnDrop {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn dup_id_hot_merge_span(base_ns: u64, n: u64, version: Option<i64>, name: &str) -> Span {
+    let mut attributes = BTreeMap::new();
+    if let Some(v) = version {
+        attributes.insert("_version".to_string(), JsonValue::Int(v));
+    }
+    Span {
+        trace_id: TraceId::parse_flexible(&format!("{n:032x}")).unwrap(),
+        span_id: SpanId::parse_flexible(&format!("{n:016x}")).unwrap(),
+        name: name.to_string(),
+        start_ns: base_ns + n * 1_000_000 + version.unwrap_or(0) as u64 * 1_000,
+        end_ns: base_ns + n * 1_000_000 + version.unwrap_or(0) as u64 * 1_000 + 500,
+        attributes,
+        ..Default::default()
+    }
+}
+
+fn dup_id_hot_merge_span_names(db: &TrajectDb) -> Vec<String> {
+    let rows = db.query("SELECT name FROM spans").unwrap().rows;
+    let mut names: Vec<String> = rows
+        .into_iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+struct DupIdHotMergeFixture {
+    root: PathBuf,
+    writer: TrajectDb,
+    base_ns: u64,
+    local_3_path: PathBuf,
+    local_4_path: PathBuf,
+}
+
+fn setup_dup_id_hot_merge_fixture(
+    label: &str,
+    lww: bool,
+    compact_bucket: bool,
+    mount_bucket_now: bool,
+) -> DupIdHotMergeFixture {
+    use crate::storage::compactor::StatelessCompactor;
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = std::env::temp_dir().join(format!(
+        "dup-id-hot-merge-{label}-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let writer_dir = root.join("writer");
+    let comp_dir = root.join("comp");
+    let prefix = format!("maint/dup-id-hot-merge-{label}");
+    let base_ns = crate::model::ids::now_unix_nanos().saturating_sub(10_000_000_000);
+
+    let inner_store = Arc::new(HotMergeTogglePutFailStore {
+        inner: InMemoryObjectStore::new(),
+        fail_puts: AtomicBool::new(false),
+    });
+    let store: Arc<dyn ObjectStore> = inner_store.clone();
+
+    let mut cfg = DbConfig::new(&writer_dir).with_manifest_poll_interval_ms(60_000);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.clone();
+    let writer = TrajectDb::open(cfg).unwrap();
+
+    let ver = lww.then_some(1i64);
+    let ingest = |nums: &[u64]| {
+        let batch: Vec<Span> = nums
+            .iter()
+            .map(|&n| dup_id_hot_merge_span(base_ns, n, ver, &format!("span-{n:02}")))
+            .collect();
+        if lww {
+            writer.ingest_spans_lww(batch).unwrap();
+        } else {
+            writer.ingest_spans(batch).unwrap();
+        }
+    };
+
+    // Bucket files 1 (traces 1, 2) and 2 (traces 3, 4).
+    ingest(&[1, 2]);
+    writer.flush().unwrap();
+    ingest(&[3, 4]);
+    writer.flush().unwrap();
+
+    // Two failed uploads leave local files 3 (traces 5, 6) and 4 (traces 7, 8).
+    inner_store.fail_puts.store(true, Ordering::SeqCst);
+    ingest(&[5, 6]);
+    assert!(writer.flush().is_err(), "{label}: upload 3 must fail");
+    ingest(&[7, 8]);
+    assert!(writer.flush().is_err(), "{label}: upload 4 must fail");
+    inner_store.fail_puts.store(false, Ordering::SeqCst);
+
+    if compact_bucket {
+        let compactor = StatelessCompactor::new(
+            format!("comp-hot-merge-{label}"),
+            Arc::clone(&store),
+            &prefix,
+            &comp_dir,
+            None,
+        )
+        .unwrap();
+        let rep = compactor.compact_once(8, 100_000).unwrap();
+        assert!(
+            rep.committed,
+            "{label}: compaction must commit bucket file 3"
+        );
+        assert_eq!(compactor.gc_retired_segments(0).unwrap().len(), 2);
+        if mount_bucket_now {
+            writer.refresh_object_store_manifest().unwrap();
+        }
+    }
+
+    let (local_3_path, local_4_path) = {
+        let inner = writer.inner.read().unwrap();
+        let local_3 = inner
+            .columnar
+            .segments
+            .iter()
+            .find(|s| !s.is_cold_remote() && s.zonemap.segment_id == 3)
+            .expect("local segment 3 mounted")
+            .path
+            .clone();
+        let local_4 = inner
+            .columnar
+            .segments
+            .iter()
+            .find(|s| !s.is_cold_remote() && s.zonemap.segment_id == 4)
+            .expect("local segment 4 mounted")
+            .path
+            .clone();
+        if compact_bucket && mount_bucket_now {
+            let bucket_3 = inner
+                .columnar
+                .segments
+                .iter()
+                .find(|s| s.is_cold_remote() && s.zonemap.segment_id == 3)
+                .expect("bucket segment 3 mounted");
+            assert_ne!(bucket_3.path, local_3);
+            assert_eq!(inner.columnar.segments.len(), 3);
+        }
+        (local_3, local_4)
+    };
+
+    DupIdHotMergeFixture {
+        root,
+        writer,
+        base_ns,
+        local_3_path,
+        local_4_path,
+    }
+}
+
+#[test]
+fn hot_merge_preserves_duplicate_id_bucket_segment_across_apply_levels() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+
+    let want: Vec<String> = (1u64..=8).map(|n| format!("span-{n:02}")).collect();
+    for apply_level in [None, Some(1u32), Some(2u32), Some(3u32)] {
+        let label = match apply_level {
+            None => "direct".to_string(),
+            Some(lvl) => format!("level_{lvl}"),
+        };
+        let fix = setup_dup_id_hot_merge_fixture(&label, false, true, true);
+        let merged = {
+            let _scope = apply_level.map(ApplyLevelScope::enter);
+            fix.writer.merge_hot_segments().unwrap()
+        };
+        assert_eq!(merged, 2, "{label}: expected both local inputs to merge");
+        assert_eq!(
+            count(&fix.writer),
+            8,
+            "{label}: bucket segment 3 must survive local hot merge"
+        );
+        assert_eq!(dup_id_hot_merge_span_names(&fix.writer), want);
+        {
+            let inner = fix.writer.inner.read().unwrap();
+            assert!(
+                inner
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.is_cold_remote() && s.zonemap.segment_id == 3),
+                "{label}: bucket file 3 must remain mounted"
+            );
+            assert!(
+                !inner
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.path == fix.local_3_path || s.path == fix.local_4_path),
+                "{label}: merged local inputs must be unmounted"
+            );
+        }
+        drop(fix.writer);
+        fs::remove_dir_all(&fix.root).unwrap();
+    }
+}
+
+#[test]
+fn hot_merge_preserves_bucket_segment_mounted_at_merge_built() {
+    let want: Vec<String> = (1u64..=8).map(|n| format!("span-{n:02}")).collect();
+    for bucket_last in [false, true] {
+        let label = if bucket_last {
+            "at_merge_built_bucket_last"
+        } else {
+            "at_merge_built"
+        };
+        let fix = setup_dup_id_hot_merge_fixture(label, false, true, false);
+
+        let (entered, release) = hook(&fix.writer, "merge_built");
+        let mut release_guard = ReleaseHookOnDrop(Some(release));
+        let worker_db = fix.writer.clone();
+        let worker = std::thread::spawn(move || worker_db.merge_hot_segments());
+
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Mount bucket file 3 while hot_merge is paused after building its staged output.
+        fix.writer.refresh_object_store_manifest().unwrap();
+        {
+            let mut inner = fix.writer.inner.write().unwrap();
+            let pos = inner
+                .columnar
+                .segments
+                .iter()
+                .position(|s| s.is_cold_remote() && s.zonemap.segment_id == 3)
+                .expect("bucket file 3 must be mounted at merge_built");
+            if bucket_last {
+                let bucket_seg = inner.columnar.segments.remove(pos);
+                inner.columnar.segments.push(bucket_seg);
+            }
+        }
+
+        release_guard.release();
+        let merged = worker.join().unwrap().unwrap();
+        assert_eq!(merged, 2, "{label}: expected both local inputs to merge");
+        assert_eq!(
+            count(&fix.writer),
+            8,
+            "{label}: bucket segment 3 mounted at merge_built must survive commit"
+        );
+        assert_eq!(dup_id_hot_merge_span_names(&fix.writer), want);
+        {
+            let inner = fix.writer.inner.read().unwrap();
+            assert!(
+                inner
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.is_cold_remote() && s.zonemap.segment_id == 3),
+                "{label}: bucket file 3 must remain mounted after commit"
+            );
+            assert!(
+                !inner
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.path == fix.local_3_path || s.path == fix.local_4_path),
+                "{label}: merged local inputs must be unmounted"
+            );
+        }
+
+        drop(fix.writer);
+        fs::remove_dir_all(&fix.root).unwrap();
+    }
+}
+
+#[test]
+fn hot_merge_removes_lww_replaced_local_input_and_keeps_duplicate_id_bucket_segment() {
+    let fix = setup_dup_id_hot_merge_fixture("lww_arc_replace", true, true, true);
+
+    let (entered, release) = hook(&fix.writer, "merge_built");
+    let mut release_guard = ReleaseHookOnDrop(Some(release));
+    let worker_db = fix.writer.clone();
+    let worker = std::thread::spawn(move || worker_db.merge_hot_segments());
+
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    // Writing version 2 of trace 5 marks trace 5 v1 deleted in local file 3 via Arc::make_mut,
+    // replacing the mounted Arc for local file 3 while hot_merge holds the pre-update Arc.
+    fix.writer
+        .ingest_spans_lww(vec![dup_id_hot_merge_span(
+            fix.base_ns,
+            5,
+            Some(2),
+            "span-05-v2",
+        )])
+        .unwrap();
+
+    release_guard.release();
+    let merged = worker.join().unwrap().unwrap();
+    assert_eq!(merged, 2, "expected both local inputs to merge");
+    assert_eq!(
+        count(&fix.writer),
+        8,
+        "all 8 traces must remain visible once each after concurrent LWW update"
+    );
+    let mut want: Vec<String> = (1u64..=8)
+        .map(|n| {
+            if n == 5 {
+                "span-05-v2".to_string()
+            } else {
+                format!("span-{n:02}")
+            }
+        })
+        .collect();
+    want.sort();
+    assert_eq!(dup_id_hot_merge_span_names(&fix.writer), want);
+    {
+        let inner = fix.writer.inner.read().unwrap();
+        assert!(
+            inner
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.is_cold_remote() && s.zonemap.segment_id == 3),
+            "bucket file 3 must remain mounted"
+        );
+        assert!(
+            !inner
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.path == fix.local_3_path || s.path == fix.local_4_path),
+            "neither local input may remain mounted after its Arc is replaced during merge"
+        );
+    }
+
+    drop(fix.writer);
+    fs::remove_dir_all(&fix.root).unwrap();
+}
+
+#[test]
+fn hot_merge_tier_record_kept_with_duplicate_id_bucket_and_removed_without() {
+    use crate::storage::tiering::{SegmentTierRecord, StorageTier};
+
+    let seed_tier_3 = |db: &TrajectDb, base_ns: u64| {
+        let mut inner = db.inner.write().unwrap();
+        inner
+            .tier_manager
+            .records
+            .entry(3)
+            .or_insert(SegmentTierRecord {
+                segment_id: 3,
+                file_name: "seg_00000003.tseg".to_string(),
+                tier: StorageTier::Hot,
+                min_start_ns: base_ns,
+                max_start_ns: base_ns + 10_000_000,
+                size_bytes: 1024,
+                row_count: 2,
+                cold_key: None,
+                tape_path: None,
+                updated_ns: base_ns,
+            });
+    };
+
+    // Case A: bucket file 3 shares segment_id 3 -> tier record 3 stays after hot merge.
+    let with_bucket = setup_dup_id_hot_merge_fixture("tier_with_bucket", false, true, true);
+    seed_tier_3(&with_bucket.writer, with_bucket.base_ns);
+    assert_eq!(with_bucket.writer.merge_hot_segments().unwrap(), 2);
+    assert_eq!(count(&with_bucket.writer), 8);
+    assert!(
+        with_bucket
+            .writer
+            .inner
+            .read()
+            .unwrap()
+            .tier_manager
+            .records
+            .contains_key(&3),
+        "tier record 3 must remain while bucket file 3 is still mounted"
+    );
+    drop(with_bucket.writer);
+    fs::remove_dir_all(&with_bucket.root).unwrap();
+
+    // Case B: no bucket file 3 is mounted -> tier record 3 is removed after hot merge.
+    let without_bucket = setup_dup_id_hot_merge_fixture("tier_without_bucket", false, false, false);
+    seed_tier_3(&without_bucket.writer, without_bucket.base_ns);
+    assert_eq!(without_bucket.writer.merge_hot_segments().unwrap(), 2);
+    assert_eq!(count(&without_bucket.writer), 8);
+    assert!(
+        !without_bucket
+            .writer
+            .inner
+            .read()
+            .unwrap()
+            .tier_manager
+            .records
+            .contains_key(&3),
+        "tier record 3 must be removed once no mounted file carries segment_id 3"
+    );
+    drop(without_bucket.writer);
+    fs::remove_dir_all(&without_bucket.root).unwrap();
+}

@@ -4158,3 +4158,152 @@ fn lww_new_version_targets_duplicate_id_local_segment_by_path() {
         assert_expected_state(&reader, &format!("{tag}/new-reader"), &expected);
     }
 }
+
+#[test]
+fn optimize_preserves_duplicate_id_bucket_segment_during_concurrent_lww_update() {
+    fn make_trace_span(trace_num: u64, base_ns: u64, version: u64, name: &str) -> Span {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("_version".to_string(), JsonValue::Int(version as i64));
+        Span {
+            trace_id: TraceId::parse_flexible(&format!("{trace_num:032x}")).expect("trace id"),
+            span_id: SpanId::parse_flexible(&format!("{trace_num:016x}")).expect("span id"),
+            name: name.to_string(),
+            output_text: format!("trace-{trace_num}-v{version}"),
+            start_ns: base_ns + trace_num * 1_000_000 + version * 1_000,
+            end_ns: base_ns + trace_num * 1_000_000 + version * 1_000 + 500,
+            attributes: attrs,
+            ..Default::default()
+        }
+    }
+
+    fn assert_expected_state(db: &TrajectDb, label: &str, expected: &[(u64, &str, &str)]) {
+        assert_eq!(
+            count_rows(db, "SELECT COUNT(*) FROM spans"),
+            expected.len() as i64,
+            "{label}: total span count mismatch"
+        );
+        for &(trace_num, expected_name, expected_output) in expected {
+            let tid = format!("{trace_num:032x}");
+            let res = db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE trace_id = {tid}"
+                ))
+                .expect("query trace");
+            assert_eq!(
+                res.rows.len(),
+                1,
+                "{label}: trace {trace_num} ({tid}) must have exactly 1 row, got {:?}",
+                res.rows
+            );
+            assert_eq!(
+                res.rows[0][0],
+                JsonValue::String(expected_name.to_string()),
+                "{label}: trace {trace_num} name mismatch"
+            );
+            assert_eq!(
+                res.rows[0][1],
+                JsonValue::String(expected_output.to_string()),
+                "{label}: trace {trace_num} output_text mismatch"
+            );
+        }
+    }
+
+    let blocking_store = Arc::new(BlockingGetObjectStore::new());
+    let store: Arc<dyn ObjectStore> = blocking_store.clone();
+    let prefix = "primary-refresh/optimize-dup-seg-id-lww";
+    let writer_dir = TempDir::new("opt-dup-writer");
+    let comp_dir = TempDir::new("opt-dup-comp");
+    let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    let open_writer = || {
+        let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+        cfg.cold_store = Some(Arc::clone(&store));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = prefix.to_string();
+        TrajectDb::open(cfg).expect("open writer")
+    };
+
+    let writer = Arc::new(open_writer());
+
+    // 1. Flush traces 1 & 2 (bucket file 1), then traces 3 & 4 (bucket file 2).
+    writer
+        .ingest_spans_lww(vec![
+            make_trace_span(1, base_ns, 1, "t1-v1"),
+            make_trace_span(2, base_ns, 1, "t2-v1"),
+        ])
+        .expect("ingest traces 1-2");
+    writer.flush().expect("flush traces 1-2");
+
+    writer
+        .ingest_spans_lww(vec![
+            make_trace_span(3, base_ns, 1, "t3-v1"),
+            make_trace_span(4, base_ns, 1, "t4-v1"),
+        ])
+        .expect("ingest traces 3-4");
+    writer.flush().expect("flush traces 3-4");
+
+    // 2. Compactor merges bucket files 1 and 2 into bucket file 3 (traces 1..4).
+    let compactor = StatelessCompactor::new(
+        "compactor-opt-dup",
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let rep = compactor
+        .compact_once(2, 100_000)
+        .expect("compact bucket files 1 and 2");
+    assert!(rep.committed);
+    assert_eq!(rep.retired_keys.len(), 2);
+    let comp_output_key = rep.output_key.clone().expect("compacted output key");
+
+    // 3. Write traces 5 & 6 (version 1) and run OPTIMIZE TABLE spans, holding it while it opens
+    //    bucket file 3 from the object store.
+    writer
+        .ingest_spans_lww(vec![
+            make_trace_span(5, base_ns, 1, "t5-v1"),
+            make_trace_span(6, base_ns, 1, "t6-v1"),
+        ])
+        .expect("ingest traces 5-6");
+
+    blocking_store.arm_exact_key(comp_output_key.clone());
+    let writer_bg = Arc::clone(&writer);
+    let mut opt_thread = JoinOnDrop(Some(std::thread::spawn(move || {
+        writer_bg
+            .query("OPTIMIZE TABLE spans")
+            .expect("OPTIMIZE TABLE spans");
+    })));
+    let _release_guard = ReleaseGateGuard(Arc::clone(&blocking_store));
+
+    let matched = blocking_store.wait_paused(Duration::from_secs(10));
+    assert_eq!(matched, comp_output_key);
+
+    // 4. While OPTIMIZE opens bucket file 3, version 2 of trace 5 arrives and marks local file 3.
+    writer
+        .ingest_spans_lww(vec![make_trace_span(5, base_ns, 2, "t5-v2")])
+        .expect("ingest trace 5 v2");
+
+    blocking_store.release();
+    opt_thread.join_now();
+
+    let expected: Vec<(u64, &str, &str)> = vec![
+        (1, "t1-v1", "trace-1-v1"),
+        (2, "t2-v1", "trace-2-v1"),
+        (3, "t3-v1", "trace-3-v1"),
+        (4, "t4-v1", "trace-4-v1"),
+        (5, "t5-v2", "trace-5-v2"),
+        (6, "t6-v1", "trace-6-v1"),
+    ];
+
+    // 5. Traces 1 to 6 show once each, with trace 5 in version 2, immediately, after flush, and
+    //    after reopen.
+    assert_expected_state(&writer, "immediate", &expected);
+    writer.flush().expect("flush after optimize");
+    assert_expected_state(&writer, "after-flush", &expected);
+    drop(opt_thread);
+    drop(writer);
+
+    let reopened = open_writer();
+    assert_expected_state(&reopened, "after-reopen", &expected);
+}
