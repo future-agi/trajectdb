@@ -17833,14 +17833,29 @@ fn handle_attribute_values(
     let exclude = req
         .headers
         .get("x-trajectdb-exclude-migrated-to")
-        .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v));
-    match db.autocomplete_attribute_values_with_filter(
-        &key,
-        &prefix,
-        limit,
-        resolved_role,
-        exclude.as_ref(),
-    ) {
+        .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v))
+        .map(std::sync::Arc::new);
+    let vals_res = if db.stateless_s3().is_some() {
+        autocomplete_column_values_via_sql(
+            db,
+            "spans",
+            &key,
+            true,
+            &prefix,
+            limit,
+            resolved_role,
+            exclude,
+        )
+    } else {
+        db.autocomplete_attribute_values_with_filter(
+            &key,
+            &prefix,
+            limit,
+            resolved_role,
+            exclude.as_deref(),
+        )
+    };
+    match vals_res {
         Ok(vals) => {
             let mut m = BTreeMap::new();
             m.insert("key".into(), JsonValue::String(key));
@@ -19208,6 +19223,114 @@ fn handle_mcp_rpc(
     }
 }
 
+fn resolve_autocomplete_sql_expr(raw_col: &str, prefer_span_attribute: bool) -> Option<String> {
+    let raw_col = raw_col.trim();
+    let valid_attr_key = |k: &str| {
+        !k.is_empty()
+            && k.len() <= 128
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    if let Some(attr_key) = raw_col.strip_prefix("attributes.").or_else(|| {
+        raw_col
+            .strip_prefix("attributes->")
+            .map(|s| s.trim_matches('\'').trim_matches('"'))
+    }) {
+        return valid_attr_key(attr_key).then(|| format!("attributes->'{attr_key}'"));
+    }
+    if prefer_span_attribute {
+        let clean = raw_col.trim_matches('\'').trim_matches('"');
+        let low = clean.to_ascii_lowercase();
+        let is_core_str = matches!(
+            low.as_str(),
+            "model"
+                | "provider"
+                | "agent_name"
+                | "tool_name"
+                | "user_id"
+                | "conversation_id"
+                | "session_id"
+                | "experiment_id"
+                | "generation_id"
+                | "name"
+                | "kind"
+                | "status"
+        );
+        if is_core_str {
+            return Some(low);
+        }
+        return valid_attr_key(clean).then(|| format!("attributes->'{clean}'"));
+    }
+    if !raw_col.is_empty()
+        && raw_col.len() <= 64
+        && raw_col
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        Some(raw_col.to_string())
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn autocomplete_column_values_via_sql(
+    db: &TrajectDb,
+    target_table: &str,
+    raw_col: &str,
+    prefer_span_attribute: bool,
+    prefix: &str,
+    limit: usize,
+    resolved_role: Option<&str>,
+    exclude_migrated: Option<std::sync::Arc<crate::query::executor::RebalanceExcludeFilter>>,
+) -> crate::error::Result<Vec<String>> {
+    let map_perm_err = |e: crate::error::DbError| match e {
+        crate::error::DbError::InvalidArgument(msg) | crate::error::DbError::QueryExec(msg)
+            if msg.to_ascii_lowercase().contains("permission denied") =>
+        {
+            crate::error::DbError::PermissionDenied(msg)
+        }
+        other => other,
+    };
+    let Some(col_expr) = resolve_autocomplete_sql_expr(raw_col, prefer_span_attribute) else {
+        if target_table == "spans" {
+            let _ = db
+                .query_as_role_with_rebalance_filter(
+                    "SELECT 1 FROM spans LIMIT 0",
+                    resolved_role,
+                    exclude_migrated,
+                )
+                .map_err(map_perm_err)?;
+        }
+        return Ok(Vec::new());
+    };
+    let pref_low = prefix.trim().to_ascii_lowercase();
+    let sql = format!("SELECT DISTINCT {col_expr} AS v FROM {target_table} LIMIT 250");
+    let qr = db
+        .query_as_role_with_rebalance_filter(&sql, resolved_role, exclude_migrated)
+        .map_err(map_perm_err)?;
+    let mut out = Vec::new();
+    for row in qr.rows {
+        if let Some(val) = row.first()
+            && !matches!(val, JsonValue::Null)
+        {
+            let s = match val {
+                JsonValue::String(st) => st.clone(),
+                other => other.to_canonical_string(),
+            };
+            if !s.is_empty()
+                && (pref_low.is_empty() || s.to_ascii_lowercase().contains(&pref_low))
+            {
+                out.push(s);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Strictly RBAC & RLS-isolated autocomplete engine powering `GET /api/v1/autocomplete`, the
 /// embedded Web Console, and the `trajectdb_autocomplete` MCP tool.
 #[allow(clippy::too_many_arguments)]
@@ -19356,6 +19479,7 @@ fn build_autocomplete_json(
         && can_access_table(target_table)
     {
         if target_table == "spans"
+            && db.stateless_s3().is_none()
             && let Ok(fast_vals) = db.autocomplete_attribute_values_with_filter(
                 raw_col,
                 prefix,
@@ -19367,53 +19491,18 @@ fn build_autocomplete_json(
             for s in fast_vals {
                 values_out.push(JsonValue::String(s));
             }
-        } else {
-            let expr_opt = if let Some(attr_key) = raw_col.strip_prefix("attributes.") {
-                if !attr_key.is_empty()
-                    && attr_key.len() <= 128
-                    && attr_key
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-                {
-                    Some(format!("attributes->'{attr_key}'"))
-                } else {
-                    None
-                }
-            } else if raw_col.len() <= 64
-                && raw_col
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                Some(raw_col.to_string())
-            } else {
-                None
-            };
-            if let Some(col_expr) = expr_opt {
-                let sql = format!("SELECT DISTINCT {col_expr} AS v FROM {target_table} LIMIT 250");
-                if let Ok(qr) = db.query_as_role_with_rebalance_filter(
-                    &sql,
-                    resolved_role,
-                    exclude_migrated.cloned(),
-                ) {
-                    for row in qr.rows {
-                        if let Some(val) = row.first()
-                            && !matches!(val, JsonValue::Null)
-                        {
-                            let s = match val {
-                                JsonValue::String(st) => st.clone(),
-                                other => other.to_canonical_string(),
-                            };
-                            if !s.is_empty()
-                                && (pref_low.is_empty() || s.to_ascii_lowercase().contains(&pref_low))
-                            {
-                                values_out.push(JsonValue::String(s));
-                                if values_out.len() >= limit {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
+        } else if let Ok(sql_vals) = autocomplete_column_values_via_sql(
+            db,
+            target_table,
+            raw_col,
+            false,
+            prefix,
+            limit,
+            resolved_role,
+            exclude_migrated.cloned(),
+        ) {
+            for s in sql_vals {
+                values_out.push(JsonValue::String(s));
             }
         }
     }

@@ -114287,4 +114287,215 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn replicated_annotation_and_writable_cluster_keep_untrimmed_role_lookup() {
+        let dir = temp_dir("untrimmed_role_lookup_writable_and_raft");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let trace_id = TraceId::new_random();
+        let span_id = SpanId::new_random();
+        db.ingest_span(Span {
+            trace_id,
+            span_id,
+            name: "seeded_span".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Role `x` has WRITE ON scores; distinct stored role `x ` (trailing space) has WRITE ON spans only.
+        let mut role_x = crate::security::GrantedRole::from(crate::security::RoleDef {
+            role_name: "x".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into(), "scores".into()]),
+            api_key: Some("k-role-x".into()),
+            created_ns: now_unix_nanos(),
+        });
+        role_x.write_tables.insert("scores".into());
+        db.create_role_or_replace(role_x).unwrap();
+
+        let mut role_x_space = crate::security::GrantedRole::from(crate::security::RoleDef {
+            role_name: "x ".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into()]),
+            api_key: Some("k-role-x-space".into()),
+            created_ns: now_unix_nanos().saturating_add(1),
+        });
+        role_x_space.write_tables.insert("spans".into());
+        db.create_role_or_replace(role_x_space).unwrap();
+
+        // Stored role `svc ` (trailing space) with SELECT ON spans on a writable server.
+        db.create_role_or_replace(crate::security::RoleDef {
+            role_name: "svc ".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into()]),
+            api_key: Some("k-role-svc-space".into()),
+            created_ns: now_unix_nanos().saturating_add(2),
+        })
+        .unwrap();
+
+        // Admin role `adm` vs non-admin role `adm ` (trailing space) for `role_admin_info`.
+        db.create_role_or_replace(crate::security::RoleDef {
+            role_name: "adm".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("k-role-adm".into()),
+            created_ns: now_unix_nanos().saturating_add(3),
+        })
+        .unwrap();
+        db.create_role_or_replace(crate::security::RoleDef {
+            role_name: "adm ".into(),
+            is_superuser: false,
+            can_write: false,
+            can_admin: false,
+            allowed_tables: HashSet::from(["spans".into()]),
+            api_key: Some("k-role-adm-space".into()),
+            created_ns: now_unix_nanos().saturating_add(4),
+        })
+        .unwrap();
+
+        // Verify writable `role_admin_info` distinguishes `adm ` from `adm`.
+        let (adm_space_is_admin, adm_space_name) = db.role_admin_info(Some("adm ")).unwrap();
+        assert!(
+            !adm_space_is_admin,
+            "writable role_admin_info must not trim `adm ` to admin `adm`"
+        );
+        assert_eq!(adm_space_name.as_deref(), Some("adm "));
+
+        // Verify writable POST /api/v1/cluster accepts stored role `svc ` (200 OK).
+        let mut cluster_headers = HashMap::new();
+        cluster_headers.insert("authorization".into(), "Bearer k-role-svc-space".into());
+        cluster_headers.insert("content-type".into(), "application/json".into());
+        let cluster_resp = crate::server::routes::handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/cluster".into(),
+                query: String::new(),
+                headers: cluster_headers,
+                body: br#"{"entity":"spans","k":2}"#.to_vec(),
+            },
+        );
+        assert_eq!(
+            cluster_resp.status,
+            200,
+            "writable POST /api/v1/cluster must accept stored role `svc `: {}",
+            String::from_utf8_lossy(&cluster_resp.body)
+        );
+
+        // Authenticate `x ` via its API key just as the leader does before logging an HTTP write.
+        let verified_x_space = db
+            .authenticate_http_bearer(Some("k-role-x-space"))
+            .expect("API key of `x ` must authenticate");
+        assert_eq!(verified_x_space.resolved_role.as_deref(), Some("x "));
+        let rp_x_space = ReplicatedPrincipal::from_principal(&verified_x_space);
+
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            Arc::clone(&db),
+        ))
+        .unwrap();
+
+        // Apply `POST /api/v1/annotations` as a Raft log entry at apply levels 1 and 2 with the
+        // key/principal of `x ` (no WRITE ON scores): must refuse with 403 and store 0 scores.
+        for (idx, level) in [
+            (1u64, crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED),
+            (2u64, crate::cluster::apply_level::LEVEL_ARBITRARY_RAW_IDS),
+        ] {
+            let ann_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","label":"good","annotator":"a1","annotation_id":"ann_space_l{level}"}}"#,
+                trace_id.to_hex(),
+                span_id.to_hex(),
+            );
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/annotations".into(),
+                query: String::new(),
+                body_b64: base64_encode(ann_body.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(rp_x_space.clone()),
+            };
+            let entry = RaftLogEntry {
+                index: idx,
+                term: 1,
+                command: cmd.to_log_bytes(level),
+            };
+            match group.apply_single_entry(&entry, true) {
+                Ok(outcome) => {
+                    assert_eq!(
+                        outcome.http_response.as_ref().map(|r| r.0),
+                        Some(403),
+                        "apply level {level}: annotation with key of `x ` must return 403, got {:?}",
+                        outcome
+                            .http_response
+                            .as_ref()
+                            .map(|(s, b)| (*s, String::from_utf8_lossy(b).into_owned()))
+                    );
+                }
+                Err(DbError::PermissionDenied(_)) => {}
+                Err(other) => {
+                    panic!("apply level {level}: expected 403/PermissionDenied, got {other:?}")
+                }
+            }
+        }
+
+        let score_cnt = db
+            .query("SELECT count(*) FROM scores")
+            .unwrap()
+            .rows
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| v.as_i64());
+        assert_eq!(
+            score_cnt,
+            Some(0),
+            "refused annotations for `x ` at levels 1 and 2 must not store any scores"
+        );
+
+        // Positive control: role `x` (with WRITE ON scores) succeeds with 201 as a Raft log entry.
+        let verified_x = db
+            .authenticate_http_bearer(Some("k-role-x"))
+            .expect("API key of `x` must authenticate");
+        let ok_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","label":"good","annotator":"a1","annotation_id":"ann_x_ok"}}"#,
+            trace_id.to_hex(),
+            span_id.to_hex(),
+        );
+        let ok_entry = RaftLogEntry {
+            index: 3,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/annotations".into(),
+                query: String::new(),
+                body_b64: base64_encode(ok_body.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(ReplicatedPrincipal::from_principal(&verified_x)),
+            }
+            .to_log_bytes(crate::cluster::apply_level::LEVEL_ARBITRARY_RAW_IDS),
+        };
+        let ok_outcome = group.apply_single_entry(&ok_entry, true).unwrap();
+        assert_eq!(ok_outcome.http_response.as_ref().map(|r| r.0), Some(201));
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
