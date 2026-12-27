@@ -772,7 +772,7 @@ pub const LEVEL_ICEBERG_GZIP_METADATA: u32 = 3;
 /// target parsing, caller-role scan execution (without overwriting global `table_stats` from
 /// policy-bound scans), policy-bound admin `table_stats` read scoping, and policy-bound `LISTEN` refusal for `ANALYZE TABLE`
 /// (matching direct statements), while classifying deterministic `ANALYZE TABLE` permission
-/// refusals cleanly without halting followers. Below it (including level 1 and level 2 clusters
+/// refusals cleanly without halting followers (except inside a rollback). Below it (including level 1 and level 2 clusters
 /// running `v1.13.2`), replicated apply keeps `v1.13.2` `ANALYZE TABLE` parsing, admin-only gate,
 /// and unscoped scan/stats behavior so rolling upgrades never diverge or halt.
 pub const LEVEL_ANALYZE_TABLE_SCOPED_ROLE: u32 = 3;
