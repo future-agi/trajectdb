@@ -6053,7 +6053,7 @@ fn apply_retention_case11_wrong_mark_emits_single_not_due_log_line() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let matched_lines: Vec<&str> = stderr
         .lines()
-        .filter(|l| l.contains("hidden on this server only, not due"))
+        .filter(|l| l.contains("hidden on this server only, neither due nor erased"))
         .collect();
     assert_eq!(
         matched_lines.len(),

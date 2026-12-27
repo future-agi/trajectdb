@@ -25,8 +25,10 @@
 //!   prevent local compaction, tape archival, and non-manifest retention GC from deleting any
 //!   immutable `.tseg`/`.ctseg` segment until the last referencing branch is dropped; for segments
 //!   listed on a shared object-store manifest, `APPLY RETENTION` (outside replicated apply and at
-//!   apply level 3+, not in a single-server migration) replaces or retires a pinned segment only
-//!   when every due living row and every locally hidden row is also due with hidden rows included.
+//!   apply level 3+, not in a single-server migration) replaces or retires a pinned segment when
+//!   every due living row is also due with hidden rows included and every locally hidden row is
+//!   either due with hidden rows included (for files past expiry) or erased in the purge ledger at
+//!   or above the segment's `max_lsn`.
 //! - **Crash-Safe Atomic KMS-Encrypted Persistence:** saves to `<data_dir>/branches/catalog.json`
 //!   using atomic temp-file + `sync_all` + rename + directory `sync_all`, encrypted under
 //!   KMS `TAE3`/AEAD with AAD `b"trajectdb:branch_catalog:v1"` whenever a `KeyRing` with a
@@ -4422,9 +4424,11 @@ impl BranchCatalog {
     /// `seg_id` while `is_segment_pinned(seg_id)` is `true`. For segments listed on a shared
     /// object-store manifest, `APPLY RETENTION` (outside replicated apply and at apply level 3+,
     /// not in a single-server migration, which does not expire rows of pinned files) replaces or
-    /// retires a pinned segment through the shared manifest only when every due living row and
-    /// every locally hidden row is also due with hidden rows included (otherwise local `.tdv`
-    /// marks are written and the bucket object stays), because branches read `main`'s live rows
+    /// retires a pinned segment through the shared manifest when every due living row is also due
+    /// with hidden rows included and every locally hidden row is either due with hidden rows
+    /// included (for files past expiry) or erased in the purge ledger at or above the segment's
+    /// `max_lsn` (otherwise local `.tdv` marks are written and the bucket object stays), because
+    /// branches read `main`'s live rows
     /// rather than pinned manifest objects.
     #[inline]
     pub fn is_segment_pinned(&self, seg_id: u64) -> bool {

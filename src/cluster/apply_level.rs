@@ -319,10 +319,13 @@ pub const LEVEL_NESTED_MIGRATION_COMMENTS: u32 = 2;
 /// vectors (and durable `SpanDelete` WAL records) inside branch-pinned segments and reclaims
 /// unpinned zero-live cold-remote segments during `APPLY RETENTION`. At apply level 3 and on
 /// direct single-node retention runs ([`LEVEL_EXPIRY_BY_FILE`]), Phase 3 replaces or retires a
-/// branch-pinned or `.tdv`-marked shared-manifest segment through the shared object-store manifest
-/// only when every due living row and every locally hidden row is also due with hidden rows
-/// included (otherwise pinned files keep local `.tdv` marks while the bucket object stays, and
-/// single-server migrations do not expire rows of pinned files as in `v1.13.2`). Below level 2,
+/// branch-pinned or `.tdv`-marked shared-manifest segment (of any age when `.tdv`-marked) through
+/// the shared object-store manifest when every due living row is also due with hidden rows included
+/// and every locally hidden row is either due with hidden rows included (for files past policy
+/// expiry) or recorded in the purge ledger at or above the file's `max_lsn` (otherwise pinned files
+/// keep local `.tdv` marks while the bucket object stays, unpinned files with due living rows keep
+/// the apply-level-3 shared-manifest rules, and single-server migrations do not expire rows of
+/// pinned files as in `v1.13.2`). Below level 2,
 /// replicated `APPLY RETENTION` keeps the earlier behaviour of skipping branch-pinned expired
 /// segments so mixed-version replicas converge on identical retention outcomes.
 pub const LEVEL_BRANCH_PINNED_RETENTION_EXPIRY: u32 = 2;
@@ -910,10 +913,13 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// branch-pinned and `.tdv`-marked shared-manifest segments in Phase 3 through the shared
 /// object-store manifest only when every due living row and every locally hidden row is also due
 /// with hidden rows included (including `.tdv`-marked shared-manifest files with no due living row
-/// and pinned zero-live shared-manifest files past expiry, without emitting a WAL delete record or
-/// incrementing expiry counts; when the check fails, pinned files keep local `.tdv` marks while
-/// the bucket object stays, unpinned files keep the apply-level-3 shared-manifest rules, and a
-/// warning naming the file and hidden row count is logged), updates a `segment_id` tier record to
+/// and `.tdv`-marked or pinned zero-live shared-manifest files of any age whose hidden rows all
+/// pass the due-or-erased test — where a hidden row passes via the purge ledger at or above the
+/// file's `max_lsn`, and for files younger than policy expiry only the purge ledger counts —
+/// without emitting a WAL delete record or incrementing expiry counts; when the check fails, pinned
+/// files keep local `.tdv` marks while the bucket object stays, unpinned files with due living rows
+/// keep the apply-level-3 shared-manifest rules, and a warning naming the file and hidden row count
+/// is logged as `hidden on this server only, neither due nor erased`), updates a `segment_id` tier record to
 /// `Expired` only when every mounted file with that number is empty, expiring, or rewritten as
 /// mixed in the run, and logs Phase 0 zero-live cold remote delete errors without aborting the
 /// run. Phase 0 retires only unpinned zero-live shared-manifest segments. Single-server migrations
