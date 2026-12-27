@@ -66263,6 +66263,293 @@ mod tests {
     }
 
     #[test]
+    fn rollback_second_shred_is_recorded() {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let master = derive_key_from_secret("rb-second-shred-recorded-master");
+        let key_ring = KeyRing::new(1, master);
+
+        // Part A: Same SHRED twice, stopped after the first, across levels 1..=3.
+        // Uses `replay_migration_after_stop` for the single-SHRED stop + replay, then applies a
+        // second SHRED of the already-retired key; also tests two identical SHREDs in one rollback
+        // entry stopped after the first. Nobody stops at any level.
+        for level in [1u32, 2, 3] {
+            // A1: One rollback entry with two identical SHREDs, stopped after the first.
+            {
+                let rb_stmts = ["SHRED ENCRYPTION KEY k", "SHRED ENCRYPTION KEY k"];
+                let rb_body = migration_json_body("rb_dup_shred", "inverse_sqls", &rb_stmts);
+                let dir = temp_dir(&format!("rb_second_shred_dup_l{level}"));
+                let cmd = det_migration_admin_write(
+                    "/api/v1/admin/migrations/rollback",
+                    rb_body.as_bytes(),
+                );
+                let open_db_cfg = || {
+                    let mut db_cfg = DbConfig::new(dir.join("db"));
+                    db_cfg.key_ring = Some(key_ring.clone());
+                    db_cfg
+                };
+                {
+                    let db = Arc::new(TrajectDb::open(open_db_cfg()).unwrap());
+                    db.query("CREATE ENCRYPTION KEY k").unwrap();
+                    db.migrations()
+                        .record_applied(crate::storage::migrations::MigrationRecord {
+                            version: "rb_dup_shred".to_string(),
+                            name: "seed".to_string(),
+                            checksum: "seed".to_string(),
+                            applied_at_ns: 1,
+                            execution_ms: 0,
+                            statements_count: 1,
+                            status: "applied".to_string(),
+                        })
+                        .unwrap();
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:19967".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("raft"),
+                        db.clone(),
+                    );
+                    cfg.snapshot_threshold = 0;
+                    let group = ShardRaftGroup::open(cfg).unwrap();
+                    group.runtime.lock().unwrap().active_apply_level = level;
+                    let ae_log = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes_issued(
+                                level,
+                                None,
+                                LogEnvelopeFlags::default(),
+                            ),
+                        }],
+                        leader_commit: 0,
+                    };
+                    let (resp, _) = group.handle_append_entries_deferred(&ae_log).unwrap();
+                    assert!(resp.success);
+                    let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                    let _scope = ScopedRaftApplyEntry::enter(0, 1);
+                    db.query_in_session_replicated_apply(rb_stmts[0], None, "mig-partial-sim")
+                        .unwrap();
+                }
+                let db = Arc::new(TrajectDb::open(open_db_cfg()).unwrap());
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:19967".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("raft"),
+                    db.clone(),
+                );
+                cfg.snapshot_threshold = 0;
+                let group = ShardRaftGroup::open(cfg).unwrap();
+                group.runtime.lock().unwrap().active_apply_level = level;
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: Vec::new(),
+                    leader_commit: 1,
+                };
+                let (resp, _) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success);
+                group.apply_committed().unwrap();
+                assert_eq!(
+                    group.last_applied_index(),
+                    1,
+                    "level={level}: rollback entry with second SHRED must record and advance"
+                );
+                assert!(db.is_named_key_retired("k"));
+                assert!(!db.is_multi_raft_apply_halted());
+                assert!(
+                    !group.runtime.lock().unwrap().apply_halted,
+                    "level={level}: apply must not halt: {:?}",
+                    group.runtime.lock().unwrap().last_apply_error
+                );
+                drop(group);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // A2: `replay_migration_after_stop` for the first SHRED, followed by a second SHRED
+            // rollback entry for the same key.
+            {
+                let single_stmts = ["SHRED ENCRYPTION KEY k2"];
+                let single_body =
+                    migration_json_body("rb_single_shred", "inverse_sqls", &single_stmts);
+                let (db2, group2, dir2) = replay_migration_after_stop(
+                    "rb_second_shred_single",
+                    level,
+                    Some(&key_ring),
+                    |db| {
+                        db.query("CREATE ENCRYPTION KEY k2").unwrap();
+                        db.migrations()
+                            .record_applied(crate::storage::migrations::MigrationRecord {
+                                version: "rb_single_shred".to_string(),
+                                name: "seed".to_string(),
+                                checksum: "seed".to_string(),
+                                applied_at_ns: 1,
+                                execution_ms: 0,
+                                statements_count: 1,
+                                status: "applied".to_string(),
+                            })
+                            .unwrap();
+                    },
+                    "/api/v1/admin/migrations/rollback",
+                    &single_body,
+                    &single_stmts,
+                    1,
+                );
+                assert!(db2.is_named_key_retired("k2"));
+                let second_body =
+                    migration_json_body("rb_single_shred_2", "inverse_sqls", &single_stmts);
+                let second_cmd = det_migration_admin_write(
+                    "/api/v1/admin/migrations/rollback",
+                    second_body.as_bytes(),
+                );
+                let ae2 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: vec![RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: second_cmd.to_log_bytes_issued(
+                            level,
+                            None,
+                            LogEnvelopeFlags::default(),
+                        ),
+                    }],
+                    leader_commit: 2,
+                };
+                let (resp2, _) = group2.handle_append_entries_deferred(&ae2).unwrap();
+                assert!(resp2.success);
+                group2.apply_committed().unwrap();
+                assert_eq!(
+                    group2.last_applied_index(),
+                    2,
+                    "level={level}: second SHRED rollback entry must be recorded without stopping"
+                );
+                assert!(!db2.is_multi_raft_apply_halted());
+                assert!(!group2.runtime.lock().unwrap().apply_halted);
+                drop(group2);
+                drop(db2);
+                let _ = fs::remove_dir_all(&dir2);
+            }
+        }
+
+        // Part B: Two groups sharing one database on two servers, applying SHRED rollback entries
+        // for the same key in opposite orders across levels 1..=3. Nobody stops.
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("rb_two_groups_shred_l{level}"));
+            let open_server =
+                |sub: &str| -> (Arc<TrajectDb>, Arc<ShardRaftGroup>, Arc<ShardRaftGroup>) {
+                    let mut db_cfg = DbConfig::new(dir.join(format!("{sub}_db")));
+                    db_cfg.key_ring = Some(KeyRing::new(1, master));
+                    let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                    db.query("CREATE ENCRYPTION KEY k_shared").unwrap();
+                    let open_g = |shard_id: u32| -> Arc<ShardRaftGroup> {
+                        let raft_dir = dir.join(format!("{sub}_s{shard_id}_raft"));
+                        let persist_dir = raft_dir
+                            .join("multi_raft")
+                            .join(format!("shard_{shard_id}"));
+                        fs::create_dir_all(&persist_dir).unwrap();
+                        fs::write(
+                            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                            encode_apply_level_state(level),
+                        )
+                        .unwrap();
+                        let mut peers = HashMap::new();
+                        peers.insert(1u64, format!("127.0.0.1:{}", 29600 + shard_id * 10 + 1));
+                        let mut cfg = ShardRaftConfig::new(
+                            shard_id,
+                            2,
+                            "127.0.0.1:0",
+                            peers,
+                            raft_dir,
+                            db.clone(),
+                        );
+                        cfg.key_ring = Some(KeyRing::new(1, master));
+                        cfg.apply_level_max_override = Some(level);
+                        cfg.snapshot_threshold = 0;
+                        let g = ShardRaftGroup::open(cfg).unwrap();
+                        g.runtime.lock().unwrap().active_apply_level = level;
+                        g
+                    };
+                    let g0 = open_g(0);
+                    let g1 = open_g(1);
+                    assert!(db.is_shared_raft_store().unwrap());
+                    (db, g0, g1)
+                };
+
+            let apply_rb = |group: &ShardRaftGroup, ver: &str| {
+                let body =
+                    migration_json_body(ver, "inverse_sqls", &["SHRED ENCRYPTION KEY k_shared"]);
+                let cmd = det_migration_admin_write(
+                    "/api/v1/admin/migrations/rollback",
+                    body.as_bytes(),
+                );
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes_issued(
+                            level,
+                            None,
+                            LogEnvelopeFlags::default(),
+                        ),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, _) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success);
+                group.apply_committed().unwrap();
+                assert_eq!(
+                    group.last_applied_index(),
+                    1,
+                    "level={level} ver={ver}: group must advance without stopping"
+                );
+                assert!(
+                    !group.runtime.lock().unwrap().apply_halted,
+                    "level={level} ver={ver}: group must not halt: {:?}",
+                    group.runtime.lock().unwrap().last_apply_error
+                );
+            };
+
+            // Server A applies shard 0 then shard 1; Server B applies shard 1 then shard 0.
+            let (db_a, g0_a, g1_a) = open_server("srv_a");
+            apply_rb(&g0_a, "v_s0");
+            apply_rb(&g1_a, "v_s1");
+            assert!(db_a.is_named_key_retired("k_shared"));
+            assert!(!db_a.is_multi_raft_apply_halted());
+
+            let (db_b, g0_b, g1_b) = open_server("srv_b");
+            apply_rb(&g1_b, "v_s1");
+            apply_rb(&g0_b, "v_s0");
+            assert!(db_b.is_named_key_retired("k_shared"));
+            assert!(!db_b.is_multi_raft_apply_halted());
+
+            drop((g0_a, g1_a, db_a, g0_b, g1_b, db_b));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn direct_http_shred_replay_keeps_erasure_receipt_across_levels() {
         use crate::crypto::aead::{derive_key_from_secret, KeyRing};
 
@@ -131550,8 +131837,8 @@ mod shared_refusal_tests {
         }
 
         // Part C: All 3 servers missing master key on rollback at level 3:
-        // `permission_denied` on rollback is not recorded, so even the proposing leader halts,
-        // matching v1.13.2.
+        // the leader pre-checks before the log and refuses with `PermissionDenied` (KeyRing text);
+        // log length stays unchanged and no server stops.
         {
             let cluster = SrCluster::spawn(
                 "lr_rb_key_all_stop",
@@ -131572,49 +131859,44 @@ mod shared_refusal_tests {
             assert_eq!(rec_mig.http_status, Some(200));
             cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
 
+            let li = cluster.leader_idx();
+            let log_before = cluster.group(li).runtime.lock().unwrap().node.last_log_index();
             let rb_body = br#"{"version":"v_key_rb_all","inverse_sqls":["CREATE TABLE enc_rb_all (id Int64, secret String ENCRYPTED) ENGINE = MergeTree ORDER BY id /* cross-tenant */"]}"#;
-            let res = cluster.try_propose_http(
-                "POST",
-                "/api/v1/admin/migrations/rollback",
-                "",
-                rb_body,
-                sr_admin_headers(),
-                Duration::from_millis(800),
-            );
+            let err = cluster
+                .try_propose_http(
+                    "POST",
+                    "/api/v1/admin/migrations/rollback",
+                    "",
+                    rb_body,
+                    sr_admin_headers(),
+                    Duration::from_secs(10),
+                )
+                .expect_err("leader without master KeyRing must refuse encrypted rollback before the log");
             assert!(
-                res.is_err(),
-                "missing encryption key on rollback must halt even the proposing leader: {res:?}"
+                matches!(&err, DbError::PermissionDenied(msg) if msg.contains("KeyRing")),
+                "expected PermissionDenied with KeyRing text, got {err:?}"
             );
-            let dl = Instant::now() + Duration::from_secs(5);
-            loop {
-                let all_halted = (0..3).all(|i| {
-                    cluster.db(i).is_multi_raft_apply_halted()
-                        || cluster
-                            .node(i)
-                            .shard_group(0)
-                            .and_then(|g| g.apply_halted_index())
-                            .is_some()
-                });
-                if all_halted {
-                    break;
-                }
+            assert_eq!(err.http_status(), 403);
+            assert_eq!(
+                cluster.group(li).runtime.lock().unwrap().node.last_log_index(),
+                log_before,
+                "refused rollback must not append to the Raft log"
+            );
+            for i in 0..3 {
                 assert!(
-                    Instant::now() < dl,
-                    "all 3 keyless servers must halt on encrypted rollback: {:?}",
-                    (0..3)
-                        .map(|i| (
-                            i,
-                            cluster.db(i).is_multi_raft_apply_halted(),
-                            cluster.node(i).shard_status(0),
-                        ))
-                        .collect::<Vec<_>>()
+                    !cluster.db(i).is_multi_raft_apply_halted(),
+                    "server {i} must not halt on pre-checked missing KeyRing rollback"
                 );
-                thread::sleep(Duration::from_millis(25));
+                assert_eq!(
+                    cluster.group(i).apply_halted_index(),
+                    None,
+                    "server {i} must have no halted index"
+                );
             }
         }
 
-        // Part D: Levels 1, 2, and 3 preserve v1.13.2 behavior: rollback `DROP ROLLUP VIEW rv` by an
-        // admin without SELECT on spans halts all 3 servers.
+        // Part D: Levels 1, 2, and 3 pre-check `DROP ROLLUP VIEW rv` by an admin without SELECT on
+        // spans on the leader and refuse with 403 before appending to the Raft log.
         for level in [1u32, 2u32, 3u32] {
             let cluster = SrCluster::spawn(
                 &format!("lr_rb_rv_l{level}"),
@@ -131644,44 +131926,38 @@ mod shared_refusal_tests {
             assert_eq!(rec_mig.http_status, Some(200));
             cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
 
+            let li = cluster.leader_idx();
+            let log_before = cluster.group(li).runtime.lock().unwrap().node.last_log_index();
             let rb_body = format!(r#"{{"version":"{ver}","inverse_sqls":["DROP ROLLUP VIEW rv"]}}"#);
-            let res = cluster.try_propose_http(
-                "POST",
-                "/api/v1/admin/migrations/rollback",
-                "",
-                rb_body.as_bytes(),
-                no_spans_headers,
-                Duration::from_millis(800),
+            let err = cluster
+                .try_propose_http(
+                    "POST",
+                    "/api/v1/admin/migrations/rollback",
+                    "",
+                    rb_body.as_bytes(),
+                    no_spans_headers,
+                    Duration::from_secs(10),
+                )
+                .expect_err("leader must refuse DROP ROLLUP VIEW before log");
+            assert_eq!(
+                err.http_status(),
+                403,
+                "at level {level}, expected 403 PermissionDenied, got {err:?}"
             );
             assert!(
-                res.is_err(),
-                "at level {level}, rollback permission refusal must halt proposer as in v1.13.2: {res:?}"
+                matches!(err, DbError::PermissionDenied(_)),
+                "at level {level}, expected DbError::PermissionDenied, got {err:?}"
             );
-            let dl = Instant::now() + Duration::from_secs(5);
-            loop {
-                let all_halted = (0..3).all(|i| {
-                    cluster.db(i).is_multi_raft_apply_halted()
-                        || cluster
-                            .node(i)
-                            .shard_group(0)
-                            .and_then(|g| g.apply_halted_index())
-                            .is_some()
-                });
-                if all_halted {
-                    break;
-                }
+            assert_eq!(
+                cluster.group(li).runtime.lock().unwrap().node.last_log_index(),
+                log_before,
+                "at level {level}, refused DROP ROLLUP VIEW rollback must not append to the log"
+            );
+            for i in 0..3 {
                 assert!(
-                    Instant::now() < dl,
-                    "at level {level}, all 3 servers must halt on rollback permission refusal: {:?}",
-                    (0..3)
-                        .map(|i| (
-                            i,
-                            cluster.db(i).is_multi_raft_apply_halted(),
-                            cluster.node(i).shard_status(0),
-                        ))
-                        .collect::<Vec<_>>()
+                    !cluster.db(i).is_multi_raft_apply_halted(),
+                    "at level {level}, server {i} must not halt"
                 );
-                thread::sleep(Duration::from_millis(25));
             }
         }
     }
@@ -131841,5 +132117,567 @@ mod shared_refusal_tests {
             ],
             "halted leader without lake root must not have deleted Paris"
         );
+    }
+
+    fn rb_json_body(version: &str, sqls: &[&str]) -> Vec<u8> {
+        let mut obj = BTreeMap::new();
+        obj.insert("version".into(), JsonValue::String(version.to_string()));
+        obj.insert(
+            "inverse_sqls".into(),
+            JsonValue::Array(sqls.iter().map(|q| JsonValue::String((*q).into())).collect()),
+        );
+        JsonValue::Object(obj).to_canonical_string().into_bytes()
+    }
+
+    #[test]
+    fn rollback_shred_without_key_ring() {
+        for level in [2u32, 3u32] {
+            let cluster = SrCluster::spawn(
+                &format!("rb_shred_no_kr_l{level}"),
+                [None, None, None],
+                Some(level),
+                60_000,
+            );
+            let ver = format!("v_shred_nokr_l{level}");
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    &ver,
+                    &["CREATE TABLE shred_nokr_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let li = cluster.leader_idx();
+            let cases: [(&str, Vec<&str>); 4] = [
+                ("plain", vec!["SHRED ENCRYPTION KEY IF EXISTS k"]),
+                (
+                    "explain_analyze",
+                    vec!["EXPLAIN ANALYZE SHRED ENCRYPTION KEY IF EXISTS k"],
+                ),
+                (
+                    "prepare_execute",
+                    vec![
+                        "PREPARE p_shred AS SHRED ENCRYPTION KEY IF EXISTS k",
+                        "EXECUTE p_shred",
+                    ],
+                ),
+                (
+                    "behind_unopenable_execute",
+                    vec![
+                        "EXECUTE unknown_prepared_stmt_xyz",
+                        "SHRED ENCRYPTION KEY IF EXISTS k",
+                    ],
+                ),
+            ];
+            for (label, sqls) in cases {
+                let log_before = cluster.group(li).runtime.lock().unwrap().node.last_log_index();
+                let body = rb_json_body(&ver, &sqls);
+                let err = cluster
+                    .try_propose_http(
+                        "POST",
+                        "/api/v1/admin/migrations/rollback",
+                        "",
+                        &body,
+                        sr_admin_headers(),
+                        Duration::from_secs(10),
+                    )
+                    .expect_err(&format!(
+                        "level {level} {label}: SHRED without KeyRing must be refused before log"
+                    ));
+                assert_eq!(
+                    err.http_status(),
+                    403,
+                    "level {level} {label}: expected 403, got {err:?}"
+                );
+                assert!(
+                    matches!(&err, DbError::PermissionDenied(m) if m.contains("KeyRing")),
+                    "level {level} {label}: expected PermissionDenied with KeyRing text, got {err:?}"
+                );
+                assert_eq!(
+                    cluster.group(li).runtime.lock().unwrap().node.last_log_index(),
+                    log_before,
+                    "level {level} {label}: log must remain unchanged"
+                );
+                for i in 0..3 {
+                    assert!(
+                        !cluster.db(i).is_multi_raft_apply_halted(),
+                        "level {level} {label}: server {i} must not stop"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_shred_key_missing_on_one() {
+        let master_key = [0x7Au8; 32];
+
+        // Part A: Follower lacks `k` at level 3 -> follower stops and keeps `t`; keyed leader
+        // and keyed follower shred `k` and drop `t`.
+        {
+            let kr_with_0 = KeyRing::new(1, master_key);
+            kr_with_0.register_named_key("k", [0x11u8; 32]).unwrap();
+            let kr_with_1 = KeyRing::new(1, master_key);
+            kr_with_1.register_named_key("k", [0x11u8; 32]).unwrap();
+            let kr_without = KeyRing::new(1, master_key);
+
+            let mut cluster = SrCluster::spawn(
+                "rb_shred_miss_f_l3",
+                [Some(kr_with_0), Some(kr_with_1), Some(kr_without)],
+                Some(3),
+                60_000,
+            );
+            let mut li = cluster.leader_idx();
+            if li == 2 {
+                cluster.restart_node(2);
+                cluster.wait_settled(Duration::from_secs(10));
+                li = cluster.leader_idx();
+            }
+            assert_ne!(li, 2, "leader must hold key k");
+            let keyed_follower = if li == 0 { 1 } else { 0 };
+            let missing_follower = 2usize;
+
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_shred_f_l3",
+                    &["CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let body = rb_json_body("v_shred_f_l3", &["SHRED ENCRYPTION KEY k", "DROP TABLE t"]);
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                &body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(200), "keyed leader must complete rollback");
+
+            let dl = Instant::now() + Duration::from_secs(10);
+            loop {
+                let kf_ok = cluster.node(keyed_follower).shard_status(0).unwrap().last_applied
+                    >= rec.index;
+                let mf_halted = cluster.db(missing_follower).is_multi_raft_apply_halted()
+                    && cluster.group(missing_follower).apply_halted_index() == Some(rec.index);
+                if kf_ok && mf_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "level 3: expected keyed follower applied and missing-key follower halted at {}: kf={:?}, mf_halted={}, mf_st={:?}",
+                    rec.index,
+                    cluster.node(keyed_follower).shard_status(0),
+                    cluster.db(missing_follower).is_multi_raft_apply_halted(),
+                    cluster.node(missing_follower).shard_status(0),
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            assert!(
+                cluster.node(missing_follower).shard_status(0).unwrap().last_applied < rec.index
+            );
+            assert!(
+                sr_table_exists(cluster.db(missing_follower), "t"),
+                "level 3: stopped follower still holds table t"
+            );
+            assert!(!sr_table_exists(cluster.db(li), "t"));
+            assert!(!sr_table_exists(cluster.db(keyed_follower), "t"));
+        }
+
+        // Part B: Follower lacks `k` at level 2 -> unchanged (v1.13.2): follower records
+        // NotFound as deterministic_client, keeps `t`, and advances without halting.
+        {
+            let kr_with_0 = KeyRing::new(1, master_key);
+            kr_with_0.register_named_key("k", [0x22u8; 32]).unwrap();
+            let kr_with_1 = KeyRing::new(1, master_key);
+            kr_with_1.register_named_key("k", [0x22u8; 32]).unwrap();
+            let kr_without = KeyRing::new(1, master_key);
+
+            let mut cluster = SrCluster::spawn(
+                "rb_shred_miss_f_l2",
+                [Some(kr_with_0), Some(kr_with_1), Some(kr_without)],
+                Some(2),
+                60_000,
+            );
+            let mut li = cluster.leader_idx();
+            if li == 2 {
+                cluster.restart_node(2);
+                cluster.wait_settled(Duration::from_secs(10));
+                li = cluster.leader_idx();
+            }
+            assert_ne!(li, 2, "leader must hold key k");
+            let keyed_follower = if li == 0 { 1 } else { 0 };
+            let missing_follower = 2usize;
+
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_shred_f_l2",
+                    &["CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let body = rb_json_body("v_shred_f_l2", &["SHRED ENCRYPTION KEY k", "DROP TABLE t"]);
+            let rec = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                &body,
+                sr_admin_headers(),
+            );
+            assert_eq!(rec.http_status, Some(200));
+            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            assert!(
+                !cluster.db(missing_follower).is_multi_raft_apply_halted(),
+                "level 2: missing-key follower behavior is unchanged (does not halt)"
+            );
+            assert!(sr_table_exists(cluster.db(missing_follower), "t"));
+            assert!(!sr_table_exists(cluster.db(li), "t"));
+            assert!(!sr_table_exists(cluster.db(keyed_follower), "t"));
+        }
+
+        // Part C: Leader lacks `k` at levels 2 and 3 -> 404 NotFound before log, log unchanged.
+        for level in [2u32, 3u32] {
+            let cluster = SrCluster::spawn(
+                &format!("rb_shred_miss_l_l{level}"),
+                [
+                    Some(KeyRing::new(1, master_key)),
+                    Some(KeyRing::new(1, master_key)),
+                    Some(KeyRing::new(1, master_key)),
+                ],
+                Some(level),
+                60_000,
+            );
+            let li = cluster.leader_idx();
+            // Give both followers key `k` directly while keeping the leader without `k`.
+            for fi in cluster.followers() {
+                cluster
+                    .db(fi)
+                    .query("CREATE ENCRYPTION KEY k")
+                    .unwrap();
+            }
+
+            let ver = format!("v_shred_l_l{level}");
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    &ver,
+                    &["CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            for (label, sqls) in [
+                ("direct", vec!["SHRED ENCRYPTION KEY k", "DROP TABLE t"]),
+                (
+                    "behind_unopenable_execute",
+                    vec![
+                        "EXECUTE unknown_prepared_stmt_l",
+                        "SHRED ENCRYPTION KEY k",
+                        "DROP TABLE t",
+                    ],
+                ),
+            ] {
+                let log_before = cluster.group(li).runtime.lock().unwrap().node.last_log_index();
+                let body = rb_json_body(&ver, &sqls);
+                let err = cluster
+                    .try_propose_http(
+                        "POST",
+                        "/api/v1/admin/migrations/rollback",
+                        "",
+                        &body,
+                        sr_admin_headers(),
+                        Duration::from_secs(10),
+                    )
+                    .expect_err(&format!(
+                        "level {level} {label}: leader missing key k must refuse before log"
+                    ));
+                assert_eq!(
+                    err.http_status(),
+                    404,
+                    "level {level} {label}: expected 404 NotFound, got {err:?}"
+                );
+                assert!(
+                    matches!(err, DbError::NotFound(_)),
+                    "level {level} {label}: expected DbError::NotFound, got {err:?}"
+                );
+                assert_eq!(
+                    cluster.group(li).runtime.lock().unwrap().node.last_log_index(),
+                    log_before,
+                    "level {level} {label}: log must remain unchanged"
+                );
+                for i in 0..3 {
+                    assert!(sr_table_exists(cluster.db(i), "t"));
+                    assert!(!cluster.db(i).is_multi_raft_apply_halted());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_rights_refused_before_log() {
+        for level in [1u32, 2u32, 3u32] {
+            let cluster = SrCluster::spawn(
+                &format!("rb_rights_pre_l{level}"),
+                [None, None, None],
+                Some(level),
+                60_000,
+            );
+            let no_spans_headers = lr_seed_admin_no_spans(&cluster);
+            let writer_headers = BTreeMap::from([
+                ("x-api-key".into(), "key_writer_rls".into()),
+                ("content-type".into(), "application/json".into()),
+            ]);
+
+            // Seed rollup view `rv`, writer-owned MV `mv`, writer-owned MV `src_to_mv_tgt` writing
+            // into `mv_tgt`, and writer-owned MV `mv_to_tgt` writing into `tgt`.
+            let r_rv = cluster.propose_sql_http(
+                "CREATE ROLLUP VIEW rv BUCKET 60s GROUP BY model METRICS COUNT",
+                sr_admin_headers(),
+            );
+            assert_eq!(r_rv.http_status, Some(200));
+            cluster.wait_all_applied(r_rv.index, Duration::from_secs(10));
+
+            let r_mv = cluster.propose_sql_http(
+                "CREATE MATERIALIZED VIEW mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS c FROM spans GROUP BY model",
+                writer_headers.clone(),
+            );
+            assert_eq!(r_mv.http_status, Some(200));
+            cluster.wait_all_applied(r_mv.index, Duration::from_secs(10));
+
+            let r_tgt_only = cluster.propose_sql_http(
+                "CREATE MATERIALIZED VIEW mv_writer_src TO mv_as_tgt AS SELECT model, count() AS c FROM spans GROUP BY model",
+                writer_headers.clone(),
+            );
+            assert_eq!(r_tgt_only.http_status, Some(200));
+            cluster.wait_all_applied(r_tgt_only.index, Duration::from_secs(10));
+
+            let r_mv_tgt = cluster.propose_sql_http(
+                "CREATE MATERIALIZED VIEW mv_drop_tgt TO tgt AS SELECT model, count() AS c FROM spans GROUP BY model",
+                writer_headers,
+            );
+            assert_eq!(r_mv_tgt.http_status, Some(200));
+            cluster.wait_all_applied(r_mv_tgt.index, Duration::from_secs(10));
+
+            let rec_ver = format!("v_rights_l{level}");
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    &rec_ver,
+                    &["CREATE TABLE rights_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let li = cluster.leader_idx();
+
+            // 1. Refused before the log (403, log unchanged, nobody stops):
+            let refused: [(&str, BTreeMap<String, String>, Vec<&str>); 3] = [
+                (
+                    "admin_no_spans_drop_rollup_view",
+                    no_spans_headers.clone(),
+                    vec!["DROP ROLLUP VIEW rv"],
+                ),
+                (
+                    "admin_no_spans_explain_analyze_update_training_priority",
+                    no_spans_headers.clone(),
+                    vec!["EXPLAIN ANALYZE UPDATE TRAINING PRIORITY s1 = 0.5"],
+                ),
+                (
+                    "superuser_create_ch_mv_owned_by_writer",
+                    sr_admin_headers(),
+                    vec![
+                        "CREATE MATERIALIZED VIEW mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS c FROM spans GROUP BY model",
+                    ],
+                ),
+            ];
+            for (label, hdrs, sqls) in refused {
+                let log_before = cluster.group(li).runtime.lock().unwrap().node.last_log_index();
+                let body = rb_json_body(&rec_ver, &sqls);
+                let err = cluster
+                    .try_propose_http(
+                        "POST",
+                        "/api/v1/admin/migrations/rollback",
+                        "",
+                        &body,
+                        hdrs,
+                        Duration::from_secs(10),
+                    )
+                    .expect_err(&format!(
+                        "level {level} {label}: must be refused before log"
+                    ));
+                assert_eq!(
+                    err.http_status(),
+                    403,
+                    "level {level} {label}: expected 403, got {err:?}"
+                );
+                assert!(
+                    matches!(err, DbError::PermissionDenied(_)),
+                    "level {level} {label}: expected PermissionDenied, got {err:?}"
+                );
+                assert_eq!(
+                    cluster.group(li).runtime.lock().unwrap().node.last_log_index(),
+                    log_before,
+                    "level {level} {label}: log must remain unchanged"
+                );
+                for i in 0..3 {
+                    assert!(!cluster.db(i).is_multi_raft_apply_halted());
+                }
+            }
+
+            // 2. Still 200:
+            // (a) OR REPLACE on writer-owned `mv` by superuser
+            {
+                let body = rb_json_body(
+                    &rec_ver,
+                    &[
+                        "CREATE OR REPLACE MATERIALIZED VIEW mv ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS c FROM spans GROUP BY model",
+                    ],
+                );
+                let rec = cluster.propose_http(
+                    "POST",
+                    "/api/v1/admin/migrations/rollback",
+                    "",
+                    &body,
+                    sr_admin_headers(),
+                );
+                assert_eq!(
+                    rec.http_status,
+                    Some(200),
+                    "level {level}: OR REPLACE must still return 200: {:?}",
+                    rec
+                );
+                cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            }
+
+            // Re-create writer-owned `mv2` so we can test `DROP VIEW mv2` in front.
+            let r_mv2 = cluster.propose_sql_http(
+                "CREATE MATERIALIZED VIEW mv2 ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS c FROM spans GROUP BY model",
+                BTreeMap::from([
+                    ("x-api-key".into(), "key_writer_rls".into()),
+                    ("content-type".into(), "application/json".into()),
+                ]),
+            );
+            assert_eq!(r_mv2.http_status, Some(200));
+            cluster.wait_all_applied(r_mv2.index, Duration::from_secs(10));
+
+            // (b) `DROP VIEW mv2` in front of `CREATE MATERIALIZED VIEW mv2 ...`
+            {
+                let body = rb_json_body(
+                    &rec_ver,
+                    &[
+                        "DROP VIEW mv2",
+                        "CREATE MATERIALIZED VIEW mv2 ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS c FROM spans GROUP BY model",
+                    ],
+                );
+                let rec = cluster.propose_http(
+                    "POST",
+                    "/api/v1/admin/migrations/rollback",
+                    "",
+                    &body,
+                    sr_admin_headers(),
+                );
+                assert_eq!(
+                    rec.http_status,
+                    Some(200),
+                    "level {level}: DROP VIEW in front must still return 200: {:?}",
+                    rec
+                );
+                cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            }
+
+            // (c) `mv_as_tgt` exists only as target of another writer-owned view
+            {
+                let body = rb_json_body(
+                    &rec_ver,
+                    &[
+                        "CREATE MATERIALIZED VIEW mv_as_tgt ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS c FROM spans GROUP BY model",
+                    ],
+                );
+                let rec = cluster.propose_http(
+                    "POST",
+                    "/api/v1/admin/migrations/rollback",
+                    "",
+                    &body,
+                    sr_admin_headers(),
+                );
+                assert_eq!(
+                    rec.http_status,
+                    Some(200),
+                    "level {level}: name only as target of another view must still return 200: {:?}",
+                    rec
+                );
+                cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            }
+
+            // (d) `["DROP VIEW tgt", "CREATE MATERIALIZED VIEW mv_drop_tgt TO tgt ..."]` by
+            // superuser where `mv_drop_tgt` belongs to writer and writes into `tgt`
+            {
+                let body = rb_json_body(
+                    &rec_ver,
+                    &[
+                        "DROP VIEW tgt",
+                        "CREATE MATERIALIZED VIEW mv_drop_tgt TO tgt AS SELECT model, count() AS c FROM spans GROUP BY model",
+                    ],
+                );
+                let rec = cluster.propose_http(
+                    "POST",
+                    "/api/v1/admin/migrations/rollback",
+                    "",
+                    &body,
+                    sr_admin_headers(),
+                );
+                assert_eq!(
+                    rec.http_status,
+                    Some(200),
+                    "level {level}: DROP VIEW tgt before CREATE MV TO tgt must still return 200: {:?}",
+                    rec
+                );
+                cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            }
+
+            // (e) `DROP ROLLUP VIEW IF EXISTS other_db.rv` by admin without `spans`
+            {
+                let body = rb_json_body(&rec_ver, &["DROP ROLLUP VIEW IF EXISTS other_db.rv"]);
+                let rec = cluster.propose_http(
+                    "POST",
+                    "/api/v1/admin/migrations/rollback",
+                    "",
+                    &body,
+                    no_spans_headers,
+                );
+                assert_eq!(
+                    rec.http_status,
+                    Some(200),
+                    "level {level}: DROP ROLLUP VIEW IF EXISTS other_db.rv must still return 200: {:?}",
+                    rec
+                );
+                cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            }
+        }
     }
 }

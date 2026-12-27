@@ -6267,6 +6267,54 @@ fn wrap_rollback_stmt_error(
 /// `PREPARE` / `DEALLOCATE` statements and created/dropped/renamed object names, and opening
 /// `EXPLAIN ANALYZE` / `EXECUTE` via [`resolve_pre_check_statement`]. Stops without error when an
 /// `EXECUTE` cannot be opened.
+fn check_rollback_shred_tail(
+    db: &TrajectDb,
+    version: &str,
+    sqls: &[String],
+    stmts: &[Statement],
+    start_idx: usize,
+    active_role: Option<&str>,
+    pending_prepared: &mut HashMap<String, Option<String>>,
+) -> Result<()> {
+    for (idx, stmt) in stmts.iter().enumerate().skip(start_idx) {
+        let wrap = |err: DbError| {
+            let sql = sqls.get(idx).map(String::as_str).unwrap_or("");
+            wrap_rollback_stmt_error(version, idx, stmts.len(), sql, err)
+        };
+        match stmt {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+                continue;
+            }
+            Statement::DeallocatePrepared { name } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), None);
+                continue;
+            }
+            _ => {}
+        }
+        let Some(resolved) =
+            resolve_pre_check_statement(db, stmt, active_role, Some(pending_prepared))
+        else {
+            continue;
+        };
+        match &resolved {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+            }
+            Statement::DeallocatePrepared { name } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), None);
+            }
+            Statement::ShredEncryptionKey { name, if_exists } => {
+                enforce_statement_privileges(db, &resolved, active_role).map_err(wrap)?;
+                db.pre_check_rollback_shred_key(name, *if_exists)
+                    .map_err(wrap)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pre_check_migration_rollback_rights_and_keys(
     db: &TrajectDb,
     version: &str,
@@ -6299,10 +6347,21 @@ pub(crate) fn pre_check_migration_rollback_rights_and_keys(
         let Some(mut resolved) =
             resolve_pre_check_statement(db, stmt, active_role, Some(&pending_prepared))
         else {
+            // Even when an `EXECUTE` cannot be opened, check any later SHRED statements in the
+            // rollback list so a missing key ring or missing key is still refused before the log.
+            check_rollback_shred_tail(
+                db,
+                version,
+                sqls,
+                stmts,
+                idx + 1,
+                active_role,
+                &mut pending_prepared,
+            )?;
             break;
         };
         enforce_statement_privileges(db, &resolved, active_role).map_err(wrap)?;
-        let _ = crate::query::namespace::bind_statement_allow_missing(
+        let bind_res = crate::query::namespace::bind_statement_allow_missing(
             db,
             &mut resolved,
             "default",
@@ -6314,6 +6373,20 @@ pub(crate) fn pre_check_migration_rollback_rights_and_keys(
             | Statement::CreateDictionary { name, .. } => Some(name.as_str()),
             Statement::CreateTable { name, .. } if name.eq_ignore_ascii_case("traces") => {
                 Some(name.as_str())
+            }
+            Statement::CreateClickHouseMv {
+                name,
+                or_replace: false,
+                populate: false,
+                ..
+            } if db.mv_catalog().has_mv_by_exact_name(name).map_err(wrap)? => {
+                let target_touched = db
+                    .mv_catalog()
+                    .get_mv_by_exact_name(name)
+                    .map_err(wrap)?
+                    .and_then(|def| def.target_table)
+                    .is_some_and(|tgt| state.touched_names.contains(&tgt.to_ascii_lowercase()));
+                (!target_touched).then_some(name.as_str())
             }
             _ => None,
         };
@@ -6332,6 +6405,38 @@ pub(crate) fn pre_check_migration_rollback_rights_and_keys(
             Statement::DeallocatePrepared { name } => {
                 pending_prepared.insert(name.to_ascii_lowercase(), None);
                 continue;
+            }
+            Statement::ScanMerklePii { tenant, .. }
+            | Statement::ScanMerklePatterns { tenant, .. }
+            | Statement::SearchMerkleBm25 { tenant, .. }
+            | Statement::DiscoverCausalForks { tenant, .. }
+            | Statement::SimulateKvRouting { tenant, .. }
+            | Statement::RehydrateTrajectory { tenant, .. }
+            | Statement::AnalyzeCompaction { tenant, .. }
+            | Statement::ProveTrace { tenant, .. }
+            | Statement::MineScenarios { tenant, .. }
+            | Statement::SliceVideo { tenant, .. }
+            | Statement::UpdateTrainingPriority { tenant, .. }
+            | Statement::ShowTrainingStreamStats { tenant, .. }
+            | Statement::CreateRollupView { tenant, .. }
+            | Statement::ShowRollupViews { tenant } => {
+                if let Err(err @ DbError::PermissionDenied(_)) =
+                    resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)
+                {
+                    return Err(wrap(err));
+                }
+            }
+            Statement::DropRollupView { tenant, .. } => {
+                if bind_res.is_ok()
+                    && let Err(err @ DbError::PermissionDenied(_)) =
+                        resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)
+                {
+                    return Err(wrap(err));
+                }
+            }
+            Statement::ShredEncryptionKey { name, if_exists } => {
+                db.pre_check_rollback_shred_key(name, *if_exists)
+                    .map_err(wrap)?;
             }
             Statement::CreateContinuousAlert { tenant, .. } => {
                 if tenant.as_deref() == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE) {

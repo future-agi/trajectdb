@@ -22082,7 +22082,7 @@ fn handle_admin_rollback_migration(
             return HttpResponse::error_json(e.http_status(), &e.to_string());
         }
         if let Err(e) = crate::query::executor::pre_check_search_predicates_batch(
-            &parsed_inverses,
+            &parsed_inverses_all,
             crate::query::lexer::SqlDialect::Standard,
             |name| db.get_prepared_statement_with_dialect(role, name).ok().flatten(),
         ) {
@@ -22186,9 +22186,26 @@ fn handle_admin_rollback_migration(
                     JsonValue::Int(rolled_back_stmts as i64),
                 );
                 resp_map.insert("error".into(), JsonValue::String(err_msg.clone()));
+                let err_class = if matches!(e, crate::error::DbError::NotFound(_))
+                    && crate::cluster::apply_level::scoped_apply_level()
+                        .is_some_and(|lvl| lvl >= crate::cluster::apply_level::LEVEL_REFUSALS_SHARED)
+                    && let Some(crate::query::ast::Statement::ShredEncryptionKey { name, .. }) =
+                        crate::query::executor::resolve_pre_check_statement(
+                            db,
+                            parsed_stmt,
+                            role,
+                            None,
+                        )
+                    && let Ok(clean) = crate::crypto::aead::validate_named_key_name(&name)
+                    && !db.is_named_key_retired(&clean)
+                {
+                    "node_local"
+                } else {
+                    migration_error_class(&e)
+                };
                 let candidate_resp =
                     HttpResponse::json(500, JsonValue::Object(resp_map).to_canonical_string())
-                        .with_header("X-TrajectDB-Error-Class", migration_error_class(&e));
+                        .with_header("X-TrajectDB-Error-Class", err_class);
                 let recorded_decision =
                     crate::cluster::multi_raft::migration_reply_would_be_recorded(
                         req,

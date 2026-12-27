@@ -7499,6 +7499,19 @@ impl MaterializedViewCatalog {
         Ok(idx.by_name.contains_key(name))
     }
 
+    /// Look up an incremental materialized view definition by exact MV name (`by_name`,
+    /// never a `TO <target_table>` target and without case folding).
+    pub(crate) fn get_mv_by_exact_name(&self, name: &str) -> Result<Option<MaterializedViewDef>> {
+        if self.mv_count.load(AtomicOrdering::Acquire) == 0 || is_reserved_table_name(name) {
+            return Ok(None);
+        }
+        let idx = self
+            .defs_index_cache
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(idx.by_name.get(name).map(|def| (**def).clone()))
+    }
+
     /// O(1) lock-free check whether at least one `spans`-sourced incremental MV is registered.
     #[inline]
     pub fn has_spans_mvs(&self) -> bool {
