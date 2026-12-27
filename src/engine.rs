@@ -2057,9 +2057,26 @@ pub(crate) struct DbInner {
     pub(crate) ephemeral_cli_roles_masked: bool,
     /// Shared monotonic `spans` clear epoch for secondary index rebuild filtering.
     pub(crate) span_clear_epoch: Arc<AtomicU64>,
+    /// Replicated visible-span `DELETE` decisions whose WAL frames were written but whose
+    /// segment updates failed before finishing (shared with `TrajectDb`).
+    unfinished_span_deletes: Arc<Mutex<Vec<UnfinishedSpanDelete>>>,
+}
+
+/// Saved visible-span `DELETE` decision for an in-flight Multi-Raft apply step whose WAL
+/// delete frames were already persisted before a downstream error interrupted segment updates.
+struct UnfinishedSpanDelete {
+    step: (u32, u64, u32),
+    selection: Arc<visible_delete::VisibleDeleteSelection>,
+    frames: Vec<Vec<u8>>,
 }
 
 impl DbInner {
+    pub(super) fn has_unfinished_span_deletes(&self) -> bool {
+        self.unfinished_span_deletes
+            .lock()
+            .map(|list| !list.is_empty())
+            .unwrap_or(true)
+    }
     /// Whether durable `.rrun`-backed LWW tombstones are active for this store and execution
     /// scope. Returns `false` on Multi-Raft replicas below `LEVEL_DURABLE_LWW_TOMBSTONES` (both
     /// during apply and on client reads / background flushes) and inside any Multi-Raft apply
@@ -4659,6 +4676,8 @@ pub struct TrajectDb {
     span_clear_epoch: Arc<AtomicU64>,
     databases: Arc<RwLock<BTreeSet<String>>>,
     merges_paused: Arc<AtomicBool>,
+    /// Shared with `DbInner`: replicated visible-span `DELETE` decisions waiting on retry or flush.
+    unfinished_span_deletes: Arc<Mutex<Vec<UnfinishedSpanDelete>>>,
     active_queries: Arc<Mutex<BTreeMap<String, ActiveQueryEntry>>>,
     started_at: Instant,
     stateless_s3: Arc<OnceLock<Arc<crate::storage::stateless_ingest::StatelessS3ServerEngine>>>,
@@ -5822,6 +5841,8 @@ impl TrajectDb {
         let span_clear_epoch = Arc::new(AtomicU64::new(initial_span_clear_epoch));
         let databases = Arc::new(RwLock::new(load_databases_file(&storage_root)?));
         let merges_paused = Arc::new(AtomicBool::new(false));
+        let unfinished_span_deletes: Arc<Mutex<Vec<UnfinishedSpanDelete>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let active_queries = Arc::new(Mutex::new(BTreeMap::new()));
         let started_at = Instant::now();
         // Open optional NVMe disk range cache ONCE and share it across BOTH `--object-store-primary`
@@ -9792,6 +9813,7 @@ impl TrajectDb {
             ephemeral_policies: HashMap::new(),
             ephemeral_cli_roles_masked: false,
             span_clear_epoch: span_clear_epoch.clone(),
+            unfinished_span_deletes: unfinished_span_deletes.clone(),
             config,
                 wal,
                 merkle,
@@ -9871,6 +9893,7 @@ impl TrajectDb {
                         merkle_handle,
                         compression_profile,
                         write_order,
+                        has_unfinished_deletes,
                     ) = {
                         let guard = inner_strong
                             .read()
@@ -9884,6 +9907,7 @@ impl TrajectDb {
                             guard.merkle.read_handle(),
                             guard.columnar.compression_profile(),
                             guard.columnar.stores_in_write_order(),
+                            guard.has_unfinished_span_deletes(),
                         )
                     };
                     // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
@@ -9893,7 +9917,9 @@ impl TrajectDb {
                         .map(|s| TrajectDb::iceberg_watermark_barriers_for(&s))
                         .unwrap_or_default();
                     let total_segs = usize::MAX;
-                    let selected = if write_order && lww_read_dedup_needed && has_pending_cold {
+                    let selected = if has_unfinished_deletes {
+                        Vec::new()
+                    } else if write_order && lww_read_dedup_needed && has_pending_cold {
                         eprintln!(
                             "[trajectdb] compaction (auto_tenant_compactor): merging waits until the cold store is attached"
                         );
@@ -9980,7 +10006,10 @@ impl TrajectDb {
                                     ) != first
                                 })
                         };
-                        if paused_strong.load(Ordering::Acquire) || barriers_conflict {
+                        if paused_strong.load(Ordering::Acquire)
+                            || barriers_conflict
+                            || guard.has_unfinished_span_deletes()
+                        {
                             plan.cleanup_files();
                         } else if plan
                             .commit_to_columnar_store_with_pin_check(&mut guard.columnar, |sid| {
@@ -10131,6 +10160,7 @@ impl TrajectDb {
             readyz_row_groups_decoded: Arc::new(AtomicU64::new(0)),
             open_dup_scan_rows,
             visible_delete_buffered_rows: Arc::new(AtomicU64::new(0)),
+            unfinished_span_deletes,
             #[cfg(test)]
             visible_delete_old_loop_fallbacks: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -11080,6 +11110,61 @@ impl TrajectDb {
     /// Return `true` when background merges are currently paused.
     pub fn merges_paused(&self) -> bool {
         self.merges_paused.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn has_unfinished_span_deletes(&self) -> bool {
+        self.unfinished_span_deletes
+            .lock()
+            .map(|list| !list.is_empty())
+            .unwrap_or(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unfinished_span_delete_count(&self) -> usize {
+        self.unfinished_span_deletes
+            .lock()
+            .map(|list| list.len())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn clear_unfinished_span_deletes_for_shard(&self, shard_id: u32) {
+        if let Ok(mut list) = self.unfinished_span_deletes.lock() {
+            list.retain(|rec| rec.step.0 != shard_id);
+        }
+    }
+
+    fn find_unfinished_span_delete(
+        &self,
+        step: (u32, u64, u32),
+    ) -> Option<Arc<visible_delete::VisibleDeleteSelection>> {
+        self.unfinished_span_deletes.lock().ok().and_then(|list| {
+            list.iter()
+                .find(|rec| rec.step == step)
+                .map(|rec| Arc::clone(&rec.selection))
+        })
+    }
+
+    fn save_unfinished_span_delete(
+        &self,
+        step: (u32, u64, u32),
+        selection: Arc<visible_delete::VisibleDeleteSelection>,
+        frames: Vec<Vec<u8>>,
+    ) {
+        if let Ok(mut list) = self.unfinished_span_deletes.lock()
+            && !list.iter().any(|rec| rec.step == step)
+        {
+            list.push(UnfinishedSpanDelete {
+                step,
+                selection,
+                frames,
+            });
+        }
+    }
+
+    fn remove_unfinished_span_delete(&self, step: (u32, u64, u32)) {
+        if let Ok(mut list) = self.unfinished_span_deletes.lock() {
+            list.retain(|rec| rec.step != step);
+        }
     }
 
     /// List all currently executing SQL/ATQL queries (`SHOW PROCESSES` / `system.processes`).
@@ -18404,8 +18489,9 @@ impl TrajectDb {
                                 db.span_memtable.restore_flushing_to_active();
                                 db.data_generation.fetch_add(1, Ordering::Release);
                             }
-                            let use_bg_flush = db.span_memtable.active_len() >= 1_024
-                                || db.span_memtable.active_bytes() >= 8 * 1024 * 1024;
+                            let use_bg_flush = !db.has_unfinished_span_deletes()
+                                && (db.span_memtable.active_len() >= 1_024
+                                    || db.span_memtable.active_bytes() >= 8 * 1024 * 1024);
                             let busy = st.in_flight || !db.span_memtable.flushing_is_empty();
                             if busy {
                                 (true, false)
@@ -23726,6 +23812,7 @@ impl TrajectDb {
                 current: vec![DELETE_ROWS_RETENTION],
                 local_actions: Vec::new(),
                 prev_journal_snap: None,
+                wal_written: false,
             };
             for seg in &db.columnar.segments {
                 let sid = seg.zonemap.segment_id;
@@ -25603,64 +25690,87 @@ impl TrajectDb {
                 db.lww_read_dedup_needed.load(Ordering::Acquire)
             };
 
-        let visible_selection = if by_visible {
-            // Resolve visible merged spans BEFORE flushing the memtable so equal-version tie
-            // ordering matches SELECT (flushing sorts rows by start_ns within a segment).
-            let mut hidden_eval_ctx: Option<crate::query::executor::EvalContext> = None;
-            let maybe_selection = visible_delete::select_visible(
-                &self.storage_root,
-                &db,
-                qctx,
-                |sp, under_delete_mark| {
-                    if !rls_policies.is_empty() && !span_matches_rls_policies(sp, rls_policies) {
-                        return Ok(false);
-                    }
-                    match where_clause {
-                        None => Ok(true),
-                        Some(wc) => {
-                            if need_hydrate_for_where {
-                                let _ = hydrate_span_with_handle(sp, &merkle_handle)
-                                    .map_err(map_del_hydration_err)?;
-                            }
-                            if under_delete_mark && in_replicated_level {
-                                let probe = hidden_eval_ctx
-                                    .get_or_insert_with(|| eval_ctx.with_fresh_error_slots());
-                                let res =
-                                    crate::query::executor::eval_where_on_span_with_ctx_checked(
-                                        wc, sp, probe,
-                                    );
-                                probe.clear_fresh_error_slots();
-                                match res {
-                                    Ok(matched) => Ok(matched),
-                                    Err(err) if is_hidden_row_client_error(&err) => Ok(false),
-                                    Err(err) => Err(err),
+        let raft_apply_step = crate::cluster::multi_raft::peek_raft_apply_step();
+        let visible_selection: Option<Arc<visible_delete::VisibleDeleteSelection>> = if by_visible {
+            if let Some(step) = raft_apply_step
+                && let Some(saved) = self.find_unfinished_span_delete(step)
+            {
+                Some(saved)
+            } else {
+                // Resolve visible merged spans BEFORE flushing the memtable so equal-version tie
+                // ordering matches SELECT (flushing sorts rows by start_ns within a segment).
+                let mut hidden_eval_ctx: Option<crate::query::executor::EvalContext> = None;
+                let maybe_selection = visible_delete::select_visible(
+                    &self.storage_root,
+                    &db,
+                    qctx,
+                    |sp, under_delete_mark| {
+                        if !rls_policies.is_empty() && !span_matches_rls_policies(sp, rls_policies) {
+                            return Ok(false);
+                        }
+                        match where_clause {
+                            None => Ok(true),
+                            Some(wc) => {
+                                if need_hydrate_for_where
+                                    && let Err(err) = hydrate_span_with_handle(sp, &merkle_handle)
+                                {
+                                    if under_delete_mark
+                                        && in_replicated_level
+                                        && is_hidden_row_client_error(&err, || {
+                                            self.is_blocked_with_inner(&db)
+                                        })
+                                        && !is_node_local_hydration_error(&err)
+                                    {
+                                        return Ok(false);
+                                    }
+                                    return Err(map_del_hydration_err(err));
                                 }
-                            } else {
-                                crate::query::executor::eval_where_on_span_with_ctx_checked(
-                                    wc, sp, eval_ctx,
-                                )
+                                if under_delete_mark && in_replicated_level {
+                                    let probe = hidden_eval_ctx
+                                        .get_or_insert_with(|| eval_ctx.with_fresh_error_slots());
+                                    let res =
+                                        crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                            wc, sp, probe,
+                                        );
+                                    probe.clear_fresh_error_slots();
+                                    match res {
+                                        Ok(matched) => Ok(matched),
+                                        Err(err)
+                                            if is_hidden_row_client_error(&err, || {
+                                                self.is_blocked_with_inner(&db)
+                                            }) =>
+                                        {
+                                            Ok(false)
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                } else {
+                                    crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                        wc, sp, eval_ctx,
+                                    )
+                                }
                             }
                         }
+                    },
+                )?;
+                if let Some(selection) = maybe_selection {
+                    #[cfg(test)]
+                    self.visible_delete_pass2_runs
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.visible_delete_buffered_rows
+                        .store(selection.buffered_multi_rows, Ordering::Relaxed);
+                    if selection.mem_has_match {
+                        flush_local_data_inner(&mut db, false)?;
                     }
-                },
-            )?;
-            if let Some(selection) = maybe_selection {
-                #[cfg(test)]
-                self.visible_delete_pass2_runs
-                    .fetch_add(1, Ordering::Relaxed);
-                self.visible_delete_buffered_rows
-                    .store(selection.buffered_multi_rows, Ordering::Relaxed);
-                if selection.mem_has_match {
-                    flush_local_data_inner(&mut db, false)?;
+                    Some(Arc::new(selection))
+                } else {
+                    #[cfg(test)]
+                    self.visible_delete_old_loop_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.visible_delete_buffered_rows
+                        .store(0, Ordering::Relaxed);
+                    None
                 }
-                Some(selection)
-            } else {
-                #[cfg(test)]
-                self.visible_delete_old_loop_fallbacks
-                    .fetch_add(1, Ordering::Relaxed);
-                self.visible_delete_buffered_rows
-                    .store(0, Ordering::Relaxed);
-                None
             }
         } else {
             None
@@ -25668,6 +25778,12 @@ impl TrajectDb {
         if visible_selection.is_none() {
             let mut mem_has_match = false;
             for sp in db.snapshot_all_memtable() {
+                if by_visible
+                    && (!sp.trace_id.is_zero() || !sp.span_id.is_zero())
+                    && span_is_deleted(&sp)
+                {
+                    continue;
+                }
                 if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
                     continue;
                 }
@@ -25773,6 +25889,9 @@ impl TrajectDb {
             .as_ref()
             .is_some_and(|sel| sel.has_no_segment_work())
         {
+            if let Some(step) = raft_apply_step {
+                self.remove_unfinished_span_delete(step);
+            }
             (0, 0)
         } else {
             // Resolve predicates (including RLS, subqueries and volatile functions) once.
@@ -25787,6 +25906,7 @@ impl TrajectDb {
                 current: vec![if delete_all { DELETE_ALL } else { DELETE_ROWS }],
                 local_actions: Vec::new(),
                 prev_journal_snap: None,
+                wal_written: false,
             };
             let mh = db.merkle.read_handle();
             let del_kr = db.config.resolved_key_ring();
@@ -25932,6 +26052,16 @@ impl TrajectDb {
                                 }
                             }
                             let mut sp = Span::decode_bin(row)?;
+                            if by_visible
+                                && visible_selection.is_none()
+                                && (!sp.trace_id.is_zero() || !sp.span_id.is_zero())
+                                && span_is_deleted(&sp)
+                            {
+                                if cold {
+                                    kept.push(sp);
+                                }
+                                return Ok(());
+                            }
                             if !rls_policies.is_empty()
                                 && !span_matches_rls_policies(&sp, rls_policies)
                             {
@@ -25998,12 +26128,21 @@ impl TrajectDb {
             let (_, mut total_deleted) = match purge_res {
                 Ok(v) => v,
                 Err(e) => {
-                    // Roll the journal back only while nothing was removed. Once a remote
-                    // manifest CAS retired purged cold rows, their exclusions must stay
-                    // journaled even though the statement failed.
-                    if !remote_committed
+                    if plan.wal_written
+                        && let Some(sel) = visible_selection.as_ref()
+                        && let Some(step) = raft_apply_step
+                    {
+                        self.save_unfinished_span_delete(
+                            step,
+                            Arc::clone(sel),
+                            std::mem::take(&mut plan.frames),
+                        );
+                    } else if !remote_committed
                         && let Some(snap) = plan.prev_journal_snap.take()
                     {
+                        // Roll the journal back only while nothing was removed. Once a remote
+                        // manifest CAS retired purged cold rows, their exclusions must stay
+                        // journaled even though the statement failed.
                         let _ = restore_ivf_exclusions_snapshot(
                             &db.config.data_dir,
                             snap,
@@ -26033,13 +26172,25 @@ impl TrajectDb {
                 Ok(())
             })();
             if let Err(e) = local_res {
-                if total_deleted == 0
+                if plan.wal_written
+                    && let Some(sel) = visible_selection.as_ref()
+                    && let Some(step) = raft_apply_step
+                {
+                    self.save_unfinished_span_delete(
+                        step,
+                        Arc::clone(sel),
+                        std::mem::take(&mut plan.frames),
+                    );
+                } else if total_deleted == 0
                     && let Some(snap) = plan.prev_journal_snap.take()
                 {
                     let _ =
                         restore_ivf_exclusions_snapshot(&db.config.data_dir, snap, del_kr.as_ref());
                 }
                 return Err(e);
+            }
+            if let Some(step) = raft_apply_step {
+                self.remove_unfinished_span_delete(step);
             }
             let visible_deleted = match visible_selection {
                 Some(ref sel) => sel.visible_count + untracked_deleted,
@@ -39265,13 +39416,13 @@ impl TrajectDb {
     pub fn compact_tenant_partitioned(&self, target_rows: usize) -> Result<(usize, usize)> {
         self.ensure_writable()?;
         self.flush()?;
-        if self.merges_paused() {
+        if self.merges_paused() || self.has_unfinished_span_deletes() {
             return Ok((0, 0));
         }
         // Gate before inner; the gate guard must live until the dedup flag decision below (see
         // `lock_for_lww_clear_decision`).
         let (_flush_write_guard, mut db) = self.lock_for_lww_clear_decision()?;
-        if self.merges_paused() {
+        if self.merges_paused() || db.has_unfinished_span_deletes() {
             return Ok((0, 0));
         }
         let pre_tp_seg_ids: HashSet<u64> = db
@@ -39409,7 +39560,7 @@ impl TrajectDb {
         check_shutdown()?;
         self.flush()?;
         check_shutdown()?;
-        if self.merges_paused() || self.is_stateless_s3() {
+        if self.merges_paused() || self.has_unfinished_span_deletes() || self.is_stateless_s3() {
             return Ok(None);
         }
         // Gate before inner; the gate guard must live until the dedup flag decision below (see
@@ -39418,6 +39569,7 @@ impl TrajectDb {
         check_shutdown()?;
         let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         if self.merges_paused()
+            || db.has_unfinished_span_deletes()
             || !lww_dedup
             || db.config.object_store_primary
             || db.columnar.has_pending_cold()
@@ -41156,6 +41308,11 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if db.has_unfinished_span_deletes() {
+            return Err(DbError::Storage(
+                "cannot pin export snapshot while a span delete is unfinished".into(),
+            ));
+        }
         let segs = db.columnar.in_write_order_or_id();
         let mem = db.snapshot_all_memtable();
         let expected_live_rows = segs
@@ -46082,6 +46239,19 @@ fn flush_local_data(
     }
     db.merkle.sync_local_only()?;
     let target_lsn = db.wal.last_lsn();
+    // Re-log unfinished replicated span delete frames behind `target_lsn` so WAL pruning
+    // up to `target_lsn` never drops them before the delete finishes or is cleared.
+    let saved_delete_frames: Vec<Vec<u8>> = db
+        .unfinished_span_deletes
+        .lock()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+        .iter()
+        .flat_map(|rec| rec.frames.iter().cloned())
+        .collect();
+    if !saved_delete_frames.is_empty() {
+        span_delete::relog_span_delete_frames(&mut db.wal, &saved_delete_frames)?;
+        db.wal.sync()?;
+    }
     // Checkpoint LWW tombstones strictly BEFORE committing any segment so `flushed_lsn`
     // never advances ahead of durable tombstones.
     if db.use_durable_lww_tombstones() {
@@ -57520,6 +57690,14 @@ impl TrajectDb {
         Ok(active)
     }
 
+    /// Check whether this server is blocked locally (`read_only`, `forced_read_only`, or a
+    /// locked/missing TDE key ring) using the `DbInner` lock already held by the caller.
+    fn is_blocked_with_inner(&self, db: &DbInner) -> bool {
+        self.read_only
+            || self.forced_read_only.load(Ordering::Acquire)
+            || self.unlocked_keyring_for(db).is_err()
+    }
+
     /// Return `true` when this database instance is blocked from persisting writes by its own
     /// local state: read-only mode, a locked or unavailable master key ring, a store-local key
     /// ring handle missing a required master key, or an unreadable lock on any of those states.
@@ -62992,16 +63170,13 @@ pub(crate) const REPLICATED_HYDRATION_STORAGE_MSG: &str =
 pub(crate) const REPLICATED_SCORE_SCOPE_STORAGE_MSG: &str =
     "cannot validate score write scope: local span storage is incomplete or detached; attach cold object store first";
 
-/// `true` for an error kind that depends on this replica's own storage (a missing or unreadable
-/// chunk, a failed read, a poisoned lock, a stored-data corruption, an object store fault).
-/// Errors that follow from the replicated content alone (an oversized blob, undecodable text,
-/// an invalid hash) are reached alike on every replica and are not node-local.
-/// Returns `true` when an error raised while evaluating a `DELETE ... WHERE` predicate on a
-/// stored row shadowed by an active delete mark inside a replicated Multi-Raft entry is a client
-/// evaluation error rather than a node-local storage, I/O, cancellation, or locked-state fault.
-/// Another replica may have already compacted that shadowed row away, so treating such client
-/// errors as "no match" keeps replicas consistent while preserving halts on node-local faults.
-fn is_hidden_row_client_error(err: &DbError) -> bool {
+/// Returns `true` when an error raised while loading or evaluating a `DELETE ... WHERE` predicate
+/// on a stored row shadowed by an active delete mark inside a replicated Multi-Raft entry is a
+/// client evaluation error rather than a node-local storage, I/O, cancellation, or blocked-state
+/// fault. Another replica may have already compacted that shadowed row away, so treating such
+/// client errors as "no match" keeps replicas consistent while preserving halts on node-local
+/// faults. Refuses blocked-state phrases only when this server itself is blocked (`server_blocked`).
+fn is_hidden_row_client_error(err: &DbError, server_blocked: impl FnOnce() -> bool) -> bool {
     match err {
         DbError::InvalidArgument(_)
         | DbError::QueryParse(_)
@@ -63014,15 +63189,19 @@ fn is_hidden_row_client_error(err: &DbError) -> bool {
         | DbError::NotFound(_)
         | DbError::PermissionDenied(_) => {
             let low = err.to_string().to_ascii_lowercase();
-            !(low.contains("key ring is locked")
-                || low.contains("keyring is locked")
-                || low.contains("master key is locked")
-                || low.contains("read-only"))
+            let blocked_phrase = low.contains("keyring is locked")
+                || low.contains("key ring is locked")
+                || low.contains("read-only replica");
+            !(blocked_phrase && server_blocked())
         }
         _ => false,
     }
 }
 
+/// `true` for an error kind that depends on this replica's own storage (a missing or unreadable
+/// chunk, a failed read, a poisoned lock, a stored-data corruption, an object store fault).
+/// Errors that follow from the replicated content alone (an oversized blob, undecodable text,
+/// an invalid hash) are reached alike on every replica and are not node-local.
 fn is_node_local_hydration_error(err: &DbError) -> bool {
     matches!(
         err,

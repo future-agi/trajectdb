@@ -1201,9 +1201,10 @@ fn flush_unique_tomb_batch(
 /// segments (ordered via `in_write_order_or_id()`, matching `SELECT`) and the memtable, honoring
 /// inline delete markers and active LWW tombstones.
 ///
-/// Returns `Ok(None)` right after Pass 1 when no tracked ID repeats and there are no active LWW
-/// tombstones or LWW attributes in mounted segments or the memtable, signalling the caller to run
-/// the single-pass per-row delete loop instead of decoding every row twice.
+/// Returns `Ok(None)` right after Pass 1 when no tracked ID actually repeats and the store has no
+/// active LWW delete marks, signalling the caller to run the single-pass per-row delete loop
+/// instead of reading segment files twice (only matching repeated spans are decoded again in the
+/// purge loop).
 pub(super) fn select_visible(
     storage_root: &Path,
     db: &DbInner,
@@ -1261,15 +1262,41 @@ pub(super) fn select_visible_with_options(
     )?;
     let repeat_filter = bit_tables.finish_marking();
 
-    // When no tracked ID repeats and the store has no active LWW tombstones or LWW attributes in
-    // segments or the memtable, every live row is its own unique visible span: stop after Pass 1
-    // and let the caller run the single-pass per-row loop without decoding every row twice.
-    if repeat_filter.dup_hits == 0
-        && !db.has_active_lww_tombstones()
-        && !super::store_may_hold_lww_rows(&db.columnar)
-        && !db.memtable_has_lww_attrs()
-    {
-        return Ok(None);
+    // When no tracked ID actually repeats and the store has no active LWW delete marks, every live
+    // non-deleted tracked row is its own unique visible span: stop after Pass 1 and let the caller
+    // run the single-pass per-row loop (skipping inline delete marks) instead of reading segment
+    // files twice (when Pass 2 runs, files are read twice and only matching repeated spans are
+    // decoded again). For `dup_hits` in `1..=262_144`, verify exact IDs so hash collisions do not
+    // defeat the early exit.
+    const EXACT_REPEAT_VERIFY_MAX_HITS: u64 = 262_144;
+    if !db.has_active_lww_tombstones() {
+        let has_real_repeat = if repeat_filter.dup_hits == 0 {
+            false
+        } else if repeat_filter.dup_hits <= EXACT_REPEAT_VERIFY_MAX_HITS {
+            let mut seen_candidates: HashSet<[u8; 24]> =
+                HashSet::with_capacity((repeat_filter.dup_hits as usize).min(65_536));
+            let flow = scan_tracked_ids(
+                &ordered_segs,
+                &mem_snap,
+                || {
+                    check_cancel(qctx)?;
+                    Ok(ControlFlow::Continue(()))
+                },
+                |_| true,
+                |id| {
+                    if repeat_filter.may_repeat(id) && !seen_candidates.insert(*id) {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            flow.is_break()
+        } else {
+            true
+        };
+        if !has_real_repeat {
+            return Ok(None);
+        }
     }
 
     // Pass 2: test unique-ID rows immediately (keeping only their 24-byte ID on a match),
@@ -2176,7 +2203,8 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 4. Unique span with `_version` in memtable (`memtable_has_lww_attrs`), then flushed (`store_may_hold_lww_rows`).
+        // 4. A lone `_version` span (in memtable or flushed, without repeats or recorded delete marks)
+        // now exits early after Pass 1; the old loop handles it and skips any lone inline delete mark.
         let dir2 = temp_dir("pass1_lww_attrs");
         let db2 = TrajectDb::open(test_cfg(&dir2, None))?;
         db2.ingest_spans(vec![parse_span(
@@ -2186,7 +2214,7 @@ mod tests {
             let inner = db2.inner.read().unwrap();
             assert!(inner.memtable_has_lww_attrs());
             let sel = select_visible(&db2.storage_root, &inner, None, |_, _| Ok(false))?;
-            assert!(sel.is_some(), "memtable_has_lww_attrs must proceed to Pass 2");
+            assert!(sel.is_none(), "lone _version row in memtable must exit early after Pass 1");
         }
         db2.flush()?;
         {
@@ -2194,8 +2222,17 @@ mod tests {
             assert!(!inner.memtable_has_lww_attrs());
             assert!(super::super::store_may_hold_lww_rows(&inner.columnar));
             let sel = select_visible(&db2.storage_root, &inner, None, |_, _| Ok(false))?;
-            assert!(sel.is_some(), "store_may_hold_lww_rows must proceed to Pass 2");
+            assert!(sel.is_none(), "lone _version row in segment must exit early after Pass 1");
         }
+        // Delete still matches and removes the lone `_version` span accurately via the old loop.
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DELETE_BY_VISIBLE_SPAN,
+            );
+            let del = db2.query("DELETE FROM spans WHERE status = 'OK'")?;
+            assert_eq!(del.rows[0][1].as_i64(), Some(1));
+        }
+        assert!(db2.query("SELECT name FROM spans")?.rows.is_empty());
         drop(db2);
         let _ = std::fs::remove_dir_all(&dir2);
 
@@ -2224,6 +2261,198 @@ mod tests {
         }
         drop(db3);
         let _ = std::fs::remove_dir_all(&dir3);
+        Ok(())
+    }
+
+
+    #[test]
+    fn select_visible_exact_early_exit_200k_unique_and_real_repeats() -> Result<()> {
+        // 1. Level 3, 200,000 unique IDs across flushed segments + memtable:
+        //    DupBitTables sees hash collisions (`dup_hits > 0`), yet exact verification finds
+        //    zero real repeats so `DELETE FROM spans WHERE status = 'ERROR'` takes the old loop
+        //    (fallbacks == 1, pass 2 runs == 0).
+        let dir = temp_dir("exact_early_exit_200k");
+        let mut cfg = test_cfg(&dir, None);
+        cfg.span_memtable_flush_rows = 10_000_000;
+        cfg.span_memtable_flush_bytes = usize::MAX;
+        let db = TrajectDb::open(cfg)?;
+
+        const TOTAL: u64 = 200_000;
+        const BATCH: u64 = 20_000;
+        let mut expected_errors = 0usize;
+        let mut batch = Vec::with_capacity(BATCH as usize);
+        for i in 0..TOTAL {
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[..8].copy_from_slice(&(i + 1).to_le_bytes());
+            tid_bytes[8..].copy_from_slice(&0xA5A5_5A5A_1234_5678u64.to_le_bytes());
+            let mut sid_bytes = [0u8; 8];
+            sid_bytes.copy_from_slice(&(i + 1).to_le_bytes());
+            let is_err = (i % 10_000) == 0;
+            if is_err {
+                expected_errors += 1;
+            }
+            let mut sp = Span {
+                trace_id: TraceId(tid_bytes),
+                span_id: SpanId(sid_bytes),
+                name: format!("u{i}"),
+                start_ns: 1_760_000_000_000_000_000 + i,
+                ..Span::default()
+            };
+            sp.status = if is_err {
+                crate::model::span::SpanStatus::Error
+            } else {
+                crate::model::span::SpanStatus::Ok
+            };
+            batch.push(sp);
+            if batch.len() == BATCH as usize {
+                db.ingest_spans(std::mem::take(&mut batch))?;
+                // Flush the first 180,000 rows in segments and keep the last 20,000 in memtable.
+                if i + 1 < TOTAL {
+                    db.flush()?;
+                }
+            }
+        }
+        assert!(batch.is_empty());
+
+        // Confirm `DupBitTables` actually hits hash collisions on these 200k unique IDs.
+        {
+            let inner = db.inner.read().unwrap();
+            let mem_snap = inner.snapshot_all_memtable();
+            let ordered_segs = inner.columnar.in_write_order_or_id();
+            let total_rows = ordered_segs
+                .iter()
+                .fold(mem_snap.len() as u64, |acc, s| acc.saturating_add(s.live_row_count()));
+            assert_eq!(total_rows, TOTAL);
+            let mut bt = DupBitTables::new(total_rows);
+            let _ = scan_tracked_ids(
+                &ordered_segs,
+                &mem_snap,
+                || Ok(ControlFlow::Continue(())),
+                |_| true,
+                |id| {
+                    bt.mark(id);
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            let rf = bt.finish_marking();
+            assert!(
+                rf.dup_hits > 0 && rf.dup_hits <= 262_144,
+                "expected hash collisions in 1..=262_144 on 200k unique IDs, got dup_hits={}",
+                rf.dup_hits
+            );
+        }
+
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DELETE_BY_VISIBLE_SPAN,
+            );
+            let del = db.query("DELETE FROM spans WHERE status = 'ERROR'")?;
+            assert_eq!(del.rows[0][1].as_i64(), Some(expected_errors as i64));
+        }
+        assert_eq!(
+            db.visible_delete_old_loop_fallbacks(),
+            1,
+            "200,000 unique IDs must take old-loop fallback even when DupBitTables has hash collisions"
+        );
+        assert_eq!(
+            db.visible_delete_pass2_runs(),
+            0,
+            "200,000 unique IDs must not run Pass 2"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. One real repeat in (a) two files, (b) file + memory, or (c) memory -> Pass 2 runs.
+        for placement in ["two_files", "file_plus_mem", "mem_only"] {
+            let d = temp_dir(&format!("real_repeat_{placement}"));
+            let db_r = TrajectDb::open(test_cfg(&d, None))?;
+            let p1 = parse_span(
+                r#"{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","span_id":"bbbbbbbbbbbbbbbb","name":"chat","status":"UNSET","start_ns":1760000000000000000}"#,
+            );
+            let p2 = parse_span(
+                r#"{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","span_id":"bbbbbbbbbbbbbbbb","output":"4","status":"OK","start_ns":1760000000000000000}"#,
+            );
+            let uniq = parse_span(
+                r#"{"trace_id":"cccccccccccccccccccccccccccccccc","span_id":"dddddddddddddddd","name":"other","status":"ERROR","start_ns":1760000000000000001}"#,
+            );
+            match placement {
+                "two_files" => {
+                    db_r.ingest_spans(vec![p1, uniq])?;
+                    db_r.flush()?;
+                    db_r.ingest_spans(vec![p2])?;
+                    db_r.flush()?;
+                }
+                "file_plus_mem" => {
+                    db_r.ingest_spans(vec![p1, uniq])?;
+                    db_r.flush()?;
+                    db_r.ingest_spans(vec![p2])?;
+                }
+                "mem_only" => {
+                    db_r.ingest_spans(vec![p1, uniq, p2])?;
+                }
+                _ => unreachable!(),
+            }
+            {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(
+                    crate::cluster::apply_level::LEVEL_DELETE_BY_VISIBLE_SPAN,
+                );
+                let del = db_r.query("DELETE FROM spans WHERE name = 'chat'")?;
+                assert_eq!(del.rows[0][1].as_i64(), Some(1), "{placement}");
+            }
+            assert_eq!(
+                db_r.visible_delete_pass2_runs(),
+                1,
+                "{placement}: real repeat must run Pass 2"
+            );
+            assert_eq!(
+                db_r.visible_delete_old_loop_fallbacks(),
+                0,
+                "{placement}: real repeat must not fall back to old loop"
+            );
+            let rows = db_r.query("SELECT name FROM spans")?.rows;
+            assert_eq!(rows.len(), 1, "{placement}");
+            assert_eq!(rows[0][0].as_str(), Some("other"), "{placement}");
+            drop(db_r);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        // 3. Lone inline delete mark (non-zero ID, `is_deleted: true`) exits early AND is skipped
+        //    by the old loop when `by_visible` is set without a selection (both memtable & segment).
+        for flush_first in [false, true] {
+            let d = temp_dir(&format!("lone_inline_del_{flush_first}"));
+            let db_d = TrajectDb::open(test_cfg(&d, None))?;
+            // Simulate a legacy inline delete-mark row stored without an active durable tombstone.
+            {
+                let inner = db_d.inner.write().unwrap();
+                inner.durable_lww_tombstones.store(false, Ordering::Release);
+            }
+            db_d.ingest_spans(vec![parse_span(
+                r#"{"trace_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","span_id":"ffffffffffffffff","name":"ghost","status":"OK","start_ns":1760000000000000000,"_version":2,"is_deleted":true}"#,
+            )])?;
+            if flush_first {
+                db_d.flush()?;
+            }
+            assert!(
+                !db_d.inner.read().unwrap().has_active_lww_tombstones(),
+                "flush={flush_first}: expected no active durable tombstones"
+            );
+            {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(
+                    crate::cluster::apply_level::LEVEL_DELETE_BY_VISIBLE_SPAN,
+                );
+                let del = db_d.query("DELETE FROM spans WHERE status = 'OK'")?;
+                assert_eq!(
+                    del.rows[0][1].as_i64(),
+                    Some(0),
+                    "flush={flush_first}: old loop under by_visible must skip lone inline delete mark"
+                );
+            }
+            assert_eq!(db_d.visible_delete_old_loop_fallbacks(), 1);
+            assert_eq!(db_d.visible_delete_pass2_runs(), 0);
+            drop(db_d);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
         Ok(())
     }
 

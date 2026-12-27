@@ -12620,6 +12620,12 @@ impl ColumnarStore {
         next_seg_id: u64,
         flushed_lsn: u64,
     ) -> Result<()> {
+        #[cfg(test)]
+        if take_manifest_write_fail_once() {
+            return Err(DbError::Io(std::io::Error::other(
+                "injected test failure on MANIFEST write",
+            )));
+        }
         let mut content = String::new();
         content.push_str(&format!("flushed_lsn={flushed_lsn}\n"));
         content.push_str(&format!("next_seg={next_seg_id}\n"));
@@ -12659,6 +12665,68 @@ impl ColumnarStore {
         // best-effort parent directory sync must NEVER cause callers to unlink published segments!
         let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+struct FailManifestWriteOnce {
+    fail_on_nth: usize,
+    seen: usize,
+    fired: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_MANIFEST_WRITE_ONCE: std::cell::RefCell<Option<FailManifestWriteOnce>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn take_manifest_write_fail_once() -> bool {
+    FAIL_MANIFEST_WRITE_ONCE.with(|cell| {
+        if let Some(ref mut state) = *cell.borrow_mut() {
+            state.seen = state.seen.saturating_add(1);
+            if !state.fired && state.seen == state.fail_on_nth {
+                state.fired = true;
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Thread-local test switch that fails the `nth` (1-based) `ColumnarStore::write_manifest_refs`
+/// call once, even inside replicated Multi-Raft entries (where `fault_hooks` never fire).
+#[cfg(test)]
+pub(crate) struct ScopedFailManifestWriteOnce {
+    prev: Option<FailManifestWriteOnce>,
+}
+
+#[cfg(test)]
+impl ScopedFailManifestWriteOnce {
+    pub(crate) fn arm(nth: usize) -> Self {
+        assert!(nth >= 1, "nth must be 1-based");
+        let prev = FAIL_MANIFEST_WRITE_ONCE.with(|cell| {
+            cell.borrow_mut().replace(FailManifestWriteOnce {
+                fail_on_nth: nth,
+                seen: 0,
+                fired: false,
+            })
+        });
+        Self { prev }
+    }
+
+    pub(crate) fn fired(&self) -> bool {
+        FAIL_MANIFEST_WRITE_ONCE.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.fired))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedFailManifestWriteOnce {
+    fn drop(&mut self) {
+        FAIL_MANIFEST_WRITE_ONCE.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
     }
 }
 

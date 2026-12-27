@@ -37,6 +37,26 @@ pub(super) struct SpanDeletePlan<'a> {
     pub(super) current: Vec<u8>,
     pub(super) local_actions: Vec<(u64, Vec<u32>, bool)>,
     pub(super) prev_journal_snap: Option<IvfExclusionSnapshot>,
+    pub(super) wal_written: bool,
+}
+
+/// Append previously persisted `SpanDelete` WAL frames again (used by `flush_local_data`
+/// to re-log unfinished replicated span delete frames behind `target_lsn`).
+pub(super) fn relog_span_delete_frames(
+    wal: &mut WriteAheadLog,
+    frames: &[Vec<u8>],
+) -> Result<()> {
+    if frames.is_empty() {
+        return Ok(());
+    }
+    if frames.len() == 1 {
+        wal.append(WalRecordType::SpanDelete, &frames[0])?;
+    } else {
+        for batch in frames.chunks(DELETE_BATCH_FRAMES) {
+            wal.append_batch(WalRecordType::SpanDelete, batch)?;
+        }
+    }
+    Ok(())
 }
 
 impl SpanDeletePlan<'_> {
@@ -148,15 +168,17 @@ impl SpanDeletePlan<'_> {
             return Ok(());
         }
         if self.frames.is_empty() {
-            wal.append(WalRecordType::SpanDelete, &self.current)?;
+            self.frames.push(std::mem::take(&mut self.current));
+            wal.append(WalRecordType::SpanDelete, &self.frames[0])?;
+            self.wal_written = true;
         } else {
             self.frames.push(std::mem::take(&mut self.current));
             // append_batch builds a contiguous buffer and rotates only between
             // calls. Never concatenate the entire statement into one WAL segment.
             for batch in self.frames.chunks(DELETE_BATCH_FRAMES) {
                 wal.append_batch(WalRecordType::SpanDelete, batch)?;
+                self.wal_written = true;
             }
-            self.frames.clear();
         }
         if config.wal_sync_mode != SyncMode::Always {
             wal.sync()?;
@@ -471,6 +493,7 @@ mod tests {
             current: vec![DELETE_ROWS],
             local_actions: Vec::new(),
             prev_journal_snap: None,
+            wal_written: false,
         };
         let target_id = make_id(42);
         let mut expected_hashes = HashSet::with_capacity(8_200);
@@ -513,6 +536,7 @@ mod tests {
                 current: vec![DELETE_ROWS],
                 local_actions: Vec::new(),
                 prev_journal_snap: None,
+                wal_written: false,
             };
             let mut expected = HashMap::<[u8; DELETE_ROW_BYTES], usize>::new();
             for part in 0u64..2 {
@@ -566,6 +590,7 @@ mod tests {
                 current: vec![DELETE_ROWS],
                 local_actions: Vec::new(),
                 prev_journal_snap: None,
+                wal_written: false,
             };
             let mut expected = HashMap::<[u8; DELETE_ROW_BYTES], usize>::new();
             for part in 0u64..3 {
@@ -618,6 +643,7 @@ mod tests {
                 current: vec![DELETE_ROWS],
                 local_actions: Vec::new(),
                 prev_journal_snap: None,
+                wal_written: false,
             };
             let id = make_id(1);
             for copy in 0u64..(2 * DELETE_FRAME_ROWS as u64) {
@@ -639,6 +665,7 @@ mod tests {
                 current: vec![DELETE_ROWS],
                 local_actions: Vec::new(),
                 prev_journal_snap: None,
+                wal_written: false,
             };
             for copy in 0u64..(DELETE_FRAME_ROWS as u64) {
                 plan.add_row(make_id(10), &make_row(10, copy));
@@ -667,6 +694,7 @@ mod tests {
                 current: vec![DELETE_ROWS],
                 local_actions: Vec::new(),
                 prev_journal_snap: None,
+                wal_written: false,
             };
             for copy in 0u64..100 {
                 plan.add_row(make_id(3), &make_row(3, copy));
@@ -703,6 +731,7 @@ mod tests {
                 current: vec![DELETE_ROWS],
                 local_actions: Vec::new(),
                 prev_journal_snap: None,
+                wal_written: false,
             };
             for i in 0..count {
                 // Reverse order so we can verify no-op does not reorder single-frame plans.

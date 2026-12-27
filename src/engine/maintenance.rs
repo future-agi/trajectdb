@@ -50,7 +50,7 @@ impl TrajectDb {
             }
             let (plan, generation) = {
                 let (_gate, mut db) = self.lock_for_lww_clear_decision()?;
-                if self.merges_paused() {
+                if self.merges_paused() || db.has_unfinished_span_deletes() {
                     return Ok(0);
                 }
                 let pins = self.branches.pinned_segment_refcounts();
@@ -100,7 +100,7 @@ impl TrajectDb {
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let (_gate, mut db) = self.lock_for_lww_clear_decision()?;
-            if self.merges_paused() {
+            if self.merges_paused() || db.has_unfinished_span_deletes() {
                 return Ok(0);
             }
             let pins = self.branches.pinned_segment_refcounts();
