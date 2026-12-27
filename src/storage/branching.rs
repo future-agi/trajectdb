@@ -22,8 +22,11 @@
 //!   modify-delete conflicts before mutating any state, and resolves them atomically under
 //!   `FailOnConflict`, `SourceWins`, or `TargetWins`.
 //! - **GC-Safe Segment Pin Refcounting:** `pinned_segment_refcounts` and `is_segment_pinned`
-//!   prevent the compactor/retention GC from deleting any immutable `.tseg`/`.ctseg` segment
-//!   until the very last referencing branch is dropped.
+//!   prevent local compaction, tape archival, and non-manifest retention GC from deleting any
+//!   immutable `.tseg`/`.ctseg` segment until the last referencing branch is dropped; for segments
+//!   listed on a shared object-store manifest, `APPLY RETENTION` (outside replicated apply and at
+//!   apply level 3+, not in a single-server migration) replaces or retires a pinned segment only
+//!   when every due living row and every locally hidden row is also due with hidden rows included.
 //! - **Crash-Safe Atomic KMS-Encrypted Persistence:** saves to `<data_dir>/branches/catalog.json`
 //!   using atomic temp-file + `sync_all` + rename + directory `sync_all`, encrypted under
 //!   KMS `TAE3`/AEAD with AAD `b"trajectdb:branch_catalog:v1"` whenever a `KeyRing` with a
@@ -4404,9 +4407,12 @@ impl BranchCatalog {
     ///
     /// Local compaction, non-manifest retention, and tape archival MUST NOT delete local segment
     /// `seg_id` while `is_segment_pinned(seg_id)` is `true`. For segments listed on a shared
-    /// object-store manifest, `APPLY RETENTION` (outside replicated apply and at apply level 3+)
-    /// replaces or retires the segment through the shared manifest even when pinned, because
-    /// branches read `main`'s live rows rather than pinned manifest objects.
+    /// object-store manifest, `APPLY RETENTION` (outside replicated apply and at apply level 3+,
+    /// not in a single-server migration, which does not expire rows of pinned files) replaces or
+    /// retires a pinned segment through the shared manifest only when every due living row and
+    /// every locally hidden row is also due with hidden rows included (otherwise local `.tdv`
+    /// marks are written and the bucket object stays), because branches read `main`'s live rows
+    /// rather than pinned manifest objects.
     #[inline]
     pub fn is_segment_pinned(&self, seg_id: u64) -> bool {
         self.inner

@@ -5075,8 +5075,9 @@ fn apply_retention_osp_crash_before_remote_manifest_after_old_run_waits_for_next
 
     run_apply_retention_osp_crash_child(&dir, &store_dir, point);
 
-    // Phase 0 writes no SpanDelete WAL record, so crashing before the remote manifest commit
-    // leaves the reader at 5 and 5 until the next APPLY RETENTION run.
+    // Phase 3 cleanup of a previously marked segment writes no SpanDelete WAL record, so crashing
+    // before the remote manifest commit leaves the reader at 5 and 5 until the next APPLY RETENTION
+    // run (the exchange happens in phase 3 now).
     let mut rcfg1 = osp_retention_crash_config(&reader_dir_before, &store_dir);
     rcfg1.read_only = true;
     rcfg1.object_store_primary = false;
@@ -5452,6 +5453,7 @@ fn apply_retention_tier_record_expired_next_to_mixed_and_pinned_across_runs() {
             fs::remove_dir_all(dir).unwrap();
         }
     }
+}
 
 #[test]
 fn duplicate_segment_id_delete_user_table_across_apply_levels() {
@@ -5719,4 +5721,175 @@ fn duplicate_segment_id_delete_user_table_across_apply_levels() {
     }
     drop(solo_db);
     fs::remove_dir_all(solo_dir).unwrap();
+}
+
+const APPLY_RETENTION_CASE11_LOG_DIR_ENV: &str = "TRAJECTDB_TEST_APPLY_RETENTION_CASE11_LOG_DIR";
+const APPLY_RETENTION_CASE11_LOG_STORE_ENV: &str =
+    "TRAJECTDB_TEST_APPLY_RETENTION_CASE11_LOG_STORE";
+
+#[test]
+fn apply_retention_case11_not_due_log_child() {
+    let Ok(dir_str) = std::env::var(APPLY_RETENTION_CASE11_LOG_DIR_ENV) else {
+        return;
+    };
+    let store_str = std::env::var(APPLY_RETENTION_CASE11_LOG_STORE_ENV).unwrap();
+    let dir = std::path::PathBuf::from(dir_str);
+    let store_dir = std::path::PathBuf::from(store_str);
+    let now = crate::model::ids::now_unix_nanos();
+    let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+    db.apply_retention(None, None, Some(now)).unwrap();
+}
+
+#[test]
+fn apply_retention_case11_wrong_mark_emits_single_not_due_log_line() {
+    use crate::storage::columnar_seg::ColumnarSegment;
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::deletion_vec::{DeletionVector, tdv_path_for_segment};
+    use crate::storage::object_store::{LocalFsObjectStore, ObjectStore};
+    use crate::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-c11-log-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-c11-log-store-{nonce}"));
+    let reader_dir = std::env::temp_dir().join(format!("ret-c11-log-reader-{nonce}"));
+    let inspect_dir = std::env::temp_dir().join(format!("ret-c11-log-inspect-{nonce}"));
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    let trace1 = TraceId::parse_flexible(&format!("{:032x}", 1u64)).unwrap();
+    let entry = {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+        let make_sp = |n: u64, user: &str| Span {
+            trace_id: TraceId::parse_flexible(&format!("{n:032x}")).unwrap(),
+            span_id: SpanId::parse_flexible(&format!("{n:016x}")).unwrap(),
+            name: format!("c11-span-{n}"),
+            user_id: user.to_string(),
+            start_ns: old_ns + n * 1_000,
+            end_ns: old_ns + n * 1_000 + 500,
+            ..Default::default()
+        };
+        db.ingest_spans(vec![
+            make_sp(1, "keep"),
+            make_sp(2, ""),
+            make_sp(3, ""),
+            make_sp(4, ""),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "p_1d_keep".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![RetentionRule {
+                rule_id: "keep_user".into(),
+                match_field: "user_id".into(),
+                match_value: Some("keep".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+        db.query("CREATE BRANCH b").unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+        let catalog = ManifestCatalog::new(Arc::clone(&store), "retention-osp-crash");
+        catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+    };
+
+    fs::create_dir_all(&inspect_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let inspect_path = inspect_dir.join("inspect.tseg");
+    fs::write(&inspect_path, store.get(&entry.object_key).unwrap()).unwrap();
+    let seg = ColumnarSegment::open(&inspect_path).unwrap();
+    let row_idx = seg
+        .read_all_spans()
+        .unwrap()
+        .iter()
+        .position(|sp| sp.trace_id == trace1)
+        .unwrap() as u32;
+    let tdv_path = tdv_path_for_segment(&dir.join("segments").join(&entry.filename));
+    DeletionVector::from_rows(entry.segment_id, &[row_idx])
+        .save_atomic(&tdv_path)
+        .unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("engine::maintenance::tests::apply_retention_case11_not_due_log_child")
+        .arg("--nocapture")
+        .env(APPLY_RETENTION_CASE11_LOG_DIR_ENV, &dir)
+        .env(APPLY_RETENTION_CASE11_LOG_STORE_ENV, &store_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "case11 log child failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let matched_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("hidden on this server only, not due"))
+        .collect();
+    assert_eq!(
+        matched_lines.len(),
+        1,
+        "expected exactly one not-due log line, got: {stderr}"
+    );
+    assert!(
+        matched_lines[0].contains(&entry.object_key) && matched_lines[0].contains("1 hidden"),
+        "not-due log line must name file '{}' and hidden row count 1, got: {}",
+        entry.object_key,
+        matched_lines[0]
+    );
+
+    assert!(
+        store.exists(&entry.object_key).unwrap(),
+        "case11 log test: bucket object must remain"
+    );
+    let reopened = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+    assert_eq!(
+        reopened
+            .query("SELECT count() FROM spans")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        0
+    );
+    let mut rcfg = osp_retention_crash_config(&reader_dir, &store_dir);
+    rcfg.read_only = true;
+    rcfg.object_store_primary = false;
+    let reader = TrajectDb::open(rcfg).unwrap();
+    assert_eq!(
+        reader
+            .query("SELECT count() FROM spans")
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap(),
+        4
+    );
+
+    drop(reader);
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&reader_dir);
+    let _ = fs::remove_dir_all(&inspect_dir);
 }
