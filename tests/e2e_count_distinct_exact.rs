@@ -773,3 +773,168 @@ fn test_added_column_default_case_8_values_across_two_shards() {
         srv.stop();
     }
 }
+
+#[test]
+fn test_select_added_column_org_and_parent_two_shards() {
+    let dir = TempDir::new("added_org_parent_2shards");
+    let mut ring = ConsistentHashRing::new(64);
+    let mut dbs = Vec::new();
+    let mut srvs = Vec::new();
+
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
+        cfg.node_id = format!("tdb-orgpar-shard-{sid}");
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        db.query("ALTER TABLE spans ADD COLUMN organization_id String DEFAULT 'org_def'")
+            .unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN parent_id String")
+            .unwrap();
+
+        let tid = TraceId::new_random();
+        let base_id = u64::from(sid) * 100 + 1;
+        let s_none = llm_span(tid, base_id, "none", format!("s{sid}_0"));
+        let mut s_set = llm_span(tid, base_id + 1, "set", format!("s{sid}_1"));
+        s_set
+            .attributes
+            .insert("organization_id".into(), JsonValue::String("org_set".into()));
+        s_set
+            .attributes
+            .insert("parent_id".into(), JsonValue::String(format!("par_{sid}")));
+        db.ingest_spans(vec![s_none, s_set]).unwrap();
+
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).unwrap();
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        srvs.push(srv);
+    }
+
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let addr = coord.addr.to_string();
+
+    for flushed in [false, true] {
+        if flushed {
+            for db in &dbs {
+                db.flush().unwrap();
+            }
+        }
+        let coord_cnt = |sql: &str| {
+            coord_column(&addr, sql, 0, "c")
+                .first()
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(-1)
+        };
+        assert_eq!(
+            coord_cnt("SELECT count() AS c FROM spans WHERE organization_id = 'org_def'"),
+            2,
+            "2-shard organization_id = org_def flushed={flushed}"
+        );
+        assert_eq!(
+            coord_cnt("SELECT count() AS c FROM spans WHERE organization_id IS NULL"),
+            0,
+            "2-shard organization_id IS NULL flushed={flushed}"
+        );
+        assert_eq!(
+            coord_cnt("SELECT count() AS c FROM spans WHERE parent_id IS NULL"),
+            2,
+            "2-shard parent_id IS NULL (no default) flushed={flushed}"
+        );
+        assert_eq!(
+            coord_cnt("SELECT count() AS c FROM spans WHERE parent_id IS NOT NULL"),
+            2,
+            "2-shard parent_id IS NOT NULL (no default) flushed={flushed}"
+        );
+
+        let org_keys = coord_column(
+            &addr,
+            "SELECT organization_id, count() AS c FROM spans GROUP BY organization_id ORDER BY organization_id ASC",
+            0,
+            "organization_id",
+        );
+        let org_cnts: Vec<Option<i64>> = coord_column(
+            &addr,
+            "SELECT organization_id, count() AS c FROM spans GROUP BY organization_id ORDER BY organization_id ASC",
+            1,
+            "c",
+        )
+        .iter()
+        .map(JsonValue::as_i64)
+        .collect();
+        assert_eq!(
+            org_keys,
+            vec![
+                JsonValue::String("org_def".into()),
+                JsonValue::String("org_set".into()),
+            ],
+            "2-shard GROUP BY organization_id keys flushed={flushed}"
+        );
+        assert_eq!(org_cnts, vec![Some(2), Some(2)]);
+
+        let cd_org: Vec<Option<i64>> = coord_column(
+            &addr,
+            "SELECT count(DISTINCT organization_id) AS d FROM spans",
+            0,
+            "d",
+        )
+        .iter()
+        .map(JsonValue::as_i64)
+        .collect();
+        assert_eq!(cd_org, vec![Some(2)]);
+
+        let cd_par: Vec<Option<i64>> = coord_column(
+            &addr,
+            "SELECT count(DISTINCT parent_id) AS d FROM spans",
+            0,
+            "d",
+        )
+        .iter()
+        .map(JsonValue::as_i64)
+        .collect();
+        assert_eq!(cd_par, vec![Some(2)]);
+
+        let dist_org = coord_column(
+            &addr,
+            "SELECT DISTINCT organization_id FROM spans ORDER BY organization_id ASC",
+            0,
+            "organization_id",
+        );
+        assert_eq!(
+            dist_org,
+            vec![
+                JsonValue::String("org_def".into()),
+                JsonValue::String("org_set".into()),
+            ]
+        );
+
+        let lim_org = coord_column(
+            &addr,
+            "SELECT organization_id FROM spans ORDER BY organization_id ASC LIMIT 1 BY organization_id",
+            0,
+            "organization_id",
+        );
+        assert_eq!(
+            lim_org,
+            vec![
+                JsonValue::String("org_def".into()),
+                JsonValue::String("org_set".into()),
+            ]
+        );
+
+        let raw_orgs = coord_column(
+            &addr,
+            "SELECT attributes.organization_id AS raw_org, count() AS c FROM spans GROUP BY attributes.organization_id",
+            0,
+            "raw_org",
+        );
+        assert!(
+            raw_orgs.iter().any(|v| matches!(v, JsonValue::Null)),
+            "2-shard GROUP BY attributes.organization_id keeps NULL flushed={flushed}: {raw_orgs:?}"
+        );
+    }
+
+    coord.stop();
+    for srv in srvs {
+        srv.stop();
+    }
+}

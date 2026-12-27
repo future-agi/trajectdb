@@ -204,6 +204,31 @@ impl DecodedAttrColumn {
         Self::from_map(map)
     }
 
+    fn coerce_string_dict_no_default(
+        dict: &[String],
+        col_type: &crate::storage::custom_tables::CustomColType,
+    ) -> Option<(Vec<String>, Vec<u32>)> {
+        let mut new_dict: Vec<String> = Vec::with_capacity(dict.len());
+        let mut remap: Vec<u32> = Vec::with_capacity(dict.len());
+        let mut index: HashMap<String, u32> = HashMap::with_capacity(dict.len());
+        for entry in dict {
+            let JsonValue::String(coerced) = col_type.coerce_value(&JsonValue::String(entry.clone()))
+            else {
+                return None;
+            };
+            let id = if let Some(&existing) = index.get(&coerced) {
+                existing
+            } else {
+                let next = new_dict.len() as u32;
+                index.insert(coerced.clone(), next);
+                new_dict.push(coerced);
+                next
+            };
+            remap.push(id);
+        }
+        Some((new_dict, remap))
+    }
+
     fn coerce_string_dict_with_default(
         dict: &[String],
         col_type: &crate::storage::custom_tables::CustomColType,
@@ -252,6 +277,215 @@ impl DecodedAttrColumn {
     ) -> Self {
         if row_count == 0 {
             return Self::empty();
+        }
+        if matches!(default, JsonValue::Null) {
+            let limit = row_count as u32;
+            return match &self.repr {
+                DecodedAttrColRepr::Empty => Self::empty(),
+                DecodedAttrColRepr::DictStr {
+                    row_ids,
+                    dict,
+                    val_ids,
+                } => {
+                    if let Some((new_dict, remap)) =
+                        Self::coerce_string_dict_no_default(dict, col_type)
+                    {
+                        let mut out_row_ids = Vec::with_capacity(row_ids.len());
+                        let mut out_val_ids = Vec::with_capacity(val_ids.len());
+                        for (&rid, &vid) in row_ids.iter().zip(val_ids.iter()) {
+                            if rid < limit
+                                && let Some(&mapped) = remap.get(vid as usize)
+                            {
+                                out_row_ids.push(rid);
+                                out_val_ids.push(mapped);
+                            }
+                        }
+                        if out_row_ids.is_empty() {
+                            return Self::empty();
+                        }
+                        return Self {
+                            repr: DecodedAttrColRepr::DictStr {
+                                row_ids: out_row_ids,
+                                dict: new_dict,
+                                val_ids: out_val_ids,
+                            },
+                        };
+                    }
+                    let coerced_dict: Vec<JsonValue> = dict
+                        .iter()
+                        .map(|s| col_type.coerce_value(&JsonValue::String(s.clone())))
+                        .collect();
+                    let mut out_rids = Vec::with_capacity(row_ids.len());
+                    let mut out_vals = Vec::with_capacity(row_ids.len());
+                    for (&rid, &vid) in row_ids.iter().zip(val_ids.iter()) {
+                        if rid < limit
+                            && let Some(cv) = coerced_dict.get(vid as usize)
+                            && !matches!(cv, JsonValue::Null)
+                        {
+                            out_rids.push(rid);
+                            out_vals.push(cv.clone());
+                        }
+                    }
+                    Self::from_dense_values(out_rids, out_vals)
+                }
+                DecodedAttrColRepr::DictStrRle {
+                    row_ids,
+                    dict,
+                    run_ids,
+                    run_ends,
+                } => {
+                    if let Some((new_dict, remap)) =
+                        Self::coerce_string_dict_no_default(dict, col_type)
+                    {
+                        let mut out_row_ids = Vec::with_capacity(row_ids.len());
+                        let mut out_run_ids = Vec::with_capacity(run_ids.len());
+                        let mut out_run_ends = Vec::with_capacity(run_ends.len());
+                        let mut pos_start = 0usize;
+                        for (&run_id, &pos_end_u32) in run_ids.iter().zip(run_ends.iter()) {
+                            let pos_end = (pos_end_u32 as usize).min(row_ids.len());
+                            if let Some(&mapped) = remap.get(run_id as usize) {
+                                let before = out_row_ids.len();
+                                for &rid in &row_ids[pos_start..pos_end] {
+                                    if rid >= limit {
+                                        break;
+                                    }
+                                    out_row_ids.push(rid);
+                                }
+                                let after = out_row_ids.len();
+                                if after > before {
+                                    if out_run_ids.last() == Some(&mapped) {
+                                        if let Some(last_end) = out_run_ends.last_mut() {
+                                            *last_end = after as u32;
+                                        }
+                                    } else {
+                                        out_run_ids.push(mapped);
+                                        out_run_ends.push(after as u32);
+                                    }
+                                }
+                            }
+                            pos_start = pos_end;
+                        }
+                        if out_row_ids.is_empty() {
+                            return Self::empty();
+                        }
+                        return Self {
+                            repr: DecodedAttrColRepr::DictStrRle {
+                                row_ids: out_row_ids,
+                                dict: new_dict,
+                                run_ids: out_run_ids,
+                                run_ends: out_run_ends,
+                            },
+                        };
+                    }
+                    let coerced_dict: Vec<JsonValue> = dict
+                        .iter()
+                        .map(|s| col_type.coerce_value(&JsonValue::String(s.clone())))
+                        .collect();
+                    let mut out_rids = Vec::with_capacity(row_ids.len());
+                    let mut out_vals = Vec::with_capacity(row_ids.len());
+                    let mut pos_start = 0usize;
+                    for (&run_id, &pos_end_u32) in run_ids.iter().zip(run_ends.iter()) {
+                        let pos_end = (pos_end_u32 as usize).min(row_ids.len());
+                        if let Some(cv) = coerced_dict.get(run_id as usize)
+                            && !matches!(cv, JsonValue::Null)
+                        {
+                            for &rid in &row_ids[pos_start..pos_end] {
+                                if rid < limit {
+                                    out_rids.push(rid);
+                                    out_vals.push(cv.clone());
+                                }
+                            }
+                        }
+                        pos_start = pos_end;
+                    }
+                    Self::from_dense_values(out_rids, out_vals)
+                }
+                DecodedAttrColRepr::FsstStr { row_ids, col } => {
+                    let mut out_rids = Vec::with_capacity(row_ids.len());
+                    let mut out_vals = Vec::with_capacity(row_ids.len());
+                    for (pos, &rid) in row_ids.iter().enumerate() {
+                        if rid < limit {
+                            let cv = col_type.coerce_value(&JsonValue::String(col.get_owned(pos)));
+                            if !matches!(cv, JsonValue::Null) {
+                                out_rids.push(rid);
+                                out_vals.push(cv);
+                            }
+                        }
+                    }
+                    Self::from_dense_values(out_rids, out_vals)
+                }
+                DecodedAttrColRepr::DirectStr { row_ids, vals } => {
+                    let mut out_rids = Vec::with_capacity(row_ids.len());
+                    let mut out_vals = Vec::with_capacity(row_ids.len());
+                    for (&rid, s) in row_ids.iter().zip(vals.iter()) {
+                        if rid < limit {
+                            let cv = col_type.coerce_value(&JsonValue::String(s.clone()));
+                            if !matches!(cv, JsonValue::Null) {
+                                out_rids.push(rid);
+                                out_vals.push(cv);
+                            }
+                        }
+                    }
+                    Self::from_dense_values(out_rids, out_vals)
+                }
+                DecodedAttrColRepr::Ints { row_ids, vals } => {
+                    let mut out_rids = Vec::with_capacity(row_ids.len());
+                    let mut out_vals = Vec::with_capacity(row_ids.len());
+                    for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                        if rid < limit {
+                            let cv = col_type.coerce_value(&JsonValue::Int(v));
+                            if !matches!(cv, JsonValue::Null) {
+                                out_rids.push(rid);
+                                out_vals.push(cv);
+                            }
+                        }
+                    }
+                    Self::from_dense_values(out_rids, out_vals)
+                }
+                DecodedAttrColRepr::Floats { row_ids, vals } => {
+                    let mut out_rids = Vec::with_capacity(row_ids.len());
+                    let mut out_vals = Vec::with_capacity(row_ids.len());
+                    for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                        if rid < limit {
+                            let cv = col_type.coerce_value(&JsonValue::Float(v));
+                            if !matches!(cv, JsonValue::Null) {
+                                out_rids.push(rid);
+                                out_vals.push(cv);
+                            }
+                        }
+                    }
+                    Self::from_dense_values(out_rids, out_vals)
+                }
+                DecodedAttrColRepr::Bools { row_ids, vals } => {
+                    let mut out_rids = Vec::with_capacity(row_ids.len());
+                    let mut out_vals = Vec::with_capacity(row_ids.len());
+                    for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                        if rid < limit {
+                            let cv = col_type.coerce_value(&JsonValue::Bool(v));
+                            if !matches!(cv, JsonValue::Null) {
+                                out_rids.push(rid);
+                                out_vals.push(cv);
+                            }
+                        }
+                    }
+                    Self::from_dense_values(out_rids, out_vals)
+                }
+                DecodedAttrColRepr::Map(map) => {
+                    let mut pairs: Vec<(u32, JsonValue)> = Vec::with_capacity(map.len());
+                    for (&rid, jv) in map {
+                        if rid < limit && !matches!(jv, JsonValue::Null) {
+                            let cv = col_type.coerce_value(jv);
+                            if !matches!(cv, JsonValue::Null) {
+                                pairs.push((rid, cv));
+                            }
+                        }
+                    }
+                    pairs.sort_unstable_by_key(|(rid, _)| *rid);
+                    let (out_rids, out_vals): (Vec<u32>, Vec<JsonValue>) =
+                        pairs.into_iter().unzip();
+                    Self::from_dense_values(out_rids, out_vals)
+                }
+            };
         }
         match &self.repr {
             DecodedAttrColRepr::Empty => match default {
@@ -551,6 +785,22 @@ impl DecodedAttrColumn {
                         .collect(),
                 ),
             };
+        }
+        if matches!(default, JsonValue::Null) {
+            let mut out_rids = Vec::with_capacity(sorted_rows.len());
+            let mut out_vals = Vec::with_capacity(sorted_rows.len());
+            for &rid in sorted_rows {
+                if let Some(v) = self.get_row(rid)
+                    && !matches!(v, JsonValue::Null)
+                {
+                    let cv = col_type.coerce_value(&v);
+                    if !matches!(cv, JsonValue::Null) {
+                        out_rids.push(rid);
+                        out_vals.push(cv);
+                    }
+                }
+            }
+            return Self::from_dense_values(out_rids, out_vals);
         }
         let values: Vec<JsonValue> = sorted_rows
             .iter()
@@ -4576,5 +4826,151 @@ mod tests {
         assert_eq!(at_dict.len(), 2);
         assert_eq!(at_dict.get_row(0), Some(JsonValue::String("a".into())));
         assert_eq!(at_dict.get_row(1), Some(JsonValue::String("staging".into())));
+    }
+
+    #[test]
+    fn decoded_attr_column_with_default_null_sparse_and_coercion() {
+        use crate::storage::custom_tables::CustomColType;
+
+        // 1. Empty stays Empty under Null default.
+        let empty = DecodedAttrColumn::empty().with_default(4, &CustomColType::String, &JsonValue::Null);
+        assert!(matches!(empty.repr, DecodedAttrColRepr::Empty));
+        assert_eq!(empty.get_row(0), None);
+        assert_eq!(empty.get_row(3), None);
+
+        // 2. Sparse DictStr stays compact DictStr, trims rows >= row_count, keeps missing as None.
+        let dict_col = DecodedAttrColumn {
+            repr: DecodedAttrColRepr::DictStr {
+                row_ids: vec![1, 3, 5],
+                dict: vec!["org_a".into(), "org_b".into()],
+                val_ids: vec![0, 1, 0],
+            },
+        };
+        let sparse_str = dict_col.with_default(4, &CustomColType::String, &JsonValue::Null);
+        match &sparse_str.repr {
+            DecodedAttrColRepr::DictStr { row_ids, dict, val_ids } => {
+                assert_eq!(row_ids, &vec![1, 3]);
+                assert_eq!(dict, &vec!["org_a".to_string(), "org_b".to_string()]);
+                assert_eq!(val_ids, &vec![0, 1]);
+            }
+            other => panic!("expected compact DictStr under Null default, got {other:?}"),
+        }
+        assert_eq!(sparse_str.get_row(0), None);
+        assert_eq!(sparse_str.get_row(1), Some(JsonValue::String("org_a".into())));
+        assert_eq!(sparse_str.get_row(2), None);
+        assert_eq!(sparse_str.get_row(3), Some(JsonValue::String("org_b".into())));
+        assert_eq!(sparse_str.get_row(5), None);
+
+        // 3. DictStr coerced to Int64 under Null default parses numeric strings and omits missing.
+        let num_dict = DecodedAttrColumn {
+            repr: DecodedAttrColRepr::DictStr {
+                row_ids: vec![0, 2],
+                dict: vec!["42".into(), "7".into()],
+                val_ids: vec![0, 1],
+            },
+        };
+        let coerced_ints = num_dict.with_default(4, &CustomColType::Int64, &JsonValue::Null);
+        assert_eq!(coerced_ints.get_row(0), Some(JsonValue::Int(42)));
+        assert_eq!(coerced_ints.get_row(1), None);
+        assert_eq!(coerced_ints.get_row(2), Some(JsonValue::Int(7)));
+        assert_eq!(coerced_ints.get_row(3), None);
+
+        // 4. DictStrRle stays compact DictStrRle under Null default and respects row_count limit.
+        let rle_col = DecodedAttrColumn {
+            repr: DecodedAttrColRepr::DictStrRle {
+                row_ids: vec![0, 1, 3, 4],
+                dict: vec!["p1".into(), "p2".into()],
+                run_ids: vec![0, 1],
+                run_ends: vec![2, 4],
+            },
+        };
+        let sparse_rle = rle_col.with_default(4, &CustomColType::String, &JsonValue::Null);
+        match &sparse_rle.repr {
+            DecodedAttrColRepr::DictStrRle { row_ids, dict, run_ids, run_ends } => {
+                assert_eq!(row_ids, &vec![0, 1, 3]);
+                assert_eq!(dict, &vec!["p1".to_string(), "p2".to_string()]);
+                assert_eq!(run_ids, &vec![0, 1]);
+                assert_eq!(run_ends, &vec![2, 3]);
+            }
+            other => panic!("expected compact DictStrRle under Null default, got {other:?}"),
+        }
+        assert_eq!(sparse_rle.get_row(2), None);
+        assert_eq!(sparse_rle.get_row(3), Some(JsonValue::String("p2".into())));
+        assert_eq!(sparse_rle.get_row(4), None);
+
+        // 5. DirectStr, Ints, Floats, Bools, and Map coerce stored entries and omit Null/missing.
+        let direct = DecodedAttrColumn {
+            repr: DecodedAttrColRepr::DirectStr {
+                row_ids: vec![1, 3],
+                vals: vec!["10".into(), "20".into()],
+            },
+        }
+        .with_default(4, &CustomColType::Int64, &JsonValue::Null);
+        assert_eq!(direct.get_row(0), None);
+        assert_eq!(direct.get_row(1), Some(JsonValue::Int(10)));
+        assert_eq!(direct.get_row(3), Some(JsonValue::Int(20)));
+
+        let ints = DecodedAttrColumn {
+            repr: DecodedAttrColRepr::Ints {
+                row_ids: vec![2],
+                vals: vec![99],
+            },
+        }
+        .with_default(3, &CustomColType::String, &JsonValue::Null);
+        assert_eq!(ints.get_row(0), None);
+        assert_eq!(ints.get_row(2), Some(JsonValue::String("99".into())));
+
+        let floats = DecodedAttrColumn {
+            repr: DecodedAttrColRepr::Floats {
+                row_ids: vec![1],
+                vals: vec![1.5],
+            },
+        }
+        .with_default(3, &CustomColType::String, &JsonValue::Null);
+        assert_eq!(floats.get_row(0), None);
+        assert_eq!(floats.get_row(1), Some(JsonValue::String("1.5".into())));
+
+        let bools = DecodedAttrColumn {
+            repr: DecodedAttrColRepr::Bools {
+                row_ids: vec![0],
+                vals: vec![true],
+            },
+        }
+        .with_default(2, &CustomColType::String, &JsonValue::Null);
+        assert_eq!(bools.get_row(0), Some(JsonValue::String("true".into())));
+        assert_eq!(bools.get_row(1), None);
+
+        let mut map = HashMap::new();
+        map.insert(0, JsonValue::Null);
+        map.insert(3, JsonValue::Int(7));
+        map.insert(1, JsonValue::String("ok".into()));
+        let from_map = DecodedAttrColumn::from_map(map).with_default(
+            4,
+            &CustomColType::String,
+            &JsonValue::Null,
+        );
+        assert_eq!(from_map.get_row(0), None);
+        assert_eq!(from_map.get_row(1), Some(JsonValue::String("ok".into())));
+        assert_eq!(from_map.get_row(2), None);
+        assert_eq!(from_map.get_row(3), Some(JsonValue::String("7".into())));
+
+        // 6. Point-read `with_default_at_rows` with Null default returns only present target rows.
+        let at_empty = DecodedAttrColumn::empty().with_default_at_rows(
+            &[0, 2],
+            &CustomColType::String,
+            &JsonValue::Null,
+        );
+        assert!(matches!(at_empty.repr, DecodedAttrColRepr::Empty));
+        assert_eq!(at_empty.get_row(0), None);
+
+        let at_dict = dict_col.with_default_at_rows(
+            &[0, 1, 2, 3],
+            &CustomColType::String,
+            &JsonValue::Null,
+        );
+        assert_eq!(at_dict.get_row(0), None);
+        assert_eq!(at_dict.get_row(1), Some(JsonValue::String("org_a".into())));
+        assert_eq!(at_dict.get_row(2), None);
+        assert_eq!(at_dict.get_row(3), Some(JsonValue::String("org_b".into())));
     }
 }

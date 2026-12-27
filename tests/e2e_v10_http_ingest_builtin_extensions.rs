@@ -4508,3 +4508,993 @@ fn test_select_added_column_default_scan_branch2_large_segment_small_limit() {
         Some(800)
     );
 }
+
+#[test]
+fn test_select_added_column_org_and_parent_with_default() {
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+    use trajectdb::query::executor::execute_statement_with_ctx;
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::{SpanId, TraceId};
+
+    let tdb = open_no_cache_db("org_parent_with_def", |cfg| {
+        cfg.auto_sketch_embeddings = true;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb.db
+        .query("ALTER TABLE spans ADD COLUMN organization_id String DEFAULT 'org_def'")
+        .unwrap();
+    tdb.db
+        .query("ALTER TABLE spans ADD COLUMN parent_id String DEFAULT 'par_def'")
+        .unwrap();
+
+    let tid = TraceId([0xB1; 16]);
+    let root_sid = SpanId(400u64.to_be_bytes());
+    let s_none_sid = SpanId(401u64.to_be_bytes());
+    let s_def_sid = SpanId(402u64.to_be_bytes());
+    let s_other_sid = SpanId(403u64.to_be_bytes());
+    tdb.db
+        .ingest_spans(vec![
+            make_default_filter_span(
+                tid,
+                400,
+                None,
+                "root",
+                "m_root",
+                START_LLM_NS - 1_000_000_000,
+                "unrelated root document",
+                &[
+                    ("organization_id", JsonValue::String("org_root".into())),
+                    ("parent_id", JsonValue::String("par_root".into())),
+                ],
+            ),
+            make_default_filter_span(
+                tid,
+                401,
+                Some(root_sid),
+                "s_none",
+                "m_alpha",
+                START_LLM_NS,
+                "needle alpha document",
+                &[],
+            ),
+            make_default_filter_span(
+                tid,
+                402,
+                Some(root_sid),
+                "s_def",
+                "m_beta",
+                START_RERANK_NS,
+                "needle alpha beta document",
+                &[
+                    ("organization_id", JsonValue::String("org_def".into())),
+                    ("parent_id", JsonValue::String("par_def".into())),
+                ],
+            ),
+            make_default_filter_span(
+                tid,
+                403,
+                Some(root_sid),
+                "s_other",
+                "m_gamma",
+                START_GEN_NS,
+                "needle alpha gamma document",
+                &[
+                    ("organization_id", JsonValue::String("org_z".into())),
+                    ("parent_id", JsonValue::String("par_z".into())),
+                ],
+            ),
+        ])
+        .unwrap();
+    for (idx, sid) in [s_none_sid, s_def_sid, s_other_sid].into_iter().enumerate() {
+        tdb.db
+            .put_score(EvalScore {
+                score_id: format!("sc-orgpar-{idx}"),
+                trace_id: tid,
+                span_id: Some(sid),
+                name: "quality".into(),
+                value_num: Some(0.95),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: START_LLM_NS + idx as u64,
+                version_ns: START_LLM_NS + idx as u64,
+            })
+            .unwrap();
+    }
+
+    for flushed in [false, true] {
+        if flushed {
+            flush_to_segments(&tdb, "org_parent_with_def");
+        }
+
+        // Filters on both `organization_id` and `parent_id`.
+        for (col, def_v, other_v, root_v, like_pat, upper_def) in [
+            ("organization_id", "org_def", "org_z", "org_root", "org_d%", "ORG_DEF"),
+            ("parent_id", "par_def", "par_z", "par_root", "par_d%", "PAR_DEF"),
+        ] {
+            for (label, sql, expected) in [
+                ("=", format!("SELECT count() FROM spans WHERE {col} = '{def_v}'"), 2),
+                ("IN", format!("SELECT count() FROM spans WHERE {col} IN ('{def_v}')"), 2),
+                ("!=", format!("SELECT count() FROM spans WHERE {col} != '{other_v}'"), 3),
+                ("LIKE", format!("SELECT count() FROM spans WHERE {col} LIKE '{like_pat}'"), 2),
+                ("NOT =", format!("SELECT count() FROM spans WHERE NOT ({col} = '{other_v}')"), 3),
+                ("NOT IN", format!("SELECT count() FROM spans WHERE {col} NOT IN ('{other_v}', '{root_v}')"), 2),
+                ("= other", format!("SELECT count() FROM spans WHERE {col} = '{other_v}'"), 1),
+                ("IS NULL", format!("SELECT count() FROM spans WHERE {col} IS NULL"), 0),
+                ("IS NOT NULL", format!("SELECT count() FROM spans WHERE {col} IS NOT NULL"), 4),
+                ("< other", format!("SELECT count() FROM spans WHERE {col} < '{other_v}'"), 3),
+                ("upper", format!("SELECT count() FROM spans WHERE upper({col}) = '{upper_def}'"), 2),
+                ("coalesce", format!("SELECT count() FROM spans WHERE coalesce({col}, 'x') = '{def_v}'"), 2),
+                ("CASE", format!("SELECT count() FROM spans WHERE CASE WHEN {col} = '{def_v}' THEN 1 ELSE 0 END = 1"), 2),
+                ("table prefix", format!("SELECT count() FROM spans WHERE spans.{col} = '{def_v}'"), 2),
+                ("alias prefix", format!("SELECT count() FROM spans s WHERE s.{col} = '{def_v}'"), 2),
+                ("countIf =", format!("SELECT countIf({col} = '{def_v}') FROM spans"), 2),
+                ("countIf IS NULL", format!("SELECT countIf({col} IS NULL) FROM spans"), 0),
+                ("SEARCH_TEXT", format!("SELECT count() FROM spans WHERE SEARCH_TEXT('needle') AND {col} = '{def_v}'"), 2),
+                ("SIMILAR_TO", format!("SELECT count() FROM spans WHERE SIMILAR_TO 'needle alpha' TOP 10 AND {col} = '{def_v}'"), 2),
+                ("fast join spans-spans =", format!("SELECT count() FROM spans c INNER JOIN spans p ON c.trace_id = p.trace_id AND c.parent_span_id = p.span_id WHERE c.{col} = '{def_v}'"), 2),
+                ("fast join spans-spans IS NULL", format!("SELECT count() FROM spans c INNER JOIN spans p ON c.trace_id = p.trace_id AND c.parent_span_id = p.span_id WHERE c.{col} IS NULL"), 0),
+                ("fast join spans-scores =", format!("SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.{col} = '{def_v}'"), 2),
+                ("fast join spans-scores IS NULL", format!("SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.{col} IS NULL"), 0),
+            ] {
+                assert_eq!(
+                    count(&tdb.db, &sql),
+                    Some(expected),
+                    "{col} {label} flushed={flushed}: {sql}"
+                );
+            }
+
+            // GROUP BY, min/max/count(DISTINCT), HAVING, DISTINCT, ORDER BY LIMIT, LIMIT BY.
+            let gb = tdb
+                .db
+                .query(&format!(
+                    "SELECT {col}, count() FROM spans GROUP BY {col} ORDER BY {col} ASC"
+                ))
+                .unwrap();
+            assert_eq!(gb.columns[0], col, "{col} GROUP BY column name preserved");
+            assert_eq!(
+                gb.rows,
+                vec![
+                    vec![JsonValue::String(def_v.into()), JsonValue::Int(2)],
+                    vec![JsonValue::String(root_v.into()), JsonValue::Int(1)],
+                    vec![JsonValue::String(other_v.into()), JsonValue::Int(1)],
+                ],
+                "{col} GROUP BY flushed={flushed}"
+            );
+            let agg = tdb
+                .db
+                .query(&format!(
+                    "SELECT min({col}), max({col}), count(DISTINCT {col}) FROM spans"
+                ))
+                .unwrap();
+            assert_eq!(
+                agg.rows,
+                vec![vec![
+                    JsonValue::String(def_v.into()),
+                    JsonValue::String(other_v.into()),
+                    JsonValue::Int(3),
+                ]],
+                "{col} min/max/count(DISTINCT) flushed={flushed}"
+            );
+            let hav = tdb
+                .db
+                .query(&format!(
+                    "SELECT {col}, count() AS c FROM spans GROUP BY {col} HAVING {col} = '{def_v}'"
+                ))
+                .unwrap();
+            assert_eq!(
+                hav.rows,
+                vec![vec![JsonValue::String(def_v.into()), JsonValue::Int(2)]],
+                "{col} HAVING flushed={flushed}"
+            );
+            let dist = tdb
+                .db
+                .query(&format!(
+                    "SELECT DISTINCT {col} FROM spans ORDER BY {col} ASC"
+                ))
+                .unwrap();
+            assert_eq!(
+                dist.rows,
+                vec![
+                    vec![JsonValue::String(def_v.into())],
+                    vec![JsonValue::String(root_v.into())],
+                    vec![JsonValue::String(other_v.into())],
+                ],
+                "{col} DISTINCT flushed={flushed}"
+            );
+            let ord1 = tdb
+                .db
+                .query(&format!(
+                    "SELECT {col} FROM spans ORDER BY {col} ASC LIMIT 1"
+                ))
+                .unwrap();
+            assert_eq!(
+                ord1.rows,
+                vec![vec![JsonValue::String(def_v.into())]],
+                "{col} ORDER BY LIMIT 1 flushed={flushed}"
+            );
+            let lim_by = tdb
+                .db
+                .query(&format!(
+                    "SELECT {col} FROM spans ORDER BY {col} ASC LIMIT 1 BY {col}"
+                ))
+                .unwrap();
+            assert_eq!(
+                lim_by.rows,
+                vec![
+                    vec![JsonValue::String(def_v.into())],
+                    vec![JsonValue::String(root_v.into())],
+                    vec![JsonValue::String(other_v.into())],
+                ],
+                "{col} LIMIT 1 BY flushed={flushed}"
+            );
+
+            // `attributes.<col>` stays raw (NULL for s_none).
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    &format!("SELECT count() FROM spans WHERE attributes.{col} IS NULL")
+                ),
+                Some(1),
+                "attributes.{col} IS NULL stays raw flushed={flushed}"
+            );
+            let raw_gb = tdb
+                .db
+                .query(&format!(
+                    "SELECT attributes.{col}, count() FROM spans GROUP BY attributes.{col}"
+                ))
+                .unwrap();
+            assert!(
+                raw_gb.rows.iter().any(|r| matches!(r[0], JsonValue::Null)),
+                "GROUP BY attributes.{col} keeps NULL flushed={flushed}: {:?}",
+                raw_gb.rows
+            );
+        }
+
+        // Combined AND/OR across both added columns + built-in column.
+        assert_eq!(
+            count(
+                &tdb.db,
+                "SELECT count() FROM spans WHERE (organization_id = 'org_def' AND parent_id = 'par_def') OR model = 'm_gamma'"
+            ),
+            Some(3),
+            "compound AND/OR flushed={flushed}"
+        );
+
+        // Self-join ON `c.parent_id = p.span_id` returns 0 (does NOT alias core `parent_span_id`).
+        assert_eq!(
+            count(
+                &tdb.db,
+                "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_id = p.span_id"
+            ),
+            Some(0),
+            "self-join on added parent_id must not alias core parent_span_id flushed={flushed}"
+        );
+
+        // Fast join spans-scores projection emits defaulted values (not core `parent_span_id`).
+        let j_proj = tdb
+            .db
+            .query(
+                "SELECT s.name, s.organization_id, s.parent_id FROM spans s INNER JOIN scores sc                  ON s.span_id = sc.span_id ORDER BY s.name ASC",
+            )
+            .unwrap();
+        assert_eq!(
+            j_proj.rows,
+            vec![
+                vec![
+                    JsonValue::String("s_def".into()),
+                    JsonValue::String("org_def".into()),
+                    JsonValue::String("par_def".into()),
+                ],
+                vec![
+                    JsonValue::String("s_none".into()),
+                    JsonValue::String("org_def".into()),
+                    JsonValue::String("par_def".into()),
+                ],
+                vec![
+                    JsonValue::String("s_other".into()),
+                    JsonValue::String("org_z".into()),
+                    JsonValue::String("par_z".into()),
+                ],
+            ],
+            "spans-scores projection flushed={flushed}"
+        );
+
+        // Alias shadowing: user alias matching column name keeps its own value.
+        let shadow = tdb
+            .db
+            .query(
+                "SELECT 'custom' AS organization_id, count() FROM spans                  WHERE organization_id = 'org_def' GROUP BY organization_id",
+            )
+            .unwrap();
+        assert_eq!(
+            shadow.rows,
+            vec![vec![JsonValue::String("custom".into()), JsonValue::Int(2)]],
+            "alias shadowing flushed={flushed}"
+        );
+    }
+
+    // `count()` matches `DELETE` count.
+    let c_before = count(
+        &tdb.db,
+        "SELECT count() FROM spans WHERE organization_id = 'org_def' AND parent_id = 'par_def'",
+    )
+    .unwrap();
+    let deleted = delete_count(
+        &tdb.db,
+        "DELETE FROM spans WHERE organization_id = 'org_def' AND parent_id = 'par_def'",
+    );
+    assert_eq!(deleted, c_before, "DELETE count must match SELECT count()");
+
+    // Fast-path guard + file without attribute + 256 KiB memory limit + large segment small limit.
+    let tdb_fast = open_no_cache_db("org_parent_fast_mem", |cfg| {
+        cfg.max_query_memory_bytes = 256 * 1024;
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb_fast
+        .db
+        .query("ALTER TABLE spans ADD COLUMN organization_id String DEFAULT 'org_def'")
+        .unwrap();
+    tdb_fast
+        .db
+        .query("ALTER TABLE spans ADD COLUMN parent_id String DEFAULT 'par_def'")
+        .unwrap();
+    let tid2 = TraceId([0xB2; 16]);
+    let bulk: Vec<trajectdb::Span> = (1..=2_000u64)
+        .map(|i| {
+            make_default_filter_span(
+                tid2,
+                i,
+                None,
+                &format!("sp_{i}"),
+                "gpt-4o",
+                START_LLM_NS + i * 1_000,
+                "plain payload",
+                &[],
+            )
+        })
+        .collect();
+    tdb_fast.db.ingest_spans(bulk).unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            flush_to_segments(&tdb_fast, "org_parent_fast_mem");
+        }
+        for (sql, expected) in [
+            ("SELECT count() FROM spans WHERE organization_id = 'org_def'", 2_000i64),
+            ("SELECT count() FROM spans WHERE parent_id = 'par_def'", 2_000i64),
+            ("SELECT count() FROM spans WHERE organization_id = 'other'", 0i64),
+            ("SELECT count() FROM spans WHERE parent_id = 'other'", 0i64),
+        ] {
+            let qctx = tdb_fast.db.default_query_ctx(None);
+            let before = qctx.exec_stats.vectorized_span_aggs();
+            let res = execute_statement_with_ctx(
+                &tdb_fast.db,
+                parse_query(sql).unwrap(),
+                None,
+                "",
+                &qctx,
+            )
+            .unwrap();
+            assert_eq!(res.rows[0][0].as_i64(), Some(expected), "{sql} flushed={flushed}");
+            assert_eq!(
+                qctx.exec_stats.vectorized_span_aggs(),
+                before + 1,
+                "{sql} must stay on vectorized fast path flushed={flushed}"
+            );
+        }
+        for (col, def_v) in [("organization_id", "org_def"), ("parent_id", "par_def")] {
+            let sql = format!("SELECT {col}, count() FROM spans GROUP BY {col}");
+            let qctx = tdb_fast.db.default_query_ctx(None);
+            let before = qctx.exec_stats.vectorized_span_aggs();
+            let res = execute_statement_with_ctx(
+                &tdb_fast.db,
+                parse_query(&sql).unwrap(),
+                None,
+                "",
+                &qctx,
+            )
+            .unwrap();
+            assert_eq!(
+                res.rows,
+                vec![vec![JsonValue::String(def_v.into()), JsonValue::Int(2_000)]],
+                "{sql} flushed={flushed}"
+            );
+            assert_eq!(
+                qctx.exec_stats.vectorized_span_aggs(),
+                before + 1,
+                "{sql} must use vectorized agg flushed={flushed}"
+            );
+        }
+        // Large segment with small LIMIT exercises branch-2 row-subset read.
+        let lim_res = tdb_fast
+            .db
+            .query("SELECT name, organization_id, parent_id FROM spans LIMIT 5")
+            .unwrap();
+        assert_eq!(lim_res.rows.len(), 5);
+        for row in &lim_res.rows {
+            assert_eq!(row[1], JsonValue::String("org_def".into()));
+            assert_eq!(row[2], JsonValue::String("par_def".into()));
+        }
+    }
+
+    // Volatile DEFAULT stays on fast way as in v1.13.2 (NULL on fast way, NOT forced to row way).
+    let tdb_vol = open_no_cache_db("org_parent_volatile", |cfg| {
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb_vol
+        .db
+        .query("ALTER TABLE spans ADD COLUMN organization_id String DEFAULT generateUUIDv4()")
+        .unwrap();
+    tdb_vol
+        .db
+        .query("ALTER TABLE spans ADD COLUMN parent_id String DEFAULT generateUUIDv4()")
+        .unwrap();
+    let vol_spans: Vec<trajectdb::Span> = (1..=16u64)
+        .map(|i| {
+            make_default_filter_span(
+                TraceId([0xB3; 16]),
+                i,
+                None,
+                &format!("v_{i}"),
+                "gpt-4o",
+                START_LLM_NS + i * 1_000,
+                "plain",
+                &[],
+            )
+        })
+        .collect();
+    tdb_vol.db.ingest_spans(vol_spans).unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            flush_to_segments(&tdb_vol, "org_parent_volatile");
+        }
+        for col in ["organization_id", "parent_id"] {
+            let res = tdb_vol
+                .db
+                .query(&format!("SELECT min({col}), count() FROM spans"))
+                .unwrap();
+            assert_eq!(
+                res.rows,
+                vec![vec![JsonValue::Null, JsonValue::Int(16)]],
+                "volatile DEFAULT on {col} stays NULL on fast way flushed={flushed}"
+            );
+            let lim = tdb_vol
+                .db
+                .query(&format!("SELECT {col} FROM spans LIMIT 1"))
+                .unwrap();
+            assert_eq!(
+                lim.rows,
+                vec![vec![JsonValue::Null]],
+                "volatile DEFAULT projection on {col} stays NULL on fast way flushed={flushed}"
+            );
+        }
+        let qctx = tdb_vol.db.default_query_ctx(None);
+        let before = qctx.exec_stats.vectorized_span_aggs();
+        let res = execute_statement_with_ctx(
+            &tdb_vol.db,
+            parse_query("SELECT count() FROM spans WHERE model = 'gpt-4o'").unwrap(),
+            None,
+            "",
+            &qctx,
+        )
+        .unwrap();
+        assert_eq!(res.rows[0][0].as_i64(), Some(16));
+        assert_eq!(
+            qctx.exec_stats.vectorized_span_aggs(),
+            before + 1,
+            "unrelated query with volatile org/parent schema stays on vectorized fast path flushed={flushed}"
+        );
+    }
+
+    // Renamed / cleared guards on `organization_id` and `parent_id` keep row-way & join parity.
+    let tdb_rc = open_no_cache_db("org_parent_rename_clear", |cfg| {
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb_rc
+        .db
+        .query("ALTER TABLE spans ADD COLUMN ext_org String")
+        .unwrap();
+    tdb_rc
+        .db
+        .query("ALTER TABLE spans ADD COLUMN parent_id String DEFAULT 'par_clr'")
+        .unwrap();
+    let rc_tid = TraceId([0xB4; 16]);
+    let rc_root = SpanId(500u64.to_be_bytes());
+    let rc_child = SpanId(501u64.to_be_bytes());
+    tdb_rc
+        .db
+        .ingest_spans(vec![
+            make_default_filter_span(
+                rc_tid,
+                500,
+                None,
+                "rc_root",
+                "m0",
+                START_LLM_NS,
+                "root",
+                &[("ext_org", JsonValue::String("old_org".into()))],
+            ),
+            make_default_filter_span(
+                rc_tid,
+                501,
+                Some(rc_root),
+                "rc_child",
+                "m1",
+                START_RERANK_NS,
+                "child",
+                &[
+                    ("ext_org", JsonValue::String("renamed_val".into())),
+                    ("parent_id", JsonValue::String("stale_parent".into())),
+                ],
+            ),
+        ])
+        .unwrap();
+    tdb_rc
+        .db
+        .put_score(EvalScore {
+            score_id: "sc-rc".into(),
+            trace_id: rc_tid,
+            span_id: Some(rc_child),
+            name: "q".into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: START_GEN_NS,
+            version_ns: START_GEN_NS,
+        })
+        .unwrap();
+    tdb_rc
+        .db
+        .query("ALTER TABLE spans RENAME COLUMN ext_org TO organization_id")
+        .unwrap();
+    tdb_rc
+        .db
+        .query("ALTER TABLE spans CLEAR COLUMN parent_id")
+        .unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            flush_to_segments(&tdb_rc, "org_parent_rename_clear");
+        }
+        assert_eq!(
+            count(
+                &tdb_rc.db,
+                "SELECT count() FROM spans WHERE organization_id = 'renamed_val'"
+            ),
+            Some(1),
+            "renamed organization_id single-table flushed={flushed}"
+        );
+        assert_eq!(
+            count(
+                &tdb_rc.db,
+                "SELECT count() FROM spans WHERE parent_id = 'par_clr'"
+            ),
+            Some(2),
+            "cleared parent_id returns default for pre-clear spans flushed={flushed}"
+        );
+        let rc_join = tdb_rc
+            .db
+            .query(
+                "SELECT s.organization_id, s.parent_id FROM spans s INNER JOIN scores sc                  ON s.span_id = sc.span_id WHERE s.organization_id = 'renamed_val'",
+            )
+            .unwrap();
+        assert_eq!(
+            rc_join.rows,
+            vec![vec![
+                JsonValue::String("renamed_val".into()),
+                JsonValue::String("par_clr".into()),
+            ]],
+            "renamed/cleared spans-scores join flushed={flushed}"
+        );
+    }
+}
+
+#[test]
+fn test_select_added_column_org_and_parent_without_default() {
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+    use trajectdb::query::executor::execute_statement_with_ctx;
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::{SpanId, TraceId};
+
+    let tdb = open_no_cache_db("org_parent_no_def", |cfg| {
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb.db
+        .query("ALTER TABLE spans ADD COLUMN organization_id String")
+        .unwrap();
+    tdb.db
+        .query("ALTER TABLE spans ADD COLUMN parent_id String DEFAULT NULL")
+        .unwrap();
+
+    let tid = TraceId([0xB5; 16]);
+    let root_sid = SpanId(600u64.to_be_bytes());
+    let s_missing_sid = SpanId(601u64.to_be_bytes());
+    let s_present_sid = SpanId(602u64.to_be_bytes());
+    let s_other_sid = SpanId(603u64.to_be_bytes());
+    let root_hex = root_sid.to_hex();
+
+    tdb.db
+        .ingest_spans(vec![
+            make_default_filter_span(
+                tid,
+                600,
+                None,
+                "root",
+                "m_root",
+                START_LLM_NS - 1_000_000_000,
+                "root payload",
+                &[
+                    ("organization_id", JsonValue::String("org_a".into())),
+                    ("parent_id", JsonValue::String("par_root".into())),
+                ],
+            ),
+            make_default_filter_span(
+                tid,
+                601,
+                Some(root_sid),
+                "s_missing",
+                "m_alpha",
+                START_LLM_NS,
+                "missing attrs payload",
+                &[("org_id", JsonValue::String("wrong_org_core".into()))],
+            ),
+            make_default_filter_span(
+                tid,
+                602,
+                Some(root_sid),
+                "s_present",
+                "m_beta",
+                START_RERANK_NS,
+                "present attrs payload",
+                &[
+                    ("organization_id", JsonValue::String("org_a".into())),
+                    ("parent_id", JsonValue::String("par_custom".into())),
+                ],
+            ),
+            make_default_filter_span(
+                tid,
+                603,
+                Some(root_sid),
+                "s_other",
+                "m_gamma",
+                START_GEN_NS,
+                "other attrs payload",
+                &[
+                    ("organization_id", JsonValue::String("org_b".into())),
+                    ("parent_id", JsonValue::String(root_hex.clone())),
+                ],
+            ),
+        ])
+        .unwrap();
+
+    for (idx, sid) in [s_missing_sid, s_present_sid, s_other_sid]
+        .into_iter()
+        .enumerate()
+    {
+        tdb.db
+            .put_score(EvalScore {
+                score_id: format!("sc-nodef-{idx}"),
+                trace_id: tid,
+                span_id: Some(sid),
+                name: "quality".into(),
+                value_num: Some(0.8),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: START_LLM_NS + idx as u64,
+                version_ns: START_LLM_NS + idx as u64,
+            })
+            .unwrap();
+    }
+
+    for flushed in [false, true] {
+        if flushed {
+            flush_to_segments(&tdb, "org_parent_no_def");
+        }
+
+        // Filters (SQL 3-valued logic: missing rows stay NULL, never core `org_id`/`parent_span_id`).
+        for (label, sql, expected) in [
+            ("org = org_a", "SELECT count() FROM spans WHERE organization_id = 'org_a'", 2),
+            ("org != org_a", "SELECT count() FROM spans WHERE organization_id != 'org_a'", 1),
+            ("NOT (org = org_a)", "SELECT count() FROM spans WHERE NOT (organization_id = 'org_a')", 1),
+            ("org IS NULL", "SELECT count() FROM spans WHERE organization_id IS NULL", 1),
+            ("org IS NOT NULL", "SELECT count() FROM spans WHERE organization_id IS NOT NULL", 3),
+            ("NOT (org IS NOT NULL)", "SELECT count() FROM spans WHERE NOT (organization_id IS NOT NULL)", 1),
+            ("org IN", "SELECT count() FROM spans WHERE organization_id IN ('org_a', 'org_b')", 3),
+            ("org NOT IN", "SELECT count() FROM spans WHERE organization_id NOT IN ('org_a')", 1),
+            ("org coalesce", "SELECT count() FROM spans WHERE coalesce(organization_id, 'fallback') = 'fallback'", 1),
+            ("parent = par_custom", "SELECT count() FROM spans WHERE parent_id = 'par_custom'", 1),
+            ("parent IS NULL", "SELECT count() FROM spans WHERE parent_id IS NULL", 1),
+            ("parent IS NOT NULL", "SELECT count() FROM spans WHERE parent_id IS NOT NULL", 3),
+            ("parent != par_custom", "SELECT count() FROM spans WHERE parent_id != 'par_custom'", 2),
+            ("self-join ON c.parent_id = p.span_id", "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_id = p.span_id", 1),
+            ("self-join ON parent_span_id WHERE c.org", "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.organization_id = 'org_a'", 1),
+            ("self-join ON parent_span_id WHERE c.parent IS NULL", "SELECT count() FROM spans c INNER JOIN spans p ON c.parent_span_id = p.span_id WHERE c.parent_id IS NULL", 1),
+        ] {
+            assert_eq!(
+                count(&tdb.db, sql),
+                Some(expected),
+                "no-default {label} flushed={flushed}: {sql}"
+            );
+        }
+
+        // Fast-path guard: vectorized_span_aggs() rises on non-DEFAULT queries too.
+        for (sql, expected) in [
+            ("SELECT count() FROM spans WHERE organization_id = 'org_a'", 2i64),
+            ("SELECT count() FROM spans WHERE parent_id IS NULL", 1i64),
+        ] {
+            let qctx = tdb.db.default_query_ctx(None);
+            let before = qctx.exec_stats.vectorized_span_aggs();
+            let res = execute_statement_with_ctx(
+                &tdb.db,
+                parse_query(sql).unwrap(),
+                None,
+                "",
+                &qctx,
+            )
+            .unwrap();
+            assert_eq!(res.rows[0][0].as_i64(), Some(expected), "{sql} flushed={flushed}");
+            assert_eq!(
+                qctx.exec_stats.vectorized_span_aggs(),
+                before + 1,
+                "{sql} must use vectorized span agg flushed={flushed}"
+            );
+        }
+
+        // Projections on vectorized scan & light rows.
+        let proj = tdb
+            .db
+            .query("SELECT name, organization_id, parent_id FROM spans ORDER BY start_time ASC")
+            .unwrap();
+        assert_eq!(
+            proj.rows,
+            vec![
+                vec![
+                    JsonValue::String("root".into()),
+                    JsonValue::String("org_a".into()),
+                    JsonValue::String("par_root".into()),
+                ],
+                vec![
+                    JsonValue::String("s_missing".into()),
+                    JsonValue::Null,
+                    JsonValue::Null,
+                ],
+                vec![
+                    JsonValue::String("s_present".into()),
+                    JsonValue::String("org_a".into()),
+                    JsonValue::String("par_custom".into()),
+                ],
+                vec![
+                    JsonValue::String("s_other".into()),
+                    JsonValue::String("org_b".into()),
+                    JsonValue::String(root_hex.clone()),
+                ],
+            ],
+            "no-default scan projection flushed={flushed}"
+        );
+
+        // GROUP BY, min/max/count(DISTINCT), HAVING, DISTINCT, ORDER BY LIMIT, LIMIT BY.
+        let qctx_gb = tdb.db.default_query_ctx(None);
+        let before_gb = qctx_gb.exec_stats.vectorized_span_aggs();
+        let gb_org = execute_statement_with_ctx(
+            &tdb.db,
+            parse_query(
+                "SELECT organization_id, count() FROM spans GROUP BY organization_id ORDER BY organization_id ASC",
+            )
+            .unwrap(),
+            None,
+            "",
+            &qctx_gb,
+        )
+        .unwrap();
+        assert_eq!(
+            qctx_gb.exec_stats.vectorized_span_aggs(),
+            before_gb + 1,
+            "no-default GROUP BY organization_id must use vectorized span agg flushed={flushed}"
+        );
+        let mut org_counts: Vec<(Option<String>, i64)> = gb_org
+            .rows
+            .iter()
+            .map(|r| (r[0].as_str().map(str::to_string), r[1].as_i64().unwrap()))
+            .collect();
+        org_counts.sort();
+        assert_eq!(
+            org_counts,
+            vec![
+                (None, 1),
+                (Some("org_a".into()), 2),
+                (Some("org_b".into()), 1),
+            ],
+            "no-default GROUP BY organization_id flushed={flushed}"
+        );
+
+        let agg_org = tdb
+            .db
+            .query("SELECT min(organization_id), max(organization_id), count(DISTINCT organization_id) FROM spans")
+            .unwrap();
+        assert_eq!(
+            agg_org.rows,
+            vec![vec![
+                JsonValue::String("org_a".into()),
+                JsonValue::String("org_b".into()),
+                JsonValue::Int(2),
+            ]],
+            "no-default min/max/count(DISTINCT) organization_id flushed={flushed}"
+        );
+        let agg_par = tdb
+            .db
+            .query("SELECT count(DISTINCT parent_id) FROM spans")
+            .unwrap();
+        assert_eq!(
+            agg_par.rows,
+            vec![vec![JsonValue::Int(3)]],
+            "no-default count(DISTINCT parent_id) flushed={flushed}"
+        );
+        let hav = tdb
+            .db
+            .query(
+                "SELECT organization_id, count() AS c FROM spans GROUP BY organization_id HAVING count() > 1",
+            )
+            .unwrap();
+        assert_eq!(
+            hav.rows,
+            vec![vec![JsonValue::String("org_a".into()), JsonValue::Int(2)]],
+            "no-default HAVING flushed={flushed}"
+        );
+        let dist_org = tdb
+            .db
+            .query("SELECT DISTINCT organization_id FROM spans")
+            .unwrap();
+        let mut dist_vals: Vec<Option<String>> = dist_org
+            .rows
+            .iter()
+            .map(|r| r[0].as_str().map(str::to_string))
+            .collect();
+        dist_vals.sort();
+        assert_eq!(
+            dist_vals,
+            vec![None, Some("org_a".into()), Some("org_b".into())],
+            "no-default SELECT DISTINCT organization_id flushed={flushed}"
+        );
+        let lim_by = tdb
+            .db
+            .query("SELECT organization_id FROM spans ORDER BY start_time ASC LIMIT 1 BY organization_id")
+            .unwrap();
+        assert_eq!(lim_by.rows.len(), 3, "no-default LIMIT 1 BY organization_id flushed={flushed}");
+
+        // Fast join spans-scores emits exact attribute / NULL values.
+        let j_rows = tdb
+            .db
+            .query(
+                "SELECT s.name, s.organization_id, s.parent_id FROM spans s INNER JOIN scores sc                  ON s.span_id = sc.span_id ORDER BY s.name ASC",
+            )
+            .unwrap();
+        assert_eq!(
+            j_rows.rows,
+            vec![
+                vec![
+                    JsonValue::String("s_missing".into()),
+                    JsonValue::Null,
+                    JsonValue::Null,
+                ],
+                vec![
+                    JsonValue::String("s_other".into()),
+                    JsonValue::String("org_b".into()),
+                    JsonValue::String(root_hex.clone()),
+                ],
+                vec![
+                    JsonValue::String("s_present".into()),
+                    JsonValue::String("org_a".into()),
+                    JsonValue::String("par_custom".into()),
+                ],
+            ],
+            "no-default spans-scores join projection flushed={flushed}"
+        );
+    }
+
+    // `count()` matches `DELETE` count for non-DEFAULT filters too.
+    let c_null = count(&tdb.db, "SELECT count() FROM spans WHERE parent_id IS NULL").unwrap();
+    let d_null = delete_count(&tdb.db, "DELETE FROM spans WHERE parent_id IS NULL");
+    assert_eq!(d_null, c_null, "no-default DELETE IS NULL must match SELECT count()");
+
+    // File without the attribute at all (all rows missing, flushed).
+    let tdb_empty = open_no_cache_db("org_parent_nodef_empty_seg", |cfg| {
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb_empty
+        .db
+        .query("ALTER TABLE spans ADD COLUMN organization_id String")
+        .unwrap();
+    tdb_empty
+        .db
+        .query("ALTER TABLE spans ADD COLUMN parent_id String")
+        .unwrap();
+    tdb_empty
+        .db
+        .ingest_spans(vec![
+            make_default_filter_span(TraceId([0xB6; 16]), 1, None, "a", "m", START_LLM_NS, "x", &[]),
+            make_default_filter_span(TraceId([0xB6; 16]), 2, None, "b", "m", START_RERANK_NS, "y", &[]),
+        ])
+        .unwrap();
+    flush_to_segments(&tdb_empty, "org_parent_nodef_empty_seg");
+    assert_eq!(count(&tdb_empty.db, "SELECT count() FROM spans WHERE organization_id = 'x'"), Some(0));
+    assert_eq!(count(&tdb_empty.db, "SELECT count() FROM spans WHERE organization_id IS NULL"), Some(2));
+    assert_eq!(
+        tdb_empty.db.query("SELECT organization_id, count() FROM spans GROUP BY organization_id").unwrap().rows,
+        vec![vec![JsonValue::Null, JsonValue::Int(2)]]
+    );
+    assert_eq!(
+        tdb_empty.db.query("SELECT min(parent_id), count(DISTINCT parent_id) FROM spans").unwrap().rows,
+        vec![vec![JsonValue::Null, JsonValue::Int(0)]]
+    );
+
+    // Type coercion on non-DEFAULT Int64 `organization_id` (stored as String `"42"` vs missing).
+    let tdb_coerce = open_no_cache_db("org_parent_nodef_coerce", |cfg| {
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb_coerce
+        .db
+        .query("ALTER TABLE spans ADD COLUMN organization_id Int64")
+        .unwrap();
+    tdb_coerce
+        .db
+        .ingest_spans(vec![
+            make_default_filter_span(
+                TraceId([0xB7; 16]),
+                1,
+                None,
+                "a_set",
+                "m",
+                START_LLM_NS,
+                "x",
+                &[("organization_id", JsonValue::String("42".into()))],
+            ),
+            make_default_filter_span(
+                TraceId([0xB7; 16]),
+                2,
+                None,
+                "b_none",
+                "m",
+                START_RERANK_NS,
+                "y",
+                &[],
+            ),
+        ])
+        .unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            flush_to_segments(&tdb_coerce, "org_parent_nodef_coerce");
+        }
+        let rows = tdb_coerce
+            .db
+            .query("SELECT name, organization_id FROM spans ORDER BY start_time ASC")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            vec![
+                vec![JsonValue::String("a_set".into()), JsonValue::Int(42)],
+                vec![JsonValue::String("b_none".into()), JsonValue::Null],
+            ],
+            "non-default Int64 coercion flushed={flushed}"
+        );
+    }
+}
