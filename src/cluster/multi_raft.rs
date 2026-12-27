@@ -11763,7 +11763,8 @@ impl ShardRaftGroup {
                     // Only track per-span keys for traces that already exist locally, keeping
                     // reconciliation memory bounded to the existing local overlap. Each entry
                     // counts live rows seen for that key (0 = delete row only, 1 = one live row,
-                    // 2 = two or more live rows, which are never compared).
+                    // 2 = two or more live rows, which are never compared; its trace is recorded
+                    // in `multi_row_traces` so the trace is not dropped on refill).
                     let mut seen_span_traces: HashSet<TraceId> = HashSet::new();
                     let mut seen_span_keys: HashMap<SpanLwwKey, u8> = HashMap::new();
                     let mut refill_by_key: HashMap<
@@ -11771,6 +11772,7 @@ impl ShardRaftGroup {
                         (TraceId, Vec<crate::Hash256>),
                     > = HashMap::new();
                     let mut kept_by_key: HashMap<SpanLwwKey, TraceId> = HashMap::new();
+                    let mut multi_row_traces: HashSet<TraceId> = HashSet::new();
                     for (i, &seq) in session.data_chunks.iter().enumerate() {
                         let (part, _) =
                             self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
@@ -11785,6 +11787,7 @@ impl ShardRaftGroup {
                                     if *live_cnt >= 2 {
                                         refill_by_key.remove(&key);
                                         kept_by_key.remove(&key);
+                                        multi_row_traces.insert(sp.trace_id);
                                     }
                                 }
                             }
@@ -11883,10 +11886,11 @@ impl ShardRaftGroup {
                         }
                     }
                     if !cold_detached && !refill_by_key.is_empty() {
-                        // A trace with a kept span is not dropped. Queue text/long-value hashes of
-                        // differing rows for VACUUM reclaim, then drop all remaining differing
-                        // traces in one `purge_trace_spans_batch` call so views rebuild once and
-                        // scores stay untouched.
+                        // A trace with a kept span or a span carried in two or more live rows is
+                        // not dropped. Queue text/long-value hashes of differing rows for VACUUM
+                        // reclaim, then drop all remaining differing traces in one
+                        // `purge_trace_spans_batch` call so views rebuild once and scores stay
+                        // untouched.
                         let kept_traces: HashSet<TraceId> = kept_by_key.values().copied().collect();
                         let mut refill_traces: Vec<TraceId> = Vec::new();
                         let mut refill_trace_set: HashSet<TraceId> = HashSet::new();
@@ -11894,6 +11898,7 @@ impl ShardRaftGroup {
                             Vec::new();
                         for (_key, (tid, hashes)) in refill_by_key {
                             if kept_traces.contains(&tid)
+                                || multi_row_traces.contains(&tid)
                                 || stale_full_traces.contains(&tid)
                                 || partially_deleted_traces.contains(&tid)
                             {
@@ -11914,6 +11919,7 @@ impl ShardRaftGroup {
                         drop(refill_by_key);
                     }
                     drop(kept_by_key);
+                    drop(multi_row_traces);
                     drop(local_span_traces);
                     drop(seen_span_traces);
                     drop(seen_span_keys);
@@ -41230,6 +41236,273 @@ mod tests {
 
                 drop((follower, follower_db));
                 let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// Guard beside Test 10: When trace `T` on the receiver holds a complete span `K1` (both
+    /// parts at the same version) alongside an older/differing sibling `K2`, and the snapshot
+    /// copy carries `K1` as two live rows in two pieces plus a differing row for `K2`, trace `T`
+    /// must NOT be dropped on refill -- so `K1` keeps both parts and `K2` keeps its local fields
+    /// (matching v1.13.2 behavior), regardless of whether `K1` arrives before `K2` or `K2`
+    /// arrives in the first piece before `K1`'s two pieces. Meanwhile a second trace in the same
+    /// copy with only one differing span is still refilled.
+    /// Covered for both a same-version differing `K2` (strictly unchanged) and `V, delete, part`
+    /// against a local `V`, across apply levels 1, 2, and 3, live and reopened.
+    #[test]
+    fn copy_sends_receiver_multi_row_span_skips_trace_refill() -> Result<()> {
+        let tid_multi = "ebf92f3577b34da6a3ce929d0e0e4740";
+        let sid_k1 = "a0f067aa0ba902c1";
+        let sid_k2 = "a0f067aa0ba902c2";
+        let tid_refill = "ebf92f3577b34da6a3ce929d0e0e4741";
+        let sid_t2 = "a0f067aa0ba902c3";
+
+        let k1_p1_json = format!(
+            r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k1}","name":"k1_chat","input":"2+2?","start_ns":1760000000000000000,"_version":1}}"#
+        );
+        let k1_p2_json = format!(
+            r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k1}","output":"4","status":"OK","start_ns":1760000000000000000,"end_ns":1760000001000000000,"_version":1}}"#
+        );
+
+        let make_chunk = |seq: usize, total: usize, spans: Vec<Span>| SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: seq,
+            total_chunks: total,
+            applied_index: 5,
+            fencing_term: 3,
+            fencing_leader_id: 1,
+            spans,
+            scores: Vec::new(),
+            lww_tombstones: Vec::new(),
+            keyed_tables_json: None,
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            catalog_part: None,
+            shredded_keys: None,
+            builtin_schema_extensions_json: None,
+            active_features: BTreeMap::new(),
+        };
+
+        let check_k1_complete = |db: &TrajectDb, label: &str| -> Result<()> {
+            let rows = db
+                .query(&format!(
+                    "SELECT name, output_text, status, attributes->'input' FROM spans WHERE trace_id = '{tid_multi}' AND span_id = '{sid_k1}'"
+                ))?
+                .rows;
+            assert_eq!(rows.len(), 1, "{label}: K1 row count");
+            assert_eq!(rows[0][0].as_str(), Some("k1_chat"), "{label}: K1 name");
+            assert_eq!(rows[0][1].as_str(), Some("4"), "{label}: K1 output (part 2 must stay)");
+            assert_eq!(rows[0][2].as_str(), Some("OK"), "{label}: K1 status (part 2 must stay)");
+            assert_eq!(rows[0][3].as_str(), Some("2+2?"), "{label}: K1 input (part 1 must stay)");
+            Ok(())
+        };
+
+        for apply_level in [1u32, 2, 3] {
+            for k2_first in [false, true] {
+                let order_tag = if k2_first { "k2_first" } else { "k1_first" };
+
+                // --- Case A: K2 is a same-version differing span against local V (K2 stays
+                // strictly unchanged, K1 keeps both parts, second trace T2 is refilled) ---
+                {
+                    let dir = temp_dir(&format!(
+                        "copy_receiver_multi_row_eq_l{apply_level}_{order_tag}"
+                    ));
+                    let follower_dir = dir.join("follower");
+
+                    let k2_local_v_json = format!(
+                        r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k2}","name":"chat","user_id":"alice","output":"local_v","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let k2_copy_diff_json = format!(
+                        r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k2}","name":"copy_k2","user_id":"bob","output":"4","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let t2_local_json = format!(
+                        r#"{{"trace_id":"{tid_refill}","span_id":"{sid_t2}","name":"t2_old","user_id":"alice","output":"stale_t2","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let t2_copy_json = format!(
+                        r#"{{"trace_id":"{tid_refill}","span_id":"{sid_t2}","name":"t2_new","user_id":"bob","output":"t2_refilled","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+
+                    let check_eq = |db: &TrajectDb, stage: &str| -> Result<()> {
+                        let lbl = format!("l{apply_level} eq {order_tag} {stage}");
+                        check_k1_complete(db, &lbl)?;
+                        let k2_rows = db
+                            .query(&format!(
+                                "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid_multi}' AND span_id = '{sid_k2}'"
+                            ))?
+                            .rows;
+                        assert_eq!(k2_rows.len(), 1, "{lbl}: K2 row count");
+                        assert_eq!(k2_rows[0][0].as_str(), Some("chat"), "{lbl}: K2 name unchanged");
+                        assert_eq!(k2_rows[0][1].as_str(), Some("alice"), "{lbl}: K2 user unchanged");
+                        assert_eq!(k2_rows[0][2].as_str(), Some("local_v"), "{lbl}: K2 output unchanged");
+
+                        let t2_rows = db
+                            .query(&format!(
+                                "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid_refill}' AND span_id = '{sid_t2}'"
+                            ))?
+                            .rows;
+                        assert_eq!(t2_rows.len(), 1, "{lbl}: T2 row count");
+                        assert_eq!(t2_rows[0][0].as_str(), Some("t2_new"), "{lbl}: T2 refilled name");
+                        assert_eq!(t2_rows[0][1].as_str(), Some("bob"), "{lbl}: T2 refilled user");
+                        assert_eq!(t2_rows[0][2].as_str(), Some("t2_refilled"), "{lbl}: T2 refilled output");
+                        Ok(())
+                    };
+
+                    {
+                        let (follower_db, follower) =
+                            open_test_follower_at_level(&follower_dir, apply_level)?;
+                        follower_db.ingest_spans(vec![
+                            Span::from_json(&json::parse(&k1_p1_json)?)?,
+                            Span::from_json(&json::parse(&k2_local_v_json)?)?,
+                            Span::from_json(&json::parse(&t2_local_json)?)?,
+                        ])?;
+                        follower_db.flush()?;
+                        follower_db.ingest_spans(vec![
+                            Span::from_json(&json::parse(&k1_p2_json)?)?,
+                        ])?;
+                        follower_db.flush()?;
+
+                        let k1_row_1 = Span::from_json(&json::parse(&k1_p1_json)?)?;
+                        let k1_row_2 = Span::from_json(&json::parse(&k1_p2_json)?)?;
+                        let k2_row = Span::from_json(&json::parse(&k2_copy_diff_json)?)?;
+                        let t2_row = Span::from_json(&json::parse(&t2_copy_json)?)?;
+                        let pieces = if k2_first {
+                            vec![vec![k2_row, t2_row], vec![k1_row_1], vec![k1_row_2]]
+                        } else {
+                            vec![vec![k1_row_1], vec![k1_row_2], vec![k2_row, t2_row]]
+                        };
+                        let total = pieces.len();
+                        for (seq, spans) in pieces.into_iter().enumerate() {
+                            let bytes = make_chunk(seq, total, spans)
+                                .to_bytes_at_level(Some(apply_level));
+                            let req = InstallSnapshotReq {
+                                term: 3,
+                                leader_id: 1,
+                                last_included_index: 5,
+                                last_included_term: 3,
+                                data: bytes,
+                            };
+                            let resp = follower.handle_install_snapshot_chunk(
+                                &req,
+                                seq,
+                                total,
+                                seq + 1 == total,
+                            )?;
+                            assert!(resp.success);
+                        }
+                        assert_eq!(follower.status()?.snapshot_index, 5);
+                        check_eq(&follower_db, "live")?;
+                    }
+                    {
+                        let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                        check_eq(&reopened, "reopen")?;
+                    }
+                    let _ = fs::remove_dir_all(&dir);
+                }
+
+                // --- Case B: K2 as `V, delete, part` (single joined `part` row at _version 3
+                // against local `V` at _version 1): K1 keeps both parts, K2 keeps local `V`'s
+                // fields (matching v1.13.2 instead of refilling), while second trace T2 with
+                // `V, delete, part` against local `V` is still refilled ---
+                {
+                    let dir = temp_dir(&format!(
+                        "copy_receiver_multi_row_vdp_l{apply_level}_{order_tag}"
+                    ));
+                    let follower_dir = dir.join("follower");
+
+                    let k2_v1_json = format!(
+                        r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k2}","name":"chat","user_id":"alice","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let k2_p3_json = format!(
+                        r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k2}","output":"4","start_ns":1760000000000000000,"_version":3}}"#
+                    );
+                    let t2_v1_json = format!(
+                        r#"{{"trace_id":"{tid_refill}","span_id":"{sid_t2}","name":"t2_chat","user_id":"t2_alice","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let t2_p3_json = format!(
+                        r#"{{"trace_id":"{tid_refill}","span_id":"{sid_t2}","output":"4","start_ns":1760000000000000000,"_version":3}}"#
+                    );
+
+                    let check_vdp = |db: &TrajectDb, stage: &str| -> Result<()> {
+                        let lbl = format!("l{apply_level} vdp {order_tag} {stage}");
+                        check_k1_complete(db, &lbl)?;
+                        let k2_rows = db
+                            .query(&format!(
+                                "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid_multi}' AND span_id = '{sid_k2}'"
+                            ))?
+                            .rows;
+                        assert_eq!(k2_rows.len(), 1, "{lbl}: K2 row count");
+                        assert_eq!(k2_rows[0][0].as_str(), Some("chat"), "{lbl}: K2 local V name kept");
+                        assert_eq!(k2_rows[0][1].as_str(), Some("alice"), "{lbl}: K2 local V user kept");
+                        assert_eq!(k2_rows[0][2].as_str(), Some("4"), "{lbl}: K2 merged output");
+
+                        let t2_rows = db
+                            .query(&format!(
+                                "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid_refill}' AND span_id = '{sid_t2}'"
+                            ))?
+                            .rows;
+                        assert_eq!(t2_rows.len(), 1, "{lbl}: T2 row count");
+                        assert_eq!(t2_rows[0][0].as_str(), Some(""), "{lbl}: T2 refilled name");
+                        assert_eq!(t2_rows[0][1].as_str(), Some(""), "{lbl}: T2 refilled user");
+                        assert_eq!(t2_rows[0][2].as_str(), Some("4"), "{lbl}: T2 refilled output");
+                        Ok(())
+                    };
+
+                    {
+                        let (follower_db, follower) =
+                            open_test_follower_at_level(&follower_dir, apply_level)?;
+                        follower_db.ingest_spans(vec![
+                            Span::from_json(&json::parse(&k1_p1_json)?)?,
+                            Span::from_json(&json::parse(&k2_v1_json)?)?,
+                            Span::from_json(&json::parse(&t2_v1_json)?)?,
+                        ])?;
+                        follower_db.flush()?;
+                        follower_db.ingest_spans(vec![
+                            Span::from_json(&json::parse(&k1_p2_json)?)?,
+                        ])?;
+                        follower_db.flush()?;
+
+                        let k1_row_1 = Span::from_json(&json::parse(&k1_p1_json)?)?;
+                        let k1_row_2 = Span::from_json(&json::parse(&k1_p2_json)?)?;
+                        let k2_part = Span::from_json(&json::parse(&k2_p3_json)?)?;
+                        let t2_part = Span::from_json(&json::parse(&t2_p3_json)?)?;
+                        let pieces = if k2_first {
+                            vec![vec![k2_part, t2_part], vec![k1_row_1], vec![k1_row_2]]
+                        } else {
+                            vec![vec![k1_row_1], vec![k1_row_2], vec![k2_part, t2_part]]
+                        };
+                        let total = pieces.len();
+                        for (seq, spans) in pieces.into_iter().enumerate() {
+                            let bytes = make_chunk(seq, total, spans)
+                                .to_bytes_at_level(Some(apply_level));
+                            let req = InstallSnapshotReq {
+                                term: 3,
+                                leader_id: 1,
+                                last_included_index: 5,
+                                last_included_term: 3,
+                                data: bytes,
+                            };
+                            let resp = follower.handle_install_snapshot_chunk(
+                                &req,
+                                seq,
+                                total,
+                                seq + 1 == total,
+                            )?;
+                            assert!(resp.success);
+                        }
+                        assert_eq!(follower.status()?.snapshot_index, 5);
+                        check_vdp(&follower_db, "live")?;
+                    }
+                    {
+                        let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                        check_vdp(&reopened, "reopen")?;
+                    }
+                    let _ = fs::remove_dir_all(&dir);
+                }
             }
         }
         Ok(())
