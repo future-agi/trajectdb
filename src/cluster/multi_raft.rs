@@ -1650,7 +1650,11 @@ pub(crate) fn migration_alter_error_would_be_recorded(err: &DbError) -> bool {
         return false;
     };
     let status = if is_rollback { 500 } else { err.http_status() };
-    let cls = crate::server::routes::migration_stmt_error_class(err, false);
+    let cls = if is_rollback {
+        crate::server::routes::migration_rollback_stmt_error_class(err, false)
+    } else {
+        crate::server::routes::migration_stmt_error_class(err, false)
+    };
     let resp = HttpResponse::error_json(status, &err.to_string())
         .with_header("X-TrajectDB-Error-Class", cls);
     match classify_local_http_write_response(
@@ -112913,6 +112917,484 @@ mod shared_refusal_tests {
                 );
                 thread::sleep(Duration::from_millis(25));
             }
+        }
+    }
+
+    #[test]
+    fn migration_alter_error_would_be_recorded_halts_on_rollback_missing_key_and_payload_levels() {
+        let dir = sr_temp_dir("mig_alter_rb_missing_key");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let grp = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("shard_0"),
+            db,
+        ))
+        .unwrap();
+
+        let state = MigrationEntryState {
+            index: 42,
+            term: 1,
+            done: 0,
+            stmt_counter: 0,
+            letters: vec![b'I'],
+            catalog_hash: None,
+            action_done: None,
+            failed: None,
+        };
+
+        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+            crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+        );
+        let scope = ScopedRaftApplyEntry::enter(0, 42);
+        scope.set_migration_handle(Some(MigrationApplyHandle {
+            path: dir.join("migration_entry.state"),
+            index: 42,
+            term: 1,
+            may_have_run_before: false,
+            is_locally_proposed: true,
+            principal_flags: (true, true, true),
+            runtime: Arc::clone(&grp.runtime),
+            refusal_decision: std::rc::Rc::new(std::cell::Cell::new(None)),
+            group_migration_hook: Arc::clone(&grp.test_migration_hook),
+        }));
+
+        // Rollback ALTER TABLE hitting missing-key / KMS / vault PermissionDenied must NOT be
+        // treated as recorded even when is_locally_proposed == true at level 3.
+        {
+            let _alter = ScopedMigrationAlterCtx::enter(
+                state.clone(),
+                0,
+                None,
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                true,
+            );
+            for msg in [
+                "SQL ALTER TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts",
+                "column 'secret' requires encryption key 'k_missing', which is not found or cryptographically shredded",
+                "column 'secret' is ENCRYPTED with database master key, but no master KMS KeyRing is configured",
+                "active KMS key missing or locked",
+                "KMS vault kms/named_keys.tae2 is locked; refusing to issue erasure proof",
+            ] {
+                let err = DbError::PermissionDenied(msg.into());
+                assert!(
+                    !migration_alter_error_would_be_recorded(&err),
+                    "rollback ALTER missing-key error must return false (halt), not true: {msg}"
+                );
+            }
+            // Genuine RBAC refusal on rollback IS recorded on the proposing leader at level 3.
+            let rbac_err = DbError::PermissionDenied(
+                "role 'admin_no_spans' lacks write/admin privilege for ALTER TABLE 't'".into(),
+            );
+            assert!(
+                migration_alter_error_would_be_recorded(&rbac_err),
+                "rollback ALTER genuine RBAC refusal on proposer at level 3 must be recorded"
+            );
+        }
+
+        // Follower without leader refusal must NOT record rollback ALTER RBAC refusal.
+        scope.set_migration_handle(Some(MigrationApplyHandle {
+            path: dir.join("migration_entry.state"),
+            index: 42,
+            term: 1,
+            may_have_run_before: false,
+            is_locally_proposed: false,
+            principal_flags: (true, true, true),
+            runtime: Arc::clone(&grp.runtime),
+            refusal_decision: std::rc::Rc::new(std::cell::Cell::new(None)),
+            group_migration_hook: Arc::clone(&grp.test_migration_hook),
+        }));
+        {
+            let _alter = ScopedMigrationAlterCtx::enter(
+                state.clone(),
+                0,
+                None,
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                true,
+            );
+            let rbac_err = DbError::PermissionDenied(
+                "role 'admin_no_spans' lacks write/admin privilege for ALTER TABLE 't'".into(),
+            );
+            assert!(
+                !migration_alter_error_would_be_recorded(&rbac_err),
+                "rollback ALTER RBAC refusal on undecided follower must return false"
+            );
+        }
+
+        // Bonus P3 check: rollback payload_too_large at HTTP 500 records at level 3 when decided,
+        // halts when undecided, and halts at levels 1-2 even when decided.
+        let ptl_resp = HttpResponse::error_json(500, "Payload too large: oversized rollback")
+            .with_header("X-TrajectDB-Error-Class", "payload_too_large");
+        assert!(
+            classify_local_http_write_response(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                &ptl_resp,
+                (true, true, true),
+                true,
+            )
+            .is_ok(),
+            "level 3: decided rollback payload_too_large must record"
+        );
+        assert!(
+            classify_local_http_write_response(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                &ptl_resp,
+                (true, true, true),
+                false,
+            )
+            .is_err(),
+            "level 3: undecided rollback payload_too_large must halt"
+        );
+        for level in [1u32, 2u32] {
+            let _l = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+            assert!(
+                classify_local_http_write_response(
+                    "POST",
+                    "/api/v1/admin/migrations/rollback",
+                    &ptl_resp,
+                    (true, true, true),
+                    true,
+                )
+                .is_err(),
+                "level {level}: rollback payload_too_large must halt as in v1.13.2"
+            );
+        }
+
+        drop(scope);
+        drop(_level);
+        drop(grp);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limits_refusal_level3_rollback_keyless_leader_kms_and_encrypted_dml_halt() {
+        let master_key = [0x6Du8; 32];
+
+        // Part A: Keyless leader (node 0 = None) + 2 keyed followers (nodes 1, 2 = Some(kr)):
+        // rollback running `SHRED ENCRYPTION KEY 'k_rb'` commits in the Raft log and hits
+        // `ensure_named_key_ring` on the keyless leader, which must tag the missing master KMS
+        // KeyRing error `node_local` and halt instead of recording HTTP 500 and diverging from
+        // the two keyed followers that shred `'k_rb'` cleanly.
+        {
+            let kr1 = KeyRing::new(1, master_key);
+            let kr2 = KeyRing::new(1, master_key);
+            kr1.register_named_key("k_rb", [0x51u8; 32]).unwrap();
+            kr2.register_named_key("k_rb", [0x51u8; 32]).unwrap();
+            let cluster = SrCluster::spawn(
+                "lr_rb_keyless_leader_shred",
+                [None, Some(kr1), Some(kr2)],
+                None,
+                60_000,
+            );
+            let elect_dl = Instant::now() + Duration::from_secs(10);
+            while cluster.leader_idx() != 0 {
+                let cur = cluster.leader_idx();
+                let st = cluster.node(cur).shard_status(0).unwrap();
+                cluster.group(cur).step_down_for_transfer();
+                let _ = cluster.node(cur).transport.send_timeout_now(
+                    &cluster.addrs[0],
+                    0,
+                    st.current_term,
+                    (cur + 1) as u64,
+                    1,
+                );
+                thread::sleep(Duration::from_millis(80));
+                assert!(
+                    Instant::now() < elect_dl,
+                    "timed out electing keyless node 0 as leader"
+                );
+            }
+            cluster.wait_settled(Duration::from_secs(10));
+            assert_eq!(cluster.leader_idx(), 0, "node 0 (keyless) must be leader");
+
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_shred_rb_leader",
+                    &["CREATE TABLE shred_rb_l_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+            let base_applied = cluster.node(0).shard_status(0).unwrap().last_applied;
+
+            let rb_body =
+                br#"{"version":"v_shred_rb_leader","inverse_sqls":["SHRED ENCRYPTION KEY 'k_rb'"]}"#;
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+                Duration::from_secs(2),
+            );
+            assert!(
+                res.is_err(),
+                "keyless leader must halt on SHRED ENCRYPTION KEY rollback instead of recording 500 and diverging: {res:?}"
+            );
+            let dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let st = cluster.node(0).shard_status(0).unwrap();
+                let leader_halted = (cluster.db(0).is_multi_raft_apply_halted()
+                    || cluster.group(0).apply_halted_index().is_some())
+                    && st.commit_index > base_applied;
+                if leader_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "keyless leader node 0 did not commit+halt on SHRED ENCRYPTION KEY rollback (base_applied={base_applied}): {st:?}"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            let st0 = cluster.node(0).shard_status(0).unwrap();
+            assert!(
+                st0.commit_index > base_applied,
+                "SHRED ENCRYPTION KEY rollback must have committed in Raft log: {st0:?}"
+            );
+            assert_eq!(
+                st0.last_applied, base_applied,
+                "keyless leader must not advance last_applied past SHRED ENCRYPTION KEY rollback: {st0:?}"
+            );
+        }
+
+        // Part B: All-keyless [None, None, None] cluster running `SHRED ENCRYPTION KEY IF EXISTS 'k_rb_all'`
+        // inside rollback at level 3 must commit and halt all 3 servers.
+        {
+            let cluster = SrCluster::spawn(
+                "lr_rb_all_keyless_shred",
+                [None, None, None],
+                None,
+                60_000,
+            );
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_shred_rb_all",
+                    &["CREATE TABLE shred_rb_a_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+            let base_applied = cluster.node(0).shard_status(0).unwrap().last_applied;
+
+            let rb_body = br#"{"version":"v_shred_rb_all","inverse_sqls":["SHRED ENCRYPTION KEY IF EXISTS 'k_rb_all'"]}"#;
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+                Duration::from_secs(2),
+            );
+            assert!(
+                res.is_err(),
+                "all-keyless cluster must halt proposing leader on SHRED ENCRYPTION KEY rollback: {res:?}"
+            );
+            let dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let all_halted = (0..3).all(|i| {
+                    let st = cluster.node(i).shard_status(0).unwrap();
+                    (cluster.db(i).is_multi_raft_apply_halted()
+                        || cluster.group(i).apply_halted_index().is_some())
+                        && st.commit_index > base_applied
+                });
+                if all_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "all 3 keyless servers must commit+halt on SHRED ENCRYPTION KEY rollback (base_applied={base_applied}): {:?}",
+                    (0..3)
+                        .map(|i| (
+                            i,
+                            cluster.db(i).is_multi_raft_apply_halted(),
+                            cluster.node(i).shard_status(0),
+                        ))
+                        .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            for i in 0..3 {
+                assert_eq!(
+                    cluster.node(i).shard_status(0).unwrap().last_applied,
+                    base_applied,
+                    "node {i} must not advance last_applied past SHRED ENCRYPTION KEY rollback"
+                );
+            }
+        }
+
+        // Part C: Encrypted-column DML (`INSERT` into table with database-master-key ENCRYPTED column)
+        // when the proposing leader's master KeyRing is locked while followers keep active master keys:
+        // leader hits `column 'secret' is ENCRYPTED with database master key, but no master KMS KeyRing
+        // is configured` and must halt cleanly instead of recording HTTP 500 and diverging from followers.
+        {
+            let krs = [
+                KeyRing::new(1, master_key),
+                KeyRing::new(1, master_key),
+                KeyRing::new(1, master_key),
+            ];
+            let cluster = SrCluster::spawn(
+                "lr_rb_enc_dml_leader_halt",
+                [Some(krs[0].clone()), Some(krs[1].clone()), Some(krs[2].clone())],
+                None,
+                60_000,
+            );
+            let r_tbl = cluster.propose_sql_http(
+                "CREATE TABLE enc_dml_rb (id Int64, secret String ENCRYPTED) ENGINE = MergeTree ORDER BY id",
+                sr_admin_headers(),
+            );
+            assert_eq!(r_tbl.http_status, Some(200));
+            cluster.wait_all_applied(r_tbl.index, Duration::from_secs(10));
+
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_enc_dml_rb",
+                    &["CREATE TABLE enc_dml_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let li = cluster.leader_idx();
+            let base_applied = cluster.node(li).shard_status(0).unwrap().last_applied;
+            krs[li].lock_and_zeroize().unwrap();
+
+            let rb_body = br#"{"version":"v_enc_dml_rb","inverse_sqls":["INSERT INTO enc_dml_rb (id, secret) VALUES (1, 's')"]}"#;
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+                Duration::from_secs(2),
+            );
+            assert!(
+                res.is_err(),
+                "locked-KeyRing leader must halt on encrypted-column INSERT rollback instead of diverging: {res:?}"
+            );
+            let dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let st = cluster.node(li).shard_status(0).unwrap();
+                let leader_halted = (cluster.db(li).is_multi_raft_apply_halted()
+                    || cluster.group(li).apply_halted_index().is_some())
+                    && st.commit_index > base_applied;
+                if leader_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "locked-KeyRing leader {li} did not commit+halt on encrypted-column INSERT rollback (base_applied={base_applied}): {st:?}"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            let st_li = cluster.node(li).shard_status(0).unwrap();
+            assert!(
+                st_li.commit_index > base_applied,
+                "encrypted-column INSERT rollback must have committed in Raft log: {st_li:?}"
+            );
+            assert_eq!(
+                st_li.last_applied, base_applied,
+                "locked-KeyRing leader must not advance last_applied past encrypted-column INSERT rollback: {st_li:?}"
+            );
+        }
+
+        // Part D: Named-key encrypted-column DML (`INSERT` into table with `ENCRYPTED WITH KEY 'k_dml'`)
+        // when the proposing leader has an unlocked master KeyRing (so `blocked_by_own_state()` is
+        // false) but lacks `'k_dml'` while followers retain `'k_dml'`: leader must halt cleanly
+        // instead of recording HTTP 500 and diverging from keyed followers.
+        {
+            let krs = [
+                KeyRing::new(1, master_key),
+                KeyRing::new(1, master_key),
+                KeyRing::new(1, master_key),
+            ];
+            for kr in &krs {
+                kr.register_named_key("k_dml", [0x53u8; 32]).unwrap();
+            }
+            let cluster = SrCluster::spawn(
+                "lr_rb_named_dml_leader_halt",
+                [Some(krs[0].clone()), Some(krs[1].clone()), Some(krs[2].clone())],
+                None,
+                60_000,
+            );
+            let r_tbl = cluster.propose_sql_http(
+                "CREATE TABLE enc_named_dml_rb (id Int64, secret String ENCRYPTED WITH KEY 'k_dml') ENGINE = MergeTree ORDER BY id",
+                sr_admin_headers(),
+            );
+            assert_eq!(r_tbl.http_status, Some(200));
+            cluster.wait_all_applied(r_tbl.index, Duration::from_secs(10));
+
+            let rec_mig = cluster.propose_http(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                &sr_migration_body(
+                    "v_enc_named_dml_rb",
+                    &["CREATE TABLE enc_named_dml_src (id Int64) ENGINE = MergeTree ORDER BY id"],
+                ),
+                sr_admin_headers(),
+            );
+            assert_eq!(rec_mig.http_status, Some(200));
+            cluster.wait_all_applied(rec_mig.index, Duration::from_secs(10));
+
+            let li = cluster.leader_idx();
+            let base_applied = cluster.node(li).shard_status(0).unwrap().last_applied;
+            assert!(krs[li].shred_named_key("k_dml").unwrap());
+
+            let rb_body = br#"{"version":"v_enc_named_dml_rb","inverse_sqls":["INSERT INTO enc_named_dml_rb (id, secret) VALUES (1, 's')"]}"#;
+            let res = cluster.try_propose_http(
+                "POST",
+                "/api/v1/admin/migrations/rollback",
+                "",
+                rb_body,
+                sr_admin_headers(),
+                Duration::from_secs(2),
+            );
+            assert!(
+                res.is_err(),
+                "named-keyless leader must halt on encrypted-column INSERT rollback instead of diverging: {res:?}"
+            );
+            let dl = Instant::now() + Duration::from_secs(5);
+            loop {
+                let st = cluster.node(li).shard_status(0).unwrap();
+                let leader_halted = (cluster.db(li).is_multi_raft_apply_halted()
+                    || cluster.group(li).apply_halted_index().is_some())
+                    && st.commit_index > base_applied;
+                if leader_halted {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "named-keyless leader {li} did not commit+halt on encrypted-column INSERT rollback (base_applied={base_applied}): {st:?}"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            let st_li = cluster.node(li).shard_status(0).unwrap();
+            assert!(
+                st_li.commit_index > base_applied,
+                "named-key encrypted-column INSERT rollback must have committed in Raft log: {st_li:?}"
+            );
+            assert_eq!(
+                st_li.last_applied, base_applied,
+                "named-keyless leader must not advance last_applied past encrypted-column INSERT rollback: {st_li:?}"
+            );
         }
     }
 }

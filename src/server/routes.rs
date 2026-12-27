@@ -20274,15 +20274,128 @@ fn is_deterministic_migration_analyze_permission_refusal(
 }
 
 /// Returns `true` when `e` is a `DbError::PermissionDenied` caused by a missing node-local
-/// encryption key or an unconfigured master KMS KeyRing. Inspects `e` directly rather than any
-/// formatted rollback reply that echoes caller SQL or migration version text.
+/// encryption key, an unconfigured or locked master KMS KeyRing, a vault-only KeyRing unable to
+/// seal WAL or encrypted stores, or a node-local TDE encryption state mismatch. Inspects `e`
+/// directly with anchored prefixes/suffixes rather than any formatted rollback reply that echoes
+/// caller SQL or migration version text, so ordinary RBAC/authorization refusals (even when table
+/// names, comments, or migration versions repeat key/KMS wording) never match.
 fn is_missing_encryption_key_permission_denied(e: &crate::error::DbError) -> bool {
-    matches!(
-        e,
-        crate::error::DbError::PermissionDenied(msg)
-            if msg.contains("requires encryption key")
-                || msg.contains("requires a configured master KMS KeyRing")
-    )
+    let crate::error::DbError::PermissionDenied(msg) = e else {
+        return false;
+    };
+    let msg = msg.as_str();
+
+    if msg == crate::storage::wal::VAULT_ONLY_WAL_REFUSAL
+        || matches!(
+            msg,
+            "active KMS key missing or locked"
+                | "durable named keys require an active master key"
+                | "stateless storage has no durable named-key vault for CREATE or ROTATE"
+                | "PITR requires an unlocked master key"
+                | "KeyRing required"
+                | "encrypted .ctseg block requires database master KMS key"
+                | "missing tape purge ledger encryption key"
+                | "cannot persist deferred GDPR purge ledger while TDE KeyRing is locked or missing"
+                | "branches/catalog.json is KMS-encrypted; database master KeyRing is required"
+                | "branch catalog is KMS-encrypted; cannot persist while master KeyRing is locked or missing"
+                | "SHRD01 block is KMS AEAD encrypted; KeyRing is required"
+                | "TEXT01 external catalog is KMS TDE-encrypted but no KeyRing was provided"
+                | "refusing to upgrade MerkleDagStore without an active master encryption key"
+                | "refusing to persist plaintext credentials without a KMS KeyRing"
+                | "streaming state file is KMS-encrypted and requires a KeyRing"
+                | "plaintext streaming state file rejected while KMS KeyRing is configured (TDE downgrade protection)"
+        )
+    {
+        return true;
+    }
+
+    if msg.starts_with(
+        "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing",
+    ) || msg.starts_with(
+        "SQL ALTER TABLE with ENCRYPTED columns requires a configured master KMS KeyRing",
+    ) || msg.starts_with(
+        "ENCRYPTED / ENCRYPTED WITH KEY requires a configured master KMS KeyRing",
+    ) || msg.starts_with(
+        "cannot create, rotate, or use durable named encryption keys without a configured master KMS KeyRing",
+    ) || msg.starts_with(
+        "refusing to register named encryption keys without a master KMS KeyRing",
+    ) || msg.starts_with("KMS KeyRing is locked;")
+        || (msg.starts_with("KMS vault ") && msg.contains(" is locked;"))
+        || msg.starts_with("KMS envelope manager is locked")
+        || msg.starts_with("KMS envelope manager was locked concurrently")
+        || (msg.starts_with("protection class ")
+            && (msg.contains(" is LOCKED;")
+                || msg.contains("cryptographically shredded")
+                || msg.contains("lock state changed concurrently")))
+        || msg.starts_with("database switched to read-only after a failed encryption key rotation")
+    {
+        return true;
+    }
+
+    (msg.starts_with("encryption key '")
+        && (msg.ends_with("' not found or cryptographically shredded")
+            || msg.ends_with(" not found or shredded")
+            || msg.ends_with("' was concurrently shredded or locked")
+            || msg.ends_with(" was concurrently retired or shredded")
+            || msg.ends_with(" was concurrently rotated or replaced")))
+        || (msg.starts_with("master KMS key version ")
+            && (msg.ends_with(" was concurrently retired or locked")
+                || msg.ends_with(" was concurrently rotated or replaced")))
+        || (msg.starts_with("column '")
+            && (msg.ends_with(
+                "' is ENCRYPTED with database master key, but no master KMS KeyRing is configured",
+            ) || (msg.contains("' requires encryption key '")
+                && msg.ends_with("', which is not found or cryptographically shredded"))))
+        || ((msg.starts_with("table '")
+            || msg.starts_with("remote .ctseg '")
+            || msg.starts_with("custom table '")
+            || msg.starts_with("custom_tables catalog at '")
+            || msg.starts_with(".ctseg '")
+            || msg.starts_with("remote custom_tables manifest"))
+            && msg.ends_with("; database master KMS KeyRing is required"))
+        || (msg.starts_with("table '")
+            && msg.ends_with(" while database master KMS KeyRing is locked"))
+        || (msg.starts_with("cannot encrypt .ctseg block for '")
+            && msg.ends_with(" without KMS KeyRing"))
+        || (msg.starts_with("encrypted .ctseg ") && msg.ends_with(" requires KMS KeyRing"))
+        || (msg.starts_with("cannot write WAL for table '")
+            && msg.ends_with("' with ENCRYPTED columns without KMS KeyRing"))
+        || (msg.starts_with("encrypted WAL ")
+            && msg.ends_with("' requires database master KMS KeyRing"))
+        || (msg.starts_with("WAL for table '")
+            && msg.ends_with("' contains encrypted columns; KMS KeyRing required"))
+        || (msg.starts_with("encrypted .tivf ") && msg.ends_with(" requires active master key"))
+        || (msg.starts_with("encrypted catalog metadata delta at '")
+            && msg.ends_with("' requires master key"))
+        || (msg.starts_with("encrypted ")
+            && msg.ends_with(" present but KeyRing has no master key"))
+        || ((msg.starts_with("CATV3 ") || msg.starts_with("CATL3 "))
+            && msg.ends_with(" is KMS AEAD encrypted; KeyRing required"))
+        || (msg.ends_with(" is encrypted; master KMS KeyRing required") && !msg.contains('\''))
+        || (msg.starts_with("plaintext ")
+            && (msg.ends_with(" rejected under active master KMS KeyRing")
+                || msg.ends_with(
+                    " rejected while KMS KeyRing is configured (downgrade protection)",
+                )))
+        || (msg.starts_with("cannot write plaintext ")
+            && msg.ends_with(" while TDE KeyRing is required or locked"))
+        || (msg.starts_with("refusing to write ")
+            && (msg.ends_with(" while KMS KeyRing is locked")
+                || msg.ends_with(" while the KMS KeyRing is locked")
+                || msg.ends_with(" while KMS encryption is required and KeyRing is locked")))
+        || (msg.starts_with("refusing to strip ")
+            && (msg.contains("KMS KeyRing") || msg.contains("TDE KeyRing"))
+            && msg.ends_with("(downgrade protection)"))
+        || (msg.starts_with("refusing to export custom table '")
+            && msg.ends_with("(configure a master KMS KeyRing)"))
+        || (msg.starts_with("WAN outbound log segment '")
+            && (msg.ends_with("' is encrypted; the key ring is required to open it")
+                || msg.ends_with("refusing to read plaintext replication records")))
+        || ((msg.ends_with(" file is KMS-encrypted (TDE); KeyRing required to open")
+            || msg.ends_with(
+                " file is unencrypted plaintext, refusing downgrade under active KeyRing TDE",
+            ))
+            && !msg.contains('\''))
 }
 
 pub(crate) fn migration_stmt_error_class(
@@ -20293,6 +20406,22 @@ pub(crate) fn migration_stmt_error_class(
         "deterministic_client"
     } else {
         migration_error_class(stmt_err)
+    }
+}
+
+/// `X-TrajectDB-Error-Class` for a statement failure inside `/api/v1/admin/migrations/rollback`.
+/// Node-local missing encryption key, unconfigured or locked master KMS KeyRing, and TDE state
+/// `DbError::PermissionDenied` errors are tagged `"node_local"` instead of `"permission_denied"`
+/// so rollback apply halts on any replica missing required key material rather than advancing past
+/// the entry and diverging from keyed replicas.
+pub(crate) fn migration_rollback_stmt_error_class(
+    stmt_err: &crate::error::DbError,
+    is_analyze_table_stmt: bool,
+) -> &'static str {
+    if is_missing_encryption_key_permission_denied(stmt_err) {
+        "node_local"
+    } else {
+        migration_stmt_error_class(stmt_err, is_analyze_table_stmt)
     }
 }
 
@@ -21242,11 +21371,7 @@ fn handle_admin_rollback_migration(
                     JsonValue::Int(rolled_back_stmts as i64),
                 );
                 resp_map.insert("error".into(), JsonValue::String(err_msg.clone()));
-                let rollback_err_class = if is_missing_encryption_key_permission_denied(&e) {
-                    "node_local"
-                } else {
-                    migration_stmt_error_class(&e, rb_is_analyze)
-                };
+                let rollback_err_class = migration_rollback_stmt_error_class(&e, rb_is_analyze);
                 let candidate_resp =
                     HttpResponse::json(500, JsonValue::Object(resp_map).to_canonical_string())
                         .with_header("X-TrajectDB-Error-Class", rollback_err_class);
@@ -36956,6 +37081,204 @@ mod edge_sync_tests {
             "echoed SQL/version phrases must not misclassify RBAC PermissionDenied as node_local; body={}",
             String::from_utf8_lossy(&resp_echoed.body)
         );
+
+        drop(db1);
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_migration_rollback_missing_key_covers_all_kms_and_vault_paths() {
+        use crate::crypto::aead::KeyRing;
+        use crate::error::DbError;
+
+        let class_of = |r: &HttpResponse| {
+            r.extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-error-class"))
+                .map(|(_, v)| v.clone())
+        };
+
+        // End-to-end HTTP rollback checks on reachable missing-key / locked-key paths:
+        // (a) CREATE ENCRYPTION KEY without a master KMS KeyRing.
+        let dir1 = std::env::temp_dir().join(format!(
+            "trajectdb_rb_create_key_nokms_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir1);
+        let db1 = TrajectDb::open(DbConfig::new(&dir1)).unwrap();
+        let resp_create_key = handle_request(
+            &db1,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"version":"v_rb_ck","inverse_sqls":["CREATE ENCRYPTION KEY 'k_rb_u'"]}"#
+                    .to_vec(),
+            },
+        );
+        assert_eq!(resp_create_key.status, 500);
+        assert_eq!(
+            class_of(&resp_create_key).as_deref(),
+            Some("node_local"),
+            "CREATE ENCRYPTION KEY without master KMS on rollback must be tagged node_local; body={}",
+            String::from_utf8_lossy(&resp_create_key.body)
+        );
+
+        // (b) INSERT into a table with a database-master-key ENCRYPTED column once the KeyRing is locked.
+        let dir2 = std::env::temp_dir().join(format!(
+            "trajectdb_rb_dml_locked_kms_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let kr2 = KeyRing::new(1, [0x5Au8; 32]);
+        let mut cfg2 = DbConfig::new(&dir2);
+        cfg2.key_ring = Some(kr2.clone());
+        let db2 = TrajectDb::open(cfg2).unwrap();
+        db2.query(
+            "CREATE TABLE enc_dml_u (id Int64, secret String ENCRYPTED) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        kr2.lock_and_zeroize().unwrap();
+        let resp_dml = handle_request(
+            &db2,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/rollback".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"version":"v_rb_dml","inverse_sqls":["INSERT INTO enc_dml_u (id, secret) VALUES (1, 's')"]}"#
+                    .to_vec(),
+            },
+        );
+        assert_eq!(resp_dml.status, 500);
+        assert_eq!(
+            class_of(&resp_dml).as_deref(),
+            Some("node_local"),
+            "encrypted-column INSERT without active master KMS on rollback must be tagged node_local; body={}",
+            String::from_utf8_lossy(&resp_dml.body)
+        );
+
+        // Direct checks across all node-local key / KMS / vault / TDE PermissionDenied messages.
+        let node_local_msgs = [
+            "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts",
+            "SQL ALTER TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts",
+            "ENCRYPTED / ENCRYPTED WITH KEY requires a configured master KMS KeyRing so keys are sealed durably across restarts",
+            "cannot create, rotate, or use durable named encryption keys without a configured master KMS KeyRing (--kms-key-file, --kms-key-env, or --kms-provider); keys would not survive restart",
+            "refusing to register named encryption keys without a master KMS KeyRing to seal kms/named_keys.tae2 durably",
+            "stateless storage has no durable named-key vault for CREATE or ROTATE",
+            "durable named keys require an active master key",
+            "column 'secret' is ENCRYPTED with database master key, but no master KMS KeyRing is configured",
+            "column 'secret' requires encryption key 'k_missing', which is not found or cryptographically shredded",
+            "encryption key 'k_missing' not found or cryptographically shredded",
+            "encryption key 'k_missing' version 2 not found or shredded",
+            "encryption key 'k_missing' was concurrently shredded or locked",
+            "encryption key 'k_missing' version 2 was concurrently retired or shredded",
+            "encryption key 'k_missing' version 2 was concurrently rotated or replaced",
+            "master KMS key version 1 was concurrently retired or locked",
+            "master KMS key version 1 was concurrently rotated or replaced",
+            "active KMS key missing or locked",
+            crate::storage::wal::VAULT_ONLY_WAL_REFUSAL,
+            "encrypted .ctseg block requires database master KMS key",
+            "table 't' contains TDE-encrypted segments; database master KMS KeyRing is required",
+            "table 't' contains TDE-encrypted memtable rows; database master KMS KeyRing is required",
+            "remote .ctseg 'obj' is TDE-encrypted; database master KMS KeyRing is required",
+            "custom table 't' manifest.json is TDE-encrypted; database master KMS KeyRing is required",
+            "custom_tables catalog at '/tmp/c' is TDE-encrypted; database master KMS KeyRing is required",
+            ".ctseg '/tmp/s' directory is TDE-encrypted; database master KMS KeyRing is required",
+            "remote custom_tables manifest is TDE-encrypted; database master KMS KeyRing is required",
+            "table 't' is TDE-encrypted; cannot insert while database master KMS KeyRing is locked",
+            "cannot encrypt .ctseg block for 't' col_id=1 without KMS KeyRing",
+            "encrypted .ctseg block for 't' col_id=1 requires KMS KeyRing",
+            "encrypted .ctseg tiled block requires KMS KeyRing",
+            "cannot write WAL for table 't' with ENCRYPTED columns without KMS KeyRing",
+            "encrypted WAL for table 't' requires database master KMS KeyRing",
+            "WAL for table 't' contains encrypted columns; KMS KeyRing required",
+            "KeyRing required",
+            "branches/catalog.json is KMS-encrypted; database master KeyRing is required",
+            "branch catalog is KMS-encrypted; cannot persist while master KeyRing is locked or missing",
+            "SHRD01 block is KMS AEAD encrypted; KeyRing is required",
+            "CATV3 root manifest is KMS AEAD encrypted; KeyRing required",
+            "CATL3 leaf block is KMS AEAD encrypted; KeyRing required",
+            "TEXT01 external catalog is KMS TDE-encrypted but no KeyRing was provided",
+            "encrypted .tivf raw-id block requires active master key",
+            "encrypted .tivf raw-id directory requires active master key",
+            "encrypted catalog metadata delta at '/tmp/m' requires master key",
+            "missing tape purge ledger encryption key",
+            "cannot persist deferred GDPR purge ledger while TDE KeyRing is locked or missing",
+            "ivf_delta.bin is encrypted; master KMS KeyRing required",
+            "encrypted kms/shredded_keys.tae2 present but KeyRing has no master key",
+            "cannot write plaintext kms/shredded_keys.json while TDE KeyRing is required or locked",
+            "KMS KeyRing is locked; refusing cryptographic/persistence operation",
+            "KMS vault kms/named_keys.tae2 is locked; refusing to issue erasure proof",
+            "KMS vault kms/named_keys.tae2 is locked; cannot verify live key erasure status",
+            "KMS envelope manager is locked and zeroized",
+            "KMS envelope manager was locked concurrently during DEK unwrap",
+            "protection class C (NSFileProtectionComplete) is LOCKED; call unlock_class() first",
+            "refusing to write plaintext ivf_delta.bin while KMS KeyRing is locked",
+            "refusing to write plaintext compaction_edges.log while KMS encryption is required and KeyRing is locked",
+            "refusing to persist plaintext credentials without a KMS KeyRing",
+            "streaming state file is KMS-encrypted and requires a KeyRing",
+        ];
+        for msg in node_local_msgs {
+            let err = DbError::PermissionDenied(msg.into());
+            assert_eq!(
+                migration_rollback_stmt_error_class(&err, false),
+                "node_local",
+                "expected migration_rollback_stmt_error_class == node_local for: {msg}"
+            );
+            assert_eq!(
+                migration_rollback_stmt_error_class(&err, true),
+                "node_local",
+                "expected ANALYZE rollback missing-key error == node_local for: {msg}"
+            );
+            assert_eq!(
+                migration_error_class(&err),
+                "permission_denied",
+                "migration_error_class must remain untouched for /migrations/record: {msg}"
+            );
+            assert_eq!(
+                migration_stmt_error_class(&err, false),
+                "permission_denied",
+                "migration_stmt_error_class must remain untouched for /migrations/record: {msg}"
+            );
+        }
+
+        // Ordinary RBAC/authorization PermissionDenied messages (including SUPERUSER KMS role checks
+        // and decoy object names repeating key/KMS phrases) must NOT match.
+        let rbac_msgs = [
+            "role 'admin_no_spans' lacks SELECT privilege on table 'spans'",
+            "permission denied: role 'viewer' must be SUPERUSER for IAM/RLS/KMS/compliance/external-table/streaming/geo-residency management",
+            "role 'admin_no_spans' lacks WRITE privilege on table 'requires encryption key'",
+            "permission denied for role 'viewer' on table 'active KMS key missing or locked'",
+            "cross-tenant access denied: cannot drop rollup view 'KMS KeyRing required'",
+            "object access denied",
+            "only an admin may modify or drop an unowned object",
+            "forbidden: superuser privilege required for PROVE ERASURE",
+            "geo_residency_violation: tenant 'eu' writes rejected in region 'us-east'",
+        ];
+        for msg in rbac_msgs {
+            let err = DbError::PermissionDenied(msg.into());
+            assert!(
+                !is_missing_encryption_key_permission_denied(&err),
+                "RBAC/policy refusal must NOT be classified as missing encryption key: {msg}"
+            );
+            let expected = if msg.starts_with("geo_residency_violation: ") {
+                "geo_residency_violation"
+            } else {
+                "permission_denied"
+            };
+            assert_eq!(
+                migration_rollback_stmt_error_class(&err, false),
+                expected,
+                "RBAC/policy rollback refusal must keep {expected}: {msg}"
+            );
+        }
+        assert!(!is_missing_encryption_key_permission_denied(
+            &DbError::InvalidArgument("active KMS key missing or locked".into())
+        ));
 
         drop(db1);
         drop(db2);
