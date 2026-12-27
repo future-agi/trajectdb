@@ -63558,19 +63558,28 @@ mod tests {
             writes.iter().map(|(k, _)| k).collect::<Vec<_>>()
         );
 
-        // Sending only the shorter column shape produces the exact same Idempotency-Key as
-        // the second statement above (derived from column list, not statement position).
+        // Sending a single-row statement with the same shorter column shape carries different
+        // statement row indices ([0] vs [1, 3, ..., 999]), so its derived Idempotency-Key must
+        // differ from writes[1], while retrying the same single-row statement produces the exact
+        // same key.
         let short_sql = format!(
             "INSERT INTO spans (trace_id, span_id, name, model) VALUES ('{t_s1}', '0000000000009999', dictGet('labels', 'value', 'a'))"
         );
         let resp2 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs)
             .expect("short dict insert must be handled");
         assert_eq!(resp2.status, 200);
+        let resp3 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs)
+            .expect("retry of short dict insert must be handled");
+        assert_eq!(resp3.status, 200);
         let writes_after = s1_writes.lock().unwrap().clone();
-        assert_eq!(writes_after.len(), 3);
-        assert_eq!(
+        assert_eq!(writes_after.len(), 4);
+        assert_ne!(
             writes_after[2].0, writes_after[1].0,
-            "same column list at position 0 must produce the same Idempotency-Key as at position 1"
+            "different statement row indices must produce distinct Idempotency-Keys"
+        );
+        assert_eq!(
+            writes_after[3].0, writes_after[2].0,
+            "repeating the same split must produce the exact same Idempotency-Key"
         );
     }
 
