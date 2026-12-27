@@ -8028,3 +8028,363 @@ fn apply_retention_case11_wrong_mark_emits_single_not_due_log_line() {
     let _ = fs::remove_dir_all(&reader_dir);
     let _ = fs::remove_dir_all(&inspect_dir);
 }
+
+
+fn hnsw_oversize_test_cfg(
+    dir: &Path,
+    vector_dim: usize,
+    key_ring: Option<KeyRing>,
+) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.vector_dim = vector_dim;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.key_ring = key_ring;
+    cfg
+}
+
+fn hnsw_oversize_test_spans(
+    base_ns: u64,
+    first_start_ns: u64,
+    first_user: &str,
+) -> (Vec<Span>, Vec<f32>, Vec<f32>) {
+    let mut out = Vec::with_capacity(9);
+    let mut first_v3 = Vec::new();
+    for i in 0..8usize {
+        let angle = (i as f32) * 0.37 + 0.1;
+        let emb = vec![angle.cos(), angle.sin(), 0.25 + (i as f32) * 0.1];
+        if i == 0 {
+            first_v3 = emb.clone();
+        }
+        let start = if i == 0 {
+            first_start_ns
+        } else {
+            base_ns + (i as u64) * 1_000
+        };
+        out.push(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("hnsw_v3_{i}"),
+            user_id: if i == 0 {
+                first_user.to_string()
+            } else {
+                "bob".to_string()
+            },
+            start_ns: start,
+            end_ns: start + 500,
+            embedding: Some(emb),
+            ..Span::default()
+        });
+    }
+    let v4 = vec![0.4, 0.5, 0.6, 0.7];
+    out.push(Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "hnsw_v4_0".to_string(),
+        user_id: "bob".to_string(),
+        start_ns: base_ns + 10_000,
+        end_ns: base_ns + 10_500,
+        embedding: Some(v4.clone()),
+        ..Span::default()
+    });
+    (out, first_v3, v4)
+}
+
+fn assert_all_nine_vectors_found(db: &TrajectDb, spans: &[Span], q3: &[f32], q4: &[f32], label: &str) {
+    let hits3 = db.search_vector_raw(q3, 20).unwrap();
+    let ids3: HashSet<(TraceId, SpanId)> =
+        hits3.iter().map(|h| (h.trace_id, h.span_id)).collect();
+    for sp in &spans[..8] {
+        assert!(
+            ids3.contains(&(sp.trace_id, sp.span_id)),
+            "{label}: missing 3-wide span {} after reopen (got {} hits)",
+            sp.name,
+            hits3.len()
+        );
+    }
+    let hits4 = db.search_vector_raw(q4, 20).unwrap();
+    assert!(
+        hits4
+            .iter()
+            .any(|h| h.trace_id == spans[8].trace_id && h.span_id == spans[8].span_id),
+        "{label}: missing 4-wide span after reopen (got {} hits)",
+        hits4.len()
+    );
+}
+
+#[test]
+fn hnsw_oversize_marker_flush_vacuum_backup_verify_and_reopen() {
+    use crate::storage::vector::TestHnswGraphLimitGuard;
+
+    const KEY: [u8; 32] = [0x4B; 32];
+    let now = crate::model::ids::now_unix_nanos();
+
+    for vector_dim in [128usize, 3usize] {
+        for with_key in [false, true] {
+            let label = format!("dim={vector_dim} key={with_key}");
+            let nonce = TraceId::new_random().to_hex();
+            let dir = std::env::temp_dir().join(format!("hnsw-oversize-ops-{vector_dim}-{nonce}"));
+            let backup = dir.with_extension("backup");
+            let kr = || with_key.then(|| KeyRing::new(1, KEY));
+            let (spans, q3, q4) = hnsw_oversize_test_spans(now, now, "alice");
+
+            {
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                let db = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, kr())).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+                db.flush().unwrap();
+                db.vacuum().unwrap();
+                db.backup_to(&backup).unwrap();
+                TrajectDb::verify_backup(&backup).unwrap();
+                let scrub = db.verify_integrity().unwrap();
+                assert!(
+                    scrub.corruptions_found.is_empty(),
+                    "{label}: verify_integrity found corruptions: {:?}",
+                    scrub.corruptions_found
+                );
+            }
+
+            let reopened = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, kr())).unwrap();
+            assert_all_nine_vectors_found(&reopened, &spans, &q3, &q4, &label);
+            drop(reopened);
+
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&backup);
+        }
+    }
+}
+
+#[test]
+fn hnsw_oversize_marker_delete_user_does_not_resurrect_on_reopen() {
+    use crate::storage::vector::TestHnswGraphLimitGuard;
+
+    let now = crate::model::ids::now_unix_nanos();
+
+    for vector_dim in [128usize, 3usize] {
+        for drop_multimodal_stamp in [false, true] {
+            let label = format!("dim={vector_dim} drop_stamp={drop_multimodal_stamp}");
+            let nonce = TraceId::new_random().to_hex();
+            let dir = std::env::temp_dir().join(format!(
+                "hnsw-oversize-deluser-{vector_dim}-{drop_multimodal_stamp}-{nonce}"
+            ));
+            let (spans, alice_v3, v4) = hnsw_oversize_test_spans(now, now, "alice");
+            let alice_tid = spans[0].trace_id;
+            let alice_sid = spans[0].span_id;
+
+            // Step 1: Save full graphs under the normal limit.
+            {
+                let db = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, None)).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+                db.flush().unwrap();
+            }
+
+            if drop_multimodal_stamp {
+                let stamp = dir.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+                assert!(stamp.exists(), "{label}: precondition stamp exists");
+                fs::remove_file(&stamp).unwrap();
+            }
+
+            // Step 2: Reopen, apply limit 200, DELETE USER 'alice', flush(), flush_with_mode(false).
+            {
+                let db = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, None)).unwrap();
+                if drop_multimodal_stamp {
+                    assert!(
+                        !db.inner
+                            .read()
+                            .unwrap()
+                            .indexes
+                            .read()
+                            .unwrap()
+                            .multimodal_synth_ids_current,
+                        "{label}: expected multimodal_synth_ids_current=false after deleting stamp"
+                    );
+                }
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                db.query("DELETE USER 'alice'").unwrap();
+                db.flush().unwrap();
+                db.flush_with_mode(false).unwrap();
+            }
+
+            // Step 3: Reopen and verify Alice's 3-wide vector is gone while surviving 8 remain.
+            let reopened = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, None)).unwrap();
+            let hits3 = reopened.search_vector_raw(&alice_v3, 20).unwrap();
+            let ids3: HashSet<(TraceId, SpanId)> =
+                hits3.iter().map(|h| (h.trace_id, h.span_id)).collect();
+            assert!(
+                !ids3.contains(&(alice_tid, alice_sid)),
+                "{label}: erased user's 3-wide vector resurrected after reopen"
+            );
+            for sp in &spans[1..8] {
+                assert!(
+                    ids3.contains(&(sp.trace_id, sp.span_id)),
+                    "{label}: surviving 3-wide span {} missing after reopen",
+                    sp.name
+                );
+            }
+            let hits4 = reopened.search_vector_raw(&v4, 20).unwrap();
+            assert!(
+                hits4
+                    .iter()
+                    .any(|h| h.trace_id == spans[8].trace_id && h.span_id == spans[8].span_id),
+                "{label}: surviving 4-wide span missing after reopen"
+            );
+            drop(reopened);
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[test]
+fn hnsw_oversize_marker_readonly_and_object_store_primary_startup() {
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use crate::storage::vector::TestHnswGraphLimitGuard;
+
+    const KEY: [u8; 32] = [0x6D; 32];
+    let now = crate::model::ids::now_unix_nanos();
+
+    for vector_dim in [128usize, 3usize] {
+        for with_key in [false, true] {
+            let label = format!("dim={vector_dim} key={with_key}");
+            let nonce = TraceId::new_random().to_hex();
+            let kr = || with_key.then(|| KeyRing::new(1, KEY));
+            let (spans, q3, q4) = hnsw_oversize_test_spans(now, now, "alice");
+
+            // 1. Read-only reopen after flushing an oversize marker for width 3.
+            let ro_dir = std::env::temp_dir().join(format!("hnsw-oversize-ro-{vector_dim}-{nonce}"));
+            {
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                let db = TrajectDb::open(hnsw_oversize_test_cfg(&ro_dir, vector_dim, kr())).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+                db.flush().unwrap();
+            }
+            {
+                let mut ro_cfg = hnsw_oversize_test_cfg(&ro_dir, vector_dim, kr());
+                ro_cfg.read_only = true;
+                let ro_db = TrajectDb::open(ro_cfg).unwrap();
+                let hits4 = ro_db.search_vector_raw(&q4, 10).unwrap();
+                assert!(
+                    hits4
+                        .iter()
+                        .any(|h| h.trace_id == spans[8].trace_id && h.span_id == spans[8].span_id),
+                    "{label} read_only: expected 4-wide vector to load"
+                );
+                let hits3 = ro_db.search_vector_raw(&q3, 10).unwrap();
+                assert!(
+                    hits3.is_empty(),
+                    "{label} read_only: expected empty results for oversized width 3, got {}",
+                    hits3.len()
+                );
+            }
+            let _ = fs::remove_dir_all(&ro_dir);
+
+            // 2. Object-store-primary reopen after flushing an oversize marker for width 3.
+            let osp_dir =
+                std::env::temp_dir().join(format!("hnsw-oversize-osp-{vector_dim}-{nonce}"));
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let prefix = format!("hnsw-oversize-{vector_dim}-{nonce}");
+            let make_osp_cfg = || {
+                let mut cfg = hnsw_oversize_test_cfg(&osp_dir, vector_dim, kr())
+                    .with_manifest_poll_interval_ms(60_000);
+                cfg.cold_store = Some(Arc::clone(&store));
+                cfg.object_store_primary = true;
+                cfg.object_store_prefix = prefix.clone();
+                cfg
+            };
+            {
+                let _limit = TestHnswGraphLimitGuard::enter(200);
+                let db = TrajectDb::open(make_osp_cfg()).unwrap();
+                db.ingest_spans(spans.clone()).unwrap();
+                db.flush().unwrap();
+            }
+            {
+                let osp_db = TrajectDb::open(make_osp_cfg()).unwrap();
+                let hits4 = osp_db.search_vector_raw(&q4, 10).unwrap();
+                assert!(
+                    hits4
+                        .iter()
+                        .any(|h| h.trace_id == spans[8].trace_id && h.span_id == spans[8].span_id),
+                    "{label} osp: expected 4-wide vector to load"
+                );
+                let hits3 = osp_db.search_vector_raw(&q3, 10).unwrap();
+                assert!(
+                    hits3.is_empty(),
+                    "{label} osp: expected empty results for oversized width 3, got {}",
+                    hits3.len()
+                );
+            }
+            let _ = fs::remove_dir_all(&osp_dir);
+        }
+    }
+}
+
+#[test]
+fn hnsw_oversize_marker_apply_retention_respects_apply_level() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::tiering::RetentionPolicy;
+    use crate::storage::vector::TestHnswGraphLimitGuard;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let expired_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    for vector_dim in [128usize, 3usize] {
+        let label = format!("dim={vector_dim}");
+        let nonce = TraceId::new_random().to_hex();
+        let dir =
+            std::env::temp_dir().join(format!("hnsw-oversize-retention-{vector_dim}-{nonce}"));
+        let (spans, _q3, _q4) = hnsw_oversize_test_spans(now, expired_ns, "expired_user");
+        let expired_tid = spans[0].trace_id;
+
+        let _limit = TestHnswGraphLimitGuard::enter(200);
+        let db = TrajectDb::open(hnsw_oversize_test_cfg(&dir, vector_dim, None)).unwrap();
+        // Flush expired span into its own segment and surviving spans into another so retention
+        // cleanly expires the old span without disturbing the rest.
+        db.ingest_spans(vec![spans[0].clone()]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(spans[1..].to_vec()).unwrap();
+        db.flush().unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "hnsw_oversize_ret".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .unwrap();
+
+        // After level-3 flush (marker written, dirty stays true), a level-2 retention run must
+        // fail with Codec and keep the expired span, matching v1.13.2.
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            let err = db
+                .apply_retention(None, None, Some(now))
+                .expect_err("level-2 apply_retention must return Codec error on oversized HNSW");
+            assert!(
+                matches!(err, DbError::Codec(_)),
+                "{label}: expected DbError::Codec at level 2, got {err:?}"
+            );
+        }
+        assert_eq!(
+            db.get_trace_spans(&expired_tid).unwrap().len(),
+            1,
+            "{label}: expired span must remain after level-2 Codec failure"
+        );
+
+        // At apply level 3, apply_retention writes the oversize marker and deletes the expired span.
+        {
+            let _scope = ApplyLevelScope::enter(3);
+            db.apply_retention(None, None, Some(now)).unwrap();
+        }
+        assert!(
+            db.get_trace_spans(&expired_tid).unwrap().is_empty(),
+            "{label}: expired span must be deleted at apply level 3"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
