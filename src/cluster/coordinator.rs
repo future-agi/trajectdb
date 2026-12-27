@@ -9100,6 +9100,7 @@ type SqlInsertRowCells = Vec<(String, String)>;
 
 #[derive(Clone)]
 struct SqlInsertRowWithId {
+    row_idx: usize,
     row_id: String,
     cells: SqlInsertRowCells,
 }
@@ -9334,11 +9335,22 @@ fn row_has_non_empty_str(v: &JsonValue, keys: &[&str]) -> bool {
     })
 }
 
-fn sql_insert_cols_hash_suffix(cols: &[String], col_list_occurrence: usize) -> String {
+fn sql_insert_cols_hash_suffix(
+    cols: &[String],
+    row_idxs: &[usize],
+    col_list_occurrence: usize,
+) -> String {
     let mut buf = Vec::new();
+    buf.extend_from_slice(&(cols.len() as u64).to_le_bytes());
     for col in cols {
         buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
         buf.extend_from_slice(col.as_bytes());
+    }
+    let mut sorted_rows: Vec<usize> = row_idxs.to_vec();
+    sorted_rows.sort_unstable();
+    buf.extend_from_slice(&(sorted_rows.len() as u64).to_le_bytes());
+    for row_idx in sorted_rows {
+        buf.extend_from_slice(&(row_idx as u64).to_le_bytes());
     }
     let h = blake3::hash(&buf);
     let hex = crate::codec::base64::hex_encode(&h[..8]);
@@ -9357,6 +9369,7 @@ fn build_sql_insert_statements(
     struct Group<'a> {
         cols: Vec<String>,
         col_occurrence: usize,
+        row_idxs: Vec<usize>,
         rows: Vec<&'a SqlInsertRowCells>,
     }
     let mut groups: Vec<Group<'_>> = Vec::new();
@@ -9376,6 +9389,7 @@ fn build_sql_insert_statements(
         };
         let target_idx = match last_group_for_cols.get(&cols).copied() {
             Some(idx) if idx >= min_group => {
+                groups[idx].row_idxs.push(row.row_idx);
                 groups[idx].rows.push(&row.cells);
                 idx
             }
@@ -9391,6 +9405,7 @@ fn build_sql_insert_statements(
                 groups.push(Group {
                     cols,
                     col_occurrence: occ,
+                    row_idxs: vec![row.row_idx],
                     rows: vec![&row.cells],
                 });
                 idx
@@ -9404,7 +9419,7 @@ fn build_sql_insert_statements(
     groups
         .into_iter()
         .map(|g| {
-            let col_suffix = sql_insert_cols_hash_suffix(&g.cols, g.col_occurrence);
+            let col_suffix = sql_insert_cols_hash_suffix(&g.cols, &g.row_idxs, g.col_occurrence);
             let col_list = g
                 .cols
                 .iter()
@@ -26779,6 +26794,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                     set_or_append_sql_col(&mut row_cells, "start_ns", sp.start_ns.to_string());
                 }
                 let row_with_id = SqlInsertRowWithId {
+                    row_idx,
                     row_id: format!("{}:{}", sp.trace_id.to_hex(), sp.span_id.to_hex()),
                     cells: row_cells,
                 };
@@ -27332,6 +27348,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 );
             }
             let row_with_id = SqlInsertRowWithId {
+                row_idx,
                 row_id: sc.score_id.clone(),
                 cells: row_cells,
             };
@@ -63239,6 +63256,7 @@ mod tests {
                 cells.push(("model".to_string(), "'gpt-4o'".to_string()));
             }
             rows.push(SqlInsertRowWithId {
+                row_idx: i,
                 row_id: format!("00000000000000000000000000000001:{i:016x}"),
                 cells,
             });
@@ -63267,8 +63285,62 @@ mod tests {
     }
 
     #[test]
+    fn build_sql_insert_statements_idempotency_key_distinguishes_row_splits() {
+        let mk_row = |row_idx: usize, sid: &str| SqlInsertRowWithId {
+            row_idx,
+            row_id: format!("00000000000000000000000000000001:{sid}"),
+            cells: vec![
+                ("trace_id".to_string(), "'00000000000000000000000000000001'".to_string()),
+                ("span_id".to_string(), format!("'{sid}'")),
+                ("name".to_string(), format!("'r_{row_idx}'")),
+            ],
+        };
+        let row1 = mk_row(1, "0000000000000001");
+        let row2 = mk_row(2, "0000000000000002");
+        let hdrs = vec![("Idempotency-Key".to_string(), "req-row-split".to_string())];
+        let key_of = |stmt: &BuiltSqlInsertStmt| -> String {
+            derive_sql_query_shard_headers(&hdrs, 0, &stmt.col_suffix)
+                .into_iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                .map(|(_, v)| v)
+                .expect("derived Idempotency-Key")
+        };
+
+        // First try: rows 1 and 2 sent as two separate groups (e.g., split across a move).
+        let split_a = build_sql_insert_statements("spans", std::slice::from_ref(&row1));
+        let split_b = build_sql_insert_statements("spans", std::slice::from_ref(&row2));
+        assert_eq!(split_a.len(), 1);
+        assert_eq!(split_b.len(), 1);
+        let key_r1 = key_of(&split_a[0]);
+        let key_r2 = key_of(&split_b[0]);
+        assert_ne!(key_r1, key_r2, "row 1 and row 2 must have distinct keys");
+
+        // Second try: rows 1 and 2 combined into one group on the same shard -> new key.
+        let combined = build_sql_insert_statements("spans", &[row1.clone(), row2.clone()]);
+        assert_eq!(combined.len(), 1);
+        let key_both = key_of(&combined[0]);
+        assert_ne!(
+            key_both, key_r1,
+            "combined group [1, 2] must not collide with prior receipt for [1]"
+        );
+        assert_ne!(
+            key_both, key_r2,
+            "combined group [1, 2] must not collide with prior receipt for [2]"
+        );
+
+        // Repeating the exact same split produces identical keys so receipts are still hit.
+        let split_a_retry = build_sql_insert_statements("spans", std::slice::from_ref(&row1));
+        let split_b_retry = build_sql_insert_statements("spans", std::slice::from_ref(&row2));
+        let combined_retry = build_sql_insert_statements("spans", &[row1, row2]);
+        assert_eq!(key_of(&split_a_retry[0]), key_r1);
+        assert_eq!(key_of(&split_b_retry[0]), key_r2);
+        assert_eq!(key_of(&combined_retry[0]), key_both);
+    }
+
+    #[test]
     fn build_sql_insert_statements_preserves_order_when_same_id_crosses_groups() {
-        let shape_a = |sid: &str, name: &str| SqlInsertRowWithId {
+        let shape_a = |row_idx: usize, sid: &str, name: &str| SqlInsertRowWithId {
+            row_idx,
             row_id: format!("t1:{sid}"),
             cells: vec![
                 ("trace_id".to_string(), "'t1'".to_string()),
@@ -63277,7 +63349,8 @@ mod tests {
                 ("model".to_string(), "'m1'".to_string()),
             ],
         };
-        let shape_b = |sid: &str, name: &str| SqlInsertRowWithId {
+        let shape_b = |row_idx: usize, sid: &str, name: &str| SqlInsertRowWithId {
+            row_idx,
             row_id: format!("t1:{sid}"),
             cells: vec![
                 ("trace_id".to_string(), "'t1'".to_string()),
@@ -63288,10 +63361,10 @@ mod tests {
         // Row 0: A(s0), Row 1: B(s1, v1), Row 2: A(s1, v2), Row 3: B(s1, v3).
         // s1 appears in B -> A -> B, so s1's v2 MUST stay after v1, and v3 MUST stay after v2.
         let rows = vec![
-            shape_a("s0", "v0"),
-            shape_b("s1", "v1"),
-            shape_a("s1", "v2"),
-            shape_b("s1", "v3"),
+            shape_a(0, "s0", "v0"),
+            shape_b(1, "s1", "v1"),
+            shape_a(2, "s1", "v2"),
+            shape_b(3, "s1", "v3"),
         ];
         let stmts = build_sql_insert_statements("spans", &rows);
         assert_eq!(stmts.len(), 4);
