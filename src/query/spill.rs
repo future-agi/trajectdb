@@ -611,7 +611,7 @@ impl Drop for SpillDir {
 // Compact binary JsonValue & LZ4/CRC32C framed spill I/O
 // ---------------------------------------------------------------------------
 
-fn encode_json_val(v: &JsonValue, out: &mut Vec<u8>) {
+pub(crate) fn encode_json_val(v: &JsonValue, out: &mut Vec<u8>) {
     match v {
         JsonValue::Null => out.push(0),
         JsonValue::Bool(false) => out.push(1),
@@ -642,7 +642,7 @@ fn encode_json_val(v: &JsonValue, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_json_val(buf: &[u8], pos: &mut usize) -> Result<JsonValue> {
+pub(crate) fn decode_json_val(buf: &[u8], pos: &mut usize) -> Result<JsonValue> {
     if *pos >= buf.len() {
         return Err(DbError::Corruption("truncated spill JsonValue tag".into()));
     }

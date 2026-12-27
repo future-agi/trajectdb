@@ -14308,6 +14308,16 @@ impl TrajectDb {
             .filter(|kr| kr.has_master_key())
     }
 
+    /// Return a clone of the configured `KeyRing` (if any), preserving locked master-key state so
+    /// callers can distinguish a locked key from an unencrypted database.
+    pub(crate) fn resolved_key_ring(&self) -> Result<Option<KeyRing>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.config.resolved_key_ring())
+    }
+
     /// Return the active master `KeyRing` required for durable named KMS encryption keys.
     /// Fails closed if no master `KeyRing` is configured, preventing ephemeral in-RAM named keys
     /// that would silently lose encrypted column data on restart.
