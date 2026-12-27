@@ -2314,9 +2314,23 @@ fn assert_delete_and_alter_only(
     );
 }
 
-#[test]
-fn attr_map_delete_equals_count() {
-    let noop = |_: &TrajectDb| {};
+fn setup_ch_fixture_spans_v2(db: &TrajectDb) {
+    let ddl = include_str!("fixtures/clickhouse_v2_schema_40/002_spans_v2.sql");
+    for stmt in trajectdb::storage::migrations::split_sql_statements(ddl) {
+        db.query_as_role_clickhouse_dialect(&stmt, None)
+            .unwrap_or_else(|e| panic!("002_spans_v2.sql failed: {e}\nSQL: {stmt}"));
+    }
+    let exts = db.builtin_table_extensions("spans");
+    for col in ["attrs_string", "attrs_number", "attrs_bool"] {
+        assert!(
+            exts.iter().any(|e| e.name.eq_ignore_ascii_case(col)),
+            "fixture schema should register `{col}` as an added spans column"
+        );
+    }
+}
+
+fn run_attr_map_test1_numbers(setup_base: fn(&TrajectDb), tag: &str) {
+    let noop = setup_base;
 
     // 1. IS NULL and Bool-vs-number lines on dataset T.
     for where_sql in [
@@ -2702,6 +2716,7 @@ fn attr_map_delete_equals_count() {
     // 4a. ALTER TABLE observations DELETE WHERE observations.attributes.region IS NULL -> 1.
     for mode in SPAN_STORAGE_MODES {
         with_uncached_db(|db| {
+            noop(db);
             let spans = dataset_t();
             ingest_mode(db, &spans, 0, mode);
             assert_eq!(
@@ -2731,6 +2746,7 @@ fn attr_map_delete_equals_count() {
     // 4b. Multi-action ALTER TABLE spans: fresh context per action -> 1 (s1 deleted).
     for mode in SPAN_STORAGE_MODES {
         with_uncached_db(|db| {
+            noop(db);
             let spans = dataset_t();
             ingest_mode(db, &spans, 0, mode);
             let res = db
@@ -2787,6 +2803,7 @@ fn attr_map_delete_equals_count() {
     // 4c. region IS NULL AND input_tokens IN (SELECT v FROM limits), v in ('100', 'n/a') -> 1.
     // The second conjunct holds no attr-map name, so it stays unchanged (unlike OR below).
     let setup_limits = |db: &TrajectDb| {
+        noop(db);
         db.query("CREATE TABLE limits (v String) ENGINE = MergeTree ORDER BY v")
             .unwrap();
         db.query("INSERT INTO limits VALUES ('100'), ('n/a')")
@@ -2850,24 +2867,29 @@ fn attr_map_delete_equals_count() {
         0,
     );
 
+    let _ = tag;
+}
+
+#[test]
+fn attr_map_delete_equals_count_fixture_schema() {
+    run_attr_map_test1_numbers(setup_ch_fixture_spans_v2, "fixture");
+}
+
+#[test]
+fn attr_map_delete_equals_count() {
+    let noop = |_: &TrajectDb| {};
+    let setup_limits = |db: &TrajectDb| {
+        db.query("CREATE TABLE limits (v String) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO limits VALUES ('100'), ('n/a')")
+            .unwrap();
+    };
+    run_attr_map_test1_numbers(noop, "default");
+
     // 5. ClickHouse v2 fixture schema (`002_spans_v2.sql`) and `ALTER TABLE spans ADD COLUMN
     // attrs_string/attrs_number/attrs_bool` register the three names as added columns; span DELETE
     // must still keep spans rejected by the scan predicates and match `SELECT count()`.
-    let setup_ch_fixture = |db: &TrajectDb| {
-        let ddl = include_str!("fixtures/clickhouse_v2_schema_40/002_spans_v2.sql");
-        for stmt in trajectdb::storage::migrations::split_sql_statements(ddl) {
-            db.query_as_role_clickhouse_dialect(&stmt, None)
-                .unwrap_or_else(|e| panic!("002_spans_v2.sql failed: {e}
-SQL: {stmt}"));
-        }
-        let exts = db.builtin_table_extensions("spans");
-        for col in ["attrs_string", "attrs_number", "attrs_bool"] {
-            assert!(
-                exts.iter().any(|e| e.name.eq_ignore_ascii_case(col)),
-                "fixture schema should register `{col}` as an added spans column"
-            );
-        }
-    };
+    let setup_ch_fixture = setup_ch_fixture_spans_v2;
     let setup_alter_add_attr_maps = |db: &TrajectDb| {
         db.query("ALTER TABLE spans ADD COLUMN attrs_string String")
             .unwrap();
@@ -3244,6 +3266,34 @@ fn attr_map_output() {
             );
         });
     }
+
+    // 5. WITH ROLLUP + HAVING over a non-column grouped expression: an OK span first must NOT
+    //    leak `status || 'x'` from the first span into the grand total row.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            let mut s_ok = make_attr_span("ok_first", 1_790_000_000_000_000_000, vec![]);
+            s_ok.status = trajectdb::model::span::SpanStatus::Ok;
+            let mut s_err = make_attr_span("err_second", 1_790_000_001_000_000_000, vec![]);
+            s_err.status = trajectdb::model::span::SpanStatus::Error;
+            let spans = vec![s_ok, s_err];
+            ingest_mode(db, &spans, 0, mode);
+            let out = rows(
+                db,
+                "SELECT status, status || 'x', count() \
+                 FROM spans \
+                 GROUP BY status, status || 'x' WITH ROLLUP \
+                 HAVING status || 'x' = 'OKx'",
+            );
+            assert!(
+                !out.iter().any(|r| matches!(r[0], Null)),
+                "WITH ROLLUP HAVING status || 'x' = 'OKx' must not emit a grand total row (mode={mode:?}): {out:?}"
+            );
+            assert!(
+                out.contains(&vec![string("OK"), string("OKx"), Int(1)]),
+                "expected detail group ('OK', 'OKx', 1) (mode={mode:?}): {out:?}"
+            );
+        });
+    }
 }
 
 #[test]
@@ -3388,35 +3438,107 @@ fn attr_map_fixture_schema_http_ingest() {
             });
         }
 
-        // 3. A span with 3,000 letters in `attrs_string.note`:
-        //    `coalesce(attrs_string.note, '') = ''` as DELETE keeps it.
-        for is_alter in [false, true] {
+        // 3. A span with 3,000 letters in `attrs_string.note`, DELETE and ALTER, flushed and not:
+        //    `coalesce(attrs_string.note, '') = ''`, `attrs_string.note IS NULL`, and
+        //    `attrs_string.note IS NULL AND lower(name) = 'long_note'` keep it;
+        //    `attrs_string.note = '<same 3,000 letters>'` deletes it.
+        let long_note = "a".repeat(3_000);
+        let note_eq_where = format!("attrs_string.note = '{long_note}'");
+        for (where_sql, expected_del, expected_rem) in [
+            ("coalesce(attrs_string.note, '') = ''", 0i64, 1i64),
+            ("attrs_string.note IS NULL", 0, 1),
+            ("attrs_string.note IS NULL AND lower(name) = 'long_note'", 0, 1),
+            (note_eq_where.as_str(), 1, 0),
+        ] {
+            for is_alter in [false, true] {
+                with_uncached_db(|db| {
+                    apply_fixture_schema(db);
+                    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                    let note_rows = vec![format!(
+                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60021","name":"long_note","start_ns":1790000020000000000,"end_ns":1790000020001000000,"attrs_string":{{"note":"{long_note}"}}}}"#
+                    )];
+                    http_post_spans(&http.addr, &note_rows);
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let del_sql = if is_alter {
+                        format!("ALTER TABLE spans DELETE WHERE {where_sql}")
+                    } else {
+                        format!("DELETE FROM spans WHERE {where_sql}")
+                    };
+                    let affected = db.query(&del_sql).unwrap().rows[0][1].as_i64().unwrap();
+                    assert_eq!(
+                        affected, expected_del,
+                        "fixture 3000-char attrs_string.note {del_sql} affected (flushed={flushed})"
+                    );
+                    assert_eq!(
+                        rows(db, "SELECT count() FROM spans"),
+                        vec![vec![Int(expected_rem)]],
+                        "fixture 3000-char attrs_string.note remaining (flushed={flushed})"
+                    );
+                    http.stop();
+                });
+            }
+        }
+
+        // 4. ORDER BY attrs_string.note ASC/DESC LIMIT 1 and 2 over three 3,000-char notes
+        //    ('a', 'b', 'c') and one short note, flushed and not, with and without dedup:
+        //    must match the same query without LIMIT.
+        for dedup in [false, true] {
             with_uncached_db(|db| {
                 apply_fixture_schema(db);
                 let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
-                let long_note = "a".repeat(3_000);
-                let note_rows = vec![format!(
-                    r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60021","name":"long_note","start_ns":1790000020000000000,"end_ns":1790000020001000000,"attrs_string":{{"note":"{long_note}"}}}}"#
-                )];
+                let note_a = "a".repeat(3_000);
+                let note_b = "b".repeat(3_000);
+                let note_c = "c".repeat(3_000);
+                let note_short = "bz";
+                // Deliberately insert in unsorted order (nb, na, nc, ns) so first-span-read fails.
+                let note_rows = vec![
+                    format!(
+                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60031","name":"nb","start_ns":1790000030000000000,"end_ns":1790000030001000000,"attrs_string":{{"note":"{note_b}"}}}}"#
+                    ),
+                    format!(
+                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60032","name":"na","start_ns":1790000031000000000,"end_ns":1790000031001000000,"attrs_string":{{"note":"{note_a}"}}}}"#
+                    ),
+                    format!(
+                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60033","name":"nc","start_ns":1790000032000000000,"end_ns":1790000032001000000,"attrs_string":{{"note":"{note_c}"}}}}"#
+                    ),
+                    format!(
+                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60034","name":"ns","start_ns":1790000033000000000,"end_ns":1790000033001000000,"attrs_string":{{"note":"{note_short}"}}}}"#
+                    ),
+                ];
                 http_post_spans(&http.addr, &note_rows);
+                if dedup {
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    http_post_spans(&http.addr, &note_rows[..1]);
+                }
                 if flushed {
                     db.flush().unwrap();
                 }
-                let del_sql = if is_alter {
-                    "ALTER TABLE spans DELETE WHERE coalesce(attrs_string.note, '') = ''"
-                } else {
-                    "DELETE FROM spans WHERE coalesce(attrs_string.note, '') = ''"
-                };
-                let affected = db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap();
-                assert_eq!(
-                    affected, 0,
-                    "fixture 3000-char attrs_string.note {del_sql} must keep span (flushed={flushed})"
-                );
-                assert_eq!(
-                    rows(db, "SELECT count() FROM spans"),
-                    vec![vec![Int(1)]],
-                    "fixture 3000-char attrs_string.note remaining (flushed={flushed})"
-                );
+                for (dir, expected_all) in [
+                    ("ASC", vec![vec![string("na")], vec![string("nb")], vec![string("ns")], vec![string("nc")]]),
+                    ("DESC", vec![vec![string("nc")], vec![string("ns")], vec![string("nb")], vec![string("na")]]),
+                ] {
+                    let full_sql = format!("SELECT name FROM spans ORDER BY attrs_string.note {dir}");
+                    let full = rows(db, &full_sql);
+                    assert_eq!(
+                        full, expected_all,
+                        "full ORDER BY attrs_string.note {dir} (flushed={flushed}, dedup={dedup})"
+                    );
+                    for lim in [1usize, 2usize] {
+                        let lim_sql = format!(
+                            "SELECT name FROM spans ORDER BY attrs_string.note {dir} LIMIT {lim}"
+                        );
+                        let limited = rows(db, &lim_sql);
+                        assert_eq!(
+                            limited,
+                            full[..lim].to_vec(),
+                            "ORDER BY attrs_string.note {dir} LIMIT {lim} must match without LIMIT (flushed={flushed}, dedup={dedup})"
+                        );
+                    }
+                }
                 http.stop();
             });
         }
