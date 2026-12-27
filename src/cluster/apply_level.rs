@@ -893,6 +893,14 @@ pub const LEVEL_PRE_PROJECTION_LIMIT: u32 = 3;
 /// mixed-version replicas never diverge.
 pub const LEVEL_OPENAI_CHAT_INPUT: u32 = 3;
 
+/// First level at which Multi-Raft apply omits `items` from replicated dataset promote replies
+/// for policy-bound roles (returning `name`, `version`, and `item_count` with no span scan inside
+/// apply) and allows policy-bound roles with an explicit `GRANT WRITE ON datasets` to append to
+/// datasets containing items outside their row policies. Below this level (levels 1 and 2),
+/// replicated apply keeps the v1.13.2 full reply items so mixed-version replicas stay consistent,
+/// and the leader refuses grant-based cross-policy appends before logging.
+pub const LEVEL_DATASET_PROMOTE_REPLY: u32 = 3;
+
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
 /// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
 ///   (unknown dictionary, unknown attribute, unparseable `FLAT` UInt64 key, or wrong key arity)

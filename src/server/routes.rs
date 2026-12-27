@@ -353,11 +353,39 @@ pub(crate) fn authenticate_http_request_with_oidc(
     req: &HttpRequest,
 ) -> std::result::Result<(AuthenticatedPrincipal, Option<crate::engine::OidcRoleValues>), HttpResponse>
 {
-    authenticate_http_request_with_policy_and_oidc(
+    authenticate_http_request_with_policy_oidc_and_audit(
         db,
         req,
         &crate::server::http::HttpSecurityPolicy::default(),
+        true,
     )
+}
+
+pub(crate) fn authenticate_http_request_with_oidc_and_audit(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    record_success_audit: bool,
+) -> std::result::Result<(AuthenticatedPrincipal, Option<crate::engine::OidcRoleValues>), HttpResponse>
+{
+    authenticate_http_request_with_policy_oidc_and_audit(
+        db,
+        req,
+        &crate::server::http::HttpSecurityPolicy::default(),
+        record_success_audit,
+    )
+}
+
+pub(crate) fn authenticate_http_request_without_success_audit(
+    db: &TrajectDb,
+    req: &HttpRequest,
+) -> std::result::Result<AuthenticatedPrincipal, HttpResponse> {
+    authenticate_http_request_with_policy_oidc_and_audit(
+        db,
+        req,
+        &crate::server::http::HttpSecurityPolicy::default(),
+        false,
+    )
+    .map(|(p, _)| p)
 }
 
 /// Classify the public routes that [`authenticate_http_request_with_policy`] serves as the
@@ -393,13 +421,14 @@ pub(crate) fn authenticate_http_request_with_policy(
     req: &HttpRequest,
     policy: &crate::server::http::HttpSecurityPolicy,
 ) -> std::result::Result<AuthenticatedPrincipal, HttpResponse> {
-    authenticate_http_request_with_policy_and_oidc(db, req, policy).map(|(p, _)| p)
+    authenticate_http_request_with_policy_oidc_and_audit(db, req, policy, true).map(|(p, _)| p)
 }
 
-fn authenticate_http_request_with_policy_and_oidc(
+fn authenticate_http_request_with_policy_oidc_and_audit(
     db: &TrajectDb,
     req: &HttpRequest,
     policy: &crate::server::http::HttpSecurityPolicy,
+    record_success_audit: bool,
 ) -> std::result::Result<(AuthenticatedPrincipal, Option<crate::engine::OidcRoleValues>), HttpResponse>
 {
     let is_clickhouse_sql = req.path == "/"
@@ -468,7 +497,7 @@ fn authenticate_http_request_with_policy_and_oidc(
     };
 
     if is_protected {
-        match db.authenticate_http_bearer_with_oidc(supplied_key.as_deref()) {
+        match db.authenticate_http_bearer_with_oidc_and_audit(supplied_key.as_deref(), record_success_audit) {
             Ok((p, oidc_values)) => {
                 if needs_read_only_browser_sql_check
                     && let Err(msg) = crate::server::http::check_read_only_browser_sql(req)
@@ -490,7 +519,8 @@ fn authenticate_http_request_with_policy_and_oidc(
                 // audit-read endpoints so `/audit/verify` stays read-only). This runs on the node
                 // that receives the request, before any Raft proposal; replicated apply never
                 // calls this function, so a follower's audit state cannot change an apply result.
-                if (p.auth_method == "api_key" || p.auth_method == "oidc_jwt")
+                if record_success_audit
+                    && (p.auth_method == "api_key" || p.auth_method == "oidc_jwt")
                     && !req.path.starts_with("/api/v1/audit/")
                     && let Err(err) = db.audit_logger().log_event(
                         &p.actor,
@@ -17332,7 +17362,23 @@ fn handle_promote_dataset(
             .filter_map(JsonValue::as_str)
             .map(TraceId::parse_lossless);
         return match db.promote_dataset_with_ids(name, tids, desc) {
-            Ok(snap) => HttpResponse::json(201, snap.to_json().to_canonical_string()),
+            Ok(snap) => {
+                let body = if !principal.is_superuser
+                    && crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
+                    )
+                    && let Ok(policies) = crate::query::executor::role_span_rls_policies(
+                        db,
+                        principal.resolved_role.as_deref(),
+                    )
+                    && !policies.is_empty()
+                {
+                    snap.to_summary_json().to_canonical_string()
+                } else {
+                    snap.to_json().to_canonical_string()
+                };
+                HttpResponse::json(201, body)
+            }
             Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
         };
     }
@@ -17387,6 +17433,8 @@ fn handle_promote_dataset(
         }
     }
 
+    let explicit_tid_count = tids.len();
+
     if let Some(sel) = selector_sql {
         let upper = sel.to_ascii_uppercase();
         let sql = if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
@@ -17438,10 +17486,38 @@ fn handle_promote_dataset(
         }
     }
 
-    match db.promote_dataset_with_ids(name, tids, desc) {
-        Ok(snap) => HttpResponse::json(201, snap.to_json().to_canonical_string()),
-        Err(e) => db_err_to_http_resp(e),
+    let qctx = db.default_query_ctx(None);
+    let role = (!principal.is_superuser)
+        .then_some(principal.resolved_role.as_deref())
+        .flatten();
+    if explicit_tid_count > 0 {
+        let explicit_tids: Vec<TraceId> = tids[..explicit_tid_count]
+            .iter()
+            .map(|(tid, _)| *tid)
+            .collect();
+        match crate::query::executor::role_promote_scope(db, role) {
+            Ok(Some(scope)) => {
+                if let Err(e) = crate::query::executor::check_explicit_promote_trace_ids(
+                    db,
+                    &explicit_tids,
+                    &scope.policies,
+                    &qctx,
+                ) {
+                    return db_err_to_http_resp(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return db_err_to_http_resp(e),
+        }
     }
+    let (snap, policies) = match crate::query::executor::promote_dataset_checked_single_server(
+        db, name, &tids, desc, role, &qctx,
+    ) {
+        Ok(res) => res,
+        Err(e) => return db_err_to_http_resp(e),
+    };
+    let body = crate::query::executor::promoted_snapshot_reply_json(db, snap, &policies, &qctx);
+    HttpResponse::json(201, body.to_canonical_string())
 }
 
 fn handle_put_experiment(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {

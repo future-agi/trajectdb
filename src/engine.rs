@@ -29505,7 +29505,16 @@ impl TrajectDb {
         &self,
         supplied: Option<&str>,
     ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
-        self.authenticate_http_bearer_with_oidc(supplied)
+        self.authenticate_http_bearer_with_oidc_and_audit(supplied, true)
+            .map(|(principal, _)| principal)
+    }
+
+    pub(crate) fn authenticate_http_bearer_with_audit(
+        &self,
+        supplied: Option<&str>,
+        record_success_audit: bool,
+    ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
+        self.authenticate_http_bearer_with_oidc_and_audit(supplied, record_success_audit)
             .map(|(principal, _)| principal)
     }
 
@@ -29514,6 +29523,14 @@ impl TrajectDb {
     pub(crate) fn authenticate_http_bearer_with_oidc(
         &self,
         supplied: Option<&str>,
+    ) -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
+        self.authenticate_http_bearer_with_oidc_and_audit(supplied, true)
+    }
+
+    pub(crate) fn authenticate_http_bearer_with_oidc_and_audit(
+        &self,
+        supplied: Option<&str>,
+        record_success_audit: bool,
     ) -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
         let (mut result, oidc_values) = (|| -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
             if let Some(tok) = supplied
@@ -29524,14 +29541,16 @@ impl TrajectDb {
                     Ok(claims) => {
                         let (principal, oidc_values) =
                             self.resolve_oidc_principal_with_values(&claims)?;
-                        let _ = self.audit_logger.log_event(
-                            &principal.actor,
-                            principal.resolved_role.as_deref().unwrap_or("admin"),
-                            principal.tenant_label(),
-                            "auth.oidc.success",
-                            format!("alg={},iss={}", claims.alg, claims.iss),
-                            "allow",
-                        );
+                        if record_success_audit {
+                            let _ = self.audit_logger.log_event(
+                                &principal.actor,
+                                principal.resolved_role.as_deref().unwrap_or("admin"),
+                                principal.tenant_label(),
+                                "auth.oidc.success",
+                                format!("alg={},iss={}", claims.alg, claims.iss),
+                                "allow",
+                            );
+                        }
                         return Ok((principal, oidc_values));
                     }
                     Err(err) => {
@@ -35585,6 +35604,17 @@ impl TrajectDb {
         trace_ids: impl IntoIterator<Item = (TraceId, Option<String>)>,
         description: &str,
     ) -> Result<DatasetSnapshot> {
+        self.promote_dataset_with_ids_if_version(name, trace_ids, description, None)?
+            .ok_or_else(|| DbError::Storage("unexpected dataset version mismatch".into()))
+    }
+
+    pub(crate) fn promote_dataset_with_ids_if_version(
+        &self,
+        name: &str,
+        trace_ids: impl IntoIterator<Item = (TraceId, Option<String>)>,
+        description: &str,
+        expected_version: Option<Option<u32>>,
+    ) -> Result<Option<DatasetSnapshot>> {
         use crate::model::ids::{ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID};
         self.ensure_writable()?;
         if crate::cluster::multi_raft::current_raft_apply_entry().is_none() {
@@ -35595,6 +35625,11 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let prev = db.eval_lsm.get_dataset(name, None)?;
+        if let Some(expected) = expected_version
+            && prev.as_ref().map(|p| p.version) != expected
+        {
+            return Ok(None);
+        }
         let (version, parent_version) = Self::next_dataset_version(prev.as_ref())?;
         let mut items = prev.map(|p| p.items).unwrap_or_default();
 
@@ -35650,7 +35685,7 @@ impl TrajectDb {
         db.wal.append(WalRecordType::DatasetSnapshot, &snap.encode_bin())?;
         db.eval_lsm.put_dataset(&snap)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
-        Ok(snap)
+        Ok(Some(snap))
     }
 
     pub fn get_dataset(&self, name: &str, version: Option<u32>) -> Result<Option<DatasetSnapshot>> {
@@ -35659,6 +35694,17 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.eval_lsm.get_dataset(name, version)
+    }
+
+    /// Per-dataset hashed generation counter in `EvalLsmStore` (O(1) atomic read, zero SST/file
+    /// I/O). Increments on mutations to `name` (or remote SST mounts), never on compaction or
+    /// unrelated datasets in other hash buckets.
+    pub(crate) fn dataset_mutation_gen(&self, name: &str) -> Result<u64> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.eval_lsm.dataset_mutation_gen(name))
     }
 
     pub fn resolve_dataset_item_messages(&self, item: &DatasetItem) -> Result<Vec<ChatMessage>> {
@@ -94649,6 +94695,82 @@ mod tests {
         );
 
         drop((leader_srv_b, leader_a, follower_a, leader_b, follower_b));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_expected_version_moved() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_promote_ver_{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId([0x44; 16]);
+        let ds_json = crate::codec::json::parse(&format!(
+            r#"{{"name":"ver_ds","items":[{{"item_id":"i1","source_trace_id":"{}"}}]}}"#,
+            tid.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(DatasetSnapshot::from_json(&ds_json).unwrap())
+            .unwrap();
+
+        // Expected None when v1 already exists -> returns None without writing.
+        assert!(
+            db.promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d", Some(None))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.get_dataset("ver_ds", None).unwrap().unwrap().version, 1);
+
+        // Expected Some(2) when latest is v1 -> returns None without writing.
+        assert!(
+            db.promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d", Some(Some(2)))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.get_dataset("ver_ds", None).unwrap().unwrap().version, 1);
+
+        // Expected Some(1) matches latest -> writes v2 cleanly.
+        let snap = db
+            .promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d", Some(Some(1)))
+            .unwrap()
+            .expect("matching version must succeed");
+        assert_eq!(snap.version, 2);
+        assert_eq!(db.get_dataset("ver_ds", None).unwrap().unwrap().version, 2);
+        let gen_after_v2 = db.dataset_mutation_gen("ver_ds").unwrap();
+        assert!(gen_after_v2 > 0);
+        let sib_gen_before = db.dataset_mutation_gen("ver_ds:variant").unwrap();
+
+        // Storing another dataset (whose name contains `:`) advances its own hashed counter
+        // without moving `ver_ds`.
+        let sib_json = crate::codec::json::parse(&format!(
+            r#"{{"name":"ver_ds:variant","version":9,"items":[{{"item_id":"s1","source_trace_id":"{}"}}]}}"#,
+            tid.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(DatasetSnapshot::from_json(&sib_json).unwrap())
+            .unwrap();
+        assert_eq!(db.dataset_mutation_gen("ver_ds").unwrap(), gen_after_v2);
+        assert!(db.dataset_mutation_gen("ver_ds:variant").unwrap() > sib_gen_before);
+
+        // Flush to SST: reading `dataset_mutation_gen` performs zero SST block reads,
+        // compaction/flush leaves the counter unchanged, and writing v3 advances it.
+        db.flush().unwrap();
+        let sst_reads_before = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+        assert_eq!(db.dataset_mutation_gen("ver_ds").unwrap(), gen_after_v2);
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_sst_block_read_count(),
+            sst_reads_before
+        );
+        let snap3 = db
+            .promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d3", Some(Some(2)))
+            .unwrap()
+            .expect("v3 after flush must succeed");
+        assert_eq!(snap3.version, 3);
+        assert!(db.dataset_mutation_gen("ver_ds").unwrap() > gen_after_v2);
+
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }
