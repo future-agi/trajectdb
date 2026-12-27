@@ -23715,6 +23715,10 @@ pub(crate) struct EvalContext {
     /// Eligible `spans` added-column `DEFAULT` values used for `SELECT` filter rewrites
     /// at apply level 3+ (`LEVEL_SPAN_SELECT_ADDED_COLUMNS`).
     added_defaults: Option<Arc<AddedDefaults>>,
+    /// `true` when the active Multi-Raft apply step is already covered by a persisted built-in
+    /// `ALTER TABLE` step (`db.builtin_alter_raft_step_covered()`), carried on `EvalContext` so
+    /// helpers without `&TrajectDb` (e.g. `vector_topk`) share the exact same gate.
+    pub(super) span_alter_step_covered: bool,
 }
 
 impl Default for EvalContext {
@@ -23749,6 +23753,7 @@ impl Default for EvalContext {
             span_delete_meta_maps: None,
             span_delete_attrs_string_fallback: None,
             added_defaults: None,
+            span_alter_step_covered: false,
         }
     }
 }
@@ -24010,6 +24015,7 @@ impl EvalContext {
             span_delete_meta_maps: None,
             span_delete_attrs_string_fallback: None,
             added_defaults: self.added_defaults.clone(),
+            span_alter_step_covered: self.span_alter_step_covered,
         };
         if let Some(ref mut extras) = probe.extras {
             extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
@@ -31593,6 +31599,225 @@ pub(super) fn where_with_defaults(expr: &Expr, ctx: &EvalContext) -> Expr {
         return expr.clone();
     }
     where_with_defaults_inner(expr, ctx, defaults, false)
+}
+
+#[inline]
+fn span_hint_col_bare(col: &str) -> Option<&str> {
+    if col.contains('.') {
+        if col.ends_with(".*") || extract_dotted_attr_col(col).is_some() {
+            return None;
+        }
+        col.rsplit('.').next()
+    } else {
+        Some(col)
+    }
+}
+
+#[inline]
+fn is_renamed_or_cleared_span_ext(ext: &BuiltinColumnExtension) -> bool {
+    ext.is_cleared() || !ext.attr_key.eq_ignore_ascii_case(&ext.name)
+}
+
+#[inline]
+fn is_log_entry_hint_blocker_ext(ext: &BuiltinColumnExtension) -> bool {
+    (ext.cleared_at_epoch == 0 && ext.cleared_before_ns.is_some())
+        || ext
+            .default_expr
+            .as_deref()
+            .is_some_and(crate::storage::custom_tables::is_volatile_default_expr)
+}
+
+/// Compute the reduced `WHERE` expression used to recompute `spans` [`PushdownHints`]
+/// (`LEVEL_SPAN_SELECT_ADDED_COLUMNS`).
+///
+/// Returns `None` at once when no hint reduction applies:
+/// - `where_clause` names no added column that is renamed, cleared, or in `ctx.added_defaults`;
+/// - the apply-level or covered-step gate is inactive; or
+/// - inside a replicated log entry, `where_clause` names an added column cleared at level 1 or
+///   with a volatile `DEFAULT`.
+///
+/// Otherwise returns `Some(reduced_where)`, built from [`where_with_defaults`] with top-level
+/// `AND` conjuncts that read a renamed or cleared column stripped (`None` when every conjunct
+/// was stripped).
+pub(super) fn reduced_where_for_plan_hints(
+    where_clause: &Expr,
+    exts: &[BuiltinColumnExtension],
+    ctx: &EvalContext,
+    alter_step_covered: bool,
+) -> Option<Option<Expr>> {
+    let defaults = ctx.added_defaults.as_deref().filter(|d| !d.is_empty());
+    if exts.is_empty() && defaults.is_none() {
+        return None;
+    }
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_SPAN_SELECT_ADDED_COLUMNS,
+    ) || alter_step_covered
+    {
+        return None;
+    }
+
+    let in_log_entry = crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+        || crate::cluster::apply_level::forwarded_apply_level().is_some();
+
+    let mut has_renamed_or_cleared = false;
+    let mut has_log_entry_blocker = false;
+    for ext in exts {
+        if is_renamed_or_cleared_span_ext(ext) {
+            has_renamed_or_cleared = true;
+        }
+        if in_log_entry && is_log_entry_hint_blocker_ext(ext) {
+            has_log_entry_blocker = true;
+        }
+    }
+    if !has_renamed_or_cleared && defaults.is_none() {
+        return None;
+    }
+
+    let mentions_target = std::cell::Cell::new(false);
+    let mentions_renamed_or_cleared = std::cell::Cell::new(false);
+    let mentions_log_entry_blocker = std::cell::Cell::new(false);
+    let check_raw = |raw: &str| -> bool {
+        let Some(bare) = span_hint_col_bare(raw) else {
+            return false;
+        };
+        if has_log_entry_blocker
+            && exts.iter().any(|ext| {
+                is_log_entry_hint_blocker_ext(ext) && bare.eq_ignore_ascii_case(&ext.name)
+            })
+        {
+            mentions_log_entry_blocker.set(true);
+            return true;
+        }
+        if has_renamed_or_cleared
+            && exts.iter().any(|ext| {
+                is_renamed_or_cleared_span_ext(ext) && bare.eq_ignore_ascii_case(&ext.name)
+            })
+        {
+            mentions_renamed_or_cleared.set(true);
+            mentions_target.set(true);
+        } else if let Some(defs) = defaults {
+            let bare_low = bare.to_ascii_lowercase();
+            if defs.get(&bare_low).is_some() {
+                mentions_target.set(true);
+            }
+        }
+        false
+    };
+    let _ = expr_any_col(
+        where_clause,
+        &mut |col| check_raw(col),
+        &mut |json_col| check_raw(json_col),
+    );
+    if mentions_log_entry_blocker.get() || !mentions_target.get() {
+        return None;
+    }
+
+    let rewritten = if defaults.is_some() {
+        where_with_defaults(where_clause, ctx)
+    } else {
+        where_clause.clone()
+    };
+    if !mentions_renamed_or_cleared.get() {
+        return Some(Some(rewritten));
+    }
+
+    let mut kept = Vec::new();
+    for conjunct in split_and_conjuncts_vec(&rewritten) {
+        let reads_rc = expr_any_col(
+            &conjunct,
+            &mut |col| {
+                span_hint_col_bare(col).is_some_and(|bare| {
+                    exts.iter().any(|ext| {
+                        is_renamed_or_cleared_span_ext(ext)
+                            && bare.eq_ignore_ascii_case(&ext.name)
+                    })
+                })
+            },
+            &mut |json_col| {
+                span_hint_col_bare(json_col).is_some_and(|bare| {
+                    exts.iter().any(|ext| {
+                        is_renamed_or_cleared_span_ext(ext)
+                            && bare.eq_ignore_ascii_case(&ext.name)
+                    })
+                })
+            },
+        );
+        if !reads_rc {
+            kept.push(conjunct);
+        }
+    }
+    Some(combine_predicates(BinOp::And, kept))
+}
+
+/// Recompute `spans` [`PushdownHints`] from the Step-3 rewritten `WHERE` without top-level
+/// conjuncts that read a renamed or cleared added column, preserving text, vector, trajectory,
+/// and hybrid-search hint fields and recounting matching segments. When the folded reduced `WHERE`
+/// is literal `FALSE`, keep the plan's existing hints (no row can match, so preserving prior
+/// file-pruning hints is safe and avoids scanning every segment for zero rows).
+fn reduce_plan_hints(
+    db: &TrajectDb,
+    plan: &mut crate::query::planner::QueryPlan,
+    where_clause: Option<&Expr>,
+    zonemaps: &[&crate::storage::columnar_seg::SegmentZoneMap],
+    exts: &[BuiltinColumnExtension],
+    ctx: &EvalContext,
+) {
+    let Some(w) = where_clause else {
+        return;
+    };
+    let Some(reduced_where) = reduced_where_for_plan_hints(
+        w,
+        exts,
+        ctx,
+        ctx.span_alter_step_covered || db.builtin_alter_raft_step_covered(),
+    ) else {
+        return;
+    };
+
+    let mut new_hints = PushdownHints::default();
+    if let Some(rw) = reduced_where {
+        let folded = crate::query::planner::fold_constant_expr(rw);
+        if matches!(folded, Expr::Literal(Literal::Bool(false))) {
+            return;
+        }
+        crate::query::planner::extract_pushdown_hints(&folded, &mut new_hints);
+    }
+    new_hints.fulltext_queries = std::mem::take(&mut plan.hints.fulltext_queries);
+    new_hints.vector_queries = std::mem::take(&mut plan.hints.vector_queries);
+    new_hints.trajectory_patterns = std::mem::take(&mut plan.hints.trajectory_patterns);
+    new_hints.hybrid_order = plan.hints.hybrid_order.take();
+    new_hints.hybrid_plan = plan.hints.hybrid_plan.take();
+
+    let total = zonemaps.len();
+    let scanned = zonemaps
+        .iter()
+        .filter(|zm| segment_may_match(zm, &new_hints, true))
+        .count();
+    plan.uses_bloom_filter = new_hints.trace_id.is_some()
+        || !new_hints.trace_ids_in.is_empty()
+        || new_hints.user_id.is_some()
+        || new_hints.conversation_id.is_some()
+        || new_hints.project_id.is_some()
+        || !new_hints.project_ids.is_empty()
+        || !new_hints.or_groups.is_empty()
+        || new_hints.tool_name.is_some()
+        || new_hints.experiment_id.is_some()
+        || !new_hints.core_trigram_needles.is_empty()
+        || !new_hints.attr_eq_filters.is_empty()
+        || !new_hints.attr_trigram_needles.is_empty()
+        || !new_hints.payload_trigram_needles.is_empty()
+        || !new_hints.any_text_trigram_needles.is_empty()
+        || !new_hints.upper_core_trigram_needles.is_empty()
+        || !new_hints.upper_attr_trigram_needles.is_empty()
+        || !new_hints.upper_payload_trigram_needles.is_empty()
+        || !new_hints.upper_any_text_trigram_needles.is_empty();
+    plan.uses_zonemap = new_hints.model.is_some()
+        || new_hints.min_start_ns.is_some()
+        || new_hints.max_start_ns.is_some();
+    plan.hints = new_hints;
+    plan.segments_total = total;
+    plan.segments_scanned = scanned;
+    plan.segments_pruned = total.saturating_sub(scanned);
 }
 
 fn agg_if_cond_arg_index(name_upper: &str, argc: usize) -> Option<usize> {
@@ -52250,6 +52475,7 @@ fn execute_select_leaf_inner(
         Vec::new()
     };
     if !span_extensions.is_empty() {
+        ctx.span_alter_step_covered = db.builtin_alter_raft_step_covered();
         ctx.added_defaults = AddedDefaults::build(db, &span_extensions, &rls_policies);
     }
 
@@ -52477,11 +52703,19 @@ fn execute_select_leaf_inner(
         );
     }
     let (mut plan, trace_id_in_filter) = if stmt.joins.is_empty() {
-        let p = build_select_plan(
+        let mut p = build_select_plan(
             &stmt,
             &zms,
             use_span_fast_path,
             !shredded_attr_keys.is_empty(),
+        );
+        reduce_plan_hints(
+            db,
+            &mut p,
+            stmt.where_clause.as_ref(),
+            &zms,
+            &span_extensions,
+            &ctx,
         );
         let tid_f = extract_positive_trace_id_in_set(stmt.where_clause.as_ref(), &ctx);
         (p, tid_f)
@@ -52501,11 +52735,19 @@ fn execute_select_leaf_inner(
         } else {
             None
         };
-        let p = build_select_plan(
+        let mut p = build_select_plan(
             &left_plan_stmt,
             &zms,
             use_span_fast_path,
             !shredded_attr_keys.is_empty(),
+        );
+        reduce_plan_hints(
+            db,
+            &mut p,
+            left_plan_stmt.where_clause.as_ref(),
+            &zms,
+            &span_extensions,
+            &ctx,
         );
         let tid_f = extract_positive_trace_id_in_set(left_plan_stmt.where_clause.as_ref(), &ctx);
         (p, tid_f)
@@ -92047,6 +92289,7 @@ fn try_custom_table_bm25_topk(
         span_delete_meta_maps: ctx.span_delete_meta_maps.clone(),
         span_delete_attrs_string_fallback: ctx.span_delete_attrs_string_fallback.clone(),
         added_defaults: ctx.added_defaults.clone(),
+        span_alter_step_covered: ctx.span_alter_step_covered,
     };
 
     let default_cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -145971,11 +146214,12 @@ fn render_explain_statement(
             } else {
                 load_rls_policies_for_table_locked(&inner_guard, active_role, &table_lower)?
             };
-            let _span_added_defaults = if matches!(sel.from, TableRef::Spans) {
+            let (span_exts, span_added_defaults) = if matches!(sel.from, TableRef::Spans) {
                 let exts = db.builtin_table_extensions("spans");
-                AddedDefaults::build(db, &exts, &rls_policies)
+                let defs = AddedDefaults::build(db, &exts, &rls_policies);
+                (exts, defs)
             } else {
-                None
+                (Vec::new(), None)
             };
             let has_rls = !sees_scan_counters && !rls_policies.is_empty();
             let mut effective_sel = sel.clone();
@@ -146015,6 +146259,21 @@ fn render_explain_statement(
                 has_ft,
                 has_rls,
             );
+            if matches!(sel.from, TableRef::Spans) {
+                let explain_ctx = EvalContext {
+                    span_alter_step_covered: db.builtin_alter_raft_step_covered(),
+                    added_defaults: span_added_defaults,
+                    ..Default::default()
+                };
+                reduce_plan_hints(
+                    db,
+                    &mut plan,
+                    effective_sel.where_clause.as_ref(),
+                    plan_zms,
+                    &span_exts,
+                    &explain_ctx,
+                );
+            }
             plan.uses_columnar_fast_path = fast;
             plan.uses_shredded_attr_subcolumns = !attr_keys.is_empty();
             if sees_scan_counters
@@ -148262,6 +148521,7 @@ fn try_execute_cbo_hybrid_search(
     // evaluating any WHERE/correlated-subquery predicates so inner queries cannot
     // re-enter `db.inner.read()` while a writer is queued on `std::sync::RwLock`.
     let rls_active = !caller_is_admin || !rls_policies.is_empty();
+    let span_exts = db.builtin_table_extensions("spans");
     let (
         segments_snap,
         mem_snap_all,
@@ -148315,13 +148575,21 @@ fn try_execute_cbo_hybrid_search(
             })
             .unwrap_or((None, HashSet::new(), false, false));
 
-        let plan = crate::query::planner::QueryPlanner::plan_with_stats_and_rls(
+        let mut plan = crate::query::planner::QueryPlanner::plan_with_stats_and_rls(
             stmt,
             &zms,
             corpus_rows,
             ivf_opt.is_some(),
             has_ft,
             rls_active,
+        );
+        reduce_plan_hints(
+            db,
+            &mut plan,
+            stmt.where_clause.as_ref(),
+            &zms,
+            &span_exts,
+            ctx,
         );
         (
             guard.columnar.segments.clone(),
@@ -158391,6 +158659,453 @@ mod tests {
             assert_eq!(
                 uncovered_cnt, 1,
                 "uncovered level-3 entry must apply added-column DEFAULT"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn added_column_plan_hints_in_log_entry_follow_apply_level_and_guards() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_SELECT_ADDED_COLUMNS};
+
+        // 1. Renamed column (`billed_cost` -> `cost`, `cost > 10`), level-3 cleared column
+        //    (`cost Float64 DEFAULT 0`, `cost < 1`), and `AddedDefaults` (`project_id DEFAULT 'p1'`,
+        //    `FROM spans s WHERE s.project_id = 'p1'`) on a flushed segment:
+        //    levels 1, 2, unstamped -> 0 (pre-level-3 hints prune the flushed segment);
+        //    level 3 and standalone migration -> 1 (reduced hints scan the flushed segment).
+        for (scenario, setup, del_sqls) in [
+            (
+                "renamed_cost",
+                Box::new(|db: &TrajectDb| {
+                    db.query("ALTER TABLE spans ADD COLUMN billed_cost Float64")
+                        .unwrap();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_hi".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_001_000_001_000,
+                        cost_usd: 0.0,
+                        embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        ..Default::default()
+                    };
+                    sp.attributes
+                        .insert("billed_cost".into(), JsonValue::Float(25.0));
+                    db.ingest_spans(vec![sp]).unwrap();
+                    db.flush().unwrap();
+                    db.query("ALTER TABLE spans RENAME COLUMN billed_cost TO cost")
+                        .unwrap();
+                }) as Box<dyn Fn(&TrajectDb)>,
+                vec![
+                    "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost > 10)",
+                    "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5)",
+                ],
+            ),
+            (
+                "cleared_cost_l3",
+                Box::new(|db: &TrajectDb| {
+                    db.query("ALTER TABLE spans ADD COLUMN cost Float64 DEFAULT 0")
+                        .unwrap();
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_clr".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_001_000_001_000,
+                        cost_usd: 50.0,
+                        embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        ..Default::default()
+                    };
+                    sp.attributes.insert("cost".into(), JsonValue::Float(50.0));
+                    db.ingest_spans(vec![sp]).unwrap();
+                    db.flush().unwrap();
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 979, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                        db.query("ALTER TABLE spans CLEAR COLUMN cost").unwrap();
+                    });
+                }) as Box<dyn Fn(&TrajectDb)>,
+                vec![
+                    "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost < 1)",
+                    "DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost < 1 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5)",
+                ],
+            ),
+            (
+                "default_project_id_alias",
+                Box::new(|db: &TrajectDb| {
+                    db.query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+                        .unwrap();
+                    let s_none = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_none".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_001_000_001_000,
+                        embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                        ..Default::default()
+                    };
+                    let mut s_p2 = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "s_p2".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_002_000_001_000,
+                        embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                        ..Default::default()
+                    };
+                    s_p2.attributes
+                        .insert("project_id".into(), JsonValue::String("p2".into()));
+                    db.ingest_spans(vec![s_none, s_p2]).unwrap();
+                    db.flush().unwrap();
+                }) as Box<dyn Fn(&TrajectDb)>,
+                vec![
+                    "DELETE FROM spans WHERE span_id IN (SELECT s.span_id FROM spans s WHERE s.project_id = 'p1')",
+                    "DELETE FROM spans WHERE span_id IN (SELECT s.span_id FROM spans s WHERE s.project_id = 'p1' ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5)",
+                ],
+            ),
+        ] {
+            for (sql_idx, del_sql) in del_sqls.iter().enumerate() {
+                for (label, expected, run) in [
+                    (
+                        "level_1",
+                        0i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 980, || {
+                                let _lvl = ApplyLevelScope::enter(1);
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                    (
+                        "level_2",
+                        0i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 981, || {
+                                let _lvl =
+                                    ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS - 1);
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                    (
+                        "unstamped_raft",
+                        0i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 982, || {
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                    (
+                        "level_3",
+                        1i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 983, || {
+                                let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                                db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                            })
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                    (
+                        "standalone_migration",
+                        1i64,
+                        Box::new(|db: &TrajectDb, q: &str| {
+                            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                            db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                        }) as Box<dyn Fn(&TrajectDb, &str) -> i64>,
+                    ),
+                ] {
+                    let dir = test_temp_dir("hint_lvl_gate");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    cfg.auto_sketch_embeddings = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    setup(&db);
+                    let deleted = run(&db, del_sql);
+                    assert_eq!(
+                        deleted, expected,
+                        "{scenario}[{sql_idx}] {label}: deleted count mismatch"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 2. Covered built-in ALTER replay step (`builtin_alter_raft_step_covered() == true`)
+        //    must keep pre-level-3 hints on both standard SELECT and vector ORDER BY.
+        {
+            let dir = test_temp_dir("hint_step_covered");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN billed_cost Float64")
+                .unwrap();
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s_hi".into(),
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                cost_usd: 0.0,
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("billed_cost".into(), JsonValue::Float(25.0));
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 984, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                db.query("ALTER TABLE spans RENAME COLUMN billed_cost TO cost")
+                    .unwrap();
+            });
+            let cov_cnt =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 984, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(db.builtin_alter_raft_step_covered());
+                    db.query("SELECT count() FROM spans WHERE cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap()
+                });
+            let cov_vec =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 984, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(db.builtin_alter_raft_step_covered());
+                    db.query("SELECT name FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                        .unwrap()
+                        .rows
+                        .len()
+                });
+            assert_eq!((cov_cnt, cov_vec), (0, 0), "covered step must keep old hints");
+
+            let (uncov_cnt, uncov_vec) =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 985, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    assert!(!db.builtin_alter_raft_step_covered());
+                    let c = db
+                        .query("SELECT count() FROM spans WHERE cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let v = db
+                        .query("SELECT name FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                        .unwrap()
+                        .rows
+                        .len();
+                    (c, v)
+                });
+            assert_eq!(
+                (uncov_cnt, uncov_vec),
+                (1, 1),
+                "uncovered level-3 step must reduce hints"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. Column cleared at level 1 (`cleared_at_epoch == 0 && cleared_before_ns.is_some()`):
+        //    inside a level-3 log entry nothing changes (0 on both standard and vector ORDER BY),
+        //    while direct queries reduce hints and return 1.
+        {
+            let dir = test_temp_dir("hint_l1_clear");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN cost Float64 DEFAULT 0")
+                .unwrap();
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s_l1".into(),
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                cost_usd: 50.0,
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                ..Default::default()
+            };
+            sp.attributes.insert("cost".into(), JsonValue::Float(50.0));
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 986, || {
+                let _lvl = ApplyLevelScope::enter(1);
+                db.query("ALTER TABLE spans CLEAR COLUMN cost").unwrap();
+            });
+            assert_eq!(
+                db.spans_clear_modes().unwrap().get("cost"),
+                Some(&crate::engine::SpansClearMode::Level1Timestamp),
+                "expected level-1 timestamp clear mode"
+            );
+
+            let (log_cnt, log_vec, log_del) =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 987, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    let c = db
+                        .query("SELECT count() FROM spans WHERE cost < 1")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let v = db
+                        .query("SELECT name FROM spans WHERE cost < 1 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                        .unwrap()
+                        .rows
+                        .len();
+                    let d = db
+                        .query("DELETE FROM spans WHERE span_id IN (SELECT span_id FROM spans WHERE cost < 1)")
+                        .unwrap()
+                        .rows[0][1]
+                        .as_i64()
+                        .unwrap();
+                    (c, v, d)
+                });
+            assert_eq!(
+                (log_cnt, log_vec, log_del),
+                (0, 0, 0),
+                "column cleared at level 1 must not change hints inside a log entry"
+            );
+
+            let dir_cnt = db
+                .query("SELECT count() FROM spans WHERE cost < 1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            let dir_vec = db
+                .query("SELECT name FROM spans WHERE cost < 1 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                .unwrap()
+                .rows
+                .len();
+            assert_eq!(
+                (dir_cnt, dir_vec),
+                (1, 1),
+                "direct query must still reduce hints for level-1 cleared column"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 4. Changing (volatile) DEFAULT in `WHERE`: inside a level-3 log entry nothing changes
+        //    (both for a renamed/cleared column with volatile DEFAULT and when another column with
+        //    volatile DEFAULT appears in the same WHERE), while direct queries reduce hints and
+        //    unrelated volatile columns NOT in WHERE do not block reduction.
+        {
+            let dir = test_temp_dir("hint_volatile_def");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            cfg.auto_sketch_embeddings = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN billed_cost Float64 DEFAULT now()")
+                .unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+                .unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()")
+                .unwrap();
+            let mut s1 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s_vol".into(),
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                cost_usd: 0.0,
+                embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                ..Default::default()
+            };
+            s1.attributes
+                .insert("billed_cost".into(), JsonValue::Float(25.0));
+            s1.attributes
+                .insert("rid".into(), JsonValue::String("fixed-rid".into()));
+            let mut s2 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s_p2".into(),
+                start_ns: 1_700_000_002_000_000_000,
+                end_ns: 1_700_000_002_000_001_000,
+                cost_usd: 0.0,
+                embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                ..Default::default()
+            };
+            s2.attributes
+                .insert("project_id".into(), JsonValue::String("p2".into()));
+            db.ingest_spans(vec![s1, s2]).unwrap();
+            db.flush().unwrap();
+            db.query("ALTER TABLE spans RENAME COLUMN billed_cost TO cost")
+                .unwrap();
+
+            let (vol_cost_cnt, vol_cost_vec, vol_combo_cnt, clean_proj_cnt) =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 988, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
+                    let c1 = db
+                        .query("SELECT count() FROM spans WHERE cost > 10")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let v1 = db
+                        .query("SELECT name FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                        .unwrap()
+                        .rows
+                        .len();
+                    let c2 = db
+                        .query("SELECT count() FROM spans WHERE project_id = 'p1' AND rid = 'fixed-rid'")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    let c3 = db
+                        .query("SELECT count() FROM spans WHERE project_id = 'p1'")
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    (c1, v1, c2, c3)
+                });
+            assert_eq!(
+                (vol_cost_cnt, vol_cost_vec),
+                (0, 0),
+                "volatile DEFAULT on renamed cost must keep hints unchanged inside log entry"
+            );
+            assert_eq!(
+                vol_combo_cnt, 0,
+                "volatile DEFAULT column `rid` in WHERE must keep hints unchanged inside log entry"
+            );
+            assert_eq!(
+                clean_proj_cnt, 1,
+                "unrelated volatile columns NOT in WHERE must not block hint reduction"
+            );
+
+            assert_eq!(
+                db.query("SELECT count() FROM spans WHERE cost > 10")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap(),
+                1,
+                "direct query must reduce hints for renamed volatile-default column"
+            );
+            assert_eq!(
+                db.query("SELECT name FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+                    .unwrap()
+                    .rows
+                    .len(),
+                1,
+                "direct vector query must reduce hints for renamed volatile-default column"
+            );
+            assert_eq!(
+                db.query("SELECT count() FROM spans WHERE project_id = 'p1' AND rid = 'fixed-rid'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap(),
+                1,
+                "direct query with volatile rid + defaulted project_id must reduce hints"
             );
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);

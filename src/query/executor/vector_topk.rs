@@ -1136,7 +1136,25 @@ impl Snapshot {
         let qvec = spec.query_vector.as_deref().unwrap();
         let mut hints = PushdownHints::default();
         if let Some(w) = &stmt.where_clause {
-            crate::query::planner::extract_pushdown_hints(w, &mut hints);
+            match super::reduced_where_for_plan_hints(
+                w,
+                extensions,
+                ctx,
+                ctx.span_alter_step_covered,
+            ) {
+                Some(Some(rw)) => {
+                    let folded = crate::query::planner::fold_constant_expr(rw);
+                    if matches!(folded, Expr::Literal(Literal::Bool(false))) {
+                        crate::query::planner::extract_pushdown_hints(w, &mut hints);
+                    } else {
+                        crate::query::planner::extract_pushdown_hints(&folded, &mut hints);
+                    }
+                }
+                Some(None) => {}
+                None => {
+                    crate::query::planner::extract_pushdown_hints(w, &mut hints);
+                }
+            }
         }
         let mut winners = HashMap::new();
         if self.lww {
