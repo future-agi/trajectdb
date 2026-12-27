@@ -451,7 +451,9 @@ On a trusted local instance, save the response from `GET /api/v1/security/attest
 
 ## Tenant residency and WAN span replication {#configure-wan-span-replication}
 
-Use `SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;` and inspect it with `SHOW GEO RESIDENCY POLICIES;`. A geo-residency policy checks new writes; stored shard rows and tenant geo-residency policies (with per-tenant change watermarks merged so the newest change wins and policies for unnamed tenants stay in place) travel with a single-group Raft snapshot copy. A `v1.13.2` server ignores the rules in a copy. Check each write and replication path before relying on regional restrictions.
+Use `SET GEO RESIDENCY POLICY 'eu_enterprise' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;` and inspect it with `SHOW GEO RESIDENCY POLICIES;`. A geo-residency policy checks new writes and shard rebalancing moves; stored shard rows and tenant geo-residency policies (with per-tenant change watermarks merged so the newest change wins and policies for unnamed tenants stay in place) travel with a single-group Raft snapshot copy. A `v1.13.2` server ignores the rules in a copy. Check each write and replication path before relying on regional restrictions.
+
+Because a shard rebalance move checks geo-residency policies on the target shard, existing spans and scores that break the active rules (including a score without a tenant whose trace has no spans) stop the move with HTTP `403`. To clear blocking rows before moving, run `PURGE TRACE` to remove the whole trace together with its scores (`DELETE FROM spans` leaves scores behind, and `DELETE FROM scores` is not supported). Alternatively, when shards are at apply level 2 or higher, stop writes, drop the geo-residency policies on all shards, run the move, and set the policies again.
 
 With `--wan-bind` and `--wan-peers`, `serve` queues span changes for each peer:
 
