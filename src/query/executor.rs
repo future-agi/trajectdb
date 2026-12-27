@@ -7159,6 +7159,22 @@ fn regex_abort_scope(ctx: &EvalContext) -> Option<crate::query::regex::AbortGuar
     Some(crate::query::regex::install_abort(*deadline, Arc::clone(cancel)))
 }
 
+fn regex_abort_error_from_ctx(ctx: &EvalContext) -> DbError {
+    let cancelled = ctx
+        .extras
+        .as_deref()
+        .and_then(|e| e.regex_abort.as_ref())
+        .map_or_else(
+            crate::query::regex::is_cancelled,
+            |(_, c)| c.load(AtomicOrdering::Relaxed),
+        );
+    if cancelled {
+        DbError::QueryCancelled("query cancelled by client request".into())
+    } else {
+        DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
+    }
+}
+
 /// If the regex call was cut short by the deadline or cancel flag, record the matching error
 /// on `ctx` and return true; the caller then discards its partial result.
 fn regex_abort_tripped(ctx: &EvalContext, guard: &Option<crate::query::regex::AbortGuard>) -> bool {
@@ -7168,19 +7184,7 @@ fn regex_abort_tripped(ctx: &EvalContext, guard: &Option<crate::query::regex::Ab
     if !tripped {
         return false;
     }
-    let cancelled = ctx
-        .extras
-        .as_deref()
-        .and_then(|e| e.regex_abort.as_ref())
-        .map_or_else(
-            crate::query::regex::is_cancelled,
-            |(_, c)| c.load(AtomicOrdering::Relaxed),
-        );
-    ctx.record_eval_error(if cancelled {
-        DbError::QueryCancelled("query cancelled by client request".into())
-    } else {
-        DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
-    });
+    ctx.record_eval_error(regex_abort_error_from_ctx(ctx));
     true
 }
 
@@ -28840,6 +28844,31 @@ fn expr_references_raw_id_cols(expr: &Expr) -> bool {
 
 pub(crate) fn extract_dotted_attr_col(col: &str) -> Option<String> {
     let low = col.to_ascii_lowercase();
+    if crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
+        for pfx in [
+            "attributes.",
+            "attrs_string.",
+            "attrs_number.",
+            "attrs_bool.",
+        ] {
+            if low.starts_with(pfx) {
+                let key = &col[pfx.len()..];
+                if !key.is_empty() && key != "*" && !low.contains("__trajectdb_raw_") {
+                    return Some(key.to_string());
+                }
+                return None;
+            }
+            let dot_pfx = format!(".{pfx}");
+            if let Some(idx) = low.find(&dot_pfx) {
+                let key = &col[idx + dot_pfx.len()..];
+                if !key.is_empty() && key != "*" && !low.contains("__trajectdb_raw_") {
+                    return Some(key.to_string());
+                }
+                return None;
+            }
+        }
+        return None;
+    }
     if low.contains("__trajectdb_raw_") {
         return None;
     }
@@ -103138,6 +103167,12 @@ fn span_default_row() -> &'static RowMap {
     ROW.get_or_init(|| span_to_row(&Span::default()))
 }
 
+fn is_virtual_attr_map_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("attrs_string")
+        || name.eq_ignore_ascii_case("attrs_number")
+        || name.eq_ignore_ascii_case("attrs_bool")
+}
+
 fn span_attr_map_key<'a>(name: &'a str, exts: &[BuiltinColumnExtension]) -> Option<&'a str> {
     if exts.is_empty() {
         attr_map_key(name, span_default_row())
@@ -103146,7 +103181,9 @@ fn span_attr_map_key<'a>(name: &'a str, exts: &[BuiltinColumnExtension]) -> Opti
             span_default_row()
                 .keys()
                 .any(|k| name_starts_with_key_ci(n, k))
-                || exts.iter().any(|e| name_starts_with_key_ci(n, &e.name))
+                || exts.iter().any(|e| {
+                    !is_virtual_attr_map_name(&e.name) && name_starts_with_key_ci(n, &e.name)
+                })
         })
     }
 }
@@ -103249,7 +103286,7 @@ pub(crate) fn prepare_span_delete<'a>(
     db: &TrajectDb,
     where_clause: Option<&Expr>,
     ctx: &'a EvalContext,
-) -> std::borrow::Cow<'a, EvalContext> {
+) -> Result<std::borrow::Cow<'a, EvalContext>> {
     let clear_or_borrow = || {
         if ctx.attr_maps.is_some() {
             let mut cleared = ctx.clone();
@@ -103260,10 +103297,10 @@ pub(crate) fn prepare_span_delete<'a>(
         }
     };
     let Some(wc) = where_clause else {
-        return clear_or_borrow();
+        return Ok(clear_or_borrow());
     };
     if crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
-        return clear_or_borrow();
+        return Ok(clear_or_borrow());
     }
     let span_exts = db.builtin_table_extensions("spans");
     let has_attr_map_name = expr_any_col(
@@ -103272,48 +103309,54 @@ pub(crate) fn prepare_span_delete<'a>(
         &mut |_| false,
     );
     if !has_attr_map_name {
-        return clear_or_borrow();
+        return Ok(clear_or_borrow());
     }
 
     let unsafe_cols = prefilter_unsafe_span_ext_cols(&span_exts);
     let query_now_ns = crate::model::ids::now_unix_nanos() as i64;
+    let folded_where = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
+        fold_query_clock_consts(wc.clone(), query_now_ns),
+    ));
+    let factored_where = factor_common_or_conjuncts(folded_where);
     let mut needed_attrs = Vec::new();
     let mut delete_preds = Vec::new();
 
-    for mut conjunct in split_and_conjuncts_vec(wc) {
-        if conjunct_reads_prefilter_unsafe_ext(&conjunct, &unsafe_cols) {
+    for mut conjunct in split_and_conjuncts_vec(&factored_where) {
+        let conjunct_has_attr_map = expr_any_col(
+            &conjunct,
+            &mut |c| span_attr_map_key(c, &span_exts).is_some(),
+            &mut |_| false,
+        );
+        let mut changed = false;
+        substitute_precomputed_subqueries_in_expr(&mut conjunct, ctx, &mut changed);
+        let mut folded = if changed {
+            crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(conjunct))
+        } else {
+            conjunct
+        };
+        if let Err(err) = coerce_numeric_predicates(&mut folded, &|col| {
+            numeric_builtin_column(&TableRef::Spans, col)
+        }) {
+            if conjunct_has_attr_map {
+                return Err(err);
+            }
+            continue;
+        }
+        if conjunct_reads_prefilter_unsafe_ext(&folded, &unsafe_cols) {
             continue;
         }
         let has_disallowed_dotted = expr_any_col(
-            &conjunct,
+            &folded,
             &mut |c| {
                 c.contains('.')
                     && span_attr_map_key(c, &span_exts).is_none()
                     && !is_bare_attributes_dotted(c)
             },
             &mut |col| {
-                if col.contains('.') {
-                    span_attr_map_key(&format!("{col}.x"), &span_exts).is_none()
-                } else {
-                    is_attr_map_col(col)
-                        && !col.eq_ignore_ascii_case("attributes")
-                        && span_exts.iter().any(|e| e.name.eq_ignore_ascii_case(col))
-                }
+                col.contains('.') && span_attr_map_key(&format!("{col}.x"), &span_exts).is_none()
             },
         );
         if has_disallowed_dotted {
-            continue;
-        }
-        let mut changed = false;
-        substitute_precomputed_subqueries_in_expr(&mut conjunct, ctx, &mut changed);
-        let mut folded = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
-            fold_query_clock_consts(conjunct, query_now_ns),
-        ));
-        if coerce_numeric_predicates(&mut folded, &|col| {
-            numeric_builtin_column(&TableRef::Spans, col)
-        })
-        .is_err()
-        {
             continue;
         }
         if let Some(pred) = compile_vec_pred(&folded, &mut needed_attrs, Some(ctx)) {
@@ -103323,7 +103366,7 @@ pub(crate) fn prepare_span_delete<'a>(
 
     let mut prepared = ctx.clone();
     prepared.attr_maps = Some(Arc::new(AttrMapEvalState { delete_preds }));
-    std::borrow::Cow::Owned(prepared)
+    Ok(std::borrow::Cow::Owned(prepared))
 }
 
 /// Fallible span `WHERE` evaluator propagating runtime evaluation errors.
@@ -103334,7 +103377,11 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
 ) -> Result<bool> {
     if let Some(attr_maps) = ctx.attr_maps.as_deref() {
         for pred in &attr_maps.delete_preds {
-            if !eval_vec_pred_span_attr_map(pred, sp) {
+            let matched = eval_vec_pred_span_attr_map(pred, sp);
+            if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                return Err(regex_abort_error_from_ctx(ctx));
+            }
+            if !matched {
                 return Ok(false);
             }
         }
@@ -143824,6 +143871,37 @@ mod tests {
         custom_row.insert("attrs_number".into(), JsonValue::Object(BTreeMap::new()));
         assert_eq!(attr_map_key("attrs_number.score", &custom_row), None);
 
+        // Added span extension columns named `attrs_string`, `attrs_number`, `attrs_bool` (such as
+        // from the ClickHouse v2 schema or `ALTER TABLE spans ADD COLUMN attrs_string ...`) must
+        // not disable `span_attr_map_key`, while other added columns and row keys stay excluded.
+        let make_ext = |name: &str| BuiltinColumnExtension::new(name, CustomColType::String);
+        let exts = vec![
+            make_ext("attrs_string"),
+            make_ext("attrs_number"),
+            make_ext("attrs_bool"),
+            make_ext("custom_payload"),
+        ];
+        assert_eq!(span_attr_map_key("attrs_string.region", &exts), Some("region"));
+        assert_eq!(span_attr_map_key("attrs_number.score", &exts), Some("score"));
+        assert_eq!(span_attr_map_key("attrs_bool.ok", &exts), Some("ok"));
+        assert_eq!(
+            span_attr_map_key("spans.attrs_string.region", &exts),
+            Some("region")
+        );
+        assert_eq!(
+            span_attr_map_key("default.spans.attrs_bool.ok", &exts),
+            Some("ok")
+        );
+        assert_eq!(span_attr_map_key("tool_args.attributes.city", &exts), None);
+        assert_eq!(
+            span_attr_map_key("custom_payload.attributes.city", &exts),
+            None
+        );
+        assert_eq!(
+            span_attr_map_key("custom_payload.attrs_string.region", &exts),
+            None
+        );
+
         // `span_attr_value` exact key, longest object head, explicit null override, `$` preservation,
         // text non-parsing, and array paths.
         let mut attrs = BTreeMap::new();
@@ -143881,6 +143959,343 @@ mod tests {
         );
         assert_eq!(span_attr_value(&attrs, "$missing.0"), None);
         assert_eq!(span_attr_value(&attrs, "a.b.c"), Some(&JsonValue::Int(2)));
+    }
+
+    #[test]
+    fn extract_dotted_attr_col_update_and_group_by_follow_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        // Direct extraction helper check across apply levels.
+        assert_eq!(
+            extract_dotted_attr_col("attrs_string.http.attributes.method").as_deref(),
+            Some("http.attributes.method")
+        );
+        assert_eq!(
+            extract_dotted_attr_col("spans.attrs_string.http.attributes.method").as_deref(),
+            Some("http.attributes.method")
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 950, || {
+            assert_eq!(
+                extract_dotted_attr_col("attrs_string.http.attributes.method").as_deref(),
+                Some("method")
+            );
+            {
+                let _l1 = ApplyLevelScope::enter(1);
+                assert_eq!(
+                    extract_dotted_attr_col("attrs_string.http.attributes.method").as_deref(),
+                    Some("method")
+                );
+            }
+            {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                assert_eq!(
+                    extract_dotted_attr_col("attrs_string.http.attributes.method").as_deref(),
+                    Some("method")
+                );
+            }
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                assert_eq!(
+                    extract_dotted_attr_col("attrs_string.http.attributes.method").as_deref(),
+                    Some("http.attributes.method")
+                );
+            }
+        });
+
+        // Build spans where BOTH `http.attributes.method` and `method` are present with distinct
+        // counts/groups:
+        // - `http.attributes.method`: GET (2), POST (1)
+        // - `method`:                 DELETE (1), GET (1), POST (1)
+        let make_spans = || {
+            let entries = [
+                ("s1", "GET", "POST"),
+                ("s2", "GET", "DELETE"),
+                ("s3", "POST", "GET"),
+            ];
+            entries
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (name, full_val, short_val))| {
+                    let mut sp = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: name.into(),
+                        start_ns: 1_790_000_000_000_000_000 + (idx as u64) * 1_000_000_000,
+                        end_ns: 1_790_000_000_001_000_000 + (idx as u64) * 1_000_000_000,
+                        ..Default::default()
+                    };
+                    sp.attributes.insert(
+                        "http.attributes.method".into(),
+                        JsonValue::String(full_val.into()),
+                    );
+                    sp.attributes
+                        .insert("method".into(), JsonValue::String(short_val.into()));
+                    sp
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let expected_legacy_groups = vec![
+            vec![JsonValue::String("DELETE".into()), JsonValue::Int(1)],
+            vec![JsonValue::String("GET".into()), JsonValue::Int(1)],
+            vec![JsonValue::String("POST".into()), JsonValue::Int(1)],
+        ];
+        let expected_level3_groups = vec![
+            vec![JsonValue::String("GET".into()), JsonValue::Int(2)],
+            vec![JsonValue::String("POST".into()), JsonValue::Int(1)],
+        ];
+
+        let update_sql = "UPDATE counts SET c = (SELECT count() FROM spans WHERE spans.attrs_string.http.attributes.method = 'GET') WHERE id = 1";
+        let group_sql = "SELECT attrs_string.http.attributes.method, count() FROM spans GROUP BY attrs_string.http.attributes.method ORDER BY 1";
+
+        let run_case = |label: &str,
+                        flushed: bool,
+                        expected_count: i64,
+                        expected_groups: &[Vec<JsonValue>],
+                        run_in_scope: &dyn Fn(&mut dyn FnMut())| {
+            let dir = test_temp_dir("dotted_attr_pfx_lvl");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.ingest_spans(make_spans()).unwrap();
+            if flushed {
+                db.flush().unwrap();
+            }
+            db.query("CREATE TABLE counts (id Int64, c Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO counts VALUES (1, -1)").unwrap();
+
+            let mut got_groups = Vec::new();
+            run_in_scope(&mut || {
+                db.query(update_sql).unwrap();
+                got_groups = db.query(group_sql).unwrap().rows;
+            });
+
+            let stored = db
+                .query("SELECT c FROM counts WHERE id = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                stored, expected_count,
+                "{label} (flushed={flushed}): UPDATE count mismatch"
+            );
+            assert_eq!(
+                got_groups, expected_groups,
+                "{label} (flushed={flushed}): GROUP BY mismatch"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        for flushed in [false, true] {
+            run_case("direct", flushed, 2, &expected_level3_groups, &|f| f());
+            run_case(
+                "unstamped_raft",
+                flushed,
+                1,
+                &expected_legacy_groups,
+                &|f| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 951, f);
+                },
+            );
+            run_case("level_1", flushed, 1, &expected_legacy_groups, &|f| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 952, || {
+                    let _lvl = ApplyLevelScope::enter(1);
+                    f();
+                });
+            });
+            run_case("level_2", flushed, 1, &expected_legacy_groups, &|f| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 953, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                    f();
+                });
+            });
+            run_case("level_3", flushed, 2, &expected_level3_groups, &|f| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 954, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                    f();
+                });
+            });
+            run_case(
+                "standalone_migration",
+                flushed,
+                2,
+                &expected_level3_groups,
+                &|f| {
+                    let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                    f();
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn attr_map_delete_honors_regex_abort_outside_replicated_apply() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let long_keep = format!("{}keep", "x".repeat(2048));
+        let make_spans = || {
+            let mut s1 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s1".into(),
+                start_ns: 1_790_000_000_000_000_000,
+                end_ns: 1_790_000_000_001_000_000,
+                ..Default::default()
+            };
+            s1.attributes
+                .insert("region".into(), JsonValue::String("eu".into()));
+            s1.attributes
+                .insert("note".into(), JsonValue::String(long_keep.clone()));
+
+            let mut s2 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s2".into(),
+                start_ns: 1_790_000_001_000_000_000,
+                end_ns: 1_790_000_001_001_000_000,
+                ..Default::default()
+            };
+            s2.attributes
+                .insert("region".into(), JsonValue::String("eu".into()));
+            s2.attributes
+                .insert("note".into(), JsonValue::String(long_keep.clone()));
+
+            let mut s3 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s3".into(),
+                start_ns: 1_790_000_002_000_000_000,
+                end_ns: 1_790_000_002_001_000_000,
+                ..Default::default()
+            };
+            s3.attributes
+                .insert("note".into(), JsonValue::String(long_keep.clone()));
+
+            vec![s1, s2, s3]
+        };
+
+        let where_expr = match crate::query::parser::parse_query(
+            "DELETE FROM spans WHERE attrs_string.region IS NULL OR attrs_string.note !~ 'keep'",
+        )
+        .unwrap()
+        {
+            Statement::DeleteFrom { where_clause, .. } => where_clause.unwrap(),
+            other => panic!("unexpected parsed statement: {other:?}"),
+        };
+
+        for (mode_idx, (flushed, dup)) in [
+            (false, false),
+            (true, false),
+            (false, true),
+            (true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for is_cancel in [false, true] {
+                let dir = test_temp_dir("attr_map_regex_abort");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                let spans = make_spans();
+                db.ingest_spans(spans.clone()).unwrap();
+                if flushed && dup {
+                    db.flush().unwrap();
+                    db.ingest_spans(vec![spans[0].clone()]).unwrap();
+                    db.flush().unwrap();
+                } else if flushed {
+                    db.flush().unwrap();
+                } else if dup {
+                    db.ingest_spans(vec![spans[0].clone()]).unwrap();
+                }
+
+                let cancel = Arc::new(AtomicBool::new(is_cancel));
+                let deadline = if is_cancel {
+                    None
+                } else {
+                    Some(Instant::now() - std::time::Duration::from_secs(1))
+                };
+                let _guard = crate::query::regex::install_abort(deadline, Arc::clone(&cancel));
+                let eval_ctx = EvalContext {
+                    extras: Some(Box::new(EvalContextExtras {
+                        regex_abort: Some((deadline, Arc::clone(&cancel))),
+                        ..EvalContextExtras::default()
+                    })),
+                    ..EvalContext::default()
+                };
+
+                // Direct `eval_where_on_span_with_ctx_checked` check: must error before deciding `s1`.
+                let prepared = prepare_span_delete(&db, Some(&where_expr), &eval_ctx).unwrap();
+                let single_err =
+                    eval_where_on_span_with_ctx_checked(&where_expr, &spans[0], prepared.as_ref())
+                        .expect_err("tripped regex limit must abort before deciding span");
+                if is_cancel {
+                    assert!(
+                        matches!(single_err, DbError::QueryCancelled(_)),
+                        "mode={mode_idx}: expected QueryCancelled, got {single_err:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(single_err, DbError::Timeout(_)),
+                        "mode={mode_idx}: expected Timeout, got {single_err:?}"
+                    );
+                }
+
+                // Full `delete_spans_where_with_ctx` must fail before deleting anything.
+                let del_err = db
+                    .delete_spans_where_with_ctx(Some(&where_expr), &[], &eval_ctx)
+                    .expect_err("tripped regex limit must abort span DELETE");
+                if is_cancel {
+                    assert!(
+                        matches!(del_err, DbError::QueryCancelled(_)),
+                        "mode={mode_idx}: expected QueryCancelled, got {del_err:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(del_err, DbError::Timeout(_)),
+                        "mode={mode_idx}: expected Timeout, got {del_err:?}"
+                    );
+                }
+                let remaining = db
+                    .query("SELECT count() FROM spans")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    remaining, 3,
+                    "mode={mode_idx}, is_cancel={is_cancel}: aborted DELETE must remove 0 spans"
+                );
+
+                // Inside a replicated log entry (apply level 3), node-local regex aborts must NOT
+                // fire; only `s3` (which lacks `region`) is deleted.
+                let deleted_repl = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    960 + (mode_idx as u64) * 2 + u64::from(is_cancel),
+                    || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                        db.delete_spans_where_with_ctx(Some(&where_expr), &[], &eval_ctx)
+                            .unwrap()
+                    },
+                );
+                assert_eq!(
+                    deleted_repl, 1,
+                    "mode={mode_idx}, is_cancel={is_cancel}: replicated apply must delete only s3"
+                );
+                let after_repl = db
+                    .query("SELECT count() FROM spans")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(after_repl, 2);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
 

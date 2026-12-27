@@ -1,7 +1,11 @@
 //! ClickHouse typed subscript defaults and the nullable span attributes exception.
 use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use trajectdb::codec::json::JsonValue::{self, Bool, Float, Int, Null};
-use trajectdb::{DbConfig, Span, SpanId, TraceId, TrajectDb};
+use trajectdb::{DbConfig, DbError, Span, SpanId, TraceId, TrajectDb};
 
 fn with_db(test: impl FnOnce(&TrajectDb)) {
     let dir = std::env::temp_dir().join(format!("subscripts-{}", SpanId::new_random().to_hex()));
@@ -1163,20 +1167,66 @@ fn ingest_mode(db: &TrajectDb, spans: &[Span], dup_idx: usize, mode: SpanStorage
     }
 }
 
-fn assert_delete_and_alter(
+#[derive(Clone, Copy, Debug)]
+enum SelectCountCheck {
+    /// Compare DELETE/ALTER against `SELECT count()` in all 4 storage modes.
+    AllModes,
+    /// Compare in Unflushed, Flushed, and DupFlushed (`DupUnflushed` hits whole-row
+    /// `lww_count.rs` before whole-row `SELECT` support lands in the follow-up PR).
+    ExceptDupUnflushed,
+    /// Compare in Flushed and DupFlushed (unflushed scan still uses `json_path` before PR 2).
+    FlushedModesOnly,
+    /// Compare in Flushed (segment prefilter runs columnar scan before row fallback).
+    FlushedOnly,
+    /// Compare in Unflushed (flushed `attr_store` skips array paths before PR 2).
+    UnflushedOnly,
+    /// Skip `SELECT count()` parity (DELETE-only control or pre-PR-2 SELECT divergence).
+    None,
+}
+
+impl SelectCountCheck {
+    fn applies(self, mode: SpanStorageMode) -> bool {
+        match self {
+            Self::AllModes => true,
+            Self::ExceptDupUnflushed => !matches!(mode, SpanStorageMode::DupUnflushed),
+            Self::FlushedModesOnly => {
+                matches!(mode, SpanStorageMode::Flushed | SpanStorageMode::DupFlushed)
+            }
+            Self::FlushedOnly => matches!(mode, SpanStorageMode::Flushed),
+            Self::UnflushedOnly => matches!(mode, SpanStorageMode::Unflushed),
+            Self::None => false,
+        }
+    }
+}
+
+fn assert_delete_and_alter_checked(
     label: &str,
     build_spans: impl Fn() -> Vec<Span>,
     setup: impl Fn(&TrajectDb),
     where_sql: &str,
     expected: i64,
     dup_idx: usize,
+    select_check: SelectCountCheck,
 ) {
     for mode in SPAN_STORAGE_MODES {
         for is_alter in [false, true] {
             with_uncached_db(|db| {
+                setup(db);
                 let spans = build_spans();
                 ingest_mode(db, &spans, dup_idx, mode);
-                setup(db);
+                let select_count = if select_check.applies(mode) {
+                    let count_sql = format!("SELECT count() FROM spans WHERE {where_sql}");
+                    let c = rows(db, &count_sql)[0][0]
+                        .as_i64()
+                        .unwrap_or_else(|| panic!("{label} ({count_sql}): missing count"));
+                    assert_eq!(
+                        c, expected,
+                        "{label}: {count_sql} mode={mode:?} SELECT count() mismatch"
+                    );
+                    Some(c)
+                } else {
+                    None
+                };
                 let sql = if is_alter {
                     format!("ALTER TABLE spans DELETE WHERE {where_sql}")
                 } else {
@@ -1192,6 +1242,12 @@ fn assert_delete_and_alter(
                     affected, expected,
                     "{label}: {sql} mode={mode:?} affected mismatch"
                 );
+                if let Some(c) = select_count {
+                    assert_eq!(
+                        affected, c,
+                        "{label}: {sql} mode={mode:?} DELETE/ALTER must equal SELECT count()"
+                    );
+                }
                 let remaining = rows(db, "SELECT count() FROM spans")[0][0].as_i64().unwrap();
                 assert_eq!(
                     remaining,
@@ -1201,6 +1257,44 @@ fn assert_delete_and_alter(
             });
         }
     }
+}
+
+fn assert_delete_and_alter(
+    label: &str,
+    build_spans: impl Fn() -> Vec<Span>,
+    setup: impl Fn(&TrajectDb),
+    where_sql: &str,
+    expected: i64,
+    dup_idx: usize,
+) {
+    assert_delete_and_alter_checked(
+        label,
+        build_spans,
+        setup,
+        where_sql,
+        expected,
+        dup_idx,
+        SelectCountCheck::AllModes,
+    );
+}
+
+fn assert_delete_and_alter_only(
+    label: &str,
+    build_spans: impl Fn() -> Vec<Span>,
+    setup: impl Fn(&TrajectDb),
+    where_sql: &str,
+    expected: i64,
+    dup_idx: usize,
+) {
+    assert_delete_and_alter_checked(
+        label,
+        build_spans,
+        setup,
+        where_sql,
+        expected,
+        dup_idx,
+        SelectCountCheck::None,
+    );
 }
 
 #[test]
@@ -1214,8 +1308,24 @@ fn attr_map_delete_equals_count() {
         "default.spans.attrs_string.region IS NULL",
     ] {
         // Test with both a kept span (s1) and the deleted span (s3) duplicated.
-        assert_delete_and_alter("T IS NULL (dup s1)", dataset_t, noop, where_sql, 1, 0);
-        assert_delete_and_alter("T IS NULL (dup s3)", dataset_t, noop, where_sql, 1, 2);
+        assert_delete_and_alter_checked(
+            "T IS NULL (dup s1)",
+            dataset_t,
+            noop,
+            where_sql,
+            1,
+            0,
+            SelectCountCheck::ExceptDupUnflushed,
+        );
+        assert_delete_and_alter_checked(
+            "T IS NULL (dup s3)",
+            dataset_t,
+            noop,
+            where_sql,
+            1,
+            2,
+            SelectCountCheck::ExceptDupUnflushed,
+        );
     }
 
     // 2. Lines of test 1 whose expected number is 0.
@@ -1364,13 +1474,14 @@ fn attr_map_delete_equals_count() {
             vec![("customer", JsonValue::Object(inner))],
         )]
     };
-    assert_delete_and_alter(
+    assert_delete_and_alter_checked(
         "customer object IS NULL",
         customer_obj_span,
         noop,
         "attrs_string.customer.tier IS NULL",
         0,
         0,
+        SelectCountCheck::ExceptDupUnflushed,
     );
 
     let size_obj_span = || {
@@ -1393,13 +1504,14 @@ fn attr_map_delete_equals_count() {
             vec![("$ai_model", string("gpt-4o"))],
         )]
     };
-    assert_delete_and_alter(
+    assert_delete_and_alter_checked(
         "$ai_model IS NULL",
         dollar_key_span,
         noop,
         r#"attrs_string."$ai_model" IS NULL"#,
         0,
         0,
+        SelectCountCheck::ExceptDupUnflushed,
     );
 
     let region_eu_span = || {
@@ -1409,13 +1521,14 @@ fn attr_map_delete_equals_count() {
             vec![("region", string("eu"))],
         )]
     };
-    assert_delete_and_alter(
+    assert_delete_and_alter_checked(
         "$region does not strip $",
         region_eu_span,
         noop,
         r#"attrs_string."$region" = 'eu'"#,
         0,
         0,
+        SelectCountCheck::FlushedModesOnly,
     );
 
     let mixed_regions = || {
@@ -1449,13 +1562,14 @@ fn attr_map_delete_equals_count() {
             vec![("items", JsonValue::Array(vec![string("x")]))],
         )]
     };
-    assert_delete_and_alter(
+    assert_delete_and_alter_checked(
         "items.0 IS NULL",
         array_items_span,
         noop,
         "attrs_string.items.0 IS NULL",
         0,
         0,
+        SelectCountCheck::UnflushedOnly,
     );
 
     let llm_usage_span = || {
@@ -1467,13 +1581,14 @@ fn attr_map_delete_equals_count() {
             vec![("llm.usage", JsonValue::Object(usage))],
         )]
     };
-    assert_delete_and_alter(
+    assert_delete_and_alter_checked(
         "llm.usage.total IS NULL",
         llm_usage_span,
         noop,
         "attrs_number.llm.usage.total IS NULL",
         0,
         0,
+        SelectCountCheck::FlushedModesOnly,
     );
 
     let llm_usage_beside_wide = || {
@@ -1504,7 +1619,7 @@ fn attr_map_delete_equals_count() {
             wide_span,
         ]
     };
-    assert_delete_and_alter(
+    assert_delete_and_alter_only(
         "llm.usage.total IS NULL beside 5000-attr span",
         llm_usage_beside_wide,
         noop,
@@ -1547,6 +1662,16 @@ fn attr_map_delete_equals_count() {
         with_uncached_db(|db| {
             let spans = dataset_t();
             ingest_mode(db, &spans, 0, mode);
+            if !matches!(mode, SpanStorageMode::DupUnflushed) {
+                assert_eq!(
+                    rows(
+                        db,
+                        "SELECT count() FROM observations WHERE observations.attributes.region IS NULL"
+                    ),
+                    vec![vec![Int(1)]],
+                    "SELECT observations count mode={mode:?}"
+                );
+            }
             let res = db
                 .query("ALTER TABLE observations DELETE WHERE observations.attributes.region IS NULL")
                 .unwrap();
@@ -1586,14 +1711,44 @@ fn attr_map_delete_equals_count() {
         });
     }
 
+    // Positive attr-map equality still removes nothing in this first PR (only spans refused by
+    // compiled scan predicates are kept before row evaluation), even though SELECT count() = 2.
+    for mode in SPAN_STORAGE_MODES {
+        for is_alter in [false, true] {
+            with_uncached_db(|db| {
+                let spans = dataset_t();
+                ingest_mode(db, &spans, 0, mode);
+                if !matches!(mode, SpanStorageMode::DupUnflushed) {
+                    assert_eq!(
+                        rows(db, "SELECT count() FROM spans WHERE attrs_string.region = 'eu'"),
+                        vec![vec![Int(2)]],
+                        "SELECT count region='eu' mode={mode:?}"
+                    );
+                }
+                let sql = if is_alter {
+                    "ALTER TABLE spans DELETE WHERE attrs_string.region = 'eu'"
+                } else {
+                    "DELETE FROM spans WHERE attrs_string.region = 'eu'"
+                };
+                assert_eq!(
+                    db.query(sql).unwrap().rows[0][1].as_i64(),
+                    Some(0),
+                    "{sql} mode={mode:?} must still remove 0 in PR 1"
+                );
+                assert_eq!(rows(db, "SELECT count() FROM spans"), vec![vec![Int(3)]]);
+            });
+        }
+    }
+
     // 4c. region IS NULL AND input_tokens IN (SELECT v FROM limits), v in ('100', 'n/a') -> 1.
+    // The second conjunct holds no attr-map name, so it stays unchanged (unlike OR below).
     let setup_limits = |db: &TrajectDb| {
         db.query("CREATE TABLE limits (v String) ENGINE = MergeTree ORDER BY v")
             .unwrap();
         db.query("INSERT INTO limits VALUES ('100'), ('n/a')")
             .unwrap();
     };
-    assert_delete_and_alter(
+    assert_delete_and_alter_only(
         "region IS NULL AND input_tokens IN (SELECT v FROM limits)",
         dataset_t,
         setup_limits,
@@ -1613,7 +1768,7 @@ fn attr_map_delete_equals_count() {
         );
         vec![s_json, s_attr]
     };
-    assert_delete_and_alter(
+    assert_delete_and_alter_only(
         "tool_args.attributes.city='Paris'",
         tool_args_spans,
         noop,
@@ -1621,7 +1776,7 @@ fn attr_map_delete_equals_count() {
         1,
         0,
     );
-    assert_delete_and_alter(
+    assert_delete_and_alter_only(
         "region IS NULL AND tool_args.attributes.city='Paris'",
         tool_args_spans,
         noop,
@@ -1642,7 +1797,7 @@ fn attr_map_delete_equals_count() {
         sp.conversation_id.clear();
         vec![sp]
     };
-    assert_delete_and_alter(
+    assert_delete_and_alter_only(
         "conversation_id != 'c1' AND attrs_string.region = 'eu'",
         conv_fallback_span,
         noop,
@@ -1650,4 +1805,257 @@ fn attr_map_delete_equals_count() {
         0,
         0,
     );
+
+    // 5. ClickHouse v2 fixture schema (`002_spans_v2.sql`) and `ALTER TABLE spans ADD COLUMN
+    // attrs_string/attrs_number/attrs_bool` register the three names as added columns; span DELETE
+    // must still keep spans rejected by the scan predicates and match `SELECT count()`.
+    let setup_ch_fixture = |db: &TrajectDb| {
+        let ddl = include_str!("fixtures/clickhouse_v2_schema_40/002_spans_v2.sql");
+        for stmt in trajectdb::storage::migrations::split_sql_statements(ddl) {
+            db.query_as_role_clickhouse_dialect(&stmt, None)
+                .unwrap_or_else(|e| panic!("002_spans_v2.sql failed: {e}
+SQL: {stmt}"));
+        }
+        let exts = db.builtin_table_extensions("spans");
+        for col in ["attrs_string", "attrs_number", "attrs_bool"] {
+            assert!(
+                exts.iter().any(|e| e.name.eq_ignore_ascii_case(col)),
+                "fixture schema should register `{col}` as an added spans column"
+            );
+        }
+    };
+    let setup_alter_add_attr_maps = |db: &TrajectDb| {
+        db.query("ALTER TABLE spans ADD COLUMN attrs_string String")
+            .unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN attrs_number Float64")
+            .unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN attrs_bool UInt8")
+            .unwrap();
+    };
+    let dataset_missing_each_map = || {
+        vec![
+            make_attr_span(
+                "m1",
+                1_790_000_200_000_000_000,
+                vec![("region", string("eu")), ("score", Int(1)), ("ok", Bool(true))],
+            ),
+            make_attr_span(
+                "m2",
+                1_790_000_201_000_000_000,
+                vec![("region", string("us")), ("score", Int(2))],
+            ),
+            make_attr_span(
+                "m3",
+                1_790_000_202_000_000_000,
+                vec![("ok", Bool(false))],
+            ),
+        ]
+    };
+    for (schema_label, setup_fn) in [
+        ("ch_fixture_002_spans_v2", setup_ch_fixture as fn(&TrajectDb)),
+        ("alter_add_attr_maps", setup_alter_add_attr_maps as fn(&TrajectDb)),
+    ] {
+        for (where_sql, expected) in [
+            ("attrs_string.region IS NULL", 1),
+            ("spans.attributes.region IS NULL", 1),
+            ("attrs_number.score IS NULL", 1),
+            ("attrs_bool.ok IS NULL", 1),
+        ] {
+            assert_delete_and_alter_checked(
+                &format!("{schema_label}: {where_sql}"),
+                dataset_missing_each_map,
+                setup_fn,
+                where_sql,
+                expected,
+                0,
+                SelectCountCheck::ExceptDupUnflushed,
+            );
+        }
+    }
+
+    // 6. Fold whole WHERE -> `factor_common_or_conjuncts` -> split before compiling conjuncts.
+    for where_sql in [
+        "(attrs_string.region IS NULL AND lower(name) = 's1') OR (attrs_string.region IS NULL AND lower(name) = 's3')",
+        "(attrs_string.region IS NULL AND 1 = 1 AND lower(name) = 's1') OR (attrs_string.region IS NULL AND lower(name) = 's3')",
+    ] {
+        assert_delete_and_alter_checked(
+            "factor common OR lower(name) (dup s1)",
+            dataset_t,
+            noop,
+            where_sql,
+            1,
+            0,
+            SelectCountCheck::FlushedOnly,
+        );
+        assert_delete_and_alter_checked(
+            "factor common OR lower(name) (dup s3)",
+            dataset_t,
+            noop,
+            where_sql,
+            1,
+            2,
+            SelectCountCheck::FlushedOnly,
+        );
+    }
+    assert_delete_and_alter_checked(
+        "factor common OR name (dup s1)",
+        dataset_t,
+        noop,
+        "(attrs_string.region IS NULL AND name = 's1') OR (attrs_string.region IS NULL AND name = 's3')",
+        1,
+        0,
+        SelectCountCheck::ExceptDupUnflushed,
+    );
+
+    // 7. Subquery numeric-coercion error in a conjunct holding an attr-map name: must return the
+    // exact same error as `SELECT count()` before anything is deleted or logged.
+    let subq_err_where = "attrs_string.region IS NULL OR input_tokens IN (SELECT v FROM limits)";
+    for mode in SPAN_STORAGE_MODES {
+        for is_alter in [false, true] {
+            with_uncached_db(|db| {
+                setup_limits(db);
+                let spans = dataset_t();
+                ingest_mode(db, &spans, 0, mode);
+                let sel_err = db
+                    .query(&format!("SELECT count() FROM spans WHERE {subq_err_where}"))
+                    .expect_err("SELECT must refuse non-numeric subquery element 'n/a'");
+                let sql = if is_alter {
+                    format!("ALTER TABLE spans DELETE WHERE {subq_err_where}")
+                } else {
+                    format!("DELETE FROM spans WHERE {subq_err_where}")
+                };
+                let del_err = db
+                    .query(&sql)
+                    .expect_err("DELETE/ALTER must refuse non-numeric subquery element 'n/a'");
+                assert_eq!(
+                    del_err.to_string(),
+                    sel_err.to_string(),
+                    "mode={mode:?}, sql={sql}: error must match SELECT"
+                );
+                assert_eq!(
+                    rows(db, "SELECT count() FROM spans"),
+                    vec![vec![Int(3)]],
+                    "mode={mode:?}, sql={sql}: failed DELETE must remove 0 spans"
+                );
+            });
+        }
+    }
+
+    // 8. Regex predicate (`... IS NULL OR attrs_string.note !~ 'keep'`): normal execution equals
+    // `SELECT count()`, while a tripped time limit (`max_query_ms`) or cancellation (`KILL QUERY`)
+    // aborts before deciding/deleting spans.
+    let note_spans = || {
+        let keep_note = "please keep this";
+        vec![
+            make_attr_span(
+                "n1",
+                1_790_000_210_000_000_000,
+                vec![("region", string("eu")), ("note", string(keep_note))],
+            ),
+            make_attr_span(
+                "n2",
+                1_790_000_211_000_000_000,
+                vec![("region", string("eu")), ("note", string(keep_note))],
+            ),
+            make_attr_span(
+                "n3",
+                1_790_000_212_000_000_000,
+                vec![("note", string(keep_note))],
+            ),
+        ]
+    };
+    let regex_where = "attrs_string.region IS NULL OR attrs_string.note !~ 'keep'";
+    assert_delete_and_alter_checked(
+        "regex untripped (dup n1)",
+        note_spans,
+        noop,
+        regex_where,
+        1,
+        0,
+        SelectCountCheck::ExceptDupUnflushed,
+    );
+    assert_delete_and_alter_checked(
+        "regex untripped (dup n3)",
+        note_spans,
+        noop,
+        regex_where,
+        1,
+        2,
+        SelectCountCheck::ExceptDupUnflushed,
+    );
+
+    // Tripped time limit and cancel flag across DELETE and ALTER TABLE ... DELETE WHERE,
+    // flushed/unflushed and with a duplicated span.
+    let heavy_note_spans = || {
+        let keep_note = format!("{}keep", "a".repeat(200_000));
+        (0..24u64)
+            .map(|i| {
+                let mut attrs = vec![("note", string(&keep_note))];
+                if i < 23 {
+                    attrs.push(("region", string("eu")));
+                }
+                make_attr_span(&format!("h{i}"), 1_790_000_300_000_000_000 + i * 1_000_000, attrs)
+            })
+            .collect::<Vec<_>>()
+    };
+    for mode in SPAN_STORAGE_MODES {
+        for is_alter in [false, true] {
+            for is_cancel in [false, true] {
+                let dir = std::env::temp_dir().join(format!(
+                    "subscripts-regex-limit-{}",
+                    SpanId::new_random().to_hex()
+                ));
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                if !is_cancel {
+                    cfg.max_query_ms = Some(15);
+                }
+                let db = TrajectDb::open(cfg).unwrap();
+                let spans = heavy_note_spans();
+                ingest_mode(&db, &spans, 0, mode);
+                let sql = if is_alter {
+                    format!("ALTER TABLE spans DELETE WHERE {regex_where}")
+                } else {
+                    format!("DELETE FROM spans WHERE {regex_where}")
+                };
+                let err = if is_cancel {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let cancel_bg = Arc::clone(&cancel);
+                    let handle = std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        cancel_bg.store(true, Ordering::SeqCst);
+                    });
+                    let res = db.query_with_cancel(&sql, None, "default", Some(cancel));
+                    handle.join().unwrap();
+                    res.expect_err("cancelled DELETE/ALTER must abort")
+                } else {
+                    db.query(&sql)
+                        .expect_err("timed-out DELETE/ALTER must abort")
+                };
+                if is_cancel {
+                    assert!(
+                        matches!(err, DbError::QueryCancelled(_)),
+                        "mode={mode:?}, sql={sql}: expected QueryCancelled, got {err:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(err, DbError::Timeout(_)),
+                        "mode={mode:?}, sql={sql}: expected Timeout, got {err:?}"
+                    );
+                }
+                drop(db);
+
+                let mut cfg_check = DbConfig::new(&dir);
+                cfg_check.enable_query_cache = false;
+                let db_check = TrajectDb::open(cfg_check).unwrap();
+                assert_eq!(
+                    rows(&db_check, "SELECT count() FROM spans"),
+                    vec![vec![Int(spans.len() as i64)]],
+                    "mode={mode:?}, is_cancel={is_cancel}, sql={sql}: aborted DELETE must remove 0 spans"
+                );
+                drop(db_check);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
 }
