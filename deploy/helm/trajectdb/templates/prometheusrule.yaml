@@ -217,7 +217,41 @@ spec:
       rules:
         - alert: TrajectDbBackupVerifyJobFailed
           expr: >-
-            max(kube_job_status_failed{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"}) > 0
+            kube_job_status_failed{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"} > 0
+            and on (namespace, job_name)
+            (kube_job_status_succeeded{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"} == 0)
+            and on (namespace, job_name)
+            (kube_job_status_active{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"} == 0)
+            and on (namespace, job_name)
+            (
+              (
+                kube_job_status_start_time{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"}
+                and on (namespace, job_name)
+                (
+                  (
+                    kube_job_status_failed{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"} > 0
+                    or
+                    kube_job_status_succeeded{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"} > 0
+                  )
+                  and on (namespace, job_name)
+                  (kube_job_status_active{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"} == 0)
+                )
+              )
+              == on (namespace) group_left
+              max by (namespace) (
+                kube_job_status_start_time{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"}
+                and on (namespace, job_name)
+                (
+                  (
+                    kube_job_status_failed{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"} > 0
+                    or
+                    kube_job_status_succeeded{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"} > 0
+                  )
+                  and on (namespace, job_name)
+                  (kube_job_status_active{namespace="{{ $ns }}",job_name=~"{{ $full }}-backup-verify-.*"} == 0)
+                )
+              )
+            )
           for: 5m
           labels:
             severity: critical

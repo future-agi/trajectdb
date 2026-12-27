@@ -65,6 +65,19 @@ spec:
   {{- if and .Values.multiRaft.enabled (not .Values.tls.enabled) (not .Values.allowInsecureBind) }}
   {{- fail "multiRaft.enabled=true binds the Multi-Raft port on 0.0.0.0 and needs peer authentication: set tls.enabled=true (mutual TLS between shard peers), or allowInsecureBind=true on an isolated dev cluster only" }}
   {{- end }}
+  {{- $stateless := .Values.statelessS3 | default dict }}
+  {{- $statelessEnabled := dig "enabled" false $stateless }}
+  {{- $statelessEphemeralRaw := dig "ephemeralData" false $stateless }}
+  {{- if and $statelessEphemeralRaw (not $statelessEnabled) }}
+  {{- fail "statelessS3.ephemeralData=true requires statelessS3.enabled=true: non-stateless shards store WAL and segments on /data and require a PersistentVolumeClaim" }}
+  {{- end }}
+  {{- $statelessEphemeralData := and $statelessEnabled $statelessEphemeralRaw }}
+  {{- if and $statelessEphemeralData .Release.IsUpgrade }}
+  {{- $existingShardSts := lookup "apps/v1" "StatefulSet" $ns (printf "%s-shard" $full) }}
+  {{- if and $existingShardSts (kindIs "map" $existingShardSts) (hasKey $existingShardSts "spec") (kindIs "map" $existingShardSts.spec) (gt (len (default list $existingShardSts.spec.volumeClaimTemplates)) 0) }}
+  {{- fail (printf "cannot switch existing StatefulSet %s-shard from volumeClaimTemplates to emptyDir in place (Kubernetes forbids modifying volumeClaimTemplates on an existing StatefulSet); keep statelessS3.ephemeralData=false, or run `kubectl -n %s delete statefulset %s-shard --cascade=orphan` first if you accept discarding the local audit ledger and CDC watermark on pod replacement" $full $ns $full) }}
+  {{- end }}
+  {{- end }}
   serviceName: {{ include "trajectdb.fullname" . }}-shards
   replicas: {{ .Values.shards.replicas }}
   podManagementPolicy: {{ $podMgmtPolicy }}
@@ -442,8 +455,13 @@ spec:
           persistentVolumeClaim:
             claimName: {{ required "backupVerify.sharedBackupClaimName is required when backupVerify.enabled is true" .Values.backupVerify.sharedBackupClaimName | quote }}
         {{- end }}
+        {{- if $statelessEphemeralData }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
         - name: tmp
           emptyDir: {}
+  {{- if not $statelessEphemeralData }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -455,6 +473,7 @@ spec:
         resources:
           requests:
             storage: {{ .Values.shards.storageSize }}
+  {{- end }}
 {{- if .Values.podDisruptionBudget.enabled }}
 ---
 apiVersion: policy/v1
@@ -465,7 +484,11 @@ metadata:
   labels:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 spec:
+  {{- if .Values.multiRaft.enabled }}
+  maxUnavailable: 1
+  {{- else }}
   minAvailable: {{ .Values.shards.minAvailable }}
+  {{- end }}
   selector:
     matchLabels:
       app: {{ include "trajectdb.fullname" . }}-shard

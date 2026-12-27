@@ -280,7 +280,7 @@ helm upgrade --install trajectdb ./deploy/helm/trajectdb \
 
 ### Stateless S3 Deployment
 
-For horizontal pod autoscaling without a persistent volume. Spans go to object storage and no span `.wal` or `.tseg` files are written to `--data`. The WAL and evaluation store use a per-process scratch directory, so memories, sensor frames, plans and voice turns are lost on restart (see [record durability](../architecture/durability.md#records)):
+Spans go to object storage and no span `.wal` or `.tseg` files are written to `--data`. The shard count is fixed at Helm render time (`shards.replicas`; only coordinators and cold readers autoscale via HPA). By default, each shard keeps its `/data` PersistentVolumeClaim so existing releases upgrade cleanly and each shard's audit ledger (`/data/audit/siem_audit.jsonl`) and CDC sequence watermark (`/data/.cdc_seq_hwm`) survive pod replacement; fresh installs can opt into an ephemeral `emptyDir` with `--set statelessS3.ephemeralData=true` if you explicitly accept losing those local files on pod replacement. The WAL and evaluation store use a per-process scratch directory, so memories, sensor frames, plans and voice turns are lost on restart (see [record durability](../architecture/durability.md#records)):
 
 <!-- illustrative -->
 ```bash

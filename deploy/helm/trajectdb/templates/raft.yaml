@@ -169,7 +169,7 @@ metadata:
   labels:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 spec:
-  minAvailable: {{ .Values.raft.minAvailable }}
+  minAvailable: {{ include "trajectdb.raftPdbMinAvailable" . }}
   selector:
     matchLabels:
       app: {{ include "trajectdb.fullname" . }}-raft

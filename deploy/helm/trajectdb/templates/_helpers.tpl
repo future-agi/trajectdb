@@ -226,3 +226,49 @@ true
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+Resolve workload spec.replicas when an HPA may manage the workload.
+When HPA is disabled, render the static configured replica count.
+When HPA is enabled, query the live Deployment or StatefulSet with `lookup` and keep its
+current `spec.replicas` so upgrades do not scale an active fleet down to 1 or back to the
+base size; when no live workload exists (fresh install or offline `helm template`), fall
+back to `hpa.minReplicas` (or the configured static replica count if `minReplicas` is unset).
+*/ -}}
+{{- define "trajectdb.hpaReplicas" -}}
+{{- $hpa := .hpa | default dict -}}
+{{- if dig "enabled" false $hpa -}}
+{{- $live := lookup "apps/v1" .kind .namespace .name -}}
+{{- if and $live (kindIs "map" $live) (hasKey $live "spec") (kindIs "map" $live.spec) (hasKey $live.spec "replicas") (not (kindIs "invalid" $live.spec.replicas)) -}}
+{{- int $live.spec.replicas -}}
+{{- else if and (hasKey $hpa "minReplicas") (not (kindIs "invalid" $hpa.minReplicas)) (ne (toString $hpa.minReplicas) "") -}}
+{{- int $hpa.minReplicas -}}
+{{- else -}}
+{{- int (.replicas | default 1) -}}
+{{- end -}}
+{{- else if not (kindIs "invalid" .replicas) -}}
+{{- int .replicas -}}
+{{- else -}}
+1
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Resolve the fallback Raft PodDisruptionBudget `minAvailable` shared by `templates/pdb.yaml`
+and the legacy `podDisruptionBudget.enabled` path in `templates/raft.yaml`.
+An explicit `raft.minAvailable` always wins. Otherwise, enforce the Raft quorum floor
+(`floor(raft.replicas/2) + 1`) only when there are 3 or more Raft members, and allow
+draining smaller clusters (`max(0, raft.replicas - 1)` for 1 or 2 members).
+*/ -}}
+{{- define "trajectdb.raftPdbMinAvailable" -}}
+{{- $raft := .Values.raft | default dict -}}
+{{- $replicas := int (dig "replicas" 3 $raft) -}}
+{{- $hasExplicit := and (hasKey $raft "minAvailable") (not (kindIs "invalid" $raft.minAvailable)) (ne (toString $raft.minAvailable) "") -}}
+{{- if $hasExplicit -}}
+{{- $raft.minAvailable -}}
+{{- else if ge $replicas 3 -}}
+{{- add (div $replicas 2) 1 -}}
+{{- else -}}
+{{- max 0 (sub $replicas 1) -}}
+{{- end -}}
+{{- end -}}

@@ -100,6 +100,16 @@ statelessS3:
   enabled: false
   durability: "sync"
   snapshotEvery: 64
+  # Keep the per-shard `/data` PersistentVolumeClaim by default so existing
+  # `statelessS3.enabled=true` releases upgrade cleanly (Kubernetes forbids
+  # modifying `volumeClaimTemplates` on an existing StatefulSet) and each shard's
+  # audit ledger (`/data/audit/siem_audit.jsonl`) and CDC sequence watermark
+  # (`/data/.cdc_seq_hwm`) survive pod replacement.
+  # Set `ephemeralData: true` ONLY on fresh installs (or after
+  # `kubectl delete statefulset <release>-shard --cascade=orphan`) when you
+  # explicitly accept losing the local audit ledger and CDC sequence watermark
+  # whenever a shard pod is replaced.
+  ephemeralData: false
 
 clickhouseTcp:
   enabled: false
@@ -190,7 +200,11 @@ raft:
     verifyPeerIdentity: true
   storageClassName: "fast-nvme"
   storageSize: "10Gi"
-  minAvailable: 2
+  # Leave empty to derive Raft quorum (`floor(raft.replicas/2) + 1`) when
+  # `raft.replicas >= 3`, or `max(0, raft.replicas - 1)` when `raft.replicas < 3`.
+  # Set an explicit integer or percentage (or use `pdb.raft.minAvailable` /
+  # `pdb.raft.maxUnavailable`) to keep that exact value.
+  minAvailable: ""
   resources:
     requests:
       cpu: "500m"
@@ -209,7 +223,12 @@ podDisruptionBudget:
 
 # Configurable PodDisruptionBudgets rendered by `templates/pdb.yaml` (`enabled: true` default).
 # For each component, set EITHER `minAvailable` OR `maxUnavailable` (Kubernetes forbids both).
-# When both are empty, `minAvailable` defaults to `<component>.minAvailable`.
+# Explicit `pdb.<component>.minAvailable` / `pdb.<component>.maxUnavailable` always take precedence.
+# When both are empty:
+# - `shards`: defaults to `maxUnavailable: 1` when `multiRaft.enabled: true`, else `shards.minAvailable`.
+# - `raft`: uses `raft.minAvailable` if explicitly set; otherwise derives Raft quorum
+#   (`floor(raft.replicas/2) + 1`) when `raft.replicas >= 3` (`max(0, raft.replicas - 1)` when `< 3`).
+# - `coordinator` and `readers`: default to `<component>.minAvailable`.
 pdb:
   enabled: true
   shards:
