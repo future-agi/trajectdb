@@ -17967,8 +17967,13 @@ impl ShardRaftGroup {
                     // (REST/OTLP/MCP, migrations after temporal/volatile materialization, EXPLAIN
                     // ANALYZE, EXECUTE, and non-materialized SQL) against the exact logged body.
                     if let Some(new_body) = final_body_override {
-                        let mut check_req = auth_req.clone();
-                        check_req.body = new_body;
+                        let check_req = HttpRequest {
+                            method: auth_req.method.clone(),
+                            path: auth_req.path.clone(),
+                            query: auth_req.query.clone(),
+                            headers: auth_req.headers.clone(),
+                            body: new_body,
+                        };
                         pre_check_http_write_branch_cdc_prefix(
                             &self.db,
                             &check_req,
@@ -30147,9 +30152,16 @@ fn pre_check_http_write_branch_cdc_prefix(
     if texts.is_empty() {
         return Ok(());
     }
-    let active_db = crate::server::routes::resolve_clickhouse_http_database(req)
-        .map(|(d, _)| d)
-        .unwrap_or_else(|_| "default".to_string());
+    let active_db = if matches!(
+        trimmed,
+        "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
+    ) {
+        "default".to_string()
+    } else {
+        crate::server::routes::resolve_clickhouse_http_database(req)
+            .map(|(d, _)| d)
+            .unwrap_or_else(|_| "default".to_string())
+    };
     let opts = HttpSqlBranchCdcOpts {
         dialect,
         active_db: &active_db,
@@ -49504,6 +49516,147 @@ mod tests {
                 exp_overlay_unexpected_count, 0,
                 "L{level}: URL branch=main must override header X-TrajectDB-Branch=exp (exp before={exp_count_before})"
             );
+
+            // Migration /record and /rollback always execute against `default`, ignoring ?database= and
+            // X-ClickHouse-Database headers, so a reserved prefix on a branch INSERT must still be refused.
+            let mig_branch_reserved = format!(
+                "INSERT INTO spans BRANCH exp (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'mig_hdr_bad', 1760000000000000000, map('x', '__tdb_cdc__:deadbeef'))"
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/admin/migrations/record",
+                        "database=other_db",
+                        &[("x-clickhouse-database", "other_db")],
+                        &mig_stmts_body("v_hdr_bad", &mig_branch_reserved),
+                    ),
+                    None,
+                ),
+                &format!("L{level} migration record with non-default database header/query"),
+            );
+            let mig_rb_body = JsonValue::Object(BTreeMap::from([
+                ("version".into(), JsonValue::String("v_hdr_rb".into())),
+                ("inverse_sqls".into(), JsonValue::Array(vec![JsonValue::String(mig_branch_reserved.clone())])),
+            ]))
+            .to_canonical_string();
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/admin/migrations/rollback",
+                        "database=other_db",
+                        &[("x-clickhouse-database", "other_db")],
+                        &mig_rb_body,
+                    ),
+                    None,
+                ),
+                &format!("L{level} migration rollback with non-default database header/query"),
+            );
+
+            // Multi-statement migration: statement 1 creates a dictionary and statement 2 uses it in a
+            // clean branch INSERT; evaluation error on statement behind the first must be ignored so the
+            // migration still works as in v1.13.2.
+            let dict_name = format!("mig_dict_l{level}");
+            let dict_src = format!("mig_dict_src_l{level}");
+            let mig_dict_sql = format!(
+                "CREATE TABLE {dict_src} (k String, v String) ENGINE = MergeTree ORDER BY k;                  INSERT INTO {dict_src} VALUES ('a', 'hello-from-dict');                  CREATE DICTIONARY {dict_name} (k String, v String) PRIMARY KEY k SOURCE(TABLE('{dict_src}')) LAYOUT(HASHED()) LIFETIME(0);                  INSERT INTO spans BRANCH exp (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '21f067aa0ba902b1', 'mig_dict_ok', 1760000000000000000, map('x', dictGetString('{dict_name}', 'v', 'a')))"
+            );
+            leader
+                .propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/admin/migrations/record",
+                        "",
+                        &[],
+                        &mig_sql_body(&format!("v_dict_ok_l{level}"), &mig_dict_sql),
+                    ),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("L{level} migration creating dictionary then branch INSERT must be accepted: {e:?}"))
+                .expect("local propose");
+            commit_and_apply(log_idx());
+
+            // Clean branch INSERTs must be accepted across plain INSERT, EXPLAIN ANALYZE, EXECUTE,
+            // migration, and ExecuteDdl.
+            let clean_plain = format!(
+                "INSERT INTO spans BRANCH exp (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '21f067aa0ba902b2', 'clean_plain_br', 1760000000000000000, map('x', 'clean-plain'))"
+            );
+            leader
+                .propose_cmd_local(
+                    http_post_opts("/api/v1/query", "", &[], &query_json(&clean_plain)),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("L{level} clean plain branch INSERT must be accepted: {e:?}"))
+                .expect("local propose");
+            commit_and_apply(log_idx());
+
+            let clean_explain = format!(
+                "EXPLAIN ANALYZE INSERT INTO spans BRANCH exp (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '21f067aa0ba902b3', 'clean_explain_br', 1760000000000000000, map('x', 'clean-explain'))"
+            );
+            leader
+                .propose_cmd_local(
+                    http_post_opts("/api/v1/query", "", &[], &query_json(&clean_explain)),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("L{level} clean EXPLAIN ANALYZE branch INSERT must be accepted: {e:?}"))
+                .expect("local propose");
+            commit_and_apply(log_idx());
+
+            let prep_clean = format!(
+                "PREPARE p_clean_br_{level} AS INSERT INTO spans BRANCH exp (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '21f067aa0ba902b4', 'clean_exec_br', 1760000000000000000, map('x', $1))"
+            );
+            leader
+                .propose_cmd_local(
+                    http_post_opts("/api/v1/query", "", &[], &query_json(&prep_clean)),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("L{level} PREPARE clean branch INSERT must be accepted: {e:?}"))
+                .expect("local propose");
+            commit_and_apply(log_idx());
+            leader
+                .propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/query",
+                        "",
+                        &[],
+                        &query_json(&format!("EXECUTE p_clean_br_{level}('clean-exec')")),
+                    ),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("L{level} EXECUTE clean branch INSERT must be accepted: {e:?}"))
+                .expect("local propose");
+            commit_and_apply(log_idx());
+
+            let clean_mig = format!(
+                "INSERT INTO spans BRANCH exp (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '21f067aa0ba902b5', 'clean_mig_br', 1760000000000000000, map('x', 'clean-mig'))"
+            );
+            leader
+                .propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/admin/migrations/record",
+                        "",
+                        &[],
+                        &mig_stmts_body(&format!("v_clean_br_l{level}"), &clean_mig),
+                    ),
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("L{level} clean migration branch INSERT must be accepted: {e:?}"))
+                .expect("local propose");
+            commit_and_apply(log_idx());
+
+            let clean_ddl = format!(
+                "INSERT INTO spans BRANCH exp (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '21f067aa0ba902b6', 'clean_ddl_br', 1760000000000000000, map('x', 'clean-ddl'))"
+            );
+            leader
+                .propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: clean_ddl,
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("L{level} clean ExecuteDdl branch INSERT must be accepted: {e:?}"))
+                .expect("local propose");
+            commit_and_apply(log_idx());
 
             drop(leader);
             let _ = fs::remove_dir_all(&dir);

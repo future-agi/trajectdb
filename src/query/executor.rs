@@ -32343,6 +32343,7 @@ struct BranchCdcPreCheckCtx<'a> {
 
 const MAX_BRANCH_CDC_PRECHECK_PREPARE_DEPTH: usize = 8;
 
+#[allow(clippy::too_many_arguments)]
 fn pre_check_branch_span_cdc_prefix_stmt<F>(
     ctx: &BranchCdcPreCheckCtx<'_>,
     stmt: &Statement,
@@ -32350,6 +32351,7 @@ fn pre_check_branch_span_cdc_prefix_stmt<F>(
     pending_prepared: &mut HashMap<String, Option<(String, super::lexer::SqlDialect)>>,
     lookup: &mut F,
     depth: usize,
+    ignore_eval_err: bool,
 ) -> Result<()>
 where
     F: FnMut(&str) -> Option<(String, super::lexer::SqlDialect)>,
@@ -32407,6 +32409,7 @@ where
                             pending_prepared,
                             lookup,
                             depth + 1,
+                            ignore_eval_err,
                         )?;
                     }
                 }
@@ -32461,8 +32464,18 @@ where
                 extras: eval_ctx_extras_from_qctx(&qctx),
                 ..EvalContext::default()
             };
-            let spans =
-                eval_builtin_spans_insert_rows(table, columns, values, &empty_ctx, &[], &qctx)?;
+            let spans = match eval_builtin_spans_insert_rows(
+                table,
+                columns,
+                values,
+                &empty_ctx,
+                &[],
+                &qctx,
+            ) {
+                Ok(spans) => spans,
+                Err(_) if ignore_eval_err => return Ok(()),
+                Err(e) => return Err(e),
+            };
             crate::engine::reject_reserved_cdc_attr_prefix(&spans)?;
         }
         _ => {}
@@ -32493,7 +32506,7 @@ where
     };
     let mut pending_prepared: HashMap<String, Option<(String, super::lexer::SqlDialect)>> =
         HashMap::new();
-    for stmt in stmts {
+    for (idx, stmt) in stmts.iter().enumerate() {
         pre_check_branch_span_cdc_prefix_stmt(
             &ctx,
             stmt,
@@ -32501,6 +32514,7 @@ where
             &mut pending_prepared,
             &mut lookup,
             0,
+            idx > 0,
         )?;
     }
     Ok(())
