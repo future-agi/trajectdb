@@ -4122,6 +4122,18 @@ mod state_parts_tests {
     }
 
     #[test]
+    fn migration_dict_present_is_exact_case_without_restart() {
+        let (dir, store) = temp_store("case_present");
+        store.create_dictionary(hashed_def("Geo"), false).unwrap();
+        assert!(store.migration_dict_present("Geo", false).unwrap());
+        assert!(!store.migration_dict_present("geo", false).unwrap());
+        store.create_dictionary(hashed_def("geo"), false).unwrap();
+        assert!(store.migration_dict_present("geo", false).unwrap());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn row_parts_are_bounded_and_install_the_same_state_as_one_document() {
         let (dir_a, src) = temp_store("src");
         fill(&src, "alpha", 120);

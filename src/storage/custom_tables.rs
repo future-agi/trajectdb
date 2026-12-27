@@ -44106,6 +44106,49 @@ fn finish_staged_rename_in(
     Ok(())
 }
 
+/// Returns `true` when `dir` folds ASCII letter case on path lookup (for example Windows NTFS
+/// without per-directory case sensitivity, or default macOS APFS). Performs no writes and works on
+/// read-only directories.
+fn dir_is_case_folding(dir: &Path) -> Result<bool> {
+    let mut names: Vec<String> = Vec::new();
+    let mut folded: HashSet<String> = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // Two distinct directory entries with the same ASCII-lowercase spelling can only coexist
+        // in a case-sensitive directory.
+        if !folded.insert(name.to_ascii_lowercase()) {
+            return Ok(false);
+        }
+        names.push(name);
+    }
+    // Every entry has a unique ASCII-lowercase spelling, so toggling the first ASCII letter of any
+    // alphabetic entry produces a name absent from `read_dir`; if path lookup still finds it, the
+    // directory folds ASCII case.
+    for name in &names {
+        let mut alt = String::with_capacity(name.len());
+        let mut toggled = false;
+        for ch in name.chars() {
+            if !toggled && ch.is_ascii_alphabetic() {
+                alt.push(if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+                toggled = true;
+            } else {
+                alt.push(ch);
+            }
+        }
+        if toggled {
+            return Ok(dir.join(alt).try_exists()?);
+        }
+    }
+    Ok(false)
+}
+
 /// Finish, at open and before any table loads, the file work of renames whose catalog record
 /// committed before a crash. `pairs` are the rename records above the catalog checkpoint in
 /// log order, so a chain `a -> b`, `b -> c` is redone step by step.
@@ -44139,13 +44182,44 @@ fn recover_interrupted_renames(
     entries: &mut Vec<(CustomTableSchema, u64)>,
     unavailable: &mut HashMap<String, (String, JsonValue)>,
 ) -> Result<HashMap<String, String>> {
+    let case_folding = dir_is_case_folding(root_dir)?;
+    recover_interrupted_renames_with_case_folding(
+        root_dir,
+        pairs,
+        entries,
+        unavailable,
+        case_folding,
+    )
+}
+
+fn recover_interrupted_renames_with_case_folding(
+    root_dir: &Path,
+    pairs: &[super::catalog_log::ReplayedRename],
+    entries: &mut Vec<(CustomTableSchema, u64)>,
+    unavailable: &mut HashMap<String, (String, JsonValue)>,
+    case_folding: bool,
+) -> Result<HashMap<String, String>> {
+    let same_path_name = |a: &str, b: &str| {
+        if case_folding {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let path_key = |name: &str| -> String {
+        if case_folding {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_owned()
+        }
+    };
     let mut held: HashSet<String> = HashSet::new();
     let mut reserved: HashMap<String, String> = HashMap::new();
     let mut preserved_staging: HashSet<String> = HashSet::new();
     for (idx, rename) in pairs.iter().enumerate() {
         let from = rename.from.as_str();
         let to = rename.to.as_str();
-        if !rename.live || held.contains(from) || held.contains(to) {
+        if !rename.live || held.contains(&path_key(from)) || held.contains(&path_key(to)) {
             continue;
         }
         let later = &pairs[idx + 1..];
@@ -44155,19 +44229,23 @@ fn recover_interrupted_renames(
                 last = next.to.as_str();
             }
         }
-        let listed = |name: &str| {
-            entries.iter().any(|(s, _)| s.name == name)
-                || unavailable.contains_key(&name.to_ascii_lowercase())
-        };
-        if !listed(last) {
+        let last_listed = entries.iter().any(|(s, _)| s.name == last)
+            || unavailable.contains_key(&last.to_ascii_lowercase());
+        if !last_listed {
             // No catalog entry reaches these files any more; leave them alone.
             continue;
         }
-        let from_listed =
-            listed(from) || later.iter().any(|next| next.from == from || next.to == from);
+        // On a case-folding volume, a later table or rename whose name differs from `from` only in
+        // ASCII letter case aliases `from`'s on-disk paths and therefore owns them (the earlier
+        // rename had already moved its files before that later table could be created or renamed).
+        let from_listed = entries.iter().any(|(s, _)| same_path_name(&s.name, from))
+            || unavailable.contains_key(&from.to_ascii_lowercase())
+            || later
+                .iter()
+                .any(|next| same_path_name(&next.from, from) || same_path_name(&next.to, from));
         let mut keep_staging_on_conflict = false;
         let res = if let Some(expected_token) = rename.staging_id.as_deref() {
-            let later_onto_to = later.iter().any(|next| next.to == to);
+            let later_onto_to = later.iter().any(|next| same_path_name(&next.to, to));
             let staging_dir = rename_staging_dir_in(root_dir, to);
             let token_matches = !later_onto_to
                 && staging_dir.try_exists()?
@@ -44210,7 +44288,8 @@ fn recover_interrupted_renames(
                 }
             }
         } else if from_listed {
-            // A later table named `from` owns those paths.
+            // A later table named `from` (or aliasing `from` on a case-folding volume) owns those
+            // paths.
             continue;
         } else {
             // In-place (plaintext) renames never stage `.rename-<to>`.
@@ -44230,15 +44309,15 @@ fn recover_interrupted_renames(
                     unavailable.insert(last.to_ascii_lowercase(), (reason, JsonValue::Object(item)));
                 }
                 if keep_staging_on_conflict {
-                    preserved_staging.insert(to.to_owned());
+                    preserved_staging.insert(path_key(to));
                 }
-                held.insert(from.to_owned());
-                held.insert(to.to_owned());
-                held.insert(last.to_owned());
+                held.insert(path_key(from));
+                held.insert(path_key(to));
+                held.insert(path_key(last));
                 // The paths of `from` (and of `to`, inside a chain) can hold the rows of `last`,
                 // and no catalog entry names them: reserve them against CREATE and RENAME.
                 for name in [from, to] {
-                    let catalogued = entries.iter().any(|(s, _)| s.name == name)
+                    let catalogued = entries.iter().any(|(s, _)| same_path_name(&s.name, name))
                         || unavailable.contains_key(&name.to_ascii_lowercase());
                     if !catalogued {
                         reserved.insert(name.to_ascii_lowercase(), last.to_owned());
@@ -44254,7 +44333,7 @@ fn recover_interrupted_renames(
         let Some(target) = file_name.to_str().and_then(|n| n.strip_prefix(".rename-")) else {
             continue;
         };
-        if preserved_staging.contains(target) || !entry.file_type()?.is_dir() {
+        if preserved_staging.contains(&path_key(target)) || !entry.file_type()?.is_dir() {
             continue;
         }
         // Any remaining `.rename-<target>` directory has no matching committed rename holding
@@ -44605,6 +44684,143 @@ mod rename_recovery_tests {
         assert_eq!(fs::read(ct_dir.join("a.wal")).unwrap(), b"rows of b");
         store.create_table(table("fresh").0, false).unwrap();
         drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `RENAME TABLE Events TO events_v2`, then `CREATE TABLE events`: on a case-folding volume,
+    /// `events` aliases `Events`'s on-disk paths, so reopening before a catalog checkpoint must
+    /// keep `events_v2` available rather than treating `events`'s files as an interrupted rename.
+    /// On a case-sensitive volume, `Events` and `events` are distinct paths so an interrupted
+    /// `Events -> events_v2` still moves `Events` when `events` is a separate table.
+    #[test]
+    fn case_folding_reused_source_name_keeps_renamed_table_available() {
+        // Case-folding volume: `Events` on disk aliases live catalog table `events`.
+        let root_cf = scratch("case_fold_reuse");
+        write_table_files(&root_cf, "Events", b"rows of events");
+        write_table_files(&root_cf, "events_v2", b"rows of events_v2");
+        let pairs = [pair("Events", "events_v2")];
+        let mut entries = vec![table("events"), table("events_v2")];
+        let mut unavailable = HashMap::new();
+        let reserved = recover_interrupted_renames_with_case_folding(
+            &root_cf,
+            &pairs,
+            &mut entries,
+            &mut unavailable,
+            true,
+        )
+        .unwrap();
+        assert!(reserved.is_empty(), "{reserved:?}");
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(fs::read(root_cf.join("Events").join("seg.bin")).unwrap(), b"rows of events");
+        assert_eq!(
+            fs::read(root_cf.join("events_v2").join("seg.bin")).unwrap(),
+            b"rows of events_v2"
+        );
+        let _ = fs::remove_dir_all(&root_cf);
+
+        // Case-sensitive volume: `Events` and `events` are separate directories; interrupted
+        // `Events -> events_v2` must still move `Events` to `events_v2` without touching `events`.
+        let root_cs = scratch("case_sens_reuse");
+        write_table_files(&root_cs, "Events", b"rows of events_v2");
+        if !dir_is_case_folding(&root_cs).unwrap() {
+            write_table_files(&root_cs, "events", b"rows of events");
+            let mut entries_cs = vec![table("events"), table("events_v2")];
+            let mut unavail_cs = HashMap::new();
+            let res_cs = recover_interrupted_renames_with_case_folding(
+                &root_cs,
+                &pairs,
+                &mut entries_cs,
+                &mut unavail_cs,
+                false,
+            )
+            .unwrap();
+            assert!(res_cs.is_empty(), "{res_cs:?}");
+            assert!(unavail_cs.is_empty(), "{unavail_cs:?}");
+            assert!(!root_cs.join("Events").exists());
+            assert_eq!(
+                fs::read(root_cs.join("events_v2").join("seg.bin")).unwrap(),
+                b"rows of events_v2"
+            );
+            assert_eq!(
+                fs::read(root_cs.join("events").join("seg.bin")).unwrap(),
+                b"rows of events"
+            );
+        }
+        let _ = fs::remove_dir_all(&root_cs);
+    }
+
+    /// Two-hop case change (`events -> events_tmp -> Events`) and chained case-reused rename
+    /// (`Events -> events_v2`, `CREATE TABLE events`, `events -> events_v3`) recover cleanly on
+    /// case-folding volumes for both plaintext and encrypted renames.
+    #[test]
+    fn case_folding_two_hop_case_rename_and_chained_reuse_recover_cleanly() {
+        // 1. Completed plaintext + encrypted two-hop rename `events -> events_tmp -> Events`:
+        //    `events` on disk is actually the final `Events` directory and must not be moved back
+        //    to `events_tmp`.
+        let root_2hop = scratch("case_fold_2hop");
+        write_table_files(&root_2hop, "events", b"final Events rows");
+        let pairs_2hop = [
+            pair("events", "events_tmp"),
+            staged_pair("events_tmp", "Events", "tok-2hop"),
+        ];
+        let mut entries = vec![table("Events")];
+        let mut unavailable = HashMap::new();
+        let reserved = recover_interrupted_renames_with_case_folding(
+            &root_2hop,
+            &pairs_2hop,
+            &mut entries,
+            &mut unavailable,
+            true,
+        )
+        .unwrap();
+        assert!(reserved.is_empty(), "{reserved:?}");
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            fs::read(root_2hop.join("events").join("seg.bin")).unwrap(),
+            b"final Events rows"
+        );
+        assert!(!root_2hop.join("events_tmp").exists());
+        let _ = fs::remove_dir_all(&root_2hop);
+
+        // 2. `Events -> events_v2`, `CREATE TABLE events`, `events -> events_v3` interrupted
+        //    before moving `events` to `events_v3`: first pair skips, second pair moves `events`.
+        let root_chain = scratch("case_fold_chain_reuse");
+        write_table_files(&root_chain, "events", b"rows of events_v3");
+        write_table_files(&root_chain, "events_v2", b"rows of events_v2");
+        let pairs_chain = [pair("Events", "events_v2"), pair("events", "events_v3")];
+        let mut entries_c = vec![table("events_v2"), table("events_v3")];
+        let mut unavailable_c = HashMap::new();
+        let reserved_c = recover_interrupted_renames_with_case_folding(
+            &root_chain,
+            &pairs_chain,
+            &mut entries_c,
+            &mut unavailable_c,
+            true,
+        )
+        .unwrap();
+        assert!(reserved_c.is_empty(), "{reserved_c:?}");
+        assert!(unavailable_c.is_empty(), "{unavailable_c:?}");
+        assert_eq!(entries_c.len(), 2);
+        assert!(!root_chain.join("events").exists());
+        assert_eq!(
+            fs::read(root_chain.join("events_v2").join("seg.bin")).unwrap(),
+            b"rows of events_v2"
+        );
+        assert_eq!(
+            fs::read(root_chain.join("events_v3").join("seg.bin")).unwrap(),
+            b"rows of events_v3"
+        );
+        let _ = fs::remove_dir_all(&root_chain);
+    }
+
+    #[test]
+    fn dir_is_case_folding_matches_filesystem_probe() {
+        let root = scratch("case_fold_probe");
+        fs::write(root.join("Probe"), b"1").unwrap();
+        let expected = root.join("probe").exists();
+        assert_eq!(dir_is_case_folding(&root).unwrap(), expected);
         let _ = fs::remove_dir_all(&root);
     }
 }
