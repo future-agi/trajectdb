@@ -6398,6 +6398,43 @@ impl ColumnarSegment {
         true
     }
 
+    /// Returns `true` when any shorter prefix of `key`, cut at `.` or `[`, is stored whole in
+    /// this segment — either as a dedicated attribute subcolumn (compared ASCII
+    /// case-insensitively) or potentially inside a non-empty overflow tail (counted as stored
+    /// whole whenever reading the tail would be required to know).
+    pub(crate) fn has_whole_attr_prefix(&self, key: &str) -> bool {
+        if self.zonemap.unique_attr_keys == 0 || key.starts_with(['.', '[']) {
+            return false;
+        }
+        let prefixes: Vec<&str> = key
+            .match_indices(['.', '['])
+            .map(|(idx, _)| &key[..idx])
+            .collect();
+        if prefixes.is_empty() {
+            return false;
+        }
+        if self.incomplete_attr_index() {
+            return true;
+        }
+        let matches_any = |col: &str| prefixes.iter().any(|p| col.eq_ignore_ascii_case(p));
+        if let Some(ref dir) = self.sa02_dir {
+            if dir.subcols.keys().any(|col| matches_any(col)) {
+                return true;
+            }
+            return dir.tail_section_len > 1
+                || dir.subcols.len() < self.zonemap.unique_attr_keys as usize
+                || self.zonemap.shredded_attr_keys < self.zonemap.unique_attr_keys;
+        }
+        let Some(cat) = self.cached_attribute_catalog() else {
+            return true;
+        };
+        if cat.keys().any(|col| matches_any(col)) {
+            return true;
+        }
+        cat.len() < self.zonemap.unique_attr_keys as usize
+            || self.zonemap.shredded_attr_keys < self.zonemap.unique_attr_keys
+    }
+
     pub fn has_row_groups(&self) -> bool {
         self.footer.section_offsets.contains_key("rg_dir")
     }
@@ -14029,6 +14066,152 @@ mod tests {
         assert!(segment_may_match(&inverted, &range_hints, true));
 
         drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_whole_attr_prefix_distinguishes_whole_and_split_parents() {
+        use crate::codec::json::JsonValue;
+        use crate::storage::attr_store::MAX_ATTR_NESTING_DEPTH;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_whole_prefix_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.attributes.insert(
+            "messages".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                "role".into(),
+                JsonValue::String("user".into()),
+            )]))]),
+        );
+        span.attributes.insert(
+            "nested".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "items".into(),
+                JsonValue::Array(vec![JsonValue::String("v".into())]),
+            )])),
+        );
+        span.attributes.insert(
+            "llm".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "provider".into(),
+                JsonValue::String("x".into()),
+            )])),
+        );
+        span.attributes.insert(
+            "split_msgs".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "0".into(),
+                JsonValue::Object(BTreeMap::from([(
+                    "role".into(),
+                    JsonValue::String("user".into()),
+                )])),
+            )])),
+        );
+        span.attributes.insert(
+            "llm.input_messages.0.message.role".into(),
+            JsonValue::String("user".into()),
+        );
+        span.attributes.insert(
+            "a.b".into(),
+            JsonValue::Array(vec![JsonValue::String("v".into())]),
+        );
+        span.attributes.insert(
+            "offloaded".into(),
+            JsonValue::String(format!("{}deadbeef", crate::engine::ATTR_CDC_JSON_PREFIX)),
+        );
+        // Object reaching `MAX_ATTR_NESTING_DEPTH` is stored whole at the depth limit.
+        let mut deep_val = JsonValue::Object(BTreeMap::from([(
+            "leaf".into(),
+            JsonValue::String("ok".into()),
+        )]));
+        for level in (1..=MAX_ATTR_NESTING_DEPTH).rev() {
+            deep_val = JsonValue::Object(BTreeMap::from([(format!("d{level}"), deep_val)]));
+        }
+        span.attributes.insert("deep".into(), deep_val);
+        let mut deep_child_path = String::from("deep");
+        for level in 1..=MAX_ATTR_NESTING_DEPTH {
+            deep_child_path.push_str(&format!(".d{level}"));
+        }
+        deep_child_path.push_str(".leaf.0");
+
+        let seg_fresh =
+            ColumnarSegment::write(&dir, 8204, 1, 1, std::slice::from_ref(&span)).unwrap();
+        let seg_reopened = ColumnarSegment::open(&seg_fresh.path).unwrap();
+        assert!(seg_fresh.sa02_dir.is_some());
+        assert!(seg_reopened.sa02_dir.is_none());
+
+        for (label, seg) in [("fresh", &seg_fresh), ("reopened", &seg_reopened)] {
+            assert!(seg.has_whole_attr_prefix("messages.0.role"), "{label}");
+            assert!(seg.has_whole_attr_prefix("Messages.0.Role"), "{label}");
+            assert!(seg.has_whole_attr_prefix("messages[0].role"), "{label}");
+            assert!(seg.has_whole_attr_prefix("nested.items.0"), "{label}");
+            assert!(seg.has_whole_attr_prefix("nested.items[0]"), "{label}");
+            assert!(seg.has_whole_attr_prefix("Nested.Items.0"), "{label}");
+            assert!(seg.has_whole_attr_prefix("messages."), "{label}");
+            assert!(seg.has_whole_attr_prefix("offloaded.0.role"), "{label}");
+            assert!(seg.has_whole_attr_prefix(&deep_child_path), "{label}");
+            assert!(!seg.has_whole_attr_prefix("messages"), "{label}");
+            assert!(
+                !seg.has_whole_attr_prefix("llm.input_messages.0.message.role"),
+                "{label}: split plain object `llm` is not stored whole"
+            );
+            assert!(
+                !seg.has_whole_attr_prefix("split_msgs.0.role"),
+                "{label}: split plain object `split_msgs` is not stored whole"
+            );
+            assert!(!seg.has_whole_attr_prefix(".messages.0"), "{label}");
+            assert!(!seg.has_whole_attr_prefix("[0].role"), "{label}");
+
+            // Flat dotted array `a.b` is stored whole under `a.b`, but its first segment `a`
+            // is NOT in `unindexed_attr_val_keys` (so row-path descent from `a` cannot happen).
+            assert!(seg.has_whole_attr_prefix("a.b.0.c"), "{label}");
+            assert!(seg.has_whole_attr_prefix("a.b[0].c"), "{label}");
+            assert!(!seg.has_whole_attr_prefix("a.bc.0"), "{label}");
+            assert!(!seg.zonemap.unindexed_attr_val_keys.contains("a"), "{label}");
+        }
+
+        // When a segment has a non-empty overflow tail (e.g. a mixed-type key), prefixes not in
+        // dedicated columns count as stored whole without reading the tail.
+        let mut s_tail_1 = mk_span(TraceId::new_random(), 2, None);
+        s_tail_1.attributes.insert(
+            "mixed".into(),
+            JsonValue::Array(vec![JsonValue::String("a".into())]),
+        );
+        s_tail_1.attributes.insert(
+            "split".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "0".into(),
+                JsonValue::Object(BTreeMap::from([(
+                    "role".into(),
+                    JsonValue::String("user".into()),
+                )])),
+            )])),
+        );
+        let mut s_tail_2 = mk_span(TraceId::new_random(), 3, None);
+        s_tail_2
+            .attributes
+            .insert("mixed".into(), JsonValue::Int(42));
+        let seg_tail_fresh =
+            ColumnarSegment::write(&dir, 8205, 2, 3, &[s_tail_1, s_tail_2]).unwrap();
+        let seg_tail_reopened = ColumnarSegment::open(&seg_tail_fresh.path).unwrap();
+        for (label, seg) in [
+            ("tail_fresh", &seg_tail_fresh),
+            ("tail_reopened", &seg_tail_reopened),
+        ] {
+            assert!(seg.has_whole_attr_prefix("mixed.0"), "{label}");
+            assert!(seg.has_whole_attr_prefix("Mixed.0"), "{label}");
+            assert!(seg.has_whole_attr_prefix("split.0.role"), "{label}");
+        }
+
+        drop(seg_fresh);
+        drop(seg_reopened);
+        drop(seg_tail_fresh);
+        drop(seg_tail_reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 }
