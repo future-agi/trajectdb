@@ -45634,23 +45634,23 @@ pub(crate) struct EqualVersionConflict {
     pub version: u64,
 }
 
-/// Determine the Multi-Raft apply level to use during open-time WAL replay by reading
-/// `raft_apply_level.state` and (if present) any `multi_raft/shard_*/apply_level.state` files,
-/// taking the lowest level found. Returns `None` for standalone databases (when neither file
-/// exists; read/decode errors fall back conservatively to `APPLY_LEVEL_UNSTAMPED`).
+/// Determine the Multi-Raft apply level to use during open-time WAL replay.
+///
+/// When `raft_apply_level.state` exists, it is authoritative (it persists the exact minimum
+/// apply level across all shards running on this database, so leftover `multi_raft/shard_*`
+/// directories from earlier shards must not pull replay back to an older level). Read or
+/// decode errors on `raft_apply_level.state` fall back conservatively to
+/// `APPLY_LEVEL_UNSTAMPED`. Only when `raft_apply_level.state` does not exist do we scan
+/// `multi_raft/shard_*/apply_level.state` and take their minimum. Returns `None` for
+/// standalone databases when neither file nor shard directory exists.
 pub(crate) fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
-    let mut level: Option<u32> = None;
     let direct_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
     match crate::cluster::apply_level::load_apply_level_state(&direct_path) {
-        Ok(Some(l)) => {
-            level = Some(level.map_or(l, |cur| cur.min(l)));
-        }
+        Ok(Some(l)) => return Some(l),
         Ok(None) => {}
-        Err(_) => {
-            let fallback = crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED;
-            level = Some(level.map_or(fallback, |cur| cur.min(fallback)));
-        }
+        Err(_) => return Some(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED),
     }
+    let mut level: Option<u32> = None;
     let mr_dir = storage_root.join("multi_raft");
     if let Ok(rd) = fs::read_dir(&mr_dir) {
         for entry in rd.flatten() {
@@ -45666,8 +45666,7 @@ pub(crate) fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
             let shard_level = match crate::cluster::apply_level::load_apply_level_state(&state_path)
             {
                 Ok(Some(l)) => l,
-                Ok(None) => crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
-                Err(_) => crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+                Ok(None) | Err(_) => crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
             };
             level = Some(level.map_or(shard_level, |cur| cur.min(shard_level)));
         }
@@ -45678,8 +45677,9 @@ pub(crate) fn load_replay_apply_level(storage_root: &Path) -> Option<u32> {
 /// Determine the Multi-Raft apply level to use when catching up materialized views for custom
 /// table `table_name` on open. When `table_name` records owning shard IDs, reads those shards'
 /// persisted `multi_raft/shard_<id>/apply_level.state` files (falling back to
-/// `raft_apply_level.state` / `fallback_level`) and takes their minimum so a shard at level 2
-/// never catches up views under level 3 rules.
+/// `raft_apply_level.state` / `fallback_level`) and takes their minimum, ignoring any owning
+/// shard directory whose saved level is strictly below `raft_apply_level.state` so leftover
+/// shard directories cannot pull catch-up below the active database level.
 fn load_custom_table_replay_apply_level(
     storage_root: &Path,
     custom_tables: &CustomTableStore,
@@ -45690,6 +45690,13 @@ fn load_custom_table_replay_apply_level(
     if owning_shards.is_empty() {
         return fallback_level;
     }
+    let file_level = match crate::cluster::apply_level::load_apply_level_state(
+        &storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE),
+    ) {
+        Ok(Some(l)) => Some(l),
+        Ok(None) => None,
+        Err(_) => Some(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED),
+    };
     let mr_dir = storage_root.join("multi_raft");
     let mut level: Option<u32> = None;
     for sid in owning_shards {
@@ -45701,6 +45708,11 @@ fn load_custom_table_replay_apply_level(
                     Ok(Some(l)) => l,
                     Ok(None) | Err(_) => crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
                 };
+            if let Some(min_level) = file_level
+                && shard_level < min_level
+            {
+                continue;
+            }
             level = Some(level.map_or(shard_level, |cur| cur.min(shard_level)));
         }
     }
@@ -88181,6 +88193,203 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn load_replay_apply_level_trusts_state_file_over_leftover_shard_dirs() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, APPLY_LEVEL_UNSTAMPED,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "tdb_replay_apply_level_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Standalone store without state file or shard dirs returns None.
+        assert_eq!(load_replay_apply_level(&root), None);
+
+        // 2. State file alone without shard dirs returns its level.
+        let state_path = root.join(RAFT_APPLY_LEVEL_STATE_FILE);
+        fs::write(&state_path, encode_apply_level_state(2)).unwrap();
+        assert_eq!(load_replay_apply_level(&root), Some(2));
+
+        // 3. State file at 3 with active shard_1 at 3, leftover shard_0 at 2, and an unstamped
+        //    leftover shard_9 returns Some(3) without scanning shard directories.
+        let s0 = root.join("multi_raft").join("shard_0");
+        let s1 = root.join("multi_raft").join("shard_1");
+        let s9 = root.join("multi_raft").join("shard_9");
+        fs::create_dir_all(&s0).unwrap();
+        fs::create_dir_all(&s1).unwrap();
+        fs::create_dir_all(&s9).unwrap();
+        fs::write(s0.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(2)).unwrap();
+        fs::write(s1.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(3)).unwrap();
+        fs::write(&state_path, encode_apply_level_state(3)).unwrap();
+        assert_eq!(load_replay_apply_level(&root), Some(3));
+
+        // 4. Corrupt state file falls back to level 1 even when shard_1 is at 3.
+        fs::write(&state_path, b"corrupt_level_state").unwrap();
+        assert_eq!(load_replay_apply_level(&root), Some(APPLY_LEVEL_UNSTAMPED));
+
+        // 5. Unreadable state path (directory in place of file) falls back to level 1.
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        assert_eq!(load_replay_apply_level(&root), Some(APPLY_LEVEL_UNSTAMPED));
+        fs::remove_dir(&state_path).unwrap();
+
+        // 6. When raft_apply_level.state does not exist, shard directories are still scanned:
+        //    unstamped shard_9 yields level 1; removing shard_9 leaves min(shard_0=2, shard_1=3)=2;
+        //    removing shard_0 leaves shard_1=3.
+        assert_eq!(load_replay_apply_level(&root), Some(APPLY_LEVEL_UNSTAMPED));
+        fs::remove_dir_all(&s9).unwrap();
+        assert_eq!(load_replay_apply_level(&root), Some(2));
+        fs::remove_dir_all(&s0).unwrap();
+        assert_eq!(load_replay_apply_level(&root), Some(3));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_custom_table_replay_apply_level_ignores_leftover_shards_below_state_file() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, APPLY_LEVEL_UNSTAMPED,
+        };
+        use crate::cluster::multi_raft::{
+            MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardRaftConfig,
+        };
+        use crate::cluster::raft::RaftRole;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!(
+            "tdb_custom_replay_level_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let db_dir = root.join("db");
+        let raft_dir = root.join("raft_ext");
+        fs::create_dir_all(&db_dir)?;
+        fs::create_dir_all(&raft_dir)?;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?.to_string();
+        drop(listener);
+
+        let mut ncfg = MultiRaftNodeConfig::new(1, &addr, &raft_dir);
+        ncfg.heartbeat_ms = 25;
+        ncfg.election_timeout_ms = 120;
+        let node = MultiRaftClusterNode::spawn(ncfg)?;
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            1,
+            node.addr().to_string(),
+            HashMap::new(),
+            raft_dir,
+            Arc::clone(&db),
+        );
+        scfg.heartbeat_ms = 25;
+        scfg.election_timeout_ms = 120;
+        scfg.preserve_downgrade = false;
+        node.add_shard_with_config(scfg)?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !node
+            .shard_status(0)
+            .is_ok_and(|st| st.role == RaftRole::Leader)
+        {
+            assert!(Instant::now() < deadline, "timed out waiting for shard 0 leader");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let group = node.shard_group(0).expect("shard 0 group");
+        let mut last_idx = 0u64;
+        for sql in [
+            "CREATE TABLE ct_lvl (id Int64, metadata Map(String, String)) ENGINE = MergeTree ORDER BY id",
+            r#"INSERT INTO ct_lvl VALUES (1, '{"region":"seed"}')"#,
+        ] {
+            let (idx, term, n) = group
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.to_string(), None), None)?
+                .expect("shard 0 leader accepts DDL");
+            group.wait_for_commit(idx, term, n, Duration::from_secs(5))?;
+            last_idx = idx;
+        }
+        while !node
+            .shard_status(0)
+            .is_ok_and(|st| st.last_applied >= last_idx)
+        {
+            assert!(Instant::now() < deadline, "timed out waiting for shard 0 apply");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        node.stop();
+
+        assert_eq!(db.custom_tables().owning_shard_ids("ct_lvl"), vec![0]);
+
+        let state_path = db_dir.join(RAFT_APPLY_LEVEL_STATE_FILE);
+        let s0 = db_dir.join("multi_raft").join("shard_0");
+        let s1 = db_dir.join("multi_raft").join("shard_1");
+        fs::create_dir_all(&s0)?;
+        fs::create_dir_all(&s1)?;
+        fs::write(&state_path, encode_apply_level_state(3))?;
+        fs::write(s1.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(3))?;
+
+        // Leftover shard_0 at level 2 is strictly below raft_apply_level.state (3) -> ignored,
+        // falling back to 3.
+        fs::write(s0.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(2))?;
+        assert_eq!(
+            load_custom_table_replay_apply_level(&db_dir, db.custom_tables(), "ct_lvl", Some(3)),
+            Some(3)
+        );
+
+        // Unstamped leftover shard_0 (no apply_level.state -> level 1) is also below 3 -> ignored.
+        fs::remove_file(s0.join(APPLY_LEVEL_STATE_FILE))?;
+        assert_eq!(
+            load_custom_table_replay_apply_level(&db_dir, db.custom_tables(), "ct_lvl", Some(3)),
+            Some(3)
+        );
+
+        // When raft_apply_level.state is at 2 and shard_0 is at 2 (equal, not below), shard_0 is
+        // honored (returns 2).
+        fs::write(&state_path, encode_apply_level_state(2))?;
+        fs::write(s0.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(2))?;
+        assert_eq!(
+            load_custom_table_replay_apply_level(&db_dir, db.custom_tables(), "ct_lvl", Some(2)),
+            Some(2)
+        );
+
+        // When raft_apply_level.state is at 2 and shard_0 is at 3 (above file min), shard_0's own
+        // level 3 is still honored.
+        fs::write(s0.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(3))?;
+        assert_eq!(
+            load_custom_table_replay_apply_level(&db_dir, db.custom_tables(), "ct_lvl", Some(2)),
+            Some(3)
+        );
+
+        // When raft_apply_level.state does not exist, shard_0 at 2 is honored.
+        fs::remove_file(&state_path)?;
+        fs::write(s0.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(2))?;
+        assert_eq!(
+            load_custom_table_replay_apply_level(&db_dir, db.custom_tables(), "ct_lvl", Some(2)),
+            Some(2)
+        );
+
+        // Unstamped shard_0 without state file falls back to level 1.
+        fs::remove_file(s0.join(APPLY_LEVEL_STATE_FILE))?;
+        assert_eq!(
+            load_custom_table_replay_apply_level(
+                &db_dir,
+                db.custom_tables(),
+                "ct_lvl",
+                Some(APPLY_LEVEL_UNSTAMPED),
+            ),
+            Some(APPLY_LEVEL_UNSTAMPED)
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }
