@@ -1483,6 +1483,14 @@ pub(crate) fn insert_multimodal_vector_for_dim(
     }
 }
 
+pub(crate) fn media_chunk_has_secondary_index_content(chunk: &MediaChunkRef) -> bool {
+    !chunk.transcript.trim().is_empty()
+        || chunk
+            .embedding
+            .as_ref()
+            .is_some_and(|e| !e.is_empty() && e.len() <= MAX_EXPLICIT_VECTOR_DIM)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn index_media_chunk_into_secondary(
     trace_id: TraceId,
@@ -10512,7 +10520,7 @@ impl TrajectDb {
         }
         let mut multimodal_vector_tenants: HashMap<(TraceId, SpanId), Vec<String>> = HashMap::new();
         if !config.disable_inmem_secondary_indexes {
-            collect_multimodal_vector_tenants(&eval_lsm, &mut multimodal_vector_tenants)?;
+            collect_multimodal_vector_tenants(&eval_lsm, &mut multimodal_vector_tenants);
         }
         let indexes = Arc::new(RwLock::new(SecondaryIndexes {
             fulltext,
@@ -23677,13 +23685,15 @@ impl TrajectDb {
                     idx_ref.vector.insert(track.trace_id, sid, &emb);
                     idx_ref.dirty = true;
                 }
-                record_own_multimodal_vector_tenants(
-                    &mut idx_ref.multimodal_vector_tenants,
-                    track.trace_id,
-                    None,
-                    sid,
-                    extract_multimodal_tenant_tags(&track.attributes),
-                );
+                if media_chunk_has_secondary_index_content(&chunk) {
+                    record_own_multimodal_vector_tenants(
+                        &mut idx_ref.multimodal_vector_tenants,
+                        track.trace_id,
+                        None,
+                        sid,
+                        extract_multimodal_tenant_tags(&track.attributes),
+                    );
+                }
             }
         }
 
@@ -36991,6 +37001,10 @@ impl TrajectDb {
                         let mut one = HashSet::with_capacity(1);
                         one.insert(tid);
                         let _ = purge_trace_aux_in_eval_lsm(&mut db.eval_lsm, &one, ver, false)?;
+                        if let Ok(mut idx) = db.indexes.write() {
+                            idx.multimodal_vector_tenants
+                                .retain(|(t, _), _| *t != tid);
+                        }
                         applied += 1;
                     } else if let Some(keys) = decode_eval_key_deletes_wal(&entry.payload)? {
                         db.wal
@@ -58920,6 +58934,9 @@ fn prune_secondary_indexes_for_erasure(
                     }
                 }
                 for (trace_id, track_id, chunk) in &surviving_chunks {
+                    if !media_chunk_has_secondary_index_content(chunk) {
+                        continue;
+                    }
                     let sid = synthetic_multimodal_span_id(
                         "chunk",
                         &format!("{track_id}:{}", chunk.chunk_index),
@@ -59103,64 +59120,126 @@ fn record_own_multimodal_vector_tenants(
 fn collect_multimodal_vector_tenants(
     eval_lsm: &EvalLsmStore,
     out: &mut HashMap<(TraceId, SpanId), Vec<String>>,
-) -> Result<()> {
-    for vt in eval_lsm.all_voice_turns()? {
-        let sid = synthetic_multimodal_span_id("voice", &vt.turn_id);
-        record_own_multimodal_vector_tenants(
-            out,
-            vt.trace_id,
-            vt.span_id,
-            sid,
-            extract_multimodal_tenant_tags(&vt.attributes),
-        );
-    }
-    for track in eval_lsm.all_media_tracks()? {
-        let tags = extract_multimodal_tenant_tags(&track.attributes);
-        for chunk in &track.chunks {
-            let sid = synthetic_multimodal_span_id(
-                "chunk",
-                &format!("{}:{}", track.track_id, chunk.chunk_index),
-            );
-            record_own_multimodal_vector_tenants(
-                out,
-                track.trace_id,
-                None,
-                sid,
-                tags.clone(),
-            );
-        }
-    }
-    if let Ok(rows) = eval_lsm.scan_prefix(crate::storage::eval_lsm::LsmNamespace::MediaAsset, "") {
-        for (_, b) in rows {
-            if let Ok(asset) = MediaAsset::decode_bin(&b) {
-                let sid = synthetic_multimodal_span_id("media", &asset.asset_id);
-                record_own_multimodal_vector_tenants(
-                    out,
-                    asset.trace_id,
-                    asset.span_id,
-                    sid,
-                    Vec::new(),
-                );
+) {
+    match eval_lsm.scan_prefix(crate::storage::eval_lsm::LsmNamespace::VoiceTurn, "") {
+        Ok(rows) => {
+            for (_, b) in rows {
+                match VoiceTurn::decode_bin(&b) {
+                    Ok(vt) => {
+                        let sid = synthetic_multimodal_span_id("voice", &vt.turn_id);
+                        record_own_multimodal_vector_tenants(
+                            out,
+                            vt.trace_id,
+                            vt.span_id,
+                            sid,
+                            extract_multimodal_tenant_tags(&vt.attributes),
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[trajectdb] warning: skipping unreadable voice turn during multimodal tenant scan: {e}");
+                    }
+                }
             }
         }
-    }
-    if let Ok(rows) =
-        eval_lsm.scan_prefix(crate::storage::eval_lsm::LsmNamespace::ComputerAction, "")
-    {
-        for (_, b) in rows {
-            if let Ok(act) = ComputerAction::decode_bin(&b) {
-                let sid = synthetic_multimodal_span_id("action", &act.action_id);
-                record_own_multimodal_vector_tenants(
-                    out,
-                    act.trace_id,
-                    act.span_id,
-                    sid,
-                    Vec::new(),
-                );
-            }
+        Err(e) => {
+            eprintln!("[trajectdb] warning: skipping unreadable voice turn namespace during multimodal tenant scan: {e}");
         }
     }
-    Ok(())
+    match eval_lsm.scan_prefix(crate::storage::eval_lsm::LsmNamespace::MediaTrack, "") {
+        Ok(rows) => {
+            for (_, b) in rows {
+                match MediaTrack::decode_bin(&b) {
+                    Ok(track) => {
+                        let tags = extract_multimodal_tenant_tags(&track.attributes);
+                        match eval_lsm.scan_media_chunk_rows(&track.track_id) {
+                            Ok(crows) => {
+                                for (_, cb) in crows {
+                                    match MediaChunkRef::decode_bin(&cb) {
+                                        Ok(chunk) => {
+                                            if !media_chunk_has_secondary_index_content(&chunk) {
+                                                continue;
+                                            }
+                                            let sid = synthetic_multimodal_span_id(
+                                                "chunk",
+                                                &format!("{}:{}", track.track_id, chunk.chunk_index),
+                                            );
+                                            record_own_multimodal_vector_tenants(
+                                                out,
+                                                track.trace_id,
+                                                None,
+                                                sid,
+                                                tags.clone(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            eprintln!("[trajectdb] warning: skipping unreadable media chunk during multimodal tenant scan: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[trajectdb] warning: skipping unreadable media chunks for track '{}' during multimodal tenant scan: {e}", track.track_id);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[trajectdb] warning: skipping unreadable media track during multimodal tenant scan: {e}");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("[trajectdb] warning: skipping unreadable media track namespace during multimodal tenant scan: {e}");
+        }
+    }
+    match eval_lsm.scan_prefix(crate::storage::eval_lsm::LsmNamespace::MediaAsset, "") {
+        Ok(rows) => {
+            for (_, b) in rows {
+                match MediaAsset::decode_bin(&b) {
+                    Ok(asset) => {
+                        let sid = synthetic_multimodal_span_id("media", &asset.asset_id);
+                        record_own_multimodal_vector_tenants(
+                            out,
+                            asset.trace_id,
+                            asset.span_id,
+                            sid,
+                            Vec::new(),
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[trajectdb] warning: skipping unreadable media asset during multimodal tenant scan: {e}");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("[trajectdb] warning: skipping unreadable media asset namespace during multimodal tenant scan: {e}");
+        }
+    }
+    match eval_lsm.scan_prefix(crate::storage::eval_lsm::LsmNamespace::ComputerAction, "") {
+        Ok(rows) => {
+            for (_, b) in rows {
+                match ComputerAction::decode_bin(&b) {
+                    Ok(act) => {
+                        let sid = synthetic_multimodal_span_id("action", &act.action_id);
+                        record_own_multimodal_vector_tenants(
+                            out,
+                            act.trace_id,
+                            act.span_id,
+                            sid,
+                            Vec::new(),
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[trajectdb] warning: skipping unreadable computer action during multimodal tenant scan: {e}");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("[trajectdb] warning: skipping unreadable computer action namespace during multimodal tenant scan: {e}");
+        }
+    }
 }
 
 /// Index linked media assets, computer actions, voice turns, and media-track chunks from

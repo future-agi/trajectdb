@@ -995,8 +995,7 @@ impl TrajectDb {
                 false,
             );
             let linked_vector_ids = std::mem::take(&mut indexes.linked_vector_ids);
-            let mut multimodal_vector_tenants = HashMap::new();
-            let _ = collect_multimodal_vector_tenants(&db.eval_lsm, &mut multimodal_vector_tenants);
+            let multimodal_vector_tenants = rebuilt.multimodal_vector_tenants;
             let remote_excluded_ids = std::mem::take(&mut indexes.remote_excluded_ids);
             let remote_excluded_traces = std::mem::take(&mut indexes.remote_excluded_traces);
             let prev_persisted_wm = indexes.persisted_watermark_lsn;

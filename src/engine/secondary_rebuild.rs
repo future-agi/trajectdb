@@ -28,6 +28,7 @@ pub(super) struct Built {
     pub vector: HnswIndex,
     pub vector_partitions: BTreeMap<usize, HnswIndex>,
     pub vector_partition_dims: HashMap<(TraceId, SpanId), usize>,
+    pub multimodal_vector_tenants: HashMap<(TraceId, SpanId), Vec<String>>,
     pub skipped_explicit_dims: HashSet<usize>,
     pub excluded: HashSet<[u8; 24]>,
 }
@@ -81,6 +82,7 @@ impl Sources {
             vector: HnswIndex::new(self.dim, DistanceMetric::Cosine),
             vector_partitions: BTreeMap::new(),
             vector_partition_dims: HashMap::new(),
+            multimodal_vector_tenants: HashMap::new(),
             skipped_explicit_dims: HashSet::new(),
             excluded: HashSet::new(),
         };
@@ -342,24 +344,42 @@ impl Sources {
                 let (tid, sid, txt, attrs, embedding, own_id) = match ns {
                     LsmNamespace::MediaAsset => {
                         let a = MediaAsset::decode_bin(payload)?;
-                        let sid = a
-                            .span_id
-                            .unwrap_or_else(|| synthetic_multimodal_span_id("media", &a.asset_id));
+                        let synth_sid = synthetic_multimodal_span_id("media", &a.asset_id);
+                        crate::engine::record_own_multimodal_vector_tenants(
+                            &mut out.multimodal_vector_tenants,
+                            a.trace_id,
+                            a.span_id,
+                            synth_sid,
+                            Vec::new(),
+                        );
+                        let sid = a.span_id.unwrap_or(synth_sid);
                         (a.trace_id, sid, a.searchable_text(), a.attributes, None, true)
                     }
                     LsmNamespace::ComputerAction => {
                         let a = ComputerAction::decode_bin(payload)?;
-                        let sid = a.span_id.unwrap_or_else(|| {
-                            synthetic_multimodal_span_id("action", &a.action_id)
-                        });
+                        let synth_sid = synthetic_multimodal_span_id("action", &a.action_id);
+                        crate::engine::record_own_multimodal_vector_tenants(
+                            &mut out.multimodal_vector_tenants,
+                            a.trace_id,
+                            a.span_id,
+                            synth_sid,
+                            Vec::new(),
+                        );
+                        let sid = a.span_id.unwrap_or(synth_sid);
                         (a.trace_id, sid, a.searchable_text(), a.attributes, None, true)
                     }
                     LsmNamespace::VoiceTurn => {
                         let a = VoiceTurn::decode_bin(payload)?;
                         let own_id = a.span_id.is_none();
-                        let sid = a
-                            .span_id
-                            .unwrap_or_else(|| synthetic_multimodal_span_id("voice", &a.turn_id));
+                        let synth_sid = synthetic_multimodal_span_id("voice", &a.turn_id);
+                        crate::engine::record_own_multimodal_vector_tenants(
+                            &mut out.multimodal_vector_tenants,
+                            a.trace_id,
+                            a.span_id,
+                            synth_sid,
+                            crate::engine::extract_multimodal_tenant_tags(&a.attributes),
+                        );
+                        let sid = a.span_id.unwrap_or(synth_sid);
                         (
                             a.trace_id,
                             sid,
@@ -397,11 +417,12 @@ impl Sources {
                 Ok(())
             })?;
         }
-        let mut track_traces: std::collections::HashMap<String, TraceId> =
+        let mut track_traces: std::collections::HashMap<String, (TraceId, Vec<String>)> =
             std::collections::HashMap::new();
         linked.visit(LsmNamespace::MediaTrack, ctx, |payload| {
             let track = crate::multimodal::stream::MediaTrack::decode_bin(payload)?;
-            track_traces.insert(track.track_id, track.trace_id);
+            let tags = crate::engine::extract_multimodal_tenant_tags(&track.attributes);
+            track_traces.insert(track.track_id, (track.trace_id, tags));
             Ok(())
         })?;
         if !track_traces.is_empty() {
@@ -412,11 +433,11 @@ impl Sources {
                     .strip_prefix(&chunk_prefix)
                     .unwrap_or(composite_key);
                 if let Some((track_id, _chunk_idx)) = raw.rsplit_once(':')
-                    && let Some(&trace_id) = track_traces.get(track_id)
+                    && let Some((trace_id, tags)) = track_traces.get(track_id)
                 {
                     let chunk = crate::multimodal::stream::MediaChunkRef::decode_bin(payload)?;
-                    crate::engine::index_media_chunk_into_secondary(
-                        trace_id,
+                    if crate::engine::index_media_chunk_into_secondary(
+                        *trace_id,
                         track_id,
                         &chunk,
                         &mut out.fulltext,
@@ -425,7 +446,19 @@ impl Sources {
                         &mut out.vector_partition_dims,
                         self.profile,
                         self.auto_sketch,
-                    );
+                    ) {
+                        let sid = synthetic_multimodal_span_id(
+                            "chunk",
+                            &format!("{track_id}:{}", chunk.chunk_index),
+                        );
+                        crate::engine::record_own_multimodal_vector_tenants(
+                            &mut out.multimodal_vector_tenants,
+                            *trace_id,
+                            None,
+                            sid,
+                            tags.clone(),
+                        );
+                    }
                 }
                 Ok(())
             })?;

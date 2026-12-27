@@ -1421,3 +1421,182 @@ fn hybrid_search_skips_voice_turn_when_record_file_deleted_in_fresh_store() {
         "hybrid search must omit the unreadable voice turn: {txt}"
     );
 }
+
+/// Startup must not fail when one data block of a flushed voice-turn SST is damaged;
+/// other searches continue to work.
+#[test]
+fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
+    let dir = TempDir::new("startup_damaged_vt_block");
+    let open_db = || {
+        let mut cfg = DbConfig::new(dir.path());
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg).expect("open must succeed despite damaged voice-turn block")
+    };
+
+    let t_live = TraceId::new_random();
+    let s_live = SpanId::new_random();
+    let emb_live = vec![1.0f32, 0.0, 0.0, 0.0];
+    {
+        let db = open_db();
+        let mut sp = Span {
+            trace_id: t_live,
+            span_id: s_live,
+            name: "healthy_span".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            embedding: Some(emb_live.clone()),
+            ..Span::default()
+        };
+        sp.attributes
+            .insert("tenant_id".into(), JsonValue::String("ok_tenant".into()));
+        db.ingest_span(sp).unwrap();
+
+        for i in 0..8usize {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("tenant_id".into(), JsonValue::String("vt_tenant".into()));
+            db.put_voice_turn(VoiceTurn {
+                turn_id: format!("vt_dmg_{i}"),
+                trace_id: TraceId::new_random(),
+                span_id: None,
+                user_id: "u_dmg".into(),
+                spoken_text: format!("voice turn payload {i} {}", "z".repeat(128)),
+                embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                attributes: attrs,
+                ..VoiceTurn::default()
+            })
+            .unwrap();
+        }
+        db.flush().unwrap();
+    }
+
+    // Corrupt a data block inside the flushed eval_lsm .tsst file while leaving its header & footer intact.
+    let eval_dir = dir.path().join("eval_lsm");
+    let mut damaged = 0usize;
+    for entry in fs::read_dir(&eval_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("tsst") {
+            let mut bytes = fs::read(&p).unwrap();
+            assert!(bytes.len() > 64, "expected non-trivial .tsst payload");
+            for b in &mut bytes[16..48] {
+                *b ^= 0xA5;
+            }
+            fs::write(&p, &bytes).unwrap();
+            damaged += 1;
+        }
+    }
+    assert!(damaged > 0, "expected at least one .tsst file to corrupt");
+
+    // Server must start cleanly and non-damaged span searches must still return the live span.
+    let db = open_db();
+    let hits = db.search_vector_raw(&emb_live, 5).unwrap();
+    assert!(
+        hits.iter().any(|h| h.trace_id == t_live && h.span_id == s_live),
+        "other vector searches must continue working after damaged voice-turn block: {hits:?}"
+    );
+}
+
+/// Follower applying `RebalancePruneAux` WAL entries must clear `multimodal_vector_tenants`
+/// across two separate batches with two kinds of records (voice turn + media asset).
+#[test]
+fn follower_rebalance_prune_aux_clears_multimodal_vector_tenants_across_batches() {
+    let dir_l = TempDir::new("follower_prune_aux_leader");
+    let dir_f = TempDir::new("follower_prune_aux_follower");
+    let make_cfg = |p: &std::path::Path| {
+        let mut cfg = DbConfig::new(p);
+        cfg.auto_sketch_embeddings = true;
+        cfg.async_secondary_indexing = false;
+        cfg
+    };
+    let leader = TrajectDb::open(make_cfg(dir_l.path())).unwrap();
+    let follower = TrajectDb::open(make_cfg(dir_f.path())).unwrap();
+
+    let t_voice = TraceId::new_random();
+    let t_media = TraceId::new_random();
+    let t_keep = TraceId::new_random();
+
+    // Batch 1: voice turn (kind 1) + kept voice turn
+    let mut attrs_v = BTreeMap::new();
+    attrs_v.insert("tenant_id".into(), JsonValue::String("ten_a".into()));
+    leader
+        .put_voice_turn(VoiceTurn {
+            turn_id: "vt_prune_1".into(),
+            trace_id: t_voice,
+            span_id: None,
+            user_id: "u1".into(),
+            spoken_text: "pruneable voice turn alpha".into(),
+            embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            attributes: attrs_v.clone(),
+            ..VoiceTurn::default()
+        })
+        .unwrap();
+    leader
+        .put_voice_turn(VoiceTurn {
+            turn_id: "vt_keep_1".into(),
+            trace_id: t_keep,
+            span_id: None,
+            user_id: "u1".into(),
+            spoken_text: "surviving voice turn alpha".into(),
+            embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            attributes: attrs_v,
+            ..VoiceTurn::default()
+        })
+        .unwrap();
+    let batch1 = leader.wal_entries_since(0, 1000).unwrap();
+    let lsn1 = batch1.last().map(|e| e.lsn).unwrap_or(0);
+    follower.apply_replicated_wal_entries(batch1).unwrap();
+
+    // Batch 2: media asset (kind 2)
+    leader
+        .put_media_asset(crate::multimodal::MediaAsset {
+            asset_id: "asset_prune_2".into(),
+            trace_id: t_media,
+            span_id: None,
+            user_id: "u1".into(),
+            caption: Some("pruneable screenshot frame".into()),
+            ..crate::multimodal::MediaAsset::default()
+        })
+        .unwrap();
+    let batch2 = leader.wal_entries_since(lsn1, 1000).unwrap();
+    let lsn2 = batch2.last().map(|e| e.lsn).unwrap_or(lsn1);
+    follower.apply_replicated_wal_entries(batch2).unwrap();
+
+    {
+        let idx = follower.inner.read().unwrap().indexes.read().unwrap().multimodal_vector_tenants.clone();
+        assert!(
+            idx.keys().any(|(tid, _)| *tid == t_voice),
+            "follower must hold voice turn entry before prune"
+        );
+        assert!(
+            idx.keys().any(|(tid, _)| *tid == t_media),
+            "follower must hold media asset entry before prune"
+        );
+    }
+
+    // Prune both traces on leader and replicate RebalancePruneAux entries to follower.
+    leader.purge_trace_aux_batch(&[t_voice, t_media]).unwrap();
+    let prune_batch = leader.wal_entries_since(lsn2, 1000).unwrap();
+    follower.apply_replicated_wal_entries(prune_batch).unwrap();
+
+    let idx = follower
+        .inner
+        .read()
+        .unwrap()
+        .indexes
+        .read()
+        .unwrap()
+        .multimodal_vector_tenants
+        .clone();
+    assert!(
+        !idx.keys().any(|(tid, _)| *tid == t_voice),
+        "follower must drop purged voice turn from multimodal_vector_tenants"
+    );
+    assert!(
+        !idx.keys().any(|(tid, _)| *tid == t_media),
+        "follower must drop purged media asset from multimodal_vector_tenants"
+    );
+    assert!(
+        idx.keys().any(|(tid, _)| *tid == t_keep),
+        "follower must retain unpurged trace in multimodal_vector_tenants"
+    );
+}
