@@ -341,7 +341,7 @@ impl TrajectDb {
             } else {
                 HashSet::new()
             };
-            rebuilt.excluded.extend(tombstones);
+            rebuilt.excluded.extend(tombstones.iter().copied());
             let current_path = dir.join("vectors.tivf");
             let before = IvfVectorIndex::file_fingerprint(&current_path).ok();
             let mut traces = HashSet::new();
@@ -478,7 +478,7 @@ impl TrajectDb {
             let mut ivf_delta_tenants = std::mem::take(&mut indexes.ivf_delta_tenants);
             let carried_overflowed = indexes.ivf_delta_overflowed;
             let remote_dim = load_remote_ivf_descriptor_dim(&root, keys.as_ref());
-            let ivf_delta = super::ivf_delta::retain_after_rebuild_with_partitions(
+            let mut ivf_delta = super::ivf_delta::retain_after_rebuild_with_partitions(
                 carried_delta,
                 &erased,
                 &traces,
@@ -491,6 +491,19 @@ impl TrajectDb {
             super::ivf_delta::prune_tenants(&mut ivf_delta_tenants, &ivf_delta);
             let ivf_delta_overflowed =
                 carried_overflowed && (next_ivf.is_some() || remote_dim.is_some());
+            restore_marked_ivf_delta(
+                &db,
+                &tombstones,
+                keys.as_ref(),
+                next_ivf.as_deref(),
+                &mut rebuilt.vector,
+                &mut rebuilt.vector_partitions,
+                &mut rebuilt.vector_partition_dims,
+                db.config.compression_profile,
+                &mut ivf_delta,
+                &mut ivf_delta_tenants,
+                ivf_delta_overflowed,
+            );
             let linked_vector_ids = std::mem::take(&mut indexes.linked_vector_ids);
             let mut multimodal_vector_tenants = HashMap::new();
             let _ = collect_multimodal_vector_tenants(&db.eval_lsm, &mut multimodal_vector_tenants);
