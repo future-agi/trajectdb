@@ -709,6 +709,12 @@ pub const LEVEL_VOICE_SESSION_ALL_MATCH_AUTH: u32 = 3;
 /// folding.
 pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 
+/// First level at which `resolve_branch_view` omits attributes carrying reserved internal FastCDC
+/// blob pointer prefixes (`__tdb_cdc__:` / `__tdb_cdc_json__:`) from branch overlay spans while
+/// leaving base `main` spans untouched. Below it (levels 1 and 2, including on scoped worker pool
+/// threads), replicated apply keeps `v1.13.2` overlay resolution behavior during rolling upgrades.
+pub const LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX: u32 = 3;
+
 /// First level at which Multi-Raft apply refuses non-UTC timezone arguments written as text to
 /// temporal SQL functions (such as `formatDateTime`, `toDateTime`, `toHour`, and `date_trunc`)
 /// and enables extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`. Below it
@@ -4220,5 +4226,57 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_EXPIRY_BY_FILE);
             assert!(apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
         }
+    }
+
+    #[test]
+    fn branch_overlay_strip_cdc_prefix_gate_uses_level_3_and_forwards() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX, 3);
+        const { assert!(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX <= APPLY_LEVEL_MAX); }
+        assert!(apply_semantics_at_least_forwarded(
+            LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+        ));
+
+        let caller_tid = std::thread::current().id();
+
+        for legacy_lvl in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least_forwarded(
+                LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+            ));
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!apply_semantics_at_least_forwarded(
+                    LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+                ));
+                if std::thread::current().id() != caller_tid {
+                    helper_checked.store(true, Ordering::SeqCst);
+                }
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX);
+            assert!(apply_semantics_at_least_forwarded(
+                LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+            ));
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(apply_semantics_at_least_forwarded(
+                    LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX
+                ));
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
     }
 }
