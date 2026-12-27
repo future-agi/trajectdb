@@ -2067,11 +2067,14 @@ fn iceberg_error(code: u16, err_type: &str, message: impl Into<String>) -> (u16,
     (code, JsonValue::Object(outer))
 }
 
+pub(crate) const ICEBERG_TABLE_FOLDER_UNWRITABLE_MSG: &str =
+    "Table location directory is not writable";
+
 fn iceberg_table_folder_bad_request_json() -> String {
     iceberg_error(
         400,
         "BadRequestException",
-        "Table location directory is not writable",
+        ICEBERG_TABLE_FOLDER_UNWRITABLE_MSG,
     )
     .1
     .to_canonical_string()
@@ -2143,6 +2146,49 @@ fn classify_table_folder_error(err: DbError) -> DbError {
             "Iceberg table location check failed temporarily; retry".into(),
         ),
     }
+}
+
+fn try_metadata_folder<F>(meta_dir: &Path, meta_ver: i64, writer: F) -> Result<()>
+where
+    F: FnOnce(&Path, &[u8]) -> Result<()>,
+{
+    match fs::symlink_metadata(meta_dir) {
+        Ok(md) => {
+            if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                return Err(DbError::InvalidArgument(
+                    iceberg_table_folder_bad_request_json(),
+                ));
+            }
+            for target_name in [
+                format!("v{meta_ver}.metadata.json"),
+                "version-hint.text".to_string(),
+            ] {
+                let target_path = meta_dir.join(target_name);
+                match fs::symlink_metadata(&target_path) {
+                    Ok(target_md) => {
+                        if target_md.file_type().is_symlink() || target_md.file_type().is_dir() {
+                            return Err(DbError::InvalidArgument(
+                                iceberg_table_folder_bad_request_json(),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(classify_table_folder_io_error(&e)),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(classify_table_folder_io_error(&e)),
+    }
+
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let check_path = meta_dir.join(format!(
+        ".v{meta_ver}.metadata.json.{}.{seq}.check",
+        std::process::id(),
+    ));
+    writer(&check_path, b"0").map_err(classify_table_folder_error)?;
+    let _ = fs::remove_file(&check_path);
+    Ok(())
 }
 
 fn string_map_to_json(props: &BTreeMap<String, String>) -> JsonValue {
@@ -2935,44 +2981,71 @@ impl IcebergRestCatalog {
             (meta_dir, meta_ver)
         };
 
-        match fs::symlink_metadata(&meta_dir) {
-            Ok(md) => {
-                if md.file_type().is_symlink() || !md.file_type().is_dir() {
-                    return Err(DbError::InvalidArgument(
-                        iceberg_table_folder_bad_request_json(),
-                    ));
-                }
-                for target_name in [
-                    format!("v{meta_ver}.metadata.json"),
-                    "version-hint.text".to_string(),
-                ] {
-                    let target_path = meta_dir.join(target_name);
-                    match fs::symlink_metadata(&target_path) {
-                        Ok(target_md) => {
-                            if target_md.file_type().is_symlink() || target_md.file_type().is_dir()
-                            {
-                                return Err(DbError::InvalidArgument(
-                                    iceberg_table_folder_bad_request_json(),
-                                ));
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(classify_table_folder_io_error(&e)),
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(classify_table_folder_io_error(&e)),
-        }
+        try_metadata_folder(&meta_dir, meta_ver, writer)
+    }
 
-        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let check_path = meta_dir.join(format!(
-            ".v{meta_ver}.metadata.json.{}.{seq}.check",
-            std::process::id(),
-        ));
-        writer(&check_path, b"0").map_err(classify_table_folder_error)?;
-        let _ = fs::remove_file(&check_path);
-        Ok(())
+    /// Leader-side pre-check for replicated Iceberg REST `commit_table` and snapshot `refs`
+    /// writes against an existing table whose metadata directory resides outside `self.catalog_dir`.
+    ///
+    /// Under the catalog read lock, returns `Ok(())` without touching the filesystem when the
+    /// table is missing or its `effective_local_metadata_dir` falls inside `self.catalog_dir`
+    /// (including bucket URIs and deleted external `metadata` directories), and computes the next
+    /// metadata version `n` from `last-sequence-number + added`. After releasing the lock,
+    /// delegates to [`try_metadata_folder`].
+    pub fn check_table_folder(&self, namespace: &str, name: &str, added: usize) -> Result<()> {
+        self.check_table_folder_with_writer(namespace, name, added, atomic_write_file)
+    }
+
+    fn check_table_folder_with_writer<F>(
+        &self,
+        namespace: &str,
+        name: &str,
+        added: usize,
+        writer: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<()>,
+    {
+        let (meta_dir, meta_ver) = {
+            let guard = self.state.read().map_err(|_| {
+                DbError::ResourceExhausted("Iceberg catalog lock poisoned".into())
+            })?;
+            let Some(existing_table) = guard
+                .namespaces
+                .get(namespace)
+                .and_then(|ns_entry| ns_entry.tables.get(name))
+            else {
+                return Ok(());
+            };
+            let meta_dir = self.effective_local_metadata_dir(
+                namespace,
+                name,
+                &existing_table.metadata_location,
+            );
+            if meta_dir.starts_with(&self.catalog_dir) {
+                return Ok(());
+            }
+            let cur_seq = existing_table
+                .metadata
+                .get("last-sequence-number")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let added_i64 = i64::try_from(added).unwrap_or(i64::MAX);
+            let meta_ver = next_replicated_metadata_version(
+                Some(&existing_table.metadata_location),
+                Some(&existing_table.metadata),
+                None,
+                cur_seq.saturating_add(added_i64),
+            )
+            .map_err(|_| {
+                DbError::ResourceExhausted(
+                    "Iceberg table location check failed temporarily; retry".into(),
+                )
+            })?;
+            (meta_dir, meta_ver)
+        };
+
+        try_metadata_folder(&meta_dir, meta_ver, writer)
     }
 
     fn create_table_local_metadata_dir(
@@ -11971,6 +12044,133 @@ mod tests {
         assert!(
             leftover.is_empty(),
             "probe file must be removed after check, found {leftover:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_table_folder_with_writer_skips_missing_and_catalog_dir_and_classifies_storage_full() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_iceberg_check_table_folder_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cat_dir = dir.join("cat");
+        let cat = IcebergRestCatalog::open(&cat_dir, "").unwrap();
+        assert_eq!(cat.create_namespace("n", BTreeMap::new()).0, 200);
+
+        // 1. Missing table (and missing namespace) -> Ok and writer is never called.
+        cat.check_table_folder_with_writer("no_such_ns", "t", 1, |_, _| {
+            panic!("writer must not be called for missing namespace");
+        })
+        .expect("missing namespace must return Ok");
+        cat.check_table_folder_with_writer("n", "missing_tbl", 1, |_, _| {
+            panic!("writer must not be called for missing table");
+        })
+        .expect("missing table must return Ok");
+
+        // 2. Default table inside catalog_dir -> Ok and writer is never called.
+        assert_eq!(
+            cat.create_table_from_spec("n", "t_default", None, None, None, BTreeMap::new(), None)
+                .0,
+            200
+        );
+        cat.check_table_folder_with_writer("n", "t_default", 1, |_, _| {
+            panic!("writer must not be called for default catalog_dir table");
+        })
+        .expect("default table inside catalog_dir must return Ok");
+
+        // 3. Explicit table location inside catalog_dir -> Ok and writer is never called.
+        let inside_loc = cat_dir.join("explicit_inside").join("t_inside");
+        assert_eq!(
+            cat.create_table_from_spec(
+                "n",
+                "t_inside",
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                Some(inside_loc.to_string_lossy().into_owned()),
+            )
+            .0,
+            200
+        );
+        cat.check_table_folder_with_writer("n", "t_inside", 1, |_, _| {
+            panic!("writer must not be called for explicit location inside catalog_dir");
+        })
+        .expect("explicit table inside catalog_dir must return Ok");
+
+        // 4. External table with StorageFull writer -> ResourceExhausted (HTTP 503).
+        let ext_loc = dir.join("lake").join("t_ext");
+        assert_eq!(
+            cat.create_table_from_spec(
+                "n",
+                "t_ext",
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                Some(ext_loc.to_string_lossy().into_owned()),
+            )
+            .0,
+            200
+        );
+        let full_err = cat
+            .check_table_folder_with_writer("n", "t_ext", 1, |_, _| {
+                Err(DbError::Io(std::io::Error::from(
+                    std::io::ErrorKind::StorageFull,
+                )))
+            })
+            .expect_err("StorageFull must fail");
+        assert!(
+            matches!(full_err, DbError::ResourceExhausted(_)),
+            "StorageFull must map to ResourceExhausted, got {full_err:?}"
+        );
+
+        // 5. External table with blocking directory at v2.metadata.json:
+        //    added=2 targets v2 -> InvalidArgument (400 Iceberg JSON, no path);
+        //    added=1 targets v1 -> Ok and probe file is cleaned up.
+        fs::create_dir_all(ext_loc.join("metadata").join("v2.metadata.json")).unwrap();
+        let blocked_err = cat
+            .check_table_folder("n", "t_ext", 2)
+            .expect_err("v2 dir must refuse added=2");
+        match blocked_err {
+            DbError::InvalidArgument(msg) => {
+                assert!(
+                    !msg.contains(&dir.to_string_lossy().into_owned()),
+                    "must not expose path: {msg}"
+                );
+                let parsed = json::parse(&msg).expect("Iceberg JSON error");
+                assert_eq!(
+                    parsed.get("error").and_then(|e| e.get("code")),
+                    Some(&JsonValue::Int(400))
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        cat.check_table_folder("n", "t_ext", 1)
+            .expect("v1 is free so added=1 must succeed");
+        let leftovers: Vec<String> = fs::read_dir(ext_loc.join("metadata"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".check"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover check files: {leftovers:?}");
+
+        // 6. External table whose metadata folder was deleted -> falls back inside catalog_dir ->
+        //    Ok and writer is never called, and metadata folder is not recreated.
+        fs::remove_dir_all(ext_loc.join("metadata")).unwrap();
+        cat.check_table_folder_with_writer("n", "t_ext", 1, |_, _| {
+            panic!("writer must not be called when external metadata folder is deleted");
+        })
+        .expect("deleted external metadata folder must return Ok");
+        assert!(
+            !ext_loc.join("metadata").exists(),
+            "check_table_folder must not recreate deleted external metadata folder"
         );
 
         let _ = fs::remove_dir_all(&dir);
