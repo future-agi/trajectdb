@@ -907,8 +907,11 @@ pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
 
 /// First level at which Multi-Raft apply commits an in-batch span delete before applying a later
 /// partial span for the same key in the same LWW batch so previously stored fields are not merged
-/// back across the delete. Below this level (levels 1 and 2), replicated apply keeps the v1.13.2
-/// single-pass batch fold (snapshot installs always apply the delete first).
+/// back across the delete, unless a newer version of the span is stored already, then the delete
+/// is stale (snapshot installs also apply the delete first), and stops local partial span merges
+/// from inheriting `_geo_*` origin stamp attributes from older rows. Such a batch triggers a
+/// memtable flush when the deleted span is still in the memtable. Below this level (levels 1 and
+/// 2), replicated apply keeps the v1.13.2 single-pass batch fold and partial attribute inheritance.
 pub const LEVEL_SPAN_DELETE_BEFORE_PART: u32 = 3;
 
 /// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from

@@ -6307,17 +6307,14 @@ impl WanReplicationStream {
         Ok(records.len())
     }
 
-    /// When span entries were evicted from the conflict table and `rec`'s key is missing,
-    /// re-read the winning stamp stored on the span (its `_geo_*` attributes) into `staged`.
+    /// When `rec`'s key is missing from the conflict table, re-read the winning stamp and
+    /// version stored on the matching span (its `_geo_*` attributes and `_version`) into `staged`.
     fn hydrate_span_conflict_entry(
         &self,
         st: &WanStreamState,
         staged: &mut HashMap<ConflictKey, ResolvedEntry>,
         rec: &WanWalRecord,
     ) {
-        if st.conflict_evictions == 0 && !rec.stamp.is_deleted {
-            return;
-        }
         let key = rec.conflict_key();
         if matches!(key, ConflictKey::TableRow { .. })
             || staged.contains_key(&key)
@@ -6325,25 +6322,21 @@ impl WanReplicationStream {
         {
             return;
         }
-        let trace_id = match &key {
-            ConflictKey::Span { trace_id, .. } => *trace_id,
-            ConflictKey::ScopedSpan { key: k, .. } => k.trace_id,
-            ConflictKey::TableRow { .. } => return,
+        let target_lww_key = match &rec.op {
+            WanRecordOp::SpanUpsert { span } => span.lww_key(),
+            WanRecordOp::SpanDelete { trace_id, span_id } => SpanLwwKey {
+                tenant_scope: rec.tenant_id.trim().to_ascii_lowercase(),
+                trace_id: *trace_id,
+                span_id: *span_id,
+                raw_span_id: None,
+            },
+            _ => return,
         };
-        let Ok(spans) = self.db.get_trace_spans(&trace_id) else {
+        let Ok(spans) = self.db.get_trace_spans(&target_lww_key.trace_id) else {
             return;
         };
         for sp in &spans {
-            let matches_key = match &key {
-                ConflictKey::Span { span_id, .. } => {
-                    sp.span_id == *span_id
-                        && sp.rls_tenant_scope().is_none()
-                        && sp.raw_span_id().is_none()
-                }
-                ConflictKey::ScopedSpan { key: k, .. } => sp.lww_key() == *k,
-                ConflictKey::TableRow { .. } => false,
-            };
-            if !matches_key {
+            if sp.lww_key() != target_lww_key {
                 continue;
             }
             if let Some(stamp) = stored_span_stamp(sp) {
@@ -7086,7 +7079,7 @@ impl WanReplicationStream {
         let mut staged_stats = st.conflict_stats.clone();
         // A fresh tick is above every stamp this node has observed, so only an explicit
         // timestamp can lose to an evicted entry and needs the stamp stored on the span.
-        if explicit_hlc_ts_ns.is_some() {
+        if explicit_hlc_ts_ns.is_some() && st.conflict_evictions > 0 {
             self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, &record);
         }
         let db_span = resolve_and_prepare_span_staged(
@@ -8899,6 +8892,14 @@ impl WanReplicationStream {
         let mut staged_table_ops: Vec<StagedTableOp> = Vec::new();
         let mut staged_stats = st.conflict_stats.clone();
 
+        let frame_delete_keys: HashSet<ConflictKey> = allowed_records
+            .iter()
+            .filter(|(rec, _)| {
+                matches!(&rec.op, WanRecordOp::SpanDelete { .. })
+                    || (matches!(&rec.op, WanRecordOp::SpanUpsert { .. }) && rec.stamp.is_deleted)
+            })
+            .map(|(rec, _)| rec.conflict_key())
+            .collect();
         let mut spans_to_ingest: Vec<Span> = Vec::new();
         let mut span_wan_tenants: Vec<String> = Vec::new();
         let mut proven_winners: HashSet<SpanLwwKey> = HashSet::new();
@@ -8929,7 +8930,11 @@ impl WanReplicationStream {
             let prev_lost = staged_stats.conflicts_lost;
             match &rec.op {
                 WanRecordOp::SpanUpsert { .. } | WanRecordOp::SpanDelete { .. } => {
-                    self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, rec);
+                    let ck = rec.conflict_key();
+                    let has_delete_in_frame = frame_delete_keys.contains(&ck);
+                    if has_delete_in_frame || st.conflict_evictions > 0 {
+                        self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, rec);
+                    }
                     let (sp_opt, was_proven_winner) = resolve_and_prepare_span_staged_ex(
                         &st.conflict_table,
                         &mut staged_conflicts,
@@ -8938,14 +8943,19 @@ impl WanReplicationStream {
                     )?;
                     if let Some(sp) = sp_opt {
                         let lww_key = sp.lww_key();
-                        // Only treat a span as a proven winner when its first kept record in the
-                        // frame beat an existing conflict-table entry; a later record in the same
-                        // frame beating an earlier record from the same frame must not override a
-                        // newer local row after restart.
-                        if seen_span_keys.insert(lww_key.clone()) && was_proven_winner {
+                        if has_delete_in_frame {
+                            // For a span that has a delete in this frame, only treat it as a
+                            // proven winner when its first kept record beat an existing
+                            // conflict-table entry so a later record beating an earlier record
+                            // from the same frame does not override a newer local row after
+                            // restart.
+                            if seen_span_keys.insert(lww_key.clone()) && was_proven_winner {
+                                proven_winners.insert(lww_key.clone());
+                            }
+                        } else if was_proven_winner {
                             proven_winners.insert(lww_key.clone());
                         }
-                        span_conflict_keys.push((lww_key, rec.conflict_key()));
+                        span_conflict_keys.push((lww_key, ck));
                         spans_to_ingest.push(sp);
                         span_wan_tenants.push(rec_tenant.clone());
                         applied_records += 1;
@@ -14211,6 +14221,285 @@ mod tests {
         assert_eq!(res2.rows[0][1].as_str(), Some("alice"));
         assert_eq!(res2.rows[0][2].as_str(), Some("local_keep"));
         drop(stream2);
+
+        drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_stream_part_delete_part_and_no_delete_frames_on_local_and_s3() {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let sid_nodel = "00f067aa0ba902b8";
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let now_ns = now_unix_nanos();
+        let future_ver = now_ns.saturating_add(60_000_000_000) as i64;
+        let base_ts = now_ns.saturating_sub(10_000_000);
+
+        let parse_sp = |raw: &str| {
+            Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap()
+        };
+
+        for use_s3 in [false, true] {
+            let label = if use_s3 { "s3" } else { "local" };
+            let dir = tra85_dir(&format!("pdp_and_nodel_{label}"));
+            let s3_store: Option<Arc<dyn crate::storage::object_store::ObjectStore>> = if use_s3 {
+                Some(Arc::new(crate::storage::object_store::InMemoryObjectStore::new()))
+            } else {
+                None
+            };
+            let db = if let Some(ref store) = s3_store {
+                let cfg = crate::storage::stateless_ingest::StatelessS3Config::new(
+                    format!("wan-pdp-{label}"),
+                    dir.join("writer"),
+                )
+                .with_manifest_poll_ttl_ms(0);
+                Arc::new(TrajectDb::open_stateless_s3(Arc::clone(store), cfg, None).unwrap())
+            } else {
+                Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap())
+            };
+
+            // Seed stored row from Region A (eu-west-1) with `_version = now + 60s`.
+            let mut v = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{future_ver}}}"#
+            ));
+            apply_geo_attrs_to_span(
+                &mut v,
+                &LwwStamp {
+                    hlc_ts_ns: base_ts,
+                    hlc_logical: 0,
+                    region_id: eu.clone(),
+                    lsn: 1,
+                    is_deleted: false,
+                },
+            );
+            // Also seed another tenant's row with the SAME (trace_id, span_id) and a much newer
+            // stamp to confirm hydrate_span_conflict_entry compares stored rows by lww_key().
+            let mut other_tenant = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"other","user_id":"bob","attributes":{{"tenant_id":"other-tenant"}},"_version":{future_ver}}}"#
+            ));
+            apply_geo_attrs_to_span(
+                &mut other_tenant,
+                &LwwStamp {
+                    hlc_ts_ns: now_ns.saturating_add(30_000_000_000),
+                    hlc_logical: 0,
+                    region_id: eu.clone(),
+                    lsn: 99,
+                    is_deleted: false,
+                },
+            );
+            // Seed a deleted span (tombstone at `_version = now + 60s`) for the no-delete [P1, P2] test.
+            let deleted_seed = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_nodel}","name":"old","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let deleted_tomb = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_nodel}","output":"","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{future_ver},"is_deleted":true}}"#
+            ));
+            db.ingest_spans_lww(vec![other_tenant, v, deleted_seed])
+                .unwrap();
+            db.ingest_spans_lww(vec![deleted_tomb]).unwrap();
+            db.flush().unwrap();
+
+            // Fresh stream in Region B (empty conflict table, zero evictions).
+            let stream = WanReplicationStream::new(
+                Arc::clone(&db),
+                tra85_registry(&us, &eu),
+                WanStreamConfig::new(us.clone()),
+            )
+            .unwrap();
+
+            // 1. Frame [P1, D, P2] over stored row from A with _version = now + 60s -> '', '', 4.
+            let p1 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","model":"m1","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let d = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2,"is_deleted":true}}"#
+            ));
+            let p2 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","attributes":{{"tenant_id":"tra85-tenant"}},"_version":3,"is_deleted":false}}"#
+            ));
+            let rec_p1 = peer_upsert(&eu, 2, base_ts.saturating_add(1_000), p1);
+            let rec_d = peer_upsert(&eu, 3, base_ts.saturating_add(2_000), d);
+            let rec_p2 = peer_upsert(&eu, 4, base_ts.saturating_add(3_000), p2);
+            let wire_pdp = peer_frame(&eu, &us, 1, &[rec_p1, rec_d, rec_p2]);
+            stream.apply_incoming_frame(&wire_pdp, true).unwrap();
+
+            // 2. Frame [P1, P2] WITHOUT a delete over a deleted span -> both parts are present.
+            let nd_p1 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_nodel}","name":"chat","user_id":"alice","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let nd_p2 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_nodel}","output":"4","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2}}"#
+            ));
+            let rec_nd1 = peer_upsert(&eu, 5, base_ts.saturating_add(4_000), nd_p1);
+            let rec_nd2 = peer_upsert(&eu, 6, base_ts.saturating_add(5_000), nd_p2);
+            let wire_nd = peer_frame(&eu, &us, 2, &[rec_nd1, rec_nd2]);
+            stream.apply_incoming_frame(&wire_nd, true).unwrap();
+            db.flush().unwrap();
+
+            let read_db = if let Some(ref store) = s3_store {
+                let reader_cfg = crate::DbConfig::new(dir.join("reader_db"))
+                    .with_stateless_s3(
+                        Arc::clone(store),
+                        crate::storage::stateless_ingest::StatelessS3Config::new(
+                            format!("wan-pdp-{label}"),
+                            dir.join("reader"),
+                        )
+                        .with_manifest_poll_ttl_ms(0),
+                    )
+                    .with_read_only(true);
+                Arc::new(TrajectDb::open(reader_cfg).unwrap())
+            } else {
+                Arc::clone(&db)
+            };
+
+            let res_pdp = read_db
+                .query(&format!(
+                    "SELECT name, user_id, output_text, model FROM spans WHERE span_id = '{sid}' AND attributes->'tenant_id' = 'tra85-tenant'"
+                ))
+                .unwrap();
+            assert_eq!(
+                res_pdp.rows.len(),
+                1,
+                "{label}: expected 1 row for [P1, D, P2], got {:?}",
+                res_pdp.rows
+            );
+            assert_eq!(res_pdp.rows[0][0].as_str(), Some(""), "{label}: name");
+            assert_eq!(res_pdp.rows[0][1].as_str(), Some(""), "{label}: user_id");
+            assert_eq!(res_pdp.rows[0][2].as_str(), Some("4"), "{label}: output_text");
+            assert_eq!(res_pdp.rows[0][3].as_str(), Some(""), "{label}: model from P1 must stay cleared");
+
+            let res_nd = read_db
+                .query(&format!(
+                    "SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid_nodel}'"
+                ))
+                .unwrap();
+            assert_eq!(
+                res_nd.rows.len(),
+                1,
+                "{label}: [P1, P2] without delete over deleted span must store both parts, got {:?}",
+                res_nd.rows
+            );
+            assert_eq!(res_nd.rows[0][0].as_str(), Some("chat"), "{label}: nd name");
+            assert_eq!(res_nd.rows[0][1].as_str(), Some("alice"), "{label}: nd user_id");
+            assert_eq!(res_nd.rows[0][2].as_str(), Some("4"), "{label}: nd output_text");
+
+            drop(read_db);
+            drop(stream);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn newer_local_part_over_peer_row_survives_older_part_delete_part_frame() {
+        let dir = tra85_dir("local_part_over_peer_row");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let now_ns = now_unix_nanos();
+        let peer_base_ts = now_ns.saturating_sub(30_000_000_000);
+        let local_future_ver = now_ns.saturating_add(60_000_000_000) as i64;
+
+        let parse_sp = |raw: &str| {
+            Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap()
+        };
+
+        // 1. Seed a row in Region B originating from Region A (carries `_geo_*` stamp at peer_base_ts).
+        let mut from_a = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{peer_base_ts}}}"#
+        ));
+        apply_geo_attrs_to_span(
+            &mut from_a,
+            &LwwStamp {
+                hlc_ts_ns: peer_base_ts,
+                hlc_logical: 0,
+                region_id: eu.clone(),
+                lsn: 1,
+                is_deleted: false,
+            },
+        );
+        db.ingest_spans_lww(vec![from_a.clone()]).unwrap();
+
+        // Check apply-level gating on Span::merge_partial_from directly:
+        // level 2 keeps legacy inheritance, level 3 (and direct writes) omit `_geo_*` stamp attrs.
+        {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let mut p_l2 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"local_l2","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_future_ver}}}"#
+            ));
+            p_l2.merge_partial_from(&from_a);
+            assert!(
+                stored_span_stamp(&p_l2).is_some(),
+                "level 2 must preserve legacy partial attribute inheritance"
+            );
+        }
+        {
+            let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_SPAN_DELETE_BEFORE_PART,
+            );
+            let mut p_l3 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"local_l3","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_future_ver}}}"#
+            ));
+            p_l3.merge_partial_from(&from_a);
+            assert!(
+                stored_span_stamp(&p_l3).is_none(),
+                "level 3 must not inherit _geo_* origin stamp attributes onto a local part"
+            );
+        }
+
+        // 2. Write a newer local partial span in Region B over Region A's row.
+        let local_part = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"local_keep","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_future_ver}}}"#
+        ));
+        db.ingest_spans_lww(vec![local_part]).unwrap();
+
+        let stored = db
+            .get_trace_spans(&TraceId::parse_flexible(tid).unwrap())
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(
+            stored_span_stamp(&stored[0]).is_none(),
+            "newer local part merged over peer row must not carry the peer's _geo_* stamp"
+        );
+
+        // 3. New stream in Region B receives an older frame [P1, D, P2] from Region A
+        //    (newer than `from_a`, older than `local_part`). Local values must stay untouched.
+        let stream = WanReplicationStream::new(
+            Arc::clone(&db),
+            tra85_registry(&us, &eu),
+            WanStreamConfig::new(us.clone()),
+        )
+        .unwrap();
+
+        let p1 = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","model":"stale_m","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+        ));
+        let d = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2,"is_deleted":true}}"#
+        ));
+        let p2 = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"stale_peer","attributes":{{"tenant_id":"tra85-tenant"}},"_version":3,"is_deleted":false}}"#
+        ));
+        let rec_p1 = peer_upsert(&eu, 2, peer_base_ts.saturating_add(1_000), p1);
+        let rec_d = peer_upsert(&eu, 3, peer_base_ts.saturating_add(2_000), d);
+        let rec_p2 = peer_upsert(&eu, 4, peer_base_ts.saturating_add(3_000), p2);
+        let wire = peer_frame(&eu, &us, 1, &[rec_p1, rec_d, rec_p2]);
+        stream.apply_incoming_frame(&wire, true).unwrap();
+
+        let res = db
+            .query(&format!(
+                "SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'"
+            ))
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "newer local row must remain present");
+        assert_eq!(res.rows[0][0].as_str(), Some("chat"));
+        assert_eq!(res.rows[0][1].as_str(), Some("alice"));
+        assert_eq!(res.rows[0][2].as_str(), Some("local_keep"));
 
         drop(stream);
         drop(db);
