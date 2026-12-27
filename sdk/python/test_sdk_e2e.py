@@ -487,10 +487,12 @@ if __name__ == "__main__":
     main()
     import unittest
     import test_retry_and_batch_safety
+    import test_sdk_hardening
     import test_trajectory_paging
     suite = unittest.TestSuite([
         unittest.defaultTestLoader.loadTestsFromModule(test_trajectory_paging),
         unittest.defaultTestLoader.loadTestsFromModule(test_retry_and_batch_safety),
+        unittest.defaultTestLoader.loadTestsFromModule(test_sdk_hardening),
     ])
     if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
         sys.exit(1)
