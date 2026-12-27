@@ -3591,6 +3591,47 @@ struct BuiltinExtensionsState {
     /// earlier Raft entry after a later `CLEAR COLUMN` persisted `table_clear_epochs` stamps
     /// spans with the exact epoch active at that entry's log position.
     span_clear_raft_history: BTreeMap<u32, Vec<(u64, u32, u64, u64)>>,
+    /// Per-shard highest `(raft_index, step_ordinal)` persisted by built-in column mutations
+    /// (`ADD`, `DROP`, `MODIFY`, `RENAME`, `CLEAR`) at apply level 3+
+    /// (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`), so replaying a multi-action `ALTER TABLE` entry skips
+    /// already-completed actions up to that step.
+    raft_steps: BTreeMap<u32, (u64, u32)>,
+}
+
+impl BuiltinExtensionsState {
+    fn record_raft_step(
+        &mut self,
+        raft_step: Option<(u32, u64, u32)>,
+    ) -> Option<(u32, Option<(u64, u32)>)> {
+        let (sid, ridx, step) = raft_step?;
+        let prev = self.raft_steps.get(&sid).copied();
+        if prev.is_none_or(|p| (ridx, step) > p) {
+            self.raft_steps.insert(sid, (ridx, step));
+        }
+        Some((sid, prev))
+    }
+
+    fn rollback_raft_step(&mut self, saved: Option<(u32, Option<(u64, u32)>)>) {
+        if let Some((sid, prev)) = saved {
+            match prev {
+                Some(v) => {
+                    self.raft_steps.insert(sid, v);
+                }
+                None => {
+                    self.raft_steps.remove(&sid);
+                }
+            }
+        }
+    }
+}
+
+fn active_level3_builtin_raft_step() -> Option<(u32, u64, u32)> {
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+    ) {
+        return None;
+    }
+    crate::cluster::multi_raft::peek_raft_apply_step()
 }
 
 const BUILTIN_SCHEMA_EXTENSIONS_FILE: &str = "builtin_schema_extensions.json";
@@ -3760,6 +3801,16 @@ fn serialize_builtin_schema_extensions(state: &BuiltinExtensionsState) -> Vec<u8
             );
         }
     }
+    if !state.raft_steps.is_empty() {
+        let mut steps_obj = BTreeMap::new();
+        for (&sid, &(ridx, step)) in &state.raft_steps {
+            steps_obj.insert(
+                sid.to_string(),
+                JsonValue::Array(vec![JsonValue::Int(ridx as i64), JsonValue::Int(step as i64)]),
+            );
+        }
+        root.insert("raft_steps".into(), JsonValue::Object(steps_obj));
+    }
     JsonValue::Object(root)
         .to_canonical_string()
         .into_bytes()
@@ -3799,6 +3850,27 @@ fn parse_span_clear_raft_history(parsed: &JsonValue) -> BTreeMap<u32, Vec<(u64, 
         entries.sort_by_key(|&(ridx, step, _, _)| (ridx, step));
         if !entries.is_empty() {
             out.insert(sid, entries);
+        }
+    }
+    out
+}
+
+fn parse_builtin_raft_steps(parsed: &JsonValue) -> BTreeMap<u32, (u64, u32)> {
+    let mut out = BTreeMap::new();
+    let Some(steps_obj) = parsed.get("raft_steps").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (sid_str, arr_val) in steps_obj {
+        let Ok(sid) = sid_str.parse::<u32>() else {
+            continue;
+        };
+        let Some(parts) = arr_val.as_array() else {
+            continue;
+        };
+        if parts.len() == 2
+            && let (Some(ridx), Some(step)) = (parts[0].as_u64(), parts[1].as_u64())
+        {
+            out.insert(sid, (ridx, step as u32));
         }
     }
     out
@@ -3869,6 +3941,7 @@ fn load_builtin_schema_extensions(storage_root: &Path) -> Result<BuiltinExtensio
         }
     }
     out.span_clear_raft_history = parse_span_clear_raft_history(&parsed);
+    out.raft_steps = parse_builtin_raft_steps(&parsed);
     Ok(out)
 }
 
@@ -5687,7 +5760,7 @@ impl TrajectDb {
                 rollup_engine.seed_saved_snapshot_hash(saved)?;
             }
         }
-        let (mut initial_rollup_index, rollup_rebuild_marks): (RollupViewKeys, RollupViewKeys) =
+        let (_meta_rollup_index, rollup_rebuild_marks): (RollupViewKeys, RollupViewKeys) =
             if rollup_meta_path.exists() {
                 load_rollup_view_index(&rollup_meta_path, key_ring.as_ref())?
             } else {
@@ -5695,17 +5768,14 @@ impl TrajectDb {
             };
         // A view whose `CREATE ROLLUP VIEW` never finished is gone; a view whose saved totals
         // miss pruned write-ahead log refuses reads until the rebuild at the end of open.
-        for key in rollup_engine.take_abandoned_backfills() {
-            initial_rollup_index.remove(&key);
-        }
+        let _ = rollup_engine.take_abandoned_backfills();
         for (tenant, name) in &rollup_rebuild_marks {
             rollup_engine.mark_needs_rebuild(tenant, name);
         }
-        if let Ok(global_views) = rollup_engine.list_views("") {
-            for v in global_views {
-                initial_rollup_index.insert((v.tenant_id, v.name));
-            }
-        }
+        // Build the live index from the views `rollup_engine` actually loaded across all tenants
+        // so a stop between `.timv` and `.meta` never leaves a tenant view unindexed or stale.
+        let initial_rollup_index: RollupViewKeys =
+            rollup_engine.list_all_view_keys()?.into_iter().collect();
         let has_rollup_views = Arc::new(AtomicBool::new(!initial_rollup_index.is_empty()));
         let has_global_rollup_views = Arc::new(AtomicBool::new(
             initial_rollup_index.iter().any(|(t, _)| t.is_empty()),
@@ -10891,8 +10961,14 @@ impl TrajectDb {
                     "database '{clean}' already exists"
                 )));
             }
-            guard.insert(clean);
-            persist_databases_file(&self.storage_root, &guard)?
+            guard.insert(clean.clone());
+            match persist_databases_file(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    guard.remove(&clean);
+                    return Err(err);
+                }
+            }
         };
         if let Some(s3_eng) = self.stateless_s3() {
             s3_eng.put_state_object(DATABASES_FILE, &persisted_bytes)?;
@@ -10946,6 +11022,8 @@ impl TrajectDb {
             };
             // Keep the database registered locally and on S3 until cleanup succeeds.
             // A partial table drop is not transactional, but DROP DATABASE can be retried.
+            #[cfg(test)]
+            let mut dropped_count = 0usize;
             for schema in self.custom_tables.list_tables()? {
                 if schema.database.eq_ignore_ascii_case(&clean) {
                     let dropped = self.custom_tables.drop_table_checked_in(
@@ -10956,6 +11034,15 @@ impl TrajectDb {
                     if dropped? {
                         self.dictionaries.invalidate_table_source(&schema.name);
                         let _ = self.mv_catalog.reset_custom_source_seq(&schema.name);
+                        #[cfg(test)]
+                        {
+                            dropped_count += 1;
+                            crate::cluster::multi_raft::fire_migration_test_hook(
+                                crate::cluster::multi_raft::MigrationTestHookPoint::AfterDropDatabaseTable {
+                                    dropped_count,
+                                },
+                            )?;
+                        }
                     }
                 }
             }
@@ -11755,6 +11842,25 @@ impl TrajectDb {
         JsonValue::Object(root)
     }
 
+    /// Return `true` when the active Multi-Raft log entry's current step is already covered by a
+    /// persisted built-in column mutation at apply level 3+ (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`),
+    /// so replaying a multi-action `ALTER TABLE` entry skips actions up to that saved step.
+    pub(crate) fn builtin_alter_raft_step_covered(&self) -> bool {
+        if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+        ) {
+            return false;
+        }
+        let Some((sid, ridx, step)) = crate::cluster::multi_raft::peek_raft_apply_step() else {
+            return false;
+        };
+        self.builtin_extensions
+            .read()
+            .ok()
+            .and_then(|g| g.raft_steps.get(&sid).copied())
+            .is_some_and(|(saved_idx, saved_step)| saved_idx == ridx && step <= saved_step)
+    }
+
     /// Return all registered typed extension columns for a built-in table
     /// (`"spans"`, `"scores"`, or `"annotations"`).
     pub fn builtin_table_extensions(&self, table: &str) -> Vec<BuiltinColumnExtension> {
@@ -11882,7 +11988,17 @@ impl TrajectDb {
                 }
             }
             cols.push(col);
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical) {
+                        cols.pop();
+                    }
+                    guard.rollback_raft_step(prev_raft_step);
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -11927,8 +12043,18 @@ impl TrajectDb {
                     "extension column '{target}' not found on table '{canonical}'"
                 )));
             };
-            cols.remove(pos);
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            let removed = cols.remove(pos);
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical) {
+                        cols.insert(pos, removed);
+                    }
+                    guard.rollback_raft_step(prev_raft_step);
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -11966,9 +12092,9 @@ impl TrajectDb {
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let cols = guard.tables.entry(canonical.to_string()).or_default();
-            let Some(ext) = cols
-                .iter_mut()
-                .find(|existing| existing.name.eq_ignore_ascii_case(target))
+            let Some(pos) = cols
+                .iter()
+                .position(|existing| existing.name.eq_ignore_ascii_case(target))
             else {
                 if if_exists {
                     return Ok(());
@@ -11977,13 +12103,26 @@ impl TrajectDb {
                     "extension column '{target}' not found on table '{canonical}'"
                 )));
             };
-            ext.nullable = matches!(new_type, CustomColType::Nullable(_));
-            ext.col_type = new_type;
+            let prev = cols[pos].clone();
+            cols[pos].nullable = matches!(new_type, CustomColType::Nullable(_));
+            cols[pos].col_type = new_type;
             if new_default.is_some() || new_default_expr.is_some() {
-                ext.default_value = new_default;
-                ext.default_expr = new_default_expr;
+                cols[pos].default_value = new_default;
+                cols[pos].default_expr = new_default_expr;
             }
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical)
+                        && let Some(slot) = cols.get_mut(pos)
+                    {
+                        *slot = prev;
+                    }
+                    guard.rollback_raft_step(prev_raft_step);
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -12048,8 +12187,20 @@ impl TrajectDb {
                     "extension column '{new_trimmed}' already exists on table '{canonical}'"
                 )));
             }
-            cols[pos].name = new_trimmed.to_string();
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            let prev_name = std::mem::replace(&mut cols[pos].name, new_trimmed.to_string());
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical)
+                        && let Some(slot) = cols.get_mut(pos)
+                    {
+                        slot.name = prev_name;
+                    }
+                    guard.rollback_raft_step(prev_raft_step);
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -12152,6 +12303,13 @@ impl TrajectDb {
                     }
                 }
             }
+            let prev_raft_step = if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+            ) {
+                guard.record_raft_step(raft_step)
+            } else {
+                None
+            };
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => {
                     let advanced = if canonical == "spans"
@@ -12183,6 +12341,7 @@ impl TrajectDb {
                             }
                         }
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     if let Some(ext) = guard
                         .tables
                         .get_mut(canonical)
@@ -12279,6 +12438,7 @@ impl TrajectDb {
             }
         }
         next_state.span_clear_raft_history = parse_span_clear_raft_history(&parsed);
+        next_state.raft_steps = parse_builtin_raft_steps(&parsed);
         let next_span_epoch = next_state.clear_epochs.get("spans").copied().unwrap_or(0);
         let (persisted_bytes, prev_span_epoch) = {
             let mut guard = self
@@ -25189,6 +25349,8 @@ impl TrajectDb {
         {
             crate::query::executor::check_dml_where_search_predicate(wc)?;
         }
+        let eval_ctx = crate::query::executor::prepare_span_delete(self, where_clause, eval_ctx)?;
+        let eval_ctx = eval_ctx.as_ref();
         self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
@@ -25203,6 +25365,7 @@ impl TrajectDb {
         }
         let is_replicated =
             in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let _suspend_regex_abort = is_replicated.then(crate::query::regex::suspend_abort);
         if db.columnar.has_pending_cold() {
             let msg = "cannot DELETE spans while cold segment(s) are detached; attach cold object store first".to_string();
             // Only an entry at the level that adopts the halt stops apply here; an earlier entry
@@ -25274,7 +25437,8 @@ impl TrajectDb {
         // any pre-existing `.tseg` files!
         let merkle_handle = db.merkle.read_handle();
         let need_hydrate_for_where = where_clause
-            .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
+            .is_some_and(crate::query::executor::span_where_needs_payload_hydration)
+            || eval_ctx.has_span_delete_extensions();
         let map_del_hydration_err = |e: DbError| {
             if (is_replicated && !is_node_local_hydration_error(&e))
                 || crate::cluster::apply_level::replicated_node_local_halt_active()
@@ -27054,6 +27218,49 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.eval_lsm.raft_entry_progress(shard_id, raft_index)
+    }
+
+    /// Sync pending local Merkle and WAL buffers before writing a migration checkpoint file
+    /// when `wal_sync_mode` is not `Always`. Checks `wal_sync_mode` under `self.inner.read()`
+    /// first so `SyncMode::Always` never takes the exclusive lock, and otherwise takes
+    /// `self.inner.write()` alone (never `memtable_flush_gate`) so lock ordering is preserved.
+    pub(crate) fn sync_for_migration_checkpoint(&self) -> Result<()> {
+        {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db.config.wal_sync_mode == crate::storage::wal::SyncMode::Always {
+                return Ok(());
+            }
+        }
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if db.config.wal_sync_mode != crate::storage::wal::SyncMode::Always {
+            db.merkle.sync_local_only()?;
+            db.wal.sync_pending()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_wal_write_for_test(
+        &self,
+        kind: std::io::ErrorKind,
+        after_partial: bool,
+    ) {
+        self.inner
+            .write()
+            .unwrap()
+            .wal
+            .fail_next_write_for_test(kind, after_partial);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_writes_since_sync_for_test(&self) -> u64 {
+        self.inner.read().unwrap().wal.writes_since_sync()
     }
 
     /// O(1) schema-only lookup for a single relational user table (never clones rows).
@@ -31268,6 +31475,80 @@ impl TrajectDb {
             .prepared_stmts
             .get(&key)
             .map(|e| (e.sql_template.clone(), e.sql_dialect)))
+    }
+
+    /// Point lookup of a stored view by lowercase name for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_stored_view(
+        &self,
+        name: &str,
+    ) -> Result<Option<MaterializedView>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.get_materialized_view(&name.to_ascii_lowercase())
+    }
+
+    /// Fallible sorted listing of persisted database names for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_databases(&self) -> Result<Vec<String>> {
+        let g = self
+            .databases
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<String> = g.iter().cloned().collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Fallible read of built-in table extension columns for an already-normalized canonical
+    /// built-in table name (`"spans"`, `"scores"`, or `"annotations"`).
+    pub(crate) fn migration_catalog_builtin_extensions_exact(
+        &self,
+        canonical: &str,
+    ) -> Result<Vec<BuiltinColumnExtension>> {
+        let g = self
+            .builtin_extensions
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut cols = g.tables.get(canonical).cloned().unwrap_or_default();
+        cols.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(cols)
+    }
+
+    /// Fallible sorted listing of `(tenant_id, view_name)` from `rollup_view_index` (never calls
+    /// `list_rollup_views`, which holds counters and fails while a rebuild waits).
+    pub(crate) fn migration_catalog_rollup_views(&self) -> Result<Vec<(String, String)>> {
+        let idx = self
+            .rollup_view_index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(idx.iter().cloned().collect())
+    }
+
+    /// Fallible listing of all geo-residency policies for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_geo_policies(&self) -> Result<Vec<GeoResidencyPolicy>> {
+        let reg = self
+            .geo_residency
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        reg.list_policies()
+    }
+
+    /// Fallible listing of all external lake tables without tenant filtering.
+    pub(crate) fn migration_catalog_external_lake_tables(
+        &self,
+    ) -> Result<Vec<ExternalTableEntry>> {
+        self.external_lake_catalog()?.list_all_tables()
+    }
+
+    /// Fallible sorted listing of `(tenant_id, name, branch_id)` for all branches.
+    pub(crate) fn migration_catalog_branches(&self) -> Result<Vec<(String, String, [u8; 16])>> {
+        self.branches.try_list_all_branch_keys()
+    }
+
+    /// Fallible listing of all continuous alert rules without tenant filtering.
+    pub(crate) fn migration_catalog_alerts(&self) -> Result<Vec<AlertRule>> {
+        self.streaming_alerts.try_list_all_rules()
     }
 
     pub fn execute_prepared(&self, name: &str, params: &[String]) -> Result<QueryResult> {
@@ -54551,7 +54832,7 @@ pub(crate) struct ShreddedKeyRecord {
 impl ShreddedKeyRecord {
     pub(crate) fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        // Completed records use the original v1 shape.
+        // Completed records outside a cluster entry use the original v1 shape.
         if self.pending {
             m.insert("pending".into(), JsonValue::Bool(true));
         }
@@ -64108,7 +64389,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))
     }
 
-    fn persist_rollup_state(&self) -> Result<()> {
+    pub(crate) fn persist_rollup_state(&self) -> Result<()> {
         self.persist_rollup_state_locked(&self.rollup_ingest_guard()?)
     }
 

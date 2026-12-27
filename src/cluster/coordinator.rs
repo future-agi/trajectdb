@@ -39744,10 +39744,18 @@ fn eval_dremel_scalar_fn(
             if args.len() < 2 {
                 return args.into_iter().next().unwrap_or(JsonValue::Null);
             }
-            if !matches!(args[0], JsonValue::Null)
+            let eq = !matches!(args[0], JsonValue::Null)
                 && !matches!(args[1], JsonValue::Null)
-                && cell_sort_cmp(&args[0], &args[1]) == std::cmp::Ordering::Equal
-            {
+                && if exprs.len() >= 2
+                    && let Some(ord) = crate::query::executor::compare_bool_written_number(
+                        &args[0], &args[1], &exprs[0], &exprs[1], false,
+                    )
+                {
+                    ord == std::cmp::Ordering::Equal
+                } else {
+                    cell_sort_cmp(&args[0], &args[1]) == std::cmp::Ordering::Equal
+                };
+            if eq {
                 JsonValue::Null
             } else {
                 args.into_iter().next().unwrap_or(JsonValue::Null)
@@ -40030,9 +40038,19 @@ fn predicate_cmp(
     a: &JsonValue,
     b: &JsonValue,
     numeric: &NumericComparisons,
-    equality: Option<(&crate::query::ast::Expr, &crate::query::ast::Expr)>,
+    operands: (&crate::query::ast::Expr, &crate::query::ast::Expr),
+    is_equality: bool,
     already_ns: (bool, bool),
 ) -> Option<std::cmp::Ordering> {
+    if let Some(ord) = crate::query::executor::compare_bool_written_number(
+        a,
+        b,
+        operands.0,
+        operands.1,
+        false,
+    ) {
+        return Some(ord);
+    }
     let needs_temporal_str_cmp = (already_ns.0 || already_ns.1)
         && matches!((a, b), (JsonValue::String(_), JsonValue::String(_)));
     if !needs_temporal_str_cmp
@@ -40044,7 +40062,7 @@ fn predicate_cmp(
     {
         return Some(cell_sort_cmp(a, b));
     }
-    let equality = equality.map(|(left, right)| (left, right, &numeric.sources));
+    let equality = is_equality.then_some((operands.0, operands.1, &numeric.sources));
     let ord = crate::query::executor::compare_predicate_values_with_ns_flags(
         a,
         b,
@@ -40180,7 +40198,8 @@ fn eval_having_val_guarded(
                                 &ov,
                                 &wv,
                                 numeric,
-                                Some((op, when_expr)),
+                                (op, when_expr),
+                                true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
@@ -40237,8 +40256,22 @@ fn eval_having_val_guarded(
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
-            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
+            let lower = predicate_cmp(
+                &v,
+                &lo,
+                numeric,
+                (expr, low),
+                false,
+                (expr_ns, expr_is_unix_ns_active(low)),
+            );
+            let upper = predicate_cmp(
+                &v,
+                &hi,
+                numeric,
+                (expr, high),
+                false,
+                (expr_ns, expr_is_unix_ns_active(high)),
+            );
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
@@ -40250,15 +40283,10 @@ fn eval_having_val_guarded(
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
-                let lv = eval_having_val_guarded(
-                    &Expr::Literal(lit.clone()),
-                    acc,
-                    plan,
-                    active_specs,
-                    depth + 1,
-                );
+                let lit_expr = Expr::Literal(lit.clone());
+                let lv = eval_having_val_guarded(&lit_expr, acc, plan, active_specs, depth + 1);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(found)
@@ -40270,15 +40298,10 @@ fn eval_having_val_guarded(
             }
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
-                let lv = eval_having_val_guarded(
-                    &Expr::Literal(lit.clone()),
-                    acc,
-                    plan,
-                    active_specs,
-                    depth + 1,
-                );
+                let lit_expr = Expr::Literal(lit.clone());
+                let lv = eval_having_val_guarded(&lit_expr, acc, plan, active_specs, depth + 1);
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(!found)
@@ -40326,9 +40349,8 @@ fn eval_having_val_guarded(
                     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                         return JsonValue::Null;
                     }
-                    let equality = matches!(op, BinOp::Eq | BinOp::Neq)
-                        .then_some((left.as_ref(), right.as_ref()));
-                    if equality.is_none()
+                    let is_equality = matches!(op, BinOp::Eq | BinOp::Neq);
+                    if !is_equality
                         && (outside_attribute_range(left, &lv, right, &numeric.sources)
                             || outside_attribute_range(right, &rv, left, &numeric.sources))
                     {
@@ -40338,7 +40360,8 @@ fn eval_having_val_guarded(
                         &lv,
                         &rv,
                         numeric,
-                        equality,
+                        (left.as_ref(), right.as_ref()),
+                        is_equality,
                         (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right)),
                     ) else {
                         return JsonValue::Null;
@@ -41149,12 +41172,13 @@ fn eval_derived_binop(
             if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                 return JsonValue::Null;
             }
-            let equality = matches!(op, BinOp::Eq | BinOp::Neq).then_some(operands);
+            let is_equality = matches!(op, BinOp::Eq | BinOp::Neq);
             let Some(ord) = predicate_cmp(
                 &lv,
                 &rv,
                 numeric,
-                equality,
+                operands,
+                is_equality,
                 (
                     expr_is_unix_ns_active(operands.0),
                     expr_is_unix_ns_active(operands.1),
@@ -41628,7 +41652,8 @@ fn eval_derived_row_expr_guarded(
                                 &ov,
                                 &wv,
                                 numeric,
-                                Some((op, when_expr)),
+                                (op, when_expr),
+                                true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
@@ -41733,8 +41758,22 @@ fn eval_derived_row_expr_guarded(
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
-            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
+            let lower = predicate_cmp(
+                &v,
+                &lo,
+                numeric,
+                (expr, low),
+                false,
+                (expr_ns, expr_is_unix_ns_active(low)),
+            );
+            let upper = predicate_cmp(
+                &v,
+                &hi,
+                numeric,
+                (expr, high),
+                false,
+                (expr_ns, expr_is_unix_ns_active(high)),
+            );
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
@@ -41755,8 +41794,9 @@ fn eval_derived_row_expr_guarded(
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
+                let lit_expr = Expr::Literal(lit.clone());
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(found)
@@ -41777,8 +41817,9 @@ fn eval_derived_row_expr_guarded(
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
+                let lit_expr = Expr::Literal(lit.clone());
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             JsonValue::Bool(!found)
@@ -43445,7 +43486,8 @@ fn eval_derived_group_expr(
                                 &ov,
                                 &wv,
                                 numeric,
-                                Some((op, when_expr)),
+                                (op, when_expr),
+                                true,
                                 (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
                             ) == Some(std::cmp::Ordering::Equal)
                         {
@@ -43498,8 +43540,22 @@ fn eval_derived_group_expr(
                 return Ok(JsonValue::Null);
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(&v, &lo, numeric, None, (expr_ns, expr_is_unix_ns_active(low)));
-            let upper = predicate_cmp(&v, &hi, numeric, None, (expr_ns, expr_is_unix_ns_active(high)));
+            let lower = predicate_cmp(
+                &v,
+                &lo,
+                numeric,
+                (expr, low),
+                false,
+                (expr_ns, expr_is_unix_ns_active(low)),
+            );
+            let upper = predicate_cmp(
+                &v,
+                &hi,
+                numeric,
+                (expr, high),
+                false,
+                (expr_ns, expr_is_unix_ns_active(high)),
+            );
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             Ok(JsonValue::Bool(if *negated { !inside } else { inside }))
@@ -43512,8 +43568,9 @@ fn eval_derived_group_expr(
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
+                let lit_expr = Expr::Literal(lit.clone());
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             Ok(JsonValue::Bool(found))
@@ -43526,8 +43583,9 @@ fn eval_derived_group_expr(
             let expr_ns = expr_is_unix_ns_active(expr);
             let found = list.iter().any(|lit| {
                 let lv = eval_literal_json(lit);
+                let lit_expr = Expr::Literal(lit.clone());
                 !matches!(lv, JsonValue::Null)
-                    && predicate_cmp(&v, &lv, numeric, Some((expr, expr)), (expr_ns, false))
+                    && predicate_cmp(&v, &lv, numeric, (expr, &lit_expr), true, (expr_ns, false))
                         == Some(std::cmp::Ordering::Equal)
             });
             Ok(JsonValue::Bool(!found))
@@ -63607,6 +63665,252 @@ Connection: close
                 "expected allowed for: {ok}"
             );
         }
+    }
+
+    #[test]
+    fn bool_number_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_bool_num_shards_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ring = ConsistentHashRing::new(64);
+        let mut servers = Vec::new();
+        for (sid, rows_sql, span_ok, span_n, dur_ns) in [
+            (0u32, "(1, 1, 1), (2, 0, 0)", true, 1i64, 2_500_000_000u64),
+            (1u32, "(1, 0, 1), (2, 0, 0)", false, 0i64, 2_500_000_000u64),
+        ] {
+            let db =
+                crate::TrajectDb::open(crate::DbConfig::new(dir.join(format!("shard_{sid}"))))
+                    .unwrap();
+            db.query("CREATE TABLE t (id Int64, ok Bool, n Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(&format!("INSERT INTO t VALUES {rows_sql}")).unwrap();
+            let mut sp = crate::model::span::Span {
+                trace_id: crate::model::ids::TraceId([sid as u8 + 1; 16]),
+                span_id: crate::model::ids::SpanId([sid as u8 + 1; 8]),
+                parent_span_id: None,
+                name: format!("s{sid}"),
+                kind: crate::model::span::SpanKind::Llm,
+                status: crate::model::span::SpanStatus::Ok,
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_000_000_000 + dur_ns,
+                ..Default::default()
+            };
+            sp.attributes.insert("ok".into(), JsonValue::Bool(span_ok));
+            sp.attributes.insert("n".into(), JsonValue::Int(span_n));
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+            let srv = crate::server::http::spawn_server(db, "127.0.0.1:0", 2).unwrap();
+            ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+            servers.push(srv);
+        }
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let post_sql = |sql: &str, cols: &[&str]| -> Vec<Vec<JsonValue>> {
+            let mut obj = BTreeMap::new();
+            obj.insert("sql".into(), JsonValue::String(sql.into()));
+            let body = JsonValue::Object(obj).to_canonical_string();
+            let req = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                coord.addr,
+                body.len()
+            );
+            let mut s = TcpStream::connect(&coord.addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            let body_part = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed = crate::codec::json::parse(body_part)
+                .unwrap_or_else(|e| panic!("invalid JSON for `{sql}`: {e} ({resp})"));
+            parsed
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("no rows for `{sql}`: {parsed}"))
+                .iter()
+                .map(|r| {
+                    cols.iter()
+                        .enumerate()
+                        .map(|(i, col)| {
+                            r.as_object()
+                                .and_then(|m| m.get(*col))
+                                .or_else(|| r.as_array().and_then(|a| a.get(i)))
+                                .unwrap_or_else(|| panic!("missing col `{col}` in row {r}"))
+                                .clone()
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        // HAVING with written numbers (= 1, = 1::INTEGER, = 2 - 1, > 0, BETWEEN, IN, NOT IN, CASE)
+        for (sql, expected, label) in [
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = 1 ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) = 1",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = 1::INTEGER ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) = 1::INTEGER",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = CAST('1' AS Int64) ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) = CAST('1' AS Int64)",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = (2 - 1) ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) = (2 - 1)",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) > 0 ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) > 0",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) BETWEEN 1 AND 1 ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) BETWEEN 1 AND 1",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) IN (1) ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) IN (1)",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) NOT IN (1) ORDER BY id",
+                vec![vec![JsonValue::Int(2)]],
+                "HAVING max(ok) NOT IN (1)",
+            ),
+            (
+                "SELECT id FROM t GROUP BY id HAVING (CASE max(ok) WHEN 1 THEN 'y' ELSE 'n' END) = 'y' ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING CASE max(ok) WHEN 1",
+            ),
+            // Non-written number aggregate vs Bool aggregate stays as in v1.13.2.
+            (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = max(n) ORDER BY id",
+                vec![],
+                "HAVING max(ok) = max(n) stays non-coercing",
+            ),
+        ] {
+            assert_eq!(post_sql(sql, &["id"]), expected, "{label}");
+        }
+
+        // NULLIF with written numbers vs non-written columns/aggregates
+        assert_eq!(
+            post_sql(
+                "SELECT id, NULLIF(max(ok), 1) AS a, NULLIF(max(ok), 1::INTEGER) AS b, NULLIF(max(ok), 2 - 1) AS c, NULLIF(id, true) AS d, NULLIF(max(n), true) AS e FROM t GROUP BY id ORDER BY id",
+                &["id", "a", "b", "c", "d", "e"],
+            ),
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Int(1),
+                    JsonValue::Int(1),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(false),
+                    JsonValue::Bool(false),
+                    JsonValue::Int(2),
+                    JsonValue::Int(0),
+                ],
+            ],
+            "coordinator NULLIF written vs non-written"
+        );
+
+        // Derived tables over 2 shards (row and grouped evaluators)
+        assert_eq!(
+            post_sql(
+                "SELECT id FROM (SELECT id, max(ok) AS m FROM t GROUP BY id) d WHERE m > 0 AND m IN (1) AND m BETWEEN 1 AND 1 AND (CASE m WHEN 1 THEN 1 ELSE 0 END) = 1 ORDER BY id",
+                &["id"],
+            ),
+            vec![vec![JsonValue::Int(1)]],
+            "2-shard derived row WHERE"
+        );
+        assert_eq!(
+            post_sql(
+                "SELECT id FROM (SELECT id, max(ok) AS m FROM t GROUP BY id) d WHERE m NOT IN (1) ORDER BY id",
+                &["id"],
+            ),
+            vec![vec![JsonValue::Int(2)]],
+            "2-shard derived row NOT IN"
+        );
+        assert_eq!(
+            post_sql(
+                "SELECT id FROM (SELECT id, ok FROM t) d GROUP BY id HAVING max(ok) > 0 AND max(ok) IN (1) AND max(ok) BETWEEN 1 AND 1 ORDER BY id",
+                &["id"],
+            ),
+            vec![vec![JsonValue::Int(1)]],
+            "2-shard derived group HAVING"
+        );
+
+        // Spans on 2 shards: attributes->'ok' counts as 1/0; attributes->'n' = true / (1 = 1) stays 0
+        assert_eq!(
+            post_sql("SELECT count() AS c FROM spans WHERE attributes->'ok' = 1", &["c"]),
+            vec![vec![JsonValue::Int(1)]],
+            "2-shard spans attributes->'ok' = 1"
+        );
+        assert_eq!(
+            post_sql("SELECT count() AS c FROM spans WHERE attributes->'ok' > 0", &["c"]),
+            vec![vec![JsonValue::Int(1)]],
+            "2-shard spans attributes->'ok' > 0"
+        );
+        assert_eq!(
+            post_sql(
+                "SELECT name FROM spans GROUP BY name HAVING max(attributes->'ok') > 0 ORDER BY name",
+                &["name"],
+            ),
+            vec![vec![JsonValue::String("s0".into())]],
+            "2-shard spans HAVING max(attributes->'ok') > 0"
+        );
+        assert_eq!(
+            post_sql(
+                "SELECT name FROM spans GROUP BY name HAVING max(attributes->'ok') BETWEEN 1 AND 1 ORDER BY name",
+                &["name"],
+            ),
+            vec![vec![JsonValue::String("s0".into())]],
+            "2-shard spans HAVING max(attributes->'ok') BETWEEN 1 AND 1"
+        );
+        assert_eq!(
+            post_sql("SELECT count() AS c FROM spans WHERE attributes->'n' = true", &["c"]),
+            vec![vec![JsonValue::Int(0)]],
+            "2-shard spans attributes->'n' = true stays 0"
+        );
+        assert_eq!(
+            post_sql("SELECT count() AS c FROM spans WHERE attributes->'n' = (1 = 1)", &["c"]),
+            vec![vec![JsonValue::Int(0)]],
+            "2-shard spans attributes->'n' = (1 = 1) stays 0"
+        );
+
+        // Regression guard: constant arithmetic inside GROUP BY expression must match HAVING on 2 shards.
+        let bucket_rows = post_sql(
+            "SELECT floor(duration_ms / (10 * 100)) AS b, count() AS c FROM spans GROUP BY floor(duration_ms / (10 * 100)) HAVING count() > 0 ORDER BY b",
+            &["b", "c"],
+        );
+        assert_eq!(
+            bucket_rows.len(),
+            1,
+            "2-shard GROUP BY floor(duration_ms / (10 * 100)) HAVING count() > 0 must return grouped bucket: {bucket_rows:?}"
+        );
+        assert_eq!(bucket_rows[0][1], JsonValue::Int(2));
+
+        coord.stop();
+        for s in servers {
+            s.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
