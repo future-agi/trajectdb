@@ -24704,6 +24704,7 @@ impl TrajectDb {
             }
         }
 
+        let mut unrecorded = UnrecordedTape(None);
         let (tape_path_written, tape_hashes) = if !tape_sources.is_empty() {
             let tdir = tape_dir
                 .map(|p| p.to_path_buf())
@@ -24734,6 +24735,11 @@ impl TrajectDb {
                     self.pause_maintenance("retention_before_tape_write");
                     let (rep, hashes) =
                         write_tape_archive_from_files_with_hashes(&write_path, &tape_sources)?;
+                    if crate::cluster::multi_raft::current_raft_apply_compaction_cutoff()
+                        != Some(now)
+                    {
+                        unrecorded.0 = Some(write_path.clone());
+                    }
                     if is_again_replay {
                         eprintln!(
                             "[trajectdb] APPLY RETENTION replay wrote '{}' ({} bytes): all spans in this file are also in {}; keep it, do not restore it",
@@ -24765,6 +24771,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut unrecorded = unrecorded;
 
         let mut phase3_sid_counts: HashMap<u64, u32> =
             HashMap::with_capacity(db.columnar.segments.len());
@@ -25767,6 +25774,9 @@ impl TrajectDb {
                 rec.updated_ns = now;
                 moved_cold += 1;
             }
+        }
+        if tape_all_clean {
+            unrecorded.0 = None;
         }
         db.install_tape_offloads(staged_tape);
         for (sid, kept_tier) in &rule_protected_sids {
@@ -76502,6 +76512,18 @@ fn filter_analytical_projection_by_mask(proj: &mut AnalyticalProjection, live_ma
     retain_by_mask(&mut proj.cache_read_tokens, live_mask);
     retain_by_mask(&mut proj.cost_usd, live_mask);
     retain_by_mask(&mut proj.step_indices, live_mask);
+}
+
+/// RAII guard for a newly written retention `.ttape` archive whose offloads have not yet been
+/// recorded in `TIER_MANIFEST.json`. Removes the file on drop (ignoring errors) unless disarmed.
+struct UnrecordedTape(Option<PathBuf>);
+
+impl Drop for UnrecordedTape {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn cleanup_stale_retention_artifacts(

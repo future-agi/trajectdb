@@ -9436,3 +9436,241 @@ fn pin_export_snapshot_after_paused_merge_joins_to_one_new_row() {
         let _ = fs::remove_dir_all(dir_target);
     }
 }
+
+
+fn tape_1h_no_expiry_retention_policy() -> crate::storage::tiering::RetentionPolicy {
+    crate::storage::tiering::RetentionPolicy {
+        policy_id: "tape_1h_no_expiry".into(),
+        warm_after_secs: None,
+        cold_after_secs: None,
+        tape_after_secs: Some(3600),
+        expire_after_secs: None,
+        keep_eval_scores_forever: true,
+        created_ns: 0,
+        rules: Vec::new(),
+    }
+}
+
+fn list_tapes_dir_entries(tapes_dir: &Path) -> Vec<String> {
+    if !tapes_dir.exists() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = fs::read_dir(tapes_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn moved_tape_from_query_result(res: &QueryResult) -> i64 {
+    let idx = res
+        .columns
+        .iter()
+        .position(|c| c == "moved_tape")
+        .expect("APPLY RETENTION result must have moved_tape column");
+    res.rows[0][idx]
+        .as_i64()
+        .expect("moved_tape must be integer")
+}
+
+fn setup_two_old_segments_for_unrecorded_tape_test(
+    label: &str,
+) -> (PathBuf, TrajectDb, Span, Span, u64) {
+    let dir = std::env::temp_dir().join(format!(
+        "unrecorded_tape_{label}_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.set_retention_policy(tape_1h_no_expiry_retention_policy())
+        .unwrap();
+
+    let two_hours_ago_ns = now_unix_nanos().saturating_sub(2 * 3600 * 1_000_000_000);
+    let s1 = make_tape_test_span(&format!("{label}_s1"), two_hours_ago_ns);
+    let s2 = make_tape_test_span(&format!("{label}_s2"), two_hours_ago_ns + 1_000);
+    db.ingest_span(s1.clone()).unwrap();
+    db.flush().unwrap();
+    db.ingest_span(s2.clone()).unwrap();
+    db.flush().unwrap();
+
+    let sid2 = {
+        let inner = db.inner.read().unwrap();
+        assert_eq!(inner.columnar.segments.len(), 2, "expected two segments");
+        inner.columnar.segments[1].zonemap.segment_id
+    };
+    (dir, db, s1, s2, sid2)
+}
+
+#[test]
+fn apply_retention_failed_digest_removes_unrecorded_tape_and_succeeds_after_clear() {
+    let (dir, db, s1, s2, sid2) =
+        setup_two_old_segments_for_unrecorded_tape_test("direct");
+    let digest_blocker = dir.join(format!("tape_{sid2}.digest"));
+    fs::create_dir(&digest_blocker).unwrap();
+
+    for attempt in 1..=3 {
+        let res = db.query("APPLY RETENTION");
+        assert!(res.is_err(), "attempt {attempt} must fail at digest blocker");
+        assert!(
+            list_tapes_dir_entries(&dir.join("tapes")).is_empty(),
+            "attempt {attempt} must leave tapes/ empty, found {:?}",
+            list_tapes_dir_entries(&dir.join("tapes"))
+        );
+    }
+
+    fs::remove_dir(&digest_blocker).unwrap();
+    let res = db
+        .query("APPLY RETENTION")
+        .expect("APPLY RETENTION must succeed once digest blocker is removed");
+    assert_eq!(moved_tape_from_query_result(&res), 2);
+
+    let tapes = list_tapes_dir_entries(&dir.join("tapes"));
+    assert_eq!(tapes.len(), 1, "expected exactly one tape, got {tapes:?}");
+    assert_eq!(
+        db.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(),
+        Some(0)
+    );
+    db.restore_from_tape(dir.join("tapes").join(&tapes[0])).unwrap();
+    assert_eq!(
+        db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+        s1.output_text
+    );
+    assert_eq!(
+        db.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text,
+        s2.output_text
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn apply_retention_replicated_migration_and_unstamped_entry_remove_unrecorded_tape() {
+    // 1. Single-server migration path (`query_in_session_replicated_apply`, where
+    //    `is_in_replicated_apply_scope()` is true but no stamped compaction cutoff is set).
+    {
+        let (dir, db, s1, s2, sid2) =
+            setup_two_old_segments_for_unrecorded_tape_test("replicated_apply");
+        let digest_blocker = dir.join(format!("tape_{sid2}.digest"));
+        fs::create_dir(&digest_blocker).unwrap();
+
+        for attempt in 1..=3 {
+            let sess = format!("unrecorded_mig_fail_{attempt}");
+            let res = db.query_in_session_replicated_apply("APPLY RETENTION", None, &sess);
+            assert!(
+                res.is_err(),
+                "migration attempt {attempt} must fail at digest blocker"
+            );
+            assert!(
+                list_tapes_dir_entries(&dir.join("tapes")).is_empty(),
+                "migration attempt {attempt} must leave tapes/ empty, found {:?}",
+                list_tapes_dir_entries(&dir.join("tapes"))
+            );
+        }
+
+        fs::remove_dir(&digest_blocker).unwrap();
+        let res = db
+            .query_in_session_replicated_apply("APPLY RETENTION", None, "unrecorded_mig_ok")
+            .expect("migration APPLY RETENTION must succeed once digest blocker is removed");
+        assert_eq!(moved_tape_from_query_result(&res), 2);
+        let tapes = list_tapes_dir_entries(&dir.join("tapes"));
+        assert_eq!(tapes.len(), 1, "expected exactly one tape, got {tapes:?}");
+        db.restore_from_tape(dir.join("tapes").join(&tapes[0])).unwrap();
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+            s1.output_text
+        );
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text,
+            s2.output_text
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Unstamped Multi-Raft compaction entry (`with_raft_apply_compaction_entry_for_test`
+    //    with `stamped = false`).
+    {
+        let (dir, db, s1, s2, sid2) =
+            setup_two_old_segments_for_unrecorded_tape_test("unstamped_raft");
+        let digest_blocker = dir.join(format!("tape_{sid2}.digest"));
+        fs::create_dir(&digest_blocker).unwrap();
+
+        for attempt in 1..=3 {
+            let floor_ns = now_unix_nanos();
+            let res = crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+                0,
+                40 + attempt as u64,
+                floor_ns,
+                false,
+                || db.query("APPLY RETENTION"),
+            );
+            assert!(
+                res.is_err(),
+                "unstamped raft attempt {attempt} must fail at digest blocker"
+            );
+            assert!(
+                list_tapes_dir_entries(&dir.join("tapes")).is_empty(),
+                "unstamped raft attempt {attempt} must leave tapes/ empty, found {:?}",
+                list_tapes_dir_entries(&dir.join("tapes"))
+            );
+        }
+
+        fs::remove_dir(&digest_blocker).unwrap();
+        let floor_ns = now_unix_nanos();
+        let res = crate::cluster::multi_raft::with_raft_apply_compaction_entry_for_test(
+            0,
+            44,
+            floor_ns,
+            false,
+            || db.query("APPLY RETENTION"),
+        )
+        .expect("unstamped raft APPLY RETENTION must succeed once digest blocker is removed");
+        assert_eq!(moved_tape_from_query_result(&res), 2);
+        let tapes = list_tapes_dir_entries(&dir.join("tapes"));
+        assert_eq!(tapes.len(), 1, "expected exactly one tape, got {tapes:?}");
+        db.restore_from_tape(dir.join("tapes").join(&tapes[0])).unwrap();
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+            s1.output_text
+        );
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text,
+            s2.output_text
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn apply_retention_tier_manifest_save_failure_keeps_recorded_tape() {
+    let (dir, db, _s1, _s2, _sid2) =
+        setup_two_old_segments_for_unrecorded_tape_test("manifest_save_fail");
+    let manifest_tmp_blocker = dir.join("TIER_MANIFEST.json.tmp");
+    fs::create_dir(&manifest_tmp_blocker).unwrap();
+
+    let res = db.query("APPLY RETENTION");
+    assert!(
+        res.is_err(),
+        "APPLY RETENTION must fail when TIER_MANIFEST.json.tmp is a directory"
+    );
+    let tapes = list_tapes_dir_entries(&dir.join("tapes"));
+    assert_eq!(
+        tapes.len(),
+        1,
+        "tape must stay once offloads are installed even if TIER_MANIFEST.json save fails: {tapes:?}"
+    );
+    assert!(
+        tapes[0].starts_with("retention_") && tapes[0].ends_with(".ttape"),
+        "unexpected tape filename: {:?}",
+        tapes[0]
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
