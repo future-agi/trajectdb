@@ -21981,6 +21981,11 @@ impl ComparisonSources {
     }
 }
 
+#[derive(Clone, Default)]
+struct AttrMapEvalState {
+    delete_preds: Vec<VecPred>,
+}
+
 #[derive(Clone)]
 pub(crate) struct EvalContext {
     fulltext_hits: Arc<HashMap<String, HashSet<(TraceId, SpanId)>>>,
@@ -22013,6 +22018,8 @@ pub(crate) struct EvalContext {
     /// evaluating row expressions match the caller's apply level even outside thread-locals.
     /// `None` falls back to `join_exact_int_agg_legacy()` on the current thread.
     join_exact_int_agg_legacy: Option<bool>,
+    /// Compiled attribute-map scan predicates for span DML evaluation at apply level 3+.
+    attr_maps: Option<Arc<AttrMapEvalState>>,
 }
 
 impl Default for EvalContext {
@@ -22042,6 +22049,7 @@ impl Default for EvalContext {
             active_role: None,
             extras: None,
             join_exact_int_agg_legacy: None,
+            attr_maps: None,
         }
     }
 }
@@ -22219,6 +22227,7 @@ impl EvalContext {
             active_role: self.active_role.clone(),
             extras: self.extras.clone(),
             join_exact_int_agg_legacy: self.join_exact_int_agg_legacy,
+            attr_maps: self.attr_maps.clone(),
         };
         if let Some(ref mut extras) = probe.extras {
             extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
@@ -28831,6 +28840,10 @@ fn expr_references_raw_id_cols(expr: &Expr) -> bool {
 
 pub(crate) fn extract_dotted_attr_col(col: &str) -> Option<String> {
     let low = col.to_ascii_lowercase();
+    if low.contains("__trajectdb_raw_") {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
     for pfx in [
         "attributes.",
         "attrs_string.",
@@ -28838,22 +28851,24 @@ pub(crate) fn extract_dotted_attr_col(col: &str) -> Option<String> {
         "attrs_bool.",
     ] {
         if low.starts_with(pfx) {
-            let key = &col[pfx.len()..];
-            if !key.is_empty() && key != "*" && !low.contains("__trajectdb_raw_") {
-                return Some(key.to_string());
-            }
-            return None;
+            best = Some((0, pfx.len()));
+            break;
         }
         let dot_pfx = format!(".{pfx}");
         if let Some(idx) = low.find(&dot_pfx) {
-            let key = &col[idx + dot_pfx.len()..];
-            if !key.is_empty() && key != "*" && !low.contains("__trajectdb_raw_") {
-                return Some(key.to_string());
+            let cand = (idx + 1, idx + dot_pfx.len());
+            if best.is_none_or(|b| cand.0 < b.0) {
+                best = Some(cand);
             }
-            return None;
         }
     }
-    None
+    let (_, key_start) = best?;
+    let key = &col[key_start..];
+    if !key.is_empty() && key != "*" {
+        Some(key.to_string())
+    } else {
+        None
+    }
 }
 
 fn is_heavy_span_col(col: &str) -> bool {
@@ -31110,6 +31125,76 @@ fn is_spans_table_alias(table: &str) -> bool {
         table.to_ascii_lowercase().as_str(),
         "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2"
     )
+}
+
+fn name_starts_with_key_ci(name: &str, key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    if name.eq_ignore_ascii_case(key) {
+        return true;
+    }
+    name.len() > key.len()
+        && name.is_char_boundary(key.len())
+        && name.as_bytes()[key.len()] == b'.'
+        && name[..key.len()].eq_ignore_ascii_case(key)
+}
+
+fn attr_map_key_with(
+    name: &str,
+    mut starts_with_row_key: impl FnMut(&str) -> bool,
+) -> Option<&str> {
+    if !name.contains('.') {
+        return None;
+    }
+    if name.to_ascii_lowercase().contains("__trajectdb_raw_") || starts_with_row_key(name) {
+        return None;
+    }
+    let mut seg_start = 0usize;
+    for (dot_idx, ch) in name.char_indices() {
+        if ch != '.' {
+            continue;
+        }
+        let seg = &name[seg_start..dot_idx];
+        let is_virtual_map = seg.eq_ignore_ascii_case("attrs_string")
+            || seg.eq_ignore_ascii_case("attrs_number")
+            || seg.eq_ignore_ascii_case("attrs_bool");
+        let is_qualified_attributes = seg_start > 0 && seg.eq_ignore_ascii_case("attributes");
+        if is_virtual_map || is_qualified_attributes {
+            let prefix = if seg_start == 0 {
+                ""
+            } else {
+                &name[..seg_start - 1]
+            };
+            let prefix_ok = if is_virtual_map && prefix.is_empty() {
+                true
+            } else if prefix.is_empty() {
+                false
+            } else if !prefix.contains('.') {
+                true
+            } else {
+                prefix.split('.').all(|p| !p.is_empty())
+                    && prefix.rsplit('.').next().is_some_and(is_spans_table_alias)
+            };
+            if prefix_ok {
+                let key = &name[dot_idx + 1..];
+                if !key.is_empty() && key != "*" {
+                    return Some(key);
+                }
+            }
+            return None;
+        }
+        seg_start = dot_idx + 1;
+    }
+    None
+}
+
+/// Extract the attribute key for a virtual attribute map (`attrs_string.<key>`,
+/// `attrs_number.<key>`, `attrs_bool.<key>`) or table-qualified `<table>.attributes.<key>`.
+/// Text before the map name must be a single part or end in a spans table name (such as
+/// `default.spans.`), and `name` must never start with an existing key of `row`.
+fn attr_map_key<'a>(name: &'a str, row: &RowMap) -> Option<&'a str> {
+    attr_map_key_with(name, |n| row.keys().any(|k| name_starts_with_key_ci(n, k)))
 }
 
 fn spans_known_columns_from_row() -> &'static HashSet<String> {
@@ -82862,6 +82947,7 @@ fn try_custom_table_bm25_topk(
         active_role: ctx.active_role.clone(),
         extras: Some(Box::new(local_extras)),
         join_exact_int_agg_legacy: ctx.join_exact_int_agg_legacy,
+        attr_maps: ctx.attr_maps.clone(),
     };
 
     let default_cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -103047,12 +103133,212 @@ pub(crate) fn span_eval_context_for_dialect(clickhouse_dialect: bool) -> EvalCon
     }
 }
 
+fn span_default_row() -> &'static RowMap {
+    static ROW: std::sync::OnceLock<RowMap> = std::sync::OnceLock::new();
+    ROW.get_or_init(|| span_to_row(&Span::default()))
+}
+
+fn span_attr_map_key<'a>(name: &'a str, exts: &[BuiltinColumnExtension]) -> Option<&'a str> {
+    if exts.is_empty() {
+        attr_map_key(name, span_default_row())
+    } else {
+        attr_map_key_with(name, |n| {
+            span_default_row()
+                .keys()
+                .any(|k| name_starts_with_key_ci(n, k))
+                || exts.iter().any(|e| name_starts_with_key_ci(n, &e.name))
+        })
+    }
+}
+
+fn is_bare_attributes_dotted(col: &str) -> bool {
+    let Some(prefix) = col.get(.."attributes.".len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("attributes.") {
+        return false;
+    }
+    let key = &col["attributes.".len()..];
+    !key.is_empty() && key != "*" && !col.to_ascii_lowercase().contains("__trajectdb_raw_")
+}
+
+fn expr_any_col(
+    expr: &Expr,
+    check_col: &mut impl FnMut(&str) -> bool,
+    check_json_col: &mut impl FnMut(&str) -> bool,
+) -> bool {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+        Expr::Column(c) => check_col(c),
+        Expr::JsonExtract { column, .. } => check_json_col(column),
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_any_col(a, check_col, check_json_col)),
+        Expr::Lambda { body, .. }
+        | Expr::CountDistinct(body)
+        | Expr::UnaryNeg(body)
+        | Expr::Cast { expr: body, .. }
+        | Expr::InSubquery { expr: body, .. }
+        | Expr::NotInSubquery { expr: body, .. }
+        | Expr::Not(body)
+        | Expr::InList { expr: body, .. }
+        | Expr::NotInList { expr: body, .. }
+        | Expr::IsNull { expr: body, .. } => expr_any_col(body, check_col, check_json_col),
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter().any(|a| expr_any_col(a, check_col, check_json_col))
+                || partition_by.iter().any(|c| check_col(c))
+                || partition_by_exprs
+                    .iter()
+                    .any(|e| expr_any_col(e, check_col, check_json_col))
+                || order_by.iter().any(|ob| {
+                    check_col(&ob.column)
+                        || ob
+                            .expr
+                            .as_ref()
+                            .is_some_and(|e| expr_any_col(e, check_col, check_json_col))
+                })
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_any_col(left, check_col, check_json_col)
+                || expr_any_col(right, check_col, check_json_col)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_any_col(expr, check_col, check_json_col)
+                || expr_any_col(low, check_col, check_json_col)
+                || expr_any_col(high, check_col, check_json_col)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_any_col(e, check_col, check_json_col))
+                || branches.iter().any(|(c, v)| {
+                    expr_any_col(c, check_col, check_json_col)
+                        || expr_any_col(v, check_col, check_json_col)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_any_col(e, check_col, check_json_col))
+        }
+    }
+}
+
+/// Prepare a fresh evaluation context for span `DELETE` and `ALTER TABLE ... DELETE WHERE`.
+/// When apply level 3 dotted attribute rules are active and an attribute map name occurs in
+/// `where_clause`, compiles each eligible `AND` conjunct onto a copy of `ctx` using the scan
+/// predicate compiler so non-matching spans are retained before falling back to row evaluation.
+pub(crate) fn prepare_span_delete<'a>(
+    db: &TrajectDb,
+    where_clause: Option<&Expr>,
+    ctx: &'a EvalContext,
+) -> std::borrow::Cow<'a, EvalContext> {
+    let clear_or_borrow = || {
+        if ctx.attr_maps.is_some() {
+            let mut cleared = ctx.clone();
+            cleared.attr_maps = None;
+            std::borrow::Cow::Owned(cleared)
+        } else {
+            std::borrow::Cow::Borrowed(ctx)
+        }
+    };
+    let Some(wc) = where_clause else {
+        return clear_or_borrow();
+    };
+    if crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
+        return clear_or_borrow();
+    }
+    let span_exts = db.builtin_table_extensions("spans");
+    let has_attr_map_name = expr_any_col(
+        wc,
+        &mut |c| span_attr_map_key(c, &span_exts).is_some(),
+        &mut |_| false,
+    );
+    if !has_attr_map_name {
+        return clear_or_borrow();
+    }
+
+    let unsafe_cols = prefilter_unsafe_span_ext_cols(&span_exts);
+    let query_now_ns = crate::model::ids::now_unix_nanos() as i64;
+    let mut needed_attrs = Vec::new();
+    let mut delete_preds = Vec::new();
+
+    for mut conjunct in split_and_conjuncts_vec(wc) {
+        if conjunct_reads_prefilter_unsafe_ext(&conjunct, &unsafe_cols) {
+            continue;
+        }
+        let has_disallowed_dotted = expr_any_col(
+            &conjunct,
+            &mut |c| {
+                c.contains('.')
+                    && span_attr_map_key(c, &span_exts).is_none()
+                    && !is_bare_attributes_dotted(c)
+            },
+            &mut |col| {
+                if col.contains('.') {
+                    span_attr_map_key(&format!("{col}.x"), &span_exts).is_none()
+                } else {
+                    is_attr_map_col(col)
+                        && !col.eq_ignore_ascii_case("attributes")
+                        && span_exts.iter().any(|e| e.name.eq_ignore_ascii_case(col))
+                }
+            },
+        );
+        if has_disallowed_dotted {
+            continue;
+        }
+        let mut changed = false;
+        substitute_precomputed_subqueries_in_expr(&mut conjunct, ctx, &mut changed);
+        let mut folded = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
+            fold_query_clock_consts(conjunct, query_now_ns),
+        ));
+        if coerce_numeric_predicates(&mut folded, &|col| {
+            numeric_builtin_column(&TableRef::Spans, col)
+        })
+        .is_err()
+        {
+            continue;
+        }
+        if let Some(pred) = compile_vec_pred(&folded, &mut needed_attrs, Some(ctx)) {
+            delete_preds.push(pred);
+        }
+    }
+
+    let mut prepared = ctx.clone();
+    prepared.attr_maps = Some(Arc::new(AttrMapEvalState { delete_preds }));
+    std::borrow::Cow::Owned(prepared)
+}
+
 /// Fallible span `WHERE` evaluator propagating runtime evaluation errors.
 pub(crate) fn eval_where_on_span_with_ctx_checked(
     expr: &Expr,
     sp: &Span,
     ctx: &EvalContext,
 ) -> Result<bool> {
+    if let Some(attr_maps) = ctx.attr_maps.as_deref() {
+        for pred in &attr_maps.delete_preds {
+            if !eval_vec_pred_span_attr_map(pred, sp) {
+                return Ok(false);
+            }
+        }
+    }
     let row = span_to_row(sp);
     let hit = eval_bool(expr, &row, ctx);
     if let Some(err) = ctx.take_eval_error() {
@@ -106980,7 +107266,66 @@ fn eval_vec_pred_bitmask(
     }
 }
 
+/// Resolve an attribute path from a span's attribute map matching flushed shredded columns:
+/// exact key first, then longest prefix holding an object (recursing into the remainder), using
+/// `json_path` only for array paths. Preserves leading `$` and never parses JSON strings.
+fn span_attr_value<'a>(
+    attributes: &'a BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    if let Some(v) = attributes.get(key) {
+        return Some(v);
+    }
+    let array_path = crate::codec::json::path_may_index_array(key);
+    for (idx, ch) in key.rmatch_indices(['.', '[']) {
+        let head = &key[..idx];
+        if head.is_empty() {
+            continue;
+        }
+        match attributes.get(head) {
+            Some(JsonValue::Object(map)) if ch == "." => {
+                let rest = &key[idx + 1..];
+                if !rest.is_empty()
+                    && let Some(v) = span_attr_value(map, rest)
+                {
+                    return Some(v);
+                }
+            }
+            Some(arr @ JsonValue::Array(_)) if array_path => {
+                if let Some(v) = arr.json_path(&key[idx..]) {
+                    return Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
+    eval_vec_pred_span_with_attr(pred, sp, &|key| {
+        sp.attributes
+            .get(key)
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|| {
+                JsonValue::Object(sp.attributes.clone())
+                    .json_path(key)
+                    .cloned()
+                    .map(std::borrow::Cow::Owned)
+            })
+    })
+}
+
+fn eval_vec_pred_span_attr_map(pred: &VecPred, sp: &Span) -> bool {
+    eval_vec_pred_span_with_attr(pred, sp, &|key| {
+        span_attr_value(&sp.attributes, key).map(std::borrow::Cow::Borrowed)
+    })
+}
+
+fn eval_vec_pred_span_with_attr<'a, F>(pred: &VecPred, sp: &'a Span, resolve_attr: &F) -> bool
+where
+    F: Fn(&str) -> Option<std::borrow::Cow<'a, JsonValue>>,
+{
     use crate::query::simd::SimdCmpOp;
     let span_str = |col: &str| -> &str {
         match col {
@@ -107005,18 +107350,17 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
             _ => "",
         }
     };
-    let resolve_attr = |key: &str| -> Option<JsonValue> {
-        sp.attributes.get(key).cloned().or_else(|| {
-            JsonValue::Object(sp.attributes.clone())
-                .json_path(key)
-                .cloned()
-        })
-    };
     match pred {
         VecPred::AlwaysTrue => true,
-        VecPred::And(l, r) => eval_vec_pred_span(l, sp) && eval_vec_pred_span(r, sp),
-        VecPred::Or(l, r) => eval_vec_pred_span(l, sp) || eval_vec_pred_span(r, sp),
-        VecPred::Not(inner) => !eval_vec_pred_span(inner, sp),
+        VecPred::And(l, r) => {
+            eval_vec_pred_span_with_attr(l, sp, resolve_attr)
+                && eval_vec_pred_span_with_attr(r, sp, resolve_attr)
+        }
+        VecPred::Or(l, r) => {
+            eval_vec_pred_span_with_attr(l, sp, resolve_attr)
+                || eval_vec_pred_span_with_attr(r, sp, resolve_attr)
+        }
+        VecPred::Not(inner) => !eval_vec_pred_span_with_attr(inner, sp, resolve_attr),
         VecPred::CoreTraceIdEq { tid, eq } => (sp.trace_id == *tid) == *eq,
         VecPred::CoreTraceIdIn { set, negated } => set.contains(&sp.trace_id) ^ *negated,
         VecPred::CoreSpanIdCmp { sid, op } => match op {
@@ -107096,15 +107440,18 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
             }
         }
         VecPred::AttrIsNull { key, is_not_null } => {
-            let present = matches!(resolve_attr(key), Some(v) if !matches!(v, JsonValue::Null));
+            let present = matches!(
+                resolve_attr(key).as_deref(),
+                Some(v) if !matches!(v, JsonValue::Null)
+            );
             if *is_not_null {
                 present
             } else {
                 !present
             }
         }
-        VecPred::AttrBoolCmp { key, eq, val } => match resolve_attr(key) {
-            Some(JsonValue::Bool(b)) => (b == *val) == *eq,
+        VecPred::AttrBoolCmp { key, eq, val } => match resolve_attr(key).as_deref() {
+            Some(JsonValue::Bool(b)) => (*b == *val) == *eq,
             Some(JsonValue::String(s)) => {
                 let target = if *val { "true" } else { "false" };
                 s.eq_ignore_ascii_case(target) == *eq
@@ -107112,32 +107459,36 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
             Some(JsonValue::Null) | None => false,
             Some(_) => !*eq,
         },
-        VecPred::AttrStrCmp { key, eq, val, numeric } => match (resolve_attr(key), numeric) {
-            (Some(JsonValue::String(s)), _) => (s == *val) == *eq,
-            (
-                Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))),
-                AttrTextBound::Json { number, ts_ns },
-            ) => attr_num_matches_text_bound(&v, number.as_ref(), *ts_ns) == *eq,
-            (Some(v), _) if !matches!(v, JsonValue::Null) => (format_cell(&v) == *val) == *eq,
-            _ => false,
-        },
-        VecPred::AttrStrIn { key, set, numbers, ts_ns, negated } => match resolve_attr(key) {
-            Some(JsonValue::String(s)) => set.contains(&s) ^ *negated,
-            Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))) => {
-                attr_num_in_set(&v, numbers, ts_ns) ^ *negated
+        VecPred::AttrStrCmp { key, eq, val, numeric } => {
+            match (resolve_attr(key).as_deref(), numeric) {
+                (Some(JsonValue::String(s)), _) => (s == val) == *eq,
+                (
+                    Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))),
+                    AttrTextBound::Json { number, ts_ns },
+                ) => attr_num_matches_text_bound(v, number.as_ref(), *ts_ns) == *eq,
+                (Some(v), _) if !matches!(v, JsonValue::Null) => (format_cell(v) == *val) == *eq,
+                _ => false,
             }
-            Some(v) if !matches!(v, JsonValue::Null) => set.contains(&format_cell(&v)) ^ *negated,
-            _ => false,
-        },
+        }
+        VecPred::AttrStrIn { key, set, numbers, ts_ns, negated } => {
+            match resolve_attr(key).as_deref() {
+                Some(JsonValue::String(s)) => set.contains(s) ^ *negated,
+                Some(v @ (JsonValue::Int(_) | JsonValue::Float(_))) => {
+                    attr_num_in_set(v, numbers, ts_ns) ^ *negated
+                }
+                Some(v) if !matches!(v, JsonValue::Null) => set.contains(&format_cell(v)) ^ *negated,
+                _ => false,
+            }
+        }
         VecPred::AttrStrLike {
             key,
             pattern,
             case_sensitive,
             negated,
             escape,
-        } => match resolve_attr(key) {
+        } => match resolve_attr(key).as_deref() {
             Some(v) if !matches!(v, JsonValue::Null) => {
-                let s = format_cell(&v);
+                let s = format_cell(v);
                 let h = if *case_sensitive {
                     sql_like_cs_with_escape(&s, pattern, *escape)
                 } else {
@@ -107151,12 +107502,12 @@ fn eval_vec_pred_span(pred: &VecPred, sp: &Span) -> bool {
             key,
             regex,
             negated,
-        } => match resolve_attr(key) {
-            Some(v) if !matches!(v, JsonValue::Null) => regex.is_match(&format_cell(&v)) ^ *negated,
+        } => match resolve_attr(key).as_deref() {
+            Some(v) if !matches!(v, JsonValue::Null) => regex.is_match(&format_cell(v)) ^ *negated,
             _ => false,
         },
-        VecPred::AttrNumCmp { key, op, val } => match resolve_attr(key) {
-            Some(value) => attr_probe_matches(&value, *op, *val),
+        VecPred::AttrNumCmp { key, op, val } => match resolve_attr(key).as_deref() {
+            Some(value) => attr_probe_matches(value, *op, *val),
             None => false,
         },
     }
@@ -143289,6 +143640,249 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn attr_map_rows_follow_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let make_t = || {
+            let mut s1 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s1".into(),
+                start_ns: 1_790_000_000_000_000_000,
+                end_ns: 1_790_000_000_001_000_000,
+                ..Default::default()
+            };
+            s1.attributes.insert("region".into(), JsonValue::String("eu".into()));
+            s1.attributes.insert("ok".into(), JsonValue::Bool(true));
+            s1.attributes.insert("score".into(), JsonValue::Int(1));
+
+            let mut s2 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s2".into(),
+                start_ns: 1_790_000_001_000_000_000,
+                end_ns: 1_790_000_001_001_000_000,
+                ..Default::default()
+            };
+            s2.attributes.insert("region".into(), JsonValue::String("eu".into()));
+            s2.attributes.insert("ok".into(), JsonValue::String("true".into()));
+            s2.attributes.insert("score".into(), JsonValue::Int(3));
+
+            let mut s3 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s3".into(),
+                start_ns: 1_790_000_002_000_000_000,
+                end_ns: 1_790_000_002_001_000_000,
+                ..Default::default()
+            };
+            s3.attributes.insert("ok".into(), JsonValue::Int(1));
+            s3.attributes.insert("score".into(), JsonValue::Int(2));
+
+            vec![s1, s2, s3]
+        };
+
+        let run_case = |label: &str, flushed: bool, sql: &str, expected: i64, exec: &dyn Fn(&TrajectDb, &str) -> i64| {
+            let dir = test_temp_dir("attr_map_del_lvl");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.ingest_spans(make_t()).unwrap();
+            if flushed {
+                db.flush().unwrap();
+            }
+            let deleted = exec(&db, sql);
+            assert_eq!(
+                deleted, expected,
+                "{label} (flushed={flushed}, sql={sql}): deleted count mismatch"
+            );
+            let remaining = db
+                .query("SELECT count() FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                remaining,
+                3 - expected,
+                "{label} (flushed={flushed}, sql={sql}): remaining count mismatch"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        for flushed in [false, true] {
+            for sql in [
+                "DELETE FROM spans WHERE attrs_string.region IS NULL",
+                "ALTER TABLE spans DELETE WHERE attrs_string.region IS NULL",
+            ] {
+                run_case("direct", flushed, sql, 1, &|db, q| {
+                    db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                });
+                run_case("unstamped_raft", flushed, sql, 3, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 930, || {
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("level_1", flushed, sql, 3, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 931, || {
+                        let _lvl = ApplyLevelScope::enter(1);
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("level_2", flushed, sql, 3, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 932, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("level_3", flushed, sql, 1, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 933, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("standalone_migration", flushed, sql, 1, &|db, q| {
+                    let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                    db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                });
+            }
+        }
+        // Verify apply-level forwarding when DELETE executes on a scoped pool worker thread.
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+        for (level, expected) in [(LEVEL_DOTTED_ATTR_ROW_PATH - 1, 3i64), (LEVEL_DOTTED_ATTR_ROW_PATH, 1i64)] {
+            let helper_ran = std::sync::atomic::AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 940 + u64::from(level), || {
+                let _lvl = ApplyLevelScope::enter(level);
+                let barrier = std::sync::Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    if std::thread::current().id() != caller_tid {
+                        helper_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let dir = test_temp_dir("attr_map_del_worker");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.ingest_spans(make_t()).unwrap();
+                    db.flush().unwrap();
+                    let deleted = db
+                        .query("DELETE FROM spans WHERE attrs_string.region IS NULL")
+                        .unwrap()
+                        .rows[0][1]
+                        .as_i64()
+                        .unwrap();
+                    assert_eq!(deleted, expected, "worker level={level} deleted count mismatch");
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                });
+            });
+            assert!(
+                helper_ran.load(std::sync::atomic::Ordering::SeqCst),
+                "worker level={level}: expected a distinct pool worker thread to execute DELETE"
+            );
+        }
+
+    }
+    #[test]
+    fn attr_map_key_and_span_attr_value_rules() {
+        let base_row = span_to_row(&Span::default());
+        assert_eq!(attr_map_key("attrs_string.region", &base_row), Some("region"));
+        assert_eq!(attr_map_key("attrs_number.score", &base_row), Some("score"));
+        assert_eq!(attr_map_key("attrs_bool.ok", &base_row), Some("ok"));
+        assert_eq!(attr_map_key("spans.attributes.region", &base_row), Some("region"));
+        assert_eq!(
+            attr_map_key("observations.attributes.region", &base_row),
+            Some("region")
+        );
+        assert_eq!(
+            attr_map_key("default.spans.attrs_string.region", &base_row),
+            Some("region")
+        );
+        assert_eq!(
+            attr_map_key("default.spans.attributes.region", &base_row),
+            Some("region")
+        );
+        assert_eq!(attr_map_key("s.attrs_string.region", &base_row), Some("region"));
+        assert_eq!(
+            attr_map_key("attrs_string.attributes.city", &base_row),
+            Some("attributes.city")
+        );
+        // Bare `attributes.<key>` and row-column-prefixed paths are not virtual attr-map keys.
+        assert_eq!(attr_map_key("attributes.region", &base_row), None);
+        assert_eq!(attr_map_key("tool_args.attributes.city", &base_row), None);
+        assert_eq!(attr_map_key("TOOL_ARGS.attributes.city", &base_row), None);
+        assert_eq!(attr_map_key("a.b.attrs_string.region", &base_row), None);
+        assert_eq!(attr_map_key("attrs_string.", &base_row), None);
+        assert_eq!(attr_map_key("attrs_string.*", &base_row), None);
+
+        // When a row has a column named `attrs_number`, `attrs_number.<key>` stays a row path.
+        let mut custom_row = base_row.clone();
+        custom_row.insert("attrs_number".into(), JsonValue::Object(BTreeMap::new()));
+        assert_eq!(attr_map_key("attrs_number.score", &custom_row), None);
+
+        // `span_attr_value` exact key, longest object head, explicit null override, `$` preservation,
+        // text non-parsing, and array paths.
+        let mut attrs = BTreeMap::new();
+        attrs.insert("region".into(), JsonValue::String("eu".into()));
+        attrs.insert("$ai_model".into(), JsonValue::String("gpt-4o".into()));
+        attrs.insert(
+            "customer".into(),
+            JsonValue::String(r#"{"tier":"gold"}"#.into()),
+        );
+        let mut llm_usage = BTreeMap::new();
+        llm_usage.insert("total".into(), JsonValue::Int(5));
+        attrs.insert("llm.usage".into(), JsonValue::Object(llm_usage));
+        attrs.insert(
+            "items".into(),
+            JsonValue::Array(vec![JsonValue::String("x".into())]),
+        );
+        attrs.insert(
+            "$items".into(),
+            JsonValue::Array(vec![JsonValue::String("y".into())]),
+        );
+        let mut ab_obj = BTreeMap::new();
+        ab_obj.insert("c".into(), JsonValue::Int(2));
+        let mut a_inner = BTreeMap::new();
+        let mut b_obj = BTreeMap::new();
+        b_obj.insert("c".into(), JsonValue::Int(1));
+        a_inner.insert("b".into(), JsonValue::Object(b_obj));
+        attrs.insert("a".into(), JsonValue::Object(a_inner));
+        attrs.insert("a.b".into(), JsonValue::Object(ab_obj));
+
+        assert_eq!(
+            span_attr_value(&attrs, "region"),
+            Some(&JsonValue::String("eu".into()))
+        );
+        assert_eq!(
+            span_attr_value(&attrs, "$ai_model"),
+            Some(&JsonValue::String("gpt-4o".into()))
+        );
+        assert_eq!(span_attr_value(&attrs, "$region"), None);
+        assert_eq!(span_attr_value(&attrs, "customer.tier"), None);
+        assert_eq!(
+            span_attr_value(&attrs, "llm.usage.total"),
+            Some(&JsonValue::Int(5))
+        );
+        assert_eq!(
+            span_attr_value(&attrs, "items.0"),
+            Some(&JsonValue::String("x".into()))
+        );
+        assert_eq!(
+            span_attr_value(&attrs, "items[0]"),
+            Some(&JsonValue::String("x".into()))
+        );
+        assert_eq!(
+            span_attr_value(&attrs, "$items.0"),
+            Some(&JsonValue::String("y".into()))
+        );
+        assert_eq!(span_attr_value(&attrs, "$missing.0"), None);
+        assert_eq!(span_attr_value(&attrs, "a.b.c"), Some(&JsonValue::Int(2)));
+    }
+
 
     #[test]
     fn eval_agg_expr_in_subquery_and_expr_list_respect_apply_level() {

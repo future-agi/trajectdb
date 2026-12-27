@@ -25189,6 +25189,8 @@ impl TrajectDb {
         {
             crate::query::executor::check_dml_where_search_predicate(wc)?;
         }
+        let eval_ctx = crate::query::executor::prepare_span_delete(self, where_clause, eval_ctx);
+        let eval_ctx = eval_ctx.as_ref();
         self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock

@@ -1086,3 +1086,568 @@ fn dotted_attr_tenant_keys_preserve_segment_pruning() {
         }
     });
 }
+
+fn make_attr_span(name: &str, start_ns: u64, attrs: Vec<(&str, JsonValue)>) -> Span {
+    let mut attributes = BTreeMap::new();
+    for (k, v) in attrs {
+        attributes.insert(k.to_string(), v);
+    }
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: name.to_string(),
+        start_ns,
+        end_ns: start_ns + 1_000_000,
+        input_tokens: 100,
+        attributes,
+        ..Default::default()
+    }
+}
+
+fn dataset_t() -> Vec<Span> {
+    vec![
+        make_attr_span(
+            "s1",
+            1_790_000_000_000_000_000,
+            vec![
+                ("region", string("eu")),
+                ("ok", Bool(true)),
+                ("score", Int(1)),
+            ],
+        ),
+        make_attr_span(
+            "s2",
+            1_790_000_001_000_000_000,
+            vec![
+                ("region", string("eu")),
+                ("ok", string("true")),
+                ("score", Int(3)),
+            ],
+        ),
+        make_attr_span(
+            "s3",
+            1_790_000_002_000_000_000,
+            vec![("ok", Int(1)), ("score", Int(2))],
+        ),
+    ]
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SpanStorageMode {
+    Unflushed,
+    Flushed,
+    DupUnflushed,
+    DupFlushed,
+}
+
+const SPAN_STORAGE_MODES: [SpanStorageMode; 4] = [
+    SpanStorageMode::Unflushed,
+    SpanStorageMode::Flushed,
+    SpanStorageMode::DupUnflushed,
+    SpanStorageMode::DupFlushed,
+];
+
+fn ingest_mode(db: &TrajectDb, spans: &[Span], dup_idx: usize, mode: SpanStorageMode) {
+    db.ingest_spans(spans.to_vec()).unwrap();
+    match mode {
+        SpanStorageMode::Unflushed => {}
+        SpanStorageMode::Flushed => db.flush().unwrap(),
+        SpanStorageMode::DupUnflushed => {
+            db.ingest_spans(vec![spans[dup_idx].clone()]).unwrap();
+        }
+        SpanStorageMode::DupFlushed => {
+            db.flush().unwrap();
+            db.ingest_spans(vec![spans[dup_idx].clone()]).unwrap();
+            db.flush().unwrap();
+        }
+    }
+}
+
+fn assert_delete_and_alter(
+    label: &str,
+    build_spans: impl Fn() -> Vec<Span>,
+    setup: impl Fn(&TrajectDb),
+    where_sql: &str,
+    expected: i64,
+    dup_idx: usize,
+) {
+    for mode in SPAN_STORAGE_MODES {
+        for is_alter in [false, true] {
+            with_uncached_db(|db| {
+                let spans = build_spans();
+                ingest_mode(db, &spans, dup_idx, mode);
+                setup(db);
+                let sql = if is_alter {
+                    format!("ALTER TABLE spans DELETE WHERE {where_sql}")
+                } else {
+                    format!("DELETE FROM spans WHERE {where_sql}")
+                };
+                let res = db.query(&sql).unwrap_or_else(|e| {
+                    panic!("{label} ({sql}, mode={mode:?}): unexpected error: {e}")
+                });
+                let affected = res.rows[0][1]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("{label} ({sql}): missing affected count"));
+                assert_eq!(
+                    affected, expected,
+                    "{label}: {sql} mode={mode:?} affected mismatch"
+                );
+                let remaining = rows(db, "SELECT count() FROM spans")[0][0].as_i64().unwrap();
+                assert_eq!(
+                    remaining,
+                    spans.len() as i64 - expected,
+                    "{label}: {sql} mode={mode:?} remaining count mismatch"
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn attr_map_delete_equals_count() {
+    let noop = |_: &TrajectDb| {};
+
+    // 1. IS NULL lines on dataset T (expected 1; s3 removed, s1 & s2 kept).
+    for where_sql in [
+        "attrs_string.region IS NULL",
+        "spans.attributes.region IS NULL",
+        "default.spans.attrs_string.region IS NULL",
+    ] {
+        // Test with both a kept span (s1) and the deleted span (s3) duplicated.
+        assert_delete_and_alter("T IS NULL (dup s1)", dataset_t, noop, where_sql, 1, 0);
+        assert_delete_and_alter("T IS NULL (dup s3)", dataset_t, noop, where_sql, 1, 2);
+    }
+
+    // 2. Lines of test 1 whose expected number is 0.
+    assert_delete_and_alter("T NOT ok", dataset_t, noop, "NOT attrs_bool.ok", 0, 0);
+
+    let ok_cap_true = || {
+        vec![make_attr_span(
+            "ok_cap_true",
+            1_790_000_010_000_000_000,
+            vec![("ok", string("True"))],
+        )]
+    };
+    for where_sql in [
+        "attrs_string.ok != 'True'",
+        "attrs_string.ok = 'true'",
+        "attrs_string.ok NOT LIKE 'True'",
+        "attrs_bool.ok NOT IN (true)",
+        "attrs_string.ok NOT IN ('True', 'False')",
+        "attrs_string.ok NOT IN (SELECT 'True')",
+    ] {
+        assert_delete_and_alter("ok='True'", ok_cap_true, noop, where_sql, 0, 0);
+    }
+
+    let ok_lower_true = || {
+        vec![make_attr_span(
+            "ok_lower_true",
+            1_790_000_020_000_000_000,
+            vec![("ok", string("true"))],
+        )]
+    };
+    for where_sql in [
+        "attrs_number.ok > 0",
+        "attrs_number.ok >= 1",
+        "attrs_number.ok < 2",
+        "attrs_number.ok = 1.0",
+        "attrs_number.ok BETWEEN 0 AND 1",
+    ] {
+        assert_delete_and_alter("ok='true'", ok_lower_true, noop, where_sql, 0, 0);
+    }
+
+    let ok_str_one = || {
+        vec![make_attr_span(
+            "ok_str_one",
+            1_790_000_030_000_000_000,
+            vec![("ok", string("1"))],
+        )]
+    };
+    for where_sql in ["attrs_bool.ok = 1", "attrs_bool.ok IN (0, 1)"] {
+        assert_delete_and_alter("ok='1'", ok_str_one, noop, where_sql, 0, 0);
+    }
+
+    let ok_bool_true = || {
+        vec![make_attr_span(
+            "ok_bool_true",
+            1_790_000_040_000_000_000,
+            vec![("ok", Bool(true))],
+        )]
+    };
+    assert_delete_and_alter(
+        "ok=true NOT IN (SELECT 'true')",
+        ok_bool_true,
+        noop,
+        "attrs_bool.ok NOT IN (SELECT 'true')",
+        0,
+        0,
+    );
+
+    let created_at_span = || {
+        vec![make_attr_span(
+            "created",
+            1_790_000_050_000_000_000,
+            vec![("created_at", string("2026-01-01T00:00:00Z"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "created_at string format",
+        created_at_span,
+        noop,
+        "attrs_string.created_at = '2026-01-01 00:00:00'",
+        0,
+        0,
+    );
+
+    let timestamp_span = || {
+        vec![make_attr_span(
+            "ts",
+            1_790_000_060_000_000_000,
+            vec![("timestamp", string("1700000000000"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "timestamp ms vs s",
+        timestamp_span,
+        noop,
+        "attrs_number.timestamp = 1700000000",
+        0,
+        0,
+    );
+
+    let trace_attr_span = || {
+        vec![make_attr_span(
+            "tid",
+            1_790_000_070_000_000_000,
+            vec![("trace_id", string("0123456789abcdef0123456789abcdef"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "attr trace_id dashed vs hex",
+        trace_attr_span,
+        noop,
+        "attrs_string.trace_id = '01234567-89ab-cdef-0123-456789abcdef'",
+        0,
+        0,
+    );
+
+    let customer_text_span = || {
+        vec![make_attr_span(
+            "cust_str",
+            1_790_000_080_000_000_000,
+            vec![("customer", string(r#"{"tier":"gold"}"#))],
+        )]
+    };
+    assert_delete_and_alter(
+        "customer text not parsed",
+        customer_text_span,
+        noop,
+        "attrs_string.customer.tier = 'gold'",
+        0,
+        0,
+    );
+    assert_delete_and_alter(
+        "customer text IS NULL",
+        customer_text_span,
+        noop,
+        "attrs_string.customer.tier IS NULL",
+        1,
+        0,
+    );
+
+    let customer_obj_span = || {
+        let mut inner = BTreeMap::new();
+        inner.insert("tier".to_string(), string("gold"));
+        vec![make_attr_span(
+            "cust_obj",
+            1_790_000_085_000_000_000,
+            vec![("customer", JsonValue::Object(inner))],
+        )]
+    };
+    assert_delete_and_alter(
+        "customer object IS NULL",
+        customer_obj_span,
+        noop,
+        "attrs_string.customer.tier IS NULL",
+        0,
+        0,
+    );
+
+    let size_obj_span = || {
+        let mut inner = BTreeMap::new();
+        inner.insert("w".to_string(), Int(1));
+        vec![make_attr_span(
+            "size_obj",
+            1_790_000_090_000_000_000,
+            vec![("size", JsonValue::Object(inner))],
+        )]
+    };
+    for where_sql in ["attrs_number.size != 5", "attrs_number.size NOT IN (5)"] {
+        assert_delete_and_alter("size object", size_obj_span, noop, where_sql, 0, 0);
+    }
+
+    let dollar_key_span = || {
+        vec![make_attr_span(
+            "dollar_key",
+            1_790_000_100_000_000_000,
+            vec![("$ai_model", string("gpt-4o"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "$ai_model IS NULL",
+        dollar_key_span,
+        noop,
+        r#"attrs_string."$ai_model" IS NULL"#,
+        0,
+        0,
+    );
+
+    let region_eu_span = || {
+        vec![make_attr_span(
+            "region_eu",
+            1_790_000_110_000_000_000,
+            vec![("region", string("eu"))],
+        )]
+    };
+    assert_delete_and_alter(
+        "$region does not strip $",
+        region_eu_span,
+        noop,
+        r#"attrs_string."$region" = 'eu'"#,
+        0,
+        0,
+    );
+
+    let mixed_regions = || {
+        vec![
+            make_attr_span(
+                "r_str",
+                1_790_000_120_000_000_000,
+                vec![("region", string("eu"))],
+            ),
+            make_attr_span(
+                "r_num",
+                1_790_000_121_000_000_000,
+                vec![("region", Int(5))],
+            ),
+        ]
+    };
+    assert_delete_and_alter(
+        "region > 'm'",
+        mixed_regions,
+        noop,
+        "attrs_string.region > 'm'",
+        0,
+        0,
+    );
+
+    // Array path and dotted object key (including beside a 5,000-attribute span).
+    let array_items_span = || {
+        vec![make_attr_span(
+            "items",
+            1_790_000_125_000_000_000,
+            vec![("items", JsonValue::Array(vec![string("x")]))],
+        )]
+    };
+    assert_delete_and_alter(
+        "items.0 IS NULL",
+        array_items_span,
+        noop,
+        "attrs_string.items.0 IS NULL",
+        0,
+        0,
+    );
+
+    let llm_usage_span = || {
+        let mut usage = BTreeMap::new();
+        usage.insert("total".to_string(), Int(5));
+        vec![make_attr_span(
+            "llm_usage",
+            1_790_000_130_000_000_000,
+            vec![("llm.usage", JsonValue::Object(usage))],
+        )]
+    };
+    assert_delete_and_alter(
+        "llm.usage.total IS NULL",
+        llm_usage_span,
+        noop,
+        "attrs_number.llm.usage.total IS NULL",
+        0,
+        0,
+    );
+
+    let llm_usage_beside_wide = || {
+        let mut usage_a = BTreeMap::new();
+        usage_a.insert("total".to_string(), Int(5));
+        let mut usage_b = BTreeMap::new();
+        usage_b.insert("total".to_string(), Int(9));
+        let mut wide_attrs = BTreeMap::new();
+        for i in 0..5_000usize {
+            wide_attrs.insert(format!("k_{i:04}"), Int(i as i64));
+        }
+        wide_attrs.insert("llm.usage".to_string(), JsonValue::Object(usage_b));
+        let wide_span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "wide_5000".to_string(),
+            start_ns: 1_790_000_131_000_000_000,
+            end_ns: 1_790_000_131_001_000_000,
+            attributes: wide_attrs,
+            ..Default::default()
+        };
+        vec![
+            make_attr_span(
+                "llm_usage",
+                1_790_000_130_000_000_000,
+                vec![("llm.usage", JsonValue::Object(usage_a))],
+            ),
+            wide_span,
+        ]
+    };
+    assert_delete_and_alter(
+        "llm.usage.total IS NULL beside 5000-attr span",
+        llm_usage_beside_wide,
+        noop,
+        "attrs_number.llm.usage.total IS NULL",
+        0,
+        0,
+    );
+
+    // 3. `name='old' OR ...` lines (expected 1; b deleted, a kept).
+    let ab_spans = || {
+        vec![
+            make_attr_span(
+                "new",
+                1_790_000_140_000_000_000,
+                vec![
+                    ("score", string("n/a")),
+                    ("version", Int(3)),
+                    ("max_score", Int(5)),
+                ],
+            ),
+            make_attr_span("old", 1_790_000_141_000_000_000, vec![]),
+        ]
+    };
+    for where_sql in [
+        "name = 'old' OR attrs_string.version < 'v2'",
+        "name = 'old' OR attrs_string.version < (SELECT 'v2')",
+        "name = 'old' OR attrs_number.score < -1",
+        "name = 'old' OR attrs_number.score < (SELECT 5)",
+        "name = 'old' OR attrs_number.score < now()",
+        "name = 'old' OR attrs_number.score > 2 + 3",
+        "name = 'old' OR attrs_number.score > attrs_number.max_score",
+        "name = 'old' OR coalesce(attrs_number.score, 0) > 5",
+    ] {
+        assert_delete_and_alter("name='old' OR ...", ab_spans, noop, where_sql, 1, 0);
+    }
+
+    // 4. DELETE-only lines.
+    // 4a. ALTER TABLE observations DELETE WHERE observations.attributes.region IS NULL -> 1.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            let spans = dataset_t();
+            ingest_mode(db, &spans, 0, mode);
+            let res = db
+                .query("ALTER TABLE observations DELETE WHERE observations.attributes.region IS NULL")
+                .unwrap();
+            assert_eq!(
+                res.rows[0][1].as_i64(),
+                Some(1),
+                "ALTER TABLE observations mode={mode:?}"
+            );
+            assert_eq!(
+                rows(db, "SELECT count() FROM spans"),
+                vec![vec![Int(2)]],
+                "ALTER TABLE observations remaining mode={mode:?}"
+            );
+        });
+    }
+
+    // 4b. Multi-action ALTER TABLE spans: fresh context per action -> 1 (s1 deleted).
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            let spans = dataset_t();
+            ingest_mode(db, &spans, 0, mode);
+            let res = db
+                .query(
+                    "ALTER TABLE spans DELETE WHERE attrs_string.region = 'us', DELETE WHERE name = 's1'",
+                )
+                .unwrap();
+            assert_eq!(
+                res.rows[0][1].as_i64(),
+                Some(1),
+                "multi-action ALTER mode={mode:?}"
+            );
+            assert_eq!(
+                rows(db, "SELECT name FROM spans ORDER BY name"),
+                vec![vec![string("s2")], vec![string("s3")]],
+                "multi-action ALTER remaining mode={mode:?}"
+            );
+        });
+    }
+
+    // 4c. region IS NULL AND input_tokens IN (SELECT v FROM limits), v in ('100', 'n/a') -> 1.
+    let setup_limits = |db: &TrajectDb| {
+        db.query("CREATE TABLE limits (v String) ENGINE = MergeTree ORDER BY v")
+            .unwrap();
+        db.query("INSERT INTO limits VALUES ('100'), ('n/a')")
+            .unwrap();
+    };
+    assert_delete_and_alter(
+        "region IS NULL AND input_tokens IN (SELECT v FROM limits)",
+        dataset_t,
+        setup_limits,
+        "attrs_string.region IS NULL AND input_tokens IN (SELECT v FROM limits)",
+        1,
+        0,
+    );
+
+    // 4d. tool_args.attributes.city = 'Paris': JSON in one span, attribute in another -> 1.
+    let tool_args_spans = || {
+        let mut s_json = make_attr_span("json_span", 1_790_000_150_000_000_000, vec![]);
+        s_json.tool_args = r#"{"attributes":{"city":"Paris"}}"#.to_string();
+        let s_attr = make_attr_span(
+            "attr_span",
+            1_790_000_151_000_000_000,
+            vec![("city", string("Paris")), ("region", string("eu"))],
+        );
+        vec![s_json, s_attr]
+    };
+    assert_delete_and_alter(
+        "tool_args.attributes.city='Paris'",
+        tool_args_spans,
+        noop,
+        "tool_args.attributes.city = 'Paris'",
+        1,
+        0,
+    );
+    assert_delete_and_alter(
+        "region IS NULL AND tool_args.attributes.city='Paris'",
+        tool_args_spans,
+        noop,
+        "attrs_string.region IS NULL AND tool_args.attributes.city = 'Paris'",
+        1,
+        0,
+    );
+
+    // 4e. Direct Rust span with session_id='c1', empty conversation_id, region='eu':
+    // `conversation_id != 'c1' AND attrs_string.region = 'eu'` removes 0.
+    let conv_fallback_span = || {
+        let mut sp = make_attr_span(
+            "conv_fallback",
+            1_790_000_160_000_000_000,
+            vec![("region", string("eu"))],
+        );
+        sp.session_id = "c1".to_string();
+        sp.conversation_id.clear();
+        vec![sp]
+    };
+    assert_delete_and_alter(
+        "conversation_id != 'c1' AND attrs_string.region = 'eu'",
+        conv_fallback_span,
+        noop,
+        "conversation_id != 'c1' AND attrs_string.region = 'eu'",
+        0,
+        0,
+    );
+}
