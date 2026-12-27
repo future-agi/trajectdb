@@ -91732,6 +91732,112 @@ mod routed_replication_tests {
     }
 
     #[test]
+    fn test_apply_level_3_prepared_negative_param_binding() {
+        let dir = temp_dir("prepared_neg_param_l3");
+        let (db, group) = open_single_leader_at_level(&dir, "n1", 3, DbConfig::new(dir.join("db")));
+
+        // Level-2 entries on a level-3 server keep v1.13.2 unspaced binding: `base-$1` with `-1`
+        // forms `base--1`, commenting out the remainder of the line and emptying the table.
+        db.query(
+            "CREATE TABLE notes_l2 (id Int64, seq Int64, base Int64, owner String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO notes_l2 (id, seq, base, owner) VALUES (1, 5, 3, 'alice'), (2, 5, 3, 'bob'), (3, 3, 3, 'alice')",
+        )
+        .unwrap();
+
+        let prep_l2 = RaftLogEntry {
+            index: 10,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(
+                1,
+                "PREPARE d_l2 AS DELETE FROM notes_l2 WHERE seq >= base-$1 AND owner = $2".into(),
+                None,
+            )
+            .to_log_bytes(2),
+        };
+        let out_prep_l2 = group.apply_single_entry(&prep_l2, true).unwrap();
+        assert!(
+            out_prep_l2.apply_error.is_none(),
+            "level-2 PREPARE error: {:?}",
+            out_prep_l2.apply_error
+        );
+
+        let exec_l2 = RaftLogEntry {
+            index: 11,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, "EXECUTE d_l2(-1, 'alice')".into(), None)
+                .to_log_bytes(2),
+        };
+        let out_exec_l2 = group.apply_single_entry(&exec_l2, true).unwrap();
+        assert!(
+            out_exec_l2.apply_error.is_none(),
+            "level-2 EXECUTE error: {:?}",
+            out_exec_l2.apply_error
+        );
+        assert!(
+            db.query("SELECT id FROM notes_l2 ORDER BY id")
+                .unwrap()
+                .rows
+                .is_empty(),
+            "level-2 entries must preserve v1.13.2 binding and empty notes_l2"
+        );
+
+        // Level-3 entries on a fresh table with higher log indexes insert a space between `-` and
+        // `-1`, deleting only row 1 and keeping rows 2 and 3.
+        db.query(
+            "CREATE TABLE notes_l3 (id Int64, seq Int64, base Int64, owner String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "INSERT INTO notes_l3 (id, seq, base, owner) VALUES (1, 5, 3, 'alice'), (2, 5, 3, 'bob'), (3, 3, 3, 'alice')",
+        )
+        .unwrap();
+
+        let prep_l3 = RaftLogEntry {
+            index: 12,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(
+                1,
+                "PREPARE d_l3 AS DELETE FROM notes_l3 WHERE seq >= base-$1 AND owner = $2".into(),
+                None,
+            )
+            .to_log_bytes(3),
+        };
+        let out_prep_l3 = group.apply_single_entry(&prep_l3, true).unwrap();
+        assert!(
+            out_prep_l3.apply_error.is_none(),
+            "level-3 PREPARE error: {:?}",
+            out_prep_l3.apply_error
+        );
+
+        let exec_l3 = RaftLogEntry {
+            index: 13,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(1, "EXECUTE d_l3(-1, 'alice')".into(), None)
+                .to_log_bytes(3),
+        };
+        let out_exec_l3 = group.apply_single_entry(&exec_l3, true).unwrap();
+        assert!(
+            out_exec_l3.apply_error.is_none(),
+            "level-3 EXECUTE error: {:?}",
+            out_exec_l3.apply_error
+        );
+        assert_eq!(
+            db.query("SELECT id FROM notes_l3 ORDER BY id")
+                .unwrap()
+                .rows,
+            vec![vec![JsonValue::Int(2)], vec![JsonValue::Int(3)]],
+            "level-3 entries must separate minus signs so rows 2 and 3 stay"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_apply_level_3_lake_iceberg_metadata_filename_selection() {
         let dir = temp_dir("lake_iceberg_meta_l3");
         let (db, group) = open_single_leader_at_level(

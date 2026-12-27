@@ -962,6 +962,13 @@ pub const LEVEL_CUSTOM_UINT_MINMAX_FOLD: u32 = 3;
 /// v1.13.2 parse identically on every replica.
 pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
 
+/// First level at which `bind_prepared_params` inserts a space between a trailing `-` and a
+/// negative numeric literal (`base-$1` with `-1` binds as `base- -1` instead of a `--` line
+/// comment) inside replicated Multi-Raft apply. Below level 3 (including rolling upgrades with
+/// `v1.13.2` replicas), Multi-Raft apply keeps the `v1.13.2` unspaced binding so every replica
+/// runs the same SQL text; direct statements and standalone migrations always separate the signs.
+pub const LEVEL_PREPARED_NEGATIVE_PARAM: u32 = 3;
+
 /// First level at which Multi-Raft apply skips local IVF vector indexes when evaluating
 /// vector-ordered `spans` queries (reading stored rows directly so every replica computes the
 /// same row order regardless of local index state or flush boundaries) and disables the
