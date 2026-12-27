@@ -36533,9 +36533,24 @@ struct OuterScopeInfo {
     col_owner_meta: HashMap<String, (String, String, bool)>,
     /// Aliases on the NULL-padded side of any `LEFT`/`RIGHT`/`FULL OUTER JOIN`.
     outer_join_nullable_aliases: HashSet<String>,
+    col_aliased_rels: HashSet<String>,
     all_inner_joins: bool,
     single_table_unaliased: bool,
     select_aliases: HashSet<String>,
+}
+
+fn outer_col_has_column_alias_list(outer: &OuterScopeInfo, outer_k: &str) -> bool {
+    if outer.col_aliased_rels.is_empty() {
+        return false;
+    }
+    let low = outer_k.to_ascii_lowercase();
+    if let Some((pfx, _)) = low.split_once('.') {
+        return outer.col_aliased_rels.contains(pfx);
+    }
+    if let Some((al_low, _, _)) = outer.col_owner_meta.get(&low) {
+        return outer.col_aliased_rels.contains(al_low.as_str());
+    }
+    true
 }
 
 fn build_outer_scope_info(
@@ -36549,6 +36564,7 @@ fn build_outer_scope_info(
     let mut col_owner_meta: HashMap<String, (String, String, bool)> = HashMap::new();
     let mut registered_aliases: Vec<String> = Vec::new();
     let mut outer_join_nullable_aliases: HashSet<String> = HashSet::new();
+    let mut col_aliased_rels: HashSet<String> = HashSet::new();
 
     let single_table_unaliased = stmt.joins.is_empty() && stmt.from_alias.is_none();
     let all_inner_joins = stmt
@@ -36609,6 +36625,7 @@ fn build_outer_scope_info(
         // so mark custom-table columns as `nullable = true` unless proven 100% non-null via
         // segment metadata + empty memtable + non-outer-join check (`is_outer_col_guaranteed_non_null`)!
         let cols: Vec<(String, bool)> = if !col_aliases.is_empty() {
+            col_aliased_rels.insert(al_low.clone());
             col_aliases.iter().map(|c| (c.clone(), true)).collect()
         } else if let Some(ref sc) = schema_opt {
             sc.columns.iter().map(|c| (c.name.clone(), true)).collect()
@@ -36693,6 +36710,7 @@ fn build_outer_scope_info(
         custom_rels,
         col_owner_meta,
         outer_join_nullable_aliases,
+        col_aliased_rels,
         all_inner_joins,
         single_table_unaliased,
         select_aliases,
@@ -41570,7 +41588,10 @@ fn decorrelate_where_subqueries(
                         &inner_schema,
                     );
                     if all_pushed {
-                        if outer_k_class == Some(CorrColClass::Bool) {
+                        if crate::cluster::apply_level::bool_number_compare_active()
+                            && outer_k_class == Some(CorrColClass::Bool)
+                            && !outer_col_has_column_alias_list(&outer, outer_k)
+                        {
                             new_conjs.push(Expr::Literal(Literal::Bool(negated)));
                             changed = true;
                             continue;
@@ -57593,23 +57614,22 @@ pub(crate) fn outside_attribute_range(
     bound: &Expr,
     sources: &ComparisonSources,
 ) -> bool {
-    let (bound, unwritten) = match bound {
-        Expr::Function { name, args }
-            if name.eq_ignore_ascii_case("IDENTITY") && args.len() == 1 =>
-        {
-            (&args[0], true)
+    let active = crate::cluster::apply_level::bool_number_compare_active();
+    let (bound, unwritten) = if active {
+        match bound {
+            Expr::Function { name, args }
+                if name.eq_ignore_ascii_case("IDENTITY") && args.len() == 1 =>
+            {
+                (&args[0], true)
+            }
+            _ => (bound, false),
         }
-        _ => (bound, false),
+    } else {
+        (bound, false)
     };
-    if !matches!(
-        bound,
-        Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
-    ) || matches!(
-        value,
-        JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)
-    ) || (!unwritten
-        && crate::cluster::apply_level::bool_number_compare_active()
-        && matches!(value, JsonValue::Bool(_)))
+    if !matches!(bound, Expr::Literal(Literal::Int(_) | Literal::Float(_)))
+        || matches!(value, JsonValue::Int(_) | JsonValue::Float(_))
+        || (!unwritten && active && matches!(value, JsonValue::Bool(_)))
     {
         return false;
     }
@@ -161134,6 +161154,132 @@ mod tests {
             }
             assert_eq!(remaining[0], vec![vec![Int(2)]], "L{level} uncompacted DELETE");
             assert_eq!(remaining[1], vec![vec![Int(2)]], "L{level} compacted DELETE");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attribute_ranges_as_v1132() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use JsonValue::Int;
+
+        for phase in ["before_flush", "after_flush"] {
+            for level_opt in [Some(1u32), Some(2u32), Some(3u32), None] {
+                let tag = match level_opt {
+                    Some(l) => format!("l{l}"),
+                    None => "direct".to_string(),
+                };
+                let dir = test_temp_dir(&format!("attr_ranges_v1132_{phase}_{tag}"));
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                let _scope = level_opt.map(ApplyLevelScope::enter);
+
+                let ingest_one = |id: u8, name: &str, attrs_json: &str| {
+                    let raw = format!(
+                        r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"{name}","kind":"INTERNAL","status":"OK","start_ns":1700000000000000000,"end_ns":1700000000000001000,"attributes":{attrs_json}}}"#,
+                        id as u128, id as u64
+                    );
+                    Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap()
+                };
+                db.ingest_spans(vec![
+                    ingest_one(1, "s_big", r#"{"big":10000000000000000000}"#),
+                    ingest_one(2, "s_k", r#"{"k":"abc"}"#),
+                    ingest_one(3, "s_ok", r#"{"ok":true}"#),
+                ])
+                .unwrap();
+                if phase == "after_flush" {
+                    db.flush().unwrap();
+                }
+
+                // 1) big = 10000000000000000000: level 1 deletes, else keeps.
+                db.query("DELETE FROM spans WHERE attributes.big > 5").unwrap();
+                let big_cnt = db
+                    .query("SELECT count(*) FROM spans WHERE name = 's_big'")
+                    .unwrap()
+                    .rows;
+                let exp_big = if level_opt == Some(1) { 0 } else { 1 };
+                assert_eq!(
+                    big_cnt,
+                    vec![vec![Int(exp_big)]],
+                    "{phase} {tag}: attributes.big > 5"
+                );
+
+                // 2) k = "abc" vs 9223372036854775808: level 1 "invalid integer", else 22P02.
+                let k_err = db
+                    .query("DELETE FROM spans WHERE attributes.k > 9223372036854775808")
+                    .expect_err(&format!("{phase} {tag}: attributes.k > 9223372036854775808 must error"));
+                let k_msg = k_err.to_string();
+                if level_opt == Some(1) {
+                    assert!(
+                        k_msg.to_ascii_lowercase().contains("invalid integer"),
+                        "{phase} {tag}: expected invalid integer, got: {k_msg}"
+                    );
+                } else {
+                    assert!(
+                        k_msg.contains("22P02"),
+                        "{phase} {tag}: expected 22P02, got: {k_msg}"
+                    );
+                }
+
+                // 3) ok = true vs identity(0): levels 1 and 2 delete (v1.13.2).
+                if matches!(level_opt, Some(1 | 2)) {
+                    db.query("DELETE FROM spans WHERE attributes.ok > identity(0)")
+                        .unwrap();
+                    let ok_cnt = db
+                        .query("SELECT count(*) FROM spans WHERE name = 's_ok'")
+                        .unwrap()
+                        .rows;
+                    assert_eq!(
+                        ok_cnt,
+                        vec![vec![Int(0)]],
+                        "{phase} {tag}: attributes.ok > identity(0)"
+                    );
+                }
+
+                drop(_scope);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn exists_key_types() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let dir = test_temp_dir("exists_key_types");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE t_alias (id Int64, ok Bool, n Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t_alias VALUES (1, true, 1)").unwrap();
+        db.query("CREATE TABLE f_alias (n Int64) ENGINE = MergeTree ORDER BY n")
+            .unwrap();
+        db.query("INSERT INTO f_alias VALUES (1)").unwrap();
+
+        for phase in ["before_flush", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+            }
+            for level in [1u32, 2u32] {
+                let _scope = ApplyLevelScope::enter(level);
+                let res = db
+                    .query(
+                        "SELECT * FROM t_alias AS o(id, n, ok) \
+                         WHERE EXISTS (SELECT 1 FROM f_alias f WHERE f.n = o.ok)",
+                    )
+                    .unwrap();
+                assert_eq!(
+                    res.rows.len(),
+                    1,
+                    "{phase} L{level}: SELECT * over t_alias AS o(id, n, ok) must return 1 row"
+                );
+            }
         }
 
         drop(db);
