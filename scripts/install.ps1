@@ -82,10 +82,9 @@
         $global:LASTEXITCODE = 1
         $ErrorActionPreference = 'Continue'
         $versionText = & $Source --version
-        $ok = $?
         $code = $global:LASTEXITCODE
         $ErrorActionPreference = 'Stop'
-        if ((-not $ok) -or ($code -ne 0)) {
+        if ($code -ne 0) {
             $hint = ''
             if ($code -eq -1073741515) {
                 # 0xC0000135, STATUS_DLL_NOT_FOUND
@@ -159,10 +158,9 @@
             $global:LASTEXITCODE = 1
             $ErrorActionPreference = 'Continue'
             & cargo build --locked --release --target-dir $targetDir --bin trajectdb
-            $ok = $?
             $code = $global:LASTEXITCODE
             $ErrorActionPreference = 'Stop'
-            if ((-not $ok) -or ($code -ne 0)) {
+            if ($code -ne 0) {
                 throw "cargo build failed (exit code $code)"
             }
         } finally {

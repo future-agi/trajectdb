@@ -364,14 +364,17 @@ class InstallerHardeningTests(unittest.TestCase):
         # Local build branch precedes prebuilt AMD64 check
         self.assertLess(ps1.index("if ($buildLocal)"), ps1.index("if ($arch -ne 'AMD64')"))
         # Fails loudly if checkout missing, checks cargo, passes --target-dir for relative & absolute
-        # CARGO_TARGET_DIR, resets LASTEXITCODE and checks $?
+        # CARGO_TARGET_DIR, and resets LASTEXITCODE before checking exit code alone
+        # (so native stderr output with exit code 0 does not fail under PowerShell 5.1).
         self.assertIn("TRAJECTDB_BUILD_LOCAL=1 requires a TrajectDB source checkout", ps1)
         self.assertIn("Get-Command cargo -ErrorAction SilentlyContinue", ps1)
         self.assertIn("--target-dir $targetDir", ps1)
         self.assertIn("[System.IO.Path]::IsPathRooted($cargoTargetDir)", ps1)
         self.assertIn("Join-Path $checkoutRoot $cargoTargetDir", ps1)
         self.assertGreaterEqual(ps1.count("$global:LASTEXITCODE = 1"), 2)
-        self.assertGreaterEqual(ps1.count("if ((-not $ok) -or ($code -ne 0))"), 2)
+        self.assertGreaterEqual(ps1.count("if ($code -ne 0)"), 2)
+        self.assertNotIn("(-not $ok)", ps1)
+        self.assertNotIn("$?", ps1)
 
     def test_checkout_with_studio_unset_home_fails_before_replacing_binary_and_forwards_share_dir(self) -> None:
         ver = self._make_release("v1.13.2", "#!/bin/sh\necho 'trajectdb 1.13.2-new'\n", include_studio=False)
@@ -1028,9 +1031,9 @@ class StudioFrontendJsTests(unittest.TestCase):
     def test_csv_validation_ordered_import_409_catalog_and_late_query_reply(self) -> None:
         node = shutil.which("node")
         if node is None:
-            cand = pathlib.Path("/work/opt/node22/bin/node")
-            if cand.exists():
-                node = str(cand)
+            env_node = os.environ.get("NODE_BIN")
+            if env_node:
+                node = shutil.which(env_node) or (env_node if pathlib.Path(env_node).is_file() else None)
         if node is None:
             if os.environ.get("CI"):
                 self.fail("node is required in CI to run Studio JS hardening tests")
@@ -1052,6 +1055,7 @@ class StudioFrontendJsTests(unittest.TestCase):
                 "saveProfilesToServer",
                 "saveServerProfile",
                 "deleteServerProfile",
+                "connectActiveServer",
                 "refreshCatalog",
                 "executeCurrentSql",
                 "renderResult",
@@ -1129,7 +1133,12 @@ const historyLog = [];
 const persistLocal = () => {};
 const renderServerSelect = () => {};
 const renderSrvList = () => {};
-const connectActiveServer = async () => { connectCount++; };
+const realConnectActiveServer = connectActiveServer;
+let useRealConnectActiveServer = false;
+connectActiveServer = async () => {
+  connectCount++;
+  if (useRealConnectActiveServer) return realConnectActiveServer();
+};
 const renderTree = () => { renderTreeCount++; };
 const populateImportTables = () => { populateImportCount++; };
 const pushHistoryEntry = (entry) => { historyLog.push(entry); };
@@ -1164,6 +1173,7 @@ const state = {
   columnsByTable: {},
   activeTabId: 't1',
   querySeq: 0,
+  connectSeq: 0,
   catalogSeq: 0,
   lastResult: null,
   resView: 'grid',
@@ -1450,6 +1460,59 @@ async function runAsyncChecks() {
   assert.ok(historyLog.some((h) => h.sql.includes('DELETE FROM events')));
   assert.ok(toasts.some((t) => t.k === 'err' && /Server A/.test(t.m) && /permission denied/.test(t.m)));
 
+  // 5e2. Leading -- comments with blank lines, indentation, or multiple comments still classify writes
+  for (const [label, writeSql, shouldReject] of [
+    ['blank line after --', '-- cleanup\n\nDELETE FROM t', true],
+    ['indented write after --', '-- load\n  INSERT INTO t VALUES (1)', false],
+    ['multiple indented -- comments', '-- a\n  -- b\nCREATE TABLE t (id INT)', false],
+  ]) {
+    qCall = 0;
+    historyLog.length = 0;
+    toasts.length = 0;
+    catalogRefreshCount = 0;
+    state.activeId = 'srv-a';
+    state.activeDb = 'analytics';
+    nextSql = writeSql;
+    const pW = executeCurrentSql(false);
+    nextSql = 'SELECT 202';
+    const pS = executeCurrentSql(false);
+    resolveQ2({ columns: ['n'], rows: [[202]], elapsed_ms: 0.2 });
+    await pS;
+    if (shouldReject) {
+      rejectQ1(new Error('write denied: ' + label));
+    } else {
+      resolveQ1({ columns: [], rows: [], elapsed_ms: 4.0 });
+    }
+    await pW;
+    assert.deepEqual(state.lastResult.rows, [[202]], label);
+    assert.ok(historyLog.some((h) => h.sql === writeSql), 'missing history for ' + label);
+    if (shouldReject) {
+      assert.ok(
+        toasts.some((t) => t.k === 'err' && /Server A/.test(t.m) && t.m.includes(label)),
+        'missing error toast for ' + label
+      );
+    } else {
+      assert.equal(catalogRefreshCount, 1, 'expected catalog refresh for ' + label);
+    }
+  }
+
+  // Superseded commented SELECT remains classified as non-write (no history entry or catalog refresh)
+  qCall = 0;
+  historyLog.length = 0;
+  catalogRefreshCount = 0;
+  state.activeId = 'srv-a';
+  state.activeDb = 'analytics';
+  nextSql = '-- read\n\n  SELECT 1';
+  const pCommentedSel = executeCurrentSql(false);
+  nextSql = 'SELECT 203';
+  const pSelNewer = executeCurrentSql(false);
+  resolveQ2({ columns: ['n'], rows: [[203]], elapsed_ms: 0.2 });
+  await pSelNewer;
+  resolveQ1({ columns: ['n'], rows: [[1]], elapsed_ms: 1.0 });
+  await pCommentedSel;
+  assert.equal(historyLog.some((h) => h.sql === '-- read\n\n  SELECT 1'), false);
+  assert.equal(catalogRefreshCount, 0);
+
   // 5f. Query error after tab/db/server change (no newer query) clears "Running…" and labels server
   let rejectQErr;
   globalThis.runQueryRaw = () => new Promise((_, reject) => { rejectQErr = reject; });
@@ -1558,6 +1621,56 @@ async function runAsyncChecks() {
   rejectShowA(new Error('A disconnected'));
   await pCatOuter;
   assert.equal($('tree-body').innerHTML, '<div>Server B tree</div>');
+
+  // 8. connectActiveServer resets prior server's databases/tables/columns before ping/catalog load
+  //    so a failed database list right after switching servers does not show the previous server's list.
+  state.activeId = 'srv-a';
+  state.databases = ['default', 'alpha_db'];
+  state.activeDb = 'alpha_db';
+  state.tables = [{ name: 'alpha_tbl', database: 'alpha_db', engine: 'MergeTree', total_rows: 10, total_bytes: 100 }];
+  state.columnsByTable = { alpha_tbl: [{ name: 'id', type: 'Int64' }] };
+  $('db-select').innerHTML = '<option value="alpha_db" selected>alpha_db</option>';
+  renderTreeCount = 0;
+  populateImportCount = 0;
+  useRealRefreshCatalog = true;
+  mockFetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, latency_ms: 1.5 }),
+  });
+  globalThis.runQueryRaw = async (sql) => {
+    if (sql.includes('system.databases')) throw new Error('SHOW DATABASES failed on B');
+    if (sql.includes('system.tables')) return { columns: ['name'], rows: [['beta_tbl']] };
+    if (sql.includes('system.columns')) return { columns: ['table', 'name', 'type'], rows: [['beta_tbl', 'k', 'String']] };
+    throw new Error('unexpected query: ' + sql);
+  };
+  state.activeId = 'srv-b';
+  await realConnectActiveServer();
+  assert.equal(state.activeDb, 'prod');
+  assert.deepEqual(state.databases, ['prod']);
+  assert.match($('db-select').innerHTML, /prod/);
+  assert.doesNotMatch($('db-select').innerHTML, /alpha_db/);
+  assert.deepEqual(state.tables.map((t) => t.name), ['beta_tbl']);
+  assert.deepEqual(Object.keys(state.columnsByTable), ['beta_tbl']);
+  assert.ok(renderTreeCount >= 1);
+  assert.ok(populateImportCount >= 1);
+
+  // 8b. Server switch where both database list and table list fail leaves zero tables/columns from prior server
+  globalThis.runQueryRaw = async (sql) => {
+    if (sql.includes('system.databases')) throw new Error('databases unavailable');
+    if (sql.includes('system.tables') || sql.includes('SHOW TABLES')) throw new Error('tables unavailable');
+    throw new Error('unexpected query: ' + sql);
+  };
+  state.activeId = 'srv-a';
+  await realConnectActiveServer();
+  assert.equal(state.activeDb, 'analytics');
+  assert.deepEqual(state.databases, ['analytics']);
+  assert.deepEqual(state.tables, []);
+  assert.deepEqual(state.columnsByTable, {});
+  assert.match($('db-select').innerHTML, /analytics/);
+  assert.doesNotMatch($('db-select').innerHTML, /prod/);
+  assert.match($('tree-body').innerHTML, /Catalog error: tables unavailable/);
+  useRealRefreshCatalog = false;
 
   console.log('STUDIO_JS_HARDENING_OK');
 }

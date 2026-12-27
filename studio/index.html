@@ -1229,6 +1229,12 @@
     // Invalidate any in-flight catalog loads from the previous server so a late reply cannot reset activeDb.
     state.catalogSeq++;
     state.activeDb = prof.database || 'default';
+    state.databases = [state.activeDb];
+    state.tables = [];
+    state.columnsByTable = {};
+    $('db-select').innerHTML = `<option value="${esc(state.activeDb)}" selected>${esc(state.activeDb)}</option>`;
+    renderTree();
+    populateImportTables();
     $('conn-dot').className = 'status-dot';
     $('conn-latency').textContent = 'connecting…';
     try {
@@ -1636,7 +1642,7 @@
     // switched tabs, databases, or servers without starting a new query, show the response labelled
     // with its originating server and database so the UI never stays stuck on "Running…".
     const isStaleQuery = () => querySeq !== state.querySeq;
-    const sqlNoComments = sql.replace(/^\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/\s*)*/g, '');
+    const sqlNoComments = sql.replace(/^(?:\s*--[^\n]*(?:\n|$)|\s*\/\*[\s\S]*?\*\/)*\s*/, '');
     const isWriteQuery = /^(CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|TRUNCATE|RENAME|REPLACE|MERGE|OPTIMIZE|VACUUM|GRANT|REVOKE|ATTACH|DETACH|COPY)\b/i.test(sqlNoComments);
     $('res-stats').innerHTML = `<span class="pill accent">Running…</span><span class="pill">${esc(targetProf.name)} · ${esc(targetDb)}</span>`;
     $('res-main').innerHTML = `<div class="empty-state">Executing query on <b>${esc(targetProf.name)}</b> (${esc(targetDb)})…</div>`;
