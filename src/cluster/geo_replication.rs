@@ -5783,17 +5783,23 @@ impl WanReplicationStream {
     /// marker is queued as a tombstone, so the peer deletes the row instead of storing it.
     /// With a durable outbound log the records are synced to disk before this returns.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
+        let mut cleaned: Vec<Span> = spans.to_vec();
+        for sp in &mut cleaned {
+            sp.clear_loaded_text_pointers();
+        }
         let mut st = self
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.drain_staged_events_locked(&mut st)?;
-        self.enqueue_local_spans_locked(&mut st, spans)
+        self.enqueue_local_spans_locked(&mut st, &cleaned)
     }
 
     /// Hold committed local span changes (live versions and tombstones) for
     /// [`Self::flush_staged_local_spans`]. Never waits on the stream state, so the engine can
     /// call it while holding its write or flush gates; the staging order is the commit order.
+    /// Takes only rows the engine has just committed; callers should use
+    /// [`Self::enqueue_local_spans`].
     pub fn stage_local_spans(&self, spans: Vec<Span>) {
         if spans.is_empty() {
             return;
@@ -6214,6 +6220,7 @@ impl WanReplicationStream {
             }
             let stored_ver = raw_span.lww_version();
             let mut span = raw_span.clone();
+            span.unmark_unloaded_texts();
             span.attributes.remove(ATTR_GEO_TENANT_COL);
             span.attributes.remove(ATTR_WAN_TENANT_PROVENANCE);
             if is_custom_oidc_only
@@ -10149,6 +10156,8 @@ impl WanReplicationMesh {
     }
 
     /// Hold committed local span changes for [`Self::flush_staged_local_spans`].
+    /// Takes only rows the engine has just committed; callers should use
+    /// [`Self::enqueue_local_spans`].
     pub fn stage_local_spans(&self, spans: Vec<Span>) {
         self.stream.stage_local_spans(spans);
     }

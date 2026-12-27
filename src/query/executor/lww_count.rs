@@ -1974,7 +1974,7 @@ pub(super) fn try_lww_fast_agg(
         col_mask.add(nc.col_mask_bit());
     }
 
-    // Sort segments by `(max_lsn, segment_id) ASC` when write-order is enabled, or by
+    // Sort segments by `(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id) ASC` when write-order is enabled, or by
     // `segment_id ASC` otherwise, so `seg_rank` matches `insert_span_lww` tie-breaking.
     let mut ordered_segs: Vec<&ColumnarSegment> = segs.iter().map(Arc::as_ref).collect();
     if write_order {

@@ -2327,6 +2327,7 @@ fn manifest_raft_checkpoint_keeps_legacy_order_on_shard_reader_refresh_and_empty
         shard_id: 7,
         applied_index: 42,
         captured_ns: base_ns,
+        apply_level: None,
     });
     assert!(catalog.try_commit(&m2).unwrap());
 
@@ -2379,6 +2380,176 @@ fn manifest_raft_checkpoint_keeps_legacy_order_on_shard_reader_refresh_and_empty
         "reopened shard mounting manifest with raft_checkpoint must keep legacy order"
     );
     drop(shard_reopen_db);
+}
+
+#[test]
+fn manifest_raft_checkpoint_apply_level_3_switches_reader_to_write_order() {
+    use trajectdb::storage::compactor::{
+        ManifestCatalog, ManifestSegmentEntry, ObjectStoreManifest, RaftCheckpoint,
+    };
+
+    let tmp = DirGuard::new("manifest_raft_apply_level_order");
+    let obj_dir = tmp.0.join("obj");
+    let build_segs_dir = tmp.0.join("build_segs");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&build_segs_dir).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let prefix = "raft-cp-level-order";
+    let catalog = ManifestCatalog::new(store.clone(), prefix);
+
+    let tid = TraceId([0x79; 16]);
+    let sid = SpanId([0x7A; 8]);
+    let base_ns = 1_750_905_000_000_000_000u64;
+
+    // seg 1 has higher max_lsn (20) -> "newer_by_lsn"; seg 2 has higher segment_id (2) -> "older_by_lsn_higher_id".
+    let mut builder = trajectdb::storage::columnar_seg::ColumnarStore::open(&build_segs_dir).unwrap();
+    builder
+        .flush_spans(
+            &[plain_span(tid, sid, base_ns + 100, "newer_by_lsn", SpanStatus::Ok, "newer")],
+            10,
+            20,
+        )
+        .unwrap();
+    builder
+        .flush_spans(
+            &[plain_span(
+                tid,
+                sid,
+                base_ns,
+                "older_by_lsn_higher_id",
+                SpanStatus::Ok,
+                "older",
+            )],
+            1,
+            5,
+        )
+        .unwrap();
+    let seg1 = builder.segments[0].clone();
+    let seg2 = builder.segments[1].clone();
+
+    let mut entries = Vec::new();
+    for seg in [&seg1, &seg2] {
+        let key = format!("{prefix}/segments/seg_{:06}.tseg", seg.zonemap.segment_id);
+        let bytes = fs::read(&seg.path).unwrap();
+        store.put(&key, &bytes).unwrap();
+        let tidx_path = tidx_path_for_segment(&seg.path);
+        if tidx_path.exists() {
+            store
+                .put(
+                    &format!("{prefix}/segments/seg_{:06}.tidx", seg.zonemap.segment_id),
+                    &fs::read(&tidx_path).unwrap(),
+                )
+                .unwrap();
+        }
+        entries.push(ManifestSegmentEntry {
+            segment_id: seg.zonemap.segment_id,
+            filename: format!("seg_{:06}.tseg", seg.zonemap.segment_id),
+            object_key: key,
+            file_size_bytes: bytes.len() as u64,
+            row_count: seg.zonemap.row_count as u64,
+            min_start_ns: seg.zonemap.min_start_ns,
+            max_start_ns: seg.zonemap.max_start_ns,
+            min_lsn: seg.zonemap.min_lsn,
+            max_lsn: seg.zonemap.max_lsn,
+        });
+    }
+    drop(builder);
+
+    let query_name = |db: &TrajectDb| -> String {
+        single_string_cell(
+            db,
+            &format!(
+                "SELECT name FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                tid.to_hex(),
+                sid.to_hex()
+            ),
+        )
+    };
+
+    let make_manifest = |epoch: u64, apply_level: Option<u32>| -> ObjectStoreManifest {
+        let mut m = ObjectStoreManifest::empty("writer-a");
+        m.epoch = epoch;
+        m.parent_epoch = epoch.saturating_sub(1);
+        m.flushed_lsn = 20;
+        m.next_segment_id = 3;
+        m.commit_nonce = format!("nonce-{epoch}");
+        m.segments = entries.clone();
+        m.span_dedup_needed = Some(true);
+        m.raft_checkpoint = Some(RaftCheckpoint {
+            shard_id: 7,
+            applied_index: 42,
+            captured_ns: base_ns,
+            apply_level,
+        });
+        m
+    };
+
+    // Epoch 1: checkpoint without raft_apply_level -> JSON omits key, equality ignores apply_level,
+    // and reader uses legacy segment_id order (`older_by_lsn_higher_id`).
+    let m1 = make_manifest(1, None);
+    let m1_json = String::from_utf8(m1.to_json_bytes()).unwrap();
+    assert!(!m1_json.contains("raft_apply_level"), "unknown apply_level must be omitted from manifest JSON");
+    assert!(catalog.try_commit(&m1).unwrap());
+
+    let rr_dir = tmp.0.join("refresh_reader");
+    let mut rr_cfg = object_store_db_cfg(&rr_dir, store.clone(), prefix);
+    rr_cfg.read_only = true;
+    let refresh_reader = TrajectDb::open(rr_cfg).unwrap();
+    assert_eq!(query_name(&refresh_reader), "older_by_lsn_higher_id");
+
+    // Epoch 2: raft_apply_level = 2 -> reader still uses legacy segment_id order.
+    let m2 = make_manifest(2, Some(2));
+    assert_eq!(m2.raft_checkpoint, m1.raft_checkpoint, "RaftCheckpoint PartialEq must ignore apply_level");
+    let m2_decoded = ObjectStoreManifest::from_json_bytes(&m2.to_json_bytes()).unwrap();
+    assert_eq!(m2_decoded.raft_checkpoint.and_then(|c| c.apply_level), Some(2));
+    assert!(catalog.try_commit(&m2).unwrap());
+
+    assert_eq!(refresh_reader.refresh_object_store_manifest().unwrap(), 2);
+    assert_eq!(query_name(&refresh_reader), "older_by_lsn_higher_id");
+    {
+        let fresh_l2_dir = tmp.0.join("fresh_l2");
+        let mut cfg = object_store_db_cfg(&fresh_l2_dir, store.clone(), prefix);
+        cfg.read_only = true;
+        let fresh_l2 = TrajectDb::open(cfg).unwrap();
+        assert_eq!(query_name(&fresh_l2), "older_by_lsn_higher_id");
+    }
+
+    // Epoch 3: raft_apply_level = 3 -> both refreshed reader and fresh reader switch to write order (`newer_by_lsn`).
+    let m3 = make_manifest(3, Some(3));
+    let m3_json = String::from_utf8(m3.to_json_bytes()).unwrap();
+    assert!(m3_json.contains("\"raft_apply_level\":3"));
+    assert!(catalog.try_commit(&m3).unwrap());
+
+    assert_eq!(refresh_reader.refresh_object_store_manifest().unwrap(), 3);
+    assert_eq!(
+        query_name(&refresh_reader),
+        "newer_by_lsn",
+        "read-only reader refreshing to raft_apply_level=3 must switch to write order"
+    );
+    {
+        let fresh_l3_dir = tmp.0.join("fresh_l3");
+        let mut cfg = object_store_db_cfg(&fresh_l3_dir, store.clone(), prefix);
+        cfg.read_only = true;
+        let fresh_l3 = TrajectDb::open(cfg).unwrap();
+        assert_eq!(
+            query_name(&fresh_l3),
+            "newer_by_lsn",
+            "fresh read-only reader opening raft_apply_level=3 must use write order"
+        );
+    }
+
+    // Epoch 4: commit with missing raft_apply_level key (e.g. older compactor) -> reader keeps
+    // last seen level 3 and continues returning `newer_by_lsn`.
+    let m4 = make_manifest(4, None);
+    assert!(catalog.try_commit(&m4).unwrap());
+    assert_eq!(refresh_reader.refresh_object_store_manifest().unwrap(), 4);
+    assert_eq!(
+        query_name(&refresh_reader),
+        "newer_by_lsn",
+        "missing raft_apply_level key on a later manifest must keep the last seen level for that shard"
+    );
+
+    drop(refresh_reader);
 }
 
 
@@ -3462,5 +3633,1753 @@ fn detached_cold_store_blocks_vacuum_and_offline_compact_preserving_newer_cold_c
             "new_x",
             "reopening with cold store after detached offline compact must show newer cold copy new_x"
         );
+    }
+}
+
+
+// ── Single-file rewrites preserve write order within equal-max_lsn groups ─────────────
+
+struct FourFileFixture {
+    db_dir: PathBuf,
+    tid_x: TraceId,
+    sid_x: SpanId,
+    old_x: Span,
+    new_x: Span,
+    tid_victim: TraceId,
+    victim_user: String,
+    f2_id: u64,
+    f3_id: u64,
+    /// Total distinct spans across all four files after victim removal (7 unique spans:
+    /// 2 in f1 + 1 filler in f2 + 1 unique X + 1 filler in f3 + 2 in f4).
+    expected_live_without_victim: i64,
+}
+
+/// Build the four-file equal-`max_lsn` layout:
+/// - File 1 (`[1, 7]`): 2 filler spans
+/// - File 2 (`[1, 14]`): older unversioned copy of X + victim span (distinct user, no `keep` tag) + 1 filler
+/// - File 3 (`[1, 14]`): newer unversioned copy of X + 1 filler
+/// - File 4 (`[1, 14]`): 2 filler spans
+fn build_four_file_equal_max_lsn_fixture(
+    root: &Path,
+    base_ns: u64,
+    cold_f2_and_f3: Option<&Arc<dyn ObjectStore>>,
+) -> FourFileFixture {
+    let db_dir = root.join("db");
+    let segs_dir = db_dir.join("segments");
+    fs::create_dir_all(&segs_dir).unwrap();
+
+    let tid_x = TraceId::new_random();
+    let sid_x = SpanId::new_random();
+    let tid_victim = TraceId::new_random();
+    let sid_victim = SpanId::new_random();
+    let victim_user = "user_only_in_file_two".to_string();
+
+    let make_kept_span = |tid: TraceId,
+                          sid: SpanId,
+                          start_ns: u64,
+                          name: &str,
+                          status: SpanStatus,
+                          output: &str,
+                          model: &str,
+                          user_id: &str,
+                          emb: Vec<f32>,
+                          keep: bool|
+     -> Span {
+        let mut sp = plain_span(tid, sid, start_ns, name, status, "");
+        sp.status_message = output.into();
+        sp.model = model.into();
+        sp.user_id = user_id.into();
+        sp.embedding = Some(emb);
+        if keep {
+            sp.attributes
+                .insert("keep".into(), JsonValue::String("yes".into()));
+        }
+        sp
+    };
+
+    let old_x = make_kept_span(
+        tid_x,
+        sid_x,
+        base_ns + 10_000,
+        "x_old",
+        SpanStatus::Unset,
+        "old_x_value",
+        "model_old_x",
+        "user_shared_x",
+        vec![1.0, 0.0, 0.0, 0.0],
+        true,
+    );
+    let new_x = make_kept_span(
+        tid_x,
+        sid_x,
+        base_ns + 20_000,
+        "x_new",
+        SpanStatus::Ok,
+        "new_x_value",
+        "model_new_x",
+        "user_shared_x",
+        vec![1.0, 0.0, 0.0, 0.0],
+        true,
+    );
+    let victim = make_kept_span(
+        tid_victim,
+        sid_victim,
+        base_ns + 11_000,
+        "victim_f2",
+        SpanStatus::Ok,
+        "victim_f2_value",
+        "model_victim",
+        &victim_user,
+        vec![0.0, 0.0, 1.0, 0.0],
+        false,
+    );
+
+    let f1_spans = vec![
+        make_kept_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 1_000,
+            "f1_a",
+            SpanStatus::Ok,
+            "f1_out_a",
+            "model_filler",
+            "user_f1",
+            vec![0.0, 1.0, 0.0, 0.0],
+            true,
+        ),
+        make_kept_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 2_000,
+            "f1_b",
+            SpanStatus::Ok,
+            "f1_out_b",
+            "model_filler",
+            "user_f1",
+            vec![0.0, 1.0, 0.0, 0.0],
+            true,
+        ),
+    ];
+    let f2_spans = vec![
+        old_x.clone(),
+        victim,
+        make_kept_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 12_000,
+            "f2_keep",
+            SpanStatus::Ok,
+            "f2_keep_out",
+            "model_filler",
+            "user_f2_keep",
+            vec![0.0, 1.0, 0.0, 0.0],
+            true,
+        ),
+    ];
+    let f3_spans = vec![
+        new_x.clone(),
+        make_kept_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 21_000,
+            "f3_keep",
+            SpanStatus::Ok,
+            "f3_keep_out",
+            "model_filler",
+            "user_f3_keep",
+            vec![0.0, 1.0, 0.0, 0.0],
+            true,
+        ),
+    ];
+    let f4_spans = vec![
+        make_kept_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 30_000,
+            "f4_a",
+            SpanStatus::Ok,
+            "f4_out_a",
+            "model_filler",
+            "user_f4",
+            vec![0.0, 1.0, 0.0, 0.0],
+            true,
+        ),
+        make_kept_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 31_000,
+            "f4_b",
+            SpanStatus::Ok,
+            "f4_out_b",
+            "model_filler",
+            "user_f4",
+            vec![0.0, 1.0, 0.0, 0.0],
+            true,
+        ),
+    ];
+
+    let mut store = ColumnarStore::open(&segs_dir).unwrap();
+    let f1_id = store.flush_spans(&f1_spans, 1, 7).unwrap().zonemap.segment_id;
+    let (f2_id, f2_path) = {
+        let s = store.flush_spans(&f2_spans, 1, 14).unwrap();
+        (s.zonemap.segment_id, s.path.clone())
+    };
+    let (f3_id, f3_path) = {
+        let s = store.flush_spans(&f3_spans, 1, 14).unwrap();
+        (s.zonemap.segment_id, s.path.clone())
+    };
+    let f4_id = store.flush_spans(&f4_spans, 1, 14).unwrap().zonemap.segment_id;
+    assert_eq!((f1_id, f2_id, f3_id, f4_id), (1, 2, 3, 4));
+
+    if let Some(cold_store) = cold_f2_and_f3 {
+        for (sid, path) in [(f2_id, &f2_path), (f3_id, &f3_path)] {
+            let remote_key = format!("cold/seg_{sid:06}.tseg");
+            cold_store.put(&remote_key, &fs::read(path).unwrap()).unwrap();
+            let tidx_local = tidx_path_for_segment(path);
+            if tidx_local.exists() {
+                cold_store
+                    .put(
+                        &format!("cold/seg_{sid:06}.tidx"),
+                        &fs::read(&tidx_local).unwrap(),
+                    )
+                    .unwrap();
+            }
+            assert!(store
+                .mark_segment_cold(sid, remote_key, Arc::clone(cold_store))
+                .unwrap());
+        }
+    }
+    drop(store);
+    fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+    FourFileFixture {
+        db_dir,
+        tid_x,
+        sid_x,
+        old_x,
+        new_x,
+        tid_victim,
+        victim_user,
+        f2_id,
+        f3_id,
+        expected_live_without_victim: 7,
+    }
+}
+
+fn now_unix_nanos_for_test() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_expected_x_via_select_populate_and_vector_search(
+    db: &TrajectDb,
+    tid_x: TraceId,
+    sid_x: SpanId,
+    expected_name: &str,
+    expected_output: &str,
+    expected_model: &str,
+    unexpected_model: &str,
+    expected_live_total: i64,
+    mv_name: &str,
+    ctx: &str,
+) {
+    let tid_hex = tid_x.to_hex();
+    let sid_hex = sid_x.to_hex();
+
+    // 1. SQL SELECT sees the expected copy of X and counts each span once.
+    let sel = db
+        .query(&format!(
+            "SELECT name, status_message, model FROM spans WHERE trace_id = '{tid_hex}' AND span_id = '{sid_hex}'"
+        ))
+        .expect("SELECT X");
+    assert_eq!(sel.rows.len(), 1, "{ctx}: expected 1 row for X, got {:?}", sel.rows);
+    assert_eq!(
+        sel.rows[0],
+        vec![
+            JsonValue::String(expected_name.into()),
+            JsonValue::String(expected_output.into()),
+            JsonValue::String(expected_model.into()),
+        ],
+        "{ctx}: SELECT returned wrong copy of X"
+    );
+    assert_eq!(
+        single_i64_cell(db, "SELECT count() FROM spans"),
+        expected_live_total,
+        "{ctx}: SELECT count() must count every unique span once"
+    );
+
+    // 2. Materialized view POPULATE counts every unique span once and picks the expected copy of X.
+    db.query(&format!(
+        "CREATE MATERIALIZED VIEW {mv_name} ENGINE = AggregatingMergeTree() ORDER BY model \
+         POPULATE AS SELECT model, countState() AS c FROM spans GROUP BY model"
+    ))
+    .expect("CREATE MATERIALIZED VIEW POPULATE");
+    let mv_rows = db
+        .query(&format!(
+            "SELECT model, countMerge(c) AS cnt FROM {mv_name} GROUP BY model ORDER BY model ASC"
+        ))
+        .expect("query POPULATE MV");
+    let mut mv_total = 0i64;
+    let mut saw_expected_model = false;
+    for row in &mv_rows.rows {
+        let m = row[0].as_str().expect("model string");
+        let cnt = row[1].as_i64().expect("count int");
+        assert_ne!(
+            m, unexpected_model,
+            "{ctx}: POPULATE MV must not contain losing model {unexpected_model}: {:?}",
+            mv_rows.rows
+        );
+        if m == expected_model {
+            assert_eq!(
+                cnt, 1,
+                "{ctx}: POPULATE MV must count X exactly once under {expected_model}: {:?}",
+                mv_rows.rows
+            );
+            saw_expected_model = true;
+        }
+        mv_total += cnt;
+    }
+    assert!(
+        saw_expected_model,
+        "{ctx}: POPULATE MV missing winning model {expected_model}: {:?}",
+        mv_rows.rows
+    );
+    assert_eq!(
+        mv_total, expected_live_total,
+        "{ctx}: POPULATE MV total row count mismatch: {:?}",
+        mv_rows.rows
+    );
+
+    // 3. Vector search counts every unique span once and returns the expected copy of X first.
+    let vec_res = db
+        .query(
+            "SELECT span_id, name, status_message FROM spans \
+             ORDER BY COSINE_DISTANCE(embedding, [1.0, 0.0, 0.0, 0.0]) LIMIT 50",
+        )
+        .expect("vector search");
+    assert_eq!(
+        vec_res.rows.len() as i64,
+        expected_live_total,
+        "{ctx}: vector search must count every unique span once, got {:?}",
+        vec_res.rows
+    );
+    let x_hits: Vec<&Vec<JsonValue>> = vec_res
+        .rows
+        .iter()
+        .filter(|r| r[0].as_str() == Some(sid_hex.as_str()))
+        .collect();
+    assert_eq!(
+        x_hits.len(),
+        1,
+        "{ctx}: vector search must return span X exactly once, got {x_hits:?}"
+    );
+    assert_eq!(
+        vec_res.rows[0],
+        vec![
+            JsonValue::String(sid_hex),
+            JsonValue::String(expected_name.into()),
+            JsonValue::String(expected_output.into()),
+        ],
+        "{ctx}: vector search top-1 must be winning copy of X"
+    );
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn single_file_rewrite_archive_to_tape_preserves_write_order_and_otlp_resend() {
+    let tmp = DirGuard::new("sfr_archive_tape_and_otlp");
+    let base_ns = now_unix_nanos_for_test().saturating_sub(5 * 86_400 * 1_000_000_000);
+    let fx = build_four_file_equal_max_lsn_fixture(&tmp.0, base_ns, None);
+    let tape_dir = tmp.0.join("tape");
+    fs::create_dir_all(&tape_dir).unwrap();
+    let tape_path = tape_dir.join("out.ttape");
+
+    {
+        let mut cfg = local_db_cfg(&fx.db_dir);
+        cfg.copy_allowed_dir = Some(tape_dir.clone());
+        let db = TrajectDb::open(cfg).expect("open db");
+
+        // Trigger step 3: delete one trace in file 2, then ARCHIVE TO TAPE.
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            fx.tid_victim.to_hex()
+        ))
+        .expect("DELETE victim in file 2");
+        db.query(&format!("ARCHIVE TO TAPE '{}'", tape_path.display()))
+            .expect("ARCHIVE TO TAPE");
+
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT status_message FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    fx.tid_x.to_hex(),
+                    fx.sid_x.to_hex()
+                )
+            ),
+            "new_x_value",
+            "ARCHIVE TO TAPE single-file rewrite must preserve new X"
+        );
+    }
+
+    // Verify file 2 was rewritten alone to a segment ID > file 3 with `replaces_segment_id = Some(2)`
+    // while file 3 kept its original segment number.
+    {
+        let store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+        assert!(
+            store.segments.iter().all(|s| s.zonemap.segment_id != fx.f2_id),
+            "file 2 must have been replaced"
+        );
+        let f3 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.segment_id == fx.f3_id)
+            .expect("file 3 must keep its segment ID");
+        assert_eq!(f3.zonemap.replaces_segment_id, None);
+        let rewritten_f2 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.replaces_segment_id == Some(fx.f2_id))
+            .expect("rewritten file 2 must carry replaces_segment_id = Some(2)");
+        assert!(
+            rewritten_f2.zonemap.segment_id > fx.f3_id,
+            "rewritten file 2 ({}) must have a higher segment ID than file 3 ({})",
+            rewritten_f2.zonemap.segment_id,
+            fx.f3_id
+        );
+        assert_eq!((rewritten_f2.zonemap.min_lsn, rewritten_f2.zonemap.max_lsn), (1, 14));
+    }
+
+    // Snapshot the post-step-3 directory to test OTLP resend of old X independently of FINAL.
+    let otlp_dir = tmp.0.join("db_otlp_resend");
+    copy_dir_recursive(&fx.db_dir, &otlp_dir);
+    {
+        let db = TrajectDb::open(local_db_cfg(&otlp_dir)).expect("open otlp resend db");
+        // Resending identical new_x is a true duplicate against file 3 and is skipped.
+        let dup_new = db
+            .ingest_spans_otlp_idempotent_as_role(vec![fx.new_x.clone()], None)
+            .expect("OTLP duplicate of new X");
+        assert_eq!(
+            dup_new.len(),
+            0,
+            "exact OTLP resend of currently-visible new X must be deduplicated"
+        );
+        // Resending old_x differs from currently-visible new_x (file 3) and must be written,
+        // NOT dropped against the higher-numbered single-file rewrite of file 2.
+        let inserted = db
+            .ingest_spans_otlp_idempotent_as_role(vec![fx.old_x.clone()], None)
+            .expect("OTLP resend of old X");
+        assert_eq!(
+            inserted.len(),
+            1,
+            "OTLP resend of old X must NOT be dropped as a duplicate of currently-visible new X"
+        );
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT status_message FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    fx.tid_x.to_hex(),
+                    fx.sid_x.to_hex()
+                )
+            ),
+            "old_x_value",
+            "after resending old X via OTLP, SELECT must show the resent old values"
+        );
+        // A subsequent identical resend of old_x now matches the newly written latest copy.
+        let dup_old = db
+            .ingest_spans_otlp_idempotent_as_role(vec![fx.old_x.clone()], None)
+            .expect("OTLP second resend of old X");
+        assert_eq!(
+            dup_old.len(),
+            0,
+            "second identical OTLP resend of old X must now match the latest stored copy"
+        );
+    }
+
+    // Reopen main post-step-3 DB: verify SELECT, POPULATE, vector search, then OPTIMIZE FINAL.
+    {
+        let db = TrajectDb::open(local_db_cfg(&fx.db_dir)).expect("reopen after ARCHIVE TO TAPE");
+        assert_expected_x_via_select_populate_and_vector_search(
+            &db,
+            fx.tid_x,
+            fx.sid_x,
+            "x_new",
+            "new_x_value",
+            "model_new_x",
+            "model_old_x",
+            fx.expected_live_without_victim,
+            "mv_after_tape",
+            "after ARCHIVE TO TAPE + reopen",
+        );
+
+        db.query("OPTIMIZE TABLE spans FINAL")
+            .expect("OPTIMIZE TABLE spans FINAL");
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT status_message FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    fx.tid_x.to_hex(),
+                    fx.sid_x.to_hex()
+                )
+            ),
+            "new_x_value",
+            "OPTIMIZE TABLE spans FINAL must keep new X"
+        );
+        assert_eq!(
+            single_i64_cell(
+                &db,
+                &format!(
+                    "SELECT count() FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    fx.tid_x.to_hex(),
+                    fx.sid_x.to_hex()
+                )
+            ),
+            1,
+            "OPTIMIZE TABLE spans FINAL must leave exactly one row for X"
+        );
+        assert!(
+            !fx.db_dir.join("lww_unreconciled").exists(),
+            "OPTIMIZE TABLE spans FINAL must clear lww_unreconciled"
+        );
+    }
+
+    // Confirm only a single physical copy of X remains on disk after FINAL.
+    {
+        let store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+        let mut physical_x = Vec::new();
+        for seg in &store.segments {
+            assert_eq!(
+                seg.zonemap.replaces_segment_id, None,
+                "multi-segment FINAL output must never set replaces_segment_id"
+            );
+            for sp in seg.read_all_spans().unwrap() {
+                if sp.trace_id == fx.tid_x && sp.span_id == fx.sid_x {
+                    physical_x.push(sp.status_message);
+                }
+            }
+        }
+        assert_eq!(
+            physical_x,
+            vec!["new_x_value".to_string()],
+            "FINAL must leave exactly 1 physical copy of X with new_x_value"
+        );
+    }
+}
+
+#[test]
+fn single_file_rewrite_apply_retention_cold_store_preserves_write_order() {
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let tmp = DirGuard::new("sfr_apply_retention_cold");
+    let now = now_unix_nanos_for_test();
+    let base_ns = now.saturating_sub(10 * 86_400 * 1_000_000_000);
+    let fx = build_four_file_equal_max_lsn_fixture(&tmp.0, base_ns, None);
+    let cold_dir = tmp.0.join("cold_store");
+    fs::create_dir_all(&cold_dir).unwrap();
+    let cold_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
+
+    {
+        let mut cfg = local_db_cfg(&fx.db_dir);
+        cfg.cold_store = Some(Arc::clone(&cold_store));
+        let db = TrajectDb::open(cfg).expect("open db with cold store");
+
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            fx.tid_victim.to_hex()
+        ))
+        .expect("DELETE victim in file 2");
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "to_cold".into(),
+            warm_after_secs: Some(86_400),
+            cold_after_secs: Some(2 * 86_400),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .expect("set retention policy");
+        db.query("APPLY RETENTION").expect("APPLY RETENTION to cold store");
+    }
+
+    // Verify file 2 was rewritten to a higher segment ID than file 3 and both are cold.
+    {
+        let mut store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+        let mounted = store.attach_cold_store(Arc::clone(&cold_store)).unwrap();
+        assert!(mounted >= 2, "expected cold segments mounted, got {mounted}");
+        let f3 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.segment_id == fx.f3_id)
+            .expect("file 3 must keep its segment ID");
+        assert!(f3.is_cold_remote());
+        let rewritten_f2 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.replaces_segment_id == Some(fx.f2_id))
+            .expect("rewritten file 2 must carry replaces_segment_id = Some(2)");
+        assert!(rewritten_f2.is_cold_remote());
+        assert!(rewritten_f2.zonemap.segment_id > fx.f3_id);
+    }
+
+    // Reopen with cold store attached and verify SELECT, POPULATE, and vector search.
+    let mut reopen_cfg = local_db_cfg(&fx.db_dir);
+    reopen_cfg.cold_store = Some(cold_store);
+    let db = TrajectDb::open(reopen_cfg).expect("reopen with cold store");
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        fx.expected_live_without_victim,
+        "mv_after_ret_cold",
+        "after APPLY RETENTION to cold store + reopen",
+    );
+}
+
+#[test]
+fn single_file_rewrite_retention_rule_mixed_file_two_preserves_write_order() {
+    use trajectdb::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let tmp = DirGuard::new("sfr_retention_rule_mixed_f2");
+    let now = now_unix_nanos_for_test();
+    let base_ns = now.saturating_sub(10 * 86_400 * 1_000_000_000);
+    let fx = build_four_file_equal_max_lsn_fixture(&tmp.0, base_ns, None);
+
+    {
+        let db = TrajectDb::open(local_db_cfg(&fx.db_dir)).expect("open db");
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "expire_untagged".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(2 * 86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![RetentionRule {
+                rule_id: "protect_keep".into(),
+                match_field: "keep".into(),
+                match_value: Some("yes".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .expect("set mixed retention rule policy");
+        db.query("APPLY RETENTION").expect("APPLY RETENTION mixed rule");
+    }
+
+    // Verify ONLY file 2 was rewritten to a higher segment ID while file 3 kept its number.
+    {
+        let store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+        assert!(store.segments.iter().all(|s| s.zonemap.segment_id != fx.f2_id));
+        let f3 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.segment_id == fx.f3_id)
+            .expect("file 3 must keep its exact segment ID");
+        assert_eq!(f3.zonemap.replaces_segment_id, None);
+        let rewritten_f2 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.replaces_segment_id == Some(fx.f2_id))
+            .expect("mixed-rewritten file 2 must carry replaces_segment_id = Some(2)");
+        assert!(rewritten_f2.zonemap.segment_id > fx.f3_id);
+    }
+
+    let db = TrajectDb::open(local_db_cfg(&fx.db_dir)).expect("reopen after retention rule");
+    assert_eq!(
+        single_i64_cell(
+            &db,
+            &format!(
+                "SELECT count() FROM spans WHERE trace_id = '{}'",
+                fx.tid_victim.to_hex()
+            )
+        ),
+        0,
+        "expired victim row in file 2 must be gone"
+    );
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        fx.expected_live_without_victim,
+        "mv_after_ret_rule",
+        "after mixed retention rule + reopen",
+    );
+}
+
+#[test]
+fn single_file_rewrite_cold_delete_user_file_two_preserves_write_order() {
+    let tmp = DirGuard::new("sfr_cold_delete_user_f2");
+    let base_ns = now_unix_nanos_for_test().saturating_sub(5 * 86_400 * 1_000_000_000);
+    let cold_dir = tmp.0.join("cold_store");
+    fs::create_dir_all(&cold_dir).unwrap();
+    let cold_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
+    let fx = build_four_file_equal_max_lsn_fixture(&tmp.0, base_ns, Some(&cold_store));
+
+    {
+        let mut cfg = local_db_cfg(&fx.db_dir);
+        cfg.cold_store = Some(Arc::clone(&cold_store));
+        let db = TrajectDb::open(cfg).expect("open db with cold files 2 and 3");
+
+        db.query(&format!("DELETE USER '{}'", fx.victim_user))
+            .expect("DELETE USER only in cold file 2");
+        assert_eq!(
+            single_i64_cell(
+                &db,
+                &format!("SELECT count() FROM spans WHERE user_id = '{}'", fx.victim_user)
+            ),
+            0,
+            "deleted user rows must be gone immediately"
+        );
+    }
+
+    // Verify cold file 2 was rewritten to a higher segment ID while cold file 3 kept its number.
+    {
+        let mut store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+        store.attach_cold_store(Arc::clone(&cold_store)).unwrap();
+        assert!(store.segments.iter().all(|s| s.zonemap.segment_id != fx.f2_id));
+        let f3 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.segment_id == fx.f3_id)
+            .expect("cold file 3 must keep its segment ID");
+        assert!(f3.is_cold_remote());
+        assert_eq!(f3.zonemap.replaces_segment_id, None);
+        let rewritten_f2 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.replaces_segment_id == Some(fx.f2_id))
+            .expect("rewritten file 2 must carry replaces_segment_id = Some(2)");
+        assert!(rewritten_f2.zonemap.segment_id > fx.f3_id);
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingObjectStore {
+        inner: Arc<dyn ObjectStore>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl ObjectStore for CountingObjectStore {
+        fn put(&self, key: &str, data: &[u8]) -> trajectdb::Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> trajectdb::Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> trajectdb::Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::Result<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> trajectdb::Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let otlp_dir = tmp.0.join("db_cold_del_otlp");
+    copy_dir_recursive(&fx.db_dir, &otlp_dir);
+
+    let mut reopen_cfg = local_db_cfg(&fx.db_dir);
+    reopen_cfg.cold_store = Some(Arc::clone(&cold_store));
+    let db = TrajectDb::open(reopen_cfg).expect("reopen after cold DELETE USER");
+    assert_eq!(
+        single_i64_cell(
+            &db,
+            &format!("SELECT count() FROM spans WHERE user_id = '{}'", fx.victim_user)
+        ),
+        0,
+        "deleted user rows must stay gone after reopen"
+    );
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        fx.expected_live_without_victim,
+        "mv_after_cold_del_user",
+        "after cold DELETE USER + reopen",
+    );
+    drop(db);
+
+    // Resending old X via OTLP while file 2 is local (rewritten) and file 3 is cold (higher
+    // write-order key) must store old X rather than dropping it against local file 2, and must
+    // inspect only file 3's in-memory zonemap with zero cold-bucket reads.
+    let cold_reads = Arc::new(AtomicUsize::new(0));
+    let counting_cold: Arc<dyn ObjectStore> = Arc::new(CountingObjectStore {
+        inner: cold_store,
+        reads: Arc::clone(&cold_reads),
+    });
+    let mut otlp_cfg = local_db_cfg(&otlp_dir);
+    otlp_cfg.cold_store = Some(counting_cold);
+    let otlp_db = TrajectDb::open(otlp_cfg).expect("open cold DELETE USER db for OTLP resend");
+    let reads_before = cold_reads.load(Ordering::Relaxed);
+    let inserted = otlp_db
+        .ingest_spans_otlp_idempotent_as_role(vec![fx.old_x.clone()], None)
+        .expect("OTLP resend of old X with cold file 3");
+    let reads_after = cold_reads.load(Ordering::Relaxed);
+    assert_eq!(
+        reads_after, reads_before,
+        "OTLP dedup check against cold file must inspect zonemap only with zero bucket reads"
+    );
+    assert_eq!(
+        inserted.len(),
+        1,
+        "OTLP resend of old X must be stored when a higher-key cold file may hold X"
+    );
+    assert_eq!(
+        single_string_cell(
+            &otlp_db,
+            &format!(
+                "SELECT status_message FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                fx.tid_x.to_hex(),
+                fx.sid_x.to_hex()
+            )
+        ),
+        "old_x_value",
+        "after OTLP resend of old X with cold file 3, SELECT must show the resent old values"
+    );
+    let dup_old = otlp_db
+        .ingest_spans_otlp_idempotent_as_role(vec![fx.old_x.clone()], None)
+        .expect("second identical OTLP resend of old X");
+    assert_eq!(
+        dup_old.len(),
+        0,
+        "second identical OTLP resend of old X must match the newly stored copy"
+    );
+}
+
+#[test]
+fn single_file_rewrite_shards_switch_to_write_order_at_apply_level_3() {
+    use trajectdb::cluster::apply_level::{encode_apply_level_state, LEVEL_SPAN_WRITE_ORDER};
+
+    let base_ns = now_unix_nanos_for_test().saturating_sub(5 * 86_400 * 1_000_000_000);
+
+    for level in [1u32, 2, 3] {
+        let is_l3 = level >= LEVEL_SPAN_WRITE_ORDER;
+        let (exp_name, exp_out, exp_model, unexp_model) = if is_l3 {
+            ("x_new", "new_x_value", "model_new_x", "model_old_x")
+        } else {
+            ("x_old", "old_x_value", "model_old_x", "model_new_x")
+        };
+
+        // Case A: Rewriting cold file 2 on a shard at levels 1 and 2 omits tag 14 and keeps
+        // v1.13.2 segment-ID order (`x_old`); at level 3 it writes tag 14 (`Some(f2_id)`) and
+        // reads `x_new`.
+        {
+            let tmp = DirGuard::new(&format!("sfr_shard_write_l{level}"));
+            let cold_dir = tmp.0.join("cold_store");
+            fs::create_dir_all(&cold_dir).unwrap();
+            let cold_store: Arc<dyn ObjectStore> =
+                Arc::new(LocalFsObjectStore::new(&cold_dir).unwrap());
+            let fx = build_four_file_equal_max_lsn_fixture(&tmp.0, base_ns, Some(&cold_store));
+            fs::write(
+                fx.db_dir.join("raft_apply_level.state"),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+
+            let mut cfg = local_db_cfg(&fx.db_dir);
+            cfg.cold_store = Some(Arc::clone(&cold_store));
+            let db = TrajectDb::open(cfg).expect("open shard db");
+            db.query(&format!("DELETE USER '{}'", fx.victim_user))
+                .expect("DELETE USER on shard");
+            drop(db);
+
+            {
+                let mut store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+                store.attach_cold_store(Arc::clone(&cold_store)).unwrap();
+                let rewritten = store
+                    .segments
+                    .iter()
+                    .find(|s| s.zonemap.segment_id > fx.f3_id && s.zonemap.segment_id != 4)
+                    .expect("rewritten file 2 must have highest segment ID");
+                let expected_replaces = is_l3.then_some(fx.f2_id);
+                assert_eq!(
+                    rewritten.zonemap.replaces_segment_id, expected_replaces,
+                    "shard at level {level} replaces_segment_id mismatch"
+                );
+            }
+
+            let mut reopen_cfg = local_db_cfg(&fx.db_dir);
+            reopen_cfg.cold_store = Some(cold_store);
+            let db = TrajectDb::open(reopen_cfg).expect("reopen shard db");
+            assert_expected_x_via_select_populate_and_vector_search(
+                &db,
+                fx.tid_x,
+                fx.sid_x,
+                exp_name,
+                exp_out,
+                exp_model,
+                unexp_model,
+                fx.expected_live_without_victim,
+                &format!("mv_shard_w_l{level}"),
+                &format!("shard write+read at level {level}"),
+            );
+        }
+
+        // Case B: A rewritten segment on disk carrying `replaces_segment_id = Some(2)` is ignored
+        // at levels 1 and 2 (`x_old`) and honored at level 3 (`x_new`).
+        {
+            let tmp = DirGuard::new(&format!("sfr_shard_read_l{level}"));
+            let fx = build_four_file_equal_max_lsn_fixture(&tmp.0, base_ns, None);
+            let tape_dir = tmp.0.join("tape");
+            fs::create_dir_all(&tape_dir).unwrap();
+            let tape_path = tape_dir.join("out.ttape");
+
+            // Rewrite file 2 in standalone mode so segment 5 carries `replaces_segment_id = Some(2)`.
+            {
+                let mut cfg = local_db_cfg(&fx.db_dir);
+                cfg.copy_allowed_dir = Some(tape_dir);
+                let db = TrajectDb::open(cfg).expect("open standalone db");
+                db.query(&format!(
+                    "DELETE FROM spans WHERE trace_id = '{}'",
+                    fx.tid_victim.to_hex()
+                ))
+                .expect("DELETE victim");
+                db.query(&format!("ARCHIVE TO TAPE '{}'", tape_path.display()))
+                    .expect("ARCHIVE TO TAPE");
+            }
+
+            // Confirm tag 14 is present on disk, then switch the folder to a shard at `level`.
+            {
+                let store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+                assert!(
+                    store
+                        .segments
+                        .iter()
+                        .any(|s| s.zonemap.replaces_segment_id == Some(fx.f2_id)
+                            && s.zonemap.segment_id > fx.f3_id),
+                    "precondition: rewritten file 2 must carry replaces_segment_id = Some(2)"
+                );
+            }
+            fs::write(
+                fx.db_dir.join("raft_apply_level.state"),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+
+            let db = TrajectDb::open(local_db_cfg(&fx.db_dir))
+                .expect("open shard db over tagged segment");
+            assert_expected_x_via_select_populate_and_vector_search(
+                &db,
+                fx.tid_x,
+                fx.sid_x,
+                exp_name,
+                exp_out,
+                exp_model,
+                unexp_model,
+                fx.expected_live_without_victim,
+                &format!("mv_shard_r_l{level}"),
+                &format!("shard read over tag 14 at level {level}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn single_file_rewrite_publish_and_compact_once_preserves_write_order() {
+    let tmp = DirGuard::new("sfr_publish_compact_once");
+    let base_ns = now_unix_nanos_for_test().saturating_sub(5 * 86_400 * 1_000_000_000);
+    let fx = build_four_file_equal_max_lsn_fixture(&tmp.0, base_ns, None);
+    let obj_dir = tmp.0.join("obj_store");
+    let scratch_dir = tmp.0.join("compactor_scratch");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let obj_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let prefix = "trajectdb/sfr_publish_compact_once";
+
+    // Delete victim row in file 2 so publishing rewrites file 2 alone with a higher segment ID.
+    {
+        let db = TrajectDb::open(local_db_cfg(&fx.db_dir)).expect("open local db");
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            fx.tid_victim.to_hex()
+        ))
+        .expect("DELETE victim in file 2");
+    }
+
+    {
+        let mut store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+        store
+            .publish_local_segments_to_object_store(Arc::clone(&obj_store), prefix, "writer-1")
+            .expect("publish_local_segments_to_object_store");
+    }
+
+    // Verify manifest stays v1.13.2-compatible while the uploaded replacement .tseg carries tag 14.
+    let catalog = ManifestCatalog::new(Arc::clone(&obj_store), prefix);
+    let manifest_before = catalog.load_latest().unwrap().expect("manifest after publish");
+    let manifest_keys = obj_store.list(&format!("{prefix}/manifests")).unwrap();
+    assert!(!manifest_keys.is_empty());
+    for mk in &manifest_keys {
+        let raw = String::from_utf8(obj_store.get(mk).unwrap()).unwrap();
+        assert!(
+            !raw.contains("replaces_segment_id"),
+            "object-store manifest must not serialize replaces_segment_id"
+        );
+    }
+    let published_segs = manifest_before.all_segments(obj_store.as_ref()).unwrap();
+    assert_eq!(published_segs.len(), 4);
+    assert!(published_segs.iter().all(|s| s.segment_id != fx.f2_id));
+    let rewritten_entry = published_segs
+        .iter()
+        .find(|s| s.segment_id > 4)
+        .expect("rewritten file 2 must have segment_id > 4");
+    let reopened_remote = trajectdb::storage::columnar_seg::ColumnarSegment::open_remote(
+        scratch_dir.join(&rewritten_entry.filename),
+        rewritten_entry.object_key.clone(),
+        rewritten_entry.file_size_bytes,
+        Arc::clone(&obj_store),
+        None,
+    )
+    .unwrap();
+    assert_eq!(reopened_remote.zonemap.replaces_segment_id, Some(fx.f2_id));
+    assert_eq!(
+        (reopened_remote.zonemap.min_lsn, reopened_remote.zonemap.max_lsn),
+        (1, 14)
+    );
+
+    // Run StatelessCompactor::compact_once across all four files: must order by opened files so
+    // new X in file 3 beats old X in rewritten file 2 (seg 5).
+    let compactor = StatelessCompactor::new(
+        "worker-sfr-1",
+        Arc::clone(&obj_store),
+        prefix,
+        &scratch_dir,
+        None,
+    )
+    .unwrap();
+    let rep = compactor.compact_once(16, 100_000).unwrap();
+    assert!(rep.committed, "compact_once must commit the 4-segment merge");
+    assert_eq!(rep.input_segments, 4);
+
+    let manifest_after = catalog.load_latest().unwrap().expect("manifest after compact");
+    let after_segs = manifest_after.all_segments(obj_store.as_ref()).unwrap();
+    assert_eq!(after_segs.len(), 1, "all 4 files must compact into 1 output file");
+    let compacted_seg = trajectdb::storage::columnar_seg::ColumnarSegment::open_remote(
+        scratch_dir.join(&after_segs[0].filename),
+        after_segs[0].object_key.clone(),
+        after_segs[0].file_size_bytes,
+        Arc::clone(&obj_store),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        compacted_seg.zonemap.replaces_segment_id, None,
+        "multi-segment compaction output must never set replaces_segment_id"
+    );
+
+    // Reopen from object storage and verify SELECT, POPULATE, and vector search see new X once.
+    let db = TrajectDb::open(object_store_db_cfg(
+        &tmp.0.join("reopen_after_compact"),
+        Arc::clone(&obj_store),
+        prefix,
+    ))
+    .expect("reopen object-store db after compact_once");
+    assert_eq!(
+        single_i64_cell(
+            &db,
+            &format!(
+                "SELECT count() FROM spans WHERE trace_id = '{}'",
+                fx.tid_victim.to_hex()
+            )
+        ),
+        0,
+        "deleted victim row must stay absent after publish + compact_once"
+    );
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        fx.expected_live_without_victim,
+        "mv_after_s3_compact",
+        "after publish + compact_once + reopen",
+    );
+    drop(db);
+
+    let db2 = TrajectDb::open(object_store_db_cfg(
+        &tmp.0.join("reopen_after_compact_2"),
+        obj_store,
+        prefix,
+    ))
+    .expect("second reopen after compact_once");
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db2,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        fx.expected_live_without_victim,
+        "mv_after_s3_compact_2",
+        "after publish + compact_once + second reopen",
+    );
+}
+
+#[test]
+fn single_file_rewrite_publish_and_compact_once_pinned_file_three_and_later_file() {
+    let tmp = DirGuard::new("sfr_publish_compact_pinned_f3");
+    let base_ns = now_unix_nanos_for_test().saturating_sub(5 * 86_400 * 1_000_000_000);
+    let fx = build_four_file_equal_max_lsn_fixture(&tmp.0, base_ns, None);
+    let obj_dir = tmp.0.join("obj_store");
+    let scratch_dir = tmp.0.join("compactor_scratch");
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let obj_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let prefix = "trajectdb/sfr_publish_compact_pinned";
+
+    let make_later_span = |start_ns: u64, name: &str| {
+        let mut sp = plain_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            start_ns,
+            name,
+            SpanStatus::Ok,
+            "",
+        );
+        sp.status_message = format!("{name}_out");
+        sp.model = "model_filler".into();
+        sp.user_id = format!("user_{name}");
+        sp.embedding = Some(vec![0.0, 1.0, 0.0, 0.0]);
+        sp
+    };
+
+    // Add the later file [15, 16] (seg 5) before deleting in file 2 and publishing.
+    let f5_id = {
+        let mut store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+        let s5 = store
+            .flush_spans(&[make_later_span(base_ns + 40_000, "f5_later")], 15, 16)
+            .unwrap();
+        s5.zonemap.segment_id
+    };
+    assert_eq!(f5_id, 5);
+
+    // Delete victim row in file 2, then publish all local files to object storage.
+    {
+        let db = TrajectDb::open(local_db_cfg(&fx.db_dir)).expect("open local db");
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            fx.tid_victim.to_hex()
+        ))
+        .expect("DELETE victim in file 2");
+    }
+    {
+        let mut store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+        store
+            .publish_local_segments_to_object_store(Arc::clone(&obj_store), prefix, "writer-1")
+            .expect("publish_local_segments_to_object_store");
+    }
+
+    let expected_5files_total = fx.expected_live_without_victim + 1;
+
+    // Live reader before compact_once sees new X once across SELECT, POPULATE, and vector search.
+    let db_live = TrajectDb::open(object_store_db_cfg(
+        &tmp.0.join("reader_live"),
+        Arc::clone(&obj_store),
+        prefix,
+    ))
+    .expect("open live object-store reader");
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db_live,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        expected_5files_total,
+        "mv_before_pinned_compact",
+        "before compact_once with pinned file 3",
+    );
+
+    // Pin file 3 and run compact_once: initial choice [seg 4 [1,14], seg 6 [1,14] (replaces=2),
+    // seg 5 [15,16]] starts inside equal-max_lsn=14 and holds a single-file rewrite, so
+    // compact_once must re-choose without starting there and must NOT promote old X over file 3.
+    let f3_id = fx.f3_id;
+    let compactor = StatelessCompactor::new(
+        "worker-sfr-pinned",
+        Arc::clone(&obj_store),
+        prefix,
+        &scratch_dir,
+        None,
+    )
+    .unwrap()
+    .with_segment_pin_checker(Arc::new(move |sid| sid == f3_id));
+
+    let rep = compactor.compact_once(16, 100_000).unwrap();
+    assert!(
+        !rep.committed,
+        "compact_once must not merge a slice starting inside equal-max_lsn=14 holding rewritten file 2"
+    );
+
+    db_live
+        .refresh_object_store_manifest()
+        .expect("refresh live reader after pinned compact_once");
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db_live,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        expected_5files_total,
+        "mv_live_after_pinned_compact",
+        "live reader after pinned compact_once",
+    );
+
+    let db_reopen = TrajectDb::open(object_store_db_cfg(
+        &tmp.0.join("reopen_after_pinned_compact"),
+        Arc::clone(&obj_store),
+        prefix,
+    ))
+    .expect("reopen after pinned compact_once");
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db_reopen,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        expected_5files_total,
+        "mv_reopen_after_pinned_compact",
+        "reopen after pinned compact_once",
+    );
+    drop(db_reopen);
+
+    // Add a second later file [17, 18] so re-choosing without starting inside max_lsn=14 commits
+    // ONLY the safe later slice [15, 16] + [17, 18] while leaving group 14 and pinned file 3 intact.
+    {
+        let mut store = ColumnarStore::open(fx.db_dir.join("segments")).unwrap();
+        let s7 = store
+            .flush_spans(&[make_later_span(base_ns + 50_000, "f7_later")], 17, 18)
+            .unwrap();
+        assert_eq!(s7.zonemap.segment_id, 7);
+        store
+            .publish_local_segments_to_object_store(Arc::clone(&obj_store), prefix, "writer-2")
+            .expect("publish [17, 18]");
+    }
+    let rep2 = compactor.compact_once(16, 100_000).unwrap();
+    assert!(
+        rep2.committed,
+        "compact_once must re-choose and commit the safe later files [15,16] + [17,18]"
+    );
+    assert_eq!(
+        rep2.input_segments, 2,
+        "re-chosen batch must merge only the two later files without touching equal-max_lsn=14"
+    );
+
+    let catalog = ManifestCatalog::new(Arc::clone(&obj_store), prefix);
+    let latest_segs = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(obj_store.as_ref())
+        .unwrap();
+    assert!(
+        latest_segs.iter().any(|s| s.segment_id == f3_id),
+        "pinned file 3 must remain active"
+    );
+    assert_eq!(
+        latest_segs.iter().filter(|s| s.max_lsn == 14).count(),
+        3,
+        "all three equal-max_lsn=14 files must stay untouched when file 3 is pinned"
+    );
+
+    let expected_6files_total = expected_5files_total + 1;
+    db_live
+        .refresh_object_store_manifest()
+        .expect("refresh live reader after re-chosen compact_once");
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db_live,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        expected_6files_total,
+        "mv_live_after_rechosen_compact",
+        "live reader after re-chosen compact_once",
+    );
+    drop(db_live);
+
+    let db_final = TrajectDb::open(object_store_db_cfg(
+        &tmp.0.join("reopen_after_rechosen_compact"),
+        obj_store,
+        prefix,
+    ))
+    .expect("reopen after re-chosen compact_once");
+    assert_expected_x_via_select_populate_and_vector_search(
+        &db_final,
+        fx.tid_x,
+        fx.sid_x,
+        "x_new",
+        "new_x_value",
+        "model_new_x",
+        "model_old_x",
+        expected_6files_total,
+        "mv_reopen_after_rechosen_compact",
+        "reopen after re-chosen compact_once",
+    );
+}
+
+#[test]
+fn single_file_rewrite_vacuum_reclaim_offload_restore_from_tape_preserves_write_order() {
+    let tmp = DirGuard::new("sfr_vacuum_reclaim_offload_restore");
+    let db_dir = tmp.0.join("db");
+    let segs_dir = db_dir.join("segments");
+    let tape_dir = tmp.0.join("tape");
+    fs::create_dir_all(&segs_dir).unwrap();
+    fs::create_dir_all(&tape_dir).unwrap();
+    let tape_path = tape_dir.join("file3_offload.ttape");
+
+    let base_ns = now_unix_nanos_for_test().saturating_sub(5 * 86_400 * 1_000_000_000);
+    let tid_x = TraceId::new_random();
+    let sid_x = SpanId::new_random();
+    let tid_victim = TraceId::new_random();
+    let sid_victim = SpanId::new_random();
+
+    let make_span = |tid: TraceId,
+                     sid: SpanId,
+                     start_ns: u64,
+                     name: &str,
+                     status: SpanStatus,
+                     output: &str,
+                     model: &str,
+                     emb: Vec<f32>|
+     -> Span {
+        let mut sp = plain_span(tid, sid, start_ns, name, status, "");
+        sp.status_message = output.into();
+        sp.model = model.into();
+        sp.embedding = Some(emb);
+        sp
+    };
+
+    // File 2 ([1, 14], later start_ns) holds older X + victim + filler.
+    // File 3 ([1, 14], earlier start_ns <= cutoff) holds newer X + filler so
+    // `ARCHIVE TO TAPE '...' BEFORE <cutoff> OFFLOAD` offloads ONLY file 3.
+    let cutoff_ns = base_ns + 5_000;
+    let f2_spans = vec![
+        make_span(
+            tid_x,
+            sid_x,
+            base_ns + 20_000,
+            "x_old",
+            SpanStatus::Unset,
+            "old_x_value",
+            "model_old_x",
+            vec![1.0, 0.0, 0.0, 0.0],
+        ),
+        make_span(
+            tid_victim,
+            sid_victim,
+            base_ns + 21_000,
+            "victim_f2",
+            SpanStatus::Ok,
+            "victim_f2_value",
+            "model_victim",
+            vec![0.0, 0.0, 1.0, 0.0],
+        ),
+        make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 22_000,
+            "f2_keep",
+            SpanStatus::Ok,
+            "f2_keep_out",
+            "model_filler",
+            vec![0.0, 1.0, 0.0, 0.0],
+        ),
+    ];
+    let f3_spans = vec![
+        make_span(
+            tid_x,
+            sid_x,
+            base_ns + 1_000,
+            "x_new",
+            SpanStatus::Ok,
+            "new_x_value",
+            "model_new_x",
+            vec![1.0, 0.0, 0.0, 0.0],
+        ),
+        make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 2_000,
+            "f3_keep",
+            SpanStatus::Ok,
+            "f3_keep_out",
+            "model_filler",
+            vec![0.0, 1.0, 0.0, 0.0],
+        ),
+    ];
+
+    let (f2_id, f3_id) = {
+        let mut store = ColumnarStore::open(&segs_dir).unwrap();
+        let id2 = store.flush_spans(&f2_spans, 1, 14).unwrap().zonemap.segment_id;
+        let id3 = store.flush_spans(&f3_spans, 1, 14).unwrap().zonemap.segment_id;
+        assert!(id2 < id3);
+        (id2, id3)
+    };
+    fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+    // Exact order: offload file 3 to tape, delete a row in file 2, VACUUM (reclaims file 2 alone
+    // to a new higher segment ID), then RESTORE FROM TAPE (brings file 3 back).
+    {
+        let mut cfg = local_db_cfg(&db_dir);
+        cfg.copy_allowed_dir = Some(tape_dir.clone());
+        let db = TrajectDb::open(cfg).expect("open db");
+
+        db.query(&format!(
+            "ARCHIVE TO TAPE '{}' BEFORE {cutoff_ns} OFFLOAD",
+            tape_path.display()
+        ))
+        .expect("ARCHIVE TO TAPE BEFORE OFFLOAD");
+
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            tid_victim.to_hex()
+        ))
+        .expect("DELETE victim in file 2");
+
+        db.query("VACUUM").expect("VACUUM single-file delete reclaim");
+
+        db.query(&format!("RESTORE FROM TAPE '{}'", tape_path.display()))
+            .expect("RESTORE FROM TAPE");
+
+        assert_expected_x_via_select_populate_and_vector_search(
+            &db,
+            tid_x,
+            sid_x,
+            "x_new",
+            "new_x_value",
+            "model_new_x",
+            "model_old_x",
+            3,
+            "mv_after_vacuum_offload_restore",
+            "after OFFLOAD + DELETE + VACUUM + RESTORE FROM TAPE",
+        );
+    }
+
+    // Verify rewritten file 2 carries replaces_segment_id = Some(f2_id) with segment_id > f3_id,
+    // while restored file 3 kept its exact original segment ID.
+    {
+        let store = ColumnarStore::open(&segs_dir).unwrap();
+        assert!(store.segments.iter().all(|s| s.zonemap.segment_id != f2_id));
+        let f3 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.segment_id == f3_id)
+            .expect("restored file 3 must keep its original segment ID");
+        assert_eq!(f3.zonemap.replaces_segment_id, None);
+        let rewritten_f2 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.replaces_segment_id == Some(f2_id))
+            .expect("VACUUM single-file delete reclaim must set replaces_segment_id = Some(f2_id)");
+        assert!(
+            rewritten_f2.zonemap.segment_id > f3_id,
+            "rewritten file 2 ({}) must have a higher segment ID than file 3 ({f3_id})",
+            rewritten_f2.zonemap.segment_id
+        );
+        assert_eq!(
+            (rewritten_f2.zonemap.min_lsn, rewritten_f2.zonemap.max_lsn),
+            (1, 14)
+        );
+    }
+
+    // Reopen from disk and confirm SELECT, POPULATE, vector search, and FINAL all keep new X.
+    {
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("reopen after restore");
+        assert_expected_x_via_select_populate_and_vector_search(
+            &db,
+            tid_x,
+            sid_x,
+            "x_new",
+            "new_x_value",
+            "model_new_x",
+            "model_old_x",
+            3,
+            "mv_reopen_after_vacuum_offload_restore",
+            "after reopen following OFFLOAD + VACUUM + RESTORE",
+        );
+        db.query("OPTIMIZE TABLE spans FINAL")
+            .expect("OPTIMIZE TABLE spans FINAL");
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT status_message FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_x.to_hex(),
+                    sid_x.to_hex()
+                )
+            ),
+            "new_x_value",
+            "FINAL must keep new X"
+        );
+    }
+
+    // Multi-segment merge (FINAL) must never set replaces_segment_id.
+    {
+        let store = ColumnarStore::open(&segs_dir).unwrap();
+        assert!(store.segments.iter().all(|s| s.zonemap.replaces_segment_id.is_none()));
+    }
+}
+
+#[test]
+fn single_file_rewrite_final_offload_restore_from_tape_preserves_write_order() {
+    let tmp = DirGuard::new("sfr_final_offload_restore");
+    let db_dir = tmp.0.join("db");
+    let segs_dir = db_dir.join("segments");
+    let tape_dir = tmp.0.join("tape");
+    fs::create_dir_all(&segs_dir).unwrap();
+    fs::create_dir_all(&tape_dir).unwrap();
+    let tape_path = tape_dir.join("file3_offload_final.ttape");
+
+    let base_ns = now_unix_nanos_for_test().saturating_sub(5 * 86_400 * 1_000_000_000);
+    let tid_x = TraceId::new_random();
+    let sid_x = SpanId::new_random();
+    let tid_victim = TraceId::new_random();
+    let sid_victim = SpanId::new_random();
+
+    let make_span = |tid: TraceId,
+                     sid: SpanId,
+                     start_ns: u64,
+                     name: &str,
+                     status: SpanStatus,
+                     output: &str,
+                     model: &str,
+                     emb: Vec<f32>|
+     -> Span {
+        let mut sp = plain_span(tid, sid, start_ns, name, status, "");
+        sp.status_message = output.into();
+        sp.model = model.into();
+        sp.embedding = Some(emb);
+        sp
+    };
+
+    // File 2 ([1, 14], later start_ns) holds older X (no _version) + victim + filler (with
+    // `_version=1` so restoring file 3 re-enables read-time LWW dedup automatically).
+    // File 3 ([1, 14], earlier start_ns <= cutoff) holds newer X (no _version) + filler so
+    // `ARCHIVE TO TAPE '...' BEFORE <cutoff> OFFLOAD` offloads ONLY file 3.
+    let cutoff_ns = base_ns + 5_000;
+    let mut f2_keep = make_span(
+        TraceId::new_random(),
+        SpanId::new_random(),
+        base_ns + 22_000,
+        "f2_keep",
+        SpanStatus::Ok,
+        "f2_keep_out",
+        "model_filler",
+        vec![0.0, 1.0, 0.0, 0.0],
+    );
+    f2_keep.attributes.insert("_version".into(), JsonValue::Int(1));
+    let f2_spans = vec![
+        make_span(
+            tid_x,
+            sid_x,
+            base_ns + 20_000,
+            "x_old",
+            SpanStatus::Unset,
+            "old_x_value",
+            "model_old_x",
+            vec![1.0, 0.0, 0.0, 0.0],
+        ),
+        make_span(
+            tid_victim,
+            sid_victim,
+            base_ns + 21_000,
+            "victim_f2",
+            SpanStatus::Ok,
+            "victim_f2_value",
+            "model_victim",
+            vec![0.0, 0.0, 1.0, 0.0],
+        ),
+        f2_keep,
+    ];
+    let f3_spans = vec![
+        make_span(
+            tid_x,
+            sid_x,
+            base_ns + 1_000,
+            "x_new",
+            SpanStatus::Ok,
+            "new_x_value",
+            "model_new_x",
+            vec![1.0, 0.0, 0.0, 0.0],
+        ),
+        make_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            base_ns + 2_000,
+            "f3_keep",
+            SpanStatus::Ok,
+            "f3_keep_out",
+            "model_filler",
+            vec![0.0, 1.0, 0.0, 0.0],
+        ),
+    ];
+
+    let (f2_id, f3_id) = {
+        let mut store = ColumnarStore::open(&segs_dir).unwrap();
+        let id2 = store.flush_spans(&f2_spans, 1, 14).unwrap().zonemap.segment_id;
+        let id3 = store.flush_spans(&f3_spans, 1, 14).unwrap().zonemap.segment_id;
+        assert!(id2 < id3);
+        (id2, id3)
+    };
+    fs::write(db_dir.join("lww_unreconciled"), b"1").unwrap();
+
+    // Offload file 3 to tape, delete a row in file 2, run OPTIMIZE TABLE spans FINAL (which runs
+    // tenant-partitioned compaction over ONLY file 2), then RESTORE FROM TAPE (brings file 3 back).
+    {
+        let mut cfg = local_db_cfg(&db_dir);
+        cfg.copy_allowed_dir = Some(tape_dir.clone());
+        let db = TrajectDb::open(cfg).expect("open db");
+
+        db.query(&format!(
+            "ARCHIVE TO TAPE '{}' BEFORE {cutoff_ns} OFFLOAD",
+            tape_path.display()
+        ))
+        .expect("ARCHIVE TO TAPE BEFORE OFFLOAD");
+
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            tid_victim.to_hex()
+        ))
+        .expect("DELETE victim in file 2");
+
+        db.query("OPTIMIZE TABLE spans FINAL")
+            .expect("OPTIMIZE TABLE spans FINAL on single remaining file 2");
+
+        db.query(&format!("RESTORE FROM TAPE '{}'", tape_path.display()))
+            .expect("RESTORE FROM TAPE");
+
+        assert_expected_x_via_select_populate_and_vector_search(
+            &db,
+            tid_x,
+            sid_x,
+            "x_new",
+            "new_x_value",
+            "model_new_x",
+            "model_old_x",
+            3,
+            "mv_after_final_offload_restore",
+            "after OFFLOAD + DELETE + FINAL + RESTORE FROM TAPE",
+        );
+    }
+
+    // Verify rewritten file 2 carries replaces_segment_id = Some(f2_id) with segment_id > f3_id,
+    // while restored file 3 kept its exact original segment ID.
+    {
+        let store = ColumnarStore::open(&segs_dir).unwrap();
+        assert!(store.segments.iter().all(|s| s.zonemap.segment_id != f2_id));
+        let f3 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.segment_id == f3_id)
+            .expect("restored file 3 must keep its original segment ID");
+        assert_eq!(f3.zonemap.replaces_segment_id, None);
+        let rewritten_f2 = store
+            .segments
+            .iter()
+            .find(|s| s.zonemap.replaces_segment_id == Some(f2_id))
+            .expect("FINAL single-file rewrite must set replaces_segment_id = Some(f2_id)");
+        assert!(
+            rewritten_f2.zonemap.segment_id > f3_id,
+            "rewritten file 2 ({}) must have a higher segment ID than file 3 ({f3_id})",
+            rewritten_f2.zonemap.segment_id
+        );
+        assert_eq!(
+            (rewritten_f2.zonemap.min_lsn, rewritten_f2.zonemap.max_lsn),
+            (1, 14)
+        );
+    }
+
+    // Reopen from disk and confirm SELECT, POPULATE, vector search, and a subsequent multi-file
+    // FINAL all keep new X and clear replaces_segment_id on the multi-file merged output.
+    {
+        let db = TrajectDb::open(local_db_cfg(&db_dir)).expect("reopen after restore");
+        assert_expected_x_via_select_populate_and_vector_search(
+            &db,
+            tid_x,
+            sid_x,
+            "x_new",
+            "new_x_value",
+            "model_new_x",
+            "model_old_x",
+            3,
+            "mv_reopen_after_final_offload_restore",
+            "after reopen following OFFLOAD + FINAL + RESTORE",
+        );
+        db.query("OPTIMIZE TABLE spans FINAL")
+            .expect("multi-file OPTIMIZE TABLE spans FINAL");
+        assert_eq!(
+            single_string_cell(
+                &db,
+                &format!(
+                    "SELECT status_message FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                    tid_x.to_hex(),
+                    sid_x.to_hex()
+                )
+            ),
+            "new_x_value",
+            "multi-file FINAL must keep new X"
+        );
+    }
+
+    {
+        let store = ColumnarStore::open(&segs_dir).unwrap();
+        assert!(store.segments.iter().all(|s| s.zonemap.replaces_segment_id.is_none()));
     }
 }

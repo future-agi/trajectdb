@@ -2750,7 +2750,7 @@ impl StatelessIngestorCore {
         let min_lsn = seg_id;
         let max_lsn = seg_id.saturating_add(batch.len() as u64);
         let kr_owned = self.key_ring.as_deref().cloned();
-        let seg = ColumnarSegment::write_with_segment_options(
+        let seg = ColumnarSegment::write_with_segment_options_order(
             &scratch_dir,
             seg_id,
             batch,
@@ -2762,7 +2762,9 @@ impl StatelessIngestorCore {
                 allow_mmap: false,
                 build_fst: true,
                 profile: crate::codec::compress::CompressionProfile::Balanced,
+                replaces_segment_id: None,
             },
+            true,
         )
         .map_err(segment_encode_error)?;
 

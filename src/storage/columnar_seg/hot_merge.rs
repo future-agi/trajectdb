@@ -26,6 +26,11 @@ pub(crate) struct HotMergePlan {
     compression_profile: CompressionProfile,
     write_order: bool,
     lww_read_dedup_needed: bool,
+    lww_tombstones: Option<(
+        crate::engine::LwwTombstoneSnapshot,
+        Option<KeyRing>,
+        LwwTombstoneMergePolicy,
+    )>,
 }
 
 pub(crate) struct HotMergeOutput {
@@ -35,6 +40,9 @@ pub(crate) struct HotMergeOutput {
     pub superseded_refs: Vec<crate::model::ids::Hash256>,
     row_sources: Vec<Vec<(u64, u32)>>,
     pub dropped_tombstones: usize,
+    pub lww_tombstone_lookup_failed: bool,
+    pub lww_tombstone_kept_marked_rows: bool,
+    pub dropped_by_lww_tombstone_marks: usize,
 }
 
 struct MergedRow {
@@ -74,7 +82,7 @@ impl ColumnarStore {
         // Leave headroom below the shared `.tidx` reader cap so merged FST dictionaries and
         // optional TIXE envelopes stay safely inside the limit without wasted merge passes.
         let tidx_batch_budget = (max_tidx_file_bytes() / 4).saturating_mul(3).max(1);
-        let write_order = self.write_order();
+        let write_order = self.stores_in_write_order();
         let (active_batches, merging, reclaim) = if !write_order {
             let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
                 std::collections::BTreeMap::new();
@@ -163,7 +171,7 @@ impl ColumnarStore {
         } else {
             let (all_sorted, runs, run_issues) = write_order_runs(
                 &self.segments,
-                |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
+                |s| (s.zonemap.min_lsn, segment_write_order_key(s)),
                 |s| {
                     if !s.is_cold_remote()
                         && !pinned(s.zonemap.segment_id)
@@ -242,11 +250,21 @@ impl ColumnarStore {
             compression_profile: self.compression_profile,
             write_order,
             lww_read_dedup_needed,
+            lww_tombstones: None,
         })
     }
 }
 
 impl HotMergePlan {
+    pub(crate) fn set_lww_tombstones(
+        &mut self,
+        snapshot: crate::engine::LwwTombstoneSnapshot,
+        key_ring: Option<KeyRing>,
+        policy: LwwTombstoneMergePolicy,
+    ) {
+        self.lww_tombstones = Some((snapshot, key_ring, policy));
+    }
+
     pub(crate) fn has_barrier_conflict(&self, watermark_barriers: &[u64]) -> bool {
         if watermark_barriers.is_empty() {
             return false;
@@ -424,14 +442,19 @@ impl HotMergePlan {
             superseded_refs: Vec::new(),
             row_sources: Vec::new(),
             dropped_tombstones: 0,
+            lww_tombstone_lookup_failed: false,
+            lww_tombstone_kept_marked_rows: false,
+            dropped_by_lww_tombstone_marks: 0,
         };
+        let mut lww_tomb_state = LwwTombstonePassState::default();
         let mut next_offset = 0u64;
         let write_bounded = |out: &mut HotMergeOutput,
                              next_off: &mut u64,
                              spans: &[Span],
                              sources: Vec<(u64, u32)>,
                              min_lsn: u64,
-                             max_lsn: u64|
+                             max_lsn: u64,
+                             replaces_segment_id: Option<u64>|
          -> Result<Vec<u64>> {
             debug_assert_eq!(spans.len(), sources.len());
             check_shutdown()?;
@@ -445,6 +468,7 @@ impl HotMergePlan {
                     key_ring: self.key_ring.clone(),
                     merkle_handle: self.merkle.as_ref(),
                     profile: self.compression_profile,
+                    replaces_segment_id,
                 },
                 || {
                     if *next_off >= self.reserved_ids {
@@ -485,7 +509,7 @@ impl HotMergePlan {
                     .iter()
                     .map(|&idx| segment_write_order_key(&self.segments[idx]))
                     .min()
-                    .unwrap_or((0, 0)),
+                    .unwrap_or((0, 0, 0)),
                 HotMergeStep::Reclaim(idx) => segment_write_order_key(&self.segments[idx]),
             });
         }
@@ -558,18 +582,47 @@ impl HotMergePlan {
                 continue;
             }
             let mut entries: Vec<(Span, (u64, u32))> = Vec::with_capacity(merged.len());
-            for row in merged.into_values() {
-                let (_, del, _, sp) = row
-                    .merger
-                    .finalize_with_superseded_refs(&mut output.superseded_refs);
-                if del {
-                    if retain_tombstones {
-                        entries.push((sp.compact_tombstone_copy(), row.source));
-                    } else {
+            if !retain_tombstones
+                && let Some((ref tombs, ref tomb_kr, policy)) = self.lww_tombstones
+                && !tombs.is_empty()
+            {
+                let mut rows: Vec<(SpanLwwKey, MergedRow)> = merged.into_iter().collect();
+                reconcile_lww_tombstone_marks(
+                    &mut rows,
+                    "hot_merge",
+                    |r| &r.merger,
+                    |r| &mut r.merger,
+                    tombs,
+                    tomb_kr.as_ref(),
+                    policy,
+                    &mut output.superseded_refs,
+                    &mut lww_tomb_state,
+                    check_shutdown,
+                )?;
+                for (_, row) in rows {
+                    let (_, del, _, sp) = row
+                        .merger
+                        .finalize_with_superseded_refs(&mut output.superseded_refs);
+                    if del {
                         output.dropped_tombstones += 1;
+                    } else {
+                        entries.push((sp, row.source));
                     }
-                } else {
-                    entries.push((sp, row.source));
+                }
+            } else {
+                for row in merged.into_values() {
+                    let (_, del, _, sp) = row
+                        .merger
+                        .finalize_with_superseded_refs(&mut output.superseded_refs);
+                    if del {
+                        if retain_tombstones {
+                            entries.push((sp.compact_tombstone_copy(), row.source));
+                        } else {
+                            output.dropped_tombstones += 1;
+                        }
+                    } else {
+                        entries.push((sp, row.source));
+                    }
                 }
             }
             if entries.is_empty() {
@@ -630,6 +683,7 @@ impl HotMergePlan {
                     chunk_sources,
                     min_lsn,
                     max_lsn,
+                    None,
                 )?;
             }
                 }
@@ -648,6 +702,9 @@ impl HotMergePlan {
                         Ok(())
                     })?;
                     if !live.is_empty() {
+                        let replaces_segment_id = self
+                            .write_order
+                            .then(|| seg.zonemap.replaces_segment_id.unwrap_or(seg_id));
                         let ids = write_bounded(
                             &mut output,
                             &mut next_offset,
@@ -655,6 +712,7 @@ impl HotMergePlan {
                             sources,
                             seg.zonemap.min_lsn,
                             seg.zonemap.max_lsn,
+                            replaces_segment_id,
                         )?;
                         for id in ids {
                             output.reclaimed_from.insert(id, seg_id);
@@ -663,6 +721,9 @@ impl HotMergePlan {
                 }
             }
         }
+        output.lww_tombstone_lookup_failed = lww_tomb_state.lookup_failed;
+        output.lww_tombstone_kept_marked_rows = lww_tomb_state.kept_marked_rows;
+        output.dropped_by_lww_tombstone_marks = lww_tomb_state.dropped_by_mark;
         Ok(output)
     }
 }

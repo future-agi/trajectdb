@@ -10,11 +10,15 @@
 //! and clickhouse-cityhash in the uv cache (as in CI) or local Python.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::ports::{
+    ManagedChild, reserve_bound_ports, retry_on_addr_in_use, wait_ready_or_addr_in_use,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -25,14 +29,6 @@ impl Drop for DirGuard {
     }
 }
 
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn temp_dir(prefix: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -40,11 +36,6 @@ fn temp_dir(prefix: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 fn send_http(addr: &str, method: &str, path: &str, body: &[u8]) -> (u16, String) {
@@ -72,22 +63,22 @@ fn send_http(addr: &str, method: &str, path: &str, body: &[u8]) -> (u16, String)
     (status, resp_body.to_string())
 }
 
-fn wait_for_http_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if let Ok(mut s) = TcpStream::connect(addr) {
-            let _ = s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-            let mut buf = [0u8; 64];
-            if let Ok(n) = s.read(&mut buf)
-                && n > 0
-                && String::from_utf8_lossy(&buf[..n]).contains("200")
-            {
-                return;
-            }
+fn http_health_ok(addr: &str) -> bool {
+    if let Ok(mut s) = TcpStream::connect(addr) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = s.write_all(
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let mut buf = [0u8; 64];
+        if let Ok(n) = s.read(&mut buf)
+            && n > 0
+            && String::from_utf8_lossy(&buf[..n]).contains("200")
+        {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("trajectdb serve at {addr} did not become ready in time");
+    false
 }
 
 fn write_varint<W: Write>(w: &mut W, mut v: u64) -> io::Result<()> {
@@ -463,15 +454,16 @@ fn ch_http_sql(addr: &str, sql: &str) -> (u16, String) {
     send_http(addr, "POST", "/", sql.as_bytes())
 }
 
-fn start_server(g: &DirGuard) -> (ChildGuard, String, u16) {
-    let http_port = free_port();
-    let tcp_port = free_port();
-    let http_addr = format!("127.0.0.1:{http_port}");
-
-    let tcp_port_str = tcp_port.to_string();
+fn start_server(g: &DirGuard) -> (ManagedChild, String, u16) {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let child = Command::new(bin)
-        .args([
+    retry_on_addr_in_use(4, "clickhouse_native_utf8 serve", |attempt| {
+        let bound = reserve_bound_ports(2);
+        let http_port = bound[0].0;
+        let tcp_port = bound[1].0;
+        let http_addr = format!("127.0.0.1:{http_port}");
+        let tcp_port_str = tcp_port.to_string();
+        let mut cmd = Command::new(bin);
+        cmd.args([
             "serve",
             "--data",
             g.0.to_str().unwrap(),
@@ -479,14 +471,21 @@ fn start_server(g: &DirGuard) -> (ChildGuard, String, u16) {
             &http_addr,
             "--clickhouse-tcp-port",
             &tcp_port_str,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn trajectdb serve");
-    let guard = ChildGuard(child);
-    wait_for_http_ready(&http_addr);
-    (guard, http_addr, tcp_port)
+        ]);
+        let stderr_path = g.0.join(format!("serve_try{attempt}.stderr"));
+        drop(bound);
+        let mut children = vec![
+            ManagedChild::spawn("clickhouse_native_utf8_serve", &mut cmd, stderr_path)
+                .expect("spawn trajectdb serve"),
+        ];
+        wait_ready_or_addr_in_use(
+            Duration::from_secs(15),
+            &format!("trajectdb serve on {http_addr}"),
+            &mut children,
+            || http_health_ok(&http_addr),
+        )?;
+        Ok((children.pop().unwrap(), http_addr, tcp_port))
+    })
 }
 
 #[test]

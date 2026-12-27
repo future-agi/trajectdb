@@ -1212,17 +1212,11 @@ fn run_bulk_convert_inner(
                 let mut proj_total_rows: usize = 0;
                 let mut proj_total_bytes: usize = 0;
 
-                let ingest_span_batch = |db: &TrajectDb, mut batch: Vec<Span>, force_flush: bool| -> Result<()> {
+                let ingest_span_batch = |db: &TrajectDb, batch: Vec<Span>, force_flush: bool| -> Result<()> {
                     if batch.is_empty() {
                         return Ok(());
                     }
-                    batch.sort_unstable_by(|a, b| {
-                        extract_span_project_id(a)
-                            .cmp(&extract_span_project_id(b))
-                            .then_with(|| a.trace_id.0.cmp(&b.trace_id.0))
-                            .then_with(|| a.start_ns.cmp(&b.start_ns))
-                            .then_with(|| a.span_id.0.cmp(&b.span_id.0))
-                    });
+                    let batch = sort_bulk_span_batch_preserving_copies(batch);
                     let has_lww = batch.iter().any(|sp| {
                         sp.attributes.contains_key("_version")
                             || sp.attributes.contains_key("_peerdb_version")
@@ -2666,6 +2660,84 @@ fn parse_companion_batch_parallel(
     Ok(merged)
 }
 
+/// Sort a bulk-convert span batch by `(project_id, trace_id, start_ns, span_id)` while
+/// preserving input file order among copies that share the same [`Span::lww_key`].
+/// Zero span IDs keep pure `start_ns` order, and all rows and bytes are preserved unchanged.
+fn sort_bulk_span_batch_preserving_copies(batch: Vec<Span>) -> Vec<Span> {
+    if batch.len() <= 1 {
+        return batch;
+    }
+    let proj_ids: Vec<String> = batch.iter().map(extract_span_project_id).collect();
+    let mut order: Vec<usize> = (0..batch.len()).collect();
+    order.sort_by(|&ia, &ib| {
+        let a = &batch[ia];
+        let b = &batch[ib];
+        proj_ids[ia]
+            .cmp(&proj_ids[ib])
+            .then_with(|| a.trace_id.0.cmp(&b.trace_id.0))
+            .then_with(|| a.start_ns.cmp(&b.start_ns))
+            .then_with(|| a.span_id.0.cmp(&b.span_id.0))
+    });
+    let mut dup_pairs: std::collections::HashSet<(
+        crate::model::ids::TraceId,
+        crate::model::ids::SpanId,
+    )> = std::collections::HashSet::new();
+    let mut cur_group: Option<(&str, crate::model::ids::TraceId)> = None;
+    let mut cur_spans: std::collections::HashSet<crate::model::ids::SpanId> =
+        std::collections::HashSet::new();
+    for &idx in &order {
+        let s = &batch[idx];
+        if s.span_id.is_zero() {
+            continue;
+        }
+        let grp = (proj_ids[idx].as_str(), s.trace_id);
+        if cur_group != Some(grp) {
+            cur_group = Some(grp);
+            cur_spans.clear();
+            cur_spans.insert(s.span_id);
+        } else if !cur_spans.insert(s.span_id) {
+            dup_pairs.insert((s.trace_id, s.span_id));
+        }
+    }
+    if !dup_pairs.is_empty() {
+        let mut max_start_by_key: HashMap<crate::model::span::SpanLwwKey, u64> =
+            HashMap::with_capacity(dup_pairs.len() * 2);
+        let mut eff_start: Vec<u64> = Vec::with_capacity(batch.len());
+        let mut any_adjusted = false;
+        for s in &batch {
+            if s.span_id.is_zero() || !dup_pairs.contains(&(s.trace_id, s.span_id)) {
+                eff_start.push(s.start_ns);
+            } else {
+                let best = max_start_by_key
+                    .entry(s.lww_key())
+                    .and_modify(|m| *m = (*m).max(s.start_ns))
+                    .or_insert(s.start_ns);
+                if *best != s.start_ns {
+                    any_adjusted = true;
+                }
+                eff_start.push(*best);
+            }
+        }
+        if any_adjusted {
+            order.sort_by(|&ia, &ib| {
+                let a = &batch[ia];
+                let b = &batch[ib];
+                proj_ids[ia]
+                    .cmp(&proj_ids[ib])
+                    .then_with(|| a.trace_id.0.cmp(&b.trace_id.0))
+                    .then_with(|| eff_start[ia].cmp(&eff_start[ib]))
+                    .then_with(|| a.span_id.0.cmp(&b.span_id.0))
+                    .then_with(|| ia.cmp(&ib))
+            });
+        }
+    }
+    let mut slots: Vec<Option<Span>> = batch.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|i| slots[i].take().expect("valid permutation index"))
+        .collect()
+}
+
 fn extract_span_project_id(span: &Span) -> String {
     for key in ["project_id", "tenant_id", "org_id", "workspace_id"] {
         if let Some(v) = span.attributes.get(key) {
@@ -3080,5 +3152,97 @@ mod tests {
         let mut other = StorageBreakdown::default();
         other.add_file_with_frame(Path::new("MANIFEST"), 10, 4);
         assert_eq!((other.other, other.segment_frames), (10, 0));
+    }
+
+    #[test]
+    fn bulk_convert_keeps_later_copy_order_and_project_isolation() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_bulk_copy_order_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let in_dir = root.join("in");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let tid = crate::model::ids::TraceId::new_random().to_hex();
+        let sid = crate::model::ids::SpanId::new_random().to_hex();
+        let shared_tid = crate::model::ids::TraceId::new_random().to_hex();
+        let shared_sid = crate::model::ids::SpanId::new_random().to_hex();
+
+        let jsonl = [
+            // Same project & IDs: P1 (ERROR, later start_ns) followed by P2 (OK, earlier start_ns).
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"ERROR","start_ns":1700000009000000000,"attributes":{{"project_id":"p_same"}}}}"#
+            ),
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","start_ns":1700000001000000000,"attributes":{{"project_id":"p_same"}}}}"#
+            ),
+            // Shared (trace_id, span_id) across distinct projects stay independent rows.
+            format!(
+                r#"{{"trace_id":"{shared_tid}","span_id":"{shared_sid}","name":"a_p1","status":"OK","start_ns":1700000010000000000,"attributes":{{"project_id":"p1"}}}}"#
+            ),
+            format!(
+                r#"{{"trace_id":"{shared_tid}","span_id":"{shared_sid}","name":"b_p2","status":"OK","start_ns":1700000002000000000,"attributes":{{"project_id":"p2"}}}}"#
+            ),
+        ]
+        .join("\n")
+            + "\n";
+        let span_file = in_dir.join("spans.jsonl");
+        fs::write(&span_file, jsonl).unwrap();
+
+        let cfg = BulkConvertConfig {
+            span_files: vec![span_file],
+            companion_files: Vec::new(),
+            num_shards: 1,
+            out_dir: Some(out_dir.clone()),
+            object_store: None,
+            scratch_dir: None,
+            cutoff_ts: None,
+            segment_rows: 1_024,
+            segment_bytes: 8 * 1024 * 1024,
+            compression_profile: CompressionProfile::Fast,
+            key_ring: None,
+            workers: 1,
+            parse_batch_lines: 64,
+            parse_batch_bytes: 64 * 1024,
+            auto_sketch_embeddings: false,
+            verify_integrity: true,
+        };
+        let report = bulk_convert(&cfg).expect("bulk_convert must succeed");
+        assert_eq!(report.spans_converted, 4);
+
+        let shard_db = TrajectDb::open(DbConfig::new(out_dir.join("shard_0"))).unwrap();
+        let res = shard_db
+            .query(&format!(
+                "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap();
+        assert_eq!(
+            res.rows,
+            vec![vec![
+                JsonValue::String("chat".into()),
+                JsonValue::String("4".into()),
+                JsonValue::String("OK".into()),
+            ]],
+            "bulk_convert must preserve later copy P2 over earlier copy P1"
+        );
+
+        let shared = shard_db
+            .query(&format!(
+                "SELECT name FROM spans WHERE trace_id = '{shared_tid}' AND span_id = '{shared_sid}' ORDER BY name ASC"
+            ))
+            .unwrap();
+        assert_eq!(
+            shared.rows,
+            vec![
+                vec![JsonValue::String("a_p1".into())],
+                vec![JsonValue::String("b_p2".into())],
+            ],
+            "distinct-project rows sharing (trace_id, span_id) must remain independent"
+        );
+
+        drop(shard_db);
+        let _ = fs::remove_dir_all(&root);
     }
 }

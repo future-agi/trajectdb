@@ -1026,11 +1026,14 @@ fn delete_spans_lww_is_deleted_vacuum_reinsert_before_and_after_second_vacuum() 
 
         assert_eq!(
             count_spans(&db, Some("name = 'phoenix'")),
-            1,
-            "SELECT must show phoenix after second VACUUM"
+            0,
+            "second VACUUM must drop phoenix against the active LWW delete mark"
         );
         let deleted = exec_delete(&db, "DELETE FROM spans WHERE name = 'phoenix'", None);
-        assert_eq!(deleted, 1, "DELETE must remove visible phoenix and report 1");
+        assert_eq!(
+            deleted, 0,
+            "DELETE must report 0 after second VACUUM removed phoenix"
+        );
         assert_eq!(count_spans(&db, Some("name = 'phoenix'")), 0);
 
         // One more VACUUM (with a second segment so compaction runs) must keep phoenix absent.

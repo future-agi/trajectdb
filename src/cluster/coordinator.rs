@@ -2641,6 +2641,45 @@ impl CoordinatorState {
         Ok(())
     }
 
+    /// When the caller's coordinator API key policy is non-admin and carries `tenant_scopes`,
+    /// reject an explicit branch tenant that is outside the policy's allowed tenant values.
+    /// Requests without an explicit branch tenant keep existing behavior.
+    fn enforce_branch_tenant_write_policy(
+        &self,
+        req: &HttpRequest,
+        branch_tenant: Option<&str>,
+    ) -> std::result::Result<(), (u16, String)> {
+        let Some(tenant) = branch_tenant else {
+            return Ok(());
+        };
+        let Some(policy) = self.resolve_caller_policy(req)? else {
+            return Ok(());
+        };
+        if !policy.can_write {
+            return Err((
+                403,
+                format!("forbidden: role '{}' lacks write privileges", policy.role),
+            ));
+        }
+        if policy.is_admin || policy.tenant_scopes.is_empty() {
+            return Ok(());
+        }
+        let allowed = policy
+            .tenant_scopes
+            .values()
+            .any(|vals| vals.iter().any(|v| v == tenant));
+        if !allowed {
+            return Err((
+                403,
+                format!(
+                    "forbidden: cross-tenant branch write rejected (tenant='{tenant}' not permitted for role '{}')",
+                    policy.role
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Enforce `can_write` + tenant write-scope isolation on a batch of eval score rows BEFORE
     /// routing to Multi-Raft quorum or shards!
     ///
@@ -5108,7 +5147,7 @@ fn full_target_path(req: &HttpRequest) -> String {
     }
 }
 
-fn extract_span_json_partition_key(sp: &JsonValue) -> String {
+fn extract_span_json_explicit_partition_key(sp: &JsonValue) -> Option<String> {
     let tid = sp.get("trace_id").and_then(|v| v.as_str());
     let pid = sp
         .get("project_id")
@@ -5122,7 +5161,12 @@ fn extract_span_json_partition_key(sp: &JsonValue) -> String {
                 })
                 .and_then(|v| v.as_str())
         });
-    span_partition_key(tid, pid).unwrap_or_else(|| TraceId::new_random().to_hex())
+    span_partition_key(tid, pid)
+}
+
+fn extract_span_json_partition_key(sp: &JsonValue) -> String {
+    extract_span_json_explicit_partition_key(sp)
+        .unwrap_or_else(|| TraceId::new_random().to_hex())
 }
 
 pub(crate) fn extract_span_partition_key(sp: &Span) -> String {
@@ -6681,6 +6725,7 @@ fn resend_stale_refused_span_batches(
     jobs: &[(u32, Vec<String>, bool, Vec<JsonValue>)],
     outcomes: Vec<SpanBatchOutcome>,
     fwd_hdrs: &[(String, String)],
+    branch_tenant: Option<&str>,
 ) -> Vec<SpanBatchOutcome> {
     if state.multi_raft_router.is_some() {
         return outcomes;
@@ -6820,16 +6865,12 @@ fn resend_stale_refused_span_batches(
         let cnt = batch.len();
         let payload = JsonValue::Array(batch).to_canonical_string().into_bytes();
         let sh_hdrs = derive_shard_headers(&hdrs, sid);
-        let path = if is_dual || had_dual_jobs {
-            "/api/v1/spans/batch?dedup_span_id=1"
-        } else {
-            "/api/v1/spans/batch"
-        };
+        let path = span_batch_shard_path(is_dual || had_dual_jobs, branch_tenant);
         let res = send_with_safe_failover(
             state,
             &eps,
             "POST",
-            path,
+            &path,
             &payload,
             &sh_hdrs,
             false,
@@ -9413,21 +9454,68 @@ fn edge_sync_span_id(content: &[u8; 32], occurrence: u64) -> SpanId {
     SpanId(id)
 }
 
+/// Synthetic routing trace ID for an `edge/sync` span that has neither `trace_id` nor
+/// `project_id` in a push carrying an `Idempotency-Key`: derived with BLAKE3 from the key, the
+/// span's original canonical JSON, and `occurrence` (its position among equal spans in the same
+/// request), so retries produce the same routing key, pinned IDs, shard placement, and sub-request
+/// body.
+fn edge_sync_span_trace_id_for(
+    idempotency_key: &str,
+    original_span_json: &str,
+    occurrence: u64,
+) -> TraceId {
+    let span_hash = blake3::hash(original_span_json.as_bytes());
+    let mut input = Vec::with_capacity(21 + idempotency_key.len() + 1 + 32 + 8);
+    input.extend_from_slice(b"edge-sync-span-trace\0");
+    input.extend_from_slice(idempotency_key.as_bytes());
+    input.push(0);
+    input.extend_from_slice(&span_hash);
+    input.extend_from_slice(&occurrence.to_le_bytes());
+    let digest = blake3::hash(&input);
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    if id == [0u8; 16] {
+        id[15] = 1;
+    }
+    TraceId(id)
+}
+
 /// Give each `edge/sync` span that has no `span_id` (or `id`) the ID of [`edge_sync_span_id`].
 /// With `pin_trace_ids`, a span without a `trace_id` also gets its routing key as trace ID, as span
-/// batches do with `--multi-raft-shards` and during a rebalance. Returns each span's routing key,
-/// computed before any field is added.
-fn pin_edge_sync_span_ids(spans: &mut [JsonValue], pin_trace_ids: bool) -> Vec<String> {
+/// batches do with `--multi-raft-shards` and during a rebalance. When `idempotency_key` is
+/// supplied, a span lacking both `trace_id` and `project_id` derives its routing key via
+/// [`edge_sync_span_trace_id_for`] instead of drawing a random trace ID; without a key, behavior
+/// is unchanged. Returns each span's routing key, computed before any field is added.
+fn pin_edge_sync_span_ids(
+    spans: &mut [JsonValue],
+    pin_trace_ids: bool,
+    idempotency_key: Option<&str>,
+) -> Vec<String> {
     fn has_text(fields: &BTreeMap<String, JsonValue>, name: &str) -> bool {
         fields
             .get(name)
             .and_then(|v| v.as_str())
             .is_some_and(|s| !s.trim().is_empty())
     }
+    let idem_key = idempotency_key.map(str::trim).filter(|s| !s.is_empty());
+    let mut routing_occurrences: HashMap<[u8; 32], u64> = HashMap::new();
     let mut occurrences: HashMap<[u8; 32], u64> = HashMap::new();
     let mut keys = Vec::with_capacity(spans.len());
     for sp in spans.iter_mut() {
-        let key = extract_span_json_partition_key(sp);
+        let key = match extract_span_json_explicit_partition_key(sp) {
+            Some(k) => k,
+            None => match idem_key {
+                Some(k) => {
+                    let orig_json = sp.to_canonical_string();
+                    let orig_hash = blake3::hash(orig_json.as_bytes());
+                    let seen = routing_occurrences.entry(orig_hash).or_insert(0);
+                    let occ = *seen;
+                    *seen += 1;
+                    edge_sync_span_trace_id_for(k, &orig_json, occ).to_hex()
+                }
+                None => TraceId::new_random().to_hex(),
+            },
+        };
         if let JsonValue::Object(fields) = &mut *sp {
             if pin_trace_ids && !has_text(fields, "trace_id") {
                 fields.insert("trace_id".into(), JsonValue::String(key.clone()));
@@ -9552,6 +9640,49 @@ fn check_edge_sync_resolution_support(
     } else {
         EdgeSyncResolutionSupport::AllSupported
     }
+}
+
+/// Derive per-job shard headers for an edge-sync push sub-request.
+///
+/// When the client supplies a non-empty `Idempotency-Key`, append the BLAKE3 hex digest of this
+/// sub-request's `body` BEFORE calling [`derive_shard_headers`], so distinct sub-requests sent to
+/// the same shard (chunks, cross-shard copies, blob recipes, Merkle nodes, spans/memories, or
+/// rebalance copies) never collide in the shard's idempotency cache, retries of the same payload
+/// reuse the exact same key even if earlier already-present jobs are omitted, and
+/// [`derive_shard_headers`] keeps the final header within 256 bytes. When the caller did not send
+/// a non-empty `Idempotency-Key`, no key is invented.
+fn derive_edge_sync_job_headers(
+    fwd_hdrs: &[(String, String)],
+    shard_id: u32,
+    body: &[u8],
+) -> Vec<(String, String)> {
+    let has_idem = fwd_hdrs
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("idempotency-key") && !v.trim().is_empty());
+    if !has_idem {
+        return fwd_hdrs
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+            .cloned()
+            .collect();
+    }
+    let body_hex = crate::codec::base64::hex_encode(&blake3::hash(body));
+    let job_hdrs: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter_map(|(k, v)| {
+            if k.eq_ignore_ascii_case("idempotency-key") {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some((k.clone(), format!("{trimmed}:{body_hex}")))
+                }
+            } else {
+                Some((k.clone(), v.clone()))
+            }
+        })
+        .collect();
+    derive_shard_headers(&job_hdrs, shard_id)
 }
 
 fn route_edge_sync_push(
@@ -9679,12 +9810,14 @@ fn route_edge_sync_push(
     // Pin span IDs (and, as span batches do, trace IDs with Multi-Raft or during a rebalance)
     // BEFORE blob resolution or legacy compat stripping so IDs derive from the original request
     // JSON, matching earlier coordinators.
+    let req_idem_key = extract_idempotency_key_header(req, fwd_hdrs);
+    let mut pinned_span_keys: Vec<String> = Vec::new();
     let mut dual_span_indices: Vec<usize> = Vec::new();
     let pin_trace_ids = state.multi_raft_router.is_some() || dual_write_target.is_some();
     if let JsonValue::Object(map) = &mut val
         && let Some(JsonValue::Array(spans)) = map.get_mut("spans")
     {
-        let keys = pin_edge_sync_span_ids(spans, pin_trace_ids);
+        let keys = pin_edge_sync_span_ids(spans, pin_trace_ids, req_idem_key.as_deref());
         for (idx, key) in keys.iter().enumerate() {
             if let Some((new_sid, _, ref t_ring)) = dual_write_target
                 && t_ring.route(key).map(|s| s.shard_id) == Some(new_sid)
@@ -9693,6 +9826,7 @@ fn route_edge_sync_push(
                 dual_span_indices.push(idx);
             }
         }
+        pinned_span_keys = keys;
     }
 
     // Build chunk_shard_map and pre-serialized Arc<String> representations for chunks included in
@@ -9784,7 +9918,13 @@ fn route_edge_sync_push(
                 return Ok(present);
             };
             let read_eps = leader_first_read_endpoints(state, sid, eps);
-            let hdrs = derive_shard_headers(fwd_hdrs, sid);
+            // The manifest probe is a read; strip Idempotency-Key so the shard never caches
+            // its manifest response under the caller's push key.
+            let hdrs: Vec<(String, String)> = fwd_hdrs
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+                .cloned()
+                .collect();
             for chunk_batch in hashes.chunks(MAX_EDGE_SYNC_MANIFEST_HASHES) {
                 let mut req_obj = BTreeMap::new();
                 req_obj.insert("mode".into(), JsonValue::String("manifest".into()));
@@ -9906,9 +10046,19 @@ fn route_edge_sync_push(
     // every shard that needs them (both natural metadata shards for metadata-only pages and every
     // shard receiving spans or memories that reference them) so every shard verifies them
     // cryptographically and interns payloads directly in O(unique items) without JSON expansion.
-    let parts = match split_edge_sync_push(&val, extract_span_json_partition_key, |k| {
-        ring.route(k).map(|sg| sg.shard_id)
-    }) {
+    let span_key_idx = std::cell::Cell::new(0usize);
+    let parts = match split_edge_sync_push(
+        &val,
+        |sp| {
+            let idx = span_key_idx.get();
+            span_key_idx.set(idx + 1);
+            pinned_span_keys
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| extract_span_json_partition_key(sp))
+        },
+        |k| ring.route(k).map(|sg| sg.shard_id),
+    ) {
         Ok(p) => p,
         Err(msg) => return HttpResponse::error_json(400, &msg),
     };
@@ -10020,7 +10170,11 @@ fn route_edge_sync_push(
                 .push(p);
         };
 
-    if let Some(meta) = coord_meta {
+    if let Some(mut meta) = coord_meta {
+        // Verification collects recipes and Merkle nodes from HashMaps; sort by hash so retried
+        // pushes produce byte-identical sub-request bodies and matching per-job Idempotency-Keys.
+        meta.verified_multi_recipes.sort_by_key(|(h, _)| *h);
+        meta.verified_nodes.sort_by_key(|(h, _, _, _)| *h);
         let make_recipe_json = |recipe_hash: Hash256, parts_list: &[Hash256]| -> JsonValue {
             let mut recipe_obj = BTreeMap::new();
             recipe_obj.insert("hash".into(), JsonValue::String(recipe_hash.to_hex()));
@@ -10411,12 +10565,14 @@ fn route_edge_sync_push(
         && meta_nodes_by_shard.is_empty()
     {
         // Nothing to place: the first shard checks the caller's permissions and answers with
-        // zero counts, as a single node does. Forward the compat-stripped body when applicable so
-        // an upgraded shard never tries to resolve stripped metadata locally.
+        // zero counts, as a single node does. Whenever the push used blob features, forward
+        // `val` (which already had `blobs`, `merkle_nodes`, and `derived_chunks` removed during
+        // coordinator verification or legacy compat stripping) so the first shard never tries to
+        // resolve cross-shard metadata locally.
         let Some((sid, eps)) = endpoints_by_shard.first_key_value() else {
             return HttpResponse::error_json(503, "coordinator has no shards configured");
         };
-        let empty_body = if uses_blob_features && !resolve_blobs_on_coord {
+        let empty_body = if uses_blob_features {
             val.to_canonical_string().into_bytes()
         } else {
             req.body.clone()
@@ -10685,7 +10841,11 @@ fn route_edge_sync_push(
                    committed: &mut Vec<u32>,
                    failed: &mut Vec<String>,
                    first_err_code: &mut Option<u16>| {
-        let mut hdrs = derive_shard_headers(fwd_hdrs, sid);
+        let mut hdrs = if resolve_blobs_on_coord || is_rebalance_copy {
+            derive_edge_sync_job_headers(fwd_hdrs, sid, body)
+        } else {
+            derive_shard_headers(fwd_hdrs, sid)
+        };
         if resolve_blobs_on_coord {
             hdrs.push(("X-TrajectDB-Edge-Sync-Resolution".into(), "1".into()));
         }
@@ -11133,6 +11293,58 @@ fn extract_span_branch_target(req: &HttpRequest, body_val: Option<&JsonValue>) -
         .filter(|s| !s.is_empty() && s != crate::storage::branching::MAIN_BRANCH)
 }
 
+/// Extract and validate the branch tenant for a branch-targeted span or OTLP write: from a wrapper
+/// object `{"spans":[...],"tenant":...}` (or `"tenant_id"`), else from the query string (`tenant`
+/// or `tenant_id`). Never reads `tenant` or `tenant_id` from a lone span object (where `tenant_id`
+/// is an ordinary span attribute); OTLP calls pass `body_val = None` so only the query string is
+/// used. Returns HTTP 400 when a query-string `tenant`/`tenant_id` is empty or exceeds 256 bytes,
+/// matching single-server validation.
+fn extract_span_branch_tenant(
+    req: &HttpRequest,
+    body_val: Option<&JsonValue>,
+) -> std::result::Result<Option<String>, (u16, String)> {
+    let from_wrapper = body_val.and_then(|v| {
+        v.get("spans").and_then(JsonValue::as_array)?;
+        let raw = v.get("tenant").or_else(|| v.get("tenant_id"))?;
+        let trimmed = raw.as_str()?.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return None;
+        }
+        Some(trimmed.to_string())
+    });
+    if let Some(tenant) = from_wrapper {
+        return Ok(Some(tenant));
+    }
+    let Some(raw_q) = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"))
+    else {
+        return Ok(None);
+    };
+    let trimmed = raw_q.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err((
+            400,
+            "tenant_id must be a non-empty string <= 256 bytes".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Build the shard `/api/v1/spans/batch` target path for forwarded span/OTLP writes and retries,
+/// preserving `dedup_span_id=1` and percent-encoding any branch tenant into `tenant=`.
+fn span_batch_shard_path(dedup_span_id: bool, branch_tenant: Option<&str>) -> String {
+    let encoded_tenant = branch_tenant
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(percent_encode_path_segment);
+    match (dedup_span_id, encoded_tenant) {
+        (true, Some(t)) => format!("/api/v1/spans/batch?dedup_span_id=1&tenant={t}"),
+        (true, None) => "/api/v1/spans/batch?dedup_span_id=1".to_string(),
+        (false, Some(t)) => format!("/api/v1/spans/batch?tenant={t}"),
+        (false, None) => "/api/v1/spans/batch".to_string(),
+    }
+}
+
 fn with_optional_branch_header(
     fwd_hdrs: &[(String, String)],
     branch: Option<&str>,
@@ -11181,6 +11393,9 @@ fn route_span_write(
     };
 
     let branch_target = extract_span_branch_target(req, Some(&val));
+    let branch_tenant_res = branch_target
+        .as_ref()
+        .map(|_| extract_span_branch_tenant(req, Some(&val)));
     let span_fwd_hdrs = with_optional_branch_header(fwd_hdrs, branch_target.as_deref());
     let mut spans: Vec<JsonValue> = if let Some(arr) = val.as_array() {
         arr.to_vec()
@@ -11235,6 +11450,16 @@ fn route_span_write(
             return HttpResponse::error_json(400, &e.to_string());
         }
         spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
+    }
+    let branch_tenant = match branch_tenant_res {
+        Some(Ok(t)) => t,
+        Some(Err((code, msg))) => return HttpResponse::error_json(code, &msg),
+        None => None,
+    };
+    if let Err((code, msg)) =
+        state.enforce_branch_tenant_write_policy(req, branch_tenant.as_deref())
+    {
+        return HttpResponse::error_json(code, &msg);
     }
     let allow_direct_multiraft = branch_target.is_none()
         && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
@@ -11326,6 +11551,7 @@ fn route_span_write(
         .collect();
 
     let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
+    let branch_tenant_ref = branch_tenant.as_deref();
     let spans_already_validated = enforce_policy || lww_scope.is_some();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
@@ -11427,16 +11653,12 @@ fn route_span_write(
                         .to_canonical_string()
                         .into_bytes();
                         let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
-                        let path = if is_dual {
-                            "/api/v1/spans/batch?dedup_span_id=1"
-                        } else {
-                            "/api/v1/spans/batch"
-                        };
+                        let path = span_batch_shard_path(is_dual, branch_tenant_ref);
                         let mut res = propose_http_write_via_multiraft_with_omitted_starts(
                             router,
                             sid,
                             "POST",
-                            path,
+                            &path,
                             &payload,
                             &sh_hdrs,
                             &omitted_start_hints,
@@ -11445,11 +11667,12 @@ fn route_span_write(
                             && !client_requested_dedup
                             && is_level1_equal_version_refusal(&res)
                         {
+                            let fallback_path = span_batch_shard_path(false, branch_tenant_ref);
                             res = propose_http_write_via_multiraft_with_omitted_starts(
                                 router,
                                 sid,
                                 "POST",
-                                "/api/v1/spans/batch",
+                                &fallback_path,
                                 &payload,
                                 &sh_hdrs,
                                 &omitted_start_hints,
@@ -11464,16 +11687,12 @@ fn route_span_write(
                     .to_canonical_string()
                     .into_bytes();
                     let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
-                    let path = if is_dual {
-                        "/api/v1/spans/batch?dedup_span_id=1"
-                    } else {
-                        "/api/v1/spans/batch"
-                    };
+                    let path = span_batch_shard_path(is_dual, branch_tenant_ref);
                     let mut res = send_with_safe_failover(
                         state,
                         eps,
                         "POST",
-                        path,
+                        &path,
                         &payload,
                         &sh_hdrs,
                         false,
@@ -11483,11 +11702,12 @@ fn route_span_write(
                         && !client_requested_dedup
                         && is_level1_equal_version_refusal(&res)
                     {
+                        let fallback_path = span_batch_shard_path(false, branch_tenant_ref);
                         res = send_with_safe_failover(
                             state,
                             eps,
                             "POST",
-                            "/api/v1/spans/batch",
+                            &fallback_path,
                             &payload,
                             &sh_hdrs,
                             false,
@@ -11527,7 +11747,13 @@ fn route_span_write(
                 )
             })
             .collect();
-        resend_stale_refused_span_batches(state, &retry_jobs, outcomes, span_fwd_hdrs_ref)
+        resend_stale_refused_span_batches(
+            state,
+            &retry_jobs,
+            outcomes,
+            span_fwd_hdrs_ref,
+            branch_tenant_ref,
+        )
     } else {
         outcomes
     };
@@ -28271,6 +28497,20 @@ fn route_otlp_write(
         return HttpResponse::error_json(code, &msg);
     }
     let otlp_branch_target = extract_span_branch_target(req, None);
+    let otlp_branch_tenant = if otlp_branch_target.is_some() {
+        match extract_span_branch_tenant(req, None) {
+            Ok(t) => t,
+            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        }
+    } else {
+        None
+    };
+    if let Err((code, msg)) =
+        state.enforce_branch_tenant_write_policy(req, otlp_branch_tenant.as_deref())
+    {
+        return HttpResponse::error_json(code, &msg);
+    }
+    let otlp_branch_tenant_ref = otlp_branch_tenant.as_deref();
     let otlp_fwd_hdrs = with_optional_branch_header(fwd_hdrs, otlp_branch_target.as_deref());
     let otlp_fwd_hdrs_ref = otlp_fwd_hdrs.as_slice();
     let lww_scope = match state.requested_span_lww_scope(req) {
@@ -28403,26 +28643,24 @@ fn route_otlp_write(
                         .to_canonical_string()
                         .into_bytes();
                         let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
-                        let path = if is_dual {
-                            "/api/v1/spans/batch?dedup_span_id=1"
-                        } else {
-                            "/api/v1/spans/batch"
-                        };
+                        let path = span_batch_shard_path(is_dual, otlp_branch_tenant_ref);
                         let mut res = propose_http_write_via_multiraft_with_omitted_starts(
                             router,
                             sid,
                             "POST",
-                            path,
+                            &path,
                             &payload,
                             &sh_hdrs,
                             &omitted_hints,
                         );
                         if is_dual && is_level1_equal_version_refusal(&res) {
+                            let fallback_path =
+                                span_batch_shard_path(false, otlp_branch_tenant_ref);
                             res = propose_http_write_via_multiraft_with_omitted_starts(
                                 router,
                                 sid,
                                 "POST",
-                                "/api/v1/spans/batch",
+                                &fallback_path,
                                 &payload,
                                 &sh_hdrs,
                                 &omitted_hints,
@@ -28436,27 +28674,24 @@ fn route_otlp_write(
                     .to_canonical_string()
                     .into_bytes();
                     let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
-                    let path = if is_dual {
-                        "/api/v1/spans/batch?dedup_span_id=1"
-                    } else {
-                        "/api/v1/spans/batch"
-                    };
+                    let path = span_batch_shard_path(is_dual, otlp_branch_tenant_ref);
                     let mut res = send_with_safe_failover(
                         state,
                         &eps,
                         "POST",
-                        path,
+                        &path,
                         &payload,
                         &sh_hdrs,
                         false,
                         state.max_fanin_bytes,
                     );
                     if is_dual && is_level1_equal_version_refusal(&res) {
+                        let fallback_path = span_batch_shard_path(false, otlp_branch_tenant_ref);
                         res = send_with_safe_failover(
                             state,
                             &eps,
                             "POST",
-                            "/api/v1/spans/batch",
+                            &fallback_path,
                             &payload,
                             &sh_hdrs,
                             false,
@@ -50527,7 +50762,7 @@ mod tests {
         ]"#;
         let pin = |pin_trace_ids: bool| {
             let mut spans = json::parse(body).unwrap().as_array().unwrap().to_vec();
-            let keys = pin_edge_sync_span_ids(&mut spans, pin_trace_ids);
+            let keys = pin_edge_sync_span_ids(&mut spans, pin_trace_ids, None);
             (spans, keys)
         };
         let (first, keys) = pin(false);
@@ -52678,7 +52913,7 @@ mod tests {
         // Confirm t4 exists and t5 has 0 rows on ALL 3 replicas (poll briefly for initial CREATE replication)
         for (i, rdb) in mr_dbs.iter().enumerate() {
             let mut ok_t4 = false;
-            for _ in 0..40 {
+            for _ in 0..400 {
                 if rdb.query("SELECT count() FROM t4").is_ok() {
                     ok_t4 = true;
                     break;
@@ -52689,7 +52924,7 @@ mod tests {
             // The coordinator's 200 for CREATE TABLE t5 covers the leader's apply only; a
             // follower applies it on a later AppendEntries, so wait for it like t4 above.
             let mut t5_r = None;
-            for _ in 0..40 {
+            for _ in 0..400 {
                 if let Ok(r) = rdb.query("SELECT count() FROM t5") {
                     t5_r = Some(r);
                     break;
@@ -53476,7 +53711,7 @@ mod tests {
             .to_vec();
         let outcomes: Vec<SpanBatchOutcome> = vec![(0, false, 1, Ok((409, refusal)))];
 
-        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[]);
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[], None);
         assert!(
             out.iter()
                 .any(|(sid, is_dual, cnt, res)| *sid == 0 && !*is_dual && *cnt == 1 && matches!(res, Ok((200, _)))),
@@ -59377,7 +59612,7 @@ mod route_fence_cutover_tests {
             (0, false, 2, Ok((409, STALE_REFUSAL.as_bytes().to_vec()))),
             (1, false, 1, Ok((201, br#"{"ingested":1}"#.to_vec()))),
         ];
-        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[]);
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[], None);
 
         assert_eq!(out.len(), 2);
         assert!(
@@ -59403,6 +59638,152 @@ mod route_fence_cutover_tests {
         assert!(seen[0].starts_with("POST /api/v1/spans/batch"));
         assert!(seen[0].contains(r#""trace_id":"aa""#) && seen[0].contains(r#""trace_id":"bb""#));
         assert!(!seen[0].contains(r#""trace_id":"cc""#));
+        drop(coord);
+    }
+
+    #[test]
+    fn extract_span_branch_tenant_matches_server_rules_and_ignores_lone_span_attr() {
+        let mk_req = |query: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/branches/exp/spans".into(),
+            query: query.into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let wrapper_acme = json::parse(r#"{"spans":[{"trace_id":"aa"}],"tenant":"acme"}"#).unwrap();
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req(""), Some(&wrapper_acme))
+                .unwrap()
+                .as_deref(),
+            Some("acme")
+        );
+        let wrapper_tid =
+            json::parse(r#"{"spans":[{"trace_id":"aa"}],"tenant_id":"acme_tid"}"#).unwrap();
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req(""), Some(&wrapper_tid))
+                .unwrap()
+                .as_deref(),
+            Some("acme_tid")
+        );
+        // Wrapper takes precedence over query (even an empty query tenant).
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant=from_query"), Some(&wrapper_acme))
+                .unwrap()
+                .as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant="), Some(&wrapper_acme))
+                .unwrap()
+                .as_deref(),
+            Some("acme")
+        );
+        // Empty wrapper tenant falls back to query.
+        let wrapper_blank = json::parse(r#"{"spans":[{"trace_id":"aa"}],"tenant":"   "}"#).unwrap();
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), Some(&wrapper_blank))
+                .unwrap()
+                .as_deref(),
+            Some("a&b%")
+        );
+        // Empty, whitespace-only, or oversized query tenant returns 400 matching single server.
+        for bad_q in ["tenant=", "tenant=%20", "tenant_id=", "tenant_id=%20%09"] {
+            let err = extract_span_branch_tenant(&mk_req(bad_q), Some(&wrapper_blank))
+                .expect_err(&format!("expected 400 for query '{bad_q}'"));
+            assert_eq!(err.0, 400, "query '{bad_q}' must return 400");
+            assert!(
+                err.1.contains("tenant_id must be a non-empty string"),
+                "query '{bad_q}' unexpected msg: {}",
+                err.1
+            );
+            let otlp_err = extract_span_branch_tenant(&mk_req(bad_q), None)
+                .expect_err(&format!("expected OTLP 400 for query '{bad_q}'"));
+            assert_eq!(otlp_err.0, 400);
+            assert!(otlp_err.1.contains("tenant_id must be a non-empty string"));
+        }
+        let oversized = format!("tenant={}", "a".repeat(257));
+        let err_oversized = extract_span_branch_tenant(&mk_req(&oversized), None)
+            .expect_err("oversized query tenant must return 400");
+        assert_eq!(err_oversized.0, 400);
+        assert!(err_oversized.1.contains("tenant_id must be a non-empty string"));
+        // Lone span `tenant_id` is an ordinary span attribute, never a branch tenant.
+        let lone_span = json::parse(r#"{"trace_id":"aa","span_id":"bb","tenant_id":"acme"}"#).unwrap();
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req(""), Some(&lone_span)).unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), Some(&lone_span))
+                .unwrap()
+                .as_deref(),
+            Some("a&b%")
+        );
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant_id=acme_q"), Some(&lone_span))
+                .unwrap()
+                .as_deref(),
+            Some("acme_q")
+        );
+        // OTLP inspects only the query string.
+        assert_eq!(
+            extract_span_branch_tenant(&mk_req("tenant=a%26b%25"), None)
+                .unwrap()
+                .as_deref(),
+            Some("a&b%")
+        );
+        assert_eq!(
+            span_batch_shard_path(false, Some("a&b%")),
+            "/api/v1/spans/batch?tenant=a%26b%25"
+        );
+        assert_eq!(
+            span_batch_shard_path(true, Some("a&b%")),
+            "/api/v1/spans/batch?dedup_span_id=1&tenant=a%26b%25"
+        );
+        assert_eq!(span_batch_shard_path(false, None), "/api/v1/spans/batch");
+        assert_eq!(
+            span_batch_shard_path(true, None),
+            "/api/v1/spans/batch?dedup_span_id=1"
+        );
+    }
+
+    #[test]
+    fn stale_route_refused_branch_span_batches_preserve_encoded_tenant() {
+        let (fresh, fresh_seen) = spawn_route_stub(|_| (201, r#"{"ingested":1}"#.to_string()));
+        let (coord, _stale) = stale_ring_coordinator(&fresh);
+        let st: &CoordinatorState = coord.state();
+
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/branches/exp/spans".into(),
+            query: "tenant=a%26b%25".into(),
+            headers: HashMap::new(),
+            body: br#"{"trace_id":"000000000000000000000000000000aa","span_id":"00000000000000bb","name":"retry_branch"}"#.to_vec(),
+        };
+        let resp = route_span_write(st, &req, &[]);
+        assert_eq!(
+            resp.status,
+            201,
+            "stale-route retry of branch span write must succeed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let seen: Vec<String> = fresh_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST "))
+            .cloned()
+            .collect();
+        assert_eq!(seen.len(), 1, "expected one resent write: {seen:?}");
+        assert!(
+            seen[0].starts_with("POST /api/v1/spans/batch?tenant=a%26b%25 "),
+            "resent path must keep percent-encoded tenant=: {}",
+            seen[0]
+        );
+        assert!(
+            seen[0].to_ascii_lowercase().contains("x-trajectdb-branch: exp"),
+            "resent headers must keep x-trajectdb-branch: {}",
+            seen[0]
+        );
         drop(coord);
     }
 
@@ -62794,6 +63175,8 @@ Connection: close
                 dir.join(format!("raft_s{sid}/shard_{sid}")),
                 db.clone(),
             );
+            scfg.heartbeat_ms = 100;
+            scfg.election_timeout_ms = 1_000;
             scfg.apply_level_max_override = Some(2);
             let grp = node.add_shard_with_config(scfg).unwrap();
             dbs.push(db);
@@ -63014,4 +63397,127 @@ Connection: close
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+}
+
+#[cfg(test)]
+mod edge_sync_idempotency_tests {
+    use super::*;
+
+    #[test]
+    fn derive_edge_sync_job_headers_per_body_and_bounded() {
+        let find_idem = |hdrs: &[(String, String)]| -> Option<String> {
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                .map(|(_, v)| v.clone())
+        };
+
+        // Without an Idempotency-Key, no key is invented and other headers pass through.
+        let no_key = vec![("authorization".to_string(), "Bearer tok".to_string())];
+        let out_no_key = derive_edge_sync_job_headers(&no_key, 0, br#"{"chunks":[]}"#);
+        assert_eq!(find_idem(&out_no_key), None);
+        assert_eq!(out_no_key, no_key);
+
+        // Whitespace-only Idempotency-Key is dropped instead of fabricating ":shard-0".
+        let blank_key = vec![
+            ("authorization".to_string(), "Bearer tok".to_string()),
+            ("Idempotency-Key".to_string(), "   ".to_string()),
+        ];
+        let out_blank = derive_edge_sync_job_headers(&blank_key, 0, br#"{"spans":[]}"#);
+        assert_eq!(find_idem(&out_blank), None);
+        assert_eq!(out_blank.len(), 1);
+
+        // Normal Idempotency-Key (case-insensitive): distinct sub-request bodies on the same
+        // shard get distinct derived keys, retries of the same body match, and distinct shards
+        // get distinct keys.
+        let keyed = vec![
+            ("authorization".to_string(), "Bearer tok".to_string()),
+            ("Idempotency-Key".to_string(), "client-push-key-1".to_string()),
+        ];
+        let chunks_body = br#"{"mode":"push","chunks":[{"hash":"aa"}]}"#;
+        let blobs_body = br#"{"mode":"push","blobs":[{"hash":"bb"}]}"#;
+        let spans_body = br#"{"mode":"push","spans":[{"span_id":"cc"}]}"#;
+
+        let k_chunks_s0 = find_idem(&derive_edge_sync_job_headers(&keyed, 0, chunks_body)).unwrap();
+        let k_blobs_s0 = find_idem(&derive_edge_sync_job_headers(&keyed, 0, blobs_body)).unwrap();
+        let k_spans_s0 = find_idem(&derive_edge_sync_job_headers(&keyed, 0, spans_body)).unwrap();
+        let k_spans_s0_retry =
+            find_idem(&derive_edge_sync_job_headers(&keyed, 0, spans_body)).unwrap();
+        let k_spans_s1 = find_idem(&derive_edge_sync_job_headers(&keyed, 1, spans_body)).unwrap();
+
+        assert_ne!(k_chunks_s0, k_blobs_s0);
+        assert_ne!(k_chunks_s0, k_spans_s0);
+        assert_ne!(k_blobs_s0, k_spans_s0);
+        assert_eq!(k_spans_s0, k_spans_s0_retry);
+        assert_ne!(k_spans_s0, k_spans_s1);
+        for k in [&k_chunks_s0, &k_blobs_s0, &k_spans_s0, &k_spans_s1] {
+            assert!(k.len() <= 256, "key exceeded 256 bytes: len={}", k.len());
+        }
+
+        // Maximum-length (256-byte) client Idempotency-Key stays <= 256 bytes via
+        // derive_shard_headers while remaining distinct per sub-request body and shard.
+        let max_key = "x".repeat(256);
+        let max_keyed = vec![("idempotency-key".to_string(), max_key)];
+        let k_max_chunks =
+            find_idem(&derive_edge_sync_job_headers(&max_keyed, 0, chunks_body)).unwrap();
+        let k_max_spans =
+            find_idem(&derive_edge_sync_job_headers(&max_keyed, 0, spans_body)).unwrap();
+        let k_max_spans_retry =
+            find_idem(&derive_edge_sync_job_headers(&max_keyed, 0, spans_body)).unwrap();
+        let k_max_spans_s1 =
+            find_idem(&derive_edge_sync_job_headers(&max_keyed, 1, spans_body)).unwrap();
+        assert!(k_max_chunks.len() <= 256);
+        assert!(k_max_spans.len() <= 256);
+        assert!(k_max_spans_s1.len() <= 256);
+        assert_ne!(k_max_chunks, k_max_spans);
+        assert_eq!(k_max_spans, k_max_spans_retry);
+        assert_ne!(k_max_spans, k_max_spans_s1);
+    }
+
+    #[test]
+    fn pin_edge_sync_span_ids_deterministic_when_keyed_and_random_without_key() {
+        let body = r#"[
+            {"name":"no-trace-dup"},
+            {"name":"no-trace-dup"},
+            {"name":"no-trace-other"},
+            {"project_id":"p1","name":"has-project"}
+        ]"#;
+        let run = |pin_trace_ids: bool, idem: Option<&str>| {
+            let mut spans = json::parse(body).unwrap().as_array().unwrap().to_vec();
+            let keys = pin_edge_sync_span_ids(&mut spans, pin_trace_ids, idem);
+            (spans, keys)
+        };
+
+        for pin_trace_ids in [false, true] {
+            let (s1, k1) = run(pin_trace_ids, Some("k1"));
+            let (s2, k2) = run(pin_trace_ids, Some("k1"));
+            let (s_other_key, k_other_key) = run(pin_trace_ids, Some("k2"));
+
+            // Same key + same payload produces byte-identical pinned spans and routing keys.
+            assert_eq!(k1, k2);
+            assert_eq!(s1, s2);
+            // Duplicate spans without trace_id/project_id in one push stay distinct.
+            assert_ne!(k1[0], k1[1]);
+            assert_ne!(k1[0], k1[2]);
+            assert_ne!(s1[0].get("span_id"), s1[1].get("span_id"));
+            // Different Idempotency-Key derives different routing keys for ID-less spans.
+            assert_ne!(k1[0], k_other_key[0]);
+            assert_ne!(s1[0].get("span_id"), s_other_key[0].get("span_id"));
+            // Explicit project_id keeps its partition key regardless of Idempotency-Key.
+            assert_eq!(k1[3], canonical_shard_key("p1"));
+            assert_eq!(k_other_key[3], k1[3]);
+            if pin_trace_ids {
+                assert_eq!(s1[0].get("trace_id").and_then(|v| v.as_str()), Some(k1[0].as_str()));
+                assert_eq!(s1[1].get("trace_id").and_then(|v| v.as_str()), Some(k1[1].as_str()));
+            } else {
+                assert!(s1[0].get("trace_id").is_none());
+            }
+        }
+
+        // Without an Idempotency-Key, spans lacking trace_id and project_id keep random routing IDs.
+        let (u1, ku1) = run(true, None);
+        let (u2, ku2) = run(true, None);
+        assert_ne!(ku1[0], ku2[0]);
+        assert_eq!(u1[0].get("trace_id").and_then(|v| v.as_str()), Some(ku1[0].as_str()));
+        assert_eq!(u2[0].get("trace_id").and_then(|v| v.as_str()), Some(ku2[0].as_str()));
+    }
 }

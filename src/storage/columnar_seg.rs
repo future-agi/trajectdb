@@ -50,6 +50,9 @@ pub struct SegmentWriteOptions<'a> {
     pub allow_mmap: bool,
     pub build_fst: bool,
     pub profile: CompressionProfile,
+    /// Original segment ID when rewriting a single segment alone in write-order mode.
+    /// `None` for normal flushes, multi-segment merges/compactions, and shard stores.
+    pub replaces_segment_id: Option<u64>,
 }
 
 /// Options shared across recursively split bounded segment writes.
@@ -59,6 +62,7 @@ pub(crate) struct BoundedSegmentWriteOptions<'a> {
     pub key_ring: Option<KeyRing>,
     pub merkle_handle: Option<&'a crate::storage::merkle_dag::MerkleReadHandle>,
     pub profile: CompressionProfile,
+    pub replaces_segment_id: Option<u64>,
 }
 
 #[inline]
@@ -697,14 +701,26 @@ pub(crate) fn segment_watermark_bucket(
     Some(barriers.partition_point(|&w| max_lsn > w))
 }
 
-/// Canonical write-order key `(max_lsn, segment_id)` for equal-version span ordering.
+/// Canonical write-order key `(max_lsn, origin_segment_id, segment_id)` for equal-version span
+/// ordering.
 ///
-/// Compaction and delete reclaim preserve the merged inputs' `max_lsn` while allocating a new,
-/// higher `segment_id`. Ranking equal-version ties by `(max_lsn, segment_id)` keeps rewritten
-/// older batches behind newer uncompacted segments.
+/// Compaction and single-file rewrites preserve the rewritten input's `max_lsn` while allocating a
+/// new, higher `segment_id`. A single-file rewrite also records its original segment ID in
+/// [`SegmentZoneMap::replaces_segment_id`], so `origin_segment_id` keeps a rewritten file in its
+/// original slot within an equal-`max_lsn` group while the trailing `segment_id` keeps every key
+/// strictly unique.
+/// `(max_lsn, origin_segment_id, segment_id)` write-order rank key.
+pub(crate) type SegmentWriteOrderKey = (u64, u64, u64);
+
 #[inline]
-pub(crate) fn segment_write_order_key(seg: &ColumnarSegment) -> (u64, u64) {
-    (seg.zonemap.max_lsn, seg.zonemap.segment_id)
+pub(crate) fn segment_write_order_key(seg: &ColumnarSegment) -> SegmentWriteOrderKey {
+    (
+        seg.zonemap.max_lsn,
+        seg.zonemap
+            .replaces_segment_id
+            .unwrap_or(seg.zonemap.segment_id),
+        seg.zonemap.segment_id,
+    )
 }
 
 /// Single rule for whether a write-order merge batch `[first ..= last]` may end before `next`.
@@ -760,21 +776,22 @@ impl WriteOrderRunIssues {
     }
 }
 
-/// Count overlapping LSN ranges across `segments` in `(max_lsn, segment_id)` order using the
-/// exact rule of [`write_order_runs`] (`min_lsn <= prev_max_lsn && min_lsn != prev_min_lsn`).
+/// Count overlapping LSN ranges across `segments` in write order using the exact rule of
+/// [`write_order_runs`] (`min_lsn <= prev_max_lsn && min_lsn != prev_min_lsn`).
 pub(crate) fn scan_write_order_overlaps(segments: &[Arc<ColumnarSegment>]) -> WriteOrderRunIssues {
     let (_, _, issues) = write_order_runs(
         segments,
-        |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
+        |s| (s.zonemap.min_lsn, segment_write_order_key(s)),
         |_| Some(()),
     );
     issues
 }
 
-/// Partition segment descriptors into maximal contiguous write-order runs `(max_lsn, segment_id)`.
+/// Partition segment descriptors into maximal contiguous write-order runs.
 ///
-/// Returns `(sorted_indices, runs, issues)` where `sorted_indices` lists every item index sorted
-/// by `(max_lsn, segment_id)` and each `(start, end)` in `runs` indexes `sorted_indices`.
+/// `key_of` returns `(min_lsn, (max_lsn, origin_segment_id, segment_id))`. Returns
+/// `(sorted_indices, runs, issues)` where `sorted_indices` lists every item index sorted by the
+/// write-order key and each `(start, end)` in `runs` indexes `sorted_indices`.
 ///
 /// A run ends (and the item is excluded) on any item whose `bucket_of` returns `None`, whose
 /// `max_lsn == 0`, or whose `min_lsn > max_lsn`. A run also ends between adjacent items whose
@@ -787,14 +804,11 @@ pub(crate) fn write_order_runs<T, B, FKey, FBucket>(
 ) -> (Vec<usize>, Vec<(usize, usize)>, WriteOrderRunIssues)
 where
     B: PartialEq,
-    FKey: Fn(&T) -> (u64, u64, u64),
+    FKey: Fn(&T) -> (u64, SegmentWriteOrderKey),
     FBucket: Fn(&T) -> Option<B>,
 {
     let mut sorted: Vec<usize> = (0..items.len()).collect();
-    sorted.sort_by_key(|&idx| {
-        let (_, max_lsn, seg_id) = key_of(&items[idx]);
-        (max_lsn, seg_id)
-    });
+    sorted.sort_by_key(|&idx| key_of(&items[idx]).1);
 
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut issues = WriteOrderRunIssues::default();
@@ -803,7 +817,7 @@ where
     let mut prev_range: Option<(u64, u64, u64)> = None;
 
     for (pos, &idx) in sorted.iter().enumerate() {
-        let (min_lsn, max_lsn, seg_id) = key_of(&items[idx]);
+        let (min_lsn, (max_lsn, _, seg_id)) = key_of(&items[idx]);
         if max_lsn == 0 || min_lsn > max_lsn {
             if let Some(rs) = run_start.take() {
                 runs.push((rs, pos));
@@ -1008,6 +1022,10 @@ pub struct SegmentZoneMap {
     /// distinct `(trace_id, span_id)` pairs). Defaults to `true` on legacy segments without
     /// TLV tag 12.
     pub may_have_duplicate_span_ids: bool,
+    /// Original segment ID carried forward when a single segment is rewritten alone in standalone
+    /// write-order mode (TLV tag 14, written before tag 9 only when `Some`). `None` for normal
+    /// flushes, multi-segment merges/compactions, shard stores, and files predating tag 14.
+    pub replaces_segment_id: Option<u64>,
 }
 
 /// Returns `true` if `s` contains any non-ASCII character whose Unicode uppercase mapping expands
@@ -1102,6 +1120,11 @@ const PAYLOAD_EFFECTIVE_TEXT_TAG: u8 = 11;
 /// Zonemap TLV tag of [`SegmentZoneMap::may_have_duplicate_span_ids`] (one byte). Readers that
 /// predate it skip it, like any unknown tag.
 const MAY_HAVE_DUP_SPAN_IDS_TAG: u8 = 12;
+
+/// Zonemap TLV tag of [`SegmentZoneMap::replaces_segment_id`] (8-byte little-endian `u64`,
+/// written before tag 9 only when `Some`). Tag 13 is reserved by an existing zonemap extension;
+/// readers that predate tag 14 skip it like any unknown length-prefixed tag.
+const REPLACES_SEGMENT_ID_TAG: u8 = 14;
 
 #[derive(Clone)]
 enum LegacyUserIndex {
@@ -1372,6 +1395,10 @@ impl SegmentZoneMap {
             write_string_set(exact_p, &mut ps);
             write_bytes(&ps, &mut out);
         }
+        if let Some(replaces_id) = self.replaces_segment_id {
+            out.push(REPLACES_SEGMENT_ID_TAG);
+            write_bytes(&replaces_id.to_le_bytes(), &mut out);
+        }
         out.push(9);
         write_bytes(
             &[u8::from(self.has_upper_case_expansion), UPPER_FLAG_COVERS_OFFLOADED],
@@ -1438,6 +1465,7 @@ impl SegmentZoneMap {
         let mut unicode_folded_blooms = false;
         let mut payload_bloom_effective_text = false;
         let mut may_have_duplicate_span_ids = true;
+        let mut replaces_segment_id = None;
         while pos < data.len() {
             let tag = data[pos];
             pos += 1;
@@ -1487,6 +1515,16 @@ impl SegmentZoneMap {
                     let bytes = read_bytes(data, &mut pos)?;
                     may_have_duplicate_span_ids = bytes.first().copied().unwrap_or(1) != 0;
                 }
+                REPLACES_SEGMENT_ID_TAG => {
+                    let bytes = read_bytes(data, &mut pos)?;
+                    let arr: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
+                        DbError::Corruption(format!(
+                            "invalid replaces_segment_id TLV length: {} (expected 8)",
+                            bytes.len()
+                        ))
+                    })?;
+                    replaces_segment_id = Some(u64::from_le_bytes(arr));
+                }
                 0 => break,
                 _ => {
                     let _ = read_bytes(data, &mut pos)?;
@@ -1534,6 +1572,7 @@ impl SegmentZoneMap {
             unicode_folded_blooms,
             payload_bloom_effective_text,
             may_have_duplicate_span_ids,
+            replaces_segment_id,
         };
         Ok((zonemap, legacy_users))
     }
@@ -2194,6 +2233,7 @@ impl ColumnarSegment {
                 allow_mmap: true,
                 build_fst: true,
                 profile: CompressionProfile::Balanced,
+                replaces_segment_id: None,
             },
         )
     }
@@ -2205,7 +2245,20 @@ impl ColumnarSegment {
         spans_in: &[Span],
         opts: SegmentWriteOptions<'_>,
     ) -> Result<Self> {
-        Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts)
+        Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts, false)
+    }
+
+    /// Write a `.tseg` columnar segment with explicit control over whether intra-trace row
+    /// sorting uses pure `start_ns` order (`start_order_only = true`) or preserves input copy
+    /// order among repeated [`Span::lww_key`] rows (`start_order_only = false`).
+    pub(crate) fn write_with_segment_options_order(
+        dir: &Path,
+        segment_id: u64,
+        spans_in: &[Span],
+        opts: SegmentWriteOptions<'_>,
+        start_order_only: bool,
+    ) -> Result<Self> {
+        Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts, start_order_only)
     }
 
     /// Write a `.tseg` file with explicit control over whether the resulting segment maps itself
@@ -2234,6 +2287,7 @@ impl ColumnarSegment {
                 allow_mmap,
                 build_fst: true,
                 profile: CompressionProfile::Balanced,
+                replaces_segment_id: None,
             },
         )
     }
@@ -2260,7 +2314,9 @@ impl ColumnarSegment {
                 allow_mmap: false,
                 build_fst: false,
                 profile: CompressionProfile::Fast,
+                replaces_segment_id: None,
             },
+            false,
         )
     }
 
@@ -2288,7 +2344,9 @@ impl ColumnarSegment {
                 allow_mmap: true,
                 build_fst: true,
                 profile,
+                replaces_segment_id: None,
             },
+            false,
         )
     }
 
@@ -2317,6 +2375,7 @@ impl ColumnarSegment {
                 allow_mmap,
                 build_fst: true,
                 profile: CompressionProfile::Balanced,
+                replaces_segment_id: None,
             },
         )
     }
@@ -2378,6 +2437,7 @@ impl ColumnarSegment {
                     allow_mmap,
                     build_fst: true,
                     profile: opts.profile,
+                    replaces_segment_id: opts.replaces_segment_id,
                 },
             ) {
                 Ok((seg, mut order)) => {
@@ -2437,7 +2497,9 @@ impl ColumnarSegment {
                                                 allow_mmap,
                                                 build_fst: false,
                                                 profile: opts.profile,
+                                                replaces_segment_id: opts.replaces_segment_id,
                                             },
+                                            false,
                                         )?;
                                     for idx in &mut order {
                                         *idx += base_offset;
@@ -2463,7 +2525,9 @@ impl ColumnarSegment {
                                     allow_mmap,
                                     build_fst: false,
                                     profile: opts.profile,
+                                    replaces_segment_id: opts.replaces_segment_id,
                                 },
+                                false,
                             )?;
                         for idx in &mut order {
                             *idx += base_offset;
@@ -2495,7 +2559,7 @@ impl ColumnarSegment {
         spans_in: &[Span],
         opts: SegmentWriteOptions<'_>,
     ) -> Result<(Self, Vec<usize>)> {
-        Self::write_with_options_handle_ext_with_order(dir, segment_id, spans_in, opts)
+        Self::write_with_options_handle_ext_with_order(dir, segment_id, spans_in, opts, false)
     }
 
     /// Lock-free segment writer with explicit [`CompressionProfile`] control.
@@ -2523,6 +2587,7 @@ impl ColumnarSegment {
                 allow_mmap,
                 build_fst: true,
                 profile,
+                replaces_segment_id: None,
             },
         )
     }
@@ -2532,9 +2597,16 @@ impl ColumnarSegment {
         segment_id: u64,
         spans_in: &[Span],
         opts: SegmentWriteOptions<'_>,
+        start_order_only: bool,
     ) -> Result<Self> {
-        Self::write_with_options_handle_ext_with_order(dir, segment_id, spans_in, opts)
-            .map(|(seg, _)| seg)
+        Self::write_with_options_handle_ext_with_order(
+            dir,
+            segment_id,
+            spans_in,
+            opts,
+            start_order_only,
+        )
+        .map(|(seg, _)| seg)
     }
 
     fn write_with_options_handle_ext_with_order(
@@ -2542,6 +2614,7 @@ impl ColumnarSegment {
         segment_id: u64,
         spans_in: &[Span],
         opts: SegmentWriteOptions<'_>,
+        start_order_only: bool,
     ) -> Result<(Self, Vec<usize>)> {
         let SegmentWriteOptions {
             min_lsn,
@@ -2551,6 +2624,7 @@ impl ColumnarSegment {
             allow_mmap,
             build_fst,
             profile,
+            replaces_segment_id,
         } = opts;
         if spans_in.is_empty() {
             return Err(DbError::InvalidArgument("cannot write empty segment".into()));
@@ -2620,6 +2694,63 @@ impl ColumnarSegment {
                 .then_with(|| a.start_ns.cmp(&b.start_ns))
                 .then_with(|| a.span_id.cmp(&b.span_id))
         });
+        if !start_order_only {
+            let mut dup_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
+            let mut cur_trace: Option<TraceId> = None;
+            let mut cur_spans: HashSet<SpanId> = HashSet::new();
+            for &idx in &order {
+                let s = &spans_in[idx];
+                if s.span_id.is_zero() {
+                    continue;
+                }
+                if cur_trace != Some(s.trace_id) {
+                    cur_trace = Some(s.trace_id);
+                    cur_spans.clear();
+                    cur_spans.insert(s.span_id);
+                } else if !cur_spans.insert(s.span_id) {
+                    dup_pairs.insert((s.trace_id, s.span_id));
+                }
+            }
+            if !dup_pairs.is_empty() {
+                let mut max_start_by_key: HashMap<crate::model::span::SpanLwwKey, u64> =
+                    HashMap::with_capacity(dup_pairs.len() * 2);
+                let mut eff_start: Vec<u64> = Vec::with_capacity(spans_in.len());
+                let mut any_adjusted = false;
+                for s in spans_in {
+                    if s.span_id.is_zero() || !dup_pairs.contains(&(s.trace_id, s.span_id)) {
+                        eff_start.push(s.start_ns);
+                    } else {
+                        let best = max_start_by_key
+                            .entry(s.lww_key())
+                            .and_modify(|m| *m = (*m).max(s.start_ns))
+                            .or_insert(s.start_ns);
+                        if *best != s.start_ns {
+                            any_adjusted = true;
+                        }
+                        eff_start.push(*best);
+                    }
+                }
+                if any_adjusted {
+                    order.sort_by(|&ia, &ib| {
+                        let a = &spans_in[ia];
+                        let b = &spans_in[ib];
+                        let ta = trace_tenant
+                            .get(&a.trace_id)
+                            .copied()
+                            .unwrap_or(("", "", "", ""));
+                        let tb = trace_tenant
+                            .get(&b.trace_id)
+                            .copied()
+                            .unwrap_or(("", "", "", ""));
+                        ta.cmp(&tb)
+                            .then_with(|| a.trace_id.cmp(&b.trace_id))
+                            .then_with(|| eff_start[ia].cmp(&eff_start[ib]))
+                            .then_with(|| a.span_id.cmp(&b.span_id))
+                            .then_with(|| ia.cmp(&ib))
+                    });
+                }
+            }
+        }
         let sorted: Vec<&Span> = order.iter().map(|&i| &spans_in[i]).collect();
 
         let n = sorted.len();
@@ -3158,6 +3289,7 @@ impl ColumnarSegment {
             unicode_folded_blooms: true,
             payload_bloom_effective_text: true,
             may_have_duplicate_span_ids,
+            replaces_segment_id,
         };
 
         // Encode trace index section + pre-computed O(1) `trace_id_hll` sketch (~6 KiB LZ4) so
@@ -4751,15 +4883,45 @@ impl ColumnarSegment {
     }
 
     /// `true` while this legacy segment's deferred whole-file CRC is unverified. Reads no file,
-    /// and reports a poisoned check as still pending.
+    /// and reports an in-progress or poisoned check as still pending.
     pub(crate) fn legacy_crc_pending(&self) -> bool {
         let Some(pending) = &self.footer.pending_legacy_crc else {
             return false;
         };
-        match pending.lock() {
+        match pending.try_lock() {
             Ok(expected) => expected.is_some(),
             Err(_) => true,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn strip_section_crcs_bytes_for_test(&self) -> Result<Vec<u8>> {
+        let original = fs::read(&self.path)?;
+        let mut file = original[..8].to_vec();
+        let mut footer = Vec::new();
+        let kept: Vec<(&String, &(u64, u32))> = self
+            .footer
+            .section_offsets
+            .iter()
+            .filter(|(name, _)| name.as_str() != "section_crcs")
+            .collect();
+        varint::encode_u64(kept.len() as u64, &mut footer);
+        for (name, &(offset, len)) in kept {
+            let start = offset as usize;
+            let section = &original[start..start + len as usize];
+            write_bytes(name.as_bytes(), &mut footer);
+            footer.extend_from_slice(&(file.len() as u64).to_le_bytes());
+            footer.extend_from_slice(&(section.len() as u32).to_le_bytes());
+            file.extend_from_slice(section);
+        }
+        let footer_offset = file.len() as u64;
+        file.extend_from_slice(&footer);
+        file.extend_from_slice(&footer_offset.to_le_bytes());
+        file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        let crc = crc32c(&file);
+        file.extend_from_slice(&crc.to_le_bytes());
+        file.extend_from_slice(SEG_MAGIC);
+        Ok(file)
     }
 
     fn check_legacy_crc(&self) -> Result<()> {
@@ -7752,6 +7914,111 @@ pub(crate) enum SwapRemoteSegmentsOutcome {
     ConcurrentRemoteMutation,
 }
 
+const LWW_TOMBSTONE_LOOKUP_BATCH: usize = 8_192;
+
+/// How full compaction handles live rows that match an active LWW delete mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LwwTombstoneMergePolicy {
+    /// Standalone node without an attached WAN mesh: drop live rows at or below an active mark
+    /// and record their superseded payload references for reclamation.
+    DropMatched,
+    /// WAN replication mesh attached: keep matching live rows on disk and leave read-time LWW
+    /// dedup enabled whenever any live row matches an active mark (or a mark lookup fails).
+    KeepMatchedAndLeaveUnreconciled,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct LwwTombstonePassState {
+    lookup_failed: bool,
+    kept_marked_rows: bool,
+    dropped_by_mark: usize,
+}
+
+/// Reconcile live non-zero `span_id` rows against active LWW delete marks in sorted batches of
+/// `LWW_TOMBSTONE_LOOKUP_BATCH` (8,192) unique keys.
+///
+/// Keys are sorted by `(tenant_scope, trace_id, span_id, raw_span_id)` before chunking so each
+/// lookup batch reads contiguous blocks of any on-disk `.rrun` mark files.
+///
+/// On the first lookup error in the pass, logs a warning once, sets `state.lookup_failed`, and
+/// skips further mark lookups so remaining rows stay on disk and read-time LWW dedup stays on.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_lww_tombstone_marks<T>(
+    rows: &mut [(SpanLwwKey, T)],
+    pass_name: &str,
+    merger_ref: impl Fn(&T) -> &SpanLwwMerger,
+    mut merger_mut: impl FnMut(&mut T) -> &mut SpanLwwMerger,
+    tombs: &crate::engine::LwwTombstoneSnapshot,
+    tomb_kr: Option<&KeyRing>,
+    policy: LwwTombstoneMergePolicy,
+    superseded_refs: &mut Vec<crate::model::ids::Hash256>,
+    state: &mut LwwTombstonePassState,
+    mut check_shutdown: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if state.lookup_failed || tombs.is_empty() {
+        return Ok(());
+    }
+    let mut live_indices: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (k, item))| !k.span_id.is_zero() && !merger_ref(item).best_deleted())
+        .map(|(idx, _)| idx)
+        .collect();
+    if live_indices.is_empty() {
+        return Ok(());
+    }
+    live_indices.sort_unstable_by(|&a, &b| rows[a].0.cmp(&rows[b].0));
+    for idx_chunk in live_indices.chunks(LWW_TOMBSTONE_LOOKUP_BATCH) {
+        check_shutdown()?;
+        let resolved = match tombs.lookup_many(idx_chunk.iter().map(|&i| &rows[i].0), tomb_kr) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                eprintln!(
+                    "[WARN] compaction ({pass_name}): LWW delete mark lookup failed; keeping rows and leaving read-time LWW dedup enabled: {e}"
+                );
+                state.lookup_failed = true;
+                return Ok(());
+            }
+        };
+        if resolved.is_empty() {
+            continue;
+        }
+        for &i in idx_chunk {
+            let (ref k, ref mut item) = rows[i];
+            if let Some(&tv) = resolved.get(k) {
+                let merger = merger_mut(item);
+                match policy {
+                    LwwTombstoneMergePolicy::DropMatched => {
+                        if merger.push_tracking_refs(
+                            tv,
+                            true,
+                            u128::MAX,
+                            Span::default(),
+                            superseded_refs,
+                        ) {
+                            state.dropped_by_mark += 1;
+                        }
+                    }
+                    LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled => {
+                        if merger.best_ver() <= tv {
+                            state.kept_marked_rows = true;
+                        } else if merger.needs_older_backfill() {
+                            merger.push_tracking_refs(
+                                tv,
+                                true,
+                                u128::MAX,
+                                Span::default(),
+                                superseded_refs,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 mod hot_merge;
 
 /// Outcome of [`ColumnarStore::compact_all_with_report`] and
@@ -7815,13 +8082,19 @@ pub struct ColumnarStore {
     /// Active columnar compression profile (`Fast`, `Balanced`, or `MaxRatio`).
     compression_profile: CompressionProfile,
     /// Shared lowest Multi-Raft apply level (`u32::MAX` when no Raft shard owns this store).
-    /// Controls [`Self::write_order`] so single-server stores order equal-version spans by
-    /// `(max_lsn, segment_id)` while cluster replicas preserve legacy segment-ID order.
+    /// Controls [`Self::stores_in_write_order`] and [`Self::write_order`] so standalone stores and
+    /// shards at or above [`crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER`] order
+    /// equal-version spans by `(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id)`
+    /// while shards below that level preserve `v1.13.2` segment-ID order.
     raft_apply_level: Arc<std::sync::atomic::AtomicU32>,
-    /// Set whenever a mounted or refreshed remote manifest carries a `raft_checkpoint`, keeping
-    /// legacy segment-ID order on shards (even before their Raft group opens on an empty disk)
-    /// and read-only readers without writing into `raft_apply_level`.
+    /// Set whenever a mounted or refreshed remote manifest carries a `raft_checkpoint`, marking
+    /// the store as belonging to a Multi-Raft shard (even before its Raft group opens on an empty
+    /// disk or on read-only servers) without writing into `raft_apply_level`.
     manifest_has_raft_checkpoint: bool,
+    /// Last Multi-Raft apply level observed on a mounted or refreshed remote manifest's
+    /// `raft_checkpoint` on read-only servers (`None` when unknown or on writable servers).
+    /// A subsequent manifest commit that omits `raft_apply_level` preserves the last seen level.
+    manifest_raft_apply_level: Option<u32>,
     /// Set when the store is opened as a Multi-Raft cluster shard member so first-start logs and
     /// early reads before the Raft group attaches use legacy segment-ID order without writing into
     /// `raft_apply_level`.
@@ -8099,6 +8372,7 @@ impl ColumnarStore {
             compression_profile: CompressionProfile::Balanced,
             raft_apply_level: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             manifest_has_raft_checkpoint: false,
+            manifest_raft_apply_level: None,
             multi_raft_member: false,
             tde_retired_cold_objects: Vec::new(),
             held_remote_deletes,
@@ -8178,47 +8452,99 @@ impl ColumnarStore {
         self.manifest_has_raft_checkpoint = has_checkpoint;
     }
 
+    pub(crate) fn set_manifest_raft_apply_level(&mut self, level: Option<u32>) {
+        self.manifest_raft_apply_level = level;
+    }
+
     pub(crate) fn set_multi_raft_member(&mut self, is_member: bool) {
         self.multi_raft_member = is_member;
     }
 
-    /// True when this store orders equal-version spans and compaction batches by write order
-    /// `(max_lsn, segment_id)`. Disabled whenever a Raft shard owns the store, a mounted/refreshed
-    /// manifest carries a `raft_checkpoint`, or a forwarded replicated apply level is active on
-    /// the current thread so cluster replicas preserve exact legacy ordering.
+    /// First known apply level for this store: the manifest's `raft_apply_level` on read-only
+    /// servers, then the store's own `raft_apply_level`.
     #[inline]
-    pub(crate) fn write_order(&self) -> bool {
-        !self.multi_raft_member
-            && !self.manifest_has_raft_checkpoint
-            && self
+    fn known_store_apply_level(&self) -> Option<u32> {
+        if let Some(level) = self.manifest_raft_apply_level {
+            return Some(level);
+        }
+        let lvl = self
+            .raft_apply_level
+            .load(std::sync::atomic::Ordering::Acquire);
+        (lvl != u32::MAX).then_some(lvl)
+    }
+
+    /// True when this store belongs to a Multi-Raft shard (explicit shard member, mounted or
+    /// refreshed manifest with a `raft_checkpoint`, known shard apply level, or an active
+    /// forwarded replicated apply level on the current thread), regardless of the apply level.
+    #[inline]
+    pub(crate) fn in_shard(&self) -> bool {
+        self.multi_raft_member
+            || self.manifest_has_raft_checkpoint
+            || self.manifest_raft_apply_level.is_some()
+            || self
                 .raft_apply_level
                 .load(std::sync::atomic::Ordering::Acquire)
-                == u32::MAX
-            && crate::cluster::apply_level::forwarded_apply_level().is_none()
+                != u32::MAX
+            || crate::cluster::apply_level::forwarded_apply_level().is_some()
+    }
+
+    /// True when this store writes, buckets, merges, and rewrites spans in write order. Unlike
+    /// [`Self::write_order`], this depends only on the store's own level/cluster state and never
+    /// on a thread-local forwarded apply level.
+    #[inline]
+    pub(crate) fn stores_in_write_order(&self) -> bool {
+        if let Some(level) = self.known_store_apply_level() {
+            level >= crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER
+        } else {
+            !self.multi_raft_member && !self.manifest_has_raft_checkpoint
+        }
+    }
+
+    /// True when readers order equal-version spans by write order
+    /// `(max_lsn, replaces_segment_id or segment_id, segment_id)`. Inside a replicated apply entry
+    /// (and on its scoped pool workers), follows the entry's forwarded apply level; otherwise
+    /// follows [`Self::stores_in_write_order`].
+    #[inline]
+    pub(crate) fn write_order(&self) -> bool {
+        if let Some(level) = crate::cluster::apply_level::forwarded_apply_level() {
+            level >= crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER
+        } else {
+            self.stores_in_write_order()
+        }
     }
 
     /// Describe the active span ordering mode and why it was chosen (for startup logging).
     pub(crate) fn write_order_startup_description(&self) -> (&'static str, String) {
-        if self.manifest_has_raft_checkpoint {
-            return ("segment_id", "manifest has raft_checkpoint".to_string());
+        let mode_for = |lvl: u32| {
+            if lvl >= crate::cluster::apply_level::LEVEL_SPAN_WRITE_ORDER {
+                "write_order"
+            } else {
+                "segment_id"
+            }
+        };
+        if let Some(fwd) = crate::cluster::apply_level::forwarded_apply_level() {
+            return (mode_for(fwd), format!("forwarded_apply_level={fwd}"));
+        }
+        if let Some(lvl) = self.manifest_raft_apply_level {
+            return (mode_for(lvl), format!("manifest raft_apply_level={lvl}"));
         }
         let lvl = self
             .raft_apply_level
             .load(std::sync::atomic::Ordering::Acquire);
         if lvl != u32::MAX {
-            return ("segment_id", format!("raft_apply_level={lvl}"));
+            return (mode_for(lvl), format!("raft_apply_level={lvl}"));
+        }
+        if self.manifest_has_raft_checkpoint {
+            return ("segment_id", "manifest has raft_checkpoint".to_string());
         }
         if self.multi_raft_member {
             return ("segment_id", "multi-raft shard".to_string());
         }
-        if let Some(fwd) = crate::cluster::apply_level::forwarded_apply_level() {
-            return ("segment_id", format!("forwarded_apply_level={fwd}"));
-        }
         ("write_order", "standalone store".to_string())
     }
 
-    /// Snapshot of active segments in write order `(max_lsn, segment_id)` when [`Self::write_order`]
-    /// is enabled, or in existing catalog order otherwise.
+    /// Snapshot of active segments in write order `(max_lsn, origin_segment_id, segment_id)` when
+    /// [`Self::write_order`] is enabled, or in existing catalog order otherwise.
     pub(crate) fn in_write_order(&self) -> Vec<Arc<ColumnarSegment>> {
         let mut segs = self.segments.clone();
         if self.write_order() {
@@ -8227,8 +8553,8 @@ impl ColumnarStore {
         segs
     }
 
-    /// Snapshot of active segments in write order `(max_lsn, segment_id)` when [`Self::write_order`]
-    /// is enabled, or by `segment_id` otherwise (matching legacy rank-by-segment-ID readers).
+    /// Snapshot of active segments in write order `(max_lsn, origin_segment_id, segment_id)` when
+    /// [`Self::write_order`] is enabled, or by `segment_id` otherwise (matching legacy rank-by-segment-ID readers).
     pub(crate) fn in_write_order_or_id(&self) -> Vec<Arc<ColumnarSegment>> {
         let mut segs = self.segments.clone();
         if self.write_order() {
@@ -8506,19 +8832,13 @@ impl ColumnarStore {
                     let spans = seg.read_all_spans()?;
                     let stage_id = next_id;
                     next_id += 1;
-                    let ns = ColumnarSegment::write_with_segment_options(
-                        &self.dir,
+                    let ns = self.write_single_segment_replacement(
+                        seg,
                         stage_id,
                         &spans,
-                        SegmentWriteOptions {
-                            min_lsn: seg.zonemap.min_lsn,
-                            max_lsn: seg.zonemap.max_lsn,
-                            key_ring: Some(ring.clone()),
-                            merkle_handle: self.merkle_handle.as_ref(),
-                            allow_mmap: false,
-                            build_fst: true,
-                            profile: self.compression_profile,
-                        },
+                        Some(ring.clone()),
+                        self.merkle_handle.as_ref(),
+                        false,
                     )?;
                     let stage_path = ns.path.clone();
                     created_paths.push(stage_path.clone());
@@ -8529,19 +8849,13 @@ impl ColumnarStore {
                 let new_id = next_id;
                 next_id += 1;
                 let allow_mmap = self.max_mmap_segments > 0 && seg.is_mmapped();
-                let mut ns = ColumnarSegment::write_with_segment_options(
-                    &self.dir,
+                let mut ns = self.write_single_segment_replacement(
+                    seg,
                     new_id,
                     &spans,
-                    SegmentWriteOptions {
-                        min_lsn: seg.zonemap.min_lsn,
-                        max_lsn: seg.zonemap.max_lsn,
-                        key_ring: Some(ring.clone()),
-                        merkle_handle: self.merkle_handle.as_ref(),
-                        allow_mmap,
-                        build_fst: true,
-                        profile: self.compression_profile,
-                    },
+                    Some(ring.clone()),
+                    self.merkle_handle.as_ref(),
+                    allow_mmap,
                 )?;
                 created_paths.push(ns.path.clone());
                 // A local segment that also has a remote copy in an attached store. Never
@@ -9124,19 +9438,13 @@ impl ColumnarStore {
                         let new_id = next_id;
                         next_id += 1;
                         let allow_mmap = self.max_mmap_segments > 0;
-                        let ns = ColumnarSegment::write_with_segment_options(
-                            &self.dir,
+                        let ns = self.write_single_segment_replacement(
+                            &seg,
                             new_id,
                             &kept,
-                            SegmentWriteOptions {
-                                min_lsn: seg.zonemap.min_lsn,
-                                max_lsn: seg.zonemap.max_lsn,
-                                key_ring: self.key_ring.clone(),
-                                merkle_handle: self.merkle_handle.as_ref(),
-                                allow_mmap,
-                                build_fst: true,
-                                profile: self.compression_profile,
-                            },
+                            self.key_ring.clone(),
+                            self.merkle_handle.as_ref(),
+                            allow_mmap,
                         )?;
                         created_local = Some(ns.path.clone());
                         Some(Arc::new(ns))
@@ -9713,19 +10021,13 @@ impl ColumnarStore {
                     }
                     let new_seg_id = next_id;
                     next_id = next_id.saturating_add(1);
-                    let live_seg = ColumnarSegment::write_with_segment_options(
-                        &self.dir,
+                    let live_seg = self.write_single_segment_replacement(
+                        seg,
                         new_seg_id,
                         &live_spans,
-                        SegmentWriteOptions {
-                            min_lsn: seg.zonemap.min_lsn,
-                            max_lsn: seg.zonemap.max_lsn,
-                            key_ring: self.key_ring.clone(),
-                            merkle_handle: self.merkle_handle.as_ref(),
-                            allow_mmap: false,
-                            build_fst: true,
-                            profile: self.compression_profile,
-                        },
+                        self.key_ring.clone(),
+                        self.merkle_handle.as_ref(),
+                        false,
                     )?;
                     materialized_paths.push(live_seg.path.clone());
                     let object_key = catalog.segment_key(live_seg.zonemap.segment_id);
@@ -10076,6 +10378,79 @@ impl ColumnarStore {
         Ok(())
     }
 
+    /// Write a replacement `.tseg` for a single existing segment, preserving its `[min_lsn, max_lsn]`
+    /// range and — when [`Self::write_order`] is enabled — carrying forward its original segment ID
+    /// in [`SegmentZoneMap::replaces_segment_id`].
+    ///
+    /// Never call this for normal flushes or multi-segment merges/compactions.
+    pub(crate) fn write_single_segment_replacement(
+        &self,
+        old: &ColumnarSegment,
+        new_segment_id: u64,
+        spans: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        allow_mmap: bool,
+    ) -> Result<ColumnarSegment> {
+        let replaces_segment_id = self
+            .stores_in_write_order()
+            .then(|| old.zonemap.replaces_segment_id.unwrap_or(old.zonemap.segment_id));
+        ColumnarSegment::write_with_segment_options_order(
+            &self.dir,
+            new_segment_id,
+            spans,
+            SegmentWriteOptions {
+                min_lsn: old.zonemap.min_lsn,
+                max_lsn: old.zonemap.max_lsn,
+                key_ring,
+                merkle_handle,
+                allow_mmap,
+                build_fst: true,
+                profile: self.compression_profile,
+                replaces_segment_id,
+            },
+            false,
+        )
+    }
+
+    /// Write and append a single-segment replacement for `old_segment_id`, preserving its LSN range
+    /// and write-order origin ID, while leaving removal of `old_segment_id` to a caller that must
+    /// persist side metadata (such as `TierManager`) before retiring the replaced file.
+    pub(crate) fn flush_single_segment_replacement(
+        &mut self,
+        old_segment_id: u64,
+        spans: &[Span],
+        merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
+    ) -> Result<&ColumnarSegment> {
+        let old_seg = self
+            .segments
+            .iter()
+            .find(|s| s.zonemap.segment_id == old_segment_id)
+            .cloned()
+            .ok_or_else(|| {
+                DbError::InvalidArgument(format!(
+                    "segment {old_segment_id} not found for replacement"
+                ))
+            })?;
+        let seg_id = self.next_segment_id;
+        let allow_mmap = self.prepare_mmap_slot();
+        let rh = merkle.map(|m| m.read_handle());
+        let max_lsn = old_seg.zonemap.max_lsn;
+        let seg = self.write_single_segment_replacement(
+            &old_seg,
+            seg_id,
+            spans,
+            self.key_ring.clone(),
+            rh.as_ref().or(self.merkle_handle.as_ref()),
+            allow_mmap,
+        )?;
+        self.commit_flush_segments(&[Arc::new(seg)], max_lsn)?;
+        self.segments
+            .last()
+            .map(Arc::as_ref)
+            .ok_or_else(|| DbError::Storage("flushed replacement segment missing after commit".into()))
+    }
+
     /// Atomically replace `old_segment_id` with a newly written segment containing `spans`
     /// in a single `MANIFEST` commit.
     ///
@@ -10088,7 +10463,6 @@ impl ColumnarStore {
         &mut self,
         old_segment_id: u64,
         spans: &[Span],
-        min_lsn: u64,
         max_lsn: u64,
         merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
     ) -> Result<ReplacedSegment> {
@@ -10109,20 +10483,18 @@ impl ColumnarStore {
         let seg_id = self.next_segment_id;
         let allow_mmap = self.prepare_mmap_slot();
         let rh = merkle.map(|m| m.read_handle());
-        let seg = ColumnarSegment::write_with_options_handle_profile(
-            &self.dir,
+        let old_seg = Arc::clone(&self.segments[old_pos]);
+        let seg = self.write_single_segment_replacement(
+            &old_seg,
             seg_id,
-            min_lsn,
-            max_lsn,
             spans,
             self.key_ring.clone(),
-            rh.as_ref(),
+            rh.as_ref().or(self.merkle_handle.as_ref()),
             allow_mmap,
-            self.compression_profile,
         )?;
-        let old_seg = Arc::clone(&self.segments[old_pos]);
         let new_path = seg.path.clone();
-        if let Err(e) = self.swap_segments(vec![seg], &[old_segment_id], max_lsn) {
+        let commit_max_lsn = old_seg.zonemap.max_lsn.max(max_lsn);
+        if let Err(e) = self.swap_segments(vec![seg], &[old_segment_id], commit_max_lsn) {
             let _ = fs::remove_file(&new_path);
             let _ = fs::remove_file(tidx_path_for_segment(&new_path));
             let _ = fs::remove_file(tdv_path_for_segment(&new_path));
@@ -10226,7 +10598,7 @@ impl ColumnarStore {
         let seg_id = self.next_segment_id;
         let allow_mmap = self.prepare_mmap_slot();
         let rh = merkle.map(|m| m.read_handle());
-        let seg = ColumnarSegment::write_with_segment_options(
+        let seg = ColumnarSegment::write_with_segment_options_order(
             &self.dir,
             seg_id,
             spans,
@@ -10238,7 +10610,9 @@ impl ColumnarStore {
                 allow_mmap,
                 build_fst: true,
                 profile: self.compression_profile,
+                replaces_segment_id: None,
             },
+            !self.stores_in_write_order(),
         )?;
         self.commit_flush_segments(&[Arc::new(seg)], max_lsn)?;
         self.segments.last().map(Arc::as_ref).ok_or_else(|| DbError::Storage("flushed segment missing after commit".into()))
@@ -10264,6 +10638,7 @@ impl ColumnarStore {
         max_lsn: u64,
         merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
     ) -> Result<Vec<Arc<ColumnarSegment>>> {
+        let start_order_only = !self.stores_in_write_order();
         let mut written: Vec<Arc<ColumnarSegment>> = Vec::with_capacity(buckets.len());
         let mut next_id = self.next_segment_id;
         let mut pending_mmaps = 0usize;
@@ -10273,7 +10648,7 @@ impl ColumnarStore {
             }
             let allow_mmap = self.prepare_mmap_slot_with_pending(pending_mmaps);
             let rh = merkle.map(|m| m.read_handle());
-            match ColumnarSegment::write_with_segment_options(
+            match ColumnarSegment::write_with_segment_options_order(
                 &self.dir,
                 next_id,
                 bucket,
@@ -10285,7 +10660,9 @@ impl ColumnarStore {
                     allow_mmap,
                     build_fst: true,
                     profile: self.compression_profile,
+                    replaces_segment_id: None,
                 },
+                start_order_only,
             ) {
                 Ok(seg) => {
                     if seg.is_mmapped() {
@@ -10371,6 +10748,7 @@ impl ColumnarStore {
                 watermark_barriers,
                 true,
                 None,
+                None,
             )?
             .0)
     }
@@ -10380,12 +10758,18 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneMergePolicy,
+        )>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
             target_rows,
             watermark_barriers,
             lww_read_dedup_needed,
             None,
+            lww_tombstones,
         )
     }
 
@@ -10426,6 +10810,7 @@ impl ColumnarStore {
                     vec![idx],
                     true,
                     shutdown_cancel,
+                    None,
                 )?;
                 total_compacted += r.compacted;
                 all_superseded.extend(sup);
@@ -10440,8 +10825,13 @@ impl ColumnarStore {
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneMergePolicy,
+        )>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
-        if self.write_order() && lww_read_dedup_needed && !self.pending_cold.is_empty() {
+        if self.stores_in_write_order() && lww_read_dedup_needed && !self.pending_cold.is_empty() {
             eprintln!(
                 "[trajectdb] compaction (compact_tenant_partitioned): merging waits until the cold store is attached ({} pending cold segment(s))",
                 self.pending_cold.len()
@@ -10459,7 +10849,7 @@ impl ColumnarStore {
         let covers_all = watermark_barriers.is_empty()
             && self.pending_cold.is_empty()
             && self.segments.iter().all(|s| !s.is_cold_remote());
-        if !self.write_order() || covers_all {
+        if !self.stores_in_write_order() || covers_all {
             if !watermark_barriers.is_empty() {
                 return self.compact_tenant_partitioned_by_watermark_buckets(
                     target_rows,
@@ -10479,12 +10869,13 @@ impl ColumnarStore {
                 hot_indices,
                 false,
                 shutdown_cancel,
+                lww_tombstones,
             );
         }
 
         let (all_sorted, raw_runs, run_issues) = write_order_runs(
             &self.segments,
-            |s| (s.zonemap.min_lsn, s.zonemap.max_lsn, s.zonemap.segment_id),
+            |s| (s.zonemap.min_lsn, segment_write_order_key(s)),
             |s| {
                 if !s.is_cold_remote() {
                     segment_watermark_bucket(s.zonemap.min_lsn, s.zonemap.max_lsn, watermark_barriers)
@@ -10542,6 +10933,7 @@ impl ColumnarStore {
                 subset,
                 force_retain,
                 shutdown_cancel,
+                None,
             )?;
             total_compacted = total_compacted.saturating_add(r.compacted);
             all_superseded.extend(sup);
@@ -10603,6 +10995,7 @@ impl ColumnarStore {
                 subset,
                 multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
                 shutdown_cancel,
+                None,
             )?;
             total_compacted = total_compacted.saturating_add(r.compacted);
             all_superseded.extend(sup);
@@ -10622,6 +11015,11 @@ impl ColumnarStore {
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneMergePolicy,
+        )>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         let check_shutdown = || -> Result<()> {
             if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
@@ -10640,7 +11038,7 @@ impl ColumnarStore {
         if hot_indices.is_empty() {
             return Ok((HotCompactionReport::default(), Vec::new()));
         }
-        let use_write_order = self.write_order();
+        let use_write_order = self.stores_in_write_order();
         if use_write_order {
             hot_indices.sort_by_key(|&idx| segment_write_order_key(&self.segments[idx]));
         } else {
@@ -10836,10 +11234,17 @@ impl ColumnarStore {
         let mut created_paths: Vec<PathBuf> = Vec::new();
         let mut next_id = self.next_segment_id;
         let compacted_count = hot_indices.len();
+        let single_file_replaces_id = if use_write_order && hot_indices.len() == 1 {
+            let old_zm = &self.segments[hot_indices[0]].zonemap;
+            Some(old_zm.replaces_segment_id.unwrap_or(old_zm.segment_id))
+        } else {
+            None
+        };
         // Tenant scope -> first group that merged a key with that scope. A scope seen in a second
         // group means a key may have been merged in two groups, so the pass is not a full reconcile.
         let mut scope_group: HashMap<String, usize> = HashMap::new();
         let mut scope_split_across_groups = false;
+        let mut lww_tomb_state = LwwTombstonePassState::default();
 
         let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
         let build_res: Result<()> = (|| {
@@ -10861,9 +11266,9 @@ impl ColumnarStore {
                     continue;
                 }
 
-                // Order segments by `(max_lsn, segment_id) ASC` when write-order is enabled,
-                // or by `segment_id ASC` otherwise for exact LWW monotonic rank resolution.
-                let mut ordered_seg_rids: Vec<((u64, u64), usize, Vec<u32>)> = per_seg_rids
+                // Order segments by `(max_lsn, origin_segment_id, segment_id) ASC` when write-order
+                // is enabled, or by `segment_id ASC` otherwise for exact LWW monotonic rank resolution.
+                let mut ordered_seg_rids: Vec<(SegmentWriteOrderKey, usize, Vec<u32>)> = per_seg_rids
                     .into_iter()
                     .map(|(idx, mut rids)| {
                         rids.sort_unstable();
@@ -10871,7 +11276,7 @@ impl ColumnarStore {
                         let order_key = if use_write_order {
                             segment_write_order_key(&self.segments[idx])
                         } else {
-                            (0, self.segments[idx].zonemap.segment_id)
+                            (0, 0, self.segments[idx].zonemap.segment_id)
                         };
                         (order_key, idx, rids)
                     })
@@ -10922,22 +11327,44 @@ impl ColumnarStore {
                         }
                     }
                 }
-                let mut spans: Vec<Span> = merged
-                    .into_values()
-                    .filter_map(|merger| {
+                let mut spans: Vec<Span> = Vec::with_capacity(merged.len());
+                if !retain_tombstones
+                    && let Some((tombs, tomb_kr, policy)) = lww_tombstones
+                    && !tombs.is_empty()
+                {
+                    let mut rows: Vec<(SpanLwwKey, SpanLwwMerger)> = merged.into_iter().collect();
+                    reconcile_lww_tombstone_marks(
+                        &mut rows,
+                        "compact_tenant_partitioned",
+                        |m| m,
+                        |m| m,
+                        tombs,
+                        tomb_kr,
+                        policy,
+                        &mut superseded_refs,
+                        &mut lww_tomb_state,
+                        check_shutdown,
+                    )?;
+                    for (_, merger) in rows {
+                        let (_, del, _, sp) =
+                            merger.finalize_with_superseded_refs(&mut superseded_refs);
+                        if !del {
+                            spans.push(sp);
+                        }
+                    }
+                } else {
+                    for merger in merged.into_values() {
                         let (_, del, _, sp) =
                             merger.finalize_with_superseded_refs(&mut superseded_refs);
                         if del {
                             if retain_tombstones {
-                                Some(sp.compact_tombstone_copy())
-                            } else {
-                                None
+                                spans.push(sp.compact_tombstone_copy());
                             }
                         } else {
-                            Some(sp)
+                            spans.push(sp);
                         }
-                    })
-                    .collect();
+                    }
+                }
                 if spans.is_empty() {
                     continue;
                 }
@@ -11049,6 +11476,7 @@ impl ColumnarStore {
                             key_ring: self.key_ring.clone(),
                             merkle_handle: self.merkle_handle.as_ref(),
                             profile: self.compression_profile,
+                            replaces_segment_id: single_file_replaces_id,
                         },
                         || {
                             let seg_id = next_id;
@@ -11127,8 +11555,17 @@ impl ColumnarStore {
                 }
             }
         }
-        let fully_reconciled =
-            !retain_tombstones && self.pending_cold.is_empty() && !scope_split_across_groups;
+        if lww_tomb_state.dropped_by_mark > 0 {
+            eprintln!(
+                "[trajectdb] compaction (compact_tenant_partitioned): dropped {} span row(s) superseded by active LWW delete marks",
+                lww_tomb_state.dropped_by_mark
+            );
+        }
+        let fully_reconciled = !retain_tombstones
+            && self.pending_cold.is_empty()
+            && !scope_split_across_groups
+            && !lww_tomb_state.lookup_failed
+            && !lww_tomb_state.kept_marked_rows;
         Ok((
             HotCompactionReport {
                 compacted: compacted_count,
@@ -11568,19 +12005,13 @@ impl ColumnarStore {
                     let new_id = next_id;
                     next_id += 1;
                     let allow_mmap = self.max_mmap_segments > 0 && seg.is_mmapped();
-                    let ns = ColumnarSegment::write_with_segment_options(
-                        &self.dir,
+                    let ns = self.write_single_segment_replacement(
+                        seg,
                         new_id,
                         &kept,
-                        SegmentWriteOptions {
-                            min_lsn: seg.zonemap.min_lsn,
-                            max_lsn: seg.zonemap.max_lsn,
-                            key_ring: self.key_ring.clone(),
-                            merkle_handle: self.merkle_handle.as_ref(),
-                            allow_mmap,
-                            build_fst: true,
-                            profile: self.compression_profile,
-                        },
+                        self.key_ring.clone(),
+                        self.merkle_handle.as_ref(),
+                        allow_mmap,
                     )?;
                     created_paths.push(ns.path.clone());
                     replacements.insert(idx, Some(Arc::new(ns)));
@@ -14615,7 +15046,7 @@ mod tests {
 
         let kept = spans[1..].to_vec();
         let err = store
-            .replace_segment(old_id, &kept, 1, 3, None)
+            .replace_segment(old_id, &kept, 3, None)
             .err()
             .expect("MANIFEST swap must fail when MANIFEST.tmp is a directory");
         let _ = err;
@@ -14638,7 +15069,7 @@ mod tests {
 
         // Once MANIFEST commits can succeed again, replace_segment atomically swaps old -> new.
         fs::remove_dir(&manifest_tmp).unwrap();
-        let replaced = store.replace_segment(old_id, &kept, 1, 3, None).unwrap();
+        let replaced = store.replace_segment(old_id, &kept, 3, None).unwrap();
         assert_eq!(replaced.segment.zonemap.segment_id, 2);
         assert!(replaced.old_remote.is_none());
         assert_eq!(store.segments.len(), 1);
@@ -14703,7 +15134,7 @@ mod tests {
         let manifest_tmp = dir.join("MANIFEST.tmp");
         fs::create_dir(&manifest_tmp).unwrap();
         let kept = spans[1..].to_vec();
-        assert!(store.replace_segment(old_id, &kept, 10, 13, None).is_err());
+        assert!(store.replace_segment(old_id, &kept, 13, None).is_err());
         assert!(!dir.join("seg_00000002.tseg").exists());
         assert!(old_tdv.exists(), "failed swap must preserve old cold .tdv");
         assert!(obj_store.exists(&remote_key).unwrap());
@@ -14712,7 +15143,7 @@ mod tests {
 
         // Success path: cold segment is swapped out, local `.tdv` is unlinked, and remote handle returned.
         fs::remove_dir(&manifest_tmp).unwrap();
-        let replaced = store.replace_segment(old_id, &kept, 10, 13, None).unwrap();
+        let replaced = store.replace_segment(old_id, &kept, 13, None).unwrap();
         assert_eq!(replaced.segment.zonemap.segment_id, 2);
         assert!(!replaced.segment.is_cold_remote());
         assert!(
@@ -14753,7 +15184,7 @@ mod tests {
             Some(JsonValue::String("p1".into())),
         )];
         store.flush_spans(&spans, 1, 1).unwrap();
-        assert!(store.replace_segment(999, &spans, 1, 1, None).is_err());
+        assert!(store.replace_segment(999, &spans, 1, None).is_err());
         assert_eq!(store.segments.len(), 1);
         assert_eq!(store.next_segment_id(), 2);
         assert!(!dir.join("seg_00000002.tseg").exists());
@@ -14769,11 +15200,13 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(!store.in_shard());
         assert!(
             store.write_order(),
             "empty folder defaults to write_order without multi_raft_member"
         );
         store.set_multi_raft_member(true);
+        assert!(store.in_shard());
         assert!(
             !store.write_order(),
             "empty folder with multi_raft_member=true must use segment_id order"
@@ -14783,6 +15216,880 @@ mod tests {
             ("segment_id", "multi-raft shard".to_string()),
             "write_order_startup_description must report segment_id for multi-raft shard"
         );
+
+        // Apply level 2: shard stays in segment_id order.
+        let level_atomic = Arc::new(std::sync::atomic::AtomicU32::new(2));
+        store.set_raft_apply_level(Arc::clone(&level_atomic));
+        assert!(store.in_shard());
+        assert!(!store.stores_in_write_order());
+        assert!(!store.write_order());
+        assert_eq!(
+            store.write_order_startup_description(),
+            ("segment_id", "raft_apply_level=2".to_string()),
+            "apply level 2 must report segment_id"
+        );
+
+        // Apply level 3: shard switches to write_order while remaining in_shard().
+        level_atomic.store(3, std::sync::atomic::Ordering::Release);
+        assert!(store.in_shard());
+        assert!(store.stores_in_write_order());
+        assert!(store.write_order());
+        assert_eq!(
+            store.write_order_startup_description(),
+            ("write_order", "raft_apply_level=3".to_string()),
+            "apply level 3 must report write_order"
+        );
+
+        // Read-only manifest level takes precedence over raft_apply_level when set.
+        store.set_manifest_has_raft_checkpoint(true);
+        store.set_manifest_raft_apply_level(Some(2));
+        assert!(store.in_shard());
+        assert!(!store.stores_in_write_order());
+        assert!(!store.write_order());
+        assert_eq!(
+            store.write_order_startup_description(),
+            ("segment_id", "manifest raft_apply_level=2".to_string()),
+        );
+        store.set_manifest_raft_apply_level(Some(3));
+        assert!(store.in_shard());
+        assert!(store.stores_in_write_order());
+        assert!(store.write_order());
+        assert_eq!(
+            store.write_order_startup_description(),
+            ("write_order", "manifest raft_apply_level=3".to_string()),
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zonemap_replaces_segment_id_tlv_tag14_roundtrip_and_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_zm_replaces_tag14_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let seg = ColumnarSegment::write(
+            &dir,
+            7,
+            1,
+            14,
+            &[mk_span(TraceId::new_random(), 1, None)],
+        )
+        .unwrap();
+
+        // Normal flushes omit tag 14 completely and preserve the trailing TLV layout.
+        assert_eq!(seg.zonemap.replaces_segment_id, None);
+        let base_enc = seg.zonemap.encode();
+        let base_tail = base_enc.len() - 13;
+        assert_eq!(base_enc[base_tail], 9);
+        assert_eq!(base_enc[base_tail + 4], MAY_HAVE_DUP_SPAN_IDS_TAG);
+        assert_eq!(base_enc[base_tail + 7], PAYLOAD_EFFECTIVE_TEXT_TAG);
+        assert_eq!(base_enc[base_tail + 10], 10);
+        assert_eq!(
+            SegmentZoneMap::decode(&base_enc).unwrap().replaces_segment_id,
+            None
+        );
+
+        // When set, tag 14 is written immediately before tag 9 with an 8-byte LE u64 payload.
+        let mut with_replaces = seg.zonemap.clone();
+        with_replaces.replaces_segment_id = Some(42);
+        let enc = with_replaces.encode();
+        assert_eq!(
+            enc.len(),
+            base_enc.len() + 10,
+            "tag 14 adds 1B tag + 1B varint length + 8B u64 payload"
+        );
+        let tag14_pos = base_tail;
+        assert_eq!(enc[tag14_pos], REPLACES_SEGMENT_ID_TAG);
+        assert_eq!(enc[tag14_pos + 1], 8u8);
+        assert_eq!(
+            &enc[tag14_pos + 2..tag14_pos + 10],
+            &42u64.to_le_bytes()
+        );
+        assert_eq!(enc[tag14_pos + 10], 9, "tag 14 must precede tag 9");
+
+        let decoded = SegmentZoneMap::decode(&enc).unwrap();
+        assert_eq!(decoded.replaces_segment_id, Some(42));
+        assert_eq!(
+            decoded.has_upper_case_expansion,
+            with_replaces.has_upper_case_expansion
+        );
+        assert_eq!(
+            decoded.may_have_duplicate_span_ids,
+            with_replaces.may_have_duplicate_span_ids
+        );
+        assert_eq!(
+            decoded.payload_bloom_effective_text,
+            with_replaces.payload_bloom_effective_text
+        );
+        assert_eq!(
+            decoded.unicode_folded_blooms,
+            with_replaces.unicode_folded_blooms
+        );
+
+        // Unknown length-prefixed TLV tags placed before tag 9 (the exact wire format older
+        // readers see for tag 14) are skipped cleanly without losing any trailing flags.
+        const UNKNOWN_FUTURE_TAG: u8 = 99;
+        let mut with_unknown_only = base_enc[..base_tail].to_vec();
+        with_unknown_only.push(UNKNOWN_FUTURE_TAG);
+        write_bytes(&42u64.to_le_bytes(), &mut with_unknown_only);
+        with_unknown_only.extend_from_slice(&base_enc[base_tail..]);
+        let decoded_unknown = SegmentZoneMap::decode(&with_unknown_only).unwrap();
+        assert_eq!(decoded_unknown.replaces_segment_id, None);
+        assert_eq!(
+            decoded_unknown.has_upper_case_expansion,
+            with_replaces.has_upper_case_expansion
+        );
+        assert_eq!(
+            decoded_unknown.may_have_duplicate_span_ids,
+            with_replaces.may_have_duplicate_span_ids
+        );
+        assert_eq!(
+            decoded_unknown.payload_bloom_effective_text,
+            with_replaces.payload_bloom_effective_text
+        );
+        assert_eq!(
+            decoded_unknown.unicode_folded_blooms,
+            with_replaces.unicode_folded_blooms
+        );
+
+        let mut with_tag14_and_unknown = enc[..tag14_pos + 10].to_vec();
+        with_tag14_and_unknown.push(UNKNOWN_FUTURE_TAG);
+        write_bytes(&[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4], &mut with_tag14_and_unknown);
+        with_tag14_and_unknown.extend_from_slice(&enc[tag14_pos + 10..]);
+        let decoded_both = SegmentZoneMap::decode(&with_tag14_and_unknown).unwrap();
+        assert_eq!(decoded_both.replaces_segment_id, Some(42));
+        assert_eq!(
+            decoded_both.unicode_folded_blooms,
+            with_replaces.unicode_folded_blooms
+        );
+
+        // Reject malformed tag 14 payloads whose length is not 8 bytes.
+        let mut bad = base_enc[..base_tail].to_vec();
+        bad.push(REPLACES_SEGMENT_ID_TAG);
+        write_bytes(&[1, 2, 3, 4], &mut bad);
+        bad.extend_from_slice(&base_enc[base_tail..]);
+        assert!(SegmentZoneMap::decode(&bad).is_err());
+
+        drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_segment_preserves_chain_root_and_shard_omits_tag() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_replace_chain_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let s1 = vec![mk_span(TraceId::new_random(), 1, None)];
+        let s2 = vec![
+            mk_span(TraceId::new_random(), 2, None),
+            mk_span(TraceId::new_random(), 3, None),
+            mk_span(TraceId::new_random(), 4, None),
+        ];
+        let s3 = vec![mk_span(TraceId::new_random(), 5, None)];
+
+        {
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            let id1 = store.flush_spans(&s1, 1, 7).unwrap().zonemap.segment_id;
+            let id2 = store.flush_spans(&s2, 1, 14).unwrap().zonemap.segment_id;
+            let id3 = store.flush_spans(&s3, 1, 14).unwrap().zonemap.segment_id;
+            assert_eq!((id1, id2, id3), (1, 2, 3));
+            assert!(store.segments.iter().all(|s| s.zonemap.replaces_segment_id.is_none()));
+
+            // First single-file rewrite of seg 2 -> seg 4 remembers origin 2.
+            let r1 = store.replace_segment(id2, &s2[..2], 14, None).unwrap();
+            assert_eq!(r1.segment.zonemap.segment_id, 4);
+            assert_eq!(r1.segment.zonemap.replaces_segment_id, Some(2));
+            assert_eq!((r1.segment.zonemap.min_lsn, r1.segment.zonemap.max_lsn), (1, 14));
+            let seg3 = store.segments.iter().find(|s| s.zonemap.segment_id == 3).unwrap();
+            assert_eq!(segment_write_order_key(&r1.segment), (14, 2, 4));
+            assert_eq!(segment_write_order_key(seg3), (14, 3, 3));
+            assert!(segment_write_order_key(&r1.segment) < segment_write_order_key(seg3));
+
+            // Second single-file rewrite of seg 4 -> seg 5 preserves chain root 2.
+            let r2 = store.replace_segment(4, &s2[..1], 14, None).unwrap();
+            assert_eq!(r2.segment.zonemap.segment_id, 5);
+            assert_eq!(r2.segment.zonemap.replaces_segment_id, Some(2));
+            let seg3 = store.segments.iter().find(|s| s.zonemap.segment_id == 3).unwrap();
+            assert_eq!(segment_write_order_key(&r2.segment), (14, 2, 5));
+            assert!(segment_write_order_key(&r2.segment) < segment_write_order_key(seg3));
+        }
+
+        // Manifest stays v1.13.2-compatible (no replaces_segment_id entry) while reopen reads tag 14.
+        let manifest_text = fs::read_to_string(dir.join("MANIFEST")).unwrap();
+        assert!(!manifest_text.contains("replaces_segment_id"));
+        let reopened = ColumnarStore::open(&dir).unwrap();
+        let seg5 = reopened.segments.iter().find(|s| s.zonemap.segment_id == 5).unwrap();
+        assert_eq!(seg5.zonemap.replaces_segment_id, Some(2));
+        let seg3 = reopened.segments.iter().find(|s| s.zonemap.segment_id == 3).unwrap();
+        assert_eq!(seg3.zonemap.replaces_segment_id, None);
+        assert!(segment_write_order_key(seg5) < segment_write_order_key(seg3));
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Multi-Raft shard store (`!write_order()`) never writes tag 14 on single-file rewrites.
+        let shard_dir = std::env::temp_dir().join(format!(
+            "trajectdb_replace_shard_notag_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&shard_dir).unwrap();
+        let mut shard_store = ColumnarStore::open(&shard_dir).unwrap();
+        shard_store.set_multi_raft_member(true);
+        shard_store.flush_spans(&s1, 1, 7).unwrap();
+        let sid2 = shard_store.flush_spans(&s2, 1, 14).unwrap().zonemap.segment_id;
+        shard_store.flush_spans(&s3, 1, 14).unwrap();
+        let sr = shard_store.replace_segment(sid2, &s2[..2], 14, None).unwrap();
+        assert_eq!(sr.segment.zonemap.segment_id, 4);
+        assert_eq!(sr.segment.zonemap.replaces_segment_id, None);
+        drop(shard_store);
+        let _ = fs::remove_dir_all(&shard_dir);
+    }
+
+    #[test]
+    fn stores_in_write_order_and_start_order_only_control_copy_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_copy_order_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // `stores_in_write_order` ignores thread-local forwarded apply level while `write_order` honors it.
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(store.stores_in_write_order());
+        assert!(store.write_order());
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            assert!(
+                store.stores_in_write_order(),
+                "stores_in_write_order must ignore thread-local forwarded apply level"
+            );
+            assert!(
+                !store.write_order(),
+                "write_order must still honor thread-local forwarded apply level"
+            );
+        }
+        store.set_multi_raft_member(true);
+        assert!(store.in_shard());
+        assert!(!store.stores_in_write_order());
+        assert!(!store.write_order());
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+            assert!(
+                !store.stores_in_write_order(),
+                "stores_in_write_order must follow store level, not forwarded level 3"
+            );
+            assert!(
+                store.write_order(),
+                "write_order must follow forwarded apply level 3 even on an unknown-level shard"
+            );
+            assert!(store.in_shard());
+        }
+        store.set_raft_apply_level(Arc::new(std::sync::atomic::AtomicU32::new(3)));
+        assert!(store.stores_in_write_order());
+        assert!(store.write_order());
+        assert!(store.in_shard());
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            assert!(
+                store.stores_in_write_order(),
+                "stores_in_write_order must stay true on a level-3 shard during a level-2 entry"
+            );
+            assert!(
+                !store.write_order(),
+                "write_order must return false inside a level-2 entry on a level-3 shard"
+            );
+            assert!(store.in_shard());
+        }
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let mut p1 = mk_span(tid, 9_000_000, Some(JsonValue::String("p1".into())));
+        p1.span_id = sid;
+        p1.name = "chat".into();
+        p1.status = crate::model::span::SpanStatus::Error;
+        let mut p2 = mk_span(tid, 1_000_000, Some(JsonValue::String("p1".into())));
+        p2.span_id = sid;
+        p2.output_text = "4".into();
+        p2.status = crate::model::span::SpanStatus::Ok;
+
+        // Zero span IDs keep pure start_ns order even when start_order_only = false.
+        let mut z1 = mk_span(tid, 8_000_000, Some(JsonValue::String("p1".into())));
+        z1.span_id = SpanId::ZERO;
+        z1.name = "z_later_start".into();
+        let mut z2 = mk_span(tid, 2_000_000, Some(JsonValue::String("p1".into())));
+        z2.span_id = SpanId::ZERO;
+        z2.name = "z_earlier_start".into();
+
+        let input = vec![p1.clone(), p2.clone(), z1.clone(), z2.clone()];
+
+        let seg_keep = ColumnarSegment::write_with_segment_options_order(
+            &dir,
+            91,
+            &input,
+            SegmentWriteOptions {
+                min_lsn: 1,
+                max_lsn: 4,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: false,
+                profile: CompressionProfile::Fast,
+                replaces_segment_id: None,
+            },
+            false,
+        )
+        .unwrap();
+        let rows_keep = seg_keep.read_all_spans().unwrap();
+        assert_eq!(rows_keep.len(), 4, "all rows stay");
+        let copies_keep: Vec<&Span> = rows_keep.iter().filter(|s| s.span_id == sid).collect();
+        assert_eq!(copies_keep.len(), 2);
+        assert_eq!(copies_keep[0].encode_bin(), p1.encode_bin(), "P1 stays first with unchanged bytes");
+        assert_eq!(copies_keep[1].encode_bin(), p2.encode_bin(), "P2 stays second with unchanged bytes");
+        let zeros_keep: Vec<&Span> = rows_keep.iter().filter(|s| s.span_id.is_zero()).collect();
+        assert_eq!(zeros_keep.len(), 2);
+        assert_eq!(zeros_keep[0].name, "z_earlier_start", "zero span IDs keep start_ns order");
+        assert_eq!(zeros_keep[1].name, "z_later_start");
+
+        let seg_start_only = ColumnarSegment::write_with_segment_options_order(
+            &dir,
+            92,
+            &input,
+            SegmentWriteOptions {
+                min_lsn: 1,
+                max_lsn: 4,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: false,
+                profile: CompressionProfile::Fast,
+                replaces_segment_id: None,
+            },
+            true,
+        )
+        .unwrap();
+        let rows_start = seg_start_only.read_all_spans().unwrap();
+        let copies_start: Vec<&Span> = rows_start.iter().filter(|s| s.span_id == sid).collect();
+        assert_eq!(copies_start.len(), 2);
+        assert_eq!(
+            copies_start[0].encode_bin(),
+            p2.encode_bin(),
+            "start_order_only=true keeps legacy start_ns order (P2 before P1)"
+        );
+        assert_eq!(copies_start[1].encode_bin(), p1.encode_bin());
+
+        drop(seg_keep);
+        drop(seg_start_only);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reencrypt_plaintext_segments_preserves_write_order_for_local_and_cold_files() {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let ring = KeyRing::new(1, [0x5Au8; 32]);
+        let s1 = vec![mk_span(TraceId::new_random(), 1, None)];
+        let s2 = vec![mk_span(TraceId::new_random(), 2, None)];
+        let s3 = vec![mk_span(TraceId::new_random(), 3, None)];
+
+        // Case A (local plaintext re-encryption): seg 2 is plaintext while seg 3 is already
+        // encrypted, so re-encryption rewrites seg 2 alone to a segment ID > 3 with replaces=Some(2).
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_reenc_local_sfr_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            let id1 = store.flush_spans(&s1, 1, 7).unwrap().zonemap.segment_id;
+            let id2 = store.flush_spans(&s2, 1, 14).unwrap().zonemap.segment_id;
+            store.key_ring = Some(ring.clone());
+            let id3 = store.flush_spans(&s3, 1, 14).unwrap().zonemap.segment_id;
+            assert_eq!((id1, id2, id3), (1, 2, 3));
+            store.key_ring = None;
+
+            assert!(store.reencrypt_plaintext_segments(&ring).unwrap());
+            store.key_ring = Some(ring.clone());
+
+            let seg3 = store.segments.iter().find(|s| s.zonemap.segment_id == id3).unwrap();
+            assert_eq!(seg3.zonemap.replaces_segment_id, None);
+            let rewritten_f2 = store
+                .segments
+                .iter()
+                .find(|s| s.zonemap.replaces_segment_id == Some(id2))
+                .expect("re-encrypted local file 2 must carry replaces_segment_id = Some(2)");
+            assert!(rewritten_f2.zonemap.segment_id > id3);
+            assert_eq!((rewritten_f2.zonemap.min_lsn, rewritten_f2.zonemap.max_lsn), (1, 14));
+            assert!(segment_write_order_key(rewritten_f2) < segment_write_order_key(seg3));
+            drop(store);
+
+            let reopened = ColumnarStore::open_with_keyring(&dir, Some(ring.clone())).unwrap();
+            let r_f2 = reopened
+                .segments
+                .iter()
+                .find(|s| s.zonemap.replaces_segment_id == Some(id2))
+                .expect("re-encrypted local file 2 tag 14 must survive reopen");
+            let r_f3 = reopened.segments.iter().find(|s| s.zonemap.segment_id == id3).unwrap();
+            assert!(segment_write_order_key(r_f2) < segment_write_order_key(r_f3));
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case B (cold-remote plaintext re-encryption): seg 2 is a plaintext cold segment
+        // while seg 3 is already encrypted, so re-encryption rewrites cold seg 2 to a new cold
+        // segment ID > 3 with replaces=Some(2).
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_reenc_cold_sfr_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            let id1 = store.flush_spans(&s1, 1, 7).unwrap().zonemap.segment_id;
+            let (id2, f2_path) = {
+                let seg = store.flush_spans(&s2, 1, 14).unwrap();
+                (seg.zonemap.segment_id, seg.path.clone())
+            };
+            let remote_key = format!("cold/seg_{id2:08}.tseg");
+            obj_store.put(&remote_key, &fs::read(&f2_path).unwrap()).unwrap();
+            assert!(store
+                .mark_segment_cold(id2, remote_key, Arc::clone(&obj_store))
+                .unwrap());
+
+            store.key_ring = Some(ring.clone());
+            let id3 = store.flush_spans(&s3, 1, 14).unwrap().zonemap.segment_id;
+            assert_eq!((id1, id2, id3), (1, 2, 3));
+            store.key_ring = None;
+
+            assert!(store.reencrypt_plaintext_segments(&ring).unwrap());
+            store.key_ring = Some(ring.clone());
+
+            let seg3 = store.segments.iter().find(|s| s.zonemap.segment_id == id3).unwrap();
+            assert_eq!(seg3.zonemap.replaces_segment_id, None);
+            let rewritten_cold_f2 = store
+                .segments
+                .iter()
+                .find(|s| s.zonemap.replaces_segment_id == Some(id2))
+                .expect("re-encrypted cold file 2 must carry replaces_segment_id = Some(2)");
+            assert!(rewritten_cold_f2.is_cold_remote());
+            assert!(rewritten_cold_f2.zonemap.segment_id > id3);
+            assert_eq!(
+                (rewritten_cold_f2.zonemap.min_lsn, rewritten_cold_f2.zonemap.max_lsn),
+                (1, 14)
+            );
+            assert!(segment_write_order_key(rewritten_cold_f2) < segment_write_order_key(seg3));
+            drop(store);
+
+            let mut reopened = ColumnarStore::open_with_keyring(&dir, Some(ring.clone())).unwrap();
+            reopened.attach_cold_store(Arc::clone(&obj_store)).unwrap();
+            let r_f2 = reopened
+                .segments
+                .iter()
+                .find(|s| s.zonemap.replaces_segment_id == Some(id2))
+                .expect("re-encrypted cold file 2 tag 14 must survive reopen + attach");
+            assert!(r_f2.is_cold_remote());
+            let r_f3 = reopened.segments.iter().find(|s| s.zonemap.segment_id == id3).unwrap();
+            assert!(segment_write_order_key(r_f2) < segment_write_order_key(r_f3));
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case C: Multi-Raft shard (`!write_order()`) omits replaces_segment_id on re-encryption.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_reenc_shard_sfr_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            store.set_multi_raft_member(true);
+            store.flush_spans(&s1, 1, 7).unwrap();
+            let (id2, f2_path) = {
+                let seg = store.flush_spans(&s2, 1, 14).unwrap();
+                (seg.zonemap.segment_id, seg.path.clone())
+            };
+            let remote_key = format!("cold/seg_{id2:08}.tseg");
+            obj_store.put(&remote_key, &fs::read(&f2_path).unwrap()).unwrap();
+            assert!(store
+                .mark_segment_cold(id2, remote_key, Arc::clone(&obj_store))
+                .unwrap());
+            assert!(store.reencrypt_plaintext_segments(&ring).unwrap());
+            assert!(
+                store
+                    .segments
+                    .iter()
+                    .all(|s| s.zonemap.replaces_segment_id.is_none()),
+                "shard re-encryption must never write replaces_segment_id"
+            );
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn deferred_cold_purge_replay_on_remount_preserves_write_order() {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_deferred_cold_purge_sfr_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+        let tid_x = TraceId::new_random();
+        let mut old_x = mk_span(tid_x, 10, None);
+        old_x.user_id = "user_keep".into();
+        let mut victim = mk_span(TraceId::new_random(), 11, None);
+        victim.user_id = "user_erase_deferred".into();
+        let mut new_x = mk_span(tid_x, 20, None);
+        new_x.span_id = old_x.span_id;
+        new_x.user_id = "user_keep".into();
+
+        // Write files 1..4 and move files 2 and 3 to cold storage.
+        let (f2_id, f3_id) = {
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            store
+                .flush_spans(&[mk_span(TraceId::new_random(), 1, None)], 1, 7)
+                .unwrap();
+            let (id2, p2) = {
+                let s = store.flush_spans(&[old_x.clone(), victim], 1, 14).unwrap();
+                (s.zonemap.segment_id, s.path.clone())
+            };
+            let (id3, p3) = {
+                let s = store.flush_spans(&[new_x.clone()], 1, 14).unwrap();
+                (s.zonemap.segment_id, s.path.clone())
+            };
+            store
+                .flush_spans(&[mk_span(TraceId::new_random(), 30, None)], 1, 14)
+                .unwrap();
+            for (sid, p) in [(id2, p2), (id3, p3)] {
+                let rk = format!("cold/seg_{sid:08}.tseg");
+                obj_store.put(&rk, &fs::read(&p).unwrap()).unwrap();
+                assert!(store.mark_segment_cold(sid, rk, Arc::clone(&obj_store)).unwrap());
+            }
+            (id2, id3)
+        };
+
+        // Reopen with cold store detached and record a deferred user purge targeting only file 2.
+        {
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            assert!(store.has_pending_cold());
+            let _ = store.purge_user_during_replay("user_erase_deferred").unwrap();
+            assert!(store.has_deferred_gdpr_purges());
+        }
+
+        // Reopen and re-attach cold store: mount_pending_cold_segments replays the deferred purge
+        // on file 2, rewriting file 2 alone with replaces_segment_id = Some(2).
+        {
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            store.attach_cold_store(Arc::clone(&obj_store)).unwrap();
+            assert!(!store.has_pending_cold());
+            assert!(!store.has_deferred_gdpr_purges());
+
+            let seg3 = store
+                .segments
+                .iter()
+                .find(|s| s.zonemap.segment_id == f3_id)
+                .expect("cold file 3 must keep its segment ID");
+            assert_eq!(seg3.zonemap.replaces_segment_id, None);
+            let rewritten_f2 = store
+                .segments
+                .iter()
+                .find(|s| s.zonemap.replaces_segment_id == Some(f2_id))
+                .expect("deferred-purge rewrite of file 2 must carry replaces_segment_id = Some(2)");
+            assert!(rewritten_f2.zonemap.segment_id > f3_id);
+            assert_eq!((rewritten_f2.zonemap.min_lsn, rewritten_f2.zonemap.max_lsn), (1, 14));
+            let remaining = rewritten_f2.read_all_spans().unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].user_id, "user_keep");
+            assert!(segment_write_order_key(rewritten_f2) < segment_write_order_key(seg3));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_local_segments_live_only_rewrite_preserves_write_order() {
+        use crate::storage::compactor::ManifestCatalog;
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let s1 = vec![mk_span(TraceId::new_random(), 1, None)];
+        let s2 = vec![
+            mk_span(TraceId::new_random(), 2, None),
+            mk_span(TraceId::new_random(), 3, None),
+        ];
+        let s3 = vec![mk_span(TraceId::new_random(), 4, None)];
+        let s4 = vec![mk_span(TraceId::new_random(), 5, None)];
+
+        // Standalone (`write_order() == true`): live-only upload rewrite preserves origin 2.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_publish_live_only_sfr_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let prefix = "pub_live_only_sfr";
+
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            store.flush_spans(&s1, 1, 7).unwrap();
+            let id2 = store.flush_spans(&s2, 1, 14).unwrap().zonemap.segment_id;
+            let id3 = store.flush_spans(&s3, 1, 14).unwrap().zonemap.segment_id;
+            store.flush_spans(&s4, 1, 14).unwrap();
+            store.soft_delete_rows_in_segment(id2, &[0]).unwrap();
+
+            store
+                .publish_local_segments_to_object_store(Arc::clone(&obj_store), prefix, "w1")
+                .unwrap();
+
+            let catalog = ManifestCatalog::new(Arc::clone(&obj_store), prefix);
+            let entries = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(obj_store.as_ref())
+                .unwrap();
+            assert_eq!(entries.len(), 4);
+            let rewritten_entry = entries
+                .iter()
+                .find(|e| e.segment_id > 4)
+                .expect("live-only rewrite must allocate segment_id > 4");
+            let seg3_entry = entries.iter().find(|e| e.segment_id == id3).unwrap();
+            let remote_f2 = ColumnarSegment::open_remote(
+                dir.join(&rewritten_entry.filename),
+                rewritten_entry.object_key.clone(),
+                rewritten_entry.file_size_bytes,
+                Arc::clone(&obj_store),
+                None,
+            )
+            .unwrap();
+            let remote_f3 = ColumnarSegment::open_remote(
+                dir.join(&seg3_entry.filename),
+                seg3_entry.object_key.clone(),
+                seg3_entry.file_size_bytes,
+                Arc::clone(&obj_store),
+                None,
+            )
+            .unwrap();
+            assert_eq!(remote_f2.zonemap.replaces_segment_id, Some(id2));
+            assert_eq!((remote_f2.zonemap.min_lsn, remote_f2.zonemap.max_lsn), (1, 14));
+            assert_eq!(remote_f2.zonemap.row_count, 1);
+            assert!(segment_write_order_key(&remote_f2) < segment_write_order_key(&remote_f3));
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Multi-Raft shard (`!write_order()`): live-only upload omits replaces_segment_id.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_publish_live_only_shard_{}",
+                SpanId::new_random().to_hex()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let prefix = "pub_live_only_shard";
+
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            store.set_multi_raft_member(true);
+            store.flush_spans(&s1, 1, 7).unwrap();
+            let id2 = store.flush_spans(&s2, 1, 14).unwrap().zonemap.segment_id;
+            store.flush_spans(&s3, 1, 14).unwrap();
+            store.soft_delete_rows_in_segment(id2, &[0]).unwrap();
+            store
+                .publish_local_segments_to_object_store(Arc::clone(&obj_store), prefix, "w1")
+                .unwrap();
+
+            let catalog = ManifestCatalog::new(Arc::clone(&obj_store), prefix);
+            for entry in catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(obj_store.as_ref())
+                .unwrap()
+            {
+                let seg = ColumnarSegment::open_remote(
+                    dir.join(&entry.filename),
+                    entry.object_key,
+                    entry.file_size_bytes,
+                    Arc::clone(&obj_store),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(seg.zonemap.replaces_segment_id, None);
+            }
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn reconcile_lww_tombstone_marks_respects_policy_counts_and_stale_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_reconcile_lww_marks_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_span = |tenant: &str, id: u64, ver: i64, zero_sid: bool| -> Span {
+            Span {
+                trace_id: TraceId((id as u128).to_be_bytes()),
+                span_id: if zero_sid {
+                    SpanId::ZERO
+                } else {
+                    SpanId(id.to_be_bytes())
+                },
+                start_ns: id + 1,
+                end_ns: id + 2,
+                attributes: [
+                    ("tenant_id".into(), JsonValue::String(tenant.into())),
+                    ("_version".into(), JsonValue::Int(ver)),
+                ]
+                .into(),
+                name: format!("s_{tenant}_{id}"),
+                ..Span::default()
+            }
+        };
+
+        let sp_b2 = make_span("beta", 20, 1, false);
+        let sp_a1 = make_span("alpha", 10, 1, false);
+        let sp_a3_v3 = make_span("alpha", 30, 3, false);
+        let sp_zero = make_span("alpha", 40, 1, true);
+        let sp_unmarked = make_span("beta", 50, 1, false);
+
+        let mut tomb_store =
+            crate::engine::LwwTombstoneStore::open(Some(dir.clone()), None, true).unwrap();
+        for sp in [&sp_b2, &sp_a1, &sp_a3_v3, &sp_zero] {
+            tomb_store
+                .record_tombstone(&sp.lww_key(), 2, 1, None)
+                .unwrap();
+        }
+        tomb_store.checkpoint(None, false).unwrap();
+        let snap = tomb_store.snapshot();
+
+        // 1. DropMatched: drops sp_b2 and sp_a1 (count = 2), keeps sp_a3_v3 (v3 > 2), sp_zero, sp_unmarked.
+        let mut rows: Vec<(SpanLwwKey, SpanLwwMerger)> = [
+            sp_b2.clone(),
+            sp_unmarked.clone(),
+            sp_a3_v3.clone(),
+            sp_zero.clone(),
+            sp_a1.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, sp)| {
+            let k = sp.lww_key();
+            let v = sp.lww_version();
+            (k, SpanLwwMerger::new(v, false, i as u128, sp))
+        })
+        .collect();
+        let mut refs = Vec::new();
+        let mut state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut rows,
+            "unit_drop",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::DropMatched,
+            &mut refs,
+            &mut state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!state.lookup_failed);
+        assert!(!state.kept_marked_rows);
+        assert_eq!(state.dropped_by_mark, 2);
+        assert!(rows[0].1.best_deleted()); // sp_b2
+        assert!(!rows[1].1.best_deleted()); // sp_unmarked
+        assert!(!rows[2].1.best_deleted()); // sp_a3_v3
+        assert!(!rows[3].1.best_deleted()); // sp_zero
+        assert!(rows[4].1.best_deleted()); // sp_a1
+
+        // 2. KeepMatchedAndLeaveUnreconciled with matching live row: keeps row and marks kept_marked_rows.
+        let mut keep_rows = vec![(
+            sp_a1.lww_key(),
+            SpanLwwMerger::new(1, false, 0, sp_a1.clone()),
+        )];
+        let mut keep_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut keep_rows,
+            "unit_keep",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled,
+            &mut refs,
+            &mut keep_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!keep_state.lookup_failed);
+        assert!(keep_state.kept_marked_rows);
+        assert_eq!(keep_state.dropped_by_mark, 0);
+        assert!(!keep_rows[0].1.best_deleted());
+
+        // 3. KeepMatchedAndLeaveUnreconciled with only unmatched / v3 > tv rows: kept_marked_rows stays false.
+        let mut nomatch_rows = vec![
+            (
+                sp_a3_v3.lww_key(),
+                SpanLwwMerger::new(3, false, 0, sp_a3_v3.clone()),
+            ),
+            (
+                sp_unmarked.lww_key(),
+                SpanLwwMerger::new(1, false, 1, sp_unmarked.clone()),
+            ),
+        ];
+        let mut nomatch_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut nomatch_rows,
+            "unit_keep_nomatch",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled,
+            &mut refs,
+            &mut nomatch_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!nomatch_state.lookup_failed);
+        assert!(!nomatch_state.kept_marked_rows);
+        assert_eq!(nomatch_state.dropped_by_mark, 0);
+
+        // 4. Stale snapshot whose .rrun file was replaced by checkpoint(None, true) sets lookup_failed.
+        tomb_store.checkpoint(None, true).unwrap();
+        let mut fail_rows = vec![(
+            sp_a1.lww_key(),
+            SpanLwwMerger::new(1, false, 0, sp_a1.clone()),
+        )];
+        let mut fail_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut fail_rows,
+            "unit_stale",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::DropMatched,
+            &mut refs,
+            &mut fail_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(fail_state.lookup_failed);
+        assert_eq!(fail_state.dropped_by_mark, 0);
+        assert!(!fail_rows[0].1.best_deleted());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

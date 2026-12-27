@@ -833,6 +833,14 @@ pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
 /// without a lower apply-level scope always use level-3 semantics.
 pub const LEVEL_PRE_PROJECTION_LIMIT: u32 = 3;
 
+/// First level at which Multi-Raft shards rank equal-version span copies by write order
+/// `(max_lsn, replaces_segment_id or segment_id, segment_id)` across reads, flushes, affinity
+/// bucket splits, local merges, single-file rewrites, and manifest-backed read-only servers
+/// (invalidating cached query results when a database's apply level changes). Below it (levels 1
+/// and 2), shard members and read-only servers keep `v1.13.2` `segment_id` order and `start_ns`
+/// flush order.
+pub const LEVEL_SPAN_WRITE_ORDER: u32 = 3;
+
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
 /// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
 ///   (unknown dictionary, unknown attribute, unparseable `FLAT` UInt64 key, or wrong key arity)
@@ -911,6 +919,12 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// a `WHERE` identifier matches an outer `SELECT` projection alias. Below this level (levels 1 and
 /// 2), replicated apply keeps the v1.13.2 predicate pushdown behaviour.
 pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
+
+/// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
+/// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
+/// level (levels 1 and 2), replicated apply preserves the v1.13.2 behaviour so rolling upgrades
+/// apply identically across replicas.
+pub const LEVEL_SPAN_MERGE_LONG_VALUES: u32 = 3;
 
 /// First level at which Multi-Raft apply preserves `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE`,
 /// `~`, `~*`, `!~`, and `!~*` operators in `expr_to_sql` (used for stored view and column default

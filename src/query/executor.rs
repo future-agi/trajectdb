@@ -10447,7 +10447,7 @@ fn confirm_raw_id_active(segs: &[Arc<ColumnarSegment>], memtable: &[Arc<Span>]) 
 /// LWW-aware span dedup insertion keyed by `SpanLwwKey` (`(tenant_scope, trace_id, span_id, raw_span_id)`):
 /// guarantees cross-tenant LWW isolation AND zero collision between distinct arbitrary raw `span_id`s.
 /// Keeps the highest `(_version / _peerdb_version)`; at equal version a delete tombstone dominates live,
-/// then newest `source_order` (`(max_lsn, segment_id)` write-order rank, or `u64::MAX` for memtable) and later row order win.
+/// then newest `source_order` (`(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id)` write-order rank, or `u64::MAX` for memtable) and later row order win.
 /// Partial span updates are merged in strictly descending `(version, is_deleted, source_order, seq)`
 /// order regardless of segment/memtable scan order.
 #[inline]
@@ -19341,12 +19341,7 @@ fn execute_statement_inner_body(
             }
         }
         Statement::DropExternalTable { name, if_exists } => {
-            let dropped_lake = db.drop_external_lake_table(&name, "default", true, true)?;
-            let dropped = if dropped_lake {
-                true
-            } else {
-                db.drop_external_table(&name, if_exists)?
-            };
+            let dropped = db.drop_external_table_resolved(&name, "default", true, if_exists, true)?;
             Ok(QueryResult {
                 columns: vec!["status".into(), "dropped".into()],
                 rows: vec![vec![
@@ -133902,20 +133897,7 @@ fn execute_v111_admin_statement(
             tenant,
         } => {
             let scope = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
-            let dropped = if let Some(tid) = scope {
-                db.drop_rollup_view(&name, &tid)?
-            } else if db.drop_rollup_view(&name, "")? {
-                true
-            } else {
-                match db.resolve_rollup_tenant_for_admin(&name) {
-                    Ok(owner_tid) => db.drop_rollup_view(&name, &owner_tid)?,
-                    Err(DbError::NotFound(_)) => false,
-                    Err(e) => return Err(e),
-                }
-            };
-            if !dropped && !if_exists {
-                return Err(DbError::NotFound(format!("rollup view '{name}' not found")));
-            }
+            let dropped = db.drop_rollup_view_resolved(&name, scope.as_deref(), if_exists, false)?;
             Ok(QueryResult {
                 columns: vec!["status".into(), "dropped".into()],
                 rows: vec![vec![

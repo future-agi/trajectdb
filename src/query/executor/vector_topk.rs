@@ -1037,15 +1037,15 @@ impl Snapshot {
         }
         Ok(scanned)
     }
-    fn rank(&self, pos: Position, sp: &Span) -> (u64, bool, (u8, u64, u64), usize) {
+    fn rank(&self, pos: Position, sp: &Span) -> (u64, bool, (u8, crate::storage::columnar_seg::SegmentWriteOrderKey), usize) {
         (
             span_lww_version(sp),
             span_is_lww_deleted(sp),
-            self.segments.get(pos.0).map_or((1, 0, 0), |s| {
+            self.segments.get(pos.0).map_or((1, (0, 0, 0)), |s| {
                 if self.write_order {
-                    (0, s.zonemap.max_lsn, s.zonemap.segment_id)
+                    (0, crate::storage::columnar_seg::segment_write_order_key(s))
                 } else {
-                    (0, 0, s.zonemap.segment_id)
+                    (0, (0, 0, s.zonemap.segment_id))
                 }
             }),
             pos.1,

@@ -1261,8 +1261,8 @@ mod tests {
         db.flush()?;
         db.query("VACUUM")?;
 
-        // Resend without `_version`, flush with an unrelated span, and VACUUM so SELECT shows it
-        // (`lww_read_dedup_needed` is false).
+        // Resend without `_version`, flush with an unrelated span, and clear read-time LWW dedup
+        // directly so SELECT shows it (`lww_read_dedup_needed` is false).
         db.ingest_spans(vec![parse_span(&format!(
             r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"solo_ver","status":"OK","start_ns":1700000001200000000}}"#
         ))])?;
@@ -1271,7 +1271,10 @@ mod tests {
             r#"{"trace_id":"82828282828282828282828282828282","span_id":"8282828282828281","name":"other","status":"OK","start_ns":1700000001300000000}"#,
         )])?;
         db.flush()?;
-        db.query("VACUUM")?;
+        {
+            let inner = db.inner.read().unwrap();
+            super::super::clear_lww_dedup_if_fully_reconciled(&inner, true);
+        }
 
         // Ingest an unrelated versioned span via reconciled LWW ingest so `memtable_has_lww_attrs()`
         // is true while `lww_read_dedup_needed` stays false. SELECT still shows `solo_ver`, so
