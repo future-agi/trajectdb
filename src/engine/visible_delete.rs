@@ -36,10 +36,11 @@ use crate::crypto::aead::KeyRing;
 use crate::error::{DbError, Result};
 use crate::model::ids::TraceId;
 use crate::model::span::{Span, SpanLwwKey, SpanLwwMerger};
-use crate::query::executor::QueryExecutionContext;
+use crate::query::executor::{QueryExecutionContext, QueryScratch};
 use crate::query::spill::{read_spill_frame, write_spill_frame, SpillDir};
 use crate::storage::columnar_seg::{ColMask, ColumnarSegment};
 use crate::storage::merkle_dag::MerkleReadHandle;
+use crate::storage::stateless_ingest::span_memory_bytes;
 
 /// Hard cap per bit table (`seen` and `again`): 128 MiB each (`1 << 30` bits).
 const MAX_BIT_TABLE_BYTES: usize = 128 * 1024 * 1024;
@@ -295,6 +296,19 @@ impl MultiRowPartitions {
         Self::new_with_aad(root, kr, dup_hits, opts, "visible-delete")
     }
 
+    fn planned_part_count(dup_hits: u64, opts: SpillOptions) -> usize {
+        if dup_hits == 0 {
+            return 0;
+        }
+        let est_multi = dup_hits.saturating_mul(2).max(1);
+        opts.force_partitions
+            .unwrap_or_else(|| {
+                (est_multi.div_ceil(TARGET_ROWS_PER_PARTITION) as usize)
+                    .clamp(1, MAX_PARTITIONS)
+            })
+            .max(1)
+    }
+
     fn new_with_aad(
         root: &Path,
         kr: Option<&KeyRing>,
@@ -302,7 +316,8 @@ impl MultiRowPartitions {
         opts: SpillOptions,
         aad_prefix: &'static str,
     ) -> Self {
-        if dup_hits == 0 {
+        let count = Self::planned_part_count(dup_hits, opts);
+        if count == 0 {
             return Self {
                 hash: RandomState::new(),
                 parts: Vec::new(),
@@ -313,14 +328,6 @@ impl MultiRowPartitions {
                 spilled_frames: 0,
             };
         }
-        let est_multi = dup_hits.saturating_mul(2).max(1);
-        let count = opts
-            .force_partitions
-            .unwrap_or_else(|| {
-                (est_multi.div_ceil(TARGET_ROWS_PER_PARTITION) as usize)
-                    .clamp(1, MAX_PARTITIONS)
-            })
-            .max(1);
         let frame_bytes = opts
             .force_frame_bytes
             .unwrap_or_else(|| {
@@ -364,6 +371,17 @@ impl MultiRowPartitions {
         row_ordinal: u64,
         row_bytes: &[u8],
     ) -> Result<()> {
+        self.add_with_scratch(id, source_order, row_ordinal, row_bytes, None)
+    }
+
+    fn add_with_scratch(
+        &mut self,
+        id: &[u8; 24],
+        source_order: u64,
+        row_ordinal: u64,
+        row_bytes: &[u8],
+        mut scratch: Option<&mut QueryScratch<'_>>,
+    ) -> Result<()> {
         debug_assert!(!self.parts.is_empty());
         let index = if self.parts.len() == 1 {
             0
@@ -380,10 +398,24 @@ impl MultiRowPartitions {
             self.flush_partition_buf(index)?;
         }
         let part = &mut self.parts[index];
+        let old_cap = part.buf.capacity();
+        let needed = part.buf.len().saturating_add(record_len);
+        if needed > old_cap
+            && let Some(sc) = &mut scratch
+        {
+            sc.reserve(needed - old_cap)?;
+        }
         part.buf.extend_from_slice(&source_order.to_le_bytes());
         part.buf.extend_from_slice(&row_ordinal.to_le_bytes());
         part.buf.extend_from_slice(&len.to_le_bytes());
         part.buf.extend_from_slice(row_bytes);
+        let new_cap = part.buf.capacity();
+        let already_charged = old_cap.max(needed);
+        if new_cap > already_charged
+            && let Some(sc) = &mut scratch
+        {
+            sc.reserve(new_cap - already_charged)?;
+        }
         self.rows_added = self.rows_added.saturating_add(1);
         if self.parts[index].buf.len() >= self.frame_bytes {
             self.flush_partition_buf(index)?;
@@ -906,6 +938,233 @@ impl MultiRowPartitions {
             }
         }
         Ok((rows_in, rows_out, spilled_frames, false))
+    }
+
+    /// Finish partitioned repeated rows for full-scan view reads (rebuilds, rollup fills, and
+    /// `POPULATE`). For each `SpanLwwKey`:
+    /// - if every stored row is live with `_version == 0`, `!span_id.is_zero()`, and no delete
+    ///   mark exists in `tomb_snap`, emit the `SpanLwwMerger`-joined row (newest first);
+    /// - in every other case, emit the winning (last) row as stored without partial merging and
+    ///   without applying delete marks.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_view_v0_joined(
+        mut self,
+        tomb_snap: Option<(&LwwTombstoneSnapshot, Option<&KeyRing>)>,
+        qctx: Option<&QueryExecutionContext>,
+        mut part_scratch: Option<&mut QueryScratch<'_>>,
+        mut batch_scratch: Option<&mut QueryScratch<'_>>,
+        check_stop: &mut impl FnMut() -> Result<ControlFlow<()>>,
+        emit: &mut impl FnMut(&mut [Span]) -> Result<()>,
+        batch: &mut Vec<Span>,
+    ) -> Result<bool> {
+        const VIEW_BATCH_SIZE: usize = 1_024;
+        for (index, part) in std::mem::take(&mut self.parts).into_iter().enumerate() {
+            let part_buf_cap = part.buf.capacity();
+            if check_stop()?.is_break() {
+                return Ok(true);
+            }
+            if part.frames == 0 && part.buf.is_empty() {
+                drop(part);
+                if let Some(sc) = &mut part_scratch {
+                    sc.release_partial(part_buf_cap);
+                }
+                continue;
+            }
+
+            struct ViewJoinedEntry {
+                first_ord: u64,
+                all_live_v0: bool,
+                retained_bytes: usize,
+                merger: SpanLwwMerger,
+            }
+
+            let mut partition_scratch = qctx.map(QueryScratch::new);
+            let mut entries: HashMap<SpanLwwKey, ViewJoinedEntry> = HashMap::new();
+            let mut first_ord = 0u64;
+            let mut records_checked = 0u64;
+
+            let feed_view = |bytes: &[u8],
+                             entries: &mut HashMap<SpanLwwKey, ViewJoinedEntry>,
+                             first_ord: &mut u64,
+                             records_checked: &mut u64,
+                             mut part_read_scratch: Option<&mut QueryScratch<'_>>,
+                             check_stop: &mut dyn FnMut() -> Result<ControlFlow<()>>|
+             -> Result<ControlFlow<()>> {
+                Self::visit_frame_records_stoppable(
+                    bytes,
+                    records_checked,
+                    &mut || check_stop(),
+                    |source_order, row_ordinal, row_bytes, _| {
+                        let sp = Span::decode_bin(row_bytes)?;
+                        let sp_bytes = span_memory_bytes(&sp);
+                        if let Some(sc) = &mut part_read_scratch {
+                            sc.reserve(sp_bytes)?;
+                        }
+                        let rank = ((source_order as u128) << 64)
+                            | (row_ordinal.min(u64::MAX - 1) as u128);
+                        let key = sp.lww_key();
+                        let ver = span_lww_version(&sp);
+                        let del = span_is_deleted(&sp);
+                        let live_v0 = !del && ver == 0 && !key.span_id.is_zero();
+                        match entries.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                if let Some(sc) = &mut part_read_scratch {
+                                    let entry_overhead =
+                                        std::mem::size_of::<(SpanLwwKey, ViewJoinedEntry)>()
+                                            + e.key().tenant_scope.len()
+                                            + e.key()
+                                                .raw_span_id
+                                                .as_ref()
+                                                .map_or(0, String::len)
+                                            + 64;
+                                    sc.reserve(entry_overhead)?;
+                                }
+                                let ord = *first_ord;
+                                *first_ord = first_ord.saturating_add(1);
+                                e.insert(ViewJoinedEntry {
+                                    first_ord: ord,
+                                    all_live_v0: live_v0,
+                                    retained_bytes: sp_bytes,
+                                    merger: SpanLwwMerger::new(ver, del, rank, sp),
+                                });
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                let slot = e.get_mut();
+                                if !live_v0 {
+                                    slot.all_live_v0 = false;
+                                }
+                                let new_needs_backfill =
+                                    !del && sp.has_incomplete_partial_mask();
+                                let old_needs_backfill = slot.merger.needs_older_backfill();
+                                let replaced = slot.merger.push(ver, del, rank, sp);
+                                if replaced {
+                                    if new_needs_backfill {
+                                        slot.retained_bytes =
+                                            slot.retained_bytes.saturating_add(sp_bytes);
+                                    } else {
+                                        let released = slot.retained_bytes;
+                                        slot.retained_bytes = sp_bytes;
+                                        if let Some(sc) = &mut part_read_scratch {
+                                            sc.release_partial(released);
+                                        }
+                                    }
+                                } else if old_needs_backfill {
+                                    slot.retained_bytes =
+                                        slot.retained_bytes.saturating_add(sp_bytes);
+                                } else if let Some(sc) = &mut part_read_scratch {
+                                    sc.release_partial(sp_bytes);
+                                }
+                            }
+                        }
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )
+            };
+
+            if part.frames > 0 {
+                let mut file = File::open(self.spill.path().join(index.to_string()))?;
+                for frame in 0..part.frames {
+                    if check_stop()?.is_break() {
+                        return Ok(true);
+                    }
+                    let aad = format!("{}/{index}/{frame}", self.aad_prefix);
+                    let bytes = read_spill_frame(&mut file, self.spill.key_ring(), aad.as_bytes())?
+                        .ok_or_else(|| {
+                            DbError::Corruption("missing view join spill frame".into())
+                        })?;
+                    let mut frame_scratch = qctx.map(QueryScratch::new);
+                    if let Some(sc) = frame_scratch.as_mut() {
+                        sc.reserve(bytes.len())?;
+                    }
+                    if feed_view(
+                        &bytes,
+                        &mut entries,
+                        &mut first_ord,
+                        &mut records_checked,
+                        partition_scratch.as_mut(),
+                        check_stop,
+                    )?
+                    .is_break()
+                    {
+                        return Ok(true);
+                    }
+                    drop(bytes);
+                    drop(frame_scratch);
+                }
+            }
+            if !part.buf.is_empty()
+                && feed_view(
+                    &part.buf,
+                    &mut entries,
+                    &mut first_ord,
+                    &mut records_checked,
+                    partition_scratch.as_mut(),
+                    check_stop,
+                )?
+                .is_break()
+            {
+                return Ok(true);
+            }
+            drop(part);
+            if let Some(sc) = &mut part_scratch {
+                sc.release_partial(part_buf_cap);
+            }
+
+            if let Some((tombs, tomb_kr)) = tomb_snap {
+                let v0_keys: Vec<SpanLwwKey> = entries
+                    .iter()
+                    .filter(|(_, e)| e.all_live_v0)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if !v0_keys.is_empty() {
+                    if check_stop()?.is_break() {
+                        return Ok(true);
+                    }
+                    let resolved = tombs.lookup_many(v0_keys.iter(), tomb_kr)?;
+                    for k in resolved.keys() {
+                        if let Some(entry) = entries.get_mut(k) {
+                            entry.all_live_v0 = false;
+                        }
+                    }
+                }
+            }
+
+            let mut ordered: Vec<(u64, ViewJoinedEntry)> = entries
+                .into_values()
+                .map(|e| (e.first_ord, e))
+                .collect();
+            ordered.sort_unstable_by_key(|(ord, _)| *ord);
+
+            for (idx, (_, entry)) in ordered.into_iter().enumerate() {
+                if idx > 0 && (idx & 1023) == 0 && check_stop()?.is_break() {
+                    return Ok(true);
+                }
+                let retained = entry.retained_bytes;
+                let sp = if entry.all_live_v0 {
+                    entry.merger.finalize().3
+                } else {
+                    entry.merger.into_best().3
+                };
+                if let Some(sc) = partition_scratch.as_mut() {
+                    sc.release_partial(retained);
+                }
+                if let Some(sc) = &mut batch_scratch {
+                    sc.reserve(span_memory_bytes(&sp))?;
+                }
+                batch.push(sp);
+                if batch.len() >= VIEW_BATCH_SIZE {
+                    if check_stop()?.is_break() {
+                        return Ok(true);
+                    }
+                    emit(batch.as_mut_slice())?;
+                    batch.clear();
+                    if let Some(sc) = &mut batch_scratch {
+                        sc.release_partial(usize::MAX);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -1715,6 +1974,232 @@ pub(super) fn visit_joined_rows(
         #[cfg(test)]
         spilled_frames: _spilled_frames,
     })
+}
+
+/// Visit pinned segments (in `in_write_order_or_id()` order) and memtable rows for full-scan
+/// view reads (`try_finish_span_view_rebuild`, `fill_rollup_views`, `mv_populate::backfill`),
+/// reusing [`DupBitTables`], [`scan_tracked_ids`], [`MultiRowPartitions`], and [`SpanLwwMerger`].
+///
+/// Unique rows are emitted unchanged without full payload hydration; repeated spans are joined
+/// with [`SpanLwwMerger`] ONLY when all their stored rows are live with `_version == 0`,
+/// `!span_id.is_zero()`, and no delete mark exists in `tomb_snap`, otherwise handing over the
+/// winning (last) row unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_view_span_rows(
+    storage_root: &Path,
+    kr: Option<&KeyRing>,
+    segments: &[Arc<ColumnarSegment>],
+    memtable: &[Arc<Span>],
+    tomb_snap: Option<(&LwwTombstoneSnapshot, Option<&KeyRing>)>,
+    skip_deleted_zero_ids: bool,
+    qctx: Option<&QueryExecutionContext>,
+    mut check_stop: impl FnMut() -> Result<ControlFlow<()>>,
+    mut emit: impl FnMut(&mut [Span]) -> Result<()>,
+) -> Result<()> {
+    const VIEW_BATCH_SIZE: usize = 1_024;
+
+    let total_rows = segments.iter().fold(memtable.len() as u64, |acc, seg| {
+        acc.saturating_add(seg.live_row_count())
+    });
+    if total_rows == 0 {
+        let _ = check_stop()?;
+        return Ok(());
+    }
+
+    let bit_table_bytes = (DupBitTables::bit_table_bits(total_rows) / 8) as usize;
+    let mut bit_scratch = qctx.map(QueryScratch::new);
+    if let Some(sc) = bit_scratch.as_mut() {
+        sc.reserve(bit_table_bytes.saturating_mul(2))?;
+    }
+    let mut bit_tables = DupBitTables::new(total_rows);
+    if scan_tracked_ids(
+        segments,
+        memtable,
+        &mut check_stop,
+        |_| true,
+        |id| {
+            bit_tables.mark(id);
+            Ok(ControlFlow::Continue(()))
+        },
+    )?
+    .is_break()
+    {
+        return Ok(());
+    }
+    let repeat_filter = bit_tables.finish_marking();
+    if let Some(sc) = bit_scratch.as_mut() {
+        // `seen` was dropped by `finish_marking`; keep only `again` charged.
+        sc.release_partial(bit_table_bytes);
+    }
+
+    let mut spill_opts = SpillOptions::default();
+    let planned_parts = MultiRowPartitions::planned_part_count(repeat_filter.dup_hits, spill_opts);
+    if let Some(qc) = qctx
+        && qc.max_memory_bytes > 0
+        && planned_parts > 0
+    {
+        let cap = (qc.max_memory_bytes / 4).max(MIN_FRAME_BYTES);
+        if cap < TOTAL_WRITE_BUFFER_BYTES {
+            let fb = if planned_parts == 1 {
+                cap
+            } else {
+                (cap / planned_parts).clamp(MIN_FRAME_BYTES, MAX_FRAME_BYTES)
+            };
+            spill_opts.force_frame_bytes = Some(fb);
+        }
+    }
+    let mut part_scratch = qctx.map(QueryScratch::new);
+    if let Some(sc) = part_scratch.as_mut() {
+        sc.reserve(planned_parts.saturating_mul(std::mem::size_of::<SpillPartition>()))?;
+    }
+    let mut partitions = MultiRowPartitions::new_with_aad(
+        storage_root,
+        kr,
+        repeat_filter.dup_hits,
+        spill_opts,
+        "view-v0-join",
+    );
+    let mut batch: Vec<Span> = Vec::with_capacity(VIEW_BATCH_SIZE);
+    let mut batch_scratch = qctx.map(QueryScratch::new);
+    let mut rows_read = 0usize;
+    let mut row_ordinal = 0u64;
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        if check_stop()?.is_break() {
+            return Ok(());
+        }
+        if seg.zonemap.row_count == 0 || seg.live_row_count() == 0 {
+            continue;
+        }
+        let seg_order = seg_idx as u64;
+        if seg
+            .visit_live_span_bytes_until(|_, row| {
+                if rows_read > 0 && (rows_read & 1023) == 0 && check_stop()?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                rows_read = rows_read.saturating_add(1);
+                let id = span_row_id(row)?;
+                if *id != [0u8; 24] && repeat_filter.may_repeat(id) {
+                    row_ordinal = row_ordinal.saturating_add(1);
+                    partitions.add_with_scratch(
+                        id,
+                        seg_order,
+                        row_ordinal,
+                        row,
+                        part_scratch.as_mut(),
+                    )?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let sp = Span::decode_bin(row)?;
+                if *id == [0u8; 24] && skip_deleted_zero_ids && sp.is_lww_deleted() {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                if let Some(sc) = batch_scratch.as_mut() {
+                    sc.reserve(span_memory_bytes(&sp))?;
+                }
+                batch.push(sp);
+                if batch.len() >= VIEW_BATCH_SIZE {
+                    if check_stop()?.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    emit(batch.as_mut_slice())?;
+                    batch.clear();
+                    if let Some(sc) = batch_scratch.as_mut() {
+                        sc.release_partial(usize::MAX);
+                    }
+                }
+                Ok(ControlFlow::Continue(()))
+            })?
+            .is_break()
+        {
+            return Ok(());
+        }
+    }
+
+    if !memtable.is_empty() {
+        if check_stop()?.is_break() {
+            return Ok(());
+        }
+        for sp in memtable {
+            if rows_read > 0 && (rows_read & 1023) == 0 && check_stop()?.is_break() {
+                return Ok(());
+            }
+            rows_read = rows_read.saturating_add(1);
+            if sp.trace_id.is_zero() && sp.span_id.is_zero() {
+                if skip_deleted_zero_ids && sp.is_lww_deleted() {
+                    continue;
+                }
+                let owned = (**sp).clone();
+                if let Some(sc) = batch_scratch.as_mut() {
+                    sc.reserve(span_memory_bytes(&owned))?;
+                }
+                batch.push(owned);
+                if batch.len() >= VIEW_BATCH_SIZE {
+                    if check_stop()?.is_break() {
+                        return Ok(());
+                    }
+                    emit(batch.as_mut_slice())?;
+                    batch.clear();
+                    if let Some(sc) = batch_scratch.as_mut() {
+                        sc.release_partial(usize::MAX);
+                    }
+                }
+                continue;
+            }
+            let id = pack_ivf_id(sp.trace_id, sp.span_id);
+            if repeat_filter.may_repeat(&id) {
+                row_ordinal = row_ordinal.saturating_add(1);
+                let encoded = sp.encode_bin();
+                partitions.add_with_scratch(
+                    &id,
+                    u64::MAX,
+                    row_ordinal,
+                    &encoded,
+                    part_scratch.as_mut(),
+                )?;
+                continue;
+            }
+            let owned = (**sp).clone();
+            if let Some(sc) = batch_scratch.as_mut() {
+                sc.reserve(span_memory_bytes(&owned))?;
+            }
+            batch.push(owned);
+            if batch.len() >= VIEW_BATCH_SIZE {
+                if check_stop()?.is_break() {
+                    return Ok(());
+                }
+                emit(batch.as_mut_slice())?;
+                batch.clear();
+                if let Some(sc) = batch_scratch.as_mut() {
+                    sc.release_partial(usize::MAX);
+                }
+            }
+        }
+    }
+
+    drop(repeat_filter);
+    drop(bit_scratch);
+
+    if partitions.finish_view_v0_joined(
+        tomb_snap,
+        qctx,
+        part_scratch.as_mut(),
+        batch_scratch.as_mut(),
+        &mut check_stop,
+        &mut emit,
+        &mut batch,
+    )? {
+        return Ok(());
+    }
+    drop(part_scratch);
+    if !batch.is_empty() && !check_stop()?.is_break() {
+        emit(batch.as_mut_slice())?;
+        batch.clear();
+        if let Some(sc) = batch_scratch.as_mut() {
+            sc.release_partial(usize::MAX);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

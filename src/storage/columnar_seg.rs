@@ -3916,6 +3916,12 @@ impl ColumnarSegment {
         Self::open_with_keyring(path, KeyRing::from_optional_key(encryption_key))
     }
 
+    /// Return the byte offset and length of a named section in this segment's footer (tests only).
+    #[cfg(test)]
+    pub(crate) fn section_offset(&self, name: &str) -> Option<(u64, u32)> {
+        self.footer.section_offsets.get(name).copied()
+    }
+
     /// Verify raw `.tseg` bytes in memory: magic, version, whole-file CRC32C, footer bounds,
     /// section offsets, and AEAD/LZ4 zonemap decoding under `key_ring`.
     pub fn verify_bytes_with_keyring(
@@ -8732,6 +8738,11 @@ impl ColumnarStore {
     /// Return the active columnar compression profile for this store.
     pub fn compression_profile(&self) -> CompressionProfile {
         self.compression_profile
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_segment_id(&mut self, id: u64) {
+        self.next_segment_id = id;
     }
 
     /// Builder method configuring `max_mmap_segments` (immediately unmaps oldest excess segments).

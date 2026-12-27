@@ -1463,3 +1463,232 @@ fn rollup_evicted_bucket_and_filtered_lww_versions_stay_exact_with_base_table() 
     assert!((qr_f.rows[0][1].as_f64().unwrap() - 11.0).abs() < 1e-6);
     assert_eq!(query_base_count_sum(&db), (3, 11.0));
 }
+
+fn parse_json_span(raw: &str) -> Span {
+    let val = trajectdb::codec::json::parse(raw).expect("valid span json");
+    Span::from_json(&val).expect("Span::from_json")
+}
+
+fn query_model_rollup_tokens(db: &TrajectDb, view: &str) -> Vec<(String, i64, i64)> {
+    let qr = db
+        .query(&format!(
+            "SELECT model, count, sum_input_tokens FROM rollup('{view}') ORDER BY model"
+        ))
+        .expect("query rollup");
+    qr.rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap_or("").to_string(),
+                r[1].as_i64().unwrap(),
+                r[2].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn query_model_mv_tokens(db: &TrajectDb, target: &str) -> Vec<(String, i64, i64)> {
+    let qr = db
+        .query(&format!(
+            "SELECT model, countMerge(c), sumMerge(t) FROM {target} GROUP BY model ORDER BY model"
+        ))
+        .expect("query mv");
+    qr.rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap_or("").to_string(),
+                r[1].as_i64().unwrap(),
+                r[2].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn view_live_second_part_two_parts_single_batch_reopen_and_large_attr() {
+    let start_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}"#;
+    let end_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}"#;
+
+    // (a) Separate batches + reopen without flush.
+    {
+        let dir = TempDirGuard::new("tdb_two_part_sep");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")
+                .expect("create rollup r");
+            db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model")
+                .expect("create mv m");
+
+            db.ingest_spans(vec![parse_json_span(start_json)])
+                .expect("ingest start");
+            db.ingest_spans(vec![parse_json_span(end_json)])
+                .expect("ingest end");
+
+            let base = db
+                .query("SELECT model, input_tokens FROM spans WHERE trace_id = '4bf92f3577b34da6a3ce929d0e0e4736' AND span_id = '00f067aa0ba902b7'")
+                .expect("base select");
+            assert_eq!(base.rows.len(), 1);
+            assert_eq!(base.rows[0][0].as_str(), Some("gpt-4o"));
+            assert_eq!(base.rows[0][1].as_i64(), Some(100));
+
+            let expected = vec![("gpt-4o".to_string(), 1, 100)];
+            assert_eq!(query_model_rollup_tokens(&db, "r"), expected);
+            assert_eq!(query_model_mv_tokens(&db, "m_t"), expected);
+            // Drop WITHOUT flush so open-time WAL replay runs on reopen.
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+        let expected = vec![("gpt-4o".to_string(), 1, 100)];
+        assert_eq!(query_model_rollup_tokens(&reopened, "r"), expected);
+        assert_eq!(query_model_mv_tokens(&reopened, "m_t"), expected);
+    }
+
+    // (b) Both parts in one batch + reopen without flush.
+    {
+        let dir = TempDirGuard::new("tdb_two_part_one_batch");
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")
+                .expect("create rollup r");
+            db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model")
+                .expect("create mv m");
+
+            db.ingest_spans(vec![parse_json_span(start_json), parse_json_span(end_json)])
+                .expect("ingest both in one batch");
+
+            let expected = vec![("gpt-4o".to_string(), 1, 100)];
+            assert_eq!(query_model_rollup_tokens(&db, "r"), expected);
+            assert_eq!(query_model_mv_tokens(&db, "m_t"), expected);
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen one-batch");
+        let expected = vec![("gpt-4o".to_string(), 1, 100)];
+        assert_eq!(query_model_rollup_tokens(&reopened, "r"), expected);
+        assert_eq!(query_model_mv_tokens(&reopened, "m_t"), expected);
+    }
+
+    // (c) Large attribute (>= 4 KiB, Merkle-offloaded on part 1) read by rollup & MV stays hydrated
+    //     when part 2 joins live and on open-time replay.
+    {
+        let dir = TempDirGuard::new("tdb_two_part_large_attr");
+        let big_topic = "topic_".to_string() + &"x".repeat(5000);
+        let start_big = format!(
+            r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000,"attributes":{{"topic":"{big_topic}"}}}}"#
+        );
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+            db.query(&format!(
+                "CREATE ROLLUP VIEW r_attr BUCKET 60s GROUP BY model WHERE attributes.topic = '{big_topic}' METRICS COUNT, SUM(input_tokens)"
+            ))
+            .expect("create r_attr");
+            db.query(&format!(
+                "CREATE MATERIALIZED VIEW m_attr TO m_attr_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans WHERE attributes['topic'] = '{big_topic}' GROUP BY model"
+            ))
+            .expect("create m_attr");
+
+            db.ingest_spans(vec![parse_json_span(&start_big)])
+                .expect("ingest start_big");
+            db.ingest_spans(vec![parse_json_span(end_json)])
+                .expect("ingest end");
+
+            let expected = vec![("gpt-4o".to_string(), 1, 100)];
+            assert_eq!(query_model_rollup_tokens(&db, "r_attr"), expected);
+            assert_eq!(query_model_mv_tokens(&db, "m_attr_t"), expected);
+        }
+        let reopened = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen large attr");
+        let expected = vec![("gpt-4o".to_string(), 1, 100)];
+        assert_eq!(query_model_rollup_tokens(&reopened, "r_attr"), expected);
+        assert_eq!(query_model_mv_tokens(&reopened, "m_attr_t"), expected);
+    }
+}
+
+#[test]
+fn view_live_second_part_end_first_keeps_output_tokens() {
+    let dir = TempDirGuard::new("tdb_two_part_end_first");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+    db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(output_tokens)")
+        .expect("create rollup r");
+    db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(output_tokens) AS out_t FROM spans GROUP BY model")
+        .expect("create mv m");
+
+    let end_first = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","output_tokens":20,"status":"OK"}"#;
+    let start_later = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}"#;
+
+    db.ingest_spans(vec![parse_json_span(end_first)])
+        .expect("ingest end first");
+    db.ingest_spans(vec![parse_json_span(start_later)])
+        .expect("ingest start later");
+
+    let r_qr = db
+        .query("SELECT model, sum_output_tokens FROM rollup('r') ORDER BY model")
+        .expect("query rollup r");
+    assert_eq!(r_qr.rows.len(), 1, "rollup rows: {:?}", r_qr.rows);
+    assert_eq!(r_qr.rows[0][0].as_str(), Some("gpt-4o"));
+    assert_eq!(r_qr.rows[0][1].as_i64(), Some(20));
+
+    let mv_qr = db
+        .query("SELECT model, sumMerge(out_t) FROM m_t GROUP BY model ORDER BY model")
+        .expect("query mv m_t");
+    assert_eq!(mv_qr.rows.len(), 1, "mv rows: {:?}", mv_qr.rows);
+    assert_eq!(mv_qr.rows[0][0].as_str(), Some("gpt-4o"));
+    assert_eq!(mv_qr.rows[0][1].as_i64(), Some(20));
+}
+
+#[test]
+fn view_live_second_part_delete_v2_blocks_v0_end_part() {
+    let start_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}"#;
+    let delete_v2_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"_version":2,"is_deleted":1}"#;
+    let end_json = r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"output":"4","status":"OK"}"#;
+
+    for use_lww_delete in [false, true] {
+        let dir = TempDirGuard::new(if use_lww_delete {
+            "tdb_two_part_del_v2_lww"
+        } else {
+            "tdb_two_part_del_v2_plain"
+        });
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open");
+        db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT, SUM(input_tokens)")
+            .expect("create rollup r");
+        db.query("CREATE MATERIALIZED VIEW m TO m_t AS SELECT model, countState() AS c, sumState(input_tokens) AS t FROM spans GROUP BY model")
+            .expect("create mv m");
+
+        db.ingest_spans(vec![parse_json_span(start_json)])
+            .expect("ingest start");
+        assert_eq!(
+            query_model_rollup_tokens(&db, "r"),
+            vec![("gpt-4o".to_string(), 1, 100)]
+        );
+        assert_eq!(
+            query_model_mv_tokens(&db, "m_t"),
+            vec![("gpt-4o".to_string(), 1, 100)]
+        );
+
+        let del_span = parse_json_span(delete_v2_json);
+        if use_lww_delete {
+            db.ingest_spans_lww(vec![del_span])
+                .expect("ingest delete via ingest_spans_lww");
+        } else {
+            db.ingest_spans(vec![del_span])
+                .expect("ingest delete via ingest_spans");
+        }
+        assert!(
+            query_model_rollup_tokens(&db, "r").is_empty(),
+            "use_lww_delete={use_lww_delete}: rollup must be empty after delete"
+        );
+        assert!(
+            query_model_mv_tokens(&db, "m_t").is_empty(),
+            "use_lww_delete={use_lww_delete}: mv must be empty after delete"
+        );
+
+        // Late v0 end part must change neither view.
+        db.ingest_spans(vec![parse_json_span(end_json)])
+            .expect("ingest late v0 end part");
+        assert!(
+            query_model_rollup_tokens(&db, "r").is_empty(),
+            "use_lww_delete={use_lww_delete}: late v0 end must not change rollup"
+        );
+        assert!(
+            query_model_mv_tokens(&db, "m_t").is_empty(),
+            "use_lww_delete={use_lww_delete}: late v0 end must not change mv"
+        );
+    }
+}
