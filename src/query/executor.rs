@@ -8113,13 +8113,15 @@ pub(crate) fn promote_dataset_checked_single_server(
 }
 
 /// Check explicit `trace_ids` submitted to `POST /api/v1/datasets/promote` against `policies`
-/// using `linked_rls::dataset_item_states`. Refuses with `PermissionDenied` if any trace has
-/// spans outside the caller's policies (`Foreign`); `Visible` and `Unknown` (no spans yet) pass.
-pub(crate) fn check_explicit_promote_trace_ids(
+/// in bounded steps using `linked_rls::check_dataset_items_ownership_with_gate`.
+/// A trace whose living spans are all outside the caller's row policies is refused with 403,
+/// also with GRANT WRITE ON datasets; visible, mixed and unknown traces pass.
+pub(crate) fn check_explicit_promote_trace_ids_with_gate<G>(
     db: &TrajectDb,
     tids: &[TraceId],
     policies: &[RlsPolicy],
     qctx: &QueryExecutionContext,
+    acquire_large_scan: impl FnOnce() -> Result<G>,
 ) -> Result<()> {
     if policies.is_empty() || tids.is_empty() {
         return Ok(());
@@ -8136,10 +8138,13 @@ pub(crate) fn check_explicit_promote_trace_ids(
             tags: Vec::new(),
         })
         .collect();
-    let states = linked_rls::dataset_item_states(db, &probe_items, policies, qctx)?;
-    if states
-        .into_iter()
-        .any(|st| st == linked_rls::DatasetItemState::Foreign)
+    if linked_rls::check_dataset_items_ownership_with_gate(
+        db,
+        &probe_items,
+        policies,
+        qctx,
+        acquire_large_scan,
+    )? == linked_rls::DatasetOwnershipOutcome::Foreign
     {
         return Err(DbError::PermissionDenied(
             "permission denied: one or more explicit trace_ids are outside caller row policies"
@@ -8147,6 +8152,15 @@ pub(crate) fn check_explicit_promote_trace_ids(
         ));
     }
     Ok(())
+}
+
+pub(crate) fn check_explicit_promote_trace_ids(
+    db: &TrajectDb,
+    tids: &[TraceId],
+    policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    check_explicit_promote_trace_ids_with_gate(db, tids, policies, qctx, || Ok(()))
 }
 
 /// Format a direct single-server promoted dataset reply for `policies`. Retains only `Visible`
@@ -20538,6 +20552,8 @@ fn execute_statement_inner_body(
                 (snap, policies)
             };
             let total_items = snap.items.len();
+            let snap_name = snap.name.clone();
+            let snap_version = snap.version;
             let extra_json = if replicated {
                 if !policies.is_empty()
                     && crate::cluster::apply_level::apply_semantics_at_least(
@@ -20549,13 +20565,13 @@ fn execute_statement_inner_body(
                     snap.to_json()
                 }
             } else {
-                promoted_snapshot_reply_json(db, snap.clone(), &policies, qctx)
+                promoted_snapshot_reply_json(db, snap, &policies, qctx)
             };
             Ok(QueryResult {
                 columns: vec!["dataset".into(), "version".into(), "items".into()],
                 rows: vec![vec![
-                    JsonValue::String(snap.name.clone()),
-                    JsonValue::Int(snap.version as i64),
+                    JsonValue::String(snap_name),
+                    JsonValue::Int(snap_version as i64),
                     JsonValue::Int(total_items as i64),
                 ]],
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,

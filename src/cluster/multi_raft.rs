@@ -18174,16 +18174,12 @@ impl ShardRaftGroup {
             )
             .map_err(map_pre_log_timeout)?;
         if !req.explicit_trace_ids.is_empty() && !chk.policies.is_empty() {
-            let _large_slot = if req.explicit_trace_ids.len() > 64 {
-                Some(self.acquire_promote_scan_slot(&req.role_name)?)
-            } else {
-                None
-            };
-            crate::query::executor::check_explicit_promote_trace_ids(
+            crate::query::executor::check_explicit_promote_trace_ids_with_gate(
                 &self.db,
                 &req.explicit_trace_ids,
                 &chk.policies,
                 &qctx,
+                || self.acquire_promote_scan_slot(&req.role_name),
             )
             .map_err(map_pre_log_timeout)?;
         }
@@ -21011,6 +21007,9 @@ impl ShardRaftGroup {
                     // scans only newly added items.
                     pre_scanned_promote =
                         self.run_promote_scan(&mut promote_checker, &req, scan_deadline)?;
+                    cur_catalog_deadline = catalog_deadline
+                        .max(Instant::now() + Duration::from_millis(250))
+                        .min(propose_deadline);
                     cur_cmd = next_cmd;
                 }
             }
@@ -32659,9 +32658,7 @@ fn extract_stmt_promote_target(
                 match parsed {
                     Ok(p) => owned_stmt = Some(p),
                     Err(e) => {
-                        return PromoteTargetResolution::Unresolvable(format!(
-                            "failed to parse prepared statement '{name}': {e}"
-                        ));
+                        return PromoteTargetResolution::LookupError(e);
                     }
                 }
             }
@@ -132048,6 +132045,48 @@ mod routed_replication_tests {
                 log_len_before
             );
 
+            // Subcase A3 (restored from 35786d16): another writer replaces the already-checked
+            // items with a foreign item during the scan -> leader re-checks and refuses with
+            // PermissionDenied without growing the Raft log.
+            let ds_v5_own = json::parse(&format!(
+                r#"{{"name":"golden","version":5,"items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+                tid_b1.to_hex()
+            ))
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v5_own).unwrap())
+                .unwrap();
+            let log_len_before_replace = leader.runtime.lock().unwrap().node.log.len();
+            let db_for_replace = Arc::clone(&db);
+            leader.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                let ds_v6_replaced = json::parse(
+                    r#"{"name":"golden","version":6,"items":[{"item_id":"f1","input":"foreign"}]}"#,
+                )
+                .unwrap();
+                db_for_replace
+                    .put_dataset(
+                        crate::model::eval::DatasetSnapshot::from_json(&ds_v6_replaced).unwrap(),
+                    )
+                    .unwrap();
+            })));
+            let err_replace = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+                .expect_err("replacing checked items with a foreign item must be refused");
+            assert!(
+                matches!(err_replace, DbError::PermissionDenied(_)),
+                "expected PermissionDenied when checked items are replaced by foreign item, got {err_replace:?}"
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before_replace
+            );
+
             drop(leader);
             drop(db);
             let _ = fs::remove_dir_all(&dir);
@@ -133414,6 +133453,13 @@ mod routed_replication_tests {
         );
         assert!(leader.trigger_election().unwrap().is_none());
         leader.apply_committed().unwrap();
+        assert!(leader.maybe_propose_apply_level_adoption().unwrap());
+        leader.apply_committed().unwrap();
+        assert!(
+            leader.runtime.lock().unwrap().effective_apply_level()
+                >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
+            "REVOKE-wait Case 1 must run at apply level 3 so the grant would otherwise pass"
+        );
 
         // Case 1: unapplied REVOKE WRITE ON datasets in leader log -> REST promote waits & refuses.
         let revoke_cmd = MultiRaftCmd::execute_ddl(
@@ -133502,8 +133548,13 @@ mod routed_replication_tests {
         let tid_a = TraceId([0xe1; 16]);
         let tid_b = TraceId([0xe2; 16]);
         let tid_unknown = TraceId([0xe3; 16]);
-        for (tid, sid, proj) in [(tid_a, SpanId([1; 8]), "proj_a"), (tid_b, SpanId([2; 8]), "proj_b")]
-        {
+        let tid_mixed = TraceId([0xe4; 16]);
+        for (tid, sid, proj) in [
+            (tid_a, SpanId([1; 8]), "proj_a"),
+            (tid_b, SpanId([2; 8]), "proj_b"),
+            (tid_mixed, SpanId([3; 8]), "proj_a"),
+            (tid_mixed, SpanId([4; 8]), "proj_b"),
+        ] { 
             let mut sp = Span {
                 trace_id: tid,
                 span_id: sid,
@@ -133531,8 +133582,29 @@ mod routed_replication_tests {
             Some("owner_su"),
         )
         .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "tenant_b_grant".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".into()]),
+            api_key: Some(crate::security::hash_api_key("tbg_key")),
+            created_ns: 1,
+        })
+        .unwrap();
+        for sql in [
+            "GRANT WRITE ON datasets TO tenant_b_grant",
+            "CREATE POLICY p_tbg ON spans FOR tenant_b_grant USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
         db.query_as_role(
             "PREPARE p_one AS PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = $1",
+            Some("tenant_b"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "PREPARE p_lim AS SELECT 1 LIMIT $1",
             Some("tenant_b"),
         )
         .unwrap();
@@ -133563,10 +133635,33 @@ mod routed_replication_tests {
         );
         assert!(db.get_dataset("mine_single", None).unwrap().is_none());
 
+        // Single-server: role WITH GRANT WRITE ON datasets is ALSO refused with 403 on explicit
+        // foreign trace_id.
+        let resp_foreign_grant = crate::server::routes::handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/datasets/promote".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tbg_key".into())]),
+                body: foreign_body.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            resp_foreign_grant.status,
+            403,
+            "single-server explicit foreign trace_id must return 403 even with GRANT WRITE ON datasets, got {}: {}",
+            resp_foreign_grant.status,
+            String::from_utf8_lossy(&resp_foreign_grant.body)
+        );
+        assert!(db.get_dataset("mine_single", None).unwrap().is_none());
+
+        // Single-server: visible, mixed (one own span + one foreign span), and unknown trace_ids pass.
         let unknown_ok_body = format!(
-            r#"{{"name":"mine_single","trace_ids":["{}","{}"]}}"#,
+            r#"{{"name":"mine_single","trace_ids":["{}","{}","{}"]}}"#,
             tid_unknown.to_hex(),
-            tid_b.to_hex()
+            tid_b.to_hex(),
+            tid_mixed.to_hex()
         );
         let resp_unknown = crate::server::routes::handle_request(
             &db,
@@ -133628,6 +133723,46 @@ mod routed_replication_tests {
         assert!(matches!(mr_foreign_err, DbError::PermissionDenied(_)));
         assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_before_r1);
 
+        // Multi-Raft at apply level 3: role WITH GRANT WRITE ON datasets is ALSO refused with
+        // PermissionDenied (403) on an explicit foreign trace_id.
+        assert!(leader.maybe_propose_apply_level_adoption().unwrap());
+        leader.apply_committed().unwrap();
+        assert!(
+            leader.runtime.lock().unwrap().effective_apply_level()
+                >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY
+        );
+        let log_before_grant_foreign = leader.runtime.lock().unwrap().node.log.len();
+        let mr_foreign_grant_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/datasets/promote".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(
+                        format!(
+                            r#"{{"name":"mine_mr_grant","trace_ids":["{}"]}}"#,
+                            tid_a.to_hex()
+                        )
+                        .as_bytes(),
+                    ),
+                    headers: BTreeMap::from([("x-api-key".into(), "tbg_key".into())]),
+                    auth_token: None,
+                    principal: None,
+                },
+                None,
+            )
+            .expect_err("Multi-Raft leader at level 3 must refuse explicit foreign trace_id even with GRANT WRITE ON datasets");
+        assert!(
+            matches!(mr_foreign_grant_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied for foreign explicit trace with grant at level 3, got {mr_foreign_grant_err:?}"
+        );
+        assert_eq!(
+            leader.runtime.lock().unwrap().node.log.len(),
+            log_before_grant_foreign
+        );
+
+        // Multi-Raft leader: unknown, visible, and mixed traces pass.
         leader
             .propose_cmd_local(
                 MultiRaftCmd::ApplyLocalHttpWrite {
@@ -133637,9 +133772,10 @@ mod routed_replication_tests {
                     query: String::new(),
                     body_b64: base64_encode(
                         format!(
-                            r#"{{"name":"mine_mr","trace_ids":["{}","{}"]}}"#,
+                            r#"{{"name":"mine_mr","trace_ids":["{}","{}","{}"]}}"#,
                             tid_unknown.to_hex(),
-                            tid_b.to_hex()
+                            tid_b.to_hex(),
+                            tid_mixed.to_hex()
                         )
                         .as_bytes(),
                     ),
@@ -133649,7 +133785,7 @@ mod routed_replication_tests {
                 },
                 None,
             )
-            .expect("Multi-Raft leader must allow unknown + own trace_ids")
+            .expect("Multi-Raft leader must allow unknown + own + mixed trace_ids")
             .expect("leader must append");
 
         // Repair 2: an unapplied leader-materialized INSERT INTO spans entry whose row holds
@@ -133717,6 +133853,21 @@ mod routed_replication_tests {
         assert!(
             matches!(bind_err, DbError::InvalidArgument(_)),
             "expected InvalidArgument bind error (not 403), got {bind_err:?}"
+        );
+        // Bound text that fails to parse returns the parse error, not 403 PermissionDenied.
+        let parse_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "EXECUTE p_lim USING ('not_an_int')".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .expect_err("bound text that fails to parse must fail");
+        assert!(
+            !matches!(parse_err, DbError::PermissionDenied(_)),
+            "expected parse error (not 403 PermissionDenied), got {parse_err:?}"
         );
         assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_before_r4);
 
