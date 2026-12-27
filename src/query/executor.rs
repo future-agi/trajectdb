@@ -6307,13 +6307,6 @@ fn wrap_rollback_stmt_error(
     }
 }
 
-/// Leader-side pre-check of statement privileges, DDL ownership, alert/branch tenant scope, and
-/// column encryption keys for `POST /api/v1/admin/migrations/rollback`.
-///
-/// Walks `stmts` in order inside `ApplyLevelScope::enter(apply_level)`, tracking inline
-/// `PREPARE` / `DEALLOCATE` statements and created/dropped/renamed object names, and opening
-/// `EXPLAIN ANALYZE` / `EXECUTE` via [`resolve_pre_check_statement`]. Stops without error when an
-/// `EXECUTE` cannot be opened.
 fn check_rollback_shred_tail(
     db: &TrajectDb,
     version: &str,
@@ -6362,6 +6355,14 @@ fn check_rollback_shred_tail(
     Ok(())
 }
 
+/// Leader-side pre-check of statement privileges, DDL ownership, alert/branch tenant scope, and
+/// column encryption keys for `POST /api/v1/admin/migrations/rollback`.
+///
+/// Walks `stmts` in order inside `ApplyLevelScope::enter(apply_level)`, tracking inline
+/// `PREPARE` / `DEALLOCATE` statements and created/dropped/renamed object names, and opening
+/// `EXPLAIN ANALYZE` / `EXECUTE` via [`resolve_pre_check_statement`]. When an `EXECUTE` cannot be
+/// opened, stops the normal walk without error after checking any later `SHRED ENCRYPTION KEY`
+/// statements in the rollback list.
 pub(crate) fn pre_check_migration_rollback_rights_and_keys(
     db: &TrajectDb,
     version: &str,
