@@ -7754,44 +7754,107 @@ pub(crate) enum SwapRemoteSegmentsOutcome {
 
 const LWW_TOMBSTONE_LOOKUP_BATCH: usize = 8_192;
 
-/// Look up active LWW delete marks for live non-zero `span_id` entries in `chunk` and push matching
-/// marks into their mergers as LWW barriers (recording superseded payload references).
+/// How full compaction handles live rows that match an active LWW delete mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LwwTombstoneMergePolicy {
+    /// Standalone node without an attached WAN mesh: drop live rows at or below an active mark
+    /// and record their superseded payload references for reclamation.
+    DropMatched,
+    /// WAN replication mesh attached: keep matching live rows on disk and leave read-time LWW
+    /// dedup enabled whenever any live row matches an active mark (or a mark lookup fails).
+    KeepMatchedAndLeaveUnreconciled,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct LwwTombstonePassState {
+    lookup_failed: bool,
+    kept_marked_rows: bool,
+    dropped_by_mark: usize,
+}
+
+/// Reconcile live non-zero `span_id` rows against active LWW delete marks in sorted batches of
+/// `LWW_TOMBSTONE_LOOKUP_BATCH` (8,192) unique keys.
 ///
-/// Returns `false` if the snapshot lookup fails (for example when a concurrent checkpoint replaced
-/// an on-disk mark run); callers then keep the rows and leave read-time LWW dedup enabled.
-fn apply_lww_tombstone_marks<T>(
-    chunk: &mut [(SpanLwwKey, T)],
+/// Keys are sorted by `(tenant_scope, trace_id, span_id, raw_span_id)` before chunking so each
+/// lookup batch reads contiguous blocks of any on-disk `.rrun` mark files.
+///
+/// On the first lookup error in the pass, logs a warning once, sets `state.lookup_failed`, and
+/// skips further mark lookups so remaining rows stay on disk and read-time LWW dedup stays on.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_lww_tombstone_marks<T>(
+    rows: &mut [(SpanLwwKey, T)],
+    pass_name: &str,
     merger_ref: impl Fn(&T) -> &SpanLwwMerger,
     mut merger_mut: impl FnMut(&mut T) -> &mut SpanLwwMerger,
     tombs: &crate::engine::LwwTombstoneSnapshot,
     tomb_kr: Option<&KeyRing>,
+    policy: LwwTombstoneMergePolicy,
     superseded_refs: &mut Vec<crate::model::ids::Hash256>,
-) -> bool {
-    let lookup_keys: Vec<&SpanLwwKey> = chunk
-        .iter()
-        .filter(|(k, item)| !k.span_id.is_zero() && !merger_ref(item).best_deleted())
-        .map(|(k, _)| k)
-        .collect();
-    if lookup_keys.is_empty() {
-        return true;
+    state: &mut LwwTombstonePassState,
+    mut check_shutdown: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if state.lookup_failed || tombs.is_empty() {
+        return Ok(());
     }
-    let Ok(resolved) = tombs.lookup_many(lookup_keys, tomb_kr) else {
-        return false;
-    };
-    if !resolved.is_empty() {
-        for (k, item) in chunk.iter_mut() {
-            if k.span_id.is_zero() {
-                continue;
+    let mut live_indices: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (k, item))| !k.span_id.is_zero() && !merger_ref(item).best_deleted())
+        .map(|(idx, _)| idx)
+        .collect();
+    if live_indices.is_empty() {
+        return Ok(());
+    }
+    live_indices.sort_unstable_by(|&a, &b| rows[a].0.cmp(&rows[b].0));
+    for idx_chunk in live_indices.chunks(LWW_TOMBSTONE_LOOKUP_BATCH) {
+        check_shutdown()?;
+        let resolved = match tombs.lookup_many(idx_chunk.iter().map(|&i| &rows[i].0), tomb_kr) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                eprintln!(
+                    "[WARN] compaction ({pass_name}): LWW delete mark lookup failed; keeping rows and leaving read-time LWW dedup enabled: {e}"
+                );
+                state.lookup_failed = true;
+                return Ok(());
             }
-            let merger = merger_mut(item);
-            if !merger.best_deleted()
-                && let Some(&tv) = resolved.get(k)
-            {
-                merger.push_tracking_refs(tv, true, u128::MAX, Span::default(), superseded_refs);
+        };
+        if resolved.is_empty() {
+            continue;
+        }
+        for &i in idx_chunk {
+            let (ref k, ref mut item) = rows[i];
+            if let Some(&tv) = resolved.get(k) {
+                let merger = merger_mut(item);
+                match policy {
+                    LwwTombstoneMergePolicy::DropMatched => {
+                        if merger.push_tracking_refs(
+                            tv,
+                            true,
+                            u128::MAX,
+                            Span::default(),
+                            superseded_refs,
+                        ) {
+                            state.dropped_by_mark += 1;
+                        }
+                    }
+                    LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled => {
+                        if merger.best_ver() <= tv {
+                            state.kept_marked_rows = true;
+                        } else if merger.needs_older_backfill() {
+                            merger.push_tracking_refs(
+                                tv,
+                                true,
+                                u128::MAX,
+                                Span::default(),
+                                superseded_refs,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
-    true
+    Ok(())
 }
 
 mod hot_merge;
@@ -10423,7 +10486,11 @@ impl ColumnarStore {
         target_rows: usize,
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
-        lww_tombstones: Option<(&crate::engine::LwwTombstoneSnapshot, Option<&KeyRing>)>,
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneMergePolicy,
+        )>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         self.compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
             target_rows,
@@ -10486,7 +10553,11 @@ impl ColumnarStore {
         watermark_barriers: &[u64],
         lww_read_dedup_needed: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-        lww_tombstones: Option<(&crate::engine::LwwTombstoneSnapshot, Option<&KeyRing>)>,
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneMergePolicy,
+        )>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         if self.write_order() && lww_read_dedup_needed && !self.pending_cold.is_empty() {
             eprintln!(
@@ -10672,7 +10743,11 @@ impl ColumnarStore {
         mut hot_indices: Vec<usize>,
         force_retain_tombstones: bool,
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
-        lww_tombstones: Option<(&crate::engine::LwwTombstoneSnapshot, Option<&KeyRing>)>,
+        lww_tombstones: Option<(
+            &crate::engine::LwwTombstoneSnapshot,
+            Option<&KeyRing>,
+            LwwTombstoneMergePolicy,
+        )>,
     ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         let check_shutdown = || -> Result<()> {
             if shutdown_cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
@@ -10891,7 +10966,7 @@ impl ColumnarStore {
         // group means a key may have been merged in two groups, so the pass is not a full reconcile.
         let mut scope_group: HashMap<String, usize> = HashMap::new();
         let mut scope_split_across_groups = false;
-        let mut tombstone_lookup_failed = false;
+        let mut lww_tomb_state = LwwTombstonePassState::default();
 
         let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
         let build_res: Result<()> = (|| {
@@ -10976,36 +11051,27 @@ impl ColumnarStore {
                 }
                 let mut spans: Vec<Span> = Vec::with_capacity(merged.len());
                 if !retain_tombstones
-                    && let Some((tombs, tomb_kr)) = lww_tombstones
+                    && let Some((tombs, tomb_kr, policy)) = lww_tombstones
                     && !tombs.is_empty()
                 {
-                    let mut iter = merged.into_iter();
-                    loop {
-                        let cap = LWW_TOMBSTONE_LOOKUP_BATCH.min(iter.len());
-                        if cap == 0 {
-                            break;
-                        }
-                        let mut chunk: Vec<(SpanLwwKey, SpanLwwMerger)> = Vec::with_capacity(cap);
-                        chunk.extend(iter.by_ref().take(LWW_TOMBSTONE_LOOKUP_BATCH));
-                        if !tombstone_lookup_failed {
-                            check_shutdown()?;
-                            if !apply_lww_tombstone_marks(
-                                &mut chunk,
-                                |m| m,
-                                |m| m,
-                                tombs,
-                                tomb_kr,
-                                &mut superseded_refs,
-                            ) {
-                                tombstone_lookup_failed = true;
-                            }
-                        }
-                        for (_, merger) in chunk {
-                            let (_, del, _, sp) =
-                                merger.finalize_with_superseded_refs(&mut superseded_refs);
-                            if !del {
-                                spans.push(sp);
-                            }
+                    let mut rows: Vec<(SpanLwwKey, SpanLwwMerger)> = merged.into_iter().collect();
+                    reconcile_lww_tombstone_marks(
+                        &mut rows,
+                        "compact_tenant_partitioned",
+                        |m| m,
+                        |m| m,
+                        tombs,
+                        tomb_kr,
+                        policy,
+                        &mut superseded_refs,
+                        &mut lww_tomb_state,
+                        check_shutdown,
+                    )?;
+                    for (_, merger) in rows {
+                        let (_, del, _, sp) =
+                            merger.finalize_with_superseded_refs(&mut superseded_refs);
+                        if !del {
+                            spans.push(sp);
                         }
                     }
                 } else {
@@ -11210,10 +11276,17 @@ impl ColumnarStore {
                 }
             }
         }
+        if lww_tomb_state.dropped_by_mark > 0 {
+            eprintln!(
+                "[trajectdb] compaction (compact_tenant_partitioned): dropped {} span row(s) superseded by active LWW delete marks",
+                lww_tomb_state.dropped_by_mark
+            );
+        }
         let fully_reconciled = !retain_tombstones
             && self.pending_cold.is_empty()
             && !scope_split_across_groups
-            && !tombstone_lookup_failed;
+            && !lww_tomb_state.lookup_failed
+            && !lww_tomb_state.kept_marked_rows;
         Ok((
             HotCompactionReport {
                 compacted: compacted_count,
@@ -14868,6 +14941,171 @@ mod tests {
             ("segment_id", "multi-raft shard".to_string()),
             "write_order_startup_description must report segment_id for multi-raft shard"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_lww_tombstone_marks_respects_policy_counts_and_stale_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_reconcile_lww_marks_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_span = |tenant: &str, id: u64, ver: i64, zero_sid: bool| -> Span {
+            Span {
+                trace_id: TraceId((id as u128).to_be_bytes()),
+                span_id: if zero_sid {
+                    SpanId::ZERO
+                } else {
+                    SpanId(id.to_be_bytes())
+                },
+                start_ns: id + 1,
+                end_ns: id + 2,
+                attributes: [
+                    ("tenant_id".into(), JsonValue::String(tenant.into())),
+                    ("_version".into(), JsonValue::Int(ver)),
+                ]
+                .into(),
+                name: format!("s_{tenant}_{id}"),
+                ..Span::default()
+            }
+        };
+
+        let sp_b2 = make_span("beta", 20, 1, false);
+        let sp_a1 = make_span("alpha", 10, 1, false);
+        let sp_a3_v3 = make_span("alpha", 30, 3, false);
+        let sp_zero = make_span("alpha", 40, 1, true);
+        let sp_unmarked = make_span("beta", 50, 1, false);
+
+        let mut tomb_store =
+            crate::engine::LwwTombstoneStore::open(Some(dir.clone()), None, true).unwrap();
+        for sp in [&sp_b2, &sp_a1, &sp_a3_v3, &sp_zero] {
+            tomb_store
+                .record_tombstone(&sp.lww_key(), 2, 1, None)
+                .unwrap();
+        }
+        tomb_store.checkpoint(None, false).unwrap();
+        let snap = tomb_store.snapshot();
+
+        // 1. DropMatched: drops sp_b2 and sp_a1 (count = 2), keeps sp_a3_v3 (v3 > 2), sp_zero, sp_unmarked.
+        let mut rows: Vec<(SpanLwwKey, SpanLwwMerger)> = [
+            sp_b2.clone(),
+            sp_unmarked.clone(),
+            sp_a3_v3.clone(),
+            sp_zero.clone(),
+            sp_a1.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, sp)| {
+            let k = sp.lww_key();
+            let v = sp.lww_version();
+            (k, SpanLwwMerger::new(v, false, i as u128, sp))
+        })
+        .collect();
+        let mut refs = Vec::new();
+        let mut state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut rows,
+            "unit_drop",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::DropMatched,
+            &mut refs,
+            &mut state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!state.lookup_failed);
+        assert!(!state.kept_marked_rows);
+        assert_eq!(state.dropped_by_mark, 2);
+        assert!(rows[0].1.best_deleted()); // sp_b2
+        assert!(!rows[1].1.best_deleted()); // sp_unmarked
+        assert!(!rows[2].1.best_deleted()); // sp_a3_v3
+        assert!(!rows[3].1.best_deleted()); // sp_zero
+        assert!(rows[4].1.best_deleted()); // sp_a1
+
+        // 2. KeepMatchedAndLeaveUnreconciled with matching live row: keeps row and marks kept_marked_rows.
+        let mut keep_rows = vec![(
+            sp_a1.lww_key(),
+            SpanLwwMerger::new(1, false, 0, sp_a1.clone()),
+        )];
+        let mut keep_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut keep_rows,
+            "unit_keep",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled,
+            &mut refs,
+            &mut keep_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!keep_state.lookup_failed);
+        assert!(keep_state.kept_marked_rows);
+        assert_eq!(keep_state.dropped_by_mark, 0);
+        assert!(!keep_rows[0].1.best_deleted());
+
+        // 3. KeepMatchedAndLeaveUnreconciled with only unmatched / v3 > tv rows: kept_marked_rows stays false.
+        let mut nomatch_rows = vec![
+            (
+                sp_a3_v3.lww_key(),
+                SpanLwwMerger::new(3, false, 0, sp_a3_v3.clone()),
+            ),
+            (
+                sp_unmarked.lww_key(),
+                SpanLwwMerger::new(1, false, 1, sp_unmarked.clone()),
+            ),
+        ];
+        let mut nomatch_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut nomatch_rows,
+            "unit_keep_nomatch",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled,
+            &mut refs,
+            &mut nomatch_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(!nomatch_state.lookup_failed);
+        assert!(!nomatch_state.kept_marked_rows);
+        assert_eq!(nomatch_state.dropped_by_mark, 0);
+
+        // 4. Stale snapshot whose .rrun file was replaced by checkpoint(None, true) sets lookup_failed.
+        tomb_store.checkpoint(None, true).unwrap();
+        let mut fail_rows = vec![(
+            sp_a1.lww_key(),
+            SpanLwwMerger::new(1, false, 0, sp_a1.clone()),
+        )];
+        let mut fail_state = LwwTombstonePassState::default();
+        reconcile_lww_tombstone_marks(
+            &mut fail_rows,
+            "unit_stale",
+            |m| m,
+            |m| m,
+            &snap,
+            None,
+            LwwTombstoneMergePolicy::DropMatched,
+            &mut refs,
+            &mut fail_state,
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(fail_state.lookup_failed);
+        assert_eq!(fail_state.dropped_by_mark, 0);
+        assert!(!fail_rows[0].1.best_deleted());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

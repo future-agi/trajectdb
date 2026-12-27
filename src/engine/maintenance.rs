@@ -38,13 +38,20 @@ impl TrajectDb {
                     |id| pins.contains_key(&id),
                     &barriers,
                 )?;
-                if plan.report.fully_reconciled
+                if lww_dedup_needed
+                    && plan.report.fully_reconciled
                     && db.columnar.write_order()
                     && db.has_active_lww_tombstones()
                 {
+                    let policy = if self.attached_wan_mesh().is_some() {
+                        crate::storage::columnar_seg::LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled
+                    } else {
+                        crate::storage::columnar_seg::LwwTombstoneMergePolicy::DropMatched
+                    };
                     plan.set_lww_tombstones(
                         db.active_lww_tombstone_snapshot(),
                         db.config.resolved_key_ring(),
+                        policy,
                     );
                 }
                 (plan, db.data_generation.load(Ordering::Acquire))
@@ -104,7 +111,8 @@ impl TrajectDb {
             let reconciled = report.fully_reconciled
                 && full_still_valid
                 && !had_delta_tdv
-                && !output.lww_tombstone_lookup_failed;
+                && !output.lww_tombstone_lookup_failed
+                && !output.lww_tombstone_kept_marked_rows;
 
             let tier_updates: Vec<_> = output
                 .segments
@@ -137,8 +145,14 @@ impl TrajectDb {
                 .iter()
                 .map(|s| s.zonemap.segment_id)
                 .collect();
+            let dropped_by_lww_marks = output.dropped_by_lww_tombstone_marks;
             let superseded_refs = std::mem::take(&mut output.superseded_refs);
             output.commit(&mut db.columnar)?;
+            if dropped_by_lww_marks > 0 {
+                eprintln!(
+                    "[trajectdb] compaction (hot_merge): dropped {dropped_by_lww_marks} span row(s) superseded by active LWW delete marks"
+                );
+            }
             if !superseded_refs.is_empty()
                 && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
             {

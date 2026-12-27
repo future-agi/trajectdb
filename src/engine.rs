@@ -38425,8 +38425,21 @@ impl TrajectDb {
         let no_pinned_before = self.branches.pinned_segment_refcounts().is_empty();
         let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         let (segs_compacted, fully_reconciled, superseded_refs) = if no_pinned_before {
-            let lww_tombstones = (db.columnar.write_order() && db.has_active_lww_tombstones())
-                .then(|| (db.active_lww_tombstone_snapshot(), db.config.resolved_key_ring()));
+            let lww_tombstones = (lww_dedup
+                && db.columnar.write_order()
+                && db.has_active_lww_tombstones())
+            .then(|| {
+                let policy = if self.attached_wan_mesh().is_some() {
+                    crate::storage::columnar_seg::LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled
+                } else {
+                    crate::storage::columnar_seg::LwwTombstoneMergePolicy::DropMatched
+                };
+                (
+                    db.active_lww_tombstone_snapshot(),
+                    db.config.resolved_key_ring(),
+                    policy,
+                )
+            });
             let (report, superseded_refs) = db
                 .columnar
                 .compact_tenant_partitioned_with_reclaim_and_barriers(
@@ -38435,7 +38448,7 @@ impl TrajectDb {
                     lww_dedup,
                     lww_tombstones
                         .as_ref()
-                        .map(|(snap, kr)| (snap, kr.as_ref())),
+                        .map(|(snap, kr, policy)| (snap, kr.as_ref(), *policy)),
                 )?;
             (report.compacted, report.fully_reconciled, superseded_refs)
         } else {
@@ -38549,8 +38562,9 @@ impl TrajectDb {
         // `lock_for_lww_clear_decision`).
         let (_flush_write_guard, mut db) = self.lock_for_lww_clear_decision()?;
         check_shutdown()?;
+        let lww_dedup = db.lww_read_dedup_needed.load(Ordering::Acquire);
         if self.merges_paused()
-            || !db.lww_read_dedup_needed.load(Ordering::Acquire)
+            || !lww_dedup
             || db.config.object_store_primary
             || db.columnar.has_pending_cold()
             || db.columnar.segments.iter().any(|s| s.is_cold_remote())
@@ -38565,18 +38579,31 @@ impl TrajectDb {
             .map(|s| s.zonemap.segment_id)
             .collect();
         let barriers = self.active_iceberg_watermark_barriers();
-        let lww_tombstones = (db.columnar.write_order() && db.has_active_lww_tombstones())
-            .then(|| (db.active_lww_tombstone_snapshot(), db.config.resolved_key_ring()));
+        let lww_tombstones = (lww_dedup
+            && db.columnar.write_order()
+            && db.has_active_lww_tombstones())
+        .then(|| {
+            let policy = if self.attached_wan_mesh().is_some() {
+                crate::storage::columnar_seg::LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled
+            } else {
+                crate::storage::columnar_seg::LwwTombstoneMergePolicy::DropMatched
+            };
+            (
+                db.active_lww_tombstone_snapshot(),
+                db.config.resolved_key_ring(),
+                policy,
+            )
+        });
         let (report, superseded_refs) = db
             .columnar
             .compact_tenant_partitioned_with_reclaim_and_barriers_cancellable(
                 LWW_FULL_RECONCILE_TARGET_ROWS,
                 &barriers,
-                true,
+                lww_dedup,
                 Some(&self.shutdown_cancel),
                 lww_tombstones
                     .as_ref()
-                    .map(|(snap, kr)| (snap, kr.as_ref())),
+                    .map(|(snap, kr, policy)| (snap, kr.as_ref(), *policy)),
             )?;
         if !superseded_refs.is_empty()
             && let Err(e) = db.merkle.queue_reclaim_hashes(superseded_refs)
