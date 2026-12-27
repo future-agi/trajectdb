@@ -17017,6 +17017,13 @@ impl TrajectDb {
             }
         }
 
+        let wan_feed_mesh = matches!(
+            source,
+            SpanWriteSource::Append | SpanWriteSource::Versioned
+        )
+        .then(|| self.wan_feed_mesh())
+        .flatten();
+
         // True Stateless S3 Server Mode: bypass local WAL and local disk memtable completely!
         if let Some(s3_eng) = self.stateless_s3() {
             let rollup_guard = self.has_rollup_views.load(Ordering::Acquire)
@@ -17057,6 +17064,15 @@ impl TrajectDb {
                         "tool_result".into(),
                         JsonValue::String(sp.tool_result.clone()),
                     );
+                }
+            }
+            if source == SpanWriteSource::Append
+                && let Some(mesh) = wan_feed_mesh.as_ref()
+            {
+                for sp in &mut prepared_spans {
+                    if should_stamp_unjoined_local_part(sp) {
+                        mesh.restamp_joined_local_span(sp);
+                    }
                 }
             }
             s3_eng.ingest(prepared_spans.clone())?;
@@ -17136,10 +17152,7 @@ impl TrajectDb {
             // WAN outbound stream. The stream state lock itself is taken only after engine locks
             // drop. Only `Append` flushes here; `Versioned` callers hold `dedup_import_lock` and
             // flush once that lock is released.
-            let stage_wan = matches!(
-                source,
-                SpanWriteSource::Append | SpanWriteSource::Versioned
-            ) && self.wan_feed_enabled();
+            let stage_wan = wan_feed_mesh.is_some();
             if stage_wan {
                 if source == SpanWriteSource::Append {
                     for sp in &mut prepared_spans {
@@ -17175,16 +17188,12 @@ impl TrajectDb {
         // same gate as the stateless branch: never queued during replicated or Multi-Raft apply.
         // For caller-supplied appends, clear stale pointers on fields with loaded inline text so
         // outbound WAN unmarking preserves caller text while local storage recomputes the pointers.
-        if source == SpanWriteSource::Append && self.wan_feed_enabled() {
+        if source == SpanWriteSource::Append && wan_feed_mesh.is_some() {
             for sp in &mut prepared_spans {
                 sp.clear_loaded_text_pointers();
             }
         }
-        let (wan_outbound_spans, wan_batch_texts_not_sent) = if matches!(
-            source,
-            SpanWriteSource::Append | SpanWriteSource::Versioned
-        ) && self.wan_feed_enabled()
-        {
+        let (mut wan_outbound_spans, wan_batch_texts_not_sent) = if wan_feed_mesh.is_some() {
             let mut outbound = prepared_spans.clone();
             let not_sent = self.load_pushed_texts(&mut outbound);
             (Some(outbound), not_sent)
@@ -17322,6 +17331,23 @@ impl TrajectDb {
             }
             if let Some(ref mut lrs) = late_rollup_spans {
                 lrs[idx].replaced_eqver_ambiguous_cost = true;
+            }
+        }
+        // Stamp unjoined local versioned partial spans after the view retry check above so
+        // read-time merges and compaction keep a local-region stamp instead of inheriting an
+        // older peer stamp, while repeats without `_geo_*` still match during the retry check.
+        if source == SpanWriteSource::Append
+            && let Some(mesh) = wan_feed_mesh.as_ref()
+        {
+            for (idx, sp) in prepared_spans.iter_mut().enumerate() {
+                if should_stamp_unjoined_local_part(sp) {
+                    mesh.restamp_joined_local_span(sp);
+                    if let Some(ref mut outbound) = wan_outbound_spans
+                        && let Some(out_sp) = outbound.get_mut(idx)
+                    {
+                        crate::cluster::geo_replication::copy_geo_stamp_attrs(sp, out_sp);
+                    }
+                }
             }
         }
         let mvs_need_payloads = has_spans_mvs
@@ -44113,6 +44139,7 @@ impl TrajectDb {
         } else {
             CostCompareMode::Standalone
         };
+        let wan_feed_on = self.wan_feed_enabled();
         // Only skip when the incoming live span matches the current winning stored span and no
         // earlier span in the same batch has already altered that key's state. For any non-skipped
         // equal-version replacement (live or tombstone) over a stored live span whose `cost_usd`
@@ -44129,16 +44156,30 @@ impl TrajectDb {
             });
             let matched_cost = if !in_del
                 && let Some(ex_sp) = ex_eqver_live
-                && spans_logically_equal(
-                    ex_sp,
+            {
+                let mut ex_without_stamp;
+                let ex_cmp = if wan_feed_on
+                    && !crate::cluster::geo_replication::has_any_geo_stamp_attr(&spans[idx])
+                    && crate::cluster::geo_replication::stored_span_stamp(ex_sp).is_some()
+                {
+                    ex_without_stamp = ex_sp.clone();
+                    crate::cluster::geo_replication::strip_geo_stamp_attrs(&mut ex_without_stamp);
+                    &ex_without_stamp
+                } else {
+                    ex_sp
+                };
+                if spans_logically_equal(
+                    ex_cmp,
                     &spans[idx],
                     &merkle_handle,
                     source,
                     self.ingest_flags,
                     cost_mode,
-                )?
-            {
-                Some((ex_sp.cost_usd, ex_sp.cost_provenance))
+                )? {
+                    Some((ex_sp.cost_usd, ex_sp.cost_provenance))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -44812,6 +44853,9 @@ impl TrajectDb {
             let mut tombstones_to_record: Vec<(SpanLwwKey, u64)> = Vec::new();
             let mut resurrected_live_keys: Vec<(SpanLwwKey, u64)> = Vec::new();
             let mut applied_versions: Vec<(SpanLwwKey, u64)> = Vec::new();
+            let wan_feed_mesh = (source == SpanWriteSource::Versioned)
+                .then(|| self.wan_feed_mesh())
+                .flatten();
             let existing_tombstones: HashMap<SpanLwwKey, u64> = {
                 let db = self
                     .inner
@@ -44888,6 +44932,11 @@ impl TrajectDb {
                     if existing_tombstones.contains_key(&key) {
                         resurrected_live_keys.push((key.clone(), in_ver));
                     }
+                    if let Some(mesh) = wan_feed_mesh.as_ref()
+                        && should_stamp_unjoined_local_part(&sp)
+                    {
+                        mesh.restamp_joined_local_span(&mut sp);
+                    }
                     applied_versions.push((key, in_ver));
                     live_ids.push((sp.trace_id, sp.span_id));
                     spans_to_commit.push(sp);
@@ -44963,12 +45012,11 @@ impl TrajectDb {
                     }
                 }
                 // Winning live versions and tombstones for WAN peers, queued once committed.
-                let wan_feed: Vec<Span> =
-                    if source == SpanWriteSource::Versioned && self.wan_feed_enabled() {
-                        spans_to_commit.clone()
-                    } else {
-                        Vec::new()
-                    };
+                let wan_feed: Vec<Span> = if wan_feed_mesh.is_some() {
+                    spans_to_commit.clone()
+                } else {
+                    Vec::new()
+                };
                 let rollup_guard = self.has_rollup_views.load(Ordering::Acquire)
                     .then(|| self.rollup_ingest_guard()).transpose()?;
                 let _cut = self.mv_catalog.source_write(&MvSourceTable::Spans)?;
@@ -50242,6 +50290,18 @@ pub(crate) fn span_lww_version(sp: &Span) -> u64 {
 #[inline]
 pub(crate) fn span_is_deleted(sp: &Span) -> bool {
     sp.is_lww_deleted()
+}
+
+/// Returns `true` when a local versioned partial span written without an on-write join
+/// (plain `POST /api/v1/spans` with `_version`, or any versioned partial write on
+/// `--stateless-s3`) can later inherit `_geo_*` attributes from an older peer row during
+/// read-time merge or compaction and should carry a local-region LSN-0 stamp before storage.
+#[inline]
+fn should_stamp_unjoined_local_part(sp: &Span) -> bool {
+    !span_is_deleted(sp)
+        && span_lww_version(sp) > 0
+        && sp.partial_mask().is_some_and(|m| !m.clear_all_attrs)
+        && !crate::cluster::geo_replication::has_any_geo_stamp_attr(sp)
 }
 
 /// `true` when a span carries any LWW version / delete attribute key. Same check direct ingest
@@ -93671,5 +93731,168 @@ mod tests {
             drop(db);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+    #[test]
+    fn identical_live_retry_indices_for_views_matches_stamped_wan_local_part() {
+        use crate::cluster::geo_replication::{
+            stored_span_stamp, GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanAuthConfig,
+            WanReplicationMesh, WanStreamConfig,
+        };
+        use crate::storage::materialized_views::{
+            MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvSourceTable,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_identical_live_retry_wan_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        reg.upsert_policy(
+            GeoResidencyPolicy::active_active("acme", us.clone(), vec![eu.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&dir)).unwrap());
+        let mesh = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db),
+                reg,
+                WanStreamConfig::new(us.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh.add_peer(eu, "127.0.0.1:9", WanAuthConfig::default())
+            .unwrap();
+        db.attach_wan_mesh(Arc::clone(&mesh)).unwrap();
+
+        db.mv_catalog
+            .create_mv(
+                MaterializedViewDef::new(
+                    "mv_wan_part_retry",
+                    MvSourceTable::Spans,
+                    None,
+                    Vec::new(),
+                    None,
+                    vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+                ),
+                false,
+            )
+            .unwrap();
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let sid_client = "00f067aa0ba902b9";
+        let now_ns = now_unix_nanos();
+        let ver = now_ns.saturating_add(60_000_000_000) as i64;
+        let parse_sp = |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
+
+        let local_part = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"final","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme"}},"_version":{ver}}}"#
+        ));
+
+        // First ingest via plain `ingest_spans` stamps the part with a local-region LSN-0 stamp.
+        db.ingest_spans(vec![local_part.clone()]).unwrap();
+        let stored_stamp = db
+            .get_trace_spans(&TraceId::parse_flexible(tid).unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|sp| sp.span_id == SpanId::parse_flexible(sid).unwrap())
+            .and_then(|sp| stored_span_stamp(&sp))
+            .expect("first local part must be stored with local-region _geo_* stamp");
+        assert_eq!(stored_stamp.region_id, us);
+        assert_eq!(stored_stamp.lsn, 0);
+
+        // `identical_live_retry_indices_for_views` must recognise the repeat in memtable.
+        let (skip_mem, _) = db
+            .identical_live_retry_indices_for_views(
+                std::slice::from_ref(&local_part),
+                SpanWriteSource::Append,
+            )
+            .unwrap();
+        assert!(
+            skip_mem.contains_key(&0),
+            "identical repeat of stamped local part must be returned in memtable"
+        );
+
+        // Sending the exact same part a second time must be skipped for views (no retraction or double-count).
+        db.ingest_spans(vec![local_part.clone()]).unwrap();
+        assert!(
+            !db.mv_catalog.mv_has_retraction("mv_wan_part_retry"),
+            "identical repeat of stamped local part must not trigger MV retraction"
+        );
+        let mv_rows = db.mv_catalog.query_mv_rows("mv_wan_part_retry").unwrap();
+        assert_eq!(mv_rows.len(), 1);
+        assert_eq!(
+            mv_rows[0].values["cnt"].as_u64(),
+            Some(1),
+            "identical repeat must not double-count MV"
+        );
+
+        // Flush to a columnar segment and verify the repeat check still matches on disk.
+        db.flush().unwrap();
+        let (skip_seg, _) = db
+            .identical_live_retry_indices_for_views(
+                std::slice::from_ref(&local_part),
+                SpanWriteSource::Append,
+            )
+            .unwrap();
+        assert!(
+            skip_seg.contains_key(&0),
+            "identical repeat of stamped local part must be returned after flush"
+        );
+
+        // A genuinely changed payload at the same `_version` must NOT be treated as a repeat.
+        let changed_part = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"changed","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme"}},"_version":{ver}}}"#
+        ));
+        let (skip_changed, _) = db
+            .identical_live_retry_indices_for_views(&[changed_part], SpanWriteSource::Append)
+            .unwrap();
+        assert!(
+            skip_changed.is_empty(),
+            "changed payload at equal version must not be skipped"
+        );
+
+        // Client-sent `_geo_*` stamps must be compared verbatim (exact repeat matches; changed LSN does not).
+        let client_ts = now_ns.saturating_sub(25_000_000_000);
+        let client_part = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_client}","output":"c_out","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme","_geo_hlc_ts_ns":{client_ts},"_geo_hlc_logical":7,"_geo_origin_region":"eu-west-1","_geo_origin_lsn":42}},"_version":{ver}}}"#
+        ));
+        let client_part_diff_lsn = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_client}","output":"c_out","start_ns":{now_ns},"end_ns":{now_ns},"attributes":{{"tenant_id":"acme","_geo_hlc_ts_ns":{client_ts},"_geo_hlc_logical":7,"_geo_origin_region":"eu-west-1","_geo_origin_lsn":43}},"_version":{ver}}}"#
+        ));
+        db.ingest_spans(vec![client_part.clone()]).unwrap();
+        let (skip_client_same, _) = db
+            .identical_live_retry_indices_for_views(&[client_part], SpanWriteSource::Append)
+            .unwrap();
+        assert!(skip_client_same.contains_key(&0));
+        let (skip_client_diff, _) = db
+            .identical_live_retry_indices_for_views(&[client_part_diff_lsn], SpanWriteSource::Append)
+            .unwrap();
+        assert!(
+            skip_client_diff.is_empty(),
+            "client-sent _geo_* attribute difference must not be ignored"
+        );
+
+        // Once WAN feeding is disabled, stored `_geo_*` attributes are no longer ignored.
+        db.detach_wan_mesh();
+        drop(mesh);
+        let (skip_nowan, _) = db
+            .identical_live_retry_indices_for_views(&[local_part], SpanWriteSource::Append)
+            .unwrap();
+        assert!(
+            skip_nowan.is_empty(),
+            "without WAN feed enabled, stored _geo_* stamp must not be ignored"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
