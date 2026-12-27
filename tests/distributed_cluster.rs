@@ -3865,6 +3865,15 @@ fn test_coordinator_probe_lock_held_5s_non_admin_closed_endpoint_and_16_concurre
     let _ = fs::remove_dir_all(&base_dir);
     fs::create_dir_all(&base_dir).unwrap();
 
+    // All 3 in-process shards share one process-global `QueryConcurrencyGovernor` (in production
+    // each shard runs in its own process with its own governor). Size each concurrent wave and
+    // shard HTTP worker pool so 3-shard scatter queries blocked on the 5 s write lock stay within
+    // the shared fast-lane active + waiting budget (`2 * max_concurrent`, with headroom) even on
+    // 4-vCPU CI runners (`max_concurrent == 16` -> 2 waves of 8; >=16-vCPU -> 1 wave of 16).
+    let max_c = trajectdb::server::global_query_governor().max_concurrent();
+    let wave_size = (max_c.saturating_mul(2).saturating_sub(8) / 3).clamp(4, 16);
+    let shard_workers = (wave_size * 6 + 16).clamp(32, 128);
+
     let mut shard_dbs = Vec::new();
     let mut shard_handles = Vec::new();
     let mut shard_addrs = Vec::new();
@@ -3901,7 +3910,7 @@ fn test_coordinator_probe_lock_held_5s_non_admin_closed_endpoint_and_16_concurre
             base + 4
         ))
         .unwrap();
-        let h = spawn_server(db.clone(), "127.0.0.1:0", 16).expect("spawn shard http");
+        let h = spawn_server(db.clone(), "127.0.0.1:0", shard_workers).expect("spawn shard http");
         shard_addrs.push(h.addr.clone());
         shard_handles.push(h);
         shard_dbs.push(db);
@@ -3966,9 +3975,12 @@ fn test_coordinator_probe_lock_held_5s_non_admin_closed_endpoint_and_16_concurre
         Some("customer")
     );
 
-    // Fire 16 concurrent queries while the 5-second write lock is held across all 3 shards.
+    // Fire 16 concurrent queries while the 5-second write lock is held across all 3 shards
+    // (1 wave of 16 when the shared governor holds >= 48 in-flight shard queries; otherwise
+    // split into waves of `wave_size` each under its own 5-second write lock across all 3 shards).
+    let first_wave = 16usize.min(wave_size);
     let mut q_threads = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..first_wave {
         let addr = coord.addr.clone();
         q_threads.push(std::thread::spawn(move || {
             let (st, body) = http_req_headers(
@@ -3991,6 +4003,49 @@ fn test_coordinator_probe_lock_held_5s_non_admin_closed_endpoint_and_16_concurre
     }
     for t in lock_threads {
         t.join().unwrap();
+    }
+    let mut remaining = 16usize.saturating_sub(first_wave);
+    while remaining > 0 {
+        let batch = remaining.min(wave_size);
+        let wave_barrier = Arc::new(Barrier::new(4));
+        let mut wave_locks = Vec::new();
+        for db in &shard_dbs {
+            let db_c = db.clone();
+            let bar = Arc::clone(&wave_barrier);
+            wave_locks.push(std::thread::spawn(move || {
+                db_c.hold_write_lock_for_test(hold_dur, || {
+                    bar.wait();
+                })
+                .unwrap();
+            }));
+        }
+        wave_barrier.wait();
+        let mut wave_q = Vec::new();
+        for _ in 0..batch {
+            let addr = coord.addr.clone();
+            wave_q.push(std::thread::spawn(move || {
+                let (st, body) = http_req_headers(
+                    &addr,
+                    "POST",
+                    "/api/v1/query",
+                    &[("X-API-Key", "key_orders_nonadmin")],
+                    br#"{"query":"SELECT count(*) AS c FROM orders"}"#,
+                );
+                assert_eq!(st, 200, "concurrent non-admin query failed ({st}): {body}");
+                assert_eq!(
+                    first_int_val(&json::parse(&body).unwrap()),
+                    12,
+                    "expected all 12 rows: {body}"
+                );
+            }));
+        }
+        for t in wave_q {
+            t.join().unwrap();
+        }
+        for t in wave_locks {
+            t.join().unwrap();
+        }
+        remaining -= batch;
     }
     for ep in &live_eps {
         let (fails, ejected) = coord.state().endpoint_health_status(ep);

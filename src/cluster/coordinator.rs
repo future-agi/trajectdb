@@ -1861,8 +1861,7 @@ impl CoordinatorState {
         map.retain(|_, st| st.prune(now));
         self.resolve_tables_endpoints_count
             .store(map.len(), Ordering::Release);
-        map.get(ep)
-            .is_some_and(|st| st.known_until.is_some_and(|u| u > now))
+        map.get(ep).is_some_and(|st| st.known)
     }
 
     fn update_resolve_tables_endpoint(
@@ -1886,11 +1885,11 @@ impl CoordinatorState {
     }
 
     fn mark_resolve_tables_known(&self, ep: &str) {
-        self.update_resolve_tables_endpoint(ep, |st, now| {
+        self.update_resolve_tables_endpoint(ep, |st, _now| {
             st.old_until = None;
             st.missed_answer_until = None;
             st.connect_timeout_until = None;
-            st.known_until = Some(now + RESOLVE_TABLES_KNOWN_TTL);
+            st.known = true;
         });
     }
 
@@ -1899,7 +1898,7 @@ impl CoordinatorState {
             st.old_until = Some(now + RESOLVE_TABLES_OLD_TTL);
             st.missed_answer_until = None;
             st.connect_timeout_until = None;
-            st.known_until = None;
+            st.known = false;
         });
     }
 
@@ -5496,10 +5495,6 @@ const RESOLVE_TABLES_OLD_TTL: Duration = Duration::from_secs(60);
 /// How long a connect timeout (`away`) is remembered and skipped on subsequent probes.
 const RESOLVE_TABLES_CONNECT_TIMEOUT_TTL: Duration = Duration::from_secs(5);
 
-/// How long an endpoint that answered `/api/v1/internal/resolve-tables` with a valid HTTP 200
-/// response is remembered as knowing the route.
-const RESOLVE_TABLES_KNOWN_TTL: Duration = Duration::from_secs(600);
-
 /// How long an empty `discover_leader(shard)` result is cached so repeated queries do not re-poll
 /// every replica of a leaderless shard.
 const RESOLVE_TABLES_NO_LEADER_TTL: Duration = Duration::from_secs(5);
@@ -5509,7 +5504,9 @@ struct ResolveTablesEndpointState {
     old_until: Option<Instant>,
     missed_answer_until: Option<Instant>,
     connect_timeout_until: Option<Instant>,
-    known_until: Option<Instant>,
+    /// Remembered without a time limit once the endpoint answers `/api/v1/internal/resolve-tables`
+    /// with a valid HTTP 200 response; cleared only when the endpoint turns `old` (404 / legacy 403).
+    known: bool,
 }
 
 impl ResolveTablesEndpointState {
@@ -5523,13 +5520,10 @@ impl ResolveTablesEndpointState {
         if self.connect_timeout_until.is_some_and(|u| u <= now) {
             self.connect_timeout_until = None;
         }
-        if self.known_until.is_some_and(|u| u <= now) {
-            self.known_until = None;
-        }
         self.old_until.is_some()
             || self.missed_answer_until.is_some()
             || self.connect_timeout_until.is_some()
-            || self.known_until.is_some()
+            || self.known
     }
 }
 
@@ -5682,7 +5676,11 @@ enum SingleProbeOutcome {
     Away,
     RateLimited,
     ImmediateErr(u16, String),
-    Ignored,
+    Ignored {
+        answered_question: bool,
+        explicit_table_busy: bool,
+    },
+    BudgetExhausted,
 }
 
 fn classify_resolve_tables_json(
@@ -5733,7 +5731,10 @@ fn classify_resolve_tables_json(
             };
         }
     }
-    SingleProbeOutcome::Ignored
+    SingleProbeOutcome::Ignored {
+        answered_question: false,
+        explicit_table_busy: false,
+    }
 }
 
 /// Evaluate whether a valid HTTP 200 answer is usable under Rule A:
@@ -5812,6 +5813,20 @@ fn probe_one_table_routing_target(
     let outcome = match res {
         Ok((status, resp_hdrs, resp_bytes)) => match status {
             200 => {
+                let parsed = classify_resolve_tables_json(sorted_names, &resp_bytes);
+                let explicit_table_busy = matches!(
+                    parsed,
+                    SingleProbeOutcome::Busy {
+                        explicit_table_busy: true
+                    }
+                );
+                let answered_question =
+                    matches!(parsed, SingleProbeOutcome::Answer { .. }) || explicit_table_busy;
+                if answered_question {
+                    state.mark_resolve_tables_known(endpoint);
+                } else {
+                    state.clear_resolve_tables_transient(endpoint);
+                }
                 if let ProbeTarget::Reader { shard_id, .. } = target
                     && validate_reader_reply_headers(
                         state,
@@ -5822,21 +5837,13 @@ fn probe_one_table_routing_target(
                     )
                     .is_err()
                 {
-                    state.clear_resolve_tables_transient(endpoint);
-                    SingleProbeOutcome::Ignored
-                } else {
-                    let parsed = classify_resolve_tables_json(sorted_names, &resp_bytes);
-                    if matches!(
-                        parsed,
-                        SingleProbeOutcome::Answer { .. }
-                            | SingleProbeOutcome::Busy {
-                                explicit_table_busy: true
-                            }
-                    ) {
-                        state.mark_resolve_tables_known(endpoint);
-                    } else {
-                        state.clear_resolve_tables_transient(endpoint);
+                    // Reader headers failed shard/checkpoint/staleness checks (e.g. reply too old):
+                    // do not use the table map, but preserve whether the server answered the route.
+                    SingleProbeOutcome::Ignored {
+                        answered_question,
+                        explicit_table_busy,
                     }
+                } else {
                     parsed
                 }
             }
@@ -5864,7 +5871,10 @@ fn probe_one_table_routing_target(
                     && !msg.to_ascii_lowercase().contains("route not found")
                 {
                     state.clear_resolve_tables_transient(endpoint);
-                    SingleProbeOutcome::Ignored
+                    SingleProbeOutcome::Ignored {
+                        answered_question: false,
+                        explicit_table_busy: false,
+                    }
                 } else {
                     state.mark_resolve_tables_old(endpoint);
                     SingleProbeOutcome::Old
@@ -5882,7 +5892,10 @@ fn probe_one_table_routing_target(
             }
             _ => {
                 state.clear_resolve_tables_transient(endpoint);
-                SingleProbeOutcome::Ignored
+                SingleProbeOutcome::Ignored {
+                    answered_question: false,
+                    explicit_table_busy: false,
+                }
             }
         },
         Err(ShardCallError::InFlightFailed(DbError::QueryCancelled(_))) => {
@@ -5902,7 +5915,10 @@ fn probe_one_table_routing_target(
             }
             SingleProbeOutcome::Away
         }
-        Err(ShardCallError::PayloadTooLarge(_)) => SingleProbeOutcome::Ignored,
+        Err(ShardCallError::PayloadTooLarge(_)) => SingleProbeOutcome::Ignored {
+            answered_question: false,
+            explicit_table_busy: false,
+        },
     };
     (outcome, true)
 }
@@ -5927,8 +5943,12 @@ struct ProbeSearchState {
     saw_any_busy_ever: bool,
     saw_explicit_table_busy: bool,
     saw_any_old: bool,
-    saw_non_old_other: bool,
-    saw_any_busy_went_away: bool,
+    /// True once any server answered the question in this query (`not_found`, an unusable
+    /// `single_shard`, or an answer rejected as too old); `away` and `429` do not set this.
+    saw_any_answer: bool,
+    /// `(endpoint, knows_question)` for every server that went `away` (or was ejected as failed)
+    /// while it was busy in this query.
+    busy_went_away: Vec<(String, bool)>,
     probes_sent_this_call: usize,
     leader_away: HashSet<u32>,
 }
@@ -5940,22 +5960,79 @@ impl ProbeSearchState {
             saw_any_busy_ever: false,
             saw_explicit_table_busy: false,
             saw_any_old: false,
-            saw_non_old_other: false,
-            saw_any_busy_went_away: false,
+            saw_any_answer: false,
+            busy_went_away: Vec::new(),
             probes_sent_this_call: 0,
             leader_away: HashSet::new(),
         }
     }
 
-    fn all_others_old_and_busy_unknown(&self, state: &CoordinatorState) -> bool {
+    #[inline]
+    fn has_unresolved_busy(&self) -> bool {
+        !self.busy_targets.is_empty() || !self.busy_went_away.is_empty()
+    }
+
+    fn record_busy_went_away(&mut self, endpoint: &str, knows_question: bool) {
+        if let Some((_, existing_knows)) = self
+            .busy_went_away
+            .iter_mut()
+            .find(|(ep, _)| ep == endpoint)
+        {
+            *existing_knows |= knows_question;
+        } else {
+            self.busy_went_away
+                .push((endpoint.to_string(), knows_question));
+        }
+    }
+
+    /// Unified legacy fallback condition V (Rule C):
+    /// - at least one server turned out to be `old`, and
+    /// - no server answered the question in this query (`not_found` and an answer rejected as too
+    ///   old are answers; `away` and `429` are not), and
+    /// - nobody said `"busy"` about a table in its own words, and
+    /// - no server that is busy, or that went away while it was busy, knows the question
+    ///   (`knows_question` or the coordinator's persistent memory).
+    fn condition_v(&self, state: &CoordinatorState) -> bool {
         self.saw_any_old
-            && !self.saw_non_old_other
+            && !self.saw_any_answer
             && !self.saw_explicit_table_busy
-            && !self.saw_any_busy_went_away
-            && !self.busy_targets.is_empty()
             && self.busy_targets.iter().all(|b| {
                 !b.knows_question && !state.resolve_tables_endpoint_is_known(b.target.endpoint())
             })
+            && self
+                .busy_went_away
+                .iter()
+                .all(|(ep, knows)| !*knows && !state.resolve_tables_endpoint_is_known(ep))
+    }
+
+    /// End-of-search decision when `busy_targets` becomes empty because the last busy server
+    /// turned `old` or went `away` (after probing its followers): return the two empty sets when
+    /// condition V holds or when no busy server went away and nobody said `"busy"` about a table;
+    /// otherwise return 503.
+    fn finish_when_busy_list_empty(
+        &self,
+        state: &CoordinatorState,
+    ) -> std::result::Result<TableRoutingProbeSets, (u16, String)> {
+        if self.condition_v(state)
+            || (self.busy_went_away.is_empty() && !self.saw_explicit_table_busy)
+        {
+            Ok((HashSet::new(), HashSet::new()))
+        } else {
+            Err(probe_busy_503_error())
+        }
+    }
+
+    /// End-of-budget decision while somebody is still busy: return the two empty sets when
+    /// condition V holds; otherwise return 503.
+    fn finish_on_busy_budget_exhausted(
+        &self,
+        state: &CoordinatorState,
+    ) -> std::result::Result<TableRoutingProbeSets, (u16, String)> {
+        if self.condition_v(state) {
+            Ok((HashSet::new(), HashSet::new()))
+        } else {
+            Err(probe_busy_503_error())
+        }
     }
 
     fn push_busy_unique(&mut self, entry: BusyEntry) {
@@ -6015,6 +6092,7 @@ fn probe_once_with_budget(
     sorted_names: &[String],
     ctx: TableRoutingProbeCtx<'_>,
     st: &mut ProbeSearchState,
+    allow_v_on_budget_end: bool,
 ) -> std::result::Result<SingleProbeOutcome, (u16, String)> {
     if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err((499, "Query was cancelled".into()));
@@ -6023,6 +6101,9 @@ fn probe_once_with_budget(
         && st.saw_any_busy_ever
         && ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT
     {
+        if allow_v_on_budget_end {
+            return Ok(SingleProbeOutcome::BudgetExhausted);
+        }
         return Err(probe_busy_503_error());
     }
     let call_t0 = Instant::now();
@@ -6071,6 +6152,7 @@ fn run_reader_probe_pass(
     sorted_names: &[String],
     ctx: TableRoutingProbeCtx<'_>,
     st: &mut ProbeSearchState,
+    allow_v_on_budget_end: bool,
 ) -> std::result::Result<Option<TableRoutingProbeSets>, (u16, String)> {
     let mut reader_trust_single_shard = initial_trust_single_shard;
     for rep in reader_cands {
@@ -6082,7 +6164,16 @@ fn run_reader_probe_pass(
             endpoint: rep.clone(),
             trust_single_shard: reader_trust_single_shard,
         };
-        match probe_once_with_budget(state, &target, body, probe_hdrs, sorted_names, ctx, st)? {
+        match probe_once_with_budget(
+            state,
+            &target,
+            body,
+            probe_hdrs,
+            sorted_names,
+            ctx,
+            st,
+            allow_v_on_budget_end,
+        )? {
             SingleProbeOutcome::Answer {
                 single_shard,
                 customer_tables,
@@ -6093,17 +6184,19 @@ fn run_reader_probe_pass(
                     all_customer_or_denied,
                     has_not_found,
                     reader_trust_single_shard,
-                    !st.busy_targets.is_empty(),
+                    st.has_unresolved_busy(),
                 ) {
                     return Ok(Some((single_shard, customer_tables)));
                 }
-                st.saw_non_old_other = true;
+                st.saw_any_answer = true;
                 reader_trust_single_shard = false;
             }
             SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+            SingleProbeOutcome::BudgetExhausted => {
+                return st.finish_on_busy_budget_exhausted(state).map(Some);
+            }
             SingleProbeOutcome::Away => {
                 // Connection failed: advance to the next non-failed reader keeping authority.
-                st.saw_non_old_other = true;
             }
             SingleProbeOutcome::Busy { .. } => {
                 // Busy reader is handled like 429: do not transfer `single_shard` authority,
@@ -6118,11 +6211,18 @@ fn run_reader_probe_pass(
                 reader_trust_single_shard = false;
             }
             SingleProbeOutcome::RateLimited => {
-                st.saw_non_old_other = true;
                 reader_trust_single_shard = false;
             }
-            SingleProbeOutcome::Ignored => {
-                st.saw_non_old_other = true;
+            SingleProbeOutcome::Ignored {
+                answered_question,
+                explicit_table_busy,
+            } => {
+                if answered_question {
+                    st.saw_any_answer = true;
+                }
+                if explicit_table_busy {
+                    st.saw_explicit_table_busy = true;
+                }
                 if st.busy_targets.is_empty() {
                     break;
                 }
@@ -6158,14 +6258,24 @@ fn run_reader_probe_pass(
 ///    reader.
 /// 4. `429` asks the next server (falling back to empty sets if nobody else answers so the data
 ///    request decides); `401` and non-legacy `403` return immediately.
-/// 5. End of search: when the last busy server turns out to be `old` and no server explicitly said
-///    `"busy"` for a table, returns the two empty sets (all-shard scatter). When all other servers
-///    are `old` and the remaining busy server(s) have never answered this question, asks once more
-///    and then takes the two empty sets instead of waiting 60 s. When a busy leader goes `away`,
-///    asks the followers of its shard (now trusting `"single_shard"` from them) before returning
-///    503. Returns HTTP 503 with a retry hint at the end of the statement-wide 60 s busy-wait
-///    budget (counting only busy wait, never data read time) only when a server not ruled out as
-///    `old` is still busy (or after the last busy server went `away` with no usable follower).
+/// 5. End of search (Rule C) uses one unified condition `V`:
+///    - at least one server turned out to be `old` (404 or known legacy 403), and
+///    - no server answered the question in this query (`"not_found"` and an answer rejected as too
+///      old are answers; `away` and `429` are not), and
+///    - nobody said `"busy"` about a table in its own words, and
+///    - no server that is busy, or that went `away` while busy, knows the question (in this query
+///      or in the coordinator's persistent memory, which clears only on a 404 / legacy 403).
+///
+///    When somebody is still busy: with `V`, ask each busy server once more (recording that extra
+///    try on `busy`, `429`, or an unreadable reply) and then return the two empty sets — also at
+///    the end of the busy-wait budget; without `V`, keep retrying until the end of the
+///    statement-wide 60 s busy-wait budget (counting only busy wait, never data read time) and
+///    then return HTTP 503 with a retry hint. When a busy leader goes `away`, ask the followers of
+///    its shard (now trusting `"single_shard"` from them; `"not_found"` still proves nothing while
+///    any busy server is unresolved). When the busy list becomes empty because the last busy
+///    server turned `old` or went `away` (after probing its followers), return the two empty sets
+///    when `V` holds or when no busy server went `away` and nobody said `"busy"` about a table;
+///    otherwise return HTTP 503.
 fn probe_shard_table_routing_with_ctx(
     state: &CoordinatorState,
     shards: &[(u32, Vec<String>)],
@@ -6272,6 +6382,7 @@ fn probe_shard_table_routing_with_ctx(
                 &sorted_names,
                 ctx,
                 &mut st,
+                false,
             )? {
                 SingleProbeOutcome::Answer {
                     single_shard,
@@ -6283,23 +6394,31 @@ fn probe_shard_table_routing_with_ctx(
                         all_customer_or_denied,
                         has_not_found,
                         true,
-                        !st.busy_targets.is_empty(),
+                        st.has_unresolved_busy(),
                     ) {
                         return Ok((single_shard, customer_tables));
                     }
-                    st.saw_non_old_other = true;
+                    st.saw_any_answer = true;
                 }
                 SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
                 SingleProbeOutcome::Away => {
                     st.leader_away.insert(plan.shard_id);
-                    st.saw_non_old_other = true;
                 }
                 SingleProbeOutcome::Old => {
                     st.saw_any_old = true;
                 }
-                SingleProbeOutcome::Busy { .. } => {}
-                SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
-                    st.saw_non_old_other = true;
+                SingleProbeOutcome::Busy { .. } | SingleProbeOutcome::RateLimited => {}
+                SingleProbeOutcome::Ignored {
+                    answered_question,
+                    explicit_table_busy,
+                } => {
+                    if answered_question {
+                        st.saw_any_answer = true;
+                    }
+                    if explicit_table_busy {
+                        st.saw_explicit_table_busy = true;
+                    }
                 }
             }
         }
@@ -6355,6 +6474,7 @@ fn probe_shard_table_routing_with_ctx(
                         &sorted_names,
                         ctx,
                         &mut st,
+                        false,
                     )? {
                         SingleProbeOutcome::Answer {
                             single_shard,
@@ -6366,23 +6486,31 @@ fn probe_shard_table_routing_with_ctx(
                                 all_customer_or_denied,
                                 has_not_found,
                                 true,
-                                !st.busy_targets.is_empty(),
+                                st.has_unresolved_busy(),
                             ) {
                                 return Ok((single_shard, customer_tables));
                             }
-                            st.saw_non_old_other = true;
+                            st.saw_any_answer = true;
                         }
                         SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                        SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
                         SingleProbeOutcome::Away => {
                             st.leader_away.insert(plan.shard_id);
-                            st.saw_non_old_other = true;
                         }
                         SingleProbeOutcome::Old => {
                             st.saw_any_old = true;
                         }
-                        SingleProbeOutcome::Busy { .. } => {}
-                        SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
-                            st.saw_non_old_other = true;
+                        SingleProbeOutcome::Busy { .. } | SingleProbeOutcome::RateLimited => {}
+                        SingleProbeOutcome::Ignored {
+                            answered_question,
+                            explicit_table_busy,
+                        } => {
+                            if answered_question {
+                                st.saw_any_answer = true;
+                            }
+                            if explicit_table_busy {
+                                st.saw_explicit_table_busy = true;
+                            }
                         }
                     }
                 }
@@ -6412,6 +6540,7 @@ fn probe_shard_table_routing_with_ctx(
                     &sorted_names,
                     ctx,
                     &mut st,
+                    false,
                 )? {
                     SingleProbeOutcome::Answer {
                         single_shard,
@@ -6423,23 +6552,31 @@ fn probe_shard_table_routing_with_ctx(
                             all_customer_or_denied,
                             has_not_found,
                             true,
-                            !st.busy_targets.is_empty(),
+                            st.has_unresolved_busy(),
                         ) {
                             return Ok((single_shard, customer_tables));
                         }
-                        st.saw_non_old_other = true;
+                        st.saw_any_answer = true;
                     }
                     SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                    SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
                     SingleProbeOutcome::Away => {
                         st.leader_away.insert(plan.shard_id);
-                        st.saw_non_old_other = true;
                     }
                     SingleProbeOutcome::Old => {
                         st.saw_any_old = true;
                     }
-                    SingleProbeOutcome::Busy { .. } => {}
-                    SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
-                        st.saw_non_old_other = true;
+                    SingleProbeOutcome::Busy { .. } | SingleProbeOutcome::RateLimited => {}
+                    SingleProbeOutcome::Ignored {
+                        answered_question,
+                        explicit_table_busy,
+                    } => {
+                        if answered_question {
+                            st.saw_any_answer = true;
+                        }
+                        if explicit_table_busy {
+                            st.saw_explicit_table_busy = true;
+                        }
                     }
                 }
             }
@@ -6483,6 +6620,7 @@ fn probe_shard_table_routing_with_ctx(
                 &sorted_names,
                 ctx,
                 &mut st,
+                false,
             )? {
                 SingleProbeOutcome::Answer {
                     single_shard,
@@ -6494,21 +6632,30 @@ fn probe_shard_table_routing_with_ctx(
                         all_customer_or_denied,
                         has_not_found,
                         trust_ss,
-                        !st.busy_targets.is_empty(),
+                        st.has_unresolved_busy(),
                     ) {
                         return Ok((single_shard, customer_tables));
                     }
-                    st.saw_non_old_other = true;
+                    st.saw_any_answer = true;
                 }
                 SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
                 SingleProbeOutcome::Old => {
                     st.saw_any_old = true;
                 }
-                SingleProbeOutcome::Busy { .. } => {}
-                SingleProbeOutcome::Away
-                | SingleProbeOutcome::RateLimited
-                | SingleProbeOutcome::Ignored => {
-                    st.saw_non_old_other = true;
+                SingleProbeOutcome::Busy { .. }
+                | SingleProbeOutcome::Away
+                | SingleProbeOutcome::RateLimited => {}
+                SingleProbeOutcome::Ignored {
+                    answered_question,
+                    explicit_table_busy,
+                } => {
+                    if answered_question {
+                        st.saw_any_answer = true;
+                    }
+                    if explicit_table_busy {
+                        st.saw_explicit_table_busy = true;
+                    }
                 }
             }
         }
@@ -6533,6 +6680,7 @@ fn probe_shard_table_routing_with_ctx(
             &sorted_names,
             ctx,
             &mut st,
+            false,
         )? {
             return Ok(ans);
         }
@@ -6575,6 +6723,7 @@ fn probe_shard_table_routing_with_ctx(
                 &sorted_names,
                 ctx,
                 &mut st,
+                false,
             )? {
                 SingleProbeOutcome::Answer {
                     single_shard,
@@ -6586,23 +6735,31 @@ fn probe_shard_table_routing_with_ctx(
                         all_customer_or_denied,
                         has_not_found,
                         true,
-                        !st.busy_targets.is_empty(),
+                        st.has_unresolved_busy(),
                     ) {
                         return Ok((single_shard, customer_tables));
                     }
-                    st.saw_non_old_other = true;
+                    st.saw_any_answer = true;
                 }
                 SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
                 SingleProbeOutcome::Away => {
                     st.leader_away.insert(plan.shard_id);
-                    st.saw_non_old_other = true;
                 }
                 SingleProbeOutcome::Old => {
                     st.saw_any_old = true;
                 }
-                SingleProbeOutcome::Busy { .. } => {}
-                SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
-                    st.saw_non_old_other = true;
+                SingleProbeOutcome::Busy { .. } | SingleProbeOutcome::RateLimited => {}
+                SingleProbeOutcome::Ignored {
+                    answered_question,
+                    explicit_table_busy,
+                } => {
+                    if answered_question {
+                        st.saw_any_answer = true;
+                    }
+                    if explicit_table_busy {
+                        st.saw_explicit_table_busy = true;
+                    }
                 }
             }
         }
@@ -6626,6 +6783,7 @@ fn probe_shard_table_routing_with_ctx(
                     &sorted_names,
                     ctx,
                     &mut st,
+                    false,
                 )? {
                     SingleProbeOutcome::Answer {
                         single_shard,
@@ -6637,21 +6795,30 @@ fn probe_shard_table_routing_with_ctx(
                             all_customer_or_denied,
                             has_not_found,
                             trust_ss,
-                            !st.busy_targets.is_empty(),
+                            st.has_unresolved_busy(),
                         ) {
                             return Ok((single_shard, customer_tables));
                         }
-                        st.saw_non_old_other = true;
+                        st.saw_any_answer = true;
                     }
                     SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+                    SingleProbeOutcome::BudgetExhausted => return Err(probe_busy_503_error()),
                     SingleProbeOutcome::Old => {
                         st.saw_any_old = true;
                     }
-                    SingleProbeOutcome::Busy { .. } => {}
-                    SingleProbeOutcome::Away
-                    | SingleProbeOutcome::RateLimited
-                    | SingleProbeOutcome::Ignored => {
-                        st.saw_non_old_other = true;
+                    SingleProbeOutcome::Busy { .. }
+                    | SingleProbeOutcome::Away
+                    | SingleProbeOutcome::RateLimited => {}
+                    SingleProbeOutcome::Ignored {
+                        answered_question,
+                        explicit_table_busy,
+                    } => {
+                        if answered_question {
+                            st.saw_any_answer = true;
+                        }
+                        if explicit_table_busy {
+                            st.saw_explicit_table_busy = true;
+                        }
                     }
                 }
             }
@@ -6672,13 +6839,10 @@ fn probe_shard_table_routing_with_ctx(
             return Err((499, "Query was cancelled".into()));
         }
         if st.busy_targets.is_empty() {
-            if !st.saw_explicit_table_busy && !st.saw_any_busy_went_away {
-                return Ok((HashSet::new(), HashSet::new()));
-            }
-            return Err(probe_busy_503_error());
+            return st.finish_when_busy_list_empty(state);
         }
-        let all_others_old_unknown = st.all_others_old_and_busy_unknown(state);
-        if all_others_old_unknown && st.busy_targets.iter().all(|b| b.extra_try_done) {
+        let cond_v = st.condition_v(state);
+        if cond_v && st.busy_targets.iter().all(|b| b.extra_try_done) {
             return Ok((HashSet::new(), HashSet::new()));
         }
 
@@ -6688,6 +6852,9 @@ fn probe_shard_table_routing_with_ctx(
         let mut earliest: Option<(usize, Instant)> = None;
         for step in 0..len {
             let idx = (next_idx + step) % len;
+            if cond_v && st.busy_targets[idx].extra_try_done {
+                continue;
+            }
             let ep = st.busy_targets[idx].target.endpoint();
             let ready_at = state
                 .resolve_tables_missed_answer_until(ep)
@@ -6703,18 +6870,12 @@ fn probe_shard_table_routing_with_ctx(
             }
         }
         let Some((idx, wake_at)) = chosen.or(earliest) else {
-            if !st.saw_explicit_table_busy && !st.saw_any_busy_went_away {
-                return Ok((HashSet::new(), HashSet::new()));
-            }
-            return Err(probe_busy_503_error());
+            return st.finish_when_busy_list_empty(state);
         };
         let wait_dur = wake_at.saturating_duration_since(now);
         // Never start a question with less than 3 s remaining in the busy-wait budget.
         if ctx.busy_budget.remaining() < wait_dur + RESOLVE_TABLES_PROBE_TIMEOUT {
-            if all_others_old_unknown {
-                return Ok((HashSet::new(), HashSet::new()));
-            }
-            return Err(probe_busy_503_error());
+            return st.finish_on_busy_budget_exhausted(state);
         }
 
         let sleep_start = Instant::now();
@@ -6760,10 +6921,7 @@ fn probe_shard_table_routing_with_ctx(
             return Err((499, "Query was cancelled".into()));
         }
         if ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT {
-            if st.all_others_old_and_busy_unknown(state) {
-                return Ok((HashSet::new(), HashSet::new()));
-            }
-            return Err(probe_busy_503_error());
+            return st.finish_on_busy_budget_exhausted(state);
         }
 
         // Rule B: re-check `state.health` every round so a reader newly marked as failed gives
@@ -6774,20 +6932,27 @@ fn probe_shard_table_routing_with_ctx(
                 .iter()
                 .find(|r| !state.health.is_ejected(r))
                 .cloned();
-            let had_ejected_busy_reader = st.busy_targets.iter().any(|b| {
-                matches!(
-                    &b.target,
-                    ProbeTarget::Reader { endpoint, .. } if state.health.is_ejected(endpoint)
-                )
-            });
+            let ejected_busy_readers: Vec<(String, bool)> = st
+                .busy_targets
+                .iter()
+                .filter_map(|b| match &b.target {
+                    ProbeTarget::Reader { endpoint, .. } if state.health.is_ejected(endpoint) => {
+                        Some((endpoint.clone(), b.knows_question))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let had_ejected_busy_reader = !ejected_busy_readers.is_empty();
             if had_ejected_busy_reader {
+                for (ep, knows) in ejected_busy_readers {
+                    st.record_busy_went_away(&ep, knows);
+                }
                 st.busy_targets.retain(|b| {
                     !matches!(
                         &b.target,
                         ProbeTarget::Reader { endpoint, .. } if state.health.is_ejected(endpoint)
                     )
                 });
-                st.saw_any_busy_went_away = true;
             }
             if cur_first_healthy != prev_first_healthy_reader {
                 prev_first_healthy_reader = cur_first_healthy;
@@ -6801,6 +6966,7 @@ fn probe_shard_table_routing_with_ctx(
                     &sorted_names,
                     ctx,
                     &mut st,
+                    true,
                 )? {
                     return Ok(ans);
                 }
@@ -6857,14 +7023,14 @@ fn probe_shard_table_routing_with_ctx(
                     all_customer_or_denied,
                     has_not_found,
                     effective_trust_ss,
-                    !st.busy_targets.is_empty(),
+                    st.has_unresolved_busy(),
                 ) {
                     return Ok((single_shard, customer_tables));
                 }
-                st.saw_non_old_other = true;
+                st.saw_any_answer = true;
                 ctx.busy_budget.charge(call_t0.elapsed());
                 if st.busy_targets.is_empty() {
-                    if !st.saw_any_busy_went_away {
+                    if st.busy_went_away.is_empty() {
                         return Ok((HashSet::new(), HashSet::new()));
                     }
                     return Err(probe_busy_503_error());
@@ -6881,23 +7047,41 @@ fn probe_shard_table_routing_with_ctx(
                 if explicit_table_busy {
                     st.saw_explicit_table_busy = true;
                     st.busy_targets[idx].knows_question = true;
-                } else if all_others_old_unknown {
+                } else if st.condition_v(state) {
                     st.busy_targets[idx].extra_try_done = true;
                 }
             }
-            SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
+            SingleProbeOutcome::RateLimited => {
                 ctx.busy_budget.charge(call_t0.elapsed());
+                if st.condition_v(state) {
+                    st.busy_targets[idx].extra_try_done = true;
+                }
+            }
+            SingleProbeOutcome::Ignored {
+                answered_question,
+                explicit_table_busy,
+            } => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+                if answered_question {
+                    st.saw_any_answer = true;
+                }
+                if explicit_table_busy {
+                    st.saw_explicit_table_busy = true;
+                    st.busy_targets[idx].knows_question = true;
+                } else if !answered_question && st.condition_v(state) {
+                    st.busy_targets[idx].extra_try_done = true;
+                }
             }
             SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+            SingleProbeOutcome::BudgetExhausted => {
+                return st.finish_on_busy_budget_exhausted(state);
+            }
             SingleProbeOutcome::Old => {
                 ctx.busy_budget.charge(call_t0.elapsed());
                 st.saw_any_old = true;
                 st.busy_targets.remove(idx);
                 if st.busy_targets.is_empty() {
-                    if !st.saw_explicit_table_busy && !st.saw_any_busy_went_away {
-                        return Ok((HashSet::new(), HashSet::new()));
-                    }
-                    return Err(probe_busy_503_error());
+                    return st.finish_when_busy_list_empty(state);
                 }
                 if idx < next_idx {
                     next_idx -= 1;
@@ -6906,8 +7090,8 @@ fn probe_shard_table_routing_with_ctx(
             }
             SingleProbeOutcome::Away => {
                 ctx.busy_budget.charge(call_t0.elapsed());
-                st.busy_targets.remove(idx);
-                st.saw_any_busy_went_away = true;
+                let removed = st.busy_targets.remove(idx);
+                st.record_busy_went_away(removed.target.endpoint(), removed.knows_question);
                 match &target {
                     ProbeTarget::Writer {
                         shard_id,
@@ -6949,7 +7133,7 @@ fn probe_shard_table_routing_with_ctx(
                                     return Err((499, "Query was cancelled".into()));
                                 }
                                 if ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT {
-                                    return Err(probe_busy_503_error());
+                                    return st.finish_on_busy_budget_exhausted(state);
                                 }
                                 let ft = ProbeTarget::Writer {
                                     shard_id: *shard_id,
@@ -6978,14 +7162,17 @@ fn probe_shard_table_routing_with_ctx(
                                             all_customer_or_denied,
                                             has_not_found,
                                             true,
-                                            !st.busy_targets.is_empty(),
+                                            st.has_unresolved_busy(),
                                         ) {
                                             return Ok((single_shard, customer_tables));
                                         }
-                                        st.saw_non_old_other = true;
+                                        st.saw_any_answer = true;
                                         ctx.busy_budget.charge(ft0.elapsed());
                                     }
                                     SingleProbeOutcome::ImmediateErr(c, m) => return Err((c, m)),
+                                    SingleProbeOutcome::BudgetExhausted => {
+                                        return st.finish_on_busy_budget_exhausted(state);
+                                    }
                                     SingleProbeOutcome::Busy {
                                         explicit_table_busy,
                                     } => {
@@ -7006,11 +7193,20 @@ fn probe_shard_table_routing_with_ctx(
                                         ctx.busy_budget.charge(ft0.elapsed());
                                         st.saw_any_old = true;
                                     }
-                                    SingleProbeOutcome::Away
-                                    | SingleProbeOutcome::RateLimited
-                                    | SingleProbeOutcome::Ignored => {
+                                    SingleProbeOutcome::Away | SingleProbeOutcome::RateLimited => {
                                         ctx.busy_budget.charge(ft0.elapsed());
-                                        st.saw_non_old_other = true;
+                                    }
+                                    SingleProbeOutcome::Ignored {
+                                        answered_question,
+                                        explicit_table_busy,
+                                    } => {
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                        if answered_question {
+                                            st.saw_any_answer = true;
+                                        }
+                                        if explicit_table_busy {
+                                            st.saw_explicit_table_busy = true;
+                                        }
                                     }
                                 }
                             }
@@ -7038,6 +7234,7 @@ fn probe_shard_table_routing_with_ctx(
                             &sorted_names,
                             ctx,
                             &mut st,
+                            true,
                         )? {
                             return Ok(ans);
                         }
@@ -7045,7 +7242,7 @@ fn probe_shard_table_routing_with_ctx(
                     _ => {}
                 }
                 if st.busy_targets.is_empty() {
-                    return Err(probe_busy_503_error());
+                    return st.finish_when_busy_list_empty(state);
                 }
                 if idx < next_idx {
                     next_idx -= 1;
@@ -63203,17 +63400,62 @@ Connection: close
         //    Reader 2 returns `single_shard` (not usable while Reader 1 is healthy). When
         //    Reader 1 is marked failed in `state.health` before Round 1, Reader 2 takes first
         //    place and its `single_shard` answer ends the search immediately.
-        let (ep_r1_busy, hits_r1) =
-            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_rh":"busy"}}"#));
+        let r1_ejected = Arc::new(AtomicBool::new(false));
+        let r1_readyz_hits = Arc::new(AtomicUsize::new(0));
+        let (ep_r1_busy, hits_r1) = {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let hits_bg = Arc::clone(&hits);
+            let ej_bg = Arc::clone(&r1_ejected);
+            let rz_bg = Arc::clone(&r1_readyz_hits);
+            let busy_resp = json_200(r#"{"tables":{"lake_rh":"busy"}}"#);
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let h = Arc::clone(&hits_bg);
+                    let ej = Arc::clone(&ej_bg);
+                    let rz = Arc::clone(&rz_bg);
+                    let resp = busy_resp.clone();
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if req.starts_with("GET /readyz ") {
+                            rz.fetch_add(1, Ordering::SeqCst);
+                            if ej.load(Ordering::Acquire) {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"ready\":false}",
+                                );
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"ready\":true}",
+                                );
+                            }
+                            return;
+                        }
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
+                }
+            });
+            (format!("http://{addr}"), hits)
+        };
         let (ep_r2_ss, hits_r2) =
             spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_rh":"single_shard"}}"#));
         let mut r_ring = ConsistentHashRing::new(16);
-        r_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        r_ring.add_shard(0, vec![ep_r2_ss.clone()]);
         let mut r_cfg = CoordinatorConfig::new("127.0.0.1:0")
             .with_read_routing_policy(ReadRoutingPolicy::ReadersOnly)
             .with_reader_pool(vec![ep_r1_busy.clone(), ep_r2_ss.clone()]);
         r_cfg.health_probe_interval_ms = 60_000;
         let r_coord_state = spawn_coordinator_with_config(r_ring, r_cfg).unwrap();
+        // Wait for the coordinator background prober's initial startup pass (runs once immediately
+        // before sleeping 60 s) so it cannot race on slow Windows hosts and clear the ejection.
+        let init_deadline = Instant::now() + Duration::from_secs(5);
+        while r1_readyz_hits.load(Ordering::SeqCst) == 0 && Instant::now() < init_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         let hrw_scope = (0..1000)
             .map(|i| format!("scope_{i}"))
             .find(|sc| {
@@ -63223,8 +63465,17 @@ Connection: close
             .expect("find HRW scope placing ep_r1_busy first");
         let st_bg = Arc::clone(&r_coord_state.state);
         let r1_bg = ep_r1_busy.clone();
+        let hits_r2_bg = Arc::clone(&hits_r2);
+        let ej_flag = Arc::clone(&r1_ejected);
         let eject_t = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(350));
+            // Trigger ejection deterministically after Round 0 has asked both Reader 1 and Reader 2
+            // and entered the 1 s retry wait.
+            let wait_deadline = Instant::now() + Duration::from_secs(10);
+            while hits_r2_bg.load(Ordering::SeqCst) == 0 && Instant::now() < wait_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(150));
+            ej_flag.store(true, Ordering::Release);
             st_bg.health.record_failure(&r1_bg, true);
         });
         let rh_budget = TableRoutingBusyBudget::new(Duration::from_secs(15));
@@ -63285,6 +63536,239 @@ Connection: close
             "must not wait 60 s when all others are old, took {:?}",
             t_c2.elapsed()
         );
+
+        //    (c) Condition V with an away server (two shards, only v1.13.2): L0 always 503,
+        //        F0 idle (404), L1 idle (404), F1 refuses connection -> two empty sets within a
+        //        few seconds (an away server must NOT block V).
+        let (ep_v1_l0, hits_v1_l0) = spawn_mock(move |_, _| resp_503());
+        let (ep_v1_f0, _) = spawn_mock(move |_, _| resp_404());
+        let (ep_v1_l1, _) = spawn_mock(move |_, _| resp_404());
+        let ep_v1_f1_closed = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let t_v1 = Instant::now();
+        let (ss_v1, cust_v1) = probe_shard_table_routing(
+            &coord.state,
+            &[
+                (0, vec![ep_v1_l0, ep_v1_f0]),
+                (1, vec![ep_v1_l1, ep_v1_f1_closed]),
+            ],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("v1.13.2 with overloaded L0 + away F1 must return empty sets under condition V");
+        assert!(ss_v1.is_empty() && cust_v1.is_empty());
+        assert_eq!(hits_v1_l0.load(Ordering::SeqCst), 2);
+        assert!(
+            t_v1.elapsed() < Duration::from_secs(8),
+            "condition V with away F1 must finish within a few seconds, took {:?}",
+            t_v1.elapsed()
+        );
+
+        //    (d) Condition V when a busy unknown server goes away:
+        //        (i) L0 and L1 busy (503), then L0 refuses, then L1 says 404 -> two empty sets.
+        let spawn_503_then_close = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            let r503 = resp_503();
+            thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(r503.as_bytes());
+                }
+            });
+            format!("http://{addr}")
+        };
+        let ep_v2a_l0 = spawn_503_then_close();
+        let (ep_v2a_l1, hits_v2a_l1) =
+            spawn_mock(move |idx, _| if idx == 0 { resp_503() } else { resp_404() });
+        let (ss_v2a, cust_v2a) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_v2a_l0]), (1, vec![ep_v2a_l1])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("L0 busy->away then L1 busy->404 must return two empty sets under condition V");
+        assert!(ss_v2a.is_empty() && cust_v2a.is_empty());
+        assert_eq!(hits_v2a_l1.load(Ordering::SeqCst), 2);
+
+        //        (ii) Same with L1 staying overloaded (503) alongside an idle v1.13.2 server
+        //             (404): L0 busy->away, L1 stays 503 -> two empty sets within a few seconds.
+        let ep_v2b_l0 = spawn_503_then_close();
+        let (ep_v2b_f0, _) = spawn_mock(move |_, _| resp_404());
+        let (ep_v2b_l1, hits_v2b_l1) = spawn_mock(move |_, _| resp_503());
+        let t_v2b = Instant::now();
+        let (ss_v2b, cust_v2b) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_v2b_l0, ep_v2b_f0]), (1, vec![ep_v2b_l1])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("L0 busy->away with L1 staying 503 and old F0 must return empty sets quickly");
+        assert!(ss_v2b.is_empty() && cust_v2b.is_empty());
+        assert_eq!(hits_v2b_l1.load(Ordering::SeqCst), 2);
+        assert!(
+            t_v2b.elapsed() < Duration::from_secs(8),
+            "L0 busy->away + L1 staying 503 under V must finish in a few seconds, took {:?}",
+            t_v2b.elapsed()
+        );
+
+        //    (e) Extra-try termination under condition V when the retry returns 429 or an
+        //        unreadable reply (must set `extra_try_done` instead of retrying forever).
+        let (ep_v3_429, hits_v3_429) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                resp_503()
+            } else {
+                let b = r#"{"error":"rate limited"}"#;
+                format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                )
+            }
+        });
+        let (ep_v3_old, _) = spawn_mock(move |_, _| resp_404());
+        let t_v3_429 = Instant::now();
+        let (ss_v3a, cust_v3a) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_v3_429]), (1, vec![ep_v3_old.clone()])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("extra try returning 429 under V must end with two empty sets");
+        assert!(ss_v3a.is_empty() && cust_v3a.is_empty());
+        assert_eq!(hits_v3_429.load(Ordering::SeqCst), 2);
+        assert!(t_v3_429.elapsed() < Duration::from_secs(6));
+
+        let (ep_v3_bad, hits_v3_bad) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                resp_503()
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json".to_string()
+            }
+        });
+        let t_v3_bad = Instant::now();
+        let (ss_v3b, cust_v3b) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_v3_bad]), (1, vec![ep_v3_old])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("extra try returning unreadable reply under V must end with two empty sets");
+        assert!(ss_v3b.is_empty() && cust_v3b.is_empty());
+        assert_eq!(hits_v3_bad.load(Ordering::SeqCst), 2);
+        assert!(t_v3_bad.elapsed() < Duration::from_secs(6));
+
+        //    (f) Persistent `known` memory (no 600 s expiration): L1 answered once, 11 minutes
+        //        pass, L1 becomes overloaded (503), all others are old (404) -> 503, NOT empty
+        //        sets. Only a 404 clears the memory.
+        let (ep_mem_l1, hits_mem_l1) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                json_200(r#"{"tables":{"lake_mem":"single_shard"}}"#)
+            } else {
+                resp_503()
+            }
+        });
+        let (ep_mem_old, _) = spawn_mock(move |_, _| resp_404());
+        let (ss_mem1, cust_mem1) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_mem_l1.clone()])],
+            &HashSet::from(["lake_mem".to_string()]),
+            &[],
+        )
+        .expect("initial probe on L1 must succeed and record L1 as known");
+        assert!(ss_mem1.contains("lake_mem") && cust_mem1.is_empty());
+        assert!(coord.state.resolve_tables_endpoint_is_known(&ep_mem_l1));
+        // Advance pruning clock by 11 minutes (660 s > former 600 s TTL): L1 must stay known.
+        {
+            let mut map = coord.state.resolve_tables_endpoints.lock().unwrap();
+            let eleven_mins_later = Instant::now() + Duration::from_secs(11 * 60);
+            map.retain(|_, st| st.prune(eleven_mins_later));
+        }
+        assert!(
+            coord.state.resolve_tables_endpoint_is_known(&ep_mem_l1),
+            "known endpoint memory must not expire after 11 minutes"
+        );
+        let mem_budget = TableRoutingBusyBudget::new(Duration::from_secs(6));
+        let mem_res = probe_shard_table_routing_with_ctx(
+            &coord.state,
+            &[(0, vec![ep_mem_l1.clone()]), (1, vec![ep_mem_old])],
+            &HashSet::from(["lake_mem".to_string()]),
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: false,
+                    allow_writer_fallback: true,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &mem_budget,
+            },
+        );
+        assert!(
+            matches!(mem_res, Err((503, _))),
+            "known L1 overloaded after 11 minutes beside old server must return 503, got {mem_res:?}"
+        );
+        assert!(hits_mem_l1.load(Ordering::SeqCst) >= 3);
+        coord.state.mark_resolve_tables_old(&ep_mem_l1);
+        assert!(
+            !coord.state.resolve_tables_endpoint_is_known(&ep_mem_l1),
+            "404 / mark_resolve_tables_old must clear known endpoint memory"
+        );
+
+        //    (g) Only new servers, brand-new coordinator, leader overloaded (503), follower says
+        //        `not_found` -> 503. Then the leader goes away -> still 503 (follower `not_found`
+        //        proves nothing after a busy leader went away).
+        let mut fresh_ring = ConsistentHashRing::new(16);
+        fresh_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        let mut fresh_cfg = CoordinatorConfig::new("127.0.0.1:0");
+        fresh_cfg.health_probe_interval_ms = 60_000;
+        let fresh_coord = spawn_coordinator_with_config(fresh_ring, fresh_cfg).unwrap();
+        let (ep_new_l0, _) = spawn_mock(move |_, _| resp_503());
+        let (ep_new_f0, hits_new_f0) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_nf_new":"not_found"}}"#));
+        let new_budget = TableRoutingBusyBudget::new(Duration::from_secs(6));
+        let res_new_busy = probe_shard_table_routing_with_ctx(
+            &fresh_coord.state,
+            &[(0, vec![ep_new_l0, ep_new_f0.clone()])],
+            &HashSet::from(["lake_nf_new".to_string()]),
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: "all",
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: false,
+                    allow_writer_fallback: true,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &new_budget,
+            },
+        );
+        assert!(
+            matches!(res_new_busy, Err((503, _))),
+            "new overloaded leader + follower not_found must return 503, got {res_new_busy:?}"
+        );
+        assert!(hits_new_f0.load(Ordering::SeqCst) >= 1);
+
+        let ep_new_l0_away = spawn_503_then_close();
+        let hits_before_away = hits_new_f0.load(Ordering::SeqCst);
+        let res_new_away = probe_shard_table_routing(
+            &fresh_coord.state,
+            &[(0, vec![ep_new_l0_away, ep_new_f0])],
+            &HashSet::from(["lake_nf_new".to_string()]),
+            &[],
+        );
+        assert!(
+            matches!(res_new_away, Err((503, _))),
+            "new overloaded leader going away + follower not_found must return 503, got {res_new_away:?}"
+        );
+        assert!(
+            hits_new_f0.load(Ordering::SeqCst) >= hits_before_away + 2,
+            "follower must be asked in round 0 and again after leader goes away"
+        );
+        fresh_coord.stop();
 
         // 5. Rule C.3: Last busy leader goes `away` -> asks its shard's follower with
         //    `single_shard` authority, and returns 503 if no follower can answer.
