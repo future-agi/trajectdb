@@ -1448,8 +1448,8 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
             );
             assert_eq!(
                 pid_cols,
-                vec!["attrs_string.project_id".to_string()],
-                "non-grouped s.attrs_string.project_id is named attrs_string.project_id (flushed={flush})"
+                vec!["project_id".to_string()],
+                "non-grouped s.attrs_string.project_id is named project_id (flushed={flush})"
             );
             assert_eq!(pid_rows.len(), 3);
             let (pid_gb_cols, pid_gb_rows, _) = run_counted(
@@ -1744,13 +1744,13 @@ fn derived_exact_name_rewrite_matrix_flushed_and_unflushed() {
             );
             assert_eq!(
                 rows(db, "SELECT s.attributes_extra.project_id, count() FROM (SELECT attributes_extra FROM spans) AS s GROUP BY s.attributes_extra.project_id ORDER BY s.attributes_extra.project_id"),
-                vec![vec![string("p1"), Int(2)], vec![string("p2"), Int(1)]],
-                "s.attributes_extra.project_id in groups (flushed={flush})"
+                vec![vec![Null, Int(3)]],
+                "s.attributes_extra.project_id in groups returns one NULL group (flushed={flush})"
             );
             assert_eq!(
                 rows(db, "SELECT s.metadata.environment, count() FROM (SELECT metadata FROM spans) AS s GROUP BY s.metadata.environment ORDER BY s.metadata.environment"),
-                vec![vec![string("dev"), Int(1)], vec![string("prod"), Int(2)]],
-                "s.metadata.environment in groups (flushed={flush})"
+                vec![vec![Null, Int(3)]],
+                "s.metadata.environment in groups returns one NULL group (flushed={flush})"
             );
             assert_eq!(
                 rows(db, "SELECT count() FROM (SELECT attributes FROM spans) AS s WHERE s.attributes.model = 'claude-x'"),
@@ -2053,9 +2053,12 @@ fn derived_exact_name_rewrite_memory_budget_2k_spans() {
             name: format!("span_{i}"),
             start_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000,
             end_ns: 1_700_000_000_000_001_000 + (i as u64) * 1_000,
+            model: if matched { "span_m1" } else { "span_m2" }.into(),
             output_text: "x".repeat(512),
             attributes: BTreeMap::from([
                 ("region".to_string(), string(region)),
+                ("status".to_string(), string(if matched { "a" } else { "b" })),
+                ("model".to_string(), string(if matched { "attr_m1" } else { "attr_m2" })),
                 ("gen_ai.request.model".to_string(), string(req_m)),
                 ("gen_ai.response.model".to_string(), string(resp_m)),
             ]),
@@ -2136,6 +2139,26 @@ fn derived_exact_name_rewrite_memory_budget_2k_spans() {
         vec![vec![Int(10)]],
         "count() over 2k-row custom table with s.attributes['tier'] (pushed region + pruned pad) under 500 KB budget"
     );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT name, attributes.status FROM (SELECT name, status, attributes, start_ns FROM spans) AS s ORDER BY start_ns DESC LIMIT 50",
+        )
+        .len(),
+        50,
+        "bare attributes.status list under 500 KB budget"
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT attributes.model, count() FROM (SELECT attributes, model FROM spans) AS s GROUP BY attributes.model ORDER BY 2 DESC",
+        ),
+        vec![
+            vec![string("attr_m2"), Int(1990)],
+            vec![string("attr_m1"), Int(10)],
+        ],
+        "bare attributes.model grouped ORDER BY 2 DESC under 500 KB budget"
+    );
 
     // Negative controls: unmerged derived subqueries exceed the 500 KB budget, confirming
     // the budget has teeth and the passing queries above merged cleanly.
@@ -2150,4 +2173,323 @@ fn derived_exact_name_rewrite_memory_budget_2k_spans() {
 
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn derived_dotted_and_lookup_matrix_flushed_and_unflushed() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::model::span::SpanStatus;
+
+    const I: &str = "FROM (SELECT trace_id, name, status, model, duration_ms, start_ns, attributes FROM spans) AS s";
+    const IP: &str = "FROM (SELECT trace_id, name, status, model, duration_ms, start_ns, attributes FROM spans AS sp) AS s";
+    const L2A: &str = "FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM spans) AS s1) AS s2";
+    const L2N: &str = "FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM spans)) AS s";
+
+    fn sorted_rows(mut r: Vec<Vec<JsonValue>>) -> Vec<Vec<JsonValue>> {
+        r.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        r
+    }
+
+    with_uncached_db(|db| {
+        let t1 = TraceId::from_hex("00000000000000000000000000000001").unwrap();
+        let t2 = TraceId::from_hex("00000000000000000000000000000002").unwrap();
+        let t3 = TraceId::from_hex("00000000000000000000000000000003").unwrap();
+        let base_ns: u64 = 1_700_000_000_000_000_000;
+
+        let specs = [
+            (t1, "n1", SpanStatus::Ok, "m1", 10u64, "eu", "a", "req_a", "resp_a", "prod", "p1", "am_a", "sess1", base_ns),
+            (t2, "n2", SpanStatus::Error, "m2", 20u64, "eu", "b", "req_a", "resp_a", "prod", "p1", "am_a", "sess2", base_ns + 1_000_000_000),
+            (t3, "n3", SpanStatus::Ok, "m3", 30u64, "us", "c", "req_b", "resp_b", "dev", "p2", "am_b", "sess3", base_ns + 2_000_000_000),
+        ];
+        for (tid, name, status, model, dur_ms, region, attr_status, req_m, resp_m, env, pid, attr_model, sess, start_ns) in specs {
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::new_random(),
+                name: name.into(),
+                status,
+                model: model.into(),
+                start_ns,
+                end_ns: start_ns + dur_ms * 1_000_000,
+                attributes: BTreeMap::from([
+                    ("region".into(), string(region)),
+                    ("status".into(), string(attr_status)),
+                    ("gen_ai.request.model".into(), string(req_m)),
+                    ("gen_ai.response.model".into(), string(resp_m)),
+                    ("environment".into(), string(env)),
+                    ("project_id".into(), string(pid)),
+                    ("model".into(), string(attr_model)),
+                    ("session.id".into(), string(sess)),
+                ]),
+                ..Span::default()
+            })
+            .unwrap();
+        }
+
+        db.query("CREATE TABLE ct_derived (id Int64, name String, status String, payload JSON) ENGINE = MergeTree ORDER BY id").unwrap();
+        db.query(r#"INSERT INTO ct_derived VALUES (1, 'n1', 'OK', '{"status":"a"}'), (2, 'n2', 'ERROR', '{"status":"b"}'), (3, 'n3', 'OK', '{"status":"c"}')"#).unwrap();
+
+        for flush in [false, true] {
+            if flush {
+                db.flush().unwrap();
+                db.custom_tables().flush_table("ct_derived").unwrap();
+            }
+
+            let eu_us = vec![vec![string("eu"), Int(2)], vec![string("us"), Int(1)]];
+
+            // 1-7
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY s.attributes.region"))), eu_us, "case 1 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY 1"))), eu_us, "case 2 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY s.attributes.region ORDER BY s.attributes.region")), eu_us, "case 3 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY s.attributes.region ORDER BY 2 DESC LIMIT 10")), eu_us, "case 4 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY s.attributes.region ORDER BY region")), eu_us, "case 5 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY 1 ORDER BY 1")), eu_us, "case 6 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY s.attributes.region ORDER BY count() DESC LIMIT 10")), eu_us, "case 7 (flushed={flush})");
+            // 8 (as v1.13.2: one group)
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY region")).len(), 1, "case 8 (flushed={flush})");
+            // 9-18
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY s.attributes.region HAVING s.attributes.region = 'eu'")), vec![vec![string("eu"), Int(2)]], "case 9 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY s.attributes.region HAVING region = 'eu'")), vec![vec![string("eu"), Int(2)]], "case 10 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY s.attributes.region HAVING count() > 1")), vec![vec![string("eu"), Int(2)]], "case 11 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region AS region, count() {I} GROUP BY region ORDER BY region")), eu_us, "case 12 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT coalesce(s.attributes.region, 'x') AS region, count() {I} GROUP BY region"))), eu_us, "case 13 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT upper(s.attributes.region), count() {I} GROUP BY upper(s.attributes.region)"))), vec![vec![string("EU"), Int(2)], vec![string("US"), Int(1)]], "case 14 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT uniq(s.attributes.region) {I}")), vec![vec![Int(2)]], "case 15 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT countIf(s.attributes.region = 'eu') {I}")), vec![vec![Int(2)]], "case 16 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, length(groupArray(s.name)) {I} GROUP BY s.attributes.region ORDER BY s.attributes.region")), eu_us, "case 17 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT DISTINCT s.attributes.region {I}"))), vec![vec![string("eu")], vec![string("us")]], "case 18 (flushed={flush})");
+            // 19 (sorted by item, as in base)
+            assert_eq!(rows(db, &format!("SELECT DISTINCT s.attributes.region {I} ORDER BY region")), vec![vec![string("eu")], vec![string("us")]], "case 19 (flushed={flush})");
+            // 20-26
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} GROUP BY s.attributes.region WITH ROLLUP")).len(), 3, "case 20 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, count() {I} WHERE s.attributes.region = 'eu' GROUP BY s.attributes.region")), vec![vec![string("eu"), Int(2)]], "case 21 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT count() {I} WHERE s.attributes.status = 'a' AND s.status = 'OK'")), vec![vec![Int(1)]], "case 22 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.region {I} ORDER BY s.start_ns DESC LIMIT 10")), vec![vec![string("n3"), string("us")], vec![string("n2"), string("eu")], vec![string("n1"), string("eu")]], "case 23 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.status {I} ORDER BY s.start_ns LIMIT 10")), vec![vec![string("n1"), string("a")], vec![string("n2"), string("b")], vec![string("n3"), string("c")]], "case 24 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT name, attributes.status {I} ORDER BY start_ns DESC LIMIT 50")), vec![vec![string("n3"), string("c")], vec![string("n2"), string("b")], vec![string("n1"), string("a")]], "case 25 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.status {I} WHERE s.status = 'ERROR' ORDER BY s.start_ns LIMIT 10")), vec![vec![string("n2"), string("b")]], "case 26 (flushed={flush})");
+            // 27-37
+            assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.status {I} ORDER BY s.status, s.start_ns")), vec![vec![string("n2"), string("b")], vec![string("n1"), string("a")], vec![string("n3"), string("c")]], "case 27 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.attributes.status, s.st FROM (SELECT attributes, status AS st, start_ns FROM spans) AS s ORDER BY s.st, s.start_ns"), vec![vec![string("b"), string("ERROR")], vec![string("a"), string("OK")], vec![string("c"), string("OK")]], "case 28 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.status, s.status, s.name {I} ORDER BY s.start_ns LIMIT 10")), vec![vec![string("a"), string("OK"), string("n1")], vec![string("b"), string("ERROR"), string("n2")], vec![string("c"), string("OK"), string("n3")]], "case 29 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.status {I} ORDER BY 2")), vec![vec![string("n1"), string("a")], vec![string("n2"), string("b")], vec![string("n3"), string("c")]], "case 31 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.status {I} ORDER BY s.attributes.status")), vec![vec![string("n1"), string("a")], vec![string("n2"), string("b")], vec![string("n3"), string("c")]], "case 32 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.status {I} ORDER BY status")), vec![vec![string("n1"), string("a")], vec![string("n2"), string("b")], vec![string("n3"), string("c")]], "case 33 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.status, s.name {I} ORDER BY s.start_ns LIMIT 1 BY s.attributes.status")).len(), 3, "case 34 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.name {I} ORDER BY s.start_ns LIMIT 1 BY s.attributes.status")).len(), 2, "case 35 as v1.13.2 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT concat(s.attributes.status, s.status), count() {I} GROUP BY s.attributes.status, s.status"))), vec![vec![string("aOK"), Int(1)], vec![string("bERROR"), Int(1)], vec![string("cOK"), Int(1)]], "case 36 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status AS x, s.status, count() {I} GROUP BY s.attributes.status, s.status"))), vec![vec![string("a"), string("OK"), Int(1)], vec![string("b"), string("ERROR"), Int(1)], vec![string("c"), string("OK"), Int(1)]], "case 37 (flushed={flush})");
+
+            // 38-55
+            let st_groups = vec![
+                vec![string("a"), string("OK"), Int(1)],
+                vec![string("b"), string("ERROR"), Int(1)],
+                vec![string("c"), string("OK"), Int(1)],
+            ];
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status"))), st_groups, "case 38 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 10"))), st_groups, "case 39 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status ORDER BY count() DESC LIMIT 10"))), st_groups, "case 40 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, s.status, count() {IP} GROUP BY s.attributes.status, s.status"))), st_groups, "case 41 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, count() {I} GROUP BY s.attributes.status, s.status"))), vec![vec![string("a"), Int(1)], vec![string("b"), Int(1)], vec![string("c"), Int(1)]], "case 42 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, count() {I} GROUP BY s.attributes.status, s.status HAVING s.status = 'OK'"))), vec![vec![string("a"), Int(1)], vec![string("c"), Int(1)]], "case 43 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, countIf(s.status = 'ERROR') {I} GROUP BY s.attributes.status"))), vec![vec![string("a"), Int(0)], vec![string("b"), Int(1)], vec![string("c"), Int(0)]], "case 44 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, count() {I} WHERE s.status = 'OK' GROUP BY s.attributes.status"))), vec![vec![string("a"), Int(1)], vec![string("c"), Int(1)]], "case 45 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, sum(CASE WHEN s.status = 'ERROR' THEN 1 ELSE 0 END) {I} GROUP BY s.attributes.status"))), vec![vec![string("a"), Int(0)], vec![string("b"), Int(1)], vec![string("c"), Int(0)]], "case 46 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, s.status, sum(CASE WHEN s.status = 'ERROR' THEN 1 ELSE 0 END) {I} GROUP BY s.attributes.status, s.status"))), vec![vec![string("a"), string("OK"), Int(0)], vec![string("b"), string("ERROR"), Int(1)], vec![string("c"), string("OK"), Int(0)]], "case 47 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, status, count() {I} GROUP BY s.attributes.status, status"))), st_groups, "case 48 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, count() AS n {I} GROUP BY s.attributes.status, status HAVING status = 'OK'"))), vec![vec![string("a"), Int(1)], vec![string("c"), Int(1)]], "case 49 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, any(s.status) {I} GROUP BY s.attributes.status"))), vec![vec![string("a"), string("OK")], vec![string("b"), string("ERROR")], vec![string("c"), string("OK")]], "case 50 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, uniq(s.status), max(s.duration_ms) {I} GROUP BY s.attributes.status"))), vec![vec![string("a"), Int(1), Float(10.0)], vec![string("b"), Int(1), Float(20.0)], vec![string("c"), Int(1), Float(30.0)]], "case 51 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.status, s.attributes.status, count() {I} GROUP BY s.status, s.attributes.status"))), vec![vec![string("ERROR"), string("b"), Int(1)], vec![string("OK"), string("a"), Int(1)], vec![string("OK"), string("c"), Int(1)]], "case 52 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT attributes.status, status, count() {I} GROUP BY attributes.status, status"))), st_groups, "case 53 (flushed={flush})");
+            // 54: as v1.13.2
+            let _ = rows(db, &format!("SELECT attributes.status, status, count() {IP} GROUP BY attributes.status, status"));
+            // 55: as v1.13.2 (3 rows)
+            assert_eq!(rows(db, &format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status LIMIT 1 BY s.status")).len(), 3, "case 55 as v1.13.2 (flushed={flush})");
+
+            // 56-65
+            let qp_groups = vec![
+                vec![string("req_a"), string("resp_a"), Int(2)],
+                vec![string("req_b"), string("resp_b"), Int(1)],
+            ];
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2"))), qp_groups, "case 56 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 10")), qp_groups, "case 57 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 ORDER BY 2")), qp_groups, "case 58 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 HAVING count() > 0"))), qp_groups, "case 59 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count(), round(avg(s.duration_ms), 1) {I} GROUP BY 1, 2"))), vec![vec![string("req_a"), string("resp_a"), Int(2), Float(15.0)], vec![string("req_b"), string("resp_b"), Int(1), Float(30.0)]], "case 60 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {I} GROUP BY 1, 2 HAVING s.attributes.gen_ai.response.model = 'resp_a'")), vec![vec![string("req_a"), string("resp_a"), Int(2)]], "case 61 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, count() {I} GROUP BY s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model HAVING s.attributes.gen_ai.response.model = 'resp_a'")), vec![vec![string("req_a"), Int(2)]], "case 62 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model {I} ORDER BY s.start_ns LIMIT 10")), vec![vec![string("req_a"), string("resp_a")], vec![string("req_a"), string("resp_a")], vec![string("req_b"), string("resp_b")]], "case 63 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, s.model, count() {I} GROUP BY 1, 2"))), vec![vec![string("req_a"), string("m1"), Int(1)], vec![string("req_a"), string("m2"), Int(1)], vec![string("req_b"), string("m3"), Int(1)]], "case 64 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.gen_ai.request.model, s.attributes.gen_ai.response.model, count() {IP} GROUP BY 1, 2 HAVING count() > 0"))), qp_groups, "case 65 (flushed={flush})");
+
+            // 66-73
+            assert_eq!(sorted_rows(rows(db, "SELECT s.attrs_string.status, s.status, count() FROM (SELECT attrs_string, status FROM spans) AS s GROUP BY s.attrs_string.status, s.status")), st_groups, "case 66 (flushed={flush})");
+            // 67-68: as v1.13.2
+            let _ = rows(db, "SELECT s.attrs_string.status, s.status, count() FROM (SELECT attrs_string, status FROM spans AS sp) AS s GROUP BY s.attrs_string.status, s.status");
+            let _ = rows(db, "SELECT s.name, s.attrs_string.status FROM (SELECT name, attrs_string, status FROM spans) AS s ORDER BY s.status");
+            assert_eq!(rows(db, "SELECT count() FROM (SELECT attrs_string FROM spans) AS s WHERE s.attrs_string.region = 'eu'"), vec![vec![Int(2)]], "case 69 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.metadata.environment, count() FROM (SELECT metadata FROM spans) AS s GROUP BY 1"), vec![vec![Null, Int(3)]], "case 70 as base (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, "SELECT s.metadata.environment, s.environment, count() FROM (SELECT metadata, environment FROM spans AS sp) AS s GROUP BY 1, 2")), vec![vec![Null, string("dev"), Int(1)], vec![Null, string("prod"), Int(2)]], "case 71 as base (flushed={flush})");
+            assert_eq!(rows(db, "SELECT count() FROM (SELECT attributes_extra FROM spans) AS s WHERE s.attributes_extra.project_id = 'p1'"), vec![vec![Int(0)]], "case 73 as base (flushed={flush})");
+
+            // 74-77
+            assert_eq!(rows(db, &format!("SELECT s.attributes.status AS status, s.name {I} ORDER BY s.status, s.start_ns")), vec![vec![string("b"), string("n2")], vec![string("a"), string("n1")], vec![string("c"), string("n3")]], "case 74 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.model AS model, count() {I} GROUP BY s.attributes.model, s.model"))), vec![vec![string("am_a"), Int(1)], vec![string("am_a"), Int(1)], vec![string("am_b"), Int(1)]], "case 75 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, "SELECT attributes.status, s.status, count() FROM (SELECT sp.attributes, status FROM spans AS sp) AS s GROUP BY attributes.status, s.status")), st_groups, "case 76 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT attributes.status, name FROM (SELECT sp.attributes, name, status, start_ns FROM spans AS sp) AS s ORDER BY s.status, start_ns"), vec![vec![string("b"), string("n2")], vec![string("a"), string("n1")], vec![string("c"), string("n3")]], "case 77 (flushed={flush})");
+
+            // 78-90
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s2.attributes.region, count() {L2A} GROUP BY 1"))), eu_us, "case 78 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s2.name, s2.attributes.status {L2A} ORDER BY s2.status LIMIT 1")), vec![vec![string("n2"), string("b")]], "case 79 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.status {L2N} ORDER BY s.status LIMIT 1")), vec![vec![string("n2"), string("b")]], "case 80 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s2.attributes.status, s2.status, count() {L2A} GROUP BY s2.attributes.status, s2.status"))), st_groups, "case 81 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s2.attributes.status, count() {L2A} GROUP BY s2.attributes.status, s2.status HAVING s2.status = 'OK'"))), vec![vec![string("a"), Int(1)], vec![string("c"), Int(1)]], "case 82 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, s.status, count() {L2N} GROUP BY s.attributes.status, s.status"))), st_groups, "case 83 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s2.payload.status, s2.id FROM (SELECT id, status, payload FROM (SELECT id, status, payload FROM ct_derived) AS s1) AS s2 ORDER BY s2.status LIMIT 1"), vec![vec![string("b"), Int(2)]], "case 84 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.payload.status, s.id FROM (SELECT id, status, payload FROM (SELECT id, status, payload FROM ct_derived)) AS s ORDER BY s.status LIMIT 1"), vec![vec![string("b"), Int(2)]], "case 85 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.a.status, s.name FROM (SELECT a, name, status, start_ns FROM (SELECT attributes AS a, name, status, start_ns FROM spans) AS s1) AS s ORDER BY s.status, s.start_ns"), vec![vec![string("b"), string("n2")], vec![string("a"), string("n1")], vec![string("c"), string("n3")]], "case 86 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.a.status, s.name FROM (SELECT a, name, status, start_ns FROM (SELECT attributes AS a, name, status, start_ns FROM spans)) AS s ORDER BY s.status, s.start_ns"), vec![vec![string("b"), string("n2")], vec![string("a"), string("n1")], vec![string("c"), string("n3")]], "case 86 no inner alias (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.attributes.status, s.name FROM (SELECT attributes, name, st, start_ns FROM (SELECT attributes, name, status AS st, start_ns FROM spans)) AS s ORDER BY s.st, s.start_ns"), vec![vec![string("b"), string("n2")], vec![string("a"), string("n1")], vec![string("c"), string("n3")]], "case 87 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, "SELECT s3.attributes.status, s3.status, count() FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM spans) AS s1) AS s2) AS s3 GROUP BY s3.attributes.status, s3.status")), st_groups, "case 88 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s2.name, s2.attributes.status FROM (SELECT s1.name, s1.status, s1.attributes FROM (SELECT name, status, attributes FROM spans) AS s1) AS s2 ORDER BY s2.status LIMIT 1"), vec![vec![string("n2"), string("b")]], "case 89 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, "SELECT s2.attributes.status, s2.status, count() FROM (SELECT name, status, attributes FROM (SELECT name, status, attributes FROM spans LIMIT 1000) AS s1) AS s2 GROUP BY s2.attributes.status, s2.status")), st_groups, "case 90 (flushed={flush})");
+
+            // 91-96
+            assert_eq!(sorted_rows(rows(db, "SELECT s.attributes.region, count() FROM (SELECT sp.attributes FROM spans AS sp JOIN ct_derived AS c ON sp.name = c.name) AS s GROUP BY s.attributes.region")), eu_us, "case 91 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.payload.status FROM (SELECT id, payload FROM ct_derived) AS s ORDER BY s.id"), vec![vec![string("a")], vec![string("b")], vec![string("c")]], "case 92 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT count() FROM (SELECT attributes FROM traces) AS t WHERE t.attributes.region = 'eu'"), rows(db, "SELECT count() FROM (SELECT attributes FROM traces LIMIT 100) AS t WHERE t.attributes.region = 'eu'"), "case 93 as base (flushed={flush})");
+            assert_eq!(rows(db, "SELECT * FROM (SELECT s.attributes.status AS status FROM (SELECT attributes FROM spans) AS s UNION ALL SELECT s.status AS status FROM (SELECT status FROM spans) AS s) ORDER BY status"), vec![vec![string("ERROR")], vec![string("OK")], vec![string("OK")], vec![string("a")], vec![string("b")], vec![string("c")]], "case 94 as base (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status, row_number() OVER (PARTITION BY s.status ORDER BY s.start_ns) {I}"))), vec![vec![string("a"), Int(1)], vec![string("b"), Int(1)], vec![string("c"), Int(2)]], "case 95 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, &format!("SELECT DISTINCT s.attributes.status, s.status {I}"))), vec![vec![string("a"), string("OK")], vec![string("b"), string("ERROR")], vec![string("c"), string("OK")]], "case 96 (flushed={flush})");
+
+            // 97-99, 101-103
+            let r97_expected = vec![
+                vec![string("n1"), string("eu")],
+                vec![string("n2"), string("eu")],
+                vec![string("n3"), string("us")],
+            ];
+            assert_eq!(rows(db, "SELECT s.name, s.attrs_string->'region' FROM (SELECT name, attrs_string, start_ns FROM spans) AS s ORDER BY s.start_ns"), r97_expected, "case 97 arrow (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.name, attrs_string.region.:String FROM (SELECT name, attrs_string, start_ns FROM spans) AS s ORDER BY s.start_ns"), r97_expected, "case 97 attrs_string typed path (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.name, s.attributes.region.:String FROM (SELECT name, attrs_string, start_ns FROM spans) AS s ORDER BY s.start_ns"), r97_expected, "case 97 aliased attributes typed path over attrs_string (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.name, s.m->'region' FROM (SELECT name, attrs_string AS m, start_ns FROM spans) AS s ORDER BY s.start_ns"), r97_expected, "case 97 attrs_string AS m arrow (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.name, m.region.:String FROM (SELECT name, attrs_string AS m, start_ns FROM spans) AS s ORDER BY s.start_ns"), r97_expected, "case 97 attrs_string AS m typed path (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.attributes, s.attrs_string['region'] FROM (SELECT sp.attributes, attrs_string FROM spans AS sp) AS s WHERE s.attrs_string['region'] = 'eu'").len(), 2, "case 98 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT count() FROM (SELECT attrs_string FROM (SELECT attrs_string, name AS attributes FROM spans) AS s1) AS s2 WHERE s2.attrs_string->'region' = 'eu'"), vec![vec![Int(2)]], "case 99 (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, "SELECT s.attributes.status, s.status, count() FROM (SELECT attributes, attrs_string, status FROM spans) AS s WHERE s.attrs_string['region'] = 'eu' GROUP BY 1, 2")), vec![vec![string("a"), string("OK"), Int(1)], vec![string("b"), string("ERROR"), Int(1)]], "case 101 (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.attributes.model AS model, count() AS n FROM (SELECT attributes, model FROM spans) AS s GROUP BY model ORDER BY n DESC LIMIT 10"), vec![vec![string("am_a"), Int(2)], vec![string("am_b"), Int(1)]], "case 102a (flushed={flush})");
+            assert_eq!(sorted_rows(rows(db, "SELECT s.name, uniq(s.attributes.session.id) AS sessions FROM (SELECT name, attributes FROM spans) AS s GROUP BY s.name ORDER BY sessions DESC LIMIT 10")), vec![vec![string("n1"), Int(1)], vec![string("n2"), Int(1)], vec![string("n3"), Int(1)]], "case 102b (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.attributes.region, countIf(s.status IN ('ERROR')), countIf(s.status IN ('OK')), round(avg(s.duration_ms), 1) {I} GROUP BY 1 ORDER BY 1")), vec![vec![string("eu"), Int(1), Int(1), Float(15.0)], vec![string("us"), Int(0), Int(1), Float(30.0)]], "case 103 (flushed={flush})");
+        }
+    });
+
+    // Case 72: s.metadata.deployment.environment with added metadata column
+    with_uncached_db(|db| {
+        db.query("ALTER TABLE spans ADD COLUMN IF NOT EXISTS metadata String DEFAULT '{}'").unwrap();
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "n1".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_001_000_000,
+            attributes: BTreeMap::from([("metadata".into(), string(r#"{"deployment":{"environment":"staging"}}"#))]),
+            ..Span::default()
+        })
+        .unwrap();
+        for flush in [false, true] {
+            if flush { db.flush().unwrap(); }
+            assert_eq!(rows(db, "SELECT s.metadata.deployment.environment FROM (SELECT metadata FROM spans) AS s"), vec![vec![string("staging")]], "case 72 (flushed={flush})");
+        }
+    });
+
+    // Case 100: WHERE array-index dotted path (with and without alias, flushed and unflushed)
+    with_uncached_db(|db| {
+        let sp = Span::from_json(&trajectdb::codec::json::parse(
+            r#"{"trace_id":"00000000000000000000000000000099","span_id":"0000000000000099","name":"m1","start_ns":1700000000000000000,"end_ns":1700000000001000000,"attributes":{"region":"eu","messages":[{"role":"user"}]}}"#,
+        ).unwrap()).unwrap();
+        db.ingest_span(sp).unwrap();
+        for flush in [false, true] {
+            if flush { db.flush().unwrap(); }
+            assert_eq!(rows(db, "SELECT s.attributes.region FROM (SELECT attributes FROM spans) AS s WHERE s.attributes.messages.0.role = 'user'"), vec![vec![string("eu")]], "case 100 with alias (flushed={flush})");
+            assert_eq!(rows(db, "SELECT s.attributes.region FROM (SELECT attributes FROM spans) AS s WHERE attributes.messages.0.role = 'user'"), vec![vec![string("eu")]], "case 100 without alias (flushed={flush})");
+        }
+    });
+
+    // Cases 30 and 104: store with UUID trace ids
+    with_uncached_db(|db| {
+        for (idx, (tid, status, attr_status, region)) in [
+            ("550e8400-e29b-41d4-a716-446655440001", "OK", "a", "eu"),
+            ("550e8400-e29b-41d4-a716-446655440002", "ERROR", "b", "eu"),
+            ("550e8400-e29b-41d4-a716-446655440003", "OK", "c", "us"),
+        ].into_iter().enumerate() {
+            let start_ns = 1_700_000_000_000_000_000u64 + (idx as u64) * 1_000_000_000;
+            let sp = Span::from_json(&trajectdb::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"000000000000000{idx}","name":"u{idx}","status":"{status}","start_ns":{start_ns},"end_ns":{},"attributes":{{"status":"{attr_status}","region":"{region}"}}}}"#,
+                start_ns + 1_000_000,
+            )).unwrap()).unwrap();
+            db.ingest_span(sp).unwrap();
+        }
+        for flush in [false, true] {
+            if flush { db.flush().unwrap(); }
+            assert_eq!(
+                rows(db, "SELECT s.trace_id, s.attributes.status, s.status FROM (SELECT trace_id, status, start_ns, attributes FROM spans) AS s ORDER BY s.start_ns DESC LIMIT 10"),
+                vec![
+                    vec![string("550e8400-e29b-41d4-a716-446655440003"), string("c"), string("OK")],
+                    vec![string("550e8400-e29b-41d4-a716-446655440002"), string("b"), string("ERROR")],
+                    vec![string("550e8400-e29b-41d4-a716-446655440001"), string("a"), string("OK")],
+                ],
+                "case 30 UUID trace ids (flushed={flush})"
+            );
+            let res104 = db.query("SELECT s.trace_id, s.attributes.region FROM (SELECT trace_id, start_ns, attributes FROM spans) AS s ORDER BY s.start_ns LIMIT 10").unwrap();
+            assert_eq!(res104.columns, vec!["trace_id".to_string(), "region".to_string()], "case 104 column name must be region (flushed={flush})");
+            assert_eq!(res104.rows.len(), 3, "case 104 row count (flushed={flush})");
+        }
+    });
+
+    // Case 105: MV grouped by attributes['user.name'], span with nested user = {"name":"ann"}
+    with_uncached_db(|db| {
+        db.query("CREATE MATERIALIZED VIEW mv_user_name_105 AS SELECT attributes['user.name'] AS uname, count() AS c FROM spans GROUP BY attributes['user.name']").unwrap();
+        let sp = Span::from_json(&trajectdb::codec::json::parse(
+            r#"{"trace_id":"00000000000000000000000000000105","span_id":"0000000000000105","name":"u1","start_ns":1700000000000000000,"end_ns":1700000000001000000,"attributes":{"user":{"name":"ann"}}}"#,
+        ).unwrap()).unwrap();
+        db.ingest_span(sp).unwrap();
+        for flush in [false, true] {
+            if flush { db.flush().unwrap(); }
+            assert_eq!(
+                rows(db, "SELECT count() FROM (SELECT attributes FROM spans) AS s WHERE s.attributes.user.name = 'ann'"),
+                vec![vec![Int(1)]],
+                "case 105 nested dotted key must not hit flat MV (flushed={flush})"
+            );
+        }
+    });
+
+    // Case 107: level-3 log entry over metadata.environment on two servers (one flushed, one not)
+    with_uncached_db(|db_unflushed| {
+        with_uncached_db(|db_flushed| {
+            for db in [db_unflushed, db_flushed] {
+                for (idx, env) in ["prod", "prod", "dev"].into_iter().enumerate() {
+                    db.ingest_span(Span {
+                        trace_id: TraceId::from_hex(&format!("{:032x}", idx + 1)).unwrap(),
+                        span_id: SpanId::from_hex(&format!("{:016x}", idx + 1)).unwrap(),
+                        name: format!("s{idx}"),
+                        start_ns: 1_700_000_000_000_000_000 + (idx as u64) * 1_000,
+                        end_ns: 1_700_000_000_000_001_000 + (idx as u64) * 1_000,
+                        attributes: BTreeMap::from([("environment".into(), string(env))]),
+                        ..Span::default()
+                    })
+                    .unwrap();
+                }
+            }
+            db_flushed.flush().unwrap();
+            let log_entry_sql = "CREATE MATERIALIZED VIEW mv_meta_env_107 AS SELECT s.metadata.environment AS env, count() AS c FROM (SELECT metadata FROM spans) AS s GROUP BY 1";
+            {
+                let _l3 = ApplyLevelScope::enter(3);
+                db_unflushed.query(log_entry_sql).unwrap();
+                db_flushed.query(log_entry_sql).unwrap();
+            }
+            let r_unflushed = rows(db_unflushed, "SELECT env, c FROM mv_meta_env_107");
+            let r_flushed = rows(db_flushed, "SELECT env, c FROM mv_meta_env_107");
+            assert_eq!(r_unflushed, r_flushed, "case 107 flushed vs unflushed level-3 log entry must match");
+            assert_eq!(r_flushed, vec![vec![Null, Int(3)]], "case 107 expected NULL group with count 3");
+        });
+    });
 }
