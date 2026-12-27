@@ -13,7 +13,7 @@ use trajectdb::codec::json;
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::security::{RlsPolicy, RoleDef};
-use trajectdb::storage::wal::WalRecordType;
+use trajectdb::storage::wal::{SyncMode, WalRecordType, WriteAheadLog};
 use trajectdb::{DbConfig, TrajectDb};
 
 struct TempDirGuard(PathBuf);
@@ -1431,4 +1431,198 @@ fn delete_spans_uses_write_order_after_partial_vacuum_reclaim() {
         "span X must still be visible after DELETE WHERE status = ERROR"
     );
     assert_eq!(after[0][0].as_str(), Some("OK"));
+}
+
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create dst dir");
+    for entry in fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path);
+        } else {
+            fs::copy(entry.path(), dst_path).expect("copy file");
+        }
+    }
+}
+
+/// Visible-span DELETE spanning multiple WAL frames must keep all stored copies of each
+/// span in the same WAL delete frame so replaying only the first frame after a crash and
+/// re-applying the DELETE leaves zero orphaned part-two rows. Level-2 replicated apply
+/// keeps its per-row semantics (leaving all 9,000 part-two rows untouched).
+#[test]
+fn delete_spans_lww_9000_two_part_spans_first_wal_frame_crash_replay_keeps_copies_together() {
+    let src_dir = TempDirGuard::new("keep_copies_src");
+    let copy_dir = TempDirGuard::new("keep_copies_crash_copy");
+    let level2_dir = TempDirGuard::new("keep_copies_level2");
+
+    const NUM_SPANS: u64 = 9_000;
+    const DELETE_ROW_BYTES: usize = 24 + 32;
+    const DELETE_FRAME_ROWS: usize = 8_192;
+
+    let part1_tmpl = parse_span(
+        r#"{"trace_id":"11111111111111111111111111111111","span_id":"1111111111111111","name":"chat","start_ns":1700000001000000000}"#,
+    );
+    let part2_tmpl = parse_span(
+        r#"{"trace_id":"11111111111111111111111111111111","span_id":"1111111111111111","output":"4","status":"OK"}"#,
+    );
+    let mut part1_spans = Vec::with_capacity(NUM_SPANS as usize);
+    let mut part2_spans = Vec::with_capacity(NUM_SPANS as usize);
+    for i in 1..=NUM_SPANS {
+        let mut t_bytes = [0u8; 16];
+        t_bytes[..8].copy_from_slice(&i.to_be_bytes());
+        t_bytes[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        let trace_id = TraceId(t_bytes);
+        let span_id = SpanId(i.to_be_bytes());
+        let mut p1 = part1_tmpl.clone();
+        p1.trace_id = trace_id;
+        p1.span_id = span_id;
+        part1_spans.push(p1);
+        let mut p2 = part2_tmpl.clone();
+        p2.trace_id = trace_id;
+        p2.span_id = span_id;
+        part2_spans.push(p2);
+    }
+
+    let before_delete_lsn;
+    {
+        let db = TrajectDb::open(test_cfg(src_dir.path())).unwrap();
+        db.ingest_spans(part1_spans).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(part2_spans).unwrap();
+        db.flush().unwrap();
+        assert_eq!(count_spans(&db, None), NUM_SPANS as i64);
+        before_delete_lsn = db.wal_last_lsn();
+    }
+
+    // Snapshot untouched copies before running DELETE.
+    copy_dir_recursive(src_dir.path(), copy_dir.path());
+    copy_dir_recursive(src_dir.path(), level2_dir.path());
+
+    // Run visible-span DELETE on src_dir and collect its WAL SpanDelete frames.
+    let first_frame;
+    {
+        let db = TrajectDb::open(test_cfg(src_dir.path())).unwrap();
+        let deleted = exec_delete(&db, "DELETE FROM spans WHERE name = 'chat'", None);
+        assert_eq!(deleted, NUM_SPANS as i64);
+        assert_eq!(count_spans(&db, None), 0);
+
+        let frames: Vec<_> = db
+            .wal_entries_since(before_delete_lsn, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.record_type == WalRecordType::SpanDelete)
+            .collect();
+        // 9,000 two-part spans = 18,000 physical rows -> 8,192 + 8,192 + 1,616 = 3 frames.
+        assert_eq!(frames.len(), 3, "expected 3 WAL SpanDelete frames");
+
+        let mut seen_ids = std::collections::HashMap::<[u8; 24], usize>::new();
+        let mut total_rows = 0usize;
+        for (frame_idx, frame) in frames.iter().enumerate() {
+            let len = frame.payload.len();
+            assert!(len > 1, "frame {frame_idx} must not be empty");
+            assert_eq!((len - 1) % DELETE_ROW_BYTES, 0);
+            let n_rows = (len - 1) / DELETE_ROW_BYTES;
+            assert!(n_rows <= DELETE_FRAME_ROWS);
+            total_rows += n_rows;
+            for row in frame.payload[1..].as_chunks::<DELETE_ROW_BYTES>().0 {
+                let mut id = [0u8; 24];
+                id.copy_from_slice(&row[..24]);
+                if let Some(&prev) = seen_ids.get(&id) {
+                    assert_eq!(
+                        prev, frame_idx,
+                        "copies of a span must stay in the same WAL frame (saw {prev} and {frame_idx})"
+                    );
+                } else {
+                    seen_ids.insert(id, frame_idx);
+                }
+            }
+        }
+        assert_eq!(total_rows, (NUM_SPANS * 2) as usize);
+        assert_eq!(seen_ids.len(), NUM_SPANS as usize);
+        first_frame = frames[0].clone();
+    }
+
+    // Deliver ONLY the first WAL SpanDelete frame to the untouched copy, simulating a crash
+    // between frame 0 and frame 1.
+    {
+        let (mut wal, _, _) = WriteAheadLog::open(
+            copy_dir.path().join("wal"),
+            64 * 1024 * 1024,
+            SyncMode::Always,
+        )
+        .unwrap();
+        wal.fast_forward_lsn(before_delete_lsn);
+        let lsn = wal
+            .append(WalRecordType::SpanDelete, &first_frame.payload)
+            .unwrap();
+        assert_eq!(lsn, first_frame.lsn);
+    }
+
+    // Reopen the untouched copy: startup replay applies only frame 0 (4,096 complete spans),
+    // leaving 4,904 complete spans and zero orphaned part-two rows.
+    {
+        let db = TrajectDb::open(test_cfg(copy_dir.path())).unwrap();
+        let remaining = (NUM_SPANS - 4_096) as i64;
+        let orphaned = db
+            .query("SELECT span_id FROM spans WHERE name != 'chat'")
+            .unwrap()
+            .rows
+            .len();
+        assert_eq!(
+            orphaned, 0,
+            "replaying frame 0 must not orphan any part-two rows"
+        );
+        assert_eq!(count_spans(&db, None), remaining);
+        // Verify segment-level symmetry too: frame 0 removed 4,096 part-one rows AND
+        // 4,096 part-two rows (0 skew between the two flushed segments).
+        {
+            let store = trajectdb::storage::columnar_seg::ColumnarStore::open(
+                copy_dir.path().join("segments"),
+            )
+            .unwrap();
+            assert_eq!(store.segments.len(), 2);
+            for seg in &store.segments {
+                assert_eq!(
+                    seg.live_row_count(),
+                    remaining as u64,
+                    "both part-1 and part-2 segments must keep exactly {remaining} live rows after frame 0"
+                );
+            }
+        }
+
+        // Re-applying the DELETE must remove all remaining spans with zero part-two survivors.
+        let deleted_retry = exec_delete(&db, "DELETE FROM spans WHERE name = 'chat'", None);
+        assert_eq!(deleted_retry, remaining);
+        assert_eq!(count_spans(&db, None), 0);
+    }
+
+    // Reopen once more and also verify zero live physical rows remain in segments.
+    {
+        let db = TrajectDb::open(test_cfg(copy_dir.path())).unwrap();
+        assert_eq!(count_spans(&db, None), 0);
+        let store =
+            trajectdb::storage::columnar_seg::ColumnarStore::open(copy_dir.path().join("segments"))
+                .unwrap();
+        let live_physical: u64 = store.segments.iter().map(|s| s.live_row_count()).sum();
+        assert_eq!(live_physical, 0, "no physical part-two rows may survive");
+    }
+
+    // Level 2 keeps per-row evaluation: DELETE WHERE name = 'chat' removes only the 9,000
+    // part-one rows and leaves all 9,000 part-two rows untouched.
+    {
+        let db = TrajectDb::open(test_cfg(level2_dir.path())).unwrap();
+        let deleted_l2 = {
+            let _l2 = ApplyLevelScope::enter(2);
+            exec_delete(&db, "DELETE FROM spans WHERE name = 'chat'", None)
+        };
+        assert_eq!(deleted_l2, NUM_SPANS as i64);
+        assert_eq!(count_spans(&db, None), NUM_SPANS as i64);
+        assert_eq!(
+            count_spans(&db, Some("output_text = '4' AND status = 'OK'")),
+            NUM_SPANS as i64
+        );
+    }
 }

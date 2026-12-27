@@ -25829,7 +25829,12 @@ impl TrajectDb {
                         }
                         Ok((kept, cold_removed))
                     },
-                    |plan| plan.persist(wal, config),
+                    |plan| {
+                        if visible_selection.is_some() {
+                            plan.keep_copies_together();
+                        }
+                        plan.persist(wal, config)
+                    },
                     &mut remote_committed,
                 )
             };
