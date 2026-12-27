@@ -71479,6 +71479,21 @@ fn soft_delete_user_segments_inner<F: Fn(u64) -> bool>(
             |zm| cold_ids.contains(&zm.segment_id),
             |s| target.matches(s),
         )?;
+        let mut removed_tier = false;
+        for sid in &cold_ids {
+            if !db
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == *sid)
+                && db.tier_manager.records.remove(sid).is_some()
+            {
+                removed_tier = true;
+            }
+        }
+        if removed_tier {
+            let _ = db.tier_manager.save();
+        }
         segs_rewritten += cr;
         rows_removed += cd;
     }
@@ -71542,6 +71557,21 @@ fn soft_delete_traces_segments_inner<F: Fn(u64) -> bool>(
             |zm| cold_ids.contains(&zm.segment_id),
             |s| target_set.contains(&s.trace_id),
         )?;
+        let mut removed_tier = false;
+        for sid in &cold_ids {
+            if !db
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == *sid)
+                && db.tier_manager.records.remove(sid).is_some()
+            {
+                removed_tier = true;
+            }
+        }
+        if removed_tier {
+            let _ = db.tier_manager.save();
+        }
         segs_rewritten += cr;
         rows_removed += cd;
     }

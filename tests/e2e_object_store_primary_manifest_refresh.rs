@@ -3849,6 +3849,18 @@ fn duplicate_segment_id_delete_user_table_matches_by_path() {
                 answer, want_answer,
                 "{label}: unexpected deleted count for u_spans={u_spans:?}"
             );
+            if u_spans == [4, 5, 6] {
+                let tier_ids: Vec<u64> = writer
+                    .tier_records()
+                    .expect("tier records")
+                    .into_iter()
+                    .map(|r| r.segment_id)
+                    .collect();
+                assert!(
+                    !tier_ids.contains(&3),
+                    "{label}: tier record for retired segment_id 3 must be removed after bucket rewrite (got {tier_ids:?})"
+                );
+            }
 
             verify_surviving_spans_everywhere(
                 writer,
