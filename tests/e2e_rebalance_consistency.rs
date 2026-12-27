@@ -5621,10 +5621,8 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
     );
 
     // Pause shard 1's first span export so rows have not copied yet during attempt #1,
-    // fail the first two POST /api/v1/query requests to shard 1 with HTTP 503 (one for DELETE USER,
-    // one for ALTER TABLE tracer_observation_span_v2 DELETE WHERE), and pause shard 1's
-    // export_scores so the rebalance stays in Backfilling right after shard 1's spans land
-    // on shard 3.
+    // and pause shard 1's export_scores so the rebalance stays in Backfilling right after
+    // shard 1's spans land on shard 3.
     proxy1.add_rule(
         "hold_s1_export",
         "GET",
@@ -5632,14 +5630,6 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
         Some("offset=0"),
         &[],
         Some(&[1]),
-    );
-    proxy1.add_synthetic_status_rule(
-        "fail_s1_query_twice",
-        "POST",
-        "/api/v1/query",
-        &[1, 2],
-        503,
-        r#"{"error":"shard 1 temporarily unavailable"}"#,
     );
     proxy1.add_rule(
         "hold_s1_scores",
@@ -5653,6 +5643,17 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
     let rebal = cluster.start_rebalance(None);
     cluster.wait_coord_b_status("\"dual_write_active\":true");
     let _ = proxy1.wait_for_held("hold_s1_export", Duration::from_secs(30));
+
+    // Arm the two synthetic HTTP 503 responses after the rebalance pre-check and backfill
+    // stateless_s3 query have completed so they target DELETE USER and ALTER TABLE DELETE WHERE.
+    proxy1.add_synthetic_status_rule(
+        "fail_s1_query_twice",
+        "POST",
+        "/api/v1/query",
+        &[1, 2],
+        503,
+        r#"{"error":"shard 1 temporarily unavailable"}"#,
+    );
 
     // Attempt #1a (DELETE USER) & #1b (ALTER TABLE tracer_observation_span_v2 DELETE WHERE) with
     // Idempotency-Key: shard 1 returns 503 -> coord B must NOT send to shard 3 and must report

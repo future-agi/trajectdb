@@ -52578,6 +52578,189 @@ fn propose_register_shard_until_resolved(
     }
 }
 
+const STATELESS_S3_SETTING_QUERY: &[u8] =
+    br#"{"query":"SELECT value FROM system.settings WHERE name = 'stateless_s3'"}"#;
+
+fn parse_stateless_s3_setting(body: &[u8]) -> std::result::Result<bool, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("invalid UTF-8: {e}"))?;
+    let val = json::parse(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let rows = val
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "response missing 'rows' array".to_string())?;
+    if rows.len() != 1 {
+        return Err(format!("expected 1 row, got {}", rows.len()));
+    }
+    let cell = rows[0]
+        .get("value")
+        .or_else(|| rows[0].as_array().and_then(|arr| arr.first()))
+        .ok_or_else(|| "row missing 'value'".to_string())?;
+    match cell {
+        JsonValue::String(s) if s == "true" => Ok(true),
+        JsonValue::String(s) if s == "false" => Ok(false),
+        other => Err(format!("unexpected stateless_s3 value: {other:?}")),
+    }
+}
+
+fn stateless_source_rebalance_error(src_sid: u32) -> String {
+    format!(
+        "live rebalance is refused: source shard {src_sid} runs --stateless-s3; its spans are in the object store and cannot be exported for a rebalance"
+    )
+}
+
+const STATELESS_S3_CHECK_MAX_ATTEMPTS: usize = 4;
+const STATELESS_S3_DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(200);
+const STATELESS_S3_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+const STATELESS_S3_REGISTER_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Compute the wait duration before retrying a `stateless_s3` check after HTTP 429 or 503.
+///
+/// Prefers the `Retry-After` response header (delta-seconds), falls back to JSON `retry_after_ms`,
+/// and otherwise uses bounded exponential backoff, capped at `max_delay`.
+fn stateless_check_retry_delay(
+    resp_hdrs: &HashMap<String, String>,
+    body: &[u8],
+    attempt: usize,
+    max_delay: Duration,
+) -> Duration {
+    if let Some((_, raw)) = resp_hdrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs).min(max_delay);
+    }
+    if let Ok(text) = std::str::from_utf8(body)
+        && let Ok(val) = json::parse(text)
+        && let Some(ms) = val.get("retry_after_ms").and_then(|v| v.as_u64())
+    {
+        return Duration::from_millis(ms).min(max_delay);
+    }
+    let factor = 1u32.checked_shl((attempt as u32).min(4)).unwrap_or(16);
+    STATELESS_S3_DEFAULT_RETRY_DELAY
+        .saturating_mul(factor)
+        .min(max_delay)
+}
+
+fn sleep_unless_draining(state: &CoordinatorState, delay: Duration) -> bool {
+    if delay.is_zero() {
+        return !state.draining.load(Ordering::Acquire);
+    }
+    let wake_at = Instant::now() + delay;
+    while !state.draining.load(Ordering::Acquire) {
+        let Some(rem) = wake_at.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if rem.is_zero() {
+            return true;
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(50)));
+    }
+    false
+}
+
+/// Check whether any source shard runs in `--stateless-s3` mode by querying `system.settings`
+/// through [`send_with_safe_failover_budgeted_with_headers_timeout_opts`] so endpoint ordering
+/// and failover match the rebalance export path.
+///
+/// Retries HTTP 429 and 503 responses a few times respecting `Retry-After` so a momentarily busy
+/// shard does not abort a rebalance. Returns `Ok(None)` when `multi_raft_router` is attached
+/// (Multi-Raft replicas cannot run in stateless mode) or every source answers `"false"`,
+/// `Ok(Some(shard_id))` on the first source that answers `"true"`, passes through HTTP 401/403
+/// from a shard, and fails closed with HTTP 502 on any other status, transport error, or
+/// missing/unexpected response.
+fn find_stateless_source(
+    state: &CoordinatorState,
+    sources: &[(u32, Vec<String>)],
+    hdrs: &[(String, String)],
+) -> std::result::Result<Option<u32>, (u16, String)> {
+    find_stateless_source_with_options(
+        state,
+        sources,
+        hdrs,
+        SHARD_RPC_TIMEOUT,
+        true,
+        STATELESS_S3_CHECK_MAX_ATTEMPTS,
+        STATELESS_S3_MAX_RETRY_DELAY,
+    )
+}
+
+fn find_stateless_source_with_options(
+    state: &CoordinatorState,
+    sources: &[(u32, Vec<String>)],
+    hdrs: &[(String, String)],
+    timeout: Duration,
+    record_timeout_failure: bool,
+    max_attempts: usize,
+    max_retry_delay: Duration,
+) -> std::result::Result<Option<u32>, (u16, String)> {
+    if state.multi_raft_router.is_some() {
+        return Ok(None);
+    }
+    let attempts = max_attempts.max(1);
+    for (src_sid, src_eps) in sources {
+        for attempt in 0..attempts {
+            let (code, resp_hdrs, body) = send_with_safe_failover_budgeted_with_headers_timeout_opts(
+                state,
+                src_eps,
+                "POST",
+                "/api/v1/query",
+                STATELESS_S3_SETTING_QUERY,
+                hdrs,
+                true,
+                state.max_fanin_bytes,
+                None,
+                timeout,
+                record_timeout_failure,
+            )
+            .map_err(|e| {
+                (
+                    502,
+                    format!("failed to check stateless_s3 setting on source shard {src_sid}: {e}"),
+                )
+            })?;
+            if matches!(code, 401 | 403) {
+                return Err((
+                    code,
+                    format!(
+                        "source shard {src_sid} refused stateless_s3 check (HTTP {code}): {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                ));
+            }
+            if matches!(code, 429 | 503) && attempt + 1 < attempts {
+                let delay = stateless_check_retry_delay(&resp_hdrs, &body, attempt, max_retry_delay);
+                if sleep_unless_draining(state, delay) {
+                    continue;
+                }
+            }
+            if !(200..300).contains(&code) {
+                return Err((
+                    502,
+                    format!(
+                        "source shard {src_sid} stateless_s3 check returned HTTP {code}: {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                ));
+            }
+            match parse_stateless_s3_setting(&body) {
+                Ok(true) => return Ok(Some(*src_sid)),
+                Ok(false) => break,
+                Err(reason) => {
+                    return Err((
+                        502,
+                        format!(
+                            "source shard {src_sid} stateless_s3 check returned unexpected answer ({reason}): {}",
+                            String::from_utf8_lossy(&body)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Background half of the `RegisterShard` roll-forward, run by the roll-forward worker: while
 /// the active pre-cutover migration records an unknown `RegisterShard` outcome, propose the
 /// same idempotent command again, at most once per `next_at` interval, and stop (clearing the
@@ -52609,6 +52792,63 @@ fn retry_unknown_register_shard(state: &CoordinatorState, next_at: &mut Instant)
     // while `rebalance.pruning` is active.
     if fetch_raft_catalog_shard_ids(state).is_some_and(|sids| sids.contains(&shard_id)) {
         set_register_outcome_unknown(state, shard_id, false);
+        return;
+    }
+    // Only a clear confirmation that a source shard runs `--stateless-s3` stops the retry;
+    // an auth or transport error (such as 401 when no default admin key is configured) must
+    // not block local clusters from finishing an in-flight registration.
+    let ring_sources: Vec<(u32, Vec<String>)> = state
+        .ring
+        .read()
+        .ok()
+        .map(|r| {
+            r.all_shards()
+                .into_iter()
+                .filter(|s| s.shard_id != shard_id)
+                .map(|s| (s.shard_id, s.endpoints.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let hdrs = state
+        .roll_forward_hdrs
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    // Use a short request timeout so a silent source shard does not hold the roll-forward worker
+    // for `SHARD_RPC_TIMEOUT` (60s).
+    if let Ok(Some(src_sid)) = find_stateless_source_with_options(
+        state,
+        &ring_sources,
+        &hdrs,
+        STATELESS_S3_REGISTER_RETRY_TIMEOUT,
+        false,
+        2,
+        Duration::from_secs(1),
+    ) {
+        let reason = format!(
+            "RegisterShard({shard_id}) retry refused: {}",
+            stateless_source_rebalance_error(src_sid)
+        );
+        let mut recorded = false;
+        if let Ok(mut guard) = state.active_migration.write()
+            && let Some(ref mut m) = *guard
+            && m.new_shard_id == shard_id
+            && m.register_outcome_unknown
+            && m.last_error.as_deref() != Some(reason.as_str())
+        {
+            m.last_error = Some(reason.clone());
+            if let Err(e) = state.persist_migration_snapshot(Some(m)) {
+                eprintln!(
+                    "[trajectdb-coord] warning: failed persisting stateless refusal reason for shard {shard_id}: {e}"
+                );
+            }
+            recorded = true;
+        }
+        if recorded {
+            eprintln!(
+                "[trajectdb-coord] warning: refusing RegisterShard({shard_id}) retry because source shard {src_sid} runs --stateless-s3"
+            );
+        }
         return;
     }
     let cmd = ClusterCatalogCommand::RegisterShard {
@@ -53182,13 +53422,30 @@ fn handle_cluster_rebalance(
         );
     }
 
+    // Check every existing ring shard before pre-flight or mutating migration state: shards
+    // running `--stateless-s3` store spans in object storage and cannot export them for rebalance.
+    let ring_sources: Vec<(u32, Vec<String>)> = {
+        let Ok(ring) = state.ring.read() else {
+            return HttpResponse::error_json(500, "coordinator ring lock poisoned");
+        };
+        ring.all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect()
+    };
+    match find_stateless_source(state, &ring_sources, &internal_hdrs) {
+        Ok(None) => {}
+        Ok(Some(src_sid)) => {
+            return HttpResponse::error_json(400, &stateless_source_rebalance_error(src_sid));
+        }
+        Err((code, msg)) => {
+            return HttpResponse::error_json(code, &msg);
+        }
+    }
+
     // P1-7: Verify caller holds admin privileges against an existing trusted source shard BEFORE
     // dialing any candidate target endpoint or mutating migration state!
-    let preflight_source: Option<(u32, Vec<String>)> = state
-        .ring
-        .read()
-        .ok()
-        .and_then(|r| r.all_shards().first().map(|s| (s.shard_id, s.endpoints.clone())));
+    let preflight_source: Option<(u32, Vec<String>)> = ring_sources.first().cloned();
     if let Some((src_sid, src_eps)) = preflight_source {
         match send_with_safe_failover(
             state,
@@ -54867,6 +55124,9 @@ fn backfill_pass_for_migration(
     rebalance_epoch: u64,
     migrated_by_source: &mut HashMap<u32, HashSet<String>>,
 ) -> std::result::Result<u64, (u16, String)> {
+    if let Some(src_sid) = find_stateless_source(state, source_shards, internal_hdrs)? {
+        return Err((400, stateless_source_rebalance_error(src_sid)));
+    }
     const PAGE_LIMIT: usize = 2_000;
     let mut imported_count = 0u64;
     let dst_probe_hdrs = derive_shard_headers(internal_hdrs, new_shard_id);
@@ -61688,6 +61948,8 @@ mod tests {
                     }
                     let (code, body) = if req_line.contains("/route_fence") {
                         (200u16, r#"{"min_route_epoch":7,"drained":true}"#)
+                    } else if req_line.contains("/api/v1/query") {
+                        (200u16, r#"{"rows":[{"value":"false"}]}"#)
                     } else if req_line.contains("/export_scores") {
                         (200u16, r#"{"scores":[]}"#)
                     } else if req_line.contains("/export") {
@@ -68909,6 +69171,60 @@ mod route_fence_cutover_tests {
         (url, seen)
     }
 
+    fn spawn_route_stub_with_headers(
+        respond: impl Fn(&str) -> (u16, String, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = Arc::clone(&seen);
+        let _ = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let line = head.lines().next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(format!("{head}{body}"));
+                }
+                let (status, extra_hdrs, reply) = respond(&line);
+                let resp = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
     /// Shard stand-in for a roll-forward: every request succeeds with an empty export page, a
     /// confirmed fence at `fence_epoch` and a prune of 0 traces, except that the route fence
     /// answers `fence_reply` when one is given.
@@ -68920,6 +69236,9 @@ mod route_fence_cutover_tests {
         spawn_route_stub(move |line| match fence_reply {
             Some((status, body)) if line.starts_with(&format!("POST {ROUTE_FENCE_PATH}")) => {
                 (status, body.to_string())
+            }
+            _ if line.starts_with("POST /api/v1/query") => {
+                (200, r#"{"rows":[{"value":"false"}]}"#.to_string())
             }
             _ => (200, ok.clone()),
         })
@@ -69086,6 +69405,486 @@ mod route_fence_cutover_tests {
             .expect("the source was pruned");
         assert!(fence < prune);
         assert!(position_of(&target_seen, &fence_line).is_some());
+        drop(coord);
+    }
+
+    /// A post-cutover roll-forward refuses to export or prune any source shard that answers
+    /// `stateless_s3 = "true"`, keeping the migration in `Pruning` and never issuing a prune.
+    #[test]
+    fn roll_forward_refuses_a_stateless_source() {
+        let (target, _target_seen) = spawn_rollforward_shard(7, None);
+        // Find a trace ID that routes to target shard 3 in the target ring.
+        let mut ring_for_key = parse_shard_spec("0=http://127.0.0.1:9").unwrap();
+        ring_for_key.add_shard(3, vec![target.clone()]);
+        let moved_tid = (1u64..10_000)
+            .map(|n| {
+                let mut b = [0u8; 16];
+                b[8..16].copy_from_slice(&n.to_be_bytes());
+                crate::TraceId(b).to_hex()
+            })
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring_for_key.route(&key).map(|s| s.shard_id) == Some(3)
+            })
+            .expect("must find a trace ID routed to shard 3");
+        let score_body = format!(
+            r#"{{"count":1,"scores":[{{"score_id":"s1","trace_id":"{moved_tid}","name":"quality","value_num":0.9,"source":"HUMAN"}}]}}"#
+        );
+        let fence_prefix = format!("POST {ROUTE_FENCE_PATH}");
+        let (src, src_seen) = spawn_route_stub(move |line| {
+            if line.starts_with(&fence_prefix) {
+                (200, r#"{"drained":true,"min_route_epoch":7}"#.to_string())
+            } else if line.starts_with("POST /api/v1/query") {
+                (200, r#"{"rows":[{"value":"true"}]}"#.to_string())
+            } else if line.starts_with("GET /api/v1/internal/shard/export_scores") {
+                (200, score_body.clone())
+            } else if line.starts_with("GET /api/v1/internal/shard/export") {
+                (200, r#"{"spans":[]}"#.to_string())
+            } else if line.starts_with("POST /api/v1/internal/shard/prune_traces") {
+                (200, r#"{"pruned_traces":1}"#.to_string())
+            } else {
+                (200, r#"{"ok":true}"#.to_string())
+            }
+        });
+
+        let coord = raft_coordinator(&src, &target);
+        let st: &CoordinatorState = coord.state();
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+        *st.active_migration.write().unwrap() = Some(pruning_migration(&src, &target, 7));
+
+        let res = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(1));
+        assert!(
+            matches!(&res, Err((400, msg)) if msg.contains("--stateless-s3") && msg.contains("shard 0")),
+            "expected HTTP 400 naming stateless source shard 0, got {res:?}"
+        );
+        assert_eq!(phase_of(st), Some(RebalancePhase::Pruning));
+        let last_err = st
+            .active_migration
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.last_error.clone());
+        assert!(
+            last_err
+                .as_deref()
+                .is_some_and(|e| e.contains("--stateless-s3")),
+            "expected last_error to record stateless refusal: {last_err:?}"
+        );
+        let seen = src_seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|r| r.starts_with("POST /api/v1/query")),
+            "source shard must be queried for stateless_s3: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/internal/shard/prune_traces")),
+            "prune_traces must never be sent to a stateless source: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|r| r.starts_with("GET /api/v1/internal/shard/export")),
+            "export must not be sent after stateless_s3 refusal: {seen:?}"
+        );
+        drop(coord);
+    }
+
+    /// Background `RegisterShard` retries check ring sources with `roll_forward_hdrs`: a clear
+    /// `"true"` answer stops the proposal, while an error (such as HTTP 401 when no default admin
+    /// key is configured) does not block local clusters from proposing `RegisterShard`.
+    #[test]
+    fn stateless_source_stops_the_register_retry() {
+        let run_case = |src_reply: (u16, &'static str), hdrs: Vec<(String, String)>| {
+            let (src, src_seen) = spawn_route_stub(move |line| {
+                if line.starts_with("POST /api/v1/query") {
+                    (src_reply.0, src_reply.1.to_string())
+                } else {
+                    (200, r#"{"ok":true}"#.to_string())
+                }
+            });
+            let topology = format!(r#"{{"epoch":1,"shards":{{"0":["{src}"]}},"metadata":{{}}}}"#);
+            let (raft, raft_seen) = spawn_route_stub(move |line| {
+                if line.starts_with("POST /propose") {
+                    (200, r#"{"epoch":2}"#.to_string())
+                } else {
+                    (200, topology.clone())
+                }
+            });
+            let ring = parse_shard_spec(&format!("0={src}")).unwrap();
+            let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+            cfg.raft_http_endpoints = vec![raft];
+            cfg.shard_connect_timeout_ms = 500;
+            let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+            let st: &CoordinatorState = coord.state();
+            // Hold rebalance_cutover_started while setting up state so the background thread
+            // does not race with setup, then release and invoke the retry directly.
+            st.rebalance_cutover_started.store(true, Ordering::Release);
+            *st.roll_forward_hdrs.write().unwrap() = hdrs;
+            let mut target_ring = ring.clone();
+            let target_ep = "http://127.0.0.1:19".to_string();
+            target_ring.add_shard(3, vec![target_ep.clone()]);
+            let mut mig = ActiveMigration::new(3, vec![target_ep], target_ring);
+            mig.phase = RebalancePhase::Verifying;
+            mig.dual_write_active = true;
+            mig.register_outcome_unknown = true;
+            *st.active_migration.write().unwrap() = Some(mig);
+            st.rebalance_cutover_started.store(false, Ordering::Release);
+
+            let mut next_at = Instant::now() - Duration::from_secs(1);
+            retry_unknown_register_shard(st, &mut next_at);
+            let err_after_first = st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.last_error.clone());
+            // Run a second retry tick to confirm last_error is preserved once without overwriting.
+            next_at = Instant::now() - Duration::from_secs(1);
+            retry_unknown_register_shard(st, &mut next_at);
+
+            let src_reqs = src_seen.lock().unwrap().clone();
+            let raft_reqs = raft_seen.lock().unwrap().clone();
+            let (flag_after, err_after_second) = st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| (Some(m.register_outcome_unknown), m.last_error.clone()))
+                .unwrap_or((None, None));
+            drop(coord);
+            (src_reqs, raft_reqs, flag_after, err_after_first, err_after_second)
+        };
+
+        // Case 1: Source reports stateless_s3 = "true" -> no RegisterShard proposal is sent,
+        // and the refusal reason is recorded in last_error once.
+        let (src_reqs, raft_reqs, flag_after, err_first, err_second) = run_case(
+            (200, r#"{"rows":[{"value":"true"}]}"#),
+            vec![("authorization".to_string(), "Bearer retry-admin".to_string())],
+        );
+        assert!(
+            src_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/query") && r.contains("Bearer retry-admin")),
+            "retry check must query stateless_s3 with roll_forward_hdrs: {src_reqs:?}"
+        );
+        assert!(
+            !raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "stateless source must stop RegisterShard retry: {raft_reqs:?}"
+        );
+        assert_eq!(
+            flag_after,
+            Some(true),
+            "unknown outcome flag must stay set when retry is withheld"
+        );
+        assert!(
+            err_first
+                .as_deref()
+                .is_some_and(|e| e.contains("--stateless-s3") && e.contains("shard 0")),
+            "expected last_error to explain why RegisterShard retry stopped: {err_first:?}"
+        );
+        assert_eq!(
+            err_first, err_second,
+            "second retry tick must keep the same last_error"
+        );
+
+        // Case 2: Source answers 401 -> error must NOT stop RegisterShard proposal.
+        let (src_reqs, raft_reqs, _flag_after, err_401, _) =
+            run_case((401, r#"{"error":"unauthorized"}"#), Vec::new());
+        assert!(
+            src_reqs.iter().any(|r| r.starts_with("POST /api/v1/query")),
+            "retry check must have queried the source: {src_reqs:?}"
+        );
+        assert!(
+            raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "HTTP 401 from source must not stop RegisterShard retry: {raft_reqs:?}"
+        );
+        assert_eq!(err_401, None);
+
+        // Case 3: A silent source shard (accepts TCP, sends no reply) must hit the short request
+        // timeout (~3s) rather than blocking the roll-forward worker for SHARD_RPC_TIMEOUT (60s).
+        let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent_listener.local_addr().unwrap());
+        let silent_done = Arc::new(AtomicBool::new(false));
+        let silent_done_bg = Arc::clone(&silent_done);
+        let silent_thread = std::thread::spawn(move || {
+            let _ = silent_listener.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !silent_done_bg.load(Ordering::Acquire) {
+                match silent_listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        let topology = format!(r#"{{"epoch":1,"shards":{{"0":["{silent_url}"]}},"metadata":{{}}}}"#);
+        let (raft, raft_seen) = spawn_route_stub(move |line| {
+            if line.starts_with("POST /propose") {
+                (200, r#"{"epoch":2}"#.to_string())
+            } else {
+                (200, topology.clone())
+            }
+        });
+        let ring = parse_shard_spec(&format!("0={silent_url}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![raft];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        st.rebalance_cutover_started.store(true, Ordering::Release);
+        let mut target_ring = ring.clone();
+        let target_ep = "http://127.0.0.1:19".to_string();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+        let mut mig = ActiveMigration::new(3, vec![target_ep], target_ring);
+        mig.phase = RebalancePhase::Verifying;
+        mig.dual_write_active = true;
+        mig.register_outcome_unknown = true;
+        *st.active_migration.write().unwrap() = Some(mig);
+        st.rebalance_cutover_started.store(false, Ordering::Release);
+
+        let started = Instant::now();
+        let mut next_at = Instant::now() - Duration::from_secs(1);
+        retry_unknown_register_shard(st, &mut next_at);
+        let elapsed = started.elapsed();
+        silent_done.store(true, Ordering::Release);
+        let _ = silent_thread.join();
+
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "silent source shard must not block RegisterShard retry for 60s (took {elapsed:?})"
+        );
+        let raft_reqs = raft_seen.lock().unwrap().clone();
+        assert!(
+            raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "timed-out stateless check must not block local RegisterShard retry: {raft_reqs:?}"
+        );
+        drop(coord);
+    }
+
+    /// `find_stateless_source` fails over past HTTP 503 onto a healthy peer answering `"false"`,
+    /// returns HTTP 502 when only 503 or unexpected bodies are returned, passes through 401/403,
+    /// identifies the first stateless source across multiple shards, and skips when Multi-Raft
+    /// replicas are attached.
+    #[test]
+    fn find_stateless_source() {
+        let (ep_503, _) = spawn_route_stub(|_| (503, r#"{"error":"draining"}"#.to_string()));
+        let (ep_false, _) =
+            spawn_route_stub(|_| (200, r#"{"rows":[{"value":"false"}]}"#.to_string()));
+        let (ep_true, _) =
+            spawn_route_stub(|_| (200, r#"{"rows":[{"value":"true"}]}"#.to_string()));
+        let (ep_bad, _) = spawn_route_stub(|_| (200, r#"{"rows":[]}"#.to_string()));
+        let (ep_401, _) = spawn_route_stub(|_| (401, r#"{"error":"unauthorized"}"#.to_string()));
+        let (ep_403, _) = spawn_route_stub(|_| (403, r#"{"error":"forbidden"}"#.to_string()));
+
+        let ring = parse_shard_spec(&format!("0={ep_false}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        // Failover from 503 to "false" yields Ok(None).
+        let res = super::find_stateless_source(
+            st,
+            &[(0, vec![ep_503.clone(), ep_false.clone()])],
+            &[],
+        );
+        assert_eq!(res, Ok(None), "503 followed by false must yield Ok(None)");
+
+        // Only 503 fails closed with 502.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503.clone()])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "only 503 must return 502, got {res:?}"
+        );
+
+        // Missing/empty row must never be treated as not stateless.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_bad])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "empty rows must return 502, got {res:?}"
+        );
+
+        // 401 and 403 are passed through.
+        let res = super::find_stateless_source(st, &[(0, vec![ep_401])], &[]);
+        assert!(matches!(res, Err((401, _))), "expected 401, got {res:?}");
+        let res = super::find_stateless_source(st, &[(0, vec![ep_403])], &[]);
+        assert!(matches!(res, Err((403, _))), "expected 403, got {res:?}");
+
+        // Multiple shards: returns the first stateless shard ID.
+        let res = super::find_stateless_source(
+            st,
+            &[(0, vec![ep_false]), (1, vec![ep_true.clone()])],
+            &[],
+        );
+        assert_eq!(res, Ok(Some(1)));
+        drop(coord);
+
+        // Multi-Raft router attached: always returns Ok(None) without querying endpoints.
+        let router = Arc::new(ShardLeaderRouter::with_replicas(HashMap::new(), None, "localhost"));
+        let mr_cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+        let mr_coord = spawn_coordinator_with_config(ring, mr_cfg).unwrap();
+        let res = super::find_stateless_source(mr_coord.state(), &[(0, vec![ep_true])], &[]);
+        assert_eq!(res, Ok(None));
+        drop(mr_coord);
+    }
+
+    /// `find_stateless_source` retries HTTP 429 and 503 responses respecting `Retry-After`
+    /// before failing closed with HTTP 502 so a transiently full shard does not abort a rebalance.
+    #[test]
+    fn find_stateless_source_retries_429_and_503_with_retry_after() {
+        // Verify delay parsing: Retry-After header, capping, JSON retry_after_ms, and backoff.
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Retry-After".to_string(), "2".to_string());
+        assert_eq!(
+            super::stateless_check_retry_delay(&hdrs, b"", 0, Duration::from_secs(5)),
+            Duration::from_secs(2)
+        );
+        hdrs.insert("Retry-After".to_string(), "120".to_string());
+        assert_eq!(
+            super::stateless_check_retry_delay(&hdrs, b"", 0, Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        let empty_hdrs = HashMap::new();
+        assert_eq!(
+            super::stateless_check_retry_delay(
+                &empty_hdrs,
+                br#"{"retry_after_ms":750}"#,
+                0,
+                Duration::from_secs(5)
+            ),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            super::stateless_check_retry_delay(&empty_hdrs, b"busy", 0, Duration::from_secs(5)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            super::stateless_check_retry_delay(&empty_hdrs, b"busy", 1, Duration::from_secs(5)),
+            Duration::from_millis(400)
+        );
+
+        // Dedicated ring stub so background health probes never touch the test query stubs.
+        let (ep_ring, _) = spawn_route_stub(|_| (200, r#"{"ok":true}"#.to_string()));
+
+        // 1. Transient 429 with `Retry-After: 1` followed by 200 "false" succeeds and waits >= 1s.
+        let hits_429 = Arc::new(AtomicUsize::new(0));
+        let hits_429_bg = Arc::clone(&hits_429);
+        let (ep_429_recover, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_429_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    429,
+                    "Retry-After: 1\r\n".to_string(),
+                    r#"{"error":"rate limited"}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"false"}]}"#.to_string())
+            }
+        });
+
+        // 2. Transient overload 503 with `Retry-After: 1` followed by 200 "false" succeeds.
+        let hits_503 = Arc::new(AtomicUsize::new(0));
+        let hits_503_bg = Arc::clone(&hits_503);
+        let (ep_503_recover, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_503_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    503,
+                    "Retry-After: 1\r\nX-TrajectDB-Overloaded: admission\r\n".to_string(),
+                    r#"{"error":"query slots full","retry_after_ms":1000}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"false"}]}"#.to_string())
+            }
+        });
+
+        // 3. Persistent 429 (Retry-After: 0) exhausts retries and returns 502.
+        let hits_429_perm = Arc::new(AtomicUsize::new(0));
+        let hits_429_perm_bg = Arc::clone(&hits_429_perm);
+        let (ep_429_perm, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            hits_429_perm_bg.fetch_add(1, Ordering::AcqRel);
+            (
+                429,
+                "Retry-After: 0\r\n".to_string(),
+                r#"{"error":"rate limited"}"#.to_string(),
+            )
+        });
+
+        // 4. Transient 503 followed by 200 "true" still identifies the stateless source.
+        let hits_503_true = Arc::new(AtomicUsize::new(0));
+        let hits_503_true_bg = Arc::clone(&hits_503_true);
+        let (ep_503_true, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_503_true_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    503,
+                    "Retry-After: 0\r\n".to_string(),
+                    r#"{"error":"busy"}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"true"}]}"#.to_string())
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0={ep_ring}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        let t0 = Instant::now();
+        let res = super::find_stateless_source(st, &[(0, vec![ep_429_recover])], &[]);
+        assert_eq!(res, Ok(None), "429 recovering on retry must yield Ok(None)");
+        assert_eq!(hits_429.load(Ordering::Acquire), 2);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(900),
+            "429 retry must respect Retry-After: 1 (elapsed {:?})",
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503_recover])], &[]);
+        assert_eq!(res, Ok(None), "503 recovering on retry must yield Ok(None)");
+        assert_eq!(hits_503.load(Ordering::Acquire), 2);
+        assert!(
+            t1.elapsed() >= Duration::from_millis(900),
+            "503 retry must respect Retry-After: 1 (elapsed {:?})",
+            t1.elapsed()
+        );
+
+        let res = super::find_stateless_source(st, &[(0, vec![ep_429_perm])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "exhausted 429 retries must fail closed with 502, got {res:?}"
+        );
+        assert_eq!(
+            hits_429_perm.load(Ordering::Acquire),
+            super::STATELESS_S3_CHECK_MAX_ATTEMPTS
+        );
+
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503_true])], &[]);
+        assert_eq!(res, Ok(Some(0)));
+        assert_eq!(hits_503_true.load(Ordering::Acquire), 2);
+
         drop(coord);
     }
 
@@ -73902,6 +74701,8 @@ Connection: close
                             }
                             let (status, body) = if req_line.contains("/internal/shard/import") {
                                 (200u16, imp_b.as_str())
+                            } else if req_line.contains("/api/v1/query") {
+                                (200u16, r#"{"rows":[{"value":"false"}]}"#)
                             } else if req_line.contains("limit=1&") {
                                 (200u16, empty_b.as_str())
                             } else if req_line.contains("offset=0&") {
@@ -75870,7 +76671,9 @@ mod erase_seq_backfill_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
-                        let (status, body) = if req_line.contains("/internal/shard/export_scores") {
+                        let (status, body) = if req_line.contains("/api/v1/query") {
+                            (200, r#"{"rows":[{"value":"false"}]}"#)
+                        } else if req_line.contains("/internal/shard/export_scores") {
                             let n = src_calls_c.fetch_add(1, Ordering::AcqRel) + 1;
                             if n == 1 {
                                 (200, scores_1.as_str())
@@ -76003,7 +76806,9 @@ mod erase_seq_backfill_tests {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
                         leg_posts_c.lock().unwrap().push(req_line.clone());
-                        let (status, body) = if req_line.contains("/api/v1/scores") {
+                        let (status, body) = if req_line.contains("/api/v1/query") {
+                            (200, r#"{"rows":[{"value":"false"}]}"#)
+                        } else if req_line.contains("/api/v1/scores") {
                             (201, r#"{"upserted":1}"#)
                         } else if req_line.contains("/internal/shard/import") {
                             (200, r#"{"ingested":1}"#)
@@ -76478,7 +77283,13 @@ mod erase_seq_backfill_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
-                        let resp = if !req_line.contains("/internal/shard/export") {
+                        let resp = if req_line.contains("/api/v1/query") {
+                            let body = r#"{"rows":[{"value":"false"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if !req_line.contains("/internal/shard/export") {
                             let body = r#"{"status":"ok"}"#;
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -76518,7 +77329,13 @@ mod erase_seq_backfill_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
-                        let resp = if !req_line.contains("/internal/shard/export") {
+                        let resp = if req_line.contains("/api/v1/query") {
+                            let body = r#"{"rows":[{"value":"false"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if !req_line.contains("/internal/shard/export") {
                             let body = r#"{"status":"ok"}"#;
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -76665,7 +77482,9 @@ mod erase_seq_backfill_tests {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
                         let Some((req_line, _)) = read_http_req(&mut s) else { continue };
-                        let (status, body) = if !req_line.contains("/internal/shard/export") {
+                        let (status, body) = if req_line.contains("/api/v1/query") {
+                            (200, r#"{"rows":[{"value":"false"}]}"#)
+                        } else if !req_line.contains("/internal/shard/export") {
                             (200, r#"{"status":"ok"}"#)
                         } else if req_line.contains("offset=0") {
                             (200, full_page.as_str())
