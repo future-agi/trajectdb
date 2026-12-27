@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   IndexedDbLockError,
+  OpfsCheckpointError,
   OpfsLockError,
   TrajectEdgeWasm,
 } from "./trajectdb_wasm.mjs";
@@ -17,19 +18,100 @@ const repoRoot = path.resolve(__dirname, "..", "..");
 function createFakeNavigatorLocks() {
   const held = new Set();
   const events = [];
+  const waiters = new Map();
+
+  const grant = (name, opts, cb, resolve, reject) => {
+    held.add(name);
+    events.push({ type: "acquire", name });
+    let cbRes;
+    try {
+      cbRes = cb({ name, mode: opts?.mode || "exclusive" });
+    } catch (err) {
+      held.delete(name);
+      events.push({ type: "release", name });
+      reject(err);
+      return;
+    }
+    Promise.resolve(cbRes).then(
+      (res) => {
+        held.delete(name);
+        events.push({ type: "release", name });
+        resolve(res);
+      },
+      (err) => {
+        held.delete(name);
+        events.push({ type: "release", name });
+        reject(err);
+      }
+    );
+  };
+
+  const pump = (name) => {
+    if (held.has(name)) return;
+    const queue = waiters.get(name);
+    if (!queue || queue.length === 0) return;
+    const next = queue.shift();
+    if (queue.length === 0) waiters.delete(name);
+    if (next.cleanupAbort) next.cleanupAbort();
+    if (next.opts?.signal?.aborted) {
+      pump(name);
+      return;
+    }
+    grant(name, next.opts, next.cb, next.resolve, next.reject);
+  };
+
+  const origDelete = held.delete.bind(held);
+  held.delete = (name) => {
+    const deleted = origDelete(name);
+    if (deleted) {
+      queueMicrotask(() => pump(name));
+    }
+    return deleted;
+  };
+
   return {
     held,
     events,
     api: {
       request(name, opts, cb) {
-        if (opts && opts.ifAvailable && held.has(name)) {
-          return Promise.resolve(cb(null));
+        if (opts && opts.ifAvailable) {
+          if (held.has(name)) {
+            return Promise.resolve(cb(null));
+          }
+          return new Promise((resolve, reject) => grant(name, opts, cb, resolve, reject));
         }
-        held.add(name);
-        events.push({ type: "acquire", name });
-        return Promise.resolve(cb({ name, mode: opts?.mode || "exclusive" })).finally(() => {
-          held.delete(name);
-          events.push({ type: "release", name });
+        if (opts?.signal?.aborted) {
+          const abortErr = new Error("The lock request is aborted.");
+          abortErr.name = "AbortError";
+          return Promise.reject(abortErr);
+        }
+        if (!held.has(name)) {
+          return new Promise((resolve, reject) => grant(name, opts, cb, resolve, reject));
+        }
+        return new Promise((resolve, reject) => {
+          let queue = waiters.get(name);
+          if (!queue) {
+            queue = [];
+            waiters.set(name, queue);
+          }
+          const entry = { opts, cb, resolve, reject, cleanupAbort: null };
+          if (opts?.signal && typeof opts.signal.addEventListener === "function") {
+            const onAbort = () => {
+              const q = waiters.get(name);
+              if (q) {
+                const idx = q.indexOf(entry);
+                if (idx >= 0) q.splice(idx, 1);
+                if (q.length === 0) waiters.delete(name);
+              }
+              events.push({ type: "abort", name });
+              const abortErr = new Error("The lock request is aborted.");
+              abortErr.name = "AbortError";
+              reject(abortErr);
+            };
+            opts.signal.addEventListener("abort", onAbort, { once: true });
+            entry.cleanupAbort = () => opts.signal.removeEventListener("abort", onAbort);
+          }
+          queue.push(entry);
         });
       },
     },
@@ -38,6 +120,7 @@ function createFakeNavigatorLocks() {
 
 function createFakeOpfs({ writeDelayMs = 0, onWrite = null, onWriteStart = null } = {}) {
   const files = new Map();
+  let nextWriteError = null;
   const root = {
     async getFileHandle(name, { create = false } = {}) {
       if (!files.has(name)) {
@@ -61,6 +144,11 @@ function createFakeOpfs({ writeDelayMs = 0, onWrite = null, onWriteStart = null 
           let pending = new Uint8Array(0);
           return {
             async write(data) {
+              if (nextWriteError !== null) {
+                const err = nextWriteError;
+                nextWriteError = null;
+                throw err;
+              }
               if (onWriteStart) {
                 await onWriteStart(name, data);
               }
@@ -82,16 +170,26 @@ function createFakeOpfs({ writeDelayMs = 0, onWrite = null, onWriteStart = null 
       files.delete(name);
     },
   };
-  return { files, storage: { async getDirectory() { return root; } } };
+  return {
+    files,
+    failNextWrite(err) {
+      nextWriteError = err;
+    },
+    storage: { async getDirectory() { return root; } },
+  };
 }
 
 function createFakeIndexedDb({ writeDelayMs = 0, rejectStrictDurability = false } = {}) {
   const dbs = new Map();
   const txQueues = new Map();
   const txDurabilities = [];
+  let nextPutError = null;
   return {
     dbs,
     txDurabilities,
+    failNextPut(err) {
+      nextPutError = err;
+    },
     api: {
       open(dbName) {
         const req = {};
@@ -157,8 +255,19 @@ function createFakeIndexedDb({ writeDelayMs = 0, rejectStrictDurability = false 
                     },
                     put(val, key) {
                       if (aborted) return;
+                      const failErr = nextPutError;
+                      if (failErr !== null) {
+                        nextPutError = null;
+                      }
                       const commit = () => {
                         if (aborted) return;
+                        if (failErr !== null) {
+                          aborted = true;
+                          tx.error = failErr;
+                          doneOnce();
+                          if (tx.onerror) tx.onerror();
+                          return;
+                        }
                         storeMap.set(key, val instanceof Uint8Array ? val.slice() : new Uint8Array(val));
                         doneOnce();
                         if (!aborted && tx.oncomplete) tx.oncomplete();
@@ -242,6 +351,18 @@ export async function runWasmHardeningTests(rt) {
   assert.equal(fromSnapCompat.isEncrypted(), true);
   fromSnapCompat.close();
 
+  // null options and null field values behave like undefined.
+  const nullOptDb = rt.open(null);
+  nullOptDb.close();
+  const nullFieldsDb = rt.open({
+    encryptionKeyHex: null,
+    autoFlushOnWrite: null,
+    autoFlushOnPageHide: null,
+    onFlushError: null,
+  });
+  assert.equal(nullFieldsDb.isEncrypted(), false);
+  nullFieldsDb.close();
+
   const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   const origIdbDesc = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
   const setGlobal = (name, value) =>
@@ -276,6 +397,18 @@ export async function runWasmHardeningTests(rt) {
       () => rt.openFromOpfsWithWal("plain.tedge", { encryptionKey: keyHex }),
       TypeError
     );
+
+    // Non-string OPFS filename must be rejected fail-closed (never coerced to "[object Object]").
+    await assert.rejects(() => rt.openFromOpfs({ encryptionKeyHex: keyHex }), TypeError);
+    await assert.rejects(() => rt.openFromOpfsWithWal({ encryptionKeyHex: keyHex }), TypeError);
+    await assert.rejects(() => rt.openFromOpfs(null), TypeError);
+    await assert.rejects(() => rt.openFromOpfs(123), TypeError);
+    await assert.rejects(() => TrajectEdgeWasm.deleteFromOpfs({ encryptionKeyHex: keyHex }), TypeError);
+    await assert.rejects(() => TrajectEdgeWasm.deleteFromOpfs(null), TypeError);
+    const nonStrTargetDb = rt.open();
+    await assert.rejects(() => nonStrTargetDb.saveToOpfs({ encryptionKeyHex: keyHex }), TypeError);
+    await assert.rejects(() => nonStrTargetDb.saveWalToOpfs(123), TypeError);
+    nonStrTargetDb.close();
 
     // Explicit false options accepted in v1.13.2 must not throw on openFromOpfs.
     const compatOpfs = await rt.openFromOpfs("compat-false.tedge", {
@@ -404,6 +537,240 @@ export async function runWasmHardeningTests(rt) {
       assert.equal(delOpfs.files.has(`${delFile}${sfx}`), false, `deleteFromOpfs must remove ${delFile}${sfx}`);
     }
 
+    // 2d. Point 3: saveToOpfs and saveWalToOpfs from another handle right after synchronous close()
+    //     must wait for pending close flushes instead of throwing OPFS_LOCK_HELD.
+    for (const opKind of ["saveToOpfs", "saveWalToOpfs"]) {
+      const otherFile = `close-then-${opKind}.tedge`;
+      let signalStarted;
+      const started = new Promise((resolve) => {
+        signalStarted = resolve;
+      });
+      let releaseFlush;
+      const flushGate = new Promise((resolve) => {
+        releaseFlush = resolve;
+      });
+      let firstWal = true;
+      const p3Opfs = createFakeOpfs({
+        async onWriteStart(name) {
+          if (name === `${otherFile}.wal` && firstWal) {
+            firstWal = false;
+            signalStarted();
+            await flushGate;
+          }
+        },
+      });
+      setGlobal("navigator", { storage: p3Opfs.storage, locks: locks.api });
+
+      const hClosing = await rt.openFromOpfsWithWal(otherFile, {
+        autoFlushOnWrite: false,
+        autoFlushOnPageHide: false,
+      });
+      hClosing.ingestSpan({ span_id: "closing_row", trace_id: "t_p3", timestamp_ms: 1 });
+      hClosing.close();
+
+      const hOther = rt.open();
+      hOther.enableWal(true);
+      hOther.ingestSpan({ span_id: "other_row", trace_id: "t_p3", timestamp_ms: 2 });
+      const opPromise =
+        opKind === "saveToOpfs"
+          ? hOther.saveToOpfs(otherFile)
+          : hOther.saveWalToOpfs(otherFile);
+      await started;
+      releaseFlush();
+      const writtenBytes = await opPromise;
+      assert.ok(writtenBytes > 0, `${opKind} from another handle after close() must wait and succeed`);
+      hOther.close();
+      assert.equal(locks.held.has(`trajectdb:opfs:${otherFile}`), false);
+    }
+
+    // 2e. Point 2: closeAsync() with pending checkpoint must record OpfsCheckpointError and reject
+    //     in BOTH forms (unsaved rows after checkpoint, and no snapshot since checkpoint), and
+    //     repeated closeAsync() calls must return the same settlement.
+    {
+      // Form 1: checkpoint() + unsaved post-checkpoint row -> closeAsync() rejects & caches result
+      const ckptCloseFile1 = "ckpt-close-unsaved.tedge";
+      const opfsCkpt1 = createFakeOpfs();
+      setGlobal("navigator", { storage: opfsCkpt1.storage, locks: locks.api });
+      const errs1 = [];
+      const dbCkpt1 = await rt.openFromOpfsWithWal(ckptCloseFile1, {
+        autoFlushOnWrite: false,
+        autoFlushOnPageHide: false,
+        onFlushError(e) {
+          errs1.push(e);
+        },
+      });
+      dbCkpt1.ingestSpan({ span_id: "pre_1", trace_id: "t_p2", timestamp_ms: 1 });
+      await dbCkpt1.saveWalToOpfs(ckptCloseFile1);
+      const savedPreWal = opfsCkpt1.files.get(`${ckptCloseFile1}.wal`).slice();
+      dbCkpt1.checkpoint();
+      dbCkpt1.ingestSpan({ span_id: "post_unsaved", trace_id: "t_p2", timestamp_ms: 2 });
+
+      let err1First = null;
+      try {
+        await dbCkpt1.closeAsync();
+        assert.fail("closeAsync() must reject when checkpoint is pending with unsaved rows");
+      } catch (e) {
+        err1First = e;
+      }
+      assert.ok(err1First instanceof OpfsCheckpointError);
+      assert.equal(err1First.code, "OPFS_SNAPSHOT_REQUIRED");
+      assert.equal(dbCkpt1.lastFlushError, err1First);
+      assert.equal(errs1.length, 1);
+      assert.equal(errs1[0], err1First);
+      assert.deepEqual(
+        opfsCkpt1.files.get(`${ckptCloseFile1}.wal`),
+        savedPreWal,
+        "rejected closeAsync() must leave pre-checkpoint WAL untouched"
+      );
+      let err1Second = null;
+      try {
+        await dbCkpt1.closeAsync();
+        assert.fail("repeated closeAsync() must keep the same rejection");
+      } catch (e) {
+        err1Second = e;
+      }
+      assert.equal(err1Second, err1First, "repeated closeAsync() must return the exact same error");
+      assert.equal(locks.held.has(`trajectdb:opfs:${ckptCloseFile1}`), false);
+
+      // Form 2: ingest + checkpoint() with NO new rows after checkpoint and NO snapshot saved -> rejects
+      const ckptCloseFile2 = "ckpt-close-nosnap.tedge";
+      const opfsCkpt2 = createFakeOpfs();
+      setGlobal("navigator", { storage: opfsCkpt2.storage, locks: locks.api });
+      const errs2 = [];
+      const dbCkpt2 = await rt.openFromOpfsWithWal(ckptCloseFile2, {
+        autoFlushOnWrite: false,
+        autoFlushOnPageHide: false,
+        onFlushError(e) {
+          errs2.push(e);
+        },
+      });
+      dbCkpt2.ingestSpan({ span_id: "only_pre_ckpt", trace_id: "t_p2b", timestamp_ms: 1 });
+      dbCkpt2.checkpoint();
+
+      let err2First = null;
+      try {
+        await dbCkpt2.closeAsync();
+        assert.fail("closeAsync() must reject when checkpoint has no saved snapshot");
+      } catch (e) {
+        err2First = e;
+      }
+      assert.ok(err2First instanceof OpfsCheckpointError);
+      assert.equal(err2First.code, "OPFS_SNAPSHOT_REQUIRED");
+      assert.equal(dbCkpt2.lastFlushError, err2First);
+      assert.equal(errs2.length, 1);
+      let err2Second = null;
+      try {
+        await dbCkpt2.closeAsync();
+        assert.fail("repeated closeAsync() on form 2 must keep the same rejection");
+      } catch (e) {
+        err2Second = e;
+      }
+      assert.equal(err2Second, err2First);
+      assert.equal(locks.held.has(`trajectdb:opfs:${ckptCloseFile2}`), false);
+    }
+
+    // 2f. Empty WAL == missing WAL (failed first WAL write leaving 0-byte .wal must not block retry),
+    //     lastFlushError clears on good write, failed exportWalBytes is reported, and auto-flush
+    //     restarts after a failed save or save to another file.
+    {
+      const walRetryFile = "empty-wal-retry.tedge";
+      const opfsRetry = createFakeOpfs();
+      setGlobal("navigator", { storage: opfsRetry.storage, locks: locks.api });
+      const retryErrs = [];
+      const dbRetry = await rt.openFromOpfsWithWal(walRetryFile, {
+        autoFlushOnWrite: true,
+        autoFlushOnPageHide: false,
+        onFlushError(e) {
+          retryErrs.push(e);
+        },
+      });
+      dbRetry.ingestSpan({ span_id: "first_fail_then_ok", trace_id: "t_retry", timestamp_ms: 1 });
+      opfsRetry.failNextWrite(new DOMException("quota exceeded", "QuotaExceededError"));
+      await assert.rejects(
+        () => dbRetry.saveWalToOpfs(walRetryFile),
+        (err) => err.name === "QuotaExceededError"
+      );
+      assert.equal(dbRetry.lastFlushError, null, "explicit saveWalToOpfs error goes to caller, not lastFlushError");
+      // getFileHandle({ create: true }) left a 0-byte .wal on disk; retry must NOT fail with OPFS_CONCURRENT_WRITE.
+      assert.equal(opfsRetry.files.get(`${walRetryFile}.wal`).length, 0);
+      // Auto-flush must also have been restarted after the failed saveWalToOpfs!
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(
+        opfsRetry.files.get(`${walRetryFile}.wal`).length > 5,
+        "auto-flush must restart after a failed save and succeed against 0-byte .wal"
+      );
+
+      // Unawaited saveToOpfs on write chain must keep OPFS lock held across close() until finished.
+      const snapChainFile = "save-snap-inflight-close.tedge";
+      let signalSnapStart;
+      const snapStart = new Promise((resolve) => {
+        signalSnapStart = resolve;
+      });
+      let releaseSnap;
+      const snapGate = new Promise((resolve) => {
+        releaseSnap = resolve;
+      });
+      const opfsChain = createFakeOpfs({
+        async onWriteStart(name) {
+          if (name === `${snapChainFile}.tmp`) {
+            signalSnapStart();
+            await snapGate;
+          }
+        },
+        onWrite(name) {
+          if (name === snapChainFile) {
+            assert.equal(
+              locks.held.has(`trajectdb:opfs:${snapChainFile}`),
+              true,
+              "OPFS Web Lock must stay held while in-flight saveToOpfs completes after close()"
+            );
+          }
+        },
+      });
+      setGlobal("navigator", { storage: opfsChain.storage, locks: locks.api });
+      const dbChain = await rt.openFromOpfsWithWal(snapChainFile, {
+        autoFlushOnWrite: false,
+        autoFlushOnPageHide: false,
+      });
+      dbChain.ingestSpan({ span_id: "snap_inflight", trace_id: "t_chain", timestamp_ms: 1 });
+      await dbChain.saveWalToOpfs(snapChainFile);
+      const inflightSnapP = dbChain.saveToOpfs(snapChainFile);
+      await snapStart;
+      const closeAsyncP = dbChain.closeAsync();
+      assert.equal(locks.held.has(`trajectdb:opfs:${snapChainFile}`), true);
+      releaseSnap();
+      assert.ok((await inflightSnapP) > 0);
+      await closeAsyncP;
+      assert.equal(locks.held.has(`trajectdb:opfs:${snapChainFile}`), false);
+      setGlobal("navigator", { storage: opfsRetry.storage, locks: locks.api });
+
+      // Save to another file while auto-flush timer is pending must still restart auto-flush for own file.
+      dbRetry.ingestSpan({ span_id: "after_other_file_save", trace_id: "t_retry", timestamp_ms: 2 });
+      const walLenBeforeOther = opfsRetry.files.get(`${walRetryFile}.wal`).length;
+      await dbRetry.saveToOpfs("separate-backup.tedge");
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(
+        opfsRetry.files.get(`${walRetryFile}.wal`).length > walLenBeforeOther,
+        "auto-flush must restart after saveToOpfs to another file"
+      );
+
+      // Report failed WAL export via lastFlushError / onFlushError, then clear lastFlushError on good write.
+      const origExportWal = dbRetry.exportWalBytes.bind(dbRetry);
+      const exportBoom = new Error("simulated exportWalBytes failure");
+      dbRetry.exportWalBytes = () => {
+        throw exportBoom;
+      };
+      dbRetry.ingestSpan({ span_id: "export_err_row", trace_id: "t_retry", timestamp_ms: 3 });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(dbRetry.lastFlushError, exportBoom, "failed exportWalBytes must populate lastFlushError");
+      assert.ok(retryErrs.includes(exportBoom), "failed exportWalBytes must invoke onFlushError");
+
+      dbRetry.exportWalBytes = origExportWal;
+      await dbRetry.saveWalToOpfs(walRetryFile);
+      assert.equal(dbRetry.lastFlushError, null, "lastFlushError must clear after a good write");
+      await dbRetry.closeAsync();
+    }
+
     // 3. Post-checkpoint write during async saveToOpfs is rescheduled for auto-flush
     let wroteSnap = false;
     let walFlushCount = 0;
@@ -429,6 +796,72 @@ export async function runWasmHardeningTests(rt) {
     assert.ok(walFlushCount > prevCount, "row written during post-checkpoint saveToOpfs must be auto-flushed");
     await dbC.closeAsync();
 
+    // 3b. Checkpoint counter race: an older in-flight saveToOpfs must NOT clear the guard or
+    //     restart auto-flush when a newer checkpoint occurred while it was writing.
+    {
+      const raceCkptFile = "ckpt-gen-race.tedge";
+      let signalTmpWrite;
+      const tmpWriteStarted = new Promise((resolve) => {
+        signalTmpWrite = resolve;
+      });
+      let releaseTmpWrite;
+      const tmpWriteGate = new Promise((resolve) => {
+        releaseTmpWrite = resolve;
+      });
+      let walWritesAfterCkpt2 = 0;
+      let ckpt2Done = false;
+      const opfsGen = createFakeOpfs({
+        async onWriteStart(name) {
+          if (name === `${raceCkptFile}.tmp`) {
+            signalTmpWrite();
+            await tmpWriteGate;
+          }
+        },
+        onWrite(name) {
+          if (ckpt2Done && name === `${raceCkptFile}.wal`) {
+            walWritesAfterCkpt2 += 1;
+          }
+        },
+      });
+      setGlobal("navigator", { storage: opfsGen.storage, locks: locks.api });
+
+      const dbGen = await rt.openFromOpfsWithWal(raceCkptFile, {
+        autoFlushOnWrite: true,
+        autoFlushOnPageHide: false,
+      });
+      dbGen.ingestSpan({ span_id: "gen1_row", trace_id: "t_gen", timestamp_ms: 1 });
+      await dbGen.saveWalToOpfs(raceCkptFile);
+      dbGen.checkpoint(); // gen = 1
+      const olderSaveP = dbGen.saveToOpfs(raceCkptFile);
+      await tmpWriteStarted;
+
+      // While gen-1 saveToOpfs is still writing, ingest and trigger gen-2 checkpoint + new row.
+      dbGen.ingestSpan({ span_id: "gen2_base", trace_id: "t_gen", timestamp_ms: 2 });
+      dbGen.checkpoint(); // gen = 2
+      ckpt2Done = true;
+      dbGen.ingestSpan({ span_id: "gen2_wal", trace_id: "t_gen", timestamp_ms: 3 });
+
+      // Let the stale gen-1 saveToOpfs complete.
+      releaseTmpWrite();
+      await olderSaveP;
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(
+        walWritesAfterCkpt2,
+        0,
+        "older saveToOpfs must not restart WAL auto-flush after a newer checkpoint"
+      );
+      await assert.rejects(
+        () => dbGen.saveWalToOpfs(raceCkptFile),
+        (err) => err instanceof OpfsCheckpointError && err.code === "OPFS_SNAPSHOT_REQUIRED",
+        "older saveToOpfs must not clear checkpoint guard after a newer checkpoint"
+      );
+      await assert.rejects(
+        () => dbGen.closeAsync(),
+        (err) => err instanceof OpfsCheckpointError && err.code === "OPFS_SNAPSHOT_REQUIRED"
+      );
+    }
+
     // 4. IndexedDB strict durability + exclusive Web Lock + concurrent save queueing + overwrite refusal
     const fakeIdb = createFakeIndexedDb({ writeDelayMs: 25 });
     setGlobal("indexedDB", fakeIdb.api);
@@ -443,6 +876,19 @@ export async function runWasmHardeningTests(rt) {
       () => rt.openFromIndexedDb("app", "k", { autoFlushOnPageHide: true }),
       TypeError
     );
+
+    // Non-string IndexedDB dbName or key must be rejected fail-closed.
+    await assert.rejects(() => rt.openFromIndexedDb({ encryptionKeyHex: keyHex }), TypeError);
+    await assert.rejects(() => rt.openFromIndexedDb("app", { encryptionKeyHex: keyHex }), TypeError);
+    await assert.rejects(() => rt.openFromIndexedDb(null, "k"), TypeError);
+    await assert.rejects(() => rt.openFromIndexedDb("app", null), TypeError);
+    await assert.rejects(() => rt.openFromIndexedDb(123, "k"), TypeError);
+    await assert.rejects(() => rt.openFromIndexedDb("app", 456), TypeError);
+    const badIdbNameDb = rt.open();
+    await assert.rejects(() => badIdbNameDb.saveToIndexedDb({ encryptionKeyHex: keyHex }), TypeError);
+    await assert.rejects(() => badIdbNameDb.saveToIndexedDb("app", { encryptionKeyHex: keyHex }), TypeError);
+    await assert.rejects(() => badIdbNameDb.saveToIndexedDb("app", 456), TypeError);
+    badIdbNameDb.close();
 
     // Explicit false options accepted in v1.13.2 must not throw on openFromIndexedDb.
     const idbCompat = await rt.openFromIndexedDb("app", "compat", {
@@ -488,7 +934,139 @@ export async function runWasmHardeningTests(rt) {
       () => idbVerify.saveToIndexedDb("app", "k"),
       (err) => err instanceof IndexedDbLockError && err.code === "IDB_CONCURRENT_WRITE"
     );
+
+    // Deleting the stored IndexedDB record must allow an open handle to save again (Small 2379).
+    fakeIdb.dbs.get("app").delete("k");
+    assert.ok(
+      (await idbVerify.saveToIndexedDb("app", "k")) > 0,
+      "saving after stored IndexedDB record was deleted must succeed"
+    );
     idbVerify.close();
+
+    // Point 1 exact order: open(), ingest, unawaited saveToIndexedDb(k), close(), openFromIndexedDb(k).
+    {
+      const p1Handle = rt.open();
+      p1Handle.ingestSpan({ span_id: "unawaited_saved_row", trace_id: "t_p1", timestamp_ms: 1 });
+      const unawaitedSave = p1Handle.saveToIndexedDb("app", "p1_order_key");
+      p1Handle.close();
+      const p1Reopen = await rt.openFromIndexedDb("app", "p1_order_key");
+      assert.ok((await unawaitedSave) > 0, "unawaited saveToIndexedDb before close() must succeed");
+      assert.deepEqual(
+        spanIds(p1Reopen),
+        ["unawaited_saved_row"],
+        "openFromIndexedDb after unawaited saveToIndexedDb + close() must wait and see the saved row"
+      );
+      p1Reopen.close();
+    }
+
+    // Point 1: two handles saving to the SAME key simultaneously must serialize cleanly without IDB_LOCK_HELD.
+    {
+      const hSimA = rt.open();
+      const hSimB = rt.open();
+      hSimA.ingestSpan({ span_id: "sim_a", trace_id: "t_sim", timestamp_ms: 1 });
+      hSimB.ingestSpan({ span_id: "sim_b", trace_id: "t_sim", timestamp_ms: 2 });
+      const pSimA = hSimA.saveToIndexedDb("app", "same_key");
+      const pSimB = hSimB.saveToIndexedDb("app", "same_key");
+      const [szA, szB] = await Promise.all([pSimA, pSimB]);
+      assert.ok(szA > 0 && szB > 0, "two handles saving to the same key concurrently must both succeed");
+      hSimA.close();
+      hSimB.close();
+      const hSimCheck = await rt.openFromIndexedDb("app", "same_key");
+      assert.deepEqual(spanIds(hSimCheck), ["sim_b"]);
+      hSimCheck.close();
+    }
+
+    // Point 1: two handles saving to each other's keys must NEVER deadlock (both plain & owned handles).
+    {
+      // Plain handles cross-saving k1/k2
+      const hCross1 = rt.open();
+      const hCross2 = rt.open();
+      hCross1.ingestSpan({ span_id: "cross_1", trace_id: "t_cross", timestamp_ms: 1 });
+      hCross2.ingestSpan({ span_id: "cross_2", trace_id: "t_cross", timestamp_ms: 2 });
+      const c1 = hCross1.saveToIndexedDb("app", "cross_k1");
+      const c2 = hCross2.saveToIndexedDb("app", "cross_k2");
+      const c3 = hCross1.saveToIndexedDb("app", "cross_k2");
+      const c4 = hCross2.saveToIndexedDb("app", "cross_k1");
+      const crossSizes = await Promise.all([c1, c2, c3, c4]);
+      assert.ok(crossSizes.every((n) => n > 0), "plain handles cross-saving keys must all succeed without deadlock");
+      hCross1.close();
+      hCross2.close();
+
+      // Owned handles saving to each other's keys then closing immediately must fail cleanly (no mutual wait).
+      const hOwn1 = await rt.openFromIndexedDb("app", "own_k1");
+      const hOwn2 = await rt.openFromIndexedDb("app", "own_k2");
+      hOwn1.ingestSpan({ span_id: "own1_row", trace_id: "t_own", timestamp_ms: 1 });
+      hOwn2.ingestSpan({ span_id: "own2_row", trace_id: "t_own", timestamp_ms: 2 });
+      const ownCross1 = hOwn1.saveToIndexedDb("app", "own_k2");
+      const ownCross2 = hOwn2.saveToIndexedDb("app", "own_k1");
+      hOwn1.close();
+      hOwn2.close();
+      const ownCrossRes = await Promise.allSettled([ownCross1, ownCross2]);
+      assert.equal(ownCrossRes[0].status, "rejected");
+      assert.equal(ownCrossRes[1].status, "rejected");
+      assert.ok(ownCrossRes[0].reason instanceof IndexedDbLockError && ownCrossRes[0].reason.code === "IDB_LOCK_HELD");
+      assert.ok(ownCrossRes[1].reason instanceof IndexedDbLockError && ownCrossRes[1].reason.code === "IDB_LOCK_HELD");
+    }
+
+    // Point 1: cross-tab IndexedDB Web Lock (pre-populated in held set of stand-in):
+    //   - openFromIndexedDb rejects immediately with IDB_LOCK_HELD
+    //   - saveToIndexedDb waits when another tab releases before timeout and succeeds
+    //   - saveToIndexedDb times out with IDB_LOCK_HELD when another tab holds the lock
+    {
+      const extLockName = "trajectdb:idb:app:other_tab_key";
+      idbLocks.held.add(extLockName);
+      await assert.rejects(
+        () => rt.openFromIndexedDb("app", "other_tab_key"),
+        (err) => err instanceof IndexedDbLockError && err.code === "IDB_LOCK_HELD"
+      );
+
+      const waiterDb = rt.open();
+      waiterDb.ingestSpan({ span_id: "waited_for_tab", trace_id: "t_tab", timestamp_ms: 1 });
+      const waitSaveP = waiterDb.saveToIndexedDb("app", "other_tab_key");
+      setTimeout(() => {
+        idbLocks.held.delete(extLockName);
+      }, 40);
+      assert.ok((await waitSaveP) > 0, "saveToIndexedDb must wait for another tab's Web Lock release and succeed");
+      waiterDb.close();
+      const tabCheck = await rt.openFromIndexedDb("app", "other_tab_key");
+      assert.deepEqual(spanIds(tabCheck), ["waited_for_tab"]);
+      tabCheck.close();
+
+      // Now hold indefinitely -> saveToIndexedDb must time out with IDB_LOCK_HELD (not hang forever).
+      const stuckLockName = "trajectdb:idb:app:stuck_tab_key";
+      idbLocks.held.add(stuckLockName);
+      try {
+        const timeoutDb = rt.open();
+        timeoutDb.ingestSpan({ span_id: "timed_out_row", trace_id: "t_tab2", timestamp_ms: 1 });
+        await assert.rejects(
+          () => timeoutDb.saveToIndexedDb("app", "stuck_tab_key"),
+          (err) => err instanceof IndexedDbLockError && err.code === "IDB_LOCK_HELD"
+        );
+        timeoutDb.close();
+      } finally {
+        idbLocks.held.delete(stuckLockName);
+      }
+    }
+
+    // Queue whose first save fails and whose second save succeeds and is stored.
+    {
+      const qFailDb = await rt.openFromIndexedDb("app", "queue_fail_then_ok");
+      qFailDb.ingestSpan({ span_id: "qf_1", trace_id: "t_qf", timestamp_ms: 1 });
+      fakeIdb.failNextPut(new Error("simulated transient IndexedDB put failure"));
+      const pFail = qFailDb.saveToIndexedDb("app", "queue_fail_then_ok");
+      qFailDb.ingestSpan({ span_id: "qf_2", trace_id: "t_qf", timestamp_ms: 2 });
+      const pOk = qFailDb.saveToIndexedDb("app", "queue_fail_then_ok");
+      await assert.rejects(() => pFail, /simulated transient IndexedDB put failure/);
+      assert.ok((await pOk) > 0, "second queued saveToIndexedDb must succeed after first fails");
+      await qFailDb.closeAsync();
+      const qFailVerify = await rt.openFromIndexedDb("app", "queue_fail_then_ok");
+      assert.deepEqual(
+        spanIds(qFailVerify),
+        ["qf_1", "qf_2"],
+        "reopened IndexedDB handle must see rows from the second queued save"
+      );
+      qFailVerify.close();
+    }
 
     // Close while a saveToIndexedDb is still in flight: lock stays held until save finishes,
     // and immediate reopen waits cleanly and sees the saved span.

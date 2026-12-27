@@ -382,16 +382,13 @@ export interface EnableWalOptions {
 }
 
 export interface OpenSnapshotOptions {
-  encryptionKeyHex?: string;
-  autoFlushOnWrite?: false;
-  autoFlushOnPageHide?: false;
-}
-
-export interface OpenOpfsWithWalOptions {
-  encryptionKeyHex?: string;
+  encryptionKeyHex?: string | null;
   autoFlushOnWrite?: boolean;
   autoFlushOnPageHide?: boolean;
-  onFlushError?: (error: unknown) => void;
+}
+
+export interface OpenOpfsWithWalOptions extends OpenSnapshotOptions {
+  onFlushError?: ((error: unknown) => void) | null;
 }
 
 export type IndexedDbLockErrorCode = "IDB_LOCK_HELD" | "IDB_CONCURRENT_WRITE";
@@ -695,21 +692,21 @@ export class TrajectEdgeWasm {
   readonly version: string;
 
   seedEntropy(entropyBytes?: Uint8Array | ArrayBuffer | null): void;
-  open(options?: OpenSnapshotOptions): TrajectEdgeInstance;
+  open(options?: OpenSnapshotOptions | null): TrajectEdgeInstance;
   openBytes(
     snapshotBytes: Uint8Array | ArrayBuffer,
-    options?: OpenSnapshotOptions
+    options?: OpenSnapshotOptions | null
   ): TrajectEdgeInstance;
   fromSnapshot(
     snapshotBytes: Uint8Array | ArrayBuffer,
-    options?: OpenSnapshotOptions
+    options?: OpenSnapshotOptions | null
   ): TrajectEdgeInstance;
   /**
    * Open a `.tedge` snapshot from Browser OPFS (or fresh if missing), acquiring an exclusive
    * filename lock until `close()` / `free()`. Plaintext handles opt into edge format level 2
    * (pairing metadata + `TEDW\x02` WAL headers), which older v1.12.0 bundles reject fail-closed.
    */
-  openFromOpfs(filename?: string, options?: OpenSnapshotOptions): Promise<TrajectEdgeInstance>;
+  openFromOpfs(filename?: string, options?: OpenSnapshotOptions | null): Promise<TrajectEdgeInstance>;
   /**
    * Open a `.tedge` snapshot and replay its sibling `<filename>.wal` from Browser OPFS, acquiring
    * an exclusive filename lock until `close()` / `free()`. Plaintext handles opt into edge format
@@ -717,19 +714,26 @@ export class TrajectEdgeWasm {
    */
   openFromOpfsWithWal(
     filename?: string,
-    options?: OpenOpfsWithWalOptions
+    options?: OpenOpfsWithWalOptions | null
   ): Promise<TrajectEdgeInstance>;
+  /**
+   * Load a `.tedge` snapshot from Browser IndexedDB (or open fresh if missing), acquiring an
+   * exclusive in-page and cross-tab Web Lock for `(dbName, key)` until `close()`, `closeAsync()`,
+   * or `free()` is called. A second tab, worker, or handle opening the same `(dbName, key)`
+   * rejects with `IndexedDbLockError` (`IDB_LOCK_HELD`); close the active handle first, coordinate
+   * handoff over `BroadcastChannel`, show a retry prompt, or use distinct keys per tab.
+   */
   openFromIndexedDb(
     dbName?: string,
     key?: string,
-    options?: OpenSnapshotOptions
+    options?: OpenSnapshotOptions | null
   ): Promise<TrajectEdgeInstance>;
 }
 
 export class TrajectEdgeInstance {
   static fromSnapshot(
     snapshotBytes: Uint8Array | ArrayBuffer,
-    options?: OpenSnapshotOptions
+    options?: OpenSnapshotOptions | null
   ): TrajectEdgeInstance;
 
   exec<T = Record<string, unknown>>(opObj: Record<string, unknown>): T;
