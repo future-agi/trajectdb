@@ -1801,93 +1801,202 @@ fn other_table_qualified_name_delete_update_and_alter() {
             .collect();
         assert_eq!(ids, vec![13]);
 
-        // ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a', DELETE WHERE ev.kind = 'a'
-        // removes all rows on first run AND when `kind` already exists (replay / re-run).
-        let alter_add_del =
-            "ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a', DELETE WHERE ev.kind = 'a'";
-        db.query(alter_add_del).unwrap();
-        assert!(
-            db.query("SELECT id FROM ev").unwrap().rows.is_empty(),
-            "[{variant}] first ALTER ADD+DELETE must remove all rows"
-        );
-
+        // ALTER TABLE ev DELETE WHERE ev.kind IS NULL, ADD COLUMN kind String:
+        // DELETE runs before `kind` exists, and `kind` is added by the same ALTER, so `ev.kind`
+        // stays unstripped and reads the JSON field on both the first run and post-crash replay.
+        let fetch_ev_ids = |db: &TrajectDb| -> Vec<i64> {
+            db.query("SELECT id FROM ev ORDER BY id")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+        db.query("DELETE FROM ev").unwrap();
         db.query(
-            r#"INSERT INTO ev (id, ev) VALUES (20, '{"kind":"z"}'), (21, '{"kind":"w"}')"#,
+            r#"INSERT INTO ev (id, ev) VALUES (1, '{"kind":"keep"}'), (2, '{}')"#,
         )
         .unwrap();
-        db.query(alter_add_del).unwrap();
-        assert!(
-            db.query("SELECT id FROM ev").unwrap().rows.is_empty(),
-            "[{variant}] second ALTER ADD+DELETE (kind already exists) must remove all rows"
+        db.query("ALTER TABLE ev DELETE WHERE ev.kind IS NULL, ADD COLUMN kind String")
+            .unwrap();
+        assert_eq!(
+            fetch_ev_ids(&db),
+            vec![1],
+            "[{variant}] ALTER DELETE+ADD must read JSON ev.kind and remove only row 2"
         );
 
-        // Crash-replay parity for DROP COLUMN in same ALTER:
-        // Row 2 has JSON `{"tag":"a"}` while column `tag = 'b'`. Run 1 removes row 1 and drops
-        // `tag`; re-running after `tag` is dropped must still strip `ev.tag` (not read JSON `ev.tag`)
-        // so row 2 is NOT deleted on replay.
+        // Crash behind action 1 (DELETE commits, crash before ADD, then reopen and replay):
+        // and crash behind action 1 of ADD+UPDATE (ADD commits, crash before UPDATE, then reopen and replay).
+        {
+            let crash_tmp = TempDirGuard::new(&format!("tdb_qnd2_ev_crash_{variant}"));
+            let alter_del_add =
+                "ALTER TABLE ev DELETE WHERE ev.kind IS NULL, ADD COLUMN IF NOT EXISTS kind String DEFAULT 'x'";
+            {
+                let cdb = TrajectDb::open(DbConfig::new(&crash_tmp.0)).unwrap();
+                cdb.query(ddl).unwrap();
+                cdb.query(
+                    r#"INSERT INTO ev (id, ev) VALUES (1, '{"kind":"keep"}'), (2, '{}')"#,
+                )
+                .unwrap();
+                // Simulate crash right after action 1 (DELETE committed, ADD did not run yet).
+                cdb.query("ALTER TABLE ev DELETE WHERE ev.kind IS NULL").unwrap();
+                assert_eq!(fetch_ev_ids(&cdb), vec![1]);
+            }
+            {
+                let cdb = TrajectDb::open(DbConfig::new(&crash_tmp.0)).unwrap();
+                // Replaying the full statement completes ADD while preserving row 1.
+                cdb.query(alter_del_add).unwrap();
+                assert_eq!(fetch_ev_ids(&cdb), vec![1]);
+                // Replaying again after ADD already exists still reads JSON ev.kind (removes only row 4).
+                cdb.query(
+                    r#"INSERT INTO ev (id, ev, kind) VALUES (3, '{"kind":"keep"}', 'x'), (4, '{}', 'x')"#,
+                )
+                .unwrap();
+                cdb.query(alter_del_add).unwrap();
+                assert_eq!(
+                    fetch_ev_ids(&cdb),
+                    vec![1, 3],
+                    "[{variant}] replay after ADD must read JSON ev.kind and remove only row 4"
+                );
+            }
+
+            // Crash behind action 1 of ALTER ... ADD COLUMN, UPDATE (expects JSON field).
+            let alter_add_upd =
+                "ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind2 String DEFAULT 'a', UPDATE id = ev.id + 100 WHERE ev.kind2 = 'a'";
+            {
+                let cdb = TrajectDb::open(DbConfig::new(&crash_tmp.0)).unwrap();
+                cdb.query("DELETE FROM ev").unwrap();
+                cdb.query(
+                    r#"INSERT INTO ev (id, ev) VALUES (1, '{"kind2":"a"}'), (2, '{"kind2":"b"}')"#,
+                )
+                .unwrap();
+                // Simulate crash right after action 1 (ADD COLUMN committed, UPDATE not yet run).
+                cdb.query("ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind2 String DEFAULT 'a'")
+                    .unwrap();
+            }
+            {
+                let cdb = TrajectDb::open(DbConfig::new(&crash_tmp.0)).unwrap();
+                cdb.query(alter_add_upd).unwrap();
+                assert_eq!(
+                    fetch_ev_ids(&cdb),
+                    vec![2, 101],
+                    "[{variant}] crash replay of ADD+UPDATE must read JSON ev.kind2 and update only row 1"
+                );
+            }
+        }
+
+        // ALTER TABLE ev ADD COLUMN + UPDATE in one statement (fresh run): expects JSON field.
+        db.query("DELETE FROM ev").unwrap();
+        db.query(
+            r#"INSERT INTO ev (id, ev) VALUES (10, '{"kind3":"a"}'), (11, '{"kind3":"b"}')"#,
+        )
+        .unwrap();
+        db.query(
+            "ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind3 String DEFAULT 'a', UPDATE id = ev.id + 100 WHERE ev.kind3 = 'a'",
+        )
+        .unwrap();
+        assert_eq!(
+            fetch_ev_ids(&db),
+            vec![11, 110],
+            "[{variant}] fresh ALTER ADD+UPDATE must read JSON ev.kind3 and update only row 10"
+        );
+
+        // DROP COLUMN in same ALTER: `ev.tag` stays unstripped and reads JSON both before drop
+        // and on replay after crash behind the first action.
+        db.query("DELETE FROM ev").unwrap();
         db.query("ALTER TABLE ev ADD COLUMN tag String DEFAULT 'b'")
             .unwrap();
         db.query(
-            r#"INSERT INTO ev (id, ev, tag) VALUES (1, '{"tag":"z"}', 'a'), (2, '{"tag":"a"}', 'b')"#,
+            r#"INSERT INTO ev (id, ev, tag) VALUES (1, '{"tag":"keep"}', 'a'), (2, '{"tag":"a"}', 'b'), (3, '{}', 'c')"#,
         )
         .unwrap();
         let alter_del_drop = "ALTER TABLE ev DELETE WHERE ev.tag = 'a', DROP COLUMN IF EXISTS tag";
         db.query(alter_del_drop).unwrap();
-        let ids_after_run1: Vec<i64> = db
-            .query("SELECT id FROM ev ORDER BY id")
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].as_i64().unwrap())
-            .collect();
-        assert_eq!(ids_after_run1, vec![2], "[{variant}] run 1 must leave row 2");
-
-        db.query(alter_del_drop).unwrap();
-        let ids_after_replay: Vec<i64> = db
-            .query("SELECT id FROM ev ORDER BY id")
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].as_i64().unwrap())
-            .collect();
         assert_eq!(
-            ids_after_replay,
-            vec![2],
-            "[{variant}] replay after DROP COLUMN must not delete row 2 via JSON ev.tag"
+            fetch_ev_ids(&db),
+            vec![1, 3],
+            "[{variant}] DELETE+DROP must read JSON ev.tag and remove only row 2"
+        );
+        db.query(
+            r#"INSERT INTO ev (id, ev) VALUES (4, '{"tag":"a"}'), (5, '{"tag":"keep"}')"#,
+        )
+        .unwrap();
+        db.query(alter_del_drop).unwrap();
+        assert_eq!(
+            fetch_ev_ids(&db),
+            vec![1, 3, 5],
+            "[{variant}] replay after DROP COLUMN must still read JSON ev.tag and remove only row 4"
         );
 
-        // RENAME COLUMN in same ALTER: works before rename and on replay after rename.
+        // RENAME COLUMN in same ALTER: both old and new names stay unstripped and read JSON
+        // before rename AND after crash behind the first action (RENAME committed, DELETE replayed).
+        db.query("DELETE FROM ev").unwrap();
         db.query("ALTER TABLE ev ADD COLUMN old_tag String DEFAULT 'b'")
             .unwrap();
-        db.query(r#"INSERT INTO ev (id, ev, old_tag) VALUES (3, '{"new_tag":"z"}', 'a')"#)
-            .unwrap();
+        db.query(
+            r#"INSERT INTO ev (id, ev, old_tag) VALUES (1, '{"old_tag":"keep","new_tag":"keep"}', 'a'), (2, '{"old_tag":"a","new_tag":"keep"}', 'b'), (3, '{"old_tag":"keep","new_tag":"a"}', 'b')"#,
+        )
+        .unwrap();
+        let alter_del_rename =
+            "ALTER TABLE ev DELETE WHERE ev.old_tag = 'a', RENAME COLUMN IF EXISTS old_tag TO new_tag";
+        db.query(alter_del_rename).unwrap();
+        assert_eq!(
+            fetch_ev_ids(&db),
+            vec![1, 3],
+            "[{variant}] DELETE+RENAME must read JSON ev.old_tag and remove only row 2"
+        );
         let alter_rename_del =
             "ALTER TABLE ev RENAME COLUMN IF EXISTS old_tag TO new_tag, DELETE WHERE ev.new_tag = 'a'";
         db.query(alter_rename_del).unwrap();
-        let ids_after_rename: Vec<i64> = db
-            .query("SELECT id FROM ev ORDER BY id")
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].as_i64().unwrap())
-            .collect();
-        assert_eq!(ids_after_rename, vec![2], "[{variant}] RENAME+DELETE must remove row 3");
-
-        db.query(r#"INSERT INTO ev (id, ev, new_tag) VALUES (4, '{"new_tag":"z"}', 'a')"#)
-            .unwrap();
-        db.query(alter_rename_del).unwrap();
-        let ids_after_rename_replay: Vec<i64> = db
-            .query("SELECT id FROM ev ORDER BY id")
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].as_i64().unwrap())
-            .collect();
         assert_eq!(
-            ids_after_rename_replay,
-            vec![2],
-            "[{variant}] replay of RENAME+DELETE must remove row 4"
+            fetch_ev_ids(&db),
+            vec![1],
+            "[{variant}] replay of RENAME+DELETE (after rename) must read JSON ev.new_tag and remove only row 3"
         );
+
+        // Added or dropped column with the table's own name still counts for `has_table_named_col`.
+        {
+            let self_tmp = TempDirGuard::new(&format!("tdb_qnd2_ev_self_{variant}"));
+            let sdb = TrajectDb::open(DbConfig::new(&self_tmp.0)).unwrap();
+            let self_ddl = if variant == "with_engine" {
+                "CREATE TABLE ev_self (id Int64, note String) ENGINE = MergeTree ORDER BY id"
+            } else {
+                "CREATE TABLE ev_self (id Int64, note String)"
+            };
+            sdb.query(self_ddl).unwrap();
+            sdb.query("INSERT INTO ev_self (id, note) VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            // ADD column named `ev_self` with default JSON, then DELETE WHERE `ev_self.status = 'x'`.
+            sdb.query(
+                r#"ALTER TABLE ev_self ADD COLUMN IF NOT EXISTS ev_self JSON DEFAULT '{"status":"keep"}', DELETE WHERE ev_self.status = 'x'"#,
+            )
+            .unwrap();
+            assert_eq!(
+                sdb.query("SELECT id FROM ev_self ORDER BY id").unwrap().rows.len(),
+                2,
+                "[{variant}] added self-named JSON column must prevent stripping ev_self.status"
+            );
+            sdb.query(
+                r#"INSERT INTO ev_self (id, note, ev_self) VALUES (3, 'c', '{"status":"x"}')"#,
+            )
+            .unwrap();
+            sdb.query(
+                "ALTER TABLE ev_self DELETE WHERE ev_self.status = 'x', DROP COLUMN IF EXISTS ev_self",
+            )
+            .unwrap();
+            let rem_ids: Vec<i64> = sdb
+                .query("SELECT id FROM ev_self ORDER BY id")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                rem_ids,
+                vec![1, 2],
+                "[{variant}] dropped self-named JSON column must read JSON ev_self.status and remove only row 3"
+            );
+        }
     }
 
     // 3. Guard for JSON column named like the database: table `events.raw` with
@@ -1995,6 +2104,134 @@ fn other_table_qualified_name_delete_update_and_alter() {
         assert_eq!(
             col_strings(&db, "SELECT title FROM docs ORDER BY id"),
             vec!["t2".to_string()]
+        );
+    }
+
+    // 5. Column whose own name begins with the table's name: ``CREATE TABLE ev (id Int64, `ev.kind` Nullable(String))``
+    //    leaves `` `ev.kind` `` intact (case-insensitive) so DELETE removes only NULL rows and UPDATE keeps values.
+    for (variant, ddl) in [
+        (
+            "with_engine",
+            "CREATE TABLE ev (id Int64, `ev.kind` Nullable(String)) ENGINE = MergeTree ORDER BY id",
+        ),
+        (
+            "without_engine",
+            "CREATE TABLE ev (id Int64, `ev.kind` Nullable(String))",
+        ),
+    ] {
+        let tmp = TempDirGuard::new(&format!("tdb_qnd2_dotted_col_{variant}"));
+        let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+        db.query(ddl).unwrap();
+        db.query("INSERT INTO ev (id, `ev.kind`) VALUES (1, 'alpha'), (2, NULL)")
+            .unwrap();
+
+        let removed = db
+            .query("DELETE FROM ev WHERE `ev.kind` IS NULL")
+            .unwrap()
+            .rows[0][1]
+            .as_i64()
+            .unwrap();
+        assert_eq!(removed, 1, "[{variant}] DELETE WHERE `ev.kind` IS NULL must remove 1, not 2");
+
+        let updated = db
+            .query("UPDATE ev SET `ev.kind` = concat(`ev.kind`, '_ok') WHERE id = 1")
+            .unwrap()
+            .rows[0][1]
+            .as_i64()
+            .unwrap();
+        assert_eq!(updated, 1, "[{variant}] UPDATE on `ev.kind` must update row 1");
+        assert_eq!(
+            db.query("SELECT `ev.kind` FROM ev ORDER BY id").unwrap().rows[0][0].as_str(),
+            Some("alpha_ok"),
+            "[{variant}] UPDATE must preserve `ev.kind`, not write NULL"
+        );
+
+        db.query("INSERT INTO ev (id, `ev.kind`) VALUES (3, NULL)").unwrap();
+        let removed_ci = db
+            .query("DELETE FROM ev WHERE `EV.KIND` IS NULL")
+            .unwrap()
+            .rows[0][1]
+            .as_i64()
+            .unwrap();
+        assert_eq!(removed_ci, 1, "[{variant}] case-insensitive `EV.KIND` must remove only row 3");
+
+        drop(db);
+        let reopened = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+        let rows = reopened.query("SELECT id, `ev.kind` FROM ev ORDER BY id").unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_i64(), Some(1));
+        assert_eq!(rows[0][1].as_str(), Some("alpha_ok"));
+    }
+
+    // 6. Relational table created in the same open transaction:
+    //    `BEGIN; CREATE TABLE ev (id INT, ev TEXT); INSERT ..; DELETE FROM ev WHERE ev.status IS NULL`
+    //    sees column `ev` via session lookup so only the row with missing JSON `status` is removed.
+    {
+        let tmp = TempDirGuard::new("tdb_qnd2_open_tx_rel");
+        let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+        let sess = "qnd2_open_tx";
+        db.query_in_session("BEGIN", None, sess).unwrap();
+        db.query_in_session("CREATE TABLE ev (id INT, ev TEXT)", None, sess)
+            .unwrap();
+        db.query_in_session(
+            r#"INSERT INTO ev (id, ev) VALUES (1, '{"status":"ok"}'), (2, '{}')"#,
+            None,
+            sess,
+        )
+        .unwrap();
+
+        let removed = db
+            .query_in_session("DELETE FROM ev WHERE ev.status IS NULL", None, sess)
+            .unwrap()
+            .rows[0][1]
+            .as_i64()
+            .unwrap();
+        assert_eq!(removed, 1, "open-tx DELETE WHERE ev.status IS NULL must remove only row 2");
+
+        let updated = db
+            .query_in_session("UPDATE ev SET id = ev.id + 10 WHERE ev.status = 'ok'", None, sess)
+            .unwrap()
+            .rows[0][1]
+            .as_i64()
+            .unwrap();
+        assert_eq!(updated, 1, "open-tx UPDATE must strip ev.id and preserve JSON ev.status");
+
+        db.query_in_session("COMMIT", None, sess).unwrap();
+        let ids: Vec<i64> = db
+            .query("SELECT id FROM ev ORDER BY id")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![11]);
+
+        drop(db);
+        let reopened = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+        let reopened_ids: Vec<i64> = reopened
+            .query("SELECT id FROM ev ORDER BY id")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(reopened_ids, vec![11]);
+    }
+
+    // 7. Numeric comparison with non-numeric string (`items.val > 'abc'`) is refused as with bare `val > 'abc'`.
+    {
+        let tmp = TempDirGuard::new("tdb_qnd2_num_refusal");
+        let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+        db.query("CREATE TABLE items (id Int64, val Nullable(Int64)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO items (id, val) VALUES (1, 10)").unwrap();
+        assert!(
+            db.query("DELETE FROM items WHERE val > 'abc'").is_err(),
+            "bare `val > 'abc'` must be refused"
+        );
+        assert!(
+            db.query("DELETE FROM items WHERE items.val > 'abc'").is_err(),
+            "qualified `items.val > 'abc'` must be refused as with bare name"
         );
     }
 }

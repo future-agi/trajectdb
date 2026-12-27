@@ -822,7 +822,9 @@ pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
 /// select-list projection in `finish_select_with_scratch`, resolves schema-qualified
 /// `db.table.col` / `public.table.col` column prefixes (and strips `<db>.<table>.` / `<table>.`
 /// column prefixes from `DELETE FROM`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE` / `UPDATE`
-/// expressions while preserving lambda parameters and object/JSON column qualifiers), and applies
+/// expressions while preserving lambda parameters, declared dotted column names, and object/JSON
+/// column qualifiers, so a number column compared with `'abc'` such as `items.val > 'abc'` is
+/// refused as with the bare name), and applies
 /// exact-case single-table column-pruning and top-k
 /// qualifier guards during replicated SQL DML. Below it, replicated SQL DML preserves `v1.13.2`
 /// (level-2) behavior, while direct queries and standalone migrations without a lower apply-level
