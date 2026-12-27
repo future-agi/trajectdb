@@ -2762,6 +2762,7 @@ impl StatelessIngestorCore {
                 allow_mmap: false,
                 build_fst: true,
                 profile: crate::codec::compress::CompressionProfile::Balanced,
+                replaces_segment_id: None,
             },
         )
         .map_err(segment_encode_error)?;
@@ -6585,7 +6586,7 @@ pub struct StatelessEngineStats {
 /// Retain only the LWW key, timing and delete watermark of an erased winning
 /// tombstone. Raw trace and parent IDs do not participate in the
 /// key. A server-stamped scope takes precedence over bare tenant metadata.
-fn erased_tombstone(span: &Span) -> Span {
+pub(crate) fn erased_tombstone(span: &Span) -> Span {
     use crate::model::ids::{ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_TRACE_ID};
 
     let mut watermark = span.compact_tombstone_copy();
@@ -6835,9 +6836,17 @@ impl StatelessS3ServerEngine {
         &self,
         keyring: Option<&KeyRing>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        deadline: Option<std::time::Instant>,
     ) -> (usize, Vec<String>, bool) {
+        let is_stopped = || {
+            cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+        };
         let mut checked = 0usize;
         let mut corruptions = Vec::new();
+        if is_stopped() {
+            return (checked, corruptions, true);
+        }
         let effective_kr = keyring.or(self.key_ring.as_deref());
         let manifest = match self.refresh_manifest() {
             Ok(Some(m)) => m,
@@ -6851,7 +6860,7 @@ impl StatelessS3ServerEngine {
             }
         };
         for seg in &manifest.segments {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if is_stopped() {
                 return (checked, corruptions, true);
             }
             checked += 1;
@@ -6876,7 +6885,7 @@ impl StatelessS3ServerEngine {
                 }
             }
             if let Some(ref tidx_key) = seg.tidx_object_key {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                if is_stopped() {
                     return (checked, corruptions, true);
                 }
                 match self.uncached_store.get(tidx_key) {

@@ -30,9 +30,11 @@ impl TrajectDb {
                 let barriers = self.active_iceberg_watermark_barriers();
                 allow_reconcile &=
                     barriers.is_empty() && db.span_memtable.is_empty() && pins.is_empty();
+                let lww_dedup_needed = db.lww_read_dedup_needed.load(Ordering::Acquire);
                 let plan = db.columnar.plan_hot_merge_with_barriers(
                     true,
                     allow_reconcile,
+                    lww_dedup_needed,
                     |id| pins.contains_key(&id),
                     &barriers,
                 )?;
@@ -45,6 +47,10 @@ impl TrajectDb {
             #[cfg(test)]
             self.pause_maintenance("merge");
             let mut output = plan.build_cancellable(Some(&self.shutdown_cancel))?;
+            if output.inputs.is_empty() {
+                return Ok(0);
+            }
+            let compacted = output.inputs.len();
             // Staged outputs now sit in segments/ without being in the catalog.
             #[cfg(test)]
             self.pause_maintenance("merge_built");
@@ -128,7 +134,15 @@ impl TrajectDb {
             }
             propagate_ivf_coverage_across_compaction(&db, &retired_ids, &new_ids);
             for seg in &output.inputs {
-                db.tier_manager.records.remove(&seg.zonemap.segment_id);
+                let seg_id = seg.zonemap.segment_id;
+                if !db
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.zonemap.segment_id == seg_id)
+                {
+                    db.tier_manager.records.remove(&seg_id);
+                }
             }
             for (id, name, min, max, bytes, rows, tier) in tier_updates {
                 db.tier_manager
@@ -153,7 +167,7 @@ impl TrajectDb {
             if cleared_unreconciled_lww && self.mv_catalog.has_spans_mvs() {
                 self.mv_catalog.invalidate_span_coverage();
             }
-            return Ok(report.compacted);
+            return Ok(compacted);
         }
         Err(DbError::Storage(
             "compaction inputs kept changing; retry maintenance".into(),

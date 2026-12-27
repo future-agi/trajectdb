@@ -3151,13 +3151,18 @@ fn rebalance_from_stateless_shards_is_refused() {
 /// deduplicates by `experiment_id` when both servers hold visible spans.
 #[test]
 fn test_coordinator_spans_rls_sees_experiment_on_second_shard_deduped() {
+    run_coordinator_spans_rls_experiment_dedup("spans");
+    run_coordinator_spans_rls_experiment_dedup("observations");
+}
+
+fn run_coordinator_spans_rls_experiment_dedup(policy_table: &str) {
     use std::collections::HashSet;
     use trajectdb::model::eval::Experiment;
     use trajectdb::model::ids::now_unix_nanos;
     use trajectdb::security::{RlsPolicy, RoleDef};
 
     let base_dir = std::env::temp_dir().join(format!(
-        "tdb_cluster_exp_rls_dedup_{}",
+        "tdb_cluster_exp_rls_dedup_{policy_table}_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&base_dir);
@@ -3186,8 +3191,8 @@ fn test_coordinator_spans_rls_sees_experiment_on_second_shard_deduped() {
         })
         .unwrap();
         db.create_policy(RlsPolicy {
-            policy_name: "pol_spans_proj_a".into(),
-            table_name: "spans".into(),
+            policy_name: format!("pol_{policy_table}_proj_a"),
+            table_name: policy_table.into(),
             role_name: "r_spans".into(),
             filter_column: "project_id".into(),
             filter_value: "proj_a".into(),

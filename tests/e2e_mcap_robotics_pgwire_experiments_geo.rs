@@ -1454,7 +1454,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
     }
 
     // 3. Level-1 Multi-Raft apply matches dev for spec 0x0F DataEnd and linked-block LZ4:
-    //    both fail at level 1 (500) and succeed at level 2 (201).
+    //    both fail at level 1 (400) and succeed at level 2 (201).
     let mut w_spec = McapWriter::new(
         McapHeader::default(),
         McapWriteOptions {
@@ -1492,7 +1492,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
         );
         assert_eq!(
             resp_0f.status,
-            500,
+            400,
             "level-1 apply must reject spec 0x0F DataEnd like v1.12.0"
         );
         let resp_legacy = handle_request(
@@ -1587,7 +1587,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
             );
             assert_eq!(
                 r.status,
-                500,
+                400,
                 "unstamped level-1 MCAP apply must reject {label} like v1.12.0, got {}: {}",
                 r.status,
                 String::from_utf8_lossy(&r.body)
@@ -1672,7 +1672,7 @@ fn mcap_legacy_0x0a_data_end_and_apply_level_gate() {
                 body: linked_mcap_lvl1,
             },
         );
-        assert_eq!(resp.status, 500);
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
             body.contains("B.Indep=0"),
@@ -2267,7 +2267,7 @@ fn official_writer_mcap_fixture_lz4_linked_and_spec_opcodes() {
     assert_eq!(first_msg.get("step_index").and_then(JsonValue::as_u64), Some(0));
     assert_eq!(last_msg.get("step_index").and_then(JsonValue::as_u64), Some(159));
 
-    // 3. HTTP direct write, level-1 unstamped (500), level-2 (201), and real Multi-Raft shard (201).
+    // 3. HTTP direct write, level-1 unstamped (400), level-2 (201), and real Multi-Raft shard (201).
     let dir = TempDir::new("official_mcap_fixture");
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
     let mut headers = HashMap::new();
@@ -2303,7 +2303,7 @@ fn official_writer_mcap_fixture_lz4_linked_and_spec_opcodes() {
             },
         );
         assert_eq!(
-            resp.status, 500,
+            resp.status, 400,
             "unstamped level-1 apply must reject official linked-LZ4/0x0F fixture like v1.12.0"
         );
     }

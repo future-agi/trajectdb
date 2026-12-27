@@ -4152,6 +4152,16 @@ impl IncrementalRollupEngine {
             .contains_key(&(tenant_id.to_string(), view_name.to_string())))
     }
 
+    /// Fallible sorted listing of `(tenant_id, view_name)` keys directly from the engine registry
+    /// (does not hold counters or fail while a rebuild is pending).
+    pub(crate) fn list_all_view_keys(&self) -> Result<Vec<(String, String)>> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg.views.keys().cloned().collect())
+    }
+
     /// List view definitions visible to `tenant_id`.
     pub fn list_views(&self, tenant_id: &str) -> Result<Vec<RollupViewDef>> {
         let reg = self

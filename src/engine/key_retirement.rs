@@ -271,6 +271,44 @@ impl ShreddedKeyRecord {
 }
 
 impl TrajectDb {
+    /// Leader-side pre-check for `SHRED ENCRYPTION KEY [IF EXISTS] <name>` inside a
+    /// migration rollback: fail closed with `PermissionDenied` when no master KMS KeyRing
+    /// is configured, and without `IF EXISTS` fail with `NotFound` when the key is neither
+    /// present in the active key ring nor pending retirement.
+    pub(crate) fn pre_check_rollback_shred_key(&self, name: &str, if_exists: bool) -> Result<()> {
+        let Ok(clean) = crate::crypto::aead::validate_named_key_name(name) else {
+            return Ok(());
+        };
+        if !self.has_key_ring() {
+            return Err(DbError::PermissionDenied(
+                "cannot create, rotate, or use durable named encryption keys without a configured master KMS KeyRing (--kms-key-file, --kms-key-env, or --kms-provider); keys would not survive restart".into(),
+            ));
+        }
+        if if_exists {
+            return Ok(());
+        }
+        let present = self
+            .active_key_ring()
+            .map(|ring| ring.has_named_key(&clean))
+            .transpose()?
+            .unwrap_or(false);
+        if present {
+            return Ok(());
+        }
+        let pending = self
+            .shredded_keys
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .get(&clean)
+            .is_some_and(|rec| rec.pending);
+        if !pending {
+            return Err(DbError::NotFound(format!(
+                "encryption key {clean} not found"
+            )));
+        }
+        Ok(())
+    }
+
     /// Retire a name in this catalog. A retry completes an interrupted
     /// retirement, including one where the active slot has already gone.
     /// Pre-shred backups and independently held inputs remain outside scope.
@@ -437,7 +475,8 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             return Ok(map.get(name).filter(|record| record.pending).cloned());
         }
-        let record = self.build_local_pending_retirement_record(ring, name)?;
+        let mut record = self.build_local_pending_retirement_record(ring, name)?;
+        record.raft_apply = crate::cluster::multi_raft::peek_raft_apply_step();
         self.save_retirement(guard, ring, record.clone())?;
         // Commit the smaller vault before changing the live ring. If this
         // fails, both still have the old slot and SHRED can be retried.
