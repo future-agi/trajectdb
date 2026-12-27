@@ -4034,12 +4034,14 @@ fn test_scoped_trace_purge_matches_leader_on_snapshot_restored_replica() {
             .unwrap();
     }
 
+    // Compact snapshots on active replicas and unpartition f2 so f2 restores from the snapshot
+    // (snapshot does NOT carry branches).
     compact_and_catchup_partitioned_follower(
         &nodes,
         f2_idx,
         seed.index,
         Duration::from_secs(10),
-        "tenant-scoped branch purge: f2 snapshot catch-up",
+        "scoped trace purge: f2 snapshot catch-up",
     );
     assert!(
         !dbs[f2_idx].branches.has_any_overlays(),
@@ -5677,7 +5679,7 @@ fn test_branch_only_trace_delete_does_not_rebuild_views_across_snapshot_replica(
             .unwrap();
     }
 
-    // 3. Take a snapshot on leader and let f2 install it. View must be empty on all three.
+    // 3. Take a snapshot on active replicas and let f2 install it. View must be empty on all three.
     compact_and_catchup_partitioned_follower(
         &nodes,
         f2_idx,

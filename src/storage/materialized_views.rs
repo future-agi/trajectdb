@@ -1942,17 +1942,17 @@ impl MaterializedViewDef {
         for gk in &self.group_by_keys {
             match gk {
                 MvGroupKey::Column(c) => {
-                    if let Some(reason) = validate_mv_expr_str_static(c, 0) {
+                    if let Some(reason) = validate_mv_operand_static(c) {
                         return Some(format!("GROUP BY column '{}': {reason}", c));
                     }
                 }
                 MvGroupKey::TimeBucket { column, .. } => {
-                    if let Some(reason) = validate_mv_expr_str_static(column, 0) {
+                    if let Some(reason) = validate_mv_operand_static(column) {
                         return Some(format!("time bucket '{}': {reason}", column));
                     }
                 }
                 MvGroupKey::Expr { expr, alias } => {
-                    if let Some(reason) = validate_mv_expr_str_static(expr, 0) {
+                    if let Some(reason) = validate_mv_operand_static(expr) {
                         return Some(format!("GROUP BY expression '{}': {reason}", alias));
                     }
                 }
@@ -1962,7 +1962,7 @@ impl MaterializedViewDef {
         for agg in &self.aggregates {
             let trimmed = agg.expr.trim();
             if !matches!(trimmed, "" | "*" | "1")
-                && let Some(reason) = validate_mv_expr_str_static(trimmed, 0)
+                && let Some(reason) = validate_mv_operand_static(trimmed)
             {
                 return Some(format!("aggregate '{}': {reason}", agg.alias));
             }
@@ -1973,7 +1973,7 @@ impl MaterializedViewDef {
             }
             match &agg.func {
                 MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } => {
-                    if let Some(reason) = validate_mv_expr_str_static(arg_expr, 0) {
+                    if let Some(reason) = validate_mv_operand_static(arg_expr) {
                         return Some(format!("aggregate '{}' arg: {reason}", agg.alias));
                     }
                 }
@@ -11386,7 +11386,7 @@ fn validate_mv_filter_static(flt: &MvFilter) -> Option<String> {
         | MvFilter::GreaterThan { field: f, .. }
         | MvFilter::GreaterOrEqual { field: f, .. }
         | MvFilter::LessThan { field: f, .. }
-        | MvFilter::LessOrEqual { field: f, .. } => validate_mv_expr_str_static(f, 0),
+        | MvFilter::LessOrEqual { field: f, .. } => validate_mv_operand_static(f),
         MvFilter::And(items) | MvFilter::Or(items) => {
             items.iter().find_map(validate_mv_filter_static)
         }
@@ -11413,6 +11413,78 @@ fn validate_mv_condition_str_static(raw: &str, depth: usize) -> Option<String> {
         }
     }
     validate_mv_expr_str_static(s, depth + 1)
+}
+
+/// Returns `true` when `raw` matches a stored SQL expression form emitted without outer
+/// parentheses that would otherwise pass [`mv_expr_is_column_lookup`]. Keywords are matched in
+/// uppercase only, as stored.
+fn is_stored_unsupported_mv_operand_form(raw: &str) -> bool {
+    if raw.starts_with("-(") && raw.ends_with(')') {
+        return true;
+    }
+    if raw
+        .strip_prefix("NOT ")
+        .is_some_and(|rest| !rest.trim().is_empty())
+    {
+        return true;
+    }
+    if raw
+        .strip_suffix(" IS NULL")
+        .is_some_and(|lhs| !lhs.trim().is_empty())
+        || raw
+            .strip_suffix(" IS NOT NULL")
+            .is_some_and(|lhs| !lhs.trim().is_empty())
+    {
+        return true;
+    }
+    if [" NOT BETWEEN ", " BETWEEN "].iter().any(|kw| {
+        raw.split_once(kw).is_some_and(|(lhs, rest)| {
+            !lhs.trim().is_empty()
+                && rest
+                    .split_once(" AND ")
+                    .is_some_and(|(low, high)| !low.trim().is_empty() && !high.trim().is_empty())
+        })
+    }) {
+        return true;
+    }
+    if raw
+        .strip_prefix("CASE ")
+        .and_then(|rest| rest.strip_suffix(" END"))
+        .is_some_and(|body| !body.trim().is_empty())
+    {
+        return true;
+    }
+    if raw
+        .strip_prefix("DATE ")
+        .or_else(|| raw.strip_prefix("TIMESTAMP "))
+        .is_some_and(|lit| lit.len() >= 2 && lit.starts_with('\'') && lit.ends_with('\''))
+    {
+        return true;
+    }
+    if raw.ends_with(')')
+        && raw.contains('\'')
+        && raw.find('(').is_some_and(|open| {
+            let name = &raw[..open];
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    {
+        return true;
+    }
+    false
+}
+
+/// Statically validate a whole stored MV operand (group key, time bucket column, aggregate
+/// argument, argMin/argMax argument, or filter field). Bare attribute keys that resolve via
+/// column/attribute lookup are accepted unless they match an unsupported stored SQL form;
+/// all other inputs fall through to [`validate_mv_expr_str_static`].
+fn validate_mv_operand_static(raw: &str) -> Option<String> {
+    if mv_expr_is_column_lookup(raw) && !is_stored_unsupported_mv_operand_form(raw) {
+        return None;
+    }
+    validate_mv_expr_str_static(raw, 0)
 }
 
 fn validate_mv_expr_str_static(raw: &str, depth: usize) -> Option<String> {
@@ -13877,5 +13949,107 @@ mod tests {
             drop(reopened);
             let _ = fs::remove_dir_all(&root);
         }
+    fn validate_mv_operand_static_accepts_attribute_keys_and_refuses_stored_sql_forms() {
+        for key in [
+            "time in queue",
+            "end user",
+            "cpu %",
+            "p95 latency (ms)",
+            "user,role",
+            "a::b",
+            "user's score",
+            "not ready",
+            "status is null",
+            "time between calls and retries",
+            "case study end",
+            "date '2026-01-01'",
+            "timestamp '2026-01-01 00:00:00'",
+            "score (user's)",
+        ] {
+            assert_eq!(
+                validate_mv_operand_static(key),
+                None,
+                "plain attribute key `{key}` must be accepted as a whole operand"
+            );
+        }
+
+        for bad in [
+            "(input_tokens % 2)",
+            "-(input_tokens)",
+            "NOT is_error",
+            "model IS NULL",
+            "model IS NOT NULL",
+            "input_tokens BETWEEN 1 AND 10",
+            "input_tokens NOT BETWEEN 1 AND 10",
+            "CASE model WHEN 'gpt-4' THEN 1 ELSE 0 END",
+            "DATE '2026-01-01'",
+            "TIMESTAMP '2026-01-01 00:00:00'",
+            "tofloat64(attributes['user's score'])",
+            "toFloat64(cpu %)",
+            "if(input_tokens % 2 != 0, 'odd', 'even')",
+        ] {
+            assert!(
+                validate_mv_operand_static(bad).is_some(),
+                "stored unsupported expression `{bad}` must remain refused"
+            );
+        }
+
+        // Verify all six whole-operand positions in MaterializedViewDef::unsupported_eval_reason
+        // accept a bare key such as `time in queue` and refuse stored unsupported forms.
+        let ok_def = MaterializedViewDef::new(
+            "mv_ok_all_six",
+            MvSourceTable::Spans,
+            None,
+            vec![
+                MvGroupKey::Column("time in queue".into()),
+                MvGroupKey::TimeBucket {
+                    column: "end time".into(),
+                    granularity: TimeBucketGranularity::Hour,
+                    alias: "end_hr".into(),
+                },
+                MvGroupKey::Expr {
+                    expr: "p95 latency (ms)".into(),
+                    alias: "p95_lat".into(),
+                },
+            ],
+            Some(MvFilter::GreaterThan {
+                field: "cpu %".into(),
+                value: 5.0,
+            }),
+            vec![
+                MvAggregateSpec {
+                    alias: "s".into(),
+                    func: MvAggregateFunc::Sum,
+                    expr: "user's score".into(),
+                    condition: None,
+                },
+                MvAggregateSpec {
+                    alias: "latest_role".into(),
+                    func: MvAggregateFunc::ArgMax {
+                        arg_expr: "a::b".into(),
+                    },
+                    expr: "user,role".into(),
+                    condition: None,
+                },
+            ],
+        );
+        assert_eq!(ok_def.unsupported_eval_reason(), None);
+
+        let bad_argmax_def = MaterializedViewDef::new(
+            "mv_bad_argmax",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("model".into())],
+            None,
+            vec![MvAggregateSpec {
+                alias: "latest_role".into(),
+                func: MvAggregateFunc::ArgMax {
+                    arg_expr: "DATE '2026-01-01'".into(),
+                },
+                expr: "model".into(),
+                condition: None,
+            }],
+        );
+        assert!(bad_argmax_def.unsupported_eval_reason().is_some());
     }
 }

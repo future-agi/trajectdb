@@ -1523,4 +1523,130 @@ fn one_value_array_join_mv_updates_and_deletes_after_flush() {
             "delete with _version 3 after flush must remove ('x','y') from {target}"
         );
     }
+#[test]
+fn incremental_mv_reads_attribute_keys_with_spaces_and_punctuation() {
+    let dir = TempDirGuard::new("tdb_mv_attr_keys_punct");
+    let keys: &[(&str, &str)] = &[
+        ("time_in_queue", "time in queue"),
+        ("end_user", "end user"),
+        ("cpu_pct", "cpu %"),
+        ("p95_ms", "p95 latency (ms)"),
+        ("user_role", "user,role"),
+        ("a_colons_b", "a::b"),
+        ("users_score", "user's score"),
+    ];
+
+    let assert_all = |db: &TrajectDb, stage: &str| {
+        for &(slug, key) in keys {
+            let sum_rows = db
+                .query(&format!(
+                    "SELECT model, sumMerge(s) FROM mv_sum_{slug}_t GROUP BY model"
+                ))
+                .unwrap_or_else(|e| panic!("[{stage}] sumMerge for key `{key}` failed: {e}"))
+                .rows;
+            assert_eq!(
+                sum_rows.len(),
+                1,
+                "[{stage}] expected 1 sumMerge row for key `{key}`, got {sum_rows:?}"
+            );
+            assert_eq!(sum_rows[0][0], JsonValue::String("gpt-4".into()));
+            assert_eq!(
+                sum_rows[0][1].as_f64(),
+                Some(7.0),
+                "[{stage}] expected sumMerge = 7 for key `{key}`, got {:?}",
+                sum_rows[0][1]
+            );
+
+            let where_rows = db
+                .query(&format!(
+                    "SELECT model, countMerge(c) FROM mv_where_{slug}_t GROUP BY model"
+                ))
+                .unwrap_or_else(|e| {
+                    panic!("[{stage}] WHERE MV read for key `{key}` failed: {e}")
+                })
+                .rows;
+            assert_eq!(
+                where_rows,
+                vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]],
+                "[{stage}] expected WHERE count = 1 for key `{key}`"
+            );
+
+            let countif_rows = db
+                .query(&format!(
+                    "SELECT model, countIfMerge(c) FROM mv_countif_{slug}_t GROUP BY model"
+                ))
+                .unwrap_or_else(|e| {
+                    panic!("[{stage}] countIfMerge for key `{key}` failed: {e}")
+                })
+                .rows;
+            assert_eq!(
+                countif_rows,
+                vec![vec![JsonValue::String("gpt-4".into()), JsonValue::Int(1)]],
+                "[{stage}] expected countIfMerge = 1 for key `{key}`"
+            );
+        }
+    };
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+
+        for &(slug, key) in keys {
+            let sql_key = key.replace('\'', "''");
+            db.query(&format!(
+                "CREATE MATERIALIZED VIEW mv_sum_{slug} TO mv_sum_{slug}_t AS \
+                 SELECT model, sumState(attributes['{sql_key}']) AS s \
+                 FROM spans GROUP BY model"
+            ))
+            .unwrap_or_else(|e| panic!("create sumState MV for key `{key}` failed: {e}"));
+
+            db.query(&format!(
+                "CREATE MATERIALIZED VIEW mv_where_{slug} TO mv_where_{slug}_t AS \
+                 SELECT model, countState() AS c \
+                 FROM spans WHERE attributes['{sql_key}'] > 5 GROUP BY model"
+            ))
+            .unwrap_or_else(|e| panic!("create WHERE MV for key `{key}` failed: {e}"));
+
+            db.query(&format!(
+                "CREATE MATERIALIZED VIEW mv_countif_{slug} TO mv_countif_{slug}_t AS \
+                 SELECT model, countIfState(attributes['{sql_key}'] > 5) AS c \
+                 FROM spans GROUP BY model"
+            ))
+            .unwrap_or_else(|e| panic!("create countIfState MV for key `{key}` failed: {e}"));
+        }
+
+        let mut sp_with = make_span(1, "gpt-4", "core", 1_700_000_000_000_000_000);
+        for &(_, key) in keys {
+            sp_with
+                .attributes
+                .insert(key.to_string(), JsonValue::Int(7));
+        }
+        let sp_without = make_span(2, "gpt-4", "core", 1_700_000_000_000_000_001);
+        db.ingest_spans(vec![sp_with, sp_without])
+            .expect("ingest spans with and without special attribute keys");
+
+        assert_all(&db, "live");
+        db.flush().expect("flush db before reopen");
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen db");
+    let show_views = db.query("SHOW VIEWS").expect("SHOW VIEWS after reopen");
+    for &(slug, key) in keys {
+        for prefix in ["mv_sum", "mv_where", "mv_countif"] {
+            let name = format!("{prefix}_{slug}");
+            let row = show_views
+                .rows
+                .iter()
+                .find(|r| r.first().and_then(|v| v.as_str()) == Some(name.as_str()))
+                .unwrap_or_else(|| panic!("missing {name} in SHOW VIEWS"));
+            assert!(
+                !row[3]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_uppercase()
+                    .contains("REBUILD"),
+                "view {name} for key `{key}` must not be marked REBUILD after reopen: {row:?}"
+            );
+        }
+    }
+    assert_all(&db, "reopen");
 }

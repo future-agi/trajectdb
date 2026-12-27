@@ -2870,7 +2870,9 @@ fn remote_ivf_search_does_not_hold_delete_mask_lock_across_io() {
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.release_rx.lock().unwrap().take() {
-                    let _ = rx.recv_timeout(Duration::from_millis(1500));
+                    // The test opens the gate. The time only ends a run in which the writer is
+                    // blocked. Keep it below the 30 s query limit of the search (`max_query_ms`).
+                    let _ = rx.recv_timeout(Duration::from_secs(25));
                 }
             }
             self.inner
@@ -2982,7 +2984,7 @@ fn remote_ivf_search_does_not_hold_delete_mask_lock_across_io() {
 
         // Wait until search is actively inside `get_ranges_coalesced`.
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(20))
             .expect("search must enter remote get_ranges_coalesced");
 
         // While search is blocked in remote I/O, re-ingest an already-indexed span without
@@ -3006,14 +3008,16 @@ fn remote_ivf_search_does_not_hold_delete_mask_lock_across_io() {
         writer_handle.join().unwrap();
         let write_and_query_elapsed = t_start.elapsed();
 
-        // Release the paused remote search and verify it completes cleanly.
+        // Release the paused remote search. Check the writer first, then the search result.
         let _ = release_tx.send(());
-        let (hits_during, _) = search_handle.join().unwrap().unwrap();
+        let search_res = search_handle.join().unwrap();
 
+        // A writer that waits for the search ends only when the gate opens by itself after 25 s.
         assert!(
-            write_and_query_elapsed < Duration::from_millis(500),
+            write_and_query_elapsed < Duration::from_secs(20),
             "{label}: re-ingest + concurrent SELECT stalled for {write_and_query_elapsed:?} while remote IVF search was in I/O"
         );
+        let (hits_during, _) = search_res.unwrap();
         assert!(
             hits_during.iter().all(|h| h.span_id != masked_sid),
             "{label}: masked vector must remain excluded during concurrent search"

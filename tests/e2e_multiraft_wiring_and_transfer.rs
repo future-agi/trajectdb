@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -47,16 +47,6 @@ fn trajectdb_bin() -> PathBuf {
         return cand;
     }
     PathBuf::from(env!("CARGO_BIN_EXE_trajectdb"))
-}
-
-struct ChildGuard(Option<Child>);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.0.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
 }
 
 fn http_req(
@@ -129,88 +119,102 @@ fn test_shipped_binary_wires_delete_by_filter_and_epoch_fence() {
     let bin = trajectdb_bin();
     let admin_key = "tdb_admin_secret_key";
 
-    let mut shard_http_addrs = Vec::new();
-    let mut raft_addrs = Vec::new();
-    for _ in 0..3 {
-        shard_http_addrs.push(format!("127.0.0.1:{}", free_port()));
-        raft_addrs.push(format!("127.0.0.1:{}", free_port()));
-    }
-    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
-    let multi_raft_spec = format!(
-        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
-        shard_http_addrs[0],
-        raft_addrs[0],
-        shard_http_addrs[1],
-        raft_addrs[1],
-        shard_http_addrs[2],
-        raft_addrs[2]
-    );
     let keys_file = dir.join("api_keys.txt");
     fs::write(&keys_file, format!("admin:{admin_key}\n")).unwrap();
-    let mut _children: Vec<ChildGuard> = Vec::new();
-    for idx in 0..3 {
-        let data_dir = dir.join(format!("shard_{idx}"));
-        fs::create_dir_all(&data_dir).unwrap();
-        let child = Command::new(&bin)
-            .args([
-                "serve",
-                "--data",
-                data_dir.to_str().unwrap(),
+    let (shard_http_addrs, raft_addrs, coord_addr, _children) =
+        crate::ports::retry_on_addr_in_use(4, "3 shard replicas + coordinator", |attempt| {
+            let attempt_dir = dir.join(format!("try{attempt}"));
+            let bound = crate::ports::reserve_bound_ports(7);
+            let addr = |i: usize| format!("127.0.0.1:{}", bound[i].0);
+            let shard_http_addrs = vec![addr(0), addr(1), addr(2)];
+            let raft_addrs = vec![addr(3), addr(4), addr(5)];
+            let coord_addr = addr(6);
+            let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+            let multi_raft_spec = format!(
+                "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+                shard_http_addrs[0],
+                raft_addrs[0],
+                shard_http_addrs[1],
+                raft_addrs[1],
+                shard_http_addrs[2],
+                raft_addrs[2]
+            );
+            let mut cmds = Vec::new();
+            for idx in 0..3 {
+                let data_dir = attempt_dir.join(format!("shard_{idx}"));
+                fs::create_dir_all(&data_dir).unwrap();
+                let mut cmd = Command::new(&bin);
+                cmd.args([
+                    "serve",
+                    "--data",
+                    data_dir.to_str().unwrap(),
+                    "--bind",
+                    &shard_http_addrs[idx],
+                    "--workers",
+                    "4",
+                    "--drain-secs",
+                    "0",
+                    "--scrub-interval-secs",
+                    "0",
+                    "--multi-raft-shard-id",
+                    "0",
+                    "--multi-raft-node-id",
+                    &(idx + 1).to_string(),
+                    "--multi-raft-bind",
+                    &raft_addrs[idx],
+                    "--multi-raft-peers",
+                    &peers_spec,
+                    "--multi-raft-heartbeat-ms",
+                    "30",
+                    "--multi-raft-election-timeout-ms",
+                    "180",
+                    "--api-keys-file",
+                    keys_file.to_str().unwrap(),
+                ]);
+                cmds.push((format!("shard_{idx}"), cmd));
+            }
+            let mut coord = Command::new(&bin);
+            coord.args([
+                "coordinator",
                 "--bind",
-                &shard_http_addrs[idx],
+                &coord_addr,
                 "--workers",
                 "4",
                 "--drain-secs",
                 "0",
-                "--scrub-interval-secs",
-                "0",
-                "--multi-raft-shard-id",
-                "0",
-                "--multi-raft-node-id",
-                &(idx + 1).to_string(),
-                "--multi-raft-bind",
-                &raft_addrs[idx],
-                "--multi-raft-peers",
-                &peers_spec,
-                "--multi-raft-heartbeat-ms",
-                "30",
-                "--multi-raft-election-timeout-ms",
-                "180",
+                "--multi-raft-shards",
+                &multi_raft_spec,
                 "--api-keys-file",
                 keys_file.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn shard");
-        _children.push(ChildGuard(Some(child)));
-    }
+            ]);
+            cmds.push(("coordinator".to_string(), coord));
 
-    let coord_addr = format!("127.0.0.1:{}", free_port());
-    let coord = Command::new(&bin)
-        .args([
-            "coordinator",
-            "--bind",
-            &coord_addr,
-            "--workers",
-            "4",
-            "--drain-secs",
-            "0",
-            "--multi-raft-shards",
-            &multi_raft_spec,
-            "--api-keys-file",
-            keys_file.to_str().unwrap(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn coordinator");
-    _children.push(ChildGuard(Some(coord)));
+            drop(bound);
+            let mut children = Vec::new();
+            for (label, mut cmd) in cmds {
+                let stderr_path = attempt_dir.join(format!("{label}.stderr"));
+                children.push(
+                    crate::ports::ManagedChild::spawn(label, &mut cmd, stderr_path)
+                        .expect("spawn trajectdb"),
+                );
+            }
+            let ok = |addr: &str, path: &str| {
+                http_req(addr, "GET", path, &[], None).is_ok_and(|(c, _)| c == 200)
+            };
+            crate::ports::wait_ready_or_addr_in_use(
+                Duration::from_secs(60),
+                "all shard replicas and the coordinator ready",
+                &mut children,
+                || {
+                    raft_addrs.iter().all(|a| ok(a, "/raft/group/0/status"))
+                        && shard_http_addrs.iter().all(|a| ok(a, "/readyz"))
+                        && ok(&coord_addr, "/readyz")
+                },
+            )?;
+            Ok((shard_http_addrs, raft_addrs, coord_addr, children))
+        });
 
     let auth_hdr = [("Authorization", "Bearer tdb_admin_secret_key")];
-    wait_until(Duration::from_secs(15), "coordinator ready", || {
-        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
-    });
     wait_until(Duration::from_secs(15), "Multi-Raft leader elected", || {
         raft_addrs.iter().any(|ra| {
             http_req(ra, "GET", "/raft/group/0/status", &[], None).is_ok_and(|(c, b)| {
@@ -566,66 +570,90 @@ fn all_shards_epoch_fence_advances_each_shard_from_its_own_base() {
     let auth_hdr = [("Authorization", "Bearer all_shards_fence_admin_key")];
 
     // Two shards with one replica each.
-    let http: Vec<String> = (0..2).map(|_| format!("127.0.0.1:{}", free_port())).collect();
-    let raft: Vec<String> = (0..2).map(|_| format!("127.0.0.1:{}", free_port())).collect();
-    let mut _children: Vec<ChildGuard> = Vec::new();
-    for sid in 0..2usize {
-        let data_dir = dir.join(format!("shard_{sid}"));
-        fs::create_dir_all(&data_dir).unwrap();
-        let child = Command::new(&bin)
-            .args([
-                "serve",
-                "--data",
-                data_dir.to_str().unwrap(),
+    let (raft, coord_addr, _children) =
+        crate::ports::retry_on_addr_in_use(4, "2 shards + coordinator", |attempt| {
+            let attempt_dir = dir.join(format!("try{attempt}"));
+            let bound = crate::ports::reserve_bound_ports(5);
+            let addr = |i: usize| format!("127.0.0.1:{}", bound[i].0);
+            let http = [addr(0), addr(1)];
+            let raft = [addr(2), addr(3)];
+            let coord_addr = addr(4);
+            let mut cmds = Vec::new();
+            for sid in 0..2usize {
+                let data_dir = attempt_dir.join(format!("shard_{sid}"));
+                fs::create_dir_all(&data_dir).unwrap();
+                let mut cmd = Command::new(&bin);
+                cmd.args([
+                    "serve",
+                    "--data",
+                    data_dir.to_str().unwrap(),
+                    "--bind",
+                    &http[sid],
+                    "--workers",
+                    "2",
+                    "--drain-secs",
+                    "0",
+                    "--scrub-interval-secs",
+                    "0",
+                    "--multi-raft-shard-id",
+                    &sid.to_string(),
+                    "--multi-raft-node-id",
+                    "1",
+                    "--multi-raft-bind",
+                    &raft[sid],
+                    "--multi-raft-peers",
+                    &format!("1={}", raft[sid]),
+                    "--multi-raft-heartbeat-ms",
+                    "30",
+                    "--multi-raft-election-timeout-ms",
+                    "180",
+                    "--api-keys-file",
+                    keys_file.to_str().unwrap(),
+                ]);
+                cmds.push((format!("shard_{sid}"), cmd));
+            }
+            let mut coord = Command::new(&bin);
+            coord.args([
+                "coordinator",
                 "--bind",
-                &http[sid],
+                &coord_addr,
                 "--workers",
-                "2",
+                "4",
                 "--drain-secs",
                 "0",
-                "--scrub-interval-secs",
-                "0",
-                "--multi-raft-shard-id",
-                &sid.to_string(),
-                "--multi-raft-node-id",
-                "1",
-                "--multi-raft-bind",
-                &raft[sid],
-                "--multi-raft-peers",
-                &format!("1={}", raft[sid]),
-                "--multi-raft-heartbeat-ms",
-                "30",
-                "--multi-raft-election-timeout-ms",
-                "180",
+                "--multi-raft-shards",
+                &format!("0=1@http://{}|{},1=1@http://{}|{}", http[0], raft[0], http[1], raft[1]),
                 "--api-keys-file",
                 keys_file.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn shard");
-        _children.push(ChildGuard(Some(child)));
-    }
-    let coord_addr = format!("127.0.0.1:{}", free_port());
-    let coord = Command::new(&bin)
-        .args([
-            "coordinator",
-            "--bind",
-            &coord_addr,
-            "--workers",
-            "4",
-            "--drain-secs",
-            "0",
-            "--multi-raft-shards",
-            &format!("0=1@http://{}|{},1=1@http://{}|{}", http[0], raft[0], http[1], raft[1]),
-            "--api-keys-file",
-            keys_file.to_str().unwrap(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn coordinator");
-    _children.push(ChildGuard(Some(coord)));
+            ]);
+            cmds.push(("coordinator".to_string(), coord));
+
+            drop(bound);
+            let mut children = Vec::new();
+            for (label, mut cmd) in cmds {
+                let stderr_path = attempt_dir.join(format!("{label}.stderr"));
+                children.push(
+                    crate::ports::ManagedChild::spawn(label, &mut cmd, stderr_path)
+                        .expect("spawn trajectdb"),
+                );
+            }
+            let ok = |addr: &str, path: &str| {
+                http_req(addr, "GET", path, &[], None).is_ok_and(|(c, _)| c == 200)
+            };
+            crate::ports::wait_ready_or_addr_in_use(
+                Duration::from_secs(60),
+                "both shards and the coordinator ready",
+                &mut children,
+                || {
+                    ok(&raft[0], "/raft/group/0/status")
+                        && ok(&raft[1], "/raft/group/1/status")
+                        && ok(&http[0], "/readyz")
+                        && ok(&http[1], "/readyz")
+                        && ok(&coord_addr, "/readyz")
+                },
+            )?;
+            Ok((raft, coord_addr, children))
+        });
 
     let status_field = |sid: usize, field: &str| -> Option<(bool, u64)> {
         let path = format!("/raft/group/{sid}/status");
@@ -671,9 +699,6 @@ fn all_shards_epoch_fence_advances_each_shard_from_its_own_base() {
     let text_of = |v: &JsonValue, key: &str| v.get(key).and_then(|s| s.as_str()).map(str::to_string);
     let both_leaders = || leader_base(0).is_some() && leader_base(1).is_some();
 
-    wait_until(Duration::from_secs(15), "coordinator ready", || {
-        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
-    });
     wait_until(Duration::from_secs(15), "a leader on both shards", &both_leaders);
 
     // `expected_base_term` equal to shard 0's base only: shard 0 commits, shard 1 gets 409. An
@@ -926,17 +951,18 @@ fn test_graceful_transfer_aborts_and_skips_timeout_now_when_followers_lag() {
     };
     let propose_deadline = Instant::now() + Duration::from_secs(10);
     let (idx, term, _) = loop {
-        match g1.propose_cmd_local(MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp)), None) {
-            Ok(Ok(res)) => break res,
-            Ok(Err(_not_leader)) => {
-                let rem = propose_deadline
-                    .checked_duration_since(Instant::now())
-                    .expect("node 1 did not accept initial propose within 10s after NotLeader");
+        match g1
+            .propose_cmd_local(MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp)), None)
+            .unwrap()
+        {
+            Ok(proposed) => break proposed,
+            Err(_) if Instant::now() < propose_deadline => {
+                let rem = propose_deadline.saturating_duration_since(Instant::now());
                 wait_until(rem, "node 1 becomes leader again", || {
                     g1.status().unwrap().role == RaftRole::Leader
                 });
             }
-            Err(e) => panic!("unexpected error proposing initial span: {e}"),
+            Err(e) => panic!("first propose failed with NotLeader after 10s: {e:?}"),
         }
     };
     g1.wait_for_commit(idx, term, 1, Duration::from_secs(5)).unwrap();

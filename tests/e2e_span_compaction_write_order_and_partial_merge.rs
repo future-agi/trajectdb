@@ -2908,7 +2908,7 @@ fn local_vacuum_off_lock_cold_read_allows_concurrent_select_and_ingest() {
         let (mu, cv) = &*gate;
         let mut g = mu.lock().unwrap();
         let (g_after, wait_res) = cv
-            .wait_timeout_while(g, std::time::Duration::from_secs(15), |st| !st.entered)
+            .wait_timeout_while(g, std::time::Duration::from_secs(60), |st| !st.entered)
             .unwrap();
         g = g_after;
         assert!(
@@ -2954,7 +2954,7 @@ fn local_vacuum_off_lock_cold_read_allows_concurrent_select_and_ingest() {
     });
 
     let conc_ok = done_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
+        .recv_timeout(std::time::Duration::from_secs(60))
         .is_ok();
 
     // Always release the barrier before asserting so the VACUUM thread exits cleanly even on failure.

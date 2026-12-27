@@ -152448,23 +152448,41 @@ mod maintenance_io_concurrency_tests {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_w = Arc::clone(&stop);
         let s_w = Arc::clone(&store);
+        let confirmed = Arc::new(AtomicU64::new(0));
+        let c_w = Arc::clone(&confirmed);
         let writer = thread::spawn(move || {
             let mut n = 1i64;
             while !stop_w.load(AtomicOrdering::Relaxed) {
-                let _ = s_w.insert_rows("hot", vec![id_row(n)]);
+                if s_w.insert_rows("hot", vec![id_row(n)]).is_ok() {
+                    c_w.fetch_add(1, AtomicOrdering::Release);
+                }
                 n += 1;
             }
-            n - 1
         });
-        thread::sleep(Duration::from_millis(15));
+        // The upgrade has read the table once when this runs. It goes on only after two more
+        // writes were confirmed: the second one surely began after that reading.
+        let c_h = Arc::clone(&confirmed);
+        TDE_UPGRADE_REWRITE_IO.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                let before = c_h.load(AtomicOrdering::Acquire);
+                let deadline = std::time::Instant::now() + HANG + HANG;
+                while c_h.load(AtomicOrdering::Acquire) < before + 2 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no write was confirmed while the upgrade was running"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })));
+        });
         let kr = KeyRing::new(1, [88u8; 32]);
         let kr_c = kr.clone();
         store
             .upgrade_to_tde_key_ring(move || Ok(kr_c))
             .expect("TDE upgrade must complete under continuous write load rather than returning Conflict");
         stop.store(true, AtomicOrdering::Relaxed);
-        let written = writer.join().unwrap();
-        assert!(written >= 1);
+        writer.join().unwrap();
+        assert!(confirmed.load(AtomicOrdering::Acquire) >= 2);
         assert!(!store.scan_rows("hot", false).unwrap().is_empty());
         drop(store);
         let reopened = CustomTableStore::open_with_keyring(&dir, Some(kr)).unwrap();
