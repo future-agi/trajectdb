@@ -65,16 +65,11 @@ impl TrajectDb {
                     |id| pins.contains_key(&id),
                     &barriers,
                 )?;
-                if lww_dedup_needed
-                    && plan.report.fully_reconciled
-                    && db.columnar.write_order()
-                    && db.has_active_lww_tombstones()
+                if plan.report.fully_reconciled
+                    && let Some((snap, kr, policy)) =
+                        self.full_merge_lww_tombstones(&db, lww_dedup_needed)
                 {
-                    plan.set_lww_tombstones(
-                        db.active_lww_tombstone_snapshot(),
-                        db.config.resolved_key_ring(),
-                        self.lww_tombstone_merge_policy(),
-                    );
+                    plan.set_lww_tombstones(snap, kr, policy);
                 }
                 (plan, db.data_generation.load(Ordering::Acquire))
             };
@@ -130,11 +125,13 @@ impl TrajectDb {
                 allow_reconcile = false;
                 continue;
             };
+            let kept_late_rows = output.lww_tombstone_kept_late_count > 0;
+            let kept_marked_rows = output.lww_tombstone_kept_marked_rows;
             let reconciled = report.fully_reconciled
                 && full_still_valid
                 && !had_delta_tdv
                 && !output.lww_tombstone_lookup_failed
-                && !output.lww_tombstone_kept_marked_rows;
+                && !kept_marked_rows;
 
             let tier_updates: Vec<_> = output
                 .segments
@@ -170,6 +167,13 @@ impl TrajectDb {
             let dropped_by_lww_marks = output.dropped_by_lww_tombstone_marks;
             let superseded_refs = std::mem::take(&mut output.superseded_refs);
             output.commit(&mut db.columnar)?;
+            if kept_late_rows {
+                crate::storage::columnar_seg::log_kept_lww_tombstone_rows(
+                    "hot_merge",
+                    output.lww_tombstone_kept_late_count,
+                    &output.lww_tombstone_kept_late_sample,
+                );
+            }
             if dropped_by_lww_marks > 0 {
                 eprintln!(
                     "[trajectdb] compaction (hot_merge): dropped {dropped_by_lww_marks} span row(s) superseded by active LWW delete marks"
@@ -202,7 +206,11 @@ impl TrajectDb {
                 }
             }
             let had_unreconciled_lww = db.lww_read_dedup_needed.load(Ordering::Acquire);
-            clear_lww_dedup_if_fully_reconciled(&db, reconciled);
+            if kept_marked_rows {
+                set_lww_dedup_needed_durable(&db);
+            } else {
+                clear_lww_dedup_if_fully_reconciled(&db, reconciled);
+            }
             let cleared_unreconciled_lww =
                 had_unreconciled_lww && !db.lww_read_dedup_needed.load(Ordering::Acquire);
             db.data_generation.fetch_add(1, Ordering::Release);

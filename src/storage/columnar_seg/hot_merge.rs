@@ -43,6 +43,8 @@ pub(crate) struct HotMergeOutput {
     pub lww_tombstone_lookup_failed: bool,
     pub lww_tombstone_kept_marked_rows: bool,
     pub dropped_by_lww_tombstone_marks: usize,
+    pub lww_tombstone_kept_late_count: usize,
+    pub lww_tombstone_kept_late_sample: Vec<String>,
 }
 
 struct MergedRow {
@@ -445,6 +447,8 @@ impl HotMergePlan {
             lww_tombstone_lookup_failed: false,
             lww_tombstone_kept_marked_rows: false,
             dropped_by_lww_tombstone_marks: 0,
+            lww_tombstone_kept_late_count: 0,
+            lww_tombstone_kept_late_sample: Vec::new(),
         };
         let mut lww_tomb_state = LwwTombstonePassState::default();
         let mut next_offset = 0u64;
@@ -724,6 +728,8 @@ impl HotMergePlan {
         output.lww_tombstone_lookup_failed = lww_tomb_state.lookup_failed;
         output.lww_tombstone_kept_marked_rows = lww_tomb_state.kept_marked_rows;
         output.dropped_by_lww_tombstone_marks = lww_tomb_state.dropped_by_mark;
+        output.lww_tombstone_kept_late_count = lww_tomb_state.kept_late_count;
+        output.lww_tombstone_kept_late_sample = lww_tomb_state.kept_late_sample;
         Ok(output)
     }
 }

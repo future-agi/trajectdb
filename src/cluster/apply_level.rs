@@ -719,6 +719,14 @@ pub const LEVEL_JSON_TYPE_CHANGE: u32 = 3;
 /// identically to plain `Nullable(...)`. Below it (including level 2 clusters running `v1.13.2`),
 /// replicated apply preserves outer-only `Nullable(_)` matching so rolling upgrades never diverge.
 pub const LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT: u32 = 3;
+
+/// First level at which full hot-segment merges on Multi-Raft shards check active LWW delete
+/// marks, keep matched late rows on disk (so replicated `DELETE` statements evaluate identical
+/// stored rows across replicas), keep read-time LWW dedup enabled, and log the affected span
+/// IDs; adopting this level also durably restores read-time LWW dedup when active delete marks
+/// exist before persisting level 3. Below this level (levels 1 and 2), Multi-Raft compaction
+/// preserves `v1.13.2` behaviour.
+pub const LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP: u32 = 3;
 /// First level at which Multi-Raft apply checks tenant ownership against every live matching voice
 /// session for a `session_id` rather than only the first live match in LSM key order
 /// (`trace_hex:session_id`). Below it (levels 1 and 2), replicated apply keeps `v1.13.2`
@@ -4790,6 +4798,11 @@ mod tests {
         with_forwarded_apply_level(Some(LEVEL_ORDER_BY_WILDCARD_POSITION), || {
             assert!(order_by_wildcard_position_active());
         });
+    }
+
+    #[test]
+    fn lww_tombstone_full_merge_dedup_uses_level_3() {
+        assert_eq!(LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP, 3);
     }
 
     #[test]
