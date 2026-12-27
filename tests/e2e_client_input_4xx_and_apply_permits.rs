@@ -1882,7 +1882,9 @@ fn three_servers_region_pii_redaction_default_deny_recheck() {
 
         let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
 
-        // 1. Email as tenant (`ops@acme.com`) with PII redaction + default deny: 403, nothing in log.
+        // 1. Email as tenant (`ops@acme.com`) with PII redaction + default deny: already refused
+        //    by the pre-redaction geo check (case 2 below with the registered SSN proves the
+        //    post-redaction re-check): 403, nothing in log.
         {
             let log_len_before = nodes[leader_idx].shard_status(0).unwrap().log_len;
             let cmd = MultiRaftCmd::from_spans(0, &[make_span(Some("ops@acme.com"), "email_t")]);
@@ -1938,6 +1940,22 @@ fn three_servers_region_pii_redaction_default_deny_recheck() {
                 .expect("commit redacted clean-tenant span");
             wait_all_applied(&nodes, idx, Duration::from_secs(5));
             assert_all_healthy(&nodes, "after_clean_tenant_pii_body");
+            for (i, db) in dbs.iter().enumerate() {
+                let res = db
+                    .query("SELECT output_text FROM spans WHERE name = 'clean_t_pii_body'")
+                    .expect("query clean_t_pii_body");
+                assert_eq!(
+                    res.rows.len(),
+                    1,
+                    "level {level} node {i}: expected 1 clean_t_pii_body row, got {:?}",
+                    res.rows
+                );
+                let out = res.rows[0][0].as_str().unwrap_or("");
+                assert!(
+                    !out.contains("ops@acme.com") && out.contains("[REDACTED_EMAIL]"),
+                    "level {level} node {i}: expected redacted output_text, got {out:?}"
+                );
+            }
         }
 
         for n in &nodes {
