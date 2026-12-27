@@ -37552,7 +37552,7 @@ fn match_corr_scalar_cmp(expr: &Expr) -> Option<(Expr, BinOp, f64, &SelectStmt)>
 }
 
 #[inline]
-fn custom_col_type_is_temporal(ct: &CustomColType) -> bool {
+pub(crate) fn custom_col_type_is_temporal(ct: &CustomColType) -> bool {
     matches!(
         unwrap_custom_col_type(ct),
         CustomColType::Date
@@ -56256,6 +56256,152 @@ pub(crate) fn compare_bool_written_number(
     }
     let (a, b) = crate::codec::json::bool_as_number(lv, rv)?;
     Some(crate::query::spill::cmp_json_total(&a, &b))
+}
+
+/// Returns `true` when a string literal can parse as an ISO date/datetime or integer epoch
+/// value in coordinator declared-type temporal comparisons.
+#[inline]
+pub(crate) fn str_literal_could_be_temporal(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && (parse_iso_str_to_unix_ns_signed_v2(t).is_some()
+            || parse_overflow_unix_ns_str(t).is_some()
+            || t.parse::<i64>().is_ok())
+}
+
+/// Compare two JSON values on the coordinator read path using declared `Date`/`Date32` and
+/// `DateTime`/`DateTime64(0, 3, 6..=9)` column types. Replicated apply keeps using the
+/// existing level-gated comparison helpers.
+#[inline]
+pub(crate) fn compare_coordinator_temporal_values(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    lt_ty: Option<&CustomColType>,
+    rt_ty: Option<&CustomColType>,
+    lhs_already_ns: bool,
+    rhs_already_ns: bool,
+) -> Option<Ordering> {
+    use crate::storage::custom_tables::CtTemporalKind;
+    const UNTYPED_NS_FLOOR_I64: i64 = 10_000_000_000_000_000;
+    const UNTYPED_NS_FLOOR_U64: u64 = 10_000_000_000_000_000;
+
+    if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+        return None;
+    }
+    let classify = |ty: Option<&CustomColType>| -> Option<CtTemporalKind> {
+        let ct = ty?;
+        match CtTemporalKind::from_col_type(ct) {
+            CtTemporalKind::None => None,
+            other => Some(other),
+        }
+    };
+    let is_supported = |k: CtTemporalKind| {
+        matches!(
+            k,
+            CtTemporalKind::DateDays | CtTemporalKind::DateTimePrec(0 | 3 | 6..=9)
+        )
+    };
+
+    let l_kind = classify(lt_ty);
+    let r_kind = classify(rt_ty);
+    if l_kind.is_none() && r_kind.is_none() {
+        return None;
+    }
+    if l_kind.is_some_and(|k| !is_supported(k)) || r_kind.is_some_and(|k| !is_supported(k)) {
+        return None;
+    }
+
+    let is_num = |v: &JsonValue| {
+        matches!(
+            v,
+            JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)
+        )
+    };
+    // Two numbers of one declared temporal type stay on the baseline comparison so values in a
+    // shared unit (e.g. `max(x) > min(x)` on `DateTime64(3)` across the 10^10 boundary) keep
+    // their raw tick order.
+    if is_num(lv) && is_num(rv) && !lhs_already_ns && !rhs_already_ns && l_kind == r_kind {
+        return None;
+    }
+    // A `DateTime` / `DateTime64` number against an untyped text stays on the baseline path.
+    let is_dt_num_vs_untyped_text = |num_v: &JsonValue,
+                                     num_k: Option<CtTemporalKind>,
+                                     num_ns: bool,
+                                     txt_v: &JsonValue,
+                                     txt_k: Option<CtTemporalKind>,
+                                     txt_ns: bool| {
+        is_num(num_v)
+            && !num_ns
+            && matches!(num_k, Some(CtTemporalKind::DateTimePrec(_)))
+            && matches!(txt_v, JsonValue::String(_))
+            && txt_k.is_none()
+            && !txt_ns
+    };
+    if is_dt_num_vs_untyped_text(lv, l_kind, lhs_already_ns, rv, r_kind, rhs_already_ns)
+        || is_dt_num_vs_untyped_text(rv, r_kind, rhs_already_ns, lv, l_kind, lhs_already_ns)
+    {
+        return None;
+    }
+
+    let to_ns = |val: &JsonValue,
+                 own_ty: Option<&CustomColType>,
+                 own_kind: Option<CtTemporalKind>,
+                 sibling_ty: Option<&CustomColType>,
+                 sibling_kind: Option<CtTemporalKind>,
+                 own_already_ns: bool|
+     -> Option<i128> {
+        if own_already_ns {
+            return match val {
+                JsonValue::Int(i) => Some(i128::from(*i)),
+                JsonValue::UInt(u) => Some(i128::from(*u)),
+                JsonValue::Float(f) if f.is_finite() => Some(*f as i128),
+                JsonValue::String(s) => parse_overflow_unix_ns_str(s)
+                    .map(i128::from)
+                    .or_else(|| parse_iso_str_to_unix_ns_signed_v2(s).map(i128::from)),
+                _ => None,
+            };
+        }
+        match own_kind {
+            Some(CtTemporalKind::DateDays) => match val {
+                JsonValue::UInt(u) => CtTemporalKind::DateDays.u64_to_ns_u64(*u).map(i128::from),
+                _ => temporal_operand_to_unix_ns(val, own_ty, sibling_ty, false),
+            },
+            Some(CtTemporalKind::DateTimePrec(_)) => match val {
+                JsonValue::Int(_) | JsonValue::Float(_) => {
+                    epoch_json_to_order_i128_with_scale(val, false)
+                }
+                JsonValue::UInt(u) => crate::model::span::epoch_u64_to_ns(*u).map(i128::from),
+                JsonValue::String(s) => parse_overflow_unix_ns_str(s)
+                    .map(i128::from)
+                    .or_else(|| parse_iso_str_to_unix_ns_signed_v2(s).map(i128::from)),
+                _ => None,
+            },
+            Some(CtTemporalKind::None) | None => {
+                if sibling_kind == Some(CtTemporalKind::DateDays) {
+                    match val {
+                        JsonValue::UInt(u) => {
+                            CtTemporalKind::DateDays.u64_to_ns_u64(*u).map(i128::from)
+                        }
+                        _ => temporal_operand_to_unix_ns(val, None, sibling_ty, false),
+                    }
+                } else {
+                    match val {
+                        JsonValue::Int(i) if *i >= UNTYPED_NS_FLOOR_I64 => Some(i128::from(*i)),
+                        JsonValue::UInt(u) if *u >= UNTYPED_NS_FLOOR_U64 => Some(i128::from(*u)),
+                        JsonValue::Float(f) if f.is_finite() && *f >= 1e16 => Some(*f as i128),
+                        JsonValue::String(s) => parse_overflow_unix_ns_str(s)
+                            .map(i128::from)
+                            .or_else(|| parse_iso_str_to_unix_ns_signed_v2(s).map(i128::from)),
+                        _ => None,
+                    }
+                }
+            }
+        }
+    };
+
+    let l_ns = to_ns(lv, lt_ty, l_kind, rt_ty, r_kind, lhs_already_ns)?;
+    let r_ns = to_ns(rv, rt_ty, r_kind, lt_ty, l_kind, rhs_already_ns)?;
+    Some(l_ns.cmp(&r_ns))
 }
 
 #[inline]

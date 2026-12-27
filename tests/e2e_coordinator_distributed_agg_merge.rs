@@ -2881,3 +2881,418 @@ fn hierarchical_coordinators_defer_vector_width_errors_to_root() {
         "direct JSON 1024D error on mixer A must name 1024 and 768: {resp_ma}"
     );
 }
+
+
+fn read_coordinator_scatter_queries_total(coord_addr: &str) -> u64 {
+    let (st, body) = http_request(coord_addr, "GET", "/metrics", "");
+    assert_eq!(st, 200, "GET /metrics on {coord_addr} failed ({st}): {body}");
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("trajectdb_coordinator_scatter_queries_total ") {
+            return rest
+                .trim()
+                .parse::<u64>()
+                .unwrap_or_else(|e| panic!("bad scatter metric line `{line}`: {e}"));
+        }
+    }
+    panic!("trajectdb_coordinator_scatter_queries_total missing from /metrics: {body}");
+}
+
+fn spawn_describe_status_proxy(
+    upstream_addr: String,
+    override_status: u16,
+    override_body: String,
+) -> (String, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut client, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let upstream = upstream_addr.clone();
+            let body_override = override_body.clone();
+            std::thread::spawn(move || {
+                let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                while let Ok(n) = client.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        let need = he + content_len.unwrap_or(0);
+                        if buf.len() >= need {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf);
+                if req_str.to_ascii_uppercase().contains("DESCRIBE TABLE") {
+                    let reason = match override_status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        403 => "Forbidden",
+                        503 => "Service Unavailable",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {override_status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_override}",
+                        body_override.len()
+                    );
+                    let _ = client.write_all(resp.as_bytes());
+                    return;
+                }
+                if let Ok(mut up) = TcpStream::connect(&upstream) {
+                    let _ = up.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    // Force Connection: close on upstream so the shard closes right after its
+                    // HTTP/1.1 response instead of holding the socket open for keep-alive.
+                    let fwd_req = if let Some(he) = header_end {
+                        let hdr_txt = String::from_utf8_lossy(&buf[..he - 4]);
+                        let mut out = String::with_capacity(buf.len() + 32);
+                        for (i, line) in hdr_txt.split("\r\n").enumerate() {
+                            if i > 0
+                                && line
+                                    .split_once(':')
+                                    .is_some_and(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                            {
+                                continue;
+                            }
+                            out.push_str(line);
+                            out.push_str("\r\n");
+                        }
+                        out.push_str("Connection: close\r\n\r\n");
+                        let mut bytes = out.into_bytes();
+                        bytes.extend_from_slice(&buf[he..]);
+                        bytes
+                    } else {
+                        buf
+                    };
+                    let _ = up.write_all(&fwd_req);
+                    let mut resp_buf = Vec::new();
+                    let _ = up.read_to_end(&mut resp_buf);
+                    let _ = client.write_all(&resp_buf);
+                }
+            });
+        }
+    });
+
+    (addr, stop)
+}
+
+#[test]
+fn coordinator_datetime_and_date_having_and_computed_columns_match_single_node() {
+    let dir = make_temp_dir("coord_datetime_compare_parity");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    // 1. Core `ev (k String, ts DateTime, d Date)` across 3 shards vs 1 server.
+    let ev_ddl = "CREATE TABLE ev (k String, ts DateTime, d Date) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, ev_ddl);
+    run_sql_ok(&single, ev_ddl);
+
+    // Place rows across all 3 shards directly so each shard holds data while preserving
+    // identical per-group rows on the single-server reference.
+    let ev_rows = [
+        (&a0, "INSERT INTO ev VALUES ('a', 1798279200, 20813)"),
+        (&a1, "INSERT INTO ev VALUES ('b', 1797760800, 20777)"),
+        (&a2, "INSERT INTO ev VALUES ('c', '2026-12-25 10:00:00', '2026-12-25')"),
+        (&a0, "INSERT INTO ev VALUES ('e', 1798156800, 20812)"),
+    ];
+    for (shard_addr, ins) in ev_rows {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+
+    let t = "CAST('2026-12-25 00:00:00' AS DateTime)";
+
+    let cases: Vec<(&str, String, Vec<Vec<JsonValue>>)> = vec![
+        (
+            "having_max_ts_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING max(ts) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "if_max_ts_lt_t",
+            format!("SELECT k, if(max(ts) < {t}, 'stale', 'ok') AS st FROM ev GROUP BY k ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::String("ok".into())],
+                vec![JsonValue::String("b".into()), JsonValue::String("stale".into())],
+                vec![JsonValue::String("c".into()), JsonValue::String("ok".into())],
+                vec![JsonValue::String("e".into()), JsonValue::String("ok".into())],
+            ],
+        ),
+        (
+            "having_max_d_ge_iso",
+            "SELECT k FROM ev GROUP BY k HAVING max(d) >= '2026-12-01' ORDER BY k".into(),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+                vec![JsonValue::String("e".into())],
+            ],
+        ),
+        (
+            "having_max_ts_ge_iso_z",
+            "SELECT k FROM ev GROUP BY k HAVING max(ts) >= '2026-12-25T00:00:00Z' ORDER BY k".into(),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+                vec![JsonValue::String("e".into())],
+            ],
+        ),
+        (
+            "having_max_ts_between_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING max(ts) BETWEEN {t} AND {t} ORDER BY k"),
+            vec![vec![JsonValue::String("e".into())]],
+        ),
+        (
+            "having_case_max_ts_when_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING CASE max(ts) WHEN {t} THEN 1 END = 1 ORDER BY k"),
+            vec![vec![JsonValue::String("e".into())]],
+        ),
+        (
+            "having_max_ts_in_ns",
+            "SELECT k FROM ev GROUP BY k HAVING max(ts) IN (1798279200000000000) ORDER BY k".into(),
+            vec![vec![JsonValue::String("a".into())]],
+        ),
+        (
+            "having_max_if_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING maxIf(ts, k != 'b') > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "having_any_last_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING anyLast(ts) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+
+        (
+            "having_coalesce_max_ts_gt_t",
+            format!("SELECT k FROM ev GROUP BY k HAVING coalesce(max(ts), min(ts)) > {t} ORDER BY k"),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        // Unchanged: ts against raw seconds and against text
+        (
+            "unchanged_ts_against_seconds",
+            "SELECT k FROM ev GROUP BY k HAVING max(ts) > 1798156800 ORDER BY k".into(),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+            ],
+        ),
+        (
+            "unchanged_ts_against_text",
+            "SELECT k FROM ev GROUP BY k HAVING max(ts) >= '2026-12-25' ORDER BY k".into(),
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("c".into())],
+                vec![JsonValue::String("e".into())],
+            ],
+        ),
+    ];
+
+    for (label, sql, expected) in cases {
+        let rows = assert_rows_parity(&coord, &single, &sql, 1e-9, label);
+        assert_eq!(rows, expected, "unexpected rows for {label}: `{sql}`");
+    }
+
+    // Output alias `last > T` with `max(ts) AS last`: matching groups equal single server
+    // (`a`, `c`), while shard cells stay unconverted as integers/strings.
+    let alias_sql =
+        format!("SELECT k, max(ts) AS last FROM ev GROUP BY k HAVING last > {t} ORDER BY k");
+    let alias_coord_rows = extract_rows(&run_sql_ok(&coord, &alias_sql), &alias_sql);
+    let alias_single_rows = extract_rows(&run_sql_ok(&single, &alias_sql), &alias_sql);
+    let alias_coord_keys: Vec<JsonValue> = alias_coord_rows.iter().map(|r| r[0].clone()).collect();
+    let alias_single_keys: Vec<JsonValue> = alias_single_rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        alias_coord_keys, alias_single_keys,
+        "output alias `last > T` must return the same groups as single server"
+    );
+    assert_eq!(
+        alias_coord_keys,
+        vec![JsonValue::String("a".into()), JsonValue::String("c".into())]
+    );
+    assert_eq!(
+        alias_coord_rows[0][1],
+        JsonValue::Int(1_798_279_200),
+        "numeric DateTime cell on shard must remain unconverted"
+    );
+
+    // 2. `jobs (k String, created DateTime, updated DateTime64(3))` with `('a', now(), now())`
+    //    inserted through coordinator (where `now()` can store seconds in DateTime64(3)) as well
+    //    as on single server.
+    let jobs_ddl =
+        "CREATE TABLE jobs (k String, created DateTime, updated DateTime64(3)) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, jobs_ddl);
+    run_sql_ok(&single, jobs_ddl);
+    run_sql_ok(&coord, "INSERT INTO jobs VALUES ('a', now(), now())");
+    run_sql_ok(&single, "INSERT INTO jobs VALUES ('a', now(), now())");
+
+    for (label, sql) in [
+        (
+            "jobs_updated_ge_created",
+            "SELECT k FROM jobs GROUP BY k HAVING max(updated) >= max(created)",
+        ),
+        (
+            "jobs_updated_gt_2020_cast",
+            "SELECT k FROM jobs GROUP BY k HAVING max(updated) > CAST('2020-01-01 00:00:00' AS DateTime)",
+        ),
+    ] {
+        let rows = assert_rows_parity(&coord, &single, sql, 1e-9, label);
+        assert_eq!(rows, vec![vec![JsonValue::String("a".into())]], "{label}");
+    }
+
+    // 3. Unchanged: Int64 column named `ts` is never scaled as DateTime.
+    let int_ddl = "CREATE TABLE ev_int (k String, ts Int64) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, int_ddl);
+    run_sql_ok(&single, int_ddl);
+    for (shard_addr, ins) in [
+        (&a0, "INSERT INTO ev_int VALUES ('a', 1798279200)"),
+        (&a1, "INSERT INTO ev_int VALUES ('b', 1797760800)"),
+    ] {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let int_rows = assert_rows_parity(
+        &coord,
+        &single,
+        &format!("SELECT k FROM ev_int GROUP BY k HAVING max(ts) > {t} ORDER BY k"),
+        1e-9,
+        "unchanged_int64_ts",
+    );
+    assert!(int_rows.is_empty(), "Int64 column ts must stay unscaled: {int_rows:?}");
+
+    // 4. Unchanged: `count(*) AS ts ... HAVING ts > 1` (output alias shadows DateTime column `ts`).
+    let cnt_ddl = "CREATE TABLE ev_cnt (k String, ts DateTime) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, cnt_ddl);
+    run_sql_ok(&single, cnt_ddl);
+    for (shard_addr, ins) in [
+        (&a0, "INSERT INTO ev_cnt VALUES ('a', 1798279200)"),
+        (&a1, "INSERT INTO ev_cnt VALUES ('a', 1798279300)"),
+        (&a2, "INSERT INTO ev_cnt VALUES ('b', 1797760800)"),
+    ] {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let cnt_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT k, count(*) AS ts FROM ev_cnt GROUP BY k HAVING ts > 1 ORDER BY k",
+        1e-9,
+        "unchanged_count_as_ts",
+    );
+    assert_eq!(
+        cnt_rows,
+        vec![vec![JsonValue::String("a".into()), JsonValue::Int(2)]]
+    );
+
+    // 5. Unchanged: `max(x) > min(x)` over DateTime64(3) values 5000000000 and 1798156800000.
+    let dt3_ddl = "CREATE TABLE dt3_vals (k String, x DateTime64(3)) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, dt3_ddl);
+    run_sql_ok(&single, dt3_ddl);
+    for (shard_addr, ins) in [
+        (&a0, "INSERT INTO dt3_vals VALUES ('g', 5000000000)"),
+        (&a1, "INSERT INTO dt3_vals VALUES ('g', 1798156800000)"),
+    ] {
+        run_sql_ok(shard_addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let dt3_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT k FROM dt3_vals GROUP BY k HAVING max(x) > min(x)",
+        1e-9,
+        "unchanged_dt3_same_type_minmax",
+    );
+    assert_eq!(dt3_rows, vec![vec![JsonValue::String("g".into())]]);
+
+    // 6. Scatter query counter: `max(ts) > T` executes exactly one more scatter query (DESCRIBE)
+    //    than `count(*) > 1`, while a written number below 10^7 avoids DESCRIBE.
+    let m0 = read_coordinator_scatter_queries_total(&coord);
+    run_sql_ok(&coord, "SELECT k FROM ev GROUP BY k HAVING count(*) > 1");
+    let m1 = read_coordinator_scatter_queries_total(&coord);
+    run_sql_ok(&coord, "SELECT k FROM ev GROUP BY k HAVING max(ts) > 100");
+    let m2 = read_coordinator_scatter_queries_total(&coord);
+    run_sql_ok(
+        &coord,
+        &format!("SELECT k FROM ev GROUP BY k HAVING max(ts) > {t}"),
+    );
+    let m3 = read_coordinator_scatter_queries_total(&coord);
+
+    let delta_count = m1 - m0;
+    let delta_small_num = m2 - m1;
+    let delta_time = m3 - m2;
+    assert_eq!(
+        delta_small_num, delta_count,
+        "written number < 10^7 must not issue DESCRIBE (delta_small_num={delta_small_num}, delta_count={delta_count})"
+    );
+    assert_eq!(
+        delta_time,
+        delta_count + 1,
+        "max(ts) > T must rise by exactly one more scatter query than count(*) > 1 (delta_time={delta_time}, delta_count={delta_count})"
+    );
+
+    // 7. DESCRIBE error handling: 400 / 403 / empty fall back to baseline comparison; 503 propagates.
+    let q_gt_t = format!("SELECT k FROM ev GROUP BY k HAVING max(ts) > {t} ORDER BY k");
+    for (status, body, expect_status) in [
+        (400u16, r#"{"error":"describe bad request"}"#, 200u16),
+        (403u16, r#"{"error":"describe forbidden"}"#, 200u16),
+        (200u16, r#"{"columns":["name","type"],"rows":[]}"#, 200u16),
+        (503u16, r#"{"error":"describe unavailable"}"#, 503u16),
+    ] {
+        let mut stops = Vec::new();
+        let mut paddrs = Vec::new();
+        for upstream in [&a0, &a1, &a2] {
+            let (paddr, stop) =
+                spawn_describe_status_proxy(upstream.clone(), status, body.to_string());
+            paddrs.push(paddr);
+            stops.push(stop);
+        }
+        let (_pc, pcoord) = spawn_coordinator(&paddrs, &[]);
+        let (st, resp) = run_sql_status(&pcoord, &q_gt_t);
+        assert_eq!(
+            st, expect_status,
+            "DESCRIBE status {status} should yield HTTP {expect_status}, got {st}: {resp}"
+        );
+        for s in stops {
+            s.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

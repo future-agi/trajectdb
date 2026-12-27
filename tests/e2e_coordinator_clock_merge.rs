@@ -788,34 +788,158 @@ fn coordinator_single_populated_shard_avg_now_matches_single_server() {
     );
 }
 
+fn spawn_describe_override_proxy(
+    upstream_addr: String,
+    override_status: u16,
+    override_body: String,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut client, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            let upstream = upstream_addr.clone();
+            let body_override = override_body.clone();
+            std::thread::spawn(move || {
+                let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                while let Ok(n) = client.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        let need = he + content_len.unwrap_or(0);
+                        if buf.len() >= need {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf);
+                if req_str.to_ascii_uppercase().contains("DESCRIBE TABLE") {
+                    let reason = match override_status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        403 => "Forbidden",
+                        503 => "Service Unavailable",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {override_status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_override}",
+                        body_override.len()
+                    );
+                    let _ = client.write_all(resp.as_bytes());
+                    return;
+                }
+                if let Ok(mut up) = TcpStream::connect(&upstream) {
+                    let _ = up.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    // Force Connection: close on upstream so the shard closes right after its
+                    // HTTP/1.1 response instead of holding the socket open for keep-alive.
+                    let fwd_req = if let Some(he) = header_end {
+                        let hdr_txt = String::from_utf8_lossy(&buf[..he - 4]);
+                        let mut out = String::with_capacity(buf.len() + 32);
+                        for (i, line) in hdr_txt.split("\r\n").enumerate() {
+                            if i > 0
+                                && line
+                                    .split_once(':')
+                                    .is_some_and(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                            {
+                                continue;
+                            }
+                            out.push_str(line);
+                            out.push_str("\r\n");
+                        }
+                        out.push_str("Connection: close\r\n\r\n");
+                        let mut bytes = out.into_bytes();
+                        bytes.extend_from_slice(&buf[he..]);
+                        bytes
+                    } else {
+                        buf
+                    };
+                    let _ = up.write_all(&fwd_req);
+                    let mut resp_buf = Vec::new();
+                    let _ = up.read_to_end(&mut resp_buf);
+                    let _ = client.write_all(&resp_buf);
+                }
+            });
+        }
+    });
+
+    (addr, stop)
+}
+
 #[test]
-fn coordinator_custom_table_clock_comparison_preserves_null_semantics() {
+fn coordinator_custom_table_clock_comparison_matches_single_server_and_keeps_null_when_untyped() {
     let fx = ClusterFixture::new("tdb_clock_custom");
-    let ddl = "CREATE TABLE custom_events (grp String, ts DateTime) ENGINE = MergeTree ORDER BY grp";
+    let ddl = "CREATE TABLE custom_events (        grp String,         ts DateTime,         n Int64,         ts1 DateTime64(1),         ts2 DateTime64(2),         ts4 DateTime64(4),         ts5 DateTime64(5)    ) ENGINE = MergeTree ORDER BY grp";
     fx.reference.query(ddl).unwrap();
     for db in &fx.shard_dbs {
         db.query(ddl).unwrap();
     }
     let now_sec = (now_unix_nanos() / SEC_NS) as i64;
+    let today_sec = (now_sec / 86_400) * 86_400;
+    // Group "a" is recent (60s ago -> 'ok'), group "b" is 2 days old (-> 'stale'),
+    // group "mid" sits at today's UTC midnight so CASE max(ts) WHEN today() matches positively.
     for shard in 0..3usize {
-        for (grp, offset_sec) in [("a", 60i64), ("b", 120i64)] {
-            let ts_val = now_sec - offset_sec - (shard as i64) * 10;
-            let ins = format!("INSERT INTO custom_events (grp, ts) VALUES ('{grp}', {ts_val})");
+        for (grp, ts_val) in [
+            ("a", now_sec - 60 - (shard as i64) * 10),
+            ("b", now_sec - 2 * 86_400 - (shard as i64) * 10),
+            ("mid", today_sec),
+        ] {
+            let ins = format!(
+                "INSERT INTO custom_events (grp, ts, n, ts1, ts2, ts4, ts5) VALUES                  ('{grp}', {ts_val}, {ts_val}, {}, {}, {}, {})",
+                ts_val * 10,
+                ts_val * 100,
+                ts_val * 10_000,
+                ts_val * 100_000
+            );
             fx.shard_dbs[shard].query(&ins).unwrap();
             fx.reference.query(&ins).unwrap();
         }
     }
 
-    // Comparisons on customer tables keep clock NULL as in baseline behavior.
+    // 1. Declared DateTime column comparisons against plan clock match single-server results.
     let stale_sql = "SELECT grp, if(max(ts) < now() - INTERVAL 1 DAY, 'stale', 'ok') AS st FROM custom_events GROUP BY grp ORDER BY grp";
-    let (_, stale_rows) = query_ok(fx.coord_addr(), stale_sql);
+    let (_, c_stale) = query_ok(fx.coord_addr(), stale_sql);
+    let (_, r_stale) = query_ok(fx.ref_addr(), stale_sql);
+    assert_eq!(c_stale, r_stale, "stale check must match single server");
     assert_eq!(
-        stale_rows,
+        c_stale,
         vec![
             vec![JsonValue::String("a".into()), JsonValue::String("ok".into())],
-            vec![JsonValue::String("b".into()), JsonValue::String("ok".into())],
-        ],
-        "customer table comparison must keep clock NULL (returning 'ok'): {stale_rows:?}"
+            vec![JsonValue::String("b".into()), JsonValue::String("stale".into())],
+            vec![JsonValue::String("mid".into()), JsonValue::String("ok".into())],
+        ]
     );
 
     for cmp_sql in [
@@ -826,37 +950,117 @@ fn coordinator_custom_table_clock_comparison_preserves_null_semantics() {
         "SELECT grp, max(ts) > now() AS r FROM custom_events GROUP BY grp ORDER BY grp",
         "SELECT grp, max(ts) >= now() AS r FROM custom_events GROUP BY grp ORDER BY grp",
         "SELECT grp, max(ts) BETWEEN now() - INTERVAL 1 DAY AND now() AS r FROM custom_events GROUP BY grp ORDER BY grp",
+        "SELECT grp, CASE max(ts) WHEN now() THEN 'eq' ELSE 'ne' END AS c FROM custom_events GROUP BY grp ORDER BY grp",
+        "SELECT grp, CASE max(ts) WHEN today() THEN 'eq' ELSE 'ne' END AS c FROM custom_events GROUP BY grp ORDER BY grp",
     ] {
-        let (_, rows) = query_ok(fx.coord_addr(), cmp_sql);
-        assert_eq!(rows.len(), 2, "rows for `{cmp_sql}`");
+        let (_, c_rows) = query_ok(fx.coord_addr(), cmp_sql);
+        let (_, r_rows) = query_ok(fx.ref_addr(), cmp_sql);
+        assert_eq!(c_rows, r_rows, "clock comparison mismatch for `{cmp_sql}`");
+    }
+    let (_, today_case) = query_ok(
+        fx.coord_addr(),
+        "SELECT grp, CASE max(ts) WHEN today() THEN 'eq' ELSE 'ne' END AS c FROM custom_events GROUP BY grp ORDER BY grp",
+    );
+    assert_eq!(
+        today_case[2],
+        vec![JsonValue::String("mid".into()), JsonValue::String("eq".into())],
+        "CASE max(ts) WHEN today() must match midnight row positively"
+    );
+
+    // 2. When the declared-type comparison gives no answer (unknown/non-temporal type Int64,
+    //    unsupported DateTime64(1, 2, 4, 5), or derived table), the clock stays NULL.
+    for col in ["n", "ts1", "ts2", "ts4", "ts5"] {
+        let null_stale = format!(
+            "SELECT grp, if(max({col}) < now() - INTERVAL 1 DAY, 'stale', 'ok') AS st FROM custom_events GROUP BY grp ORDER BY grp"
+        );
+        let (_, rows) = query_ok(fx.coord_addr(), &null_stale);
         for row in &rows {
             assert_eq!(
                 row[1],
-                JsonValue::Null,
-                "expected NULL for `{cmp_sql}`: {row:?}"
+                JsonValue::String("ok".into()),
+                "clock must stay NULL for `{null_stale}`: {row:?}"
+            );
+        }
+        for cmp_sql in [
+            format!("SELECT grp, max({col}) < now() AS r FROM custom_events GROUP BY grp ORDER BY grp"),
+            format!("SELECT grp, max({col}) BETWEEN now() - INTERVAL 1 DAY AND now() AS r FROM custom_events GROUP BY grp ORDER BY grp"),
+        ] {
+            let (_, cmp_rows) = query_ok(fx.coord_addr(), &cmp_sql);
+            for row in &cmp_rows {
+                assert_eq!(row[1], JsonValue::Null, "expected NULL for `{cmp_sql}`: {row:?}");
+            }
+        }
+        let case_sql = format!(
+            "SELECT grp, CASE max({col}) WHEN today() THEN 'eq' ELSE 'ne' END AS c FROM custom_events GROUP BY grp ORDER BY grp"
+        );
+        let (_, case_rows) = query_ok(fx.coord_addr(), &case_sql);
+        for row in &case_rows {
+            assert_eq!(
+                row[1],
+                JsonValue::String("ne".into()),
+                "CASE with clock must stay NULL for `{case_sql}`: {row:?}"
             );
         }
     }
 
-    let case_sql = "SELECT grp, CASE max(ts) WHEN now() THEN 'eq' ELSE 'ne' END AS c FROM custom_events GROUP BY grp ORDER BY grp";
-    let (_, case_rows) = query_ok(fx.coord_addr(), case_sql);
+    // Derived table outer clock stays rejected with 400 (unchanged from baseline).
+    let derived_sql = "SELECT grp, max(ts) < now() AS r FROM (SELECT grp, ts FROM custom_events) sub GROUP BY grp ORDER BY grp";
+    let (der_st, _, _, der_raw) = query_http(fx.coord_addr(), derived_sql);
     assert_eq!(
-        case_rows,
-        vec![
-            vec![JsonValue::String("a".into()), JsonValue::String("ne".into())],
-            vec![JsonValue::String("b".into()), JsonValue::String("ne".into())],
-        ],
-        "CASE with operand on customer table must keep clock NULL"
+        der_st, 400,
+        "derived table outer clock must stay 400 as in baseline, got {der_st}: {der_raw}"
     );
 
-    // Subtraction, coalesce, and if (outside comparison) still evaluate the plan clock.
+    // 3. DESCRIBE refused (400 / 403) or empty keeps clock NULL on customer table.
+    for (status, body, label) in [
+        (400u16, r#"{"error":"describe refused"}"#, "describe_400"),
+        (403u16, r#"{"error":"forbidden"}"#, "describe_403"),
+        (200u16, r#"{"columns":["name","type"],"rows":[]}"#, "describe_empty"),
+    ] {
+        let mut proxies = Vec::new();
+        let mut spec_parts = Vec::new();
+        for (sid, srv) in fx.shard_srvs.iter().enumerate() {
+            let (paddr, stop) =
+                spawn_describe_override_proxy(srv.addr.clone(), status, body.to_string());
+            spec_parts.push(format!("{sid}=http://{paddr}"));
+            proxies.push(stop);
+        }
+        let ring = parse_shard_spec(&spec_parts.join(",")).unwrap();
+        let proxy_coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+        let (_, p_stale) = query_ok(&proxy_coord.addr, stale_sql);
+        for row in &p_stale {
+            assert_eq!(
+                row[1],
+                JsonValue::String("ok".into()),
+                "{label}: clock must stay NULL when DESCRIBE is unavailable: {row:?}"
+            );
+        }
+        let (_, p_lt) = query_ok(
+            &proxy_coord.addr,
+            "SELECT grp, max(ts) < now() AS r FROM custom_events GROUP BY grp ORDER BY grp",
+        );
+        for row in &p_lt {
+            assert_eq!(
+                row[1],
+                JsonValue::Null,
+                "{label}: expected NULL when DESCRIBE is unavailable: {row:?}"
+            );
+        }
+        proxy_coord.stop();
+        for s in proxies {
+            s.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    // 4. Subtraction, coalesce, and if (outside comparison) still evaluate the plan clock.
     for ok_sql in [
         "SELECT grp, now() - max(ts) AS d FROM custom_events GROUP BY grp ORDER BY grp",
         "SELECT grp, coalesce(NULL, now() + count(*) * 0) AS c FROM custom_events GROUP BY grp ORDER BY grp",
         "SELECT grp, if(count(*) > 0, now(), 0) AS t FROM custom_events GROUP BY grp ORDER BY grp",
     ] {
         let (_, rows) = query_ok(fx.coord_addr(), ok_sql);
-        assert_eq!(rows.len(), 2, "rows for `{ok_sql}`");
+        assert_eq!(rows.len(), 3, "rows for `{ok_sql}`");
         for row in &rows {
             assert!(
                 row[1].as_i64().is_some_and(|v| v > 0),
