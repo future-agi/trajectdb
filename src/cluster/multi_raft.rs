@@ -38674,6 +38674,436 @@ mod tests {
     }
 
     #[test]
+    fn replicated_rollup_fill_keeps_live_where_and_delete_parity_by_apply_level() -> Result<()> {
+        let start_ns = 1_760_000_000_000_000_000u64;
+        let tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let make_call = |span_hex: &str, end_ns: u64, status: crate::model::span::SpanStatus| {
+            Span {
+                trace_id: tid,
+                span_id: SpanId::from_hex(span_hex).unwrap(),
+                name: "chat".into(),
+                start_ns,
+                end_ns,
+                status,
+                ..Span::default()
+            }
+        };
+
+        for level in [crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE, 2u32] {
+            let dir = temp_dir(&format!("rollup_fill_keeps_live_where_l{level}"));
+            let (db_a, group_a) = open_rollup_fill_replica(&dir.join("a"), level)?;
+            let (db_b, group_b) = open_rollup_fill_replica(&dir.join("b"), level)?;
+
+            let setup = [
+                RaftLogEntry {
+                    index: 11,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: "CREATE TABLE t (n Int64) ENGINE = MergeTree ORDER BY n".into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 12,
+                    term: 1,
+                    command: MultiRaftCmd::insert_custom_rows(
+                        1,
+                        "t".into(),
+                        r#"[{"n":1}]"#.into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 13,
+                    term: 1,
+                    command: MultiRaftCmd::from_spans(
+                        1,
+                        &[
+                            make_call("00f067aa0ba902b7", 0, crate::model::span::SpanStatus::Unset),
+                            make_call("00f067aa0ba902b8", 0, crate::model::span::SpanStatus::Unset),
+                        ],
+                    )
+                    .to_log_bytes(level),
+                },
+            ];
+            for e in &setup {
+                assert!(group_a.apply_single_entry(e, true)?.apply_error.is_none());
+                assert!(group_b.apply_single_entry(e, false)?.apply_error.is_none());
+            }
+
+            let (cut_released, resume) = db_b.pause_next_rollup_create();
+            let create_entry = RaftLogEntry {
+                index: 14,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW open_calls BUCKET 60s WHERE status = 'UNSET' METRICS COUNT"
+                        .into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&create_entry, true)?.apply_error.is_none());
+            db_a.wait_for_pending_rollup_backfills();
+            assert!(group_b.apply_single_entry(&create_entry, false)?.apply_error.is_none());
+            cut_released
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("replica b background fill paused");
+
+            let update_entry = RaftLogEntry {
+                index: 15,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[make_call(
+                        "00f067aa0ba902b7",
+                        start_ns + 2_000_000_000,
+                        crate::model::span::SpanStatus::Ok,
+                    )],
+                )
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&update_entry, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&update_entry, false)?.apply_error.is_none());
+
+            resume.send(()).unwrap();
+            db_b.wait_for_pending_rollup_backfills();
+
+            let del_entry = RaftLogEntry {
+                index: 16,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "DELETE FROM t WHERE n < (SELECT count FROM rollup('open_calls'))".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&del_entry, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&del_entry, false)?.apply_error.is_none());
+
+            let cnt_a = db_a.query("SELECT count FROM rollup('open_calls')")?.rows[0][0].as_i64();
+            let cnt_b = db_b.query("SELECT count FROM rollup('open_calls')")?.rows[0][0].as_i64();
+            let rows_a = db_a.query("SELECT n FROM t")?.rows.len();
+            let rows_b = db_b.query("SELECT n FROM t")?.rows.len();
+
+            assert_eq!(cnt_a, Some(1), "level={level}: replica a count");
+            assert_eq!(rows_a, 1, "level={level}: replica a keeps row of t");
+            if level >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE {
+                assert_eq!(cnt_b, Some(1), "level 3: paused replica b count must match 1");
+                assert_eq!(rows_b, 1, "level 3: paused replica b must keep row of t");
+            } else {
+                assert_eq!(cnt_b, Some(2), "level 2: paused replica b keeps earlier count 2");
+                assert_eq!(rows_b, 0, "level 2: paused replica b deletes row of t");
+            }
+
+            drop(group_a);
+            drop(group_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_rollup_fill_keeps_live_version_zero_max_refuses_when_changed_and_answers_when_unchanged()
+        -> Result<()>
+    {
+        let level = crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE;
+        let start_ns = 1_760_000_040_000_001_000u64;
+        let tid = TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+        let sid = SpanId::from_hex("00f067aa0ba902b7").unwrap();
+        let make_sp = |cost: f64| Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "llm".into(),
+            model: "m1".into(),
+            start_ns,
+            end_ns: start_ns + 50_000_000,
+            cost_usd: cost,
+            ..Span::default()
+        };
+
+        for (label, live_cost, expect_refuse) in [("changed", 1.0, true), ("unchanged", 5.0, false)]
+        {
+            let dir = temp_dir(&format!("rollup_fill_v0_max_{label}"));
+            let (db_a, group_a) = open_rollup_fill_replica(&dir.join("a"), level)?;
+            let (db_b, group_b) = open_rollup_fill_replica(&dir.join("b"), level)?;
+
+            let e1 = RaftLogEntry {
+                index: 11,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[make_sp(5.0)]).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e1, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e1, false)?.apply_error.is_none());
+
+            let (cut_released, resume) = db_b.pause_next_rollup_create();
+            let e2 = RaftLogEntry {
+                index: 12,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(cost_usd)".into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e2, true)?.apply_error.is_none());
+            db_a.wait_for_pending_rollup_backfills();
+            assert!(group_b.apply_single_entry(&e2, false)?.apply_error.is_none());
+            cut_released
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("replica b background fill paused");
+
+            let e3 = RaftLogEntry {
+                index: 13,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &[make_sp(live_cost)]).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e3, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e3, false)?.apply_error.is_none());
+
+            resume.send(()).unwrap();
+            db_b.wait_for_pending_rollup_backfills();
+
+            if expect_refuse {
+                let err_a = db_a
+                    .query("SELECT * FROM rollup('r_max')")
+                    .expect_err("replica a must refuse");
+                let err_b = db_b
+                    .query("SELECT * FROM rollup('r_max')")
+                    .expect_err("replica b must refuse");
+                assert!(err_a.to_string().contains("non-retractable"), "got: {err_a}");
+                assert!(err_b.to_string().contains("non-retractable"), "got: {err_b}");
+            } else {
+                let qa = db_a.query("SELECT max_cost_usd FROM rollup('r_max')")?;
+                let qb = db_b.query("SELECT max_cost_usd FROM rollup('r_max')")?;
+                assert_eq!(qa.rows.len(), 1);
+                assert_eq!(qa.rows, qb.rows);
+                assert_eq!(qa.rows[0][0].as_f64(), Some(5.0));
+            }
+
+            drop(group_a);
+            drop(group_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_rollup_fill_keeps_live_where_error_max_and_max_groups_parity() -> Result<()> {
+        const MINUTE_NS: u64 = 60 * 1_000_000_000;
+        let base_ns = 1_760_000_040_000_001_000u64;
+        let make_v0 = |idx: u64,
+                       minute: u64,
+                       cost: f64,
+                       status: crate::model::span::SpanStatus| {
+            let mut tb = [0u8; 16];
+            tb[..8].copy_from_slice(&(idx + 1).to_be_bytes());
+            let start_ns = base_ns + minute * MINUTE_NS;
+            Span {
+                trace_id: TraceId(tb),
+                span_id: SpanId((idx + 1).to_be_bytes()),
+                name: "llm".into(),
+                model: "m1".into(),
+                start_ns,
+                end_ns: start_ns + 50_000_000,
+                cost_usd: cost,
+                status,
+                ..Span::default()
+            }
+        };
+
+        // Check 1: WHERE status = 'ERROR' METRICS MAX(cost_usd), resent with OK during fill.
+        // Level 3: both refuse. Level 2: finished server refuses, paused server still answers.
+        for level in [crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE, 2u32] {
+            let dir = temp_dir(&format!("rollup_v0_where_error_max_l{level}"));
+            let (db_a, group_a) = open_rollup_fill_replica(&dir.join("a"), level)?;
+            let (db_b, group_b) = open_rollup_fill_replica(&dir.join("b"), level)?;
+
+            let e1 = RaftLogEntry {
+                index: 11,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[make_v0(99, 0, 5.0, crate::model::span::SpanStatus::Error)],
+                )
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e1, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e1, false)?.apply_error.is_none());
+
+            let (cut_released, resume) = db_b.pause_next_rollup_create();
+            let e2 = RaftLogEntry {
+                index: 12,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW r_err BUCKET 60s WHERE status = 'ERROR' METRICS MAX(cost_usd)"
+                        .into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e2, true)?.apply_error.is_none());
+            db_a.wait_for_pending_rollup_backfills();
+            assert!(group_b.apply_single_entry(&e2, false)?.apply_error.is_none());
+            cut_released
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("replica b background fill paused");
+
+            let e3 = RaftLogEntry {
+                index: 13,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[make_v0(99, 0, 5.0, crate::model::span::SpanStatus::Ok)],
+                )
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e3, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e3, false)?.apply_error.is_none());
+
+            resume.send(()).unwrap();
+            db_b.wait_for_pending_rollup_backfills();
+
+            let err_a = db_a
+                .query("SELECT * FROM rollup('r_err')")
+                .expect_err("replica a must refuse");
+            assert!(err_a.to_string().contains("non-retractable"), "got: {err_a}");
+
+            if level >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE {
+                let err_b = db_b
+                    .query("SELECT * FROM rollup('r_err')")
+                    .expect_err("level 3: paused replica b must also refuse");
+                assert!(err_b.to_string().contains("non-retractable"), "got: {err_b}");
+            } else {
+                let qb = db_b.query("SELECT max_cost_usd FROM rollup('r_err')")?;
+                assert_eq!(qb.rows.len(), 1);
+                assert_eq!(qb.rows[0][0].as_f64(), Some(5.0));
+            }
+
+            drop(group_a);
+            drop(group_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Check 2: Level 3 with MAX_GROUPS 2 and the span in the oldest bucket (both forward and
+        // reverse file orders): both servers give the exact same outcome (both answer identically).
+        let level = crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE;
+        for reverse_order in [false, true] {
+            let dir = temp_dir(&format!("rollup_v0_where_error_max_groups_rev_{reverse_order}"));
+            let (db_a, group_a) = open_rollup_fill_replica(&dir.join("a"), level)?;
+            let (db_b, group_b) = open_rollup_fill_replica(&dir.join("b"), level)?;
+
+            let (file1, file2) = if reverse_order {
+                (
+                    vec![
+                        make_v0(3, 2, 6.0, crate::model::span::SpanStatus::Error),
+                        make_v0(4, 3, 7.0, crate::model::span::SpanStatus::Error),
+                    ],
+                    vec![
+                        make_v0(2, 1, 5.0, crate::model::span::SpanStatus::Error),
+                        make_v0(99, 0, 20.0, crate::model::span::SpanStatus::Error),
+                    ],
+                )
+            } else {
+                (
+                    vec![make_v0(99, 0, 20.0, crate::model::span::SpanStatus::Error)],
+                    vec![
+                        make_v0(2, 1, 5.0, crate::model::span::SpanStatus::Error),
+                        make_v0(3, 2, 6.0, crate::model::span::SpanStatus::Error),
+                        make_v0(4, 3, 7.0, crate::model::span::SpanStatus::Error),
+                    ],
+                )
+            };
+
+            let e1 = RaftLogEntry {
+                index: 11,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &file1).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e1, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e1, false)?.apply_error.is_none());
+            db_a.flush()?;
+            db_b.flush()?;
+
+            let e2 = RaftLogEntry {
+                index: 12,
+                term: 1,
+                command: MultiRaftCmd::from_spans(1, &file2).to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e2, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e2, false)?.apply_error.is_none());
+            db_a.flush()?;
+            db_b.flush()?;
+
+            let (cut_released, resume) = db_b.pause_next_rollup_create();
+            let e3 = RaftLogEntry {
+                index: 13,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: "CREATE ROLLUP VIEW r_err_mg BUCKET 60s WHERE status = 'ERROR' METRICS MAX(cost_usd) MAX_GROUPS 2"
+                        .into(),
+                    caller_role: None,
+                }
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e3, true)?.apply_error.is_none());
+            db_a.wait_for_pending_rollup_backfills();
+            assert!(group_b.apply_single_entry(&e3, false)?.apply_error.is_none());
+            cut_released
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("replica b background fill paused");
+
+            let e4 = RaftLogEntry {
+                index: 14,
+                term: 1,
+                command: MultiRaftCmd::from_spans(
+                    1,
+                    &[make_v0(99, 0, 20.0, crate::model::span::SpanStatus::Ok)],
+                )
+                .to_log_bytes(level),
+            };
+            assert!(group_a.apply_single_entry(&e4, true)?.apply_error.is_none());
+            assert!(group_b.apply_single_entry(&e4, false)?.apply_error.is_none());
+
+            resume.send(()).unwrap();
+            db_b.wait_for_pending_rollup_backfills();
+
+            let qa = db_a.query("SELECT * FROM rollup('r_err_mg')")?;
+            let qb = db_b.query("SELECT * FROM rollup('r_err_mg')")?;
+            assert_eq!(qa.columns, qb.columns, "reverse={reverse_order}: columns must match");
+            assert_eq!(qa.rows, qb.rows, "reverse={reverse_order}: rows must match");
+            assert_eq!(qa.rows.len(), 2, "reverse={reverse_order}: expected 2 retained buckets");
+            let max_col = qa
+                .columns
+                .iter()
+                .position(|c| c == "max_cost_usd")
+                .expect("max_cost_usd column present");
+            let vals: Vec<Option<f64>> = qa.rows.iter().map(|r| r[max_col].as_f64()).collect();
+            assert_eq!(vals, vec![Some(6.0), Some(7.0)]);
+
+            drop(group_a);
+            drop(group_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replicated_delete_reading_hll_rollup_matches_after_follower_reopen_without_flush()
         -> Result<()>
     {

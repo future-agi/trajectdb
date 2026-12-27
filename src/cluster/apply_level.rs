@@ -778,6 +778,13 @@ pub const LEVEL_VOICE_TELEMETRY_NULLS: u32 = 3;
 /// `v1.13.2` rollup registration and group-count-only eviction semantics.
 pub const LEVEL_ROLLUP_BUDGET_AND_VALIDATION: u32 = 3;
 
+/// First level at which a filling or rebuilding rollup view on local storage keeps newer live
+/// spans without `_version` (including ones not counted on arrival because of `WHERE`,
+/// `retained_from`, or a full view) ahead of older stored rows read from the pinned snapshot,
+/// and tracks lost changed non-retractable fill rows until the fill finishes. Below this level
+/// (levels 1 and 2) and in stateless S3 mode, filling views keep the earlier behavior.
+pub const LEVEL_ROLLUP_FILL_KEEPS_LIVE: u32 = 3;
+
 /// First level at which a filling or rebuilding rollup view with a non-retractable metric
 /// (`MIN`, `MAX`, `DDSKETCH`, or `HLL`) marks itself stale (`stale_non_retractable`) when a
 /// stored live row from the pinned snapshot loses to a newer view record (including a live row
