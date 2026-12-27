@@ -202,7 +202,7 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 **Immediate Mitigation:**
 1. **Do NOT run `OPTIMIZE TABLE` or `VACUUM` on a corrupted node** — quarantine the node from read/write traffic first (cordon pod or eject from load balancer).
 2. **In a 3-Replica Multi-Raft Cluster (1 node corrupted):**
-   - Stop the affected pod and preserve its PVC (copy corrupted files to forensics storage if desired). Do not wipe the volume: it also holds the member's durable Raft term and vote. Restart the member with its original identity, volume and peer list so Multi-Raft catches it up from the healthy quorum leader by log or snapshot. See [replica recovery](#46-multi-raft-quorum-loss-split-brain-recovery) before replacement.
+   - Stop the affected pod and preserve its PVC (copy corrupted files to forensics storage if desired). Do not wipe the volume: it also holds the member's durable Raft term and vote. Follow [one cluster server with a lost or damaged file](#one-member-lost-file). See [replica recovery](#46-multi-raft-quorum-loss-split-brain-recovery) before replacement.
 3. **In a Single-Node NVMe Deployment:**
    - Stop `trajectdb`, verify the latest off-box backup (`trajectdb verify-backup --backup ...`), and restore cleanly into a new directory (`trajectdb restore --backup ... --data-dir /var/lib/trajectdb-restored`). `RESTORE PITR` is a separate path that replays the complete main WAL from LSN 1 into its own target; it does not apply on top of a restored backup (see [Backup, Restore & PITR](backup-restore-pitr.md)).
 4. **If corruption is KMS-related (`encrypted chunk encountered without KMS KeyRing` or `AEAD error`):**
@@ -281,7 +281,7 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 **Immediate Mitigation:**
 - **Scenario A — Single Replica Down (2 of 3 Healthy, Quorum Intact):**
   - Cluster remains available for reads and writes. Investigate why the 1 failed pod crashed (OOM, disk full, node drain), resolve, and let it rejoin via Multi-Raft log or snapshot catch-up.
-  - Isolate the failed member and resolve storage or key errors. Restart a recoverable member with its original identity, data volume and peer list. Compare reads to the leader and verify applied indexes before returning it to service.
+  - Isolate the failed member and resolve storage or key errors. Restart a recoverable member with its original identity, data volume and peer list; if a bucket object or local file is lost or damaged, follow [one cluster server with a lost or damaged file](#one-member-lost-file). Compare reads to the leader and verify applied indexes before returning it to service.
 - **Scenario B — 2 of 3 Replicas Down (Quorum Lost):**
   - Writes pause safely (CP guarantee, no split-brain). Do **not** blindly delete PVCs of stopped replicas while the last healthy replica is running.
   - Restore at least one crashed replica back onto its existing PVC so 2 of 3 nodes form quorum cleanly. Pause client writes and fence disconnected processes first. Verify a single leader and reconcile accepted writes. Do not start a competing group using the same object prefixes.
@@ -296,6 +296,15 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 2. Start a new, isolated group with fresh volumes, separate object prefixes, new peer identities, complete replica groups and provisioned keys. Never clone a single survivor's Raft metadata onto all members. Wait for a leader and verify that the destination starts empty.
 3. Recreate schemas and replay the authoritative upstream data through the new coordinator, preserving identifiers, order and erasures. Use the same ingestion APIs as the application. Check transport errors and OTLP partial rejections. A local backup alone is not a quorum bootstrap command.
 4. Verify applied indexes have caught up with the committed index. Compare known rows and counts on each member and through the coordinator to the cutoff. Exercise a test write and read. Reconcile the buffered tail before switching clients. Keep the old group fenced.
+
+### One cluster server with a lost or damaged file {#one-member-lost-file}
+
+A restart brings back only what this server missed since its last confirmed log position. It does not repair a lost or damaged file.
+
+- Keep the server stopped, with its data directory and prefix. Never start it on an empty directory or an older copy: it would forget votes, and confirmed rows of the shard can be lost.
+- Lost bucket object: [put the same object back](#missing-manifest-segment) under the same key, soon. The leader shortens its log after at most 4,096 entries or 128 MiB. Then this server gets a snapshot, which lacks spans from `/api/v1/edge/sync`, branches, the Iceberg catalog and media bytes.
+- No copy of the object, or a damaged local file without `--object-store-primary`: this release cannot refill the server. Two of three servers go on, but one more failure stops writes. Plan a [new group](#reseed-after-permanent-majority-loss).
+- Until then the shard stays at its apply level, and a reader that lists a prefix with a missing object does not start again.
 
 ---
 
@@ -327,7 +336,7 @@ On `v1.13.2`, running `APPLY RETENTION` on an `--object-store-primary` server co
 
 **On a cluster:** Each server has its own object-store prefix, its own encryption key (and `kms/envelopes.json` when using `--kms-provider`), and its own local `segments/MANIFEST`.
 - After a `v1.13.2` retention run that damaged multiple servers, inspect and repair each affected server against its own prefix and data directory.
-- For any other loss of an object on **one** server, do not use `--drop-missing-segment` and do not empty its data directory: the server would miss rows for good, or acknowledged rows of the whole shard could be lost. Restore the object from a bucket version or a backup. Until then leave this server stopped and keep its directory and its prefix; the other servers hold all rows and go on as long as a majority runs, so do not restart them without need.
+- For any other loss of an object on **one** server, do not use `--drop-missing-segment` and do not empty its data directory: the server would miss rows for good, or acknowledged rows of the whole shard could be lost. Restore the object from a bucket version or a backup. Until then leave this server stopped and keep its directory and its prefix; the other servers hold all rows and go on as long as a majority runs, so do not restart them without need. See [one cluster server with a lost or damaged file](#one-member-lost-file).
 
 #### Step 1: List missing segments without changing the manifest
 

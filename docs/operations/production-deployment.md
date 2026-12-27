@@ -561,7 +561,7 @@ Kubernetes rejects changes to `podManagementPolicy` on an existing StatefulSet. 
 
 1. Inspect `GET /api/v1/admin/scrub` to identify the corrupted segment path. Run offline `trajectdb scrub --data ...` only on a stopped copy. For a directory encrypted with a static KeyRing, add `--kms-key-file PATH` or `--kms-key-env VAR`.
 2. If running `--object-store-primary` or `--stateless-s3`, evict the local cached `.tseg` file and restart the shard to re-hydrate cleanly from S3.
-3. For local-only NVMe nodes, restore from the latest `BACKUP TO` snapshot + `RESTORE PITR` up to the last clean LSN.
+3. For local-only NVMe nodes, restore from the latest `BACKUP TO` snapshot + `RESTORE PITR` up to the last clean LSN. Never start a member of a Multi-Raft shard on a backup; see [one cluster server with a lost or damaged file](troubleshooting.md#one-member-lost-file).
 
 Stop writes to affected storage and preserve evidence. Check key availability before declaring corruption. Use [troubleshooting and reseeding](troubleshooting.md#46-multi-raft-quorum-loss-split-brain-recovery). Do not run offline `scrub`, `backup` or `doctor` against a running directory. Offline `backup` and `doctor` take no KeyRing, so do not run them against an encrypted directory. For a previously affected replica with an invalid high Raft term, preserve the complete volume, isolate the replica and check the remaining quorum before replacement. Deleting only the Raft metadata can leave application state inconsistent.
 
