@@ -103164,4 +103164,189 @@ mod routed_replication_tests {
         drop(follower_db);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn replicated_restore_from_tape_257mib_v1_and_v2_zeros_and_random_level3_gate() -> Result<()> {
+        let dir = temp_dir("replicated_tape_large_restore_l3");
+        let tape_dir = dir.join("tapes");
+        fs::create_dir_all(&tape_dir)?;
+        let size = 257usize * 1024 * 1024;
+        let expected_err_substr = format!(
+            "LZ4 declared output size {size} exceeds safety limit {}",
+            crate::codec::lz4::MAX_DECOMPRESSED_SIZE
+        );
+
+        let mut payload = vec![0u8; size];
+        let zeros_hash = crate::crypto::blake3::hash(&payload);
+        let zeros_lz4 = crate::codec::lz4::compress(&payload);
+
+        let v1_zeros = tape_dir.join("v1_zeros.ttape");
+        crate::storage::tiering::tests::build_handcrafted_v1_tape_for_test(
+            &v1_zeros,
+            "payload/large.bin",
+            &payload,
+            &zeros_lz4,
+        );
+        drop(zeros_lz4);
+
+        let v2_zeros = tape_dir.join("v2_zeros.ttape");
+        crate::storage::tiering::write_tape_archive(
+            &v2_zeros,
+            &[("payload/large.bin".into(), payload.clone())],
+        )?;
+
+        let run_case = |label: &str, tape_path: &std::path::Path, expected_hash: [u8; 32]| -> Result<()> {
+            let case_dir = dir.join(label);
+            let direct_dir = case_dir.join("direct");
+            let mut dcfg = DbConfig::new(&direct_dir);
+            dcfg.copy_allowed_dir = Some(tape_dir.clone());
+            let direct_db = TrajectDb::open(dcfg)?;
+            let drep = direct_db.restore_from_tape(tape_path)?;
+            assert!(drep.healthy, "{label}: direct restore must succeed");
+            let direct_file = direct_dir.join("payload/large.bin");
+            let direct_bytes = fs::read(&direct_file)?;
+            assert_eq!(direct_bytes.len(), size, "{label}: direct restore length mismatch");
+            assert_eq!(
+                crate::crypto::blake3::hash(&direct_bytes),
+                expected_hash,
+                "{label}: direct restore hash mismatch"
+            );
+            drop(direct_bytes);
+            drop(direct_db);
+            let _ = fs::remove_dir_all(&direct_dir);
+
+            let raft_data = case_dir.join("raft_data");
+            let raft_dir = case_dir.join("raft_state");
+            let mut rcfg = DbConfig::new(&raft_data);
+            rcfg.copy_allowed_dir = Some(tape_dir.clone());
+            let db = Arc::new(TrajectDb::open(rcfg)?);
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                Arc::clone(&db),
+            ))?;
+
+            let tape_sql = format!("RESTORE FROM TAPE '{}'", tape_path.display());
+            let body = format!(
+                "{{\"query\":{}}}",
+                crate::codec::json::JsonValue::String(tape_sql.clone()).to_canonical_string()
+            );
+            let make_http_entry = |index: u64, apply_level: u32| RaftLogEntry {
+                index,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(body.as_bytes()),
+                    headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                    auth_token: None,
+                    principal: Some(ReplicatedPrincipal {
+                        actor: "admin".into(),
+                        resolved_role: None,
+                        is_admin: true,
+                        is_superuser: true,
+                        can_write: true,
+                        tenant_scopes: Vec::new(),
+                        unscoped_single_tenant: false,
+                        auth_method: "local".into(),
+                    }),
+                }
+                .to_log_bytes_issued(apply_level, None, LogEnvelopeFlags::default()),
+            };
+
+            let restored_path = raft_data.join("payload/large.bin");
+
+            // Levels 1 and 2: MUST return HTTP 400 and record the entry without writing any file.
+            for (idx, lvl) in [(1u64, 1u32), (2u64, 2u32)] {
+                let outcome = group.apply_single_entry(&make_http_entry(idx, lvl), false)?;
+                let (status, resp_body) = outcome
+                    .http_response
+                    .as_ref()
+                    .expect("HTTP response must be recorded");
+                assert_eq!(
+                    *status,
+                    400,
+                    "{label} level {lvl}: expected HTTP 400, got {status} body={}",
+                    String::from_utf8_lossy(resp_body)
+                );
+                let body_str = String::from_utf8_lossy(resp_body);
+                assert!(
+                    body_str.contains(&expected_err_substr),
+                    "{label} level {lvl}: expected '{expected_err_substr}' in '{body_str}'"
+                );
+                assert!(
+                    !restored_path.exists(),
+                    "{label} level {lvl}: no file may be written on rejected restore"
+                );
+            }
+
+            // Level 3: MUST restore the exact 257 MiB file cleanly.
+            let l3_outcome = group.apply_single_entry(&make_http_entry(3, 3), false)?;
+            assert!(
+                l3_outcome.apply_error.is_none(),
+                "{label} level 3: unexpected apply_error {:?}",
+                l3_outcome.apply_error
+            );
+            assert_eq!(
+                l3_outcome.http_response.as_ref().map(|r| r.0),
+                Some(200),
+                "{label} level 3: expected HTTP 200, got {:?}",
+                l3_outcome
+                    .http_response
+                    .as_ref()
+                    .map(|(s, b)| (*s, String::from_utf8_lossy(b).into_owned()))
+            );
+            let l3_bytes = fs::read(&restored_path)?;
+            assert_eq!(l3_bytes.len(), size, "{label} level 3: restored length mismatch");
+            assert_eq!(
+                crate::crypto::blake3::hash(&l3_bytes),
+                expected_hash,
+                "{label} level 3: restored hash mismatch"
+            );
+            drop(l3_bytes);
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&case_dir);
+            Ok(())
+        };
+
+        run_case("v1_zeros", &v1_zeros, zeros_hash)?;
+        let _ = fs::remove_file(&v1_zeros);
+        run_case("v2_zeros", &v2_zeros, zeros_hash)?;
+        let _ = fs::remove_file(&v2_zeros);
+
+        // Now overwrite payload with 257 MiB pseudo-random (incompressible) bytes and test v1 & v2.
+        crate::storage::tiering::tests::fill_pseudo_random_for_test(&mut payload);
+        let rand_hash = crate::crypto::blake3::hash(&payload);
+        let rand_lz4 =
+            crate::storage::tiering::tests::make_lz4_raw_incompressible_frame_for_test(&payload);
+
+        let v1_rand = tape_dir.join("v1_rand.ttape");
+        crate::storage::tiering::tests::build_handcrafted_v1_tape_for_test(
+            &v1_rand,
+            "payload/large.bin",
+            &payload,
+            &rand_lz4,
+        );
+        drop(rand_lz4);
+
+        let v2_rand = tape_dir.join("v2_rand.ttape");
+        crate::storage::tiering::write_tape_archive(
+            &v2_rand,
+            &[("payload/large.bin".into(), payload)],
+        )?;
+
+        run_case("v1_rand", &v1_rand, rand_hash)?;
+        let _ = fs::remove_file(&v1_rand);
+        run_case("v2_rand", &v2_rand, rand_hash)?;
+        let _ = fs::remove_file(&v2_rand);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

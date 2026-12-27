@@ -104,6 +104,15 @@ pub(crate) fn decompress_vector_graph_legacy(input: &[u8]) -> Result<Vec<u8>> {
     decompress_with_cap(input, u32::MAX as usize)
 }
 
+/// Decompress a single-block `.ttape` version 1 entry payload up to the 32-bit
+/// frame length field limit (`u32::MAX`). Callers must verify both the full-tape
+/// CRC32C and the per-entry CRC32C before invoking this helper so all other callers
+/// stay bounded by `MAX_DECOMPRESSED_SIZE`.
+#[cfg(feature = "full")]
+pub(crate) fn decompress_tape_v1_legacy(input: &[u8]) -> Result<Vec<u8>> {
+    decompress_with_cap(input, u32::MAX as usize)
+}
+
 /// Decompress framed LZ4 block back to original bytes.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>> {
     decompress_bounded(input, MAX_DECOMPRESSED_SIZE)
@@ -406,5 +415,30 @@ mod tests {
         assert_eq!(decoded[0], 0x42);
         assert_eq!(decoded[orig_len / 2], 0x42);
         assert_eq!(decoded[orig_len - 1], 0x42);
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn test_lz4_decompress_tape_v1_legacy_allows_over_256mib() {
+        let orig_len = MAX_DECOMPRESSED_SIZE + 1;
+        let last_lits = LAST_LITERALS;
+        let match_len = orig_len - 1 - last_lits;
+        let mut frame = Vec::new();
+        frame.push(1u8); // lz4
+        frame.extend_from_slice(&(orig_len as u32).to_le_bytes());
+        frame.push((1u8 << 4) | 15u8);
+        frame.push(0x27);
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        write_extended_len((match_len - MIN_MATCH) - 15, &mut frame);
+        emit_last_literals(&[0x27; LAST_LITERALS], &mut frame);
+
+        assert!(decompress(&frame).is_err());
+        assert!(decompress_bounded(&frame, usize::MAX).is_err());
+
+        let decoded = decompress_tape_v1_legacy(&frame).unwrap();
+        assert_eq!(decoded.len(), orig_len);
+        assert_eq!(decoded[0], 0x27);
+        assert_eq!(decoded[orig_len / 2], 0x27);
+        assert_eq!(decoded[orig_len - 1], 0x27);
     }
 }

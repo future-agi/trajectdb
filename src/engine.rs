@@ -22585,6 +22585,9 @@ impl TrajectDb {
                 SpanId::new_random().to_hex()
             ))
         });
+        let legacy_max_entry_256mib = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_TAPE_LARGE_ENTRY_RESTORE,
+        );
         let (restore_res, any_chunk_written, _written_files, any_merge_chunks) =
             restore_tape_archive_checked_with_keyring_and_merge(
                 &validated_tape,
@@ -22592,6 +22595,7 @@ impl TrajectDb {
                 segments_only,
                 merge_dir.as_deref(),
                 kr.as_ref(),
+                legacy_max_entry_256mib,
                 |name, bytes| {
                     // The archive has already passed CRC and BLAKE3 verification.
                     // Decode its rows without writing over the destination segment.
@@ -22983,6 +22987,16 @@ impl TrajectDb {
         phase0_res?;
 
         // Phase 1: Snapshot candidate segments under brief READ lock (never hold write lock over network I/O!)
+        struct RetentionCandidate {
+            seg: Arc<ColumnarSegment>,
+            sid: u64,
+            path: PathBuf,
+            fname: String,
+            max_start: u64,
+            is_cold_remote: bool,
+            del_cnt: u64,
+            mounted_once: bool,
+        }
         let (policy, node_id, default_tape_dir, attached_cold, seg_meta) = {
             let db = self
                 .inner
@@ -22994,7 +23008,7 @@ impl TrajectDb {
                 let count = phase1_sid_counts.entry(s.zonemap.segment_id).or_insert(0);
                 *count = count.saturating_add(1);
             }
-            let meta: Vec<(u64, PathBuf, String, u64, bool, u64, bool)> = db
+            let meta: Vec<RetentionCandidate> = db
                 .columnar
                 .segments
                 .iter()
@@ -23007,15 +23021,16 @@ impl TrajectDb {
                         .unwrap_or("seg.tseg")
                         .to_string();
                     let sid = s.zonemap.segment_id;
-                    (
+                    RetentionCandidate {
+                        seg: Arc::clone(s),
                         sid,
-                        s.path.clone(),
+                        path: s.path.clone(),
                         fname,
-                        s.zonemap.max_start_ns,
-                        s.is_cold_remote(),
-                        s.deleted_row_count(),
-                        phase1_sid_counts.get(&sid) == Some(&1),
-                    )
+                        max_start: s.zonemap.max_start_ns,
+                        is_cold_remote: s.is_cold_remote(),
+                        del_cnt: s.deleted_row_count(),
+                        mounted_once: phase1_sid_counts.get(&sid) == Some(&1),
+                    }
                 })
                 .collect();
             (
@@ -23033,11 +23048,22 @@ impl TrajectDb {
         let mut cold_uploaded: Vec<(u64, String, bool)> = Vec::new();
         let mut cold_meta_only: Vec<u64> = Vec::new();
         let mut tape_sources: Vec<(String, PathBuf)> = Vec::new();
+        let mut tape_held_segs: Vec<Arc<ColumnarSegment>> = Vec::new();
         let mut tape_sids = Vec::new();
         let mut expire_sids: Vec<(u64, PathBuf)> = Vec::new();
         let mut rule_eval_expire_sids: Vec<(u64, PathBuf)> = Vec::new();
 
-        for (sid, path, fname, max_start, is_cold_remote, del_cnt, mounted_once) in seg_meta {
+        for RetentionCandidate {
+            seg,
+            sid,
+            path,
+            fname,
+            max_start,
+            is_cold_remote,
+            del_cnt,
+            mounted_once,
+        } in seg_meta
+        {
             let age_secs = now.saturating_sub(max_start) / 1_000_000_000;
             let target_tier = policy.evaluate_tier(age_secs);
             let is_pinned = self.branches.is_segment_pinned(sid);
@@ -23081,6 +23107,7 @@ impl TrajectDb {
                 StorageTier::ArchiveTape => {
                     if !is_pinned && del_cnt == 0 && mounted_once && path.exists() {
                         tape_sources.push((format!("segments/{fname}"), path));
+                        tape_held_segs.push(seg);
                         tape_sids.push(sid);
                     }
                 }
@@ -23122,6 +23149,8 @@ impl TrajectDb {
                     is_again_replay,
                     ..
                 } => {
+                    #[cfg(test)]
+                    self.pause_maintenance("retention_before_tape_write");
                     let (rep, hashes) =
                         write_tape_archive_from_files_with_hashes(&write_path, &tape_sources)?;
                     if is_again_replay {
@@ -23138,6 +23167,9 @@ impl TrajectDb {
         } else {
             (None, Vec::new())
         };
+        // Release held Phase 1 candidate segment Arcs now that tape writing is done so any
+        // segments merged away concurrently can be unlinked before Phase 3 commits.
+        drop(tape_held_segs);
 
         // Phase 3: Atomically commit metadata & manifests under brief WRITE lock
         // (TierManager persisted BEFORE unlinking any hot local segment!).
@@ -87084,6 +87116,220 @@ mod tests {
             );
             let qr = db.query("SELECT count(*) FROM spans").unwrap();
             assert_eq!(qr.rows[0][0], JsonValue::Int(1));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_to_tape_offload_and_retention_fail_on_valid_crc_undecodable_lz4() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_valid_crc_bad_lz4_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tape_dir = dir.join("tapes");
+        fs::create_dir_all(&tape_dir).unwrap();
+        let corrupt_lz4_keep_crcs = |tmp_path: &Path| {
+            let mut b = fs::read(tmp_path).unwrap();
+            assert_eq!(&b[0..4], b"TTAP");
+            let ver = u32::from_le_bytes(b[4..8].try_into().unwrap());
+            assert_eq!(ver, 1);
+            let entry_start = 16usize;
+            let mut pos = entry_start;
+            let mut path_len: usize = 0;
+            let mut shift = 0u32;
+            loop {
+                let byte = b[pos];
+                pos += 1;
+                path_len |= ((byte & 0x7F) as usize) << shift;
+                if (byte & 0x80) == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            pos += path_len + 32 + 8;
+            let comp_len = u32::from_le_bytes(b[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            assert!(comp_len >= 5);
+            // Replace LZ4 frame mode byte with invalid mode 0x7F, then recompute entry and full CRCs.
+            b[pos] = 0x7F;
+            let entry_crc_pos = pos + comp_len;
+            let new_entry_crc = crate::crypto::crc32c::crc32c(&b[entry_start..entry_crc_pos]);
+            b[entry_crc_pos..entry_crc_pos + 4].copy_from_slice(&new_entry_crc.to_le_bytes());
+            let payload_end = b.len() - 8;
+            let new_full_crc = crate::crypto::crc32c::crc32c(&b[..payload_end]);
+            b[payload_end..payload_end + 4].copy_from_slice(&new_full_crc.to_le_bytes());
+            fs::write(tmp_path, b).unwrap();
+        };
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.copy_allowed_dir = Some(tape_dir.clone());
+            let db = TrajectDb::open(cfg).unwrap();
+            let old_ns = 1_700_000_000_000_000_000u64;
+            db.ingest_spans(vec![Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "keep_on_valid_crc_bad_lz4".into(),
+                start_ns: old_ns,
+                end_ns: old_ns + 100,
+                ..Span::default()
+            }])
+            .unwrap();
+            db.flush().unwrap();
+
+            let segs_before: Vec<PathBuf> = db
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .map(|s| s.path.clone())
+                .collect();
+            assert!(!segs_before.is_empty());
+
+            // 1. ARCHIVE TO TAPE ... OFFLOAD: valid CRCs, invalid LZ4 -> DbError::Codec, 0 spans removed.
+            let tape_path = tape_dir.join("valid_crc_bad_lz4.ttape");
+            crate::storage::tiering::set_tape_before_verify_test_hook(Some(Box::new(
+                corrupt_lz4_keep_crcs,
+            )));
+            let err = db
+                .archive_to_tape(&tape_path, None, true)
+                .expect_err("offload must fail when LZ4 unpack fails even with valid CRCs");
+            assert!(
+                matches!(err, DbError::Codec(_)),
+                "expected Codec error (CRCs valid, LZ4 invalid), got: {err:?}"
+            );
+            assert!(!tape_path.exists());
+            for seg_path in &segs_before {
+                assert!(seg_path.exists());
+            }
+            assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0], JsonValue::Int(1));
+
+            // 2. APPLY RETENTION: valid CRCs, invalid LZ4 -> DbError::Codec, 0 spans removed.
+            db.set_retention_policy(RetentionPolicy {
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: Some(60),
+                expire_after_secs: None,
+                rules: Vec::new(),
+                ..RetentionPolicy::default()
+            })
+            .unwrap();
+            let ret_dir = tape_dir.join("ret");
+            crate::storage::tiering::set_tape_before_verify_test_hook(Some(Box::new(
+                corrupt_lz4_keep_crcs,
+            )));
+            let ret_err = db
+                .apply_retention(None, Some(&ret_dir), Some(old_ns + 3_600 * 1_000_000_000))
+                .expect_err("retention must fail when LZ4 unpack fails even with valid CRCs");
+            assert!(
+                matches!(ret_err, DbError::Codec(_)),
+                "expected Codec error on retention (CRCs valid, LZ4 invalid), got: {ret_err:?}"
+            );
+            if ret_dir.exists() {
+                assert!(fs::read_dir(&ret_dir).unwrap().next().is_none());
+            }
+            for seg_path in &segs_before {
+                assert!(seg_path.exists());
+            }
+            assert_eq!(db.query("SELECT count(*) FROM spans").unwrap().rows[0][0], JsonValue::Int(1));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_retention_survives_concurrent_merge_between_phase1_and_tape_write() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_retention_merge_race_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tape_dir = dir.join("tapes");
+        fs::create_dir_all(&tape_dir).unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let old_ns = 1_700_000_000_000_000_000u64;
+            for i in 0..2u64 {
+                db.ingest_spans(vec![Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("merge_race_span_{i}"),
+                    start_ns: old_ns + i * 1_000,
+                    end_ns: old_ns + i * 1_000 + 100,
+                    ..Span::default()
+                }])
+                .unwrap();
+                db.flush().unwrap();
+            }
+            let seg_paths_before: Vec<PathBuf> = db
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .map(|s| s.path.clone())
+                .collect();
+            assert_eq!(seg_paths_before.len(), 2);
+
+            db.set_retention_policy(RetentionPolicy {
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: Some(60),
+                expire_after_secs: None,
+                rules: Vec::new(),
+                ..RetentionPolicy::default()
+            })
+            .unwrap();
+
+            let (entered, resume) = db.maintenance_hook("retention_before_tape_write");
+            let db_bg = db.clone();
+            let tape_dir_bg = tape_dir.clone();
+            let now_ns = old_ns + 3_600 * 1_000_000_000;
+            let worker = std::thread::spawn(move || {
+                db_bg.apply_retention(None, Some(&tape_dir_bg), Some(now_ns))
+            });
+
+            entered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("retention must pause after Phase 1 and before tape write");
+
+            // Run a real segment merge while Phase 2 has not yet opened the Phase 1 segments.
+            db.compact().unwrap();
+            assert_eq!(
+                db.inner.read().unwrap().columnar.segments.len(),
+                1,
+                "compaction must merge the 2 candidate segments into 1"
+            );
+
+            resume.send(()).unwrap();
+            let rep = worker
+                .join()
+                .unwrap()
+                .expect("apply_retention must succeed when candidates were merged before tape write");
+            assert_eq!(
+                rep.get("moved_tape").and_then(JsonValue::as_i64),
+                Some(0),
+                "merged-away candidates must yield moved_tape == 0: {rep:?}"
+            );
+            let remaining_files: Vec<_> = fs::read_dir(&tape_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert!(
+                remaining_files.is_empty(),
+                "no stale tape or temp file may remain after concurrent merge: {remaining_files:?}"
+            );
+            for old_path in &seg_paths_before {
+                assert!(
+                    !old_path.exists(),
+                    "old merged segment {} should be unlinked once retention releases its Arcs",
+                    old_path.display()
+                );
+            }
+            assert_eq!(
+                db.query("SELECT count(*) FROM spans").unwrap().rows[0][0],
+                JsonValue::Int(2)
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }

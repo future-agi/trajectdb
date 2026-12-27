@@ -68,6 +68,7 @@
 //! - [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`]: treating only written SQL ordinals (`Expr::Ordinal`) as 1-based projection positions in `ORDER BY`/`GROUP BY` and clearing derived-table `ORDER BY` column names when substituted with expressions.
 //! - [`LEVEL_STRICT_ENUM_VALUES`]: leader and coordinator pre-check validation of `Enum8`/`Enum16` values.
 //! - [`LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG`]: rejecting non-UTC timezone arguments on temporal functions and accepting extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`.
+//! - [`LEVEL_TAPE_LARGE_ENTRY_RESTORE`]: restoring `.ttape` entries above 256 MiB (`268,435,456` bytes)—both chunked version 2 archives and legacy single-block version 1 archives up to 4 GiB per entry—inside replicated `RESTORE FROM TAPE` log entries (below level 3, replicated `RESTORE FROM TAPE` returns `DbError::Codec` matching `v1.13.2` before writing any file; `ARCHIVE TO TAPE` and `APPLY RETENTION` may write version 2 at every level).
 //! - [`LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT`]: 1-based integer `TUPLEELEMENT(Object, Int)` resolution via `_N` struct field names.
 //! - [`LEVEL_UINT64_TRUTHINESS`]: `UInt64` and wide-integer truthiness.
 //! - [`LEVEL_VECTOR_RANK_READS_ROWS`]: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
@@ -753,6 +754,13 @@ pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 /// (levels 1 and 2, including on scoped worker pool threads), replicated apply keeps `v1.13.2`
 /// behavior and ignores extra timezone arguments.
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
+
+/// First level at which replicated `RESTORE FROM TAPE` log entries restore `.ttape` archives
+/// containing an entry above 256 MiB (`268,435,456` bytes), whether encoded as chunked version 2
+/// or legacy single-block version 1 (up to 4 GiB per entry). Below it (levels 1 and 2),
+/// replicated `RESTORE FROM TAPE` returns `DbError::Codec` matching `v1.13.2` before writing any
+/// file; `ARCHIVE TO TAPE` and `APPLY RETENTION` may write version 2 at every level.
+pub const LEVEL_TAPE_LARGE_ENTRY_RESTORE: u32 = 3;
 
 /// First level at which Multi-Raft apply treats non-zero `UInt64` and wide-integer values as
 /// truthy in `json_truthy` and `expr_val_truthy` (including on scoped worker pool threads). Below
@@ -4154,6 +4162,20 @@ mod tests {
         {
             let _level = ApplyLevelScope::enter(LEVEL_EXPIRY_BY_FILE);
             assert!(apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
+        }
+    }
+
+    #[test]
+    fn tape_large_entry_restore_gate_uses_level_3() {
+        assert_eq!(LEVEL_TAPE_LARGE_ENTRY_RESTORE, 3);
+        assert!(!replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
+        for legacy_lvl in [1u32, LEVEL_TAPE_LARGE_ENTRY_RESTORE - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_TAPE_LARGE_ENTRY_RESTORE);
+            assert!(!replicated_apply_below(LEVEL_TAPE_LARGE_ENTRY_RESTORE));
         }
     }
 }

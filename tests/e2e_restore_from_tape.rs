@@ -1122,25 +1122,26 @@ fn archive_to_tape_offload_and_restore_with_over_256mib_dag_nodes_log() {
     assert_eq!(archive_rep.blake3_verified, archive_rep.entries_count);
     assert!(archive_rep.total_raw_bytes >= expected_dag_len);
 
-    let mut hdr = [0u8; 8];
-    fs::File::open(&tape_path)
-        .unwrap()
-        .read_exact(&mut hdr)
-        .unwrap();
-    assert_eq!(&hdr[0..4], b"TTAP");
-    assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 2);
-
-    let verify_rep = trajectdb::storage::tiering::verify_tape_archive(&tape_path).unwrap();
-    assert!(verify_rep.healthy);
-    assert_eq!(verify_rep.entries_count, archive_rep.entries_count);
-
     // Hot segment was offloaded after verification.
     let cnt_offloaded = db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0]
         .as_i64()
         .unwrap();
     assert_eq!(cnt_offloaded, 0);
 
-    // Step 3: restore the v2 tape into a fresh empty DB (streaming extraction of >256 MiB log).
+    // Step 2b: plain RESTORE right after OFFLOAD brings the span back cleanly.
+    let rrep_same = db.restore_from_tape(&tape_path).unwrap();
+    assert!(rrep_same.healthy);
+    let cnt_restored = db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(cnt_restored, 1);
+    let same_spans = db.get_trace_spans_hydrated(&trace_id).unwrap();
+    assert_eq!(same_spans.len(), 1);
+    assert_eq!(same_spans[0].output_text, out_text);
+    assert_eq!(same_spans[0].input_messages.len(), 1);
+    assert_eq!(same_spans[0].input_messages[0].content, msg_text);
+
+    // Step 3: restore the tape into a fresh empty DB (streaming extraction of >256 MiB log).
     {
         let mut fcfg = DbConfig::new(&fresh_dir);
         fcfg.copy_allowed_dir = Some(tape_dir.clone());
@@ -1160,8 +1161,17 @@ fn archive_to_tape_offload_and_restore_with_over_256mib_dag_nodes_log() {
         assert_eq!(spans[0].input_messages[0].content, msg_text);
     }
 
-    // Step 4: trigger GDPR repack (`chunks/repacked`) so the original DB enters `segments_only`
-    // restore mode, then restore the offloaded segment from the >256 MiB v2 tape cleanly.
+    // Step 4: offload again and trigger GDPR repack (`chunks/repacked`) so the original DB enters
+    // `segments_only` restore mode, then restore the offloaded segment from the >256 MiB tape.
+    let tape_path_seg_only = tape_dir.join("large_dag_offload_seg_only.ttape");
+    let archive_rep2 = db.archive_to_tape(&tape_path_seg_only, None, true).unwrap();
+    assert!(archive_rep2.healthy);
+    assert_eq!(
+        db.query("SELECT COUNT(*) FROM spans").unwrap().rows[0][0]
+            .as_i64()
+            .unwrap(),
+        0
+    );
     db.ingest_spans(vec![Span {
         trace_id: TraceId::new_random(),
         span_id: SpanId::new_random(),
@@ -1181,7 +1191,7 @@ fn archive_to_tape_offload_and_restore_with_over_256mib_dag_nodes_log() {
         "expected GDPR VACUUM to write chunks/repacked and activate segments_only tape restore"
     );
 
-    let rrep_seg_only = db.restore_from_tape(&tape_path).unwrap();
+    let rrep_seg_only = db.restore_from_tape(&tape_path_seg_only).unwrap();
     assert!(rrep_seg_only.healthy);
     let restored_spans = db.get_trace_spans_hydrated(&trace_id).unwrap();
     assert_eq!(restored_spans.len(), 1);

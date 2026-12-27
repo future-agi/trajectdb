@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::codec::json::{self, JsonValue};
 use crate::codec::{lz4, varint};
@@ -35,7 +34,6 @@ const TTAPE_MAX_PATH_BYTES: usize = 64 * 1024;
 /// Buffer size for streaming disk I/O, CRC32C, and live-file prefix comparisons.
 const TTAPE_IO_BUF_BYTES: usize = 1024 * 1024;
 
-static TTAPE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 type TapeBeforeVerifyHook = Box<dyn FnOnce(&Path)>;
@@ -859,11 +857,13 @@ fn read_varint_u64_from<R: Read>(reader: &mut R, max_bytes: u64) -> Result<(u64,
     Err(DbError::Corruption("truncated .ttape entry varint".into()))
 }
 
-/// Read segment entry headers `(file_name, blake3_hash)` from a `.ttape` archive without
-/// decompressing payloads. Reads from byte 16 per entry (varint name length <= 4096, name,
-/// 32-byte hash, 8+4 byte lengths, jumping over compressed payload and 4-byte CRC).
-/// Returns `Ok` only when the next entry name begins with `chunks/`, or when all entries were
-/// read and the file position equals `file_len - 8`; every other input returns `Err`.
+/// Read segment entry headers `(file_name, blake3_hash)` from a v1 or v2 `.ttape` archive
+/// without decompressing payloads. Reads from byte 16 per entry (varint name length <= 4096,
+/// name, 32-byte hash, 8-byte raw length, then either v1's 4-byte compressed length or v2's
+/// 8-byte chunk count and per-chunk compressed lengths, jumping over compressed payload and
+/// 4-byte entry CRC). Returns `Ok` only when the next entry name begins with `chunks/`, or
+/// when all entries were read and the file position equals `file_len - 8`; every other input
+/// returns `Err`.
 pub(crate) fn tape_segment_entries(path: impl AsRef<Path>) -> Result<Vec<(String, Hash256)>> {
     let mut file = File::open(path.as_ref())?;
     let file_len = file.metadata()?.len();
@@ -876,7 +876,7 @@ pub(crate) fn tape_segment_entries(path: impl AsRef<Path>) -> Result<Vec<(String
         return Err(DbError::Corruption("invalid .ttape magic header".into()));
     }
     let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-    if ver != TTAPE_VERSION_V1 {
+    if ver != TTAPE_VERSION_V1 && ver != TTAPE_VERSION_V2 {
         return Err(DbError::Corruption(format!("unsupported .ttape version {ver}")));
     }
     let entry_count = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
@@ -919,50 +919,173 @@ pub(crate) fn tape_segment_entries(path: impl AsRef<Path>) -> Result<Vec<(String
             .map_err(|e| DbError::Corruption(format!("non-UTF-8 .ttape entry name: {e}")))?;
 
         let meta_end = pos
-            .checked_add(32 + 8 + 4)
+            .checked_add(32 + 8)
             .ok_or_else(|| DbError::Corruption("tape entry header overflow".into()))?;
         if meta_end > payload_end {
             return Err(DbError::Corruption("truncated .ttape entry header".into()));
         }
-        let mut meta = [0u8; 44];
+        let mut meta = [0u8; 40];
         reader.read_exact(&mut meta)?;
         pos = meta_end;
+        let raw_len = u64::from_le_bytes(meta[32..40].try_into().unwrap());
 
-        let comp_len = u32::from_le_bytes(meta[40..44].try_into().unwrap()) as u64;
-        let skip = comp_len
-            .checked_add(4)
-            .ok_or_else(|| DbError::Corruption("tape entry length overflow".into()))?;
-        let next_pos = pos
-            .checked_add(skip)
-            .ok_or_else(|| DbError::Corruption("tape entry position overflow".into()))?;
-        if next_pos > payload_end {
-            return Err(DbError::Corruption("truncated .ttape entry payload".into()));
-        }
+        if ver == TTAPE_VERSION_V1 {
+            let cl_end = pos
+                .checked_add(4)
+                .ok_or_else(|| DbError::Corruption("tape entry header overflow".into()))?;
+            if cl_end > payload_end {
+                return Err(DbError::Corruption("truncated .ttape entry header".into()));
+            }
+            let mut cl_b = [0u8; 4];
+            reader.read_exact(&mut cl_b)?;
+            pos = cl_end;
 
-        if name.starts_with("chunks/") {
-            return Ok(segments);
-        }
-        let Some(seg_fname) = name.strip_prefix("segments/") else {
-            return Err(DbError::Corruption(format!(
-                "unexpected .ttape entry '{name}'"
-            )));
-        };
-        if seg_fname.is_empty()
-            || seg_fname.contains('/')
-            || seg_fname.contains('\\')
-            || seg_fname.contains('\0')
-            || !seg_fname.ends_with(".tseg")
-        {
-            return Err(DbError::Corruption(format!(
-                "invalid .ttape segment entry '{name}'"
-            )));
-        }
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&meta[0..32]);
-        segments.push((seg_fname.to_owned(), Hash256(hash)));
+            let comp_len = u32::from_le_bytes(cl_b) as u64;
+            let skip = comp_len
+                .checked_add(4)
+                .ok_or_else(|| DbError::Corruption("tape entry length overflow".into()))?;
+            let next_pos = pos
+                .checked_add(skip)
+                .ok_or_else(|| DbError::Corruption("tape entry position overflow".into()))?;
+            if next_pos > payload_end {
+                return Err(DbError::Corruption("truncated .ttape entry payload".into()));
+            }
 
-        reader.seek_relative(skip as i64)?;
-        pos = next_pos;
+            if name.starts_with("chunks/") {
+                return Ok(segments);
+            }
+            let Some(seg_fname) = name.strip_prefix("segments/") else {
+                return Err(DbError::Corruption(format!(
+                    "unexpected .ttape entry '{name}'"
+                )));
+            };
+            if seg_fname.is_empty()
+                || seg_fname.contains('/')
+                || seg_fname.contains('\\')
+                || seg_fname.contains('\0')
+                || !seg_fname.ends_with(".tseg")
+            {
+                return Err(DbError::Corruption(format!(
+                    "invalid .ttape segment entry '{name}'"
+                )));
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&meta[0..32]);
+            segments.push((seg_fname.to_owned(), Hash256(hash)));
+
+            reader.seek_relative(skip as i64)?;
+            pos = next_pos;
+        } else {
+            let cc_end = pos
+                .checked_add(8)
+                .ok_or_else(|| DbError::Corruption("tape entry header overflow".into()))?;
+            if cc_end > payload_end {
+                return Err(DbError::Corruption("truncated .ttape entry header".into()));
+            }
+            let mut cc_b = [0u8; 8];
+            reader.read_exact(&mut cc_b)?;
+            pos = cc_end;
+            let chunk_count = u64::from_le_bytes(cc_b);
+            if raw_len == 0 && chunk_count != 0 {
+                return Err(DbError::Corruption(format!(
+                    "non-zero chunk count ({chunk_count}) for empty .ttape entry '{name}'"
+                )));
+            }
+            if raw_len > 0 && chunk_count == 0 {
+                return Err(DbError::Corruption(format!(
+                    "zero chunk count for non-empty .ttape entry '{name}'"
+                )));
+            }
+            if payload_end.saturating_sub(pos) < 4 {
+                return Err(DbError::Corruption("truncated .ttape entry payload".into()));
+            }
+            let rem_payload = payload_end.saturating_sub(pos).saturating_sub(4);
+            if chunk_count > rem_payload / 9 {
+                return Err(DbError::Corruption(format!(
+                    "truncated .ttape chunk table for '{name}'"
+                )));
+            }
+
+            if name.starts_with("chunks/") {
+                if chunk_count > 0 {
+                    let cl_end = pos
+                        .checked_add(4)
+                        .ok_or_else(|| DbError::Corruption("tape entry payload overflow".into()))?;
+                    if cl_end > payload_end {
+                        return Err(DbError::Corruption("truncated .ttape entry payload".into()));
+                    }
+                    let mut cl_b = [0u8; 4];
+                    reader.read_exact(&mut cl_b)?;
+                    let chunk_comp_len = u32::from_le_bytes(cl_b) as u64;
+                    if chunk_comp_len > TTAPE_MAX_LZ4_FRAME_BYTES as u64 {
+                        return Err(DbError::Corruption(format!(
+                            "oversized chunk frame ({chunk_comp_len} bytes) in .ttape v2 for '{name}'"
+                        )));
+                    }
+                    let min_end = cl_end
+                        .checked_add(chunk_comp_len)
+                        .and_then(|v| v.checked_add(4))
+                        .ok_or_else(|| DbError::Corruption("tape entry position overflow".into()))?;
+                    if min_end > payload_end {
+                        return Err(DbError::Corruption("truncated .ttape entry payload".into()));
+                    }
+                }
+                return Ok(segments);
+            }
+
+            let Some(seg_fname) = name.strip_prefix("segments/") else {
+                return Err(DbError::Corruption(format!(
+                    "unexpected .ttape entry '{name}'"
+                )));
+            };
+            if seg_fname.is_empty()
+                || seg_fname.contains('/')
+                || seg_fname.contains('\\')
+                || seg_fname.contains('\0')
+                || !seg_fname.ends_with(".tseg")
+            {
+                return Err(DbError::Corruption(format!(
+                    "invalid .ttape segment entry '{name}'"
+                )));
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&meta[0..32]);
+            segments.push((seg_fname.to_owned(), Hash256(hash)));
+
+            for _ in 0..chunk_count {
+                let cl_end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| DbError::Corruption("tape entry payload overflow".into()))?;
+                if cl_end > payload_end {
+                    return Err(DbError::Corruption("truncated .ttape entry payload".into()));
+                }
+                let mut cl_b = [0u8; 4];
+                reader.read_exact(&mut cl_b)?;
+                pos = cl_end;
+                let chunk_comp_len = u32::from_le_bytes(cl_b) as u64;
+                if chunk_comp_len > TTAPE_MAX_LZ4_FRAME_BYTES as u64 {
+                    return Err(DbError::Corruption(format!(
+                        "oversized chunk frame ({chunk_comp_len} bytes) in .ttape v2 for '{name}'"
+                    )));
+                }
+                let after_chunk = pos
+                    .checked_add(chunk_comp_len)
+                    .ok_or_else(|| DbError::Corruption("tape entry position overflow".into()))?;
+                if after_chunk.checked_add(4).is_none_or(|e| e > payload_end) {
+                    return Err(DbError::Corruption("truncated .ttape entry payload".into()));
+                }
+                reader.seek_relative(chunk_comp_len as i64)?;
+                pos = after_chunk;
+            }
+            let next_pos = pos
+                .checked_add(4)
+                .ok_or_else(|| DbError::Corruption("tape entry position overflow".into()))?;
+            if next_pos > payload_end {
+                return Err(DbError::Corruption("truncated .ttape entry payload".into()));
+            }
+            reader.seek_relative(4)?;
+            pos = next_pos;
+        }
     }
 
     if pos != payload_end {
@@ -1035,13 +1158,16 @@ fn try_hard_link_tape(source: &Path, dest: &Path) -> std::io::Result<()> {
     fs::hard_link(source, dest)
 }
 
-/// Shared atomic tape-file writer used by both `write_tape_archive_with_hashes` and the
-/// no-hard-link put-aside copy path: creates `.tape-<16 hex of BLAKE3(file_name)>.tmp` with
-/// `File::create`, syncs its data, renames it into place, and syncs the parent directory.
-pub(crate) fn write_tape_file_atomically(
+/// Shared atomic tape-file writer with optional pre-rename verification: creates
+/// `.tape-<16 hex of BLAKE3(file_name)>.tmp` with `File::create` (reusing the same bounded
+/// temporary name across retries and long tape filenames), syncs its data, runs `verify`,
+/// renames it into place, and syncs the parent directory. Returning `Ok(None)` from
+/// `write_body` deletes the temporary file without renaming so the caller can retry.
+fn write_tape_file_atomically_checked<T, R>(
     dest: &Path,
-    write_body: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
+    write_body: impl FnOnce(&mut File) -> Result<Option<T>>,
+    verify: impl FnOnce(&Path, &T) -> Result<R>,
+) -> Result<Option<(T, R)>> {
     let fname = dest
         .file_name()
         .ok_or_else(|| DbError::InvalidArgument("tape path has no valid file name".into()))?;
@@ -1057,23 +1183,48 @@ pub(crate) fn write_tape_file_atomically(
         let _ = write!(&mut hex16, "{b:02x}");
     }
     let tmp = parent.join(format!(".tape-{hex16}.tmp"));
-    let write_res = (|| -> Result<()> {
+    let write_res = (|| -> Result<Option<(T, R)>> {
         let mut f = File::create(&tmp)?;
-        write_body(&mut f)?;
+        let Some(written) = write_body(&mut f)? else {
+            return Ok(None);
+        };
         f.sync_data()?;
-        Ok(())
+        drop(f);
+        let verified = verify(&tmp, &written)?;
+        Ok(Some((written, verified)))
     })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
+    let (written, verified) = match write_res {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            let _ = fs::remove_file(&tmp);
+            return Ok(None);
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
     #[cfg(test)]
     fire_after_tape_atomic_sync_hook(dest, &tmp)?;
-    fs::rename(&tmp, dest)?;
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     if let Ok(d) = crate::storage::kernel_io::DirSync::open(parent) {
         d.sync_all()?;
     }
-    Ok(())
+    Ok(Some((written, verified)))
+}
+
+/// Shared atomic tape-file writer used by both `write_tape_archive_sources` and the
+/// no-hard-link put-aside copy path: creates `.tape-<16 hex of BLAKE3(file_name)>.tmp` with
+/// `File::create`, syncs its data, renames it into place, and syncs the parent directory.
+pub(crate) fn write_tape_file_atomically(
+    dest: &Path,
+    write_body: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    write_tape_file_atomically_checked(dest, |f| write_body(f).map(|()| Some(())), |_, _| Ok(()))
+        .map(|_| ())
 }
 
 fn files_equal_bytes(a: &Path, b: &Path, expected_len: u64) -> std::io::Result<bool> {
@@ -1262,13 +1413,6 @@ impl<'a> TapeWriteSource<'a> {
     }
 }
 
-fn unique_tape_tmp_path(path: &Path) -> PathBuf {
-    let seq = TTAPE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut os = path.as_os_str().to_os_string();
-    os.push(format!(".{}.{seq}.tmp", std::process::id()));
-    PathBuf::from(os)
-}
-
 struct CrcWriter<W: Write> {
     inner: W,
     full_crc: u32,
@@ -1347,12 +1491,6 @@ fn write_tape_archive_sources(
     sources: &[TapeWriteSource<'_>],
     mut force_v2: bool,
 ) -> Result<(TapeArchiveReport, Vec<Hash256>)> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
     for src in sources {
         let rel = src.rel_path();
         if rel.len() > TTAPE_MAX_PATH_BYTES {
@@ -1372,43 +1510,18 @@ fn write_tape_archive_sources(
         } else {
             TTAPE_VERSION_V1
         };
-        let tmp = unique_tape_tmp_path(path);
-        let write_attempt = write_tape_tmp_file(&tmp, sources, version);
-        let (expected_entries, total_tape_bytes, need_retry_v2) = match write_attempt {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        if need_retry_v2 {
-            let _ = fs::remove_file(&tmp);
+        let outcome = write_tape_file_atomically_checked(
+            path,
+            |f| write_tape_tmp_file(f, sources, version),
+            |tmp, (expected_entries, total_tape_bytes)| {
+                run_tape_before_verify_test_hook(tmp);
+                verify_tape_archive_against(tmp, version, expected_entries, *total_tape_bytes)
+            },
+        )?;
+        let Some(((expected_entries, _total_tape_bytes), mut report)) = outcome else {
             force_v2 = true;
             continue;
-        }
-
-        run_tape_before_verify_test_hook(&tmp);
-
-        let verify_res =
-            verify_tape_archive_against(&tmp, version, &expected_entries, total_tape_bytes);
-        let mut report = match verify_res {
-            Ok(rep) => rep,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
         };
-
-        if let Err(e) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Ok(df) = crate::storage::kernel_io::DirSync::open(parent)
-        {
-            df.sync_all()?;
-        }
 
         report.tape_path = path.to_string_lossy().into_owned();
         let hashes = expected_entries
@@ -1422,19 +1535,18 @@ fn write_tape_archive_sources(
 type WrittenTapeEntries = Vec<(String, u64, [u8; 32])>;
 
 fn write_tape_tmp_file(
-    tmp: &Path,
+    file: &mut File,
     sources: &[TapeWriteSource<'_>],
     version: u32,
-) -> Result<(WrittenTapeEntries, u64, bool)> {
-    let f = File::create(tmp)?;
-    let mut writer = CrcWriter::new(BufWriter::with_capacity(TTAPE_IO_BUF_BYTES, f));
+) -> Result<Option<(WrittenTapeEntries, u64)>> {
+    let mut writer = CrcWriter::new(BufWriter::with_capacity(TTAPE_IO_BUF_BYTES, file));
     writer.write_tracked(TTAPE_MAGIC)?;
     writer.write_tracked(&version.to_le_bytes())?;
     writer.write_tracked(&(sources.len() as u64).to_le_bytes())?;
 
     let mut expected_entries = Vec::with_capacity(sources.len());
     let mut path_len_buf = Vec::with_capacity(10);
-    let mut io_buf = vec![0u8; TTAPE_IO_BUF_BYTES];
+    let mut io_buf = Vec::new();
     let mut chunk_buf = Vec::new();
 
     for src in sources {
@@ -1443,7 +1555,7 @@ fn write_tape_tmp_file(
             TapeWriteSource::Bytes(_, raw) => {
                 let raw_len = raw.len() as u64;
                 if version == TTAPE_VERSION_V1 && raw_len > TTAPE_V1_MAX_ENTRY_BYTES {
-                    return Ok((Vec::new(), 0, true));
+                    return Ok(None);
                 }
                 let digest = blake3::hash(raw);
                 writer.begin_entry();
@@ -1478,38 +1590,47 @@ fn write_tape_tmp_file(
             }
             TapeWriteSource::File(_, src_path) => {
                 let mut src_file = File::open(src_path)?;
-                let (raw_len, digest) = hash_file_streaming(&mut src_file, &mut io_buf)?;
-                if version == TTAPE_VERSION_V1 && raw_len > TTAPE_V1_MAX_ENTRY_BYTES {
-                    return Ok((Vec::new(), 0, true));
-                }
-                writer.begin_entry();
-                path_len_buf.clear();
-                varint::encode_u64(rel_path.len() as u64, &mut path_len_buf);
-                writer.write_tracked(&path_len_buf)?;
-                writer.write_tracked(rel_path.as_bytes())?;
-                writer.write_tracked(&digest)?;
-                writer.write_tracked(&raw_len.to_le_bytes())?;
-
-                let mut pass2_hasher = blake3::Blake3Hasher::new();
                 if version == TTAPE_VERSION_V1 {
-                    let raw_len_usize = usize::try_from(raw_len).map_err(|_| {
-                        DbError::Corruption("tape v1 entry size exceeds platform usize".into())
-                    })?;
-                    let mut raw = vec![0u8; raw_len_usize];
-                    src_file.read_exact(&mut raw)?;
-                    pass2_hasher.update(&raw);
-                    if pass2_hasher.finalize() != digest {
-                        return Err(DbError::Io(std::io::Error::other(format!(
-                            "source file '{rel_path}' changed while writing tape archive"
-                        ))));
+                    // Format 1: read source once and hash the in-memory buffer; read-back
+                    // verification proves the written frame decodes to the same BLAKE3 digest.
+                    let mut raw = Vec::new();
+                    (&mut src_file)
+                        .take(TTAPE_V1_MAX_ENTRY_BYTES + 1)
+                        .read_to_end(&mut raw)?;
+                    if raw.len() as u64 > TTAPE_V1_MAX_ENTRY_BYTES {
+                        return Ok(None);
                     }
+                    let raw_len = raw.len() as u64;
+                    let digest = blake3::hash(&raw);
+                    writer.begin_entry();
+                    path_len_buf.clear();
+                    varint::encode_u64(rel_path.len() as u64, &mut path_len_buf);
+                    writer.write_tracked(&path_len_buf)?;
+                    writer.write_tracked(rel_path.as_bytes())?;
+                    writer.write_tracked(&digest)?;
+                    writer.write_tracked(&raw_len.to_le_bytes())?;
+
                     let comp = lz4::compress(&raw);
                     let comp_len = u32::try_from(comp.len()).map_err(|_| {
                         DbError::Codec("tape entry compressed frame exceeds u32::MAX".into())
                     })?;
                     writer.write_tracked(&comp_len.to_le_bytes())?;
                     writer.write_tracked(&comp)?;
+                    writer.finish_entry_crc()?;
+                    expected_entries.push((rel_path.to_owned(), raw_len, digest));
                 } else {
+                    if io_buf.is_empty() {
+                        io_buf.resize(TTAPE_IO_BUF_BYTES, 0);
+                    }
+                    let (raw_len, digest) = hash_file_streaming(&mut src_file, &mut io_buf)?;
+                    writer.begin_entry();
+                    path_len_buf.clear();
+                    varint::encode_u64(rel_path.len() as u64, &mut path_len_buf);
+                    writer.write_tracked(&path_len_buf)?;
+                    writer.write_tracked(rel_path.as_bytes())?;
+                    writer.write_tracked(&digest)?;
+                    writer.write_tracked(&raw_len.to_le_bytes())?;
+
                     let chunk_count = raw_len.div_ceil(TTAPE_V2_CHUNK_BYTES as u64);
                     writer.write_tracked(&chunk_count.to_le_bytes())?;
                     let mut remaining = raw_len;
@@ -1519,7 +1640,6 @@ fn write_tape_tmp_file(
                             chunk_buf.resize(want, 0);
                         }
                         src_file.read_exact(&mut chunk_buf[..want])?;
-                        pass2_hasher.update(&chunk_buf[..want]);
                         let comp = lz4::compress(&chunk_buf[..want]);
                         let comp_len = u32::try_from(comp.len()).map_err(|_| {
                             DbError::Codec("tape chunk compressed frame exceeds u32::MAX".into())
@@ -1528,25 +1648,16 @@ fn write_tape_tmp_file(
                         writer.write_tracked(&comp)?;
                         remaining -= want as u64;
                     }
-                    if pass2_hasher.finalize() != digest {
-                        return Err(DbError::Io(std::io::Error::other(format!(
-                            "source file '{rel_path}' changed while writing tape archive"
-                        ))));
-                    }
+                    writer.finish_entry_crc()?;
+                    expected_entries.push((rel_path.to_owned(), raw_len, digest));
                 }
-                writer.finish_entry_crc()?;
-                expected_entries.push((rel_path.to_owned(), raw_len, digest));
             }
         }
     }
 
     let (mut buf_writer, total_bytes) = writer.write_footer()?;
     buf_writer.flush()?;
-    let inner_file = buf_writer
-        .into_inner()
-        .map_err(|e| DbError::Io(e.into_error()))?;
-    inner_file.sync_data()?;
-    Ok((expected_entries, total_bytes, false))
+    Ok(Some((expected_entries, total_bytes)))
 }
 
 pub type TapeEntries = Vec<(String, Vec<u8>)>;
@@ -1712,7 +1823,7 @@ impl TapeEntryVisitor for CollectAllTapeVisitor {
     }
 }
 
-fn open_and_verify_tape_header(file: &mut File) -> Result<(TapeHeader, u32)> {
+fn open_and_verify_tape_header(file: &mut File, verify_full_crc: bool) -> Result<(TapeHeader, u32)> {
     let file_len = file.metadata()?.len();
     if file_len < 24 {
         return Err(DbError::Corruption(
@@ -1740,27 +1851,29 @@ fn open_and_verify_tape_header(file: &mut File) -> Result<(TapeHeader, u32)> {
     let stored_full_crc = u32::from_le_bytes(footer_bytes[0..4].try_into().unwrap());
     let payload_end = file_len - 8;
 
-    // Pass 1 (streaming): verify full-tape CRC32C before decoding any entry.
-    file.seek(SeekFrom::Start(0))?;
-    let mut crc = 0u32;
-    let mut remaining = payload_end;
-    let mut io_buf = vec![0u8; TTAPE_IO_BUF_BYTES];
-    while remaining > 0 {
-        let want = remaining.min(io_buf.len() as u64) as usize;
-        file.read_exact(&mut io_buf[..want]).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                DbError::Corruption("truncated .ttape archive".into())
-            } else {
-                DbError::Io(e)
-            }
-        })?;
-        crc = crc32c_append(crc, &io_buf[..want]);
-        remaining -= want as u64;
-    }
-    if crc != stored_full_crc {
-        return Err(DbError::Corruption(
-            "full-tape CRC32C mismatch in .ttape".into(),
-        ));
+    if verify_full_crc {
+        // Streaming upfront pass: verify full-tape CRC32C before decoding any entry.
+        file.seek(SeekFrom::Start(0))?;
+        let mut crc = 0u32;
+        let mut remaining = payload_end;
+        let mut io_buf = vec![0u8; TTAPE_IO_BUF_BYTES];
+        while remaining > 0 {
+            let want = remaining.min(io_buf.len() as u64) as usize;
+            file.read_exact(&mut io_buf[..want]).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    DbError::Corruption("truncated .ttape archive".into())
+                } else {
+                    DbError::Io(e)
+                }
+            })?;
+            crc = crc32c_append(crc, &io_buf[..want]);
+            remaining -= want as u64;
+        }
+        if crc != stored_full_crc {
+            return Err(DbError::Corruption(
+                "full-tape CRC32C mismatch in .ttape".into(),
+            ));
+        }
     }
 
     let entry_count_u64 = u64::from_le_bytes(header_bytes[8..16].try_into().unwrap());
@@ -1786,6 +1899,8 @@ fn scan_and_verify_tape_entries<V: TapeEntryVisitor>(
     file: &mut File,
     header: &TapeHeader,
     header_crc: u32,
+    allow_legacy_v1_over_256mib: bool,
+    legacy_max_entry_256mib: bool,
     visitor: &mut V,
 ) -> Result<(TapeArchiveReport, Vec<VerifiedTapeEntryMeta>)> {
     file.seek(SeekFrom::Start(16))?;
@@ -1800,12 +1915,16 @@ fn scan_and_verify_tape_entries<V: TapeEntryVisitor>(
     let mut names = Vec::with_capacity(header.entry_count.min(4096));
     let mut total_raw = 0u64;
     let mut comp_buf: Vec<u8> = Vec::new();
+    let mut skip_buf: Vec<u8> = Vec::new();
 
     for idx in 0..header.entry_count {
         reader.begin_entry();
         let plen_u64 = reader.read_varint_u64()?;
         if plen_u64 > TTAPE_MAX_PATH_BYTES as u64 {
             return Err(DbError::Corruption("excessive .ttape path length".into()));
+        }
+        if plen_u64 > reader.limit.saturating_sub(reader.pos) {
+            return Err(DbError::Corruption("truncated .ttape entry header".into()));
         }
         let plen = plen_u64 as usize;
         let mut path_bytes = vec![0u8; plen];
@@ -1830,18 +1949,34 @@ fn scan_and_verify_tape_entries<V: TapeEntryVisitor>(
         let mut decoded_raw_len = 0u64;
 
         if header.version == TTAPE_VERSION_V1 {
-            let comp_len = reader.read_u32_le("truncated .ttape entry header")? as usize;
-            if comp_len > TTAPE_MAX_LZ4_FRAME_BYTES {
+            let comp_len_u64 = reader.read_u32_le("truncated .ttape entry header")? as u64;
+            let avail = reader.limit.saturating_sub(reader.pos);
+            if comp_len_u64.checked_add(4).is_none_or(|need| need > avail) {
+                return Err(DbError::Corruption("truncated .ttape payload".into()));
+            }
+            if !allow_legacy_v1_over_256mib && comp_len_u64 > TTAPE_MAX_LZ4_FRAME_BYTES as u64 {
                 return Err(DbError::Corruption(format!(
-                    "oversized compressed frame ({comp_len} bytes) in .ttape v1 for '{rel_path}'"
+                    "oversized compressed frame ({comp_len_u64} bytes) in .ttape v1 for '{rel_path}'"
                 )));
             }
+            let comp_len = usize::try_from(comp_len_u64).map_err(|_| {
+                DbError::Corruption("tape v1 compressed frame exceeds platform usize".into())
+            })?;
             comp_buf.resize(comp_len, 0);
             reader.read_exact_tracked(&mut comp_buf, "truncated .ttape payload")?;
             reader.verify_entry_crc(&rel_path)?;
 
-            let max_raw = usize::try_from(raw_len).unwrap_or(usize::MAX);
-            let raw = lz4::decompress_bounded(&comp_buf, max_raw)?;
+            let raw = if legacy_max_entry_256mib || !allow_legacy_v1_over_256mib {
+                let max_raw = usize::try_from(raw_len).unwrap_or(usize::MAX);
+                lz4::decompress_bounded(&comp_buf, max_raw)?
+            } else {
+                // Full-tape CRC32C and per-entry CRC32C have both passed; allow legacy v1 entries
+                // up to u32::MAX (4 GiB) to be read back.
+                lz4::decompress_tape_v1_legacy(&comp_buf)?
+            };
+            if comp_buf.capacity() > TTAPE_V2_CHUNK_BYTES * 2 {
+                comp_buf = Vec::new();
+            }
             if raw.len() as u64 != raw_len {
                 return Err(DbError::Corruption(format!(
                     "raw length mismatch in .ttape for '{rel_path}'"
@@ -1875,13 +2010,49 @@ fn scan_and_verify_tape_entries<V: TapeEntryVisitor>(
                 )));
             }
 
+            if legacy_max_entry_256mib && raw_len > TTAPE_V1_MAX_ENTRY_BYTES {
+                // Below apply level 3, replicated RESTORE FROM TAPE must match v1.13.2's Codec
+                // error before writing any file once the archive framing and entry CRC are valid.
+                if skip_buf.is_empty() {
+                    skip_buf.resize(TTAPE_IO_BUF_BYTES, 0);
+                }
+                for _ in 0..chunk_count {
+                    let comp_len_u64 = reader.read_u32_le("truncated .ttape payload")? as u64;
+                    if comp_len_u64 > TTAPE_MAX_LZ4_FRAME_BYTES as u64 {
+                        return Err(DbError::Corruption(format!(
+                            "oversized chunk frame ({comp_len_u64} bytes) in .ttape v2 for '{rel_path}'"
+                        )));
+                    }
+                    let avail = reader.limit.saturating_sub(reader.pos);
+                    if comp_len_u64.checked_add(4).is_none_or(|need| need > avail) {
+                        return Err(DbError::Corruption("truncated .ttape payload".into()));
+                    }
+                    let mut rem_chunk = comp_len_u64;
+                    while rem_chunk > 0 {
+                        let step = rem_chunk.min(skip_buf.len() as u64) as usize;
+                        reader.read_exact_tracked(&mut skip_buf[..step], "truncated .ttape payload")?;
+                        rem_chunk -= step as u64;
+                    }
+                }
+                reader.verify_entry_crc(&rel_path)?;
+                return Err(DbError::Codec(format!(
+                    "LZ4 declared output size {raw_len} exceeds safety limit {}",
+                    lz4::MAX_DECOMPRESSED_SIZE
+                )));
+            }
+
             for _ in 0..chunk_count {
-                let comp_len = reader.read_u32_le("truncated .ttape payload")? as usize;
-                if comp_len > TTAPE_MAX_LZ4_FRAME_BYTES {
+                let comp_len_u64 = reader.read_u32_le("truncated .ttape payload")? as u64;
+                if comp_len_u64 > TTAPE_MAX_LZ4_FRAME_BYTES as u64 {
                     return Err(DbError::Corruption(format!(
-                        "oversized chunk frame ({comp_len} bytes) in .ttape v2 for '{rel_path}'"
+                        "oversized chunk frame ({comp_len_u64} bytes) in .ttape v2 for '{rel_path}'"
                     )));
                 }
+                let avail = reader.limit.saturating_sub(reader.pos);
+                if comp_len_u64.checked_add(4).is_none_or(|need| need > avail) {
+                    return Err(DbError::Corruption("truncated .ttape payload".into()));
+                }
+                let comp_len = comp_len_u64 as usize;
                 comp_buf.resize(comp_len, 0);
                 reader.read_exact_tracked(&mut comp_buf, "truncated .ttape payload")?;
 
@@ -1959,12 +2130,18 @@ fn stream_entry_payload(
     version: u32,
     payload_end: u64,
     meta: &VerifiedTapeEntryMeta,
+    allow_legacy_v1_over_256mib: bool,
     mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     file.seek(SeekFrom::Start(meta.payload_offset))?;
     let mut reader = BufReader::with_capacity(TTAPE_IO_BUF_BYTES, &mut *file);
     let mut pos = meta.payload_offset;
-    let mut read_exact_bounded = |buf: &mut [u8]| -> Result<()> {
+    fn read_exact_bounded<R: Read>(
+        reader: &mut R,
+        pos: &mut u64,
+        payload_end: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
         let len = buf.len() as u64;
         if pos.checked_add(len).is_none_or(|end| end > payload_end) {
             return Err(DbError::Corruption("truncated .ttape payload".into()));
@@ -1976,27 +2153,39 @@ fn stream_entry_payload(
                 DbError::Io(e)
             }
         })?;
-        pos += len;
+        *pos += len;
         Ok(())
-    };
+    }
 
     let mut hasher = blake3::Blake3Hasher::new();
     let mut comp_buf = Vec::new();
 
     if version == TTAPE_VERSION_V1 {
         let mut len_b = [0u8; 4];
-        read_exact_bounded(&mut len_b)?;
-        let comp_len = u32::from_le_bytes(len_b) as usize;
-        if comp_len > TTAPE_MAX_LZ4_FRAME_BYTES {
+        read_exact_bounded(&mut reader, &mut pos, payload_end, &mut len_b)?;
+        let comp_len_u64 = u32::from_le_bytes(len_b) as u64;
+        let avail = payload_end.saturating_sub(pos);
+        if comp_len_u64.checked_add(4).is_none_or(|need| need > avail) {
+            return Err(DbError::Corruption("truncated .ttape payload".into()));
+        }
+        if !allow_legacy_v1_over_256mib && comp_len_u64 > TTAPE_MAX_LZ4_FRAME_BYTES as u64 {
             return Err(DbError::Corruption(format!(
-                "oversized compressed frame ({comp_len} bytes) in .ttape v1 for '{}'",
+                "oversized compressed frame ({comp_len_u64} bytes) in .ttape v1 for '{}'",
                 meta.rel_path
             )));
         }
+        let comp_len = usize::try_from(comp_len_u64).map_err(|_| {
+            DbError::Corruption("tape v1 compressed frame exceeds platform usize".into())
+        })?;
         comp_buf.resize(comp_len, 0);
-        read_exact_bounded(&mut comp_buf)?;
-        let max_raw = usize::try_from(meta.raw_len).unwrap_or(usize::MAX);
-        let raw = lz4::decompress_bounded(&comp_buf, max_raw)?;
+        read_exact_bounded(&mut reader, &mut pos, payload_end, &mut comp_buf)?;
+        let raw = if allow_legacy_v1_over_256mib {
+            lz4::decompress_tape_v1_legacy(&comp_buf)?
+        } else {
+            let max_raw = usize::try_from(meta.raw_len).unwrap_or(usize::MAX);
+            lz4::decompress_bounded(&comp_buf, max_raw)?
+        };
+        drop(comp_buf);
         if raw.len() as u64 != meta.raw_len {
             return Err(DbError::Corruption(format!(
                 "raw length mismatch in .ttape for '{}'",
@@ -2010,7 +2199,7 @@ fn stream_entry_payload(
     } else {
         let mut decoded_raw_len = 0u64;
         let mut cnt_b = [0u8; 8];
-        read_exact_bounded(&mut cnt_b)?;
+        read_exact_bounded(&mut reader, &mut pos, payload_end, &mut cnt_b)?;
         let chunk_count = u64::from_le_bytes(cnt_b);
         if meta.raw_len == 0 && chunk_count != 0 {
             return Err(DbError::Corruption(format!(
@@ -2033,16 +2222,21 @@ fn stream_entry_payload(
         }
         for _ in 0..chunk_count {
             let mut len_b = [0u8; 4];
-            read_exact_bounded(&mut len_b)?;
-            let comp_len = u32::from_le_bytes(len_b) as usize;
-            if comp_len > TTAPE_MAX_LZ4_FRAME_BYTES {
+            read_exact_bounded(&mut reader, &mut pos, payload_end, &mut len_b)?;
+            let comp_len_u64 = u32::from_le_bytes(len_b) as u64;
+            if comp_len_u64 > TTAPE_MAX_LZ4_FRAME_BYTES as u64 {
                 return Err(DbError::Corruption(format!(
-                    "oversized chunk frame ({comp_len} bytes) in .ttape v2 for '{}'",
+                    "oversized chunk frame ({comp_len_u64} bytes) in .ttape v2 for '{}'",
                     meta.rel_path
                 )));
             }
+            let avail = payload_end.saturating_sub(pos);
+            if comp_len_u64.checked_add(4).is_none_or(|need| need > avail) {
+                return Err(DbError::Corruption("truncated .ttape payload".into()));
+            }
+            let comp_len = comp_len_u64 as usize;
             comp_buf.resize(comp_len, 0);
-            read_exact_bounded(&mut comp_buf)?;
+            read_exact_bounded(&mut reader, &mut pos, payload_end, &mut comp_buf)?;
             let remaining_raw = meta.raw_len.saturating_sub(decoded_raw_len);
             let max_chunk_raw = usize::try_from(remaining_raw)
                 .unwrap_or(usize::MAX)
@@ -2085,14 +2279,22 @@ fn read_entry_payload_vec(
     version: u32,
     payload_end: u64,
     meta: &VerifiedTapeEntryMeta,
+    allow_legacy_v1_over_256mib: bool,
 ) -> Result<Vec<u8>> {
     let cap = usize::try_from(meta.raw_len)
         .map_err(|_| DbError::Corruption("tape entry size exceeds platform usize".into()))?;
     let mut out = Vec::with_capacity(cap.min(64 * 1024 * 1024));
-    stream_entry_payload(file, version, payload_end, meta, |chunk| {
-        out.extend_from_slice(chunk);
-        Ok(())
-    })?;
+    stream_entry_payload(
+        file,
+        version,
+        payload_end,
+        meta,
+        allow_legacy_v1_over_256mib,
+        |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -2103,7 +2305,9 @@ fn verify_tape_archive_against(
     expected_tape_bytes: u64,
 ) -> Result<TapeArchiveReport> {
     let mut file = File::open(tape_path)?;
-    let (header, header_crc) = open_and_verify_tape_header(&mut file)?;
+    // Skip the upfront full-CRC streaming pass during the writer's own read-back check:
+    // `scan_and_verify_tape_entries` computes and compares `full_crc` at the end of the scan.
+    let (header, header_crc) = open_and_verify_tape_header(&mut file, false)?;
     if header.version != expected_version {
         return Err(DbError::Corruption(format!(
             "tape read-back version mismatch (expected {expected_version}, got {})",
@@ -2117,8 +2321,15 @@ fn verify_tape_archive_against(
         )));
     }
     let mut visitor = NoopTapeVisitor;
-    let (report, metas) =
-        scan_and_verify_tape_entries(tape_path, &mut file, &header, header_crc, &mut visitor)?;
+    let (report, metas) = scan_and_verify_tape_entries(
+        tape_path,
+        &mut file,
+        &header,
+        header_crc,
+        false,
+        false,
+        &mut visitor,
+    )?;
     if metas.len() != expected_entries.len() {
         return Err(DbError::Corruption(format!(
             "tape read-back entry count mismatch (expected {}, got {})",
@@ -2145,10 +2356,17 @@ fn verify_tape_archive_against(
 pub fn verify_tape_archive(tape_path: impl AsRef<Path>) -> Result<TapeArchiveReport> {
     let path = tape_path.as_ref();
     let mut file = File::open(path)?;
-    let (header, header_crc) = open_and_verify_tape_header(&mut file)?;
+    let (header, header_crc) = open_and_verify_tape_header(&mut file, true)?;
     let mut visitor = NoopTapeVisitor;
-    let (report, _) =
-        scan_and_verify_tape_entries(path, &mut file, &header, header_crc, &mut visitor)?;
+    let (report, _) = scan_and_verify_tape_entries(
+        path,
+        &mut file,
+        &header,
+        header_crc,
+        true,
+        false,
+        &mut visitor,
+    )?;
     Ok(report)
 }
 
@@ -2159,10 +2377,17 @@ pub fn read_and_verify_tape_archive(
 ) -> Result<(TapeArchiveReport, TapeEntries)> {
     let path = tape_path.as_ref();
     let mut file = File::open(path)?;
-    let (header, header_crc) = open_and_verify_tape_header(&mut file)?;
+    let (header, header_crc) = open_and_verify_tape_header(&mut file, true)?;
     let mut visitor = CollectAllTapeVisitor::with_capacity(header.entry_count);
-    let (report, _) =
-        scan_and_verify_tape_entries(path, &mut file, &header, header_crc, &mut visitor)?;
+    let (report, _) = scan_and_verify_tape_entries(
+        path,
+        &mut file,
+        &header,
+        header_crc,
+        true,
+        false,
+        &mut visitor,
+    )?;
     Ok((report, visitor.entries))
 }
 
@@ -2241,6 +2466,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
         segments_only,
         None,
         key_ring,
+        false,
         check_segment,
     );
     (res, any_chunk, written)
@@ -2502,6 +2728,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
     segments_only: bool,
     merge_chunks_dir: Option<&Path>,
     key_ring: Option<&crate::crypto::aead::KeyRing>,
+    legacy_max_entry_256mib: bool,
     check_segment: impl Fn(&str, &[u8]) -> Result<()>,
 ) -> TapeRestoreMergeOutcome {
     let tape_path_ref = tape_path.as_ref();
@@ -2509,7 +2736,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
         Ok(f) => f,
         Err(e) => return (Err(e.into()), false, 0, false),
     };
-    let (header, header_crc) = match open_and_verify_tape_header(&mut tape_file) {
+    let (header, header_crc) = match open_and_verify_tape_header(&mut tape_file, true) {
         Ok(h) => h,
         Err(e) => return (Err(e), false, 0, false),
     };
@@ -2527,6 +2754,8 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
         &mut tape_file,
         &header,
         header_crc,
+        true,
+        legacy_max_entry_256mib,
         &mut visitor,
     ) {
         Ok(v) => v,
@@ -2568,6 +2797,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
                     header.version,
                     header.payload_end,
                     &metas[meta_idx],
+                    !legacy_max_entry_256mib,
                 ) {
                     Ok(b) => b,
                     Err(e) => return (Err(e), false, 0, false),
@@ -2600,6 +2830,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
                     header.version,
                     header.payload_end,
                     &metas[meta_idx],
+                    !legacy_max_entry_256mib,
                 ) {
                     Ok(b) => b,
                     Err(e) => return (Err(e), false, 0, false),
@@ -2649,6 +2880,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
                     header.version,
                     header.payload_end,
                     &metas[meta_idx],
+                    !legacy_max_entry_256mib,
                     |chunk| {
                         w.write_all(chunk)?;
                         Ok(())
@@ -2703,6 +2935,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
                         header.version,
                         header.payload_end,
                         &metas[meta_idx],
+                        !legacy_max_entry_256mib,
                         |chunk| {
                             w.write_all(chunk)?;
                             Ok(())
@@ -2725,7 +2958,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::crypto::crc32c::crc32c;
     use crate::model::ids::SpanId;
@@ -3353,6 +3586,237 @@ mod tests {
         assert_eq!(fs::read(&op1).unwrap(), o1);
         assert_eq!(fs::read(&op2).unwrap(), o2);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    pub(crate) fn build_handcrafted_v1_tape_for_test(
+        path: &Path,
+        entry_name: &str,
+        raw: &[u8],
+        raw_lz4_frame: &[u8],
+    ) {
+        let digest = blake3::hash(raw);
+        let mut f = File::create(path).unwrap();
+        let mut full_crc = 0u32;
+        let write_all = |f: &mut File, full_crc: &mut u32, bytes: &[u8]| {
+            f.write_all(bytes).unwrap();
+            *full_crc = crc32c_append(*full_crc, bytes);
+        };
+        write_all(&mut f, &mut full_crc, TTAPE_MAGIC);
+        write_all(&mut f, &mut full_crc, &TTAPE_VERSION_V1.to_le_bytes());
+        write_all(&mut f, &mut full_crc, &1u64.to_le_bytes());
+
+        let mut entry_crc = 0u32;
+        let write_entry = |f: &mut File, full_crc: &mut u32, entry_crc: &mut u32, bytes: &[u8]| {
+            f.write_all(bytes).unwrap();
+            *full_crc = crc32c_append(*full_crc, bytes);
+            *entry_crc = crc32c_append(*entry_crc, bytes);
+        };
+        let mut plen = Vec::new();
+        varint::encode_u64(entry_name.len() as u64, &mut plen);
+        write_entry(&mut f, &mut full_crc, &mut entry_crc, &plen);
+        write_entry(&mut f, &mut full_crc, &mut entry_crc, entry_name.as_bytes());
+        write_entry(&mut f, &mut full_crc, &mut entry_crc, &digest);
+        write_entry(&mut f, &mut full_crc, &mut entry_crc, &(raw.len() as u64).to_le_bytes());
+        let comp_len = u32::try_from(raw_lz4_frame.len()).unwrap();
+        write_entry(&mut f, &mut full_crc, &mut entry_crc, &comp_len.to_le_bytes());
+        write_entry(&mut f, &mut full_crc, &mut entry_crc, raw_lz4_frame);
+        write_all(&mut f, &mut full_crc, &entry_crc.to_le_bytes());
+        f.write_all(&full_crc.to_le_bytes()).unwrap();
+        f.write_all(TTAPE_MAGIC).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    pub(crate) fn make_lz4_raw_incompressible_frame_for_test(raw: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(5 + raw.len());
+        frame.push(0u8); // raw bypass mode
+        frame.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        frame.extend_from_slice(raw);
+        frame
+    }
+
+    pub(crate) fn fill_pseudo_random_for_test(buf: &mut [u8]) {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for chunk in buf.as_chunks_mut::<8>().0 {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let v = x.wrapping_mul(0x2545_f491_4f6c_dd1du64);
+            *chunk = v.to_le_bytes();
+        }
+    }
+
+    #[test]
+    fn tape_v1_legacy_257mib_zeros_and_random_direct_restore_and_v2_segment_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_v1_257mib_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let size = 257usize * 1024 * 1024;
+        let mut payload = vec![0u8; size];
+
+        // 1a. Format 1 with 257 MiB zeros (LZ4 compressed frame).
+        let zeros_hash = blake3::hash(&payload);
+        let zeros_lz4 = lz4::compress(&payload);
+        assert!(zeros_lz4.len() < 4 * 1024 * 1024);
+        let v1_zeros = dir.join("v1_zeros.ttape");
+        build_handcrafted_v1_tape_for_test(&v1_zeros, "payload/large.bin", &payload, &zeros_lz4);
+        drop(zeros_lz4);
+
+        let dst_v1_z = dir.join("dst_v1_z");
+        let rep = restore_tape_archive(&v1_zeros, &dst_v1_z)
+            .expect("direct restore of legacy v1 257 MiB zeros tape must succeed");
+        assert!(rep.healthy);
+        let got_z = fs::read(dst_v1_z.join("payload/large.bin")).unwrap();
+        assert_eq!(got_z.len(), size);
+        assert_eq!(blake3::hash(&got_z), zeros_hash);
+        drop(got_z);
+        let _ = fs::remove_dir_all(&dst_v1_z);
+        let _ = fs::remove_file(&v1_zeros);
+
+        // 1b. Format 1 with 257 MiB random bytes (raw mode-0 frame, comp_len = 257 MiB + 5).
+        fill_pseudo_random_for_test(&mut payload);
+        let rand_hash = blake3::hash(&payload);
+        let rand_lz4 = make_lz4_raw_incompressible_frame_for_test(&payload);
+        assert!(rand_lz4.len() > TTAPE_MAX_LZ4_FRAME_BYTES);
+        let v1_rand = dir.join("v1_rand.ttape");
+        build_handcrafted_v1_tape_for_test(&v1_rand, "payload/large.bin", &payload, &rand_lz4);
+        drop(rand_lz4);
+
+        let dst_v1_r = dir.join("dst_v1_r");
+        let rep_r = restore_tape_archive(&v1_rand, &dst_v1_r)
+            .expect("direct restore of legacy v1 257 MiB random tape must succeed");
+        assert!(rep_r.healthy);
+        let got_r = fs::read(dst_v1_r.join("payload/large.bin")).unwrap();
+        assert_eq!(got_r.len(), size);
+        assert_eq!(blake3::hash(&got_r), rand_hash);
+        drop(got_r);
+        let _ = fs::remove_dir_all(&dst_v1_r);
+        let _ = fs::remove_file(&v1_rand);
+
+        // 2. Format 2 tape_segment_entries: segments + chunks, segments-only, chunks-only, empty.
+        let seg1 = b"v2-segment-one".to_vec();
+        let seg2 = b"v2-segment-two".to_vec();
+        let v2_with_chunks = dir.join("v2_with_chunks.ttape");
+        let sources_wc = [
+            TapeWriteSource::Bytes("segments/seg_00000010.tseg", &seg1),
+            TapeWriteSource::Bytes("segments/seg_00000011.tseg", &seg2),
+            TapeWriteSource::Bytes("chunks/pack_00000001.pak", b"pack-bytes"),
+        ];
+        write_tape_archive_sources(&v2_with_chunks, &sources_wc, true).unwrap();
+        assert_eq!(
+            tape_segment_entries(&v2_with_chunks).unwrap(),
+            vec![
+                ("seg_00000010.tseg".into(), Hash256(blake3::hash(&seg1))),
+                ("seg_00000011.tseg".into(), Hash256(blake3::hash(&seg2))),
+            ]
+        );
+
+        let v2_segs_only = dir.join("v2_segs_only.ttape");
+        let sources_so = [TapeWriteSource::Bytes("segments/seg_00000012.tseg", &seg1)];
+        write_tape_archive_sources(&v2_segs_only, &sources_so, true).unwrap();
+        assert_eq!(
+            tape_segment_entries(&v2_segs_only).unwrap(),
+            vec![("seg_00000012.tseg".into(), Hash256(blake3::hash(&seg1)))]
+        );
+
+        let v2_chunks_only = dir.join("v2_chunks_only.ttape");
+        let sources_co = [TapeWriteSource::Bytes("chunks/pack_00000001.pak", b"pack-only")];
+        write_tape_archive_sources(&v2_chunks_only, &sources_co, true).unwrap();
+        assert!(tape_segment_entries(&v2_chunks_only).unwrap().is_empty());
+
+        let v2_empty = dir.join("v2_empty.ttape");
+        write_tape_archive_sources(&v2_empty, &[], true).unwrap();
+        assert!(tape_segment_entries(&v2_empty).unwrap().is_empty());
+
+        drop(payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tape_writer_overwrites_half_tmp_file_and_supports_250_byte_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_250b_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let long_name = format!("{}.ttape", "a".repeat(250 - 6));
+        assert_eq!(long_name.len(), 250);
+        let tape_path = dir.join(&long_name);
+
+        let digest = blake3::hash(long_name.as_bytes());
+        let mut hex16 = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex16, "{b:02x}");
+        }
+        let leftover_tmp = dir.join(format!(".tape-{hex16}.tmp"));
+        fs::write(&leftover_tmp, b"TTAP   half-written-leftover").unwrap();
+
+        let rep = write_tape_archive(
+            &tape_path,
+            &[("segments/seg_00000001.tseg".into(), b"hello-250".to_vec())],
+        )
+        .expect("250-byte tape filename with leftover half tmp file must succeed");
+        assert!(rep.healthy);
+
+        let files: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            files,
+            vec![long_name],
+            "directory must contain only the single final 250-byte tape file"
+        );
+        let vrep = verify_tape_archive(&tape_path).unwrap();
+        assert!(vrep.healthy);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tape_reader_rejects_oversized_comp_len_on_tiny_tape_without_allocating() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_tiny_complen_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        for ver in [TTAPE_VERSION_V1, TTAPE_VERSION_V2] {
+            let p = dir.join(format!("tiny_v{ver}.ttape"));
+            let mut buf = Vec::new();
+            buf.extend_from_slice(TTAPE_MAGIC);
+            buf.extend_from_slice(&ver.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            let name = b"segments/s.tseg";
+            varint::encode_u64(name.len() as u64, &mut buf);
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(&[0u8; 32]); // blake3
+            buf.extend_from_slice(&100u64.to_le_bytes()); // raw_len
+            if ver == TTAPE_VERSION_V2 {
+                buf.extend_from_slice(&1u64.to_le_bytes()); // chunk_count
+            }
+            let fake_comp_len = if ver == TTAPE_VERSION_V1 {
+                u32::MAX
+            } else {
+                lz4::MAX_DECOMPRESSED_SIZE as u32
+            };
+            buf.extend_from_slice(&fake_comp_len.to_le_bytes()); // oversized comp_len on tiny file
+            buf.extend_from_slice(&[0u8; 16]); // tiny tail (total tape ~100 bytes)
+            let full_crc = crate::crypto::crc32c::crc32c(&buf);
+            buf.extend_from_slice(&full_crc.to_le_bytes());
+            buf.extend_from_slice(TTAPE_MAGIC);
+            assert!(buf.len() < 128);
+            fs::write(&p, &buf).unwrap();
+
+            let err = verify_tape_archive(&p)
+                .expect_err("tiny tape claiming 256 MiB comp_len must fail");
+            assert!(
+                err.to_string().contains("truncated .ttape payload"),
+                "expected truncated payload error for v{ver}, got: {err}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
