@@ -24262,9 +24262,12 @@ impl TrajectDb {
     /// until that commit finishes. Outside replicated apply and at apply level 3+ (not in a
     /// single-server migration, which does not expire rows of pinned files as in v1.13.2), Phase 3
     /// replaces or retires branch-pinned and `.tdv`-marked shared-manifest segments through the
-    /// shared manifest only when every due living row and every locally hidden row is also due with
-    /// hidden rows included; otherwise pinned files keep local `.tdv` marks while the bucket object
-    /// stays, and unpinned files follow the apply-level-3 shared-manifest rules.
+    /// shared manifest when every due living row is also due with hidden rows included and every
+    /// locally hidden row is either due with hidden rows included (for files past policy expiry) or
+    /// named in the purge ledger at or above the file's `max_lsn` (for `.tdv`-marked shared-manifest
+    /// segments of any age); otherwise pinned files keep local `.tdv` marks while the bucket object
+    /// stays, and unpinned files with due living rows follow the apply-level-3 shared-manifest
+    /// rules.
     pub fn apply_retention(
         &self,
         cold_store: Option<&dyn ObjectStore>,
@@ -24544,6 +24547,7 @@ impl TrajectDb {
             del_cnt: u64,
             mounted_once: bool,
             has_live: bool,
+            is_manifest_backed: bool,
         }
         let (policy, node_id, default_tape_dir, attached_cold, seg_meta) = {
             let db = self
@@ -24566,7 +24570,8 @@ impl TrajectDb {
                     s.live_row_count() > 0
                         || (manifest_retention_v3
                             && is_manifest_backed_segment(s, &phase1_manifest_seg_prefix)
-                            && self.branches.is_segment_pinned(s.zonemap.segment_id))
+                            && (s.deleted_row_count() > 0
+                                || self.branches.is_segment_pinned(s.zonemap.segment_id)))
                 })
                 .map(|s| {
                     let fname = s
@@ -24585,6 +24590,10 @@ impl TrajectDb {
                         del_cnt: s.deleted_row_count(),
                         mounted_once: phase1_sid_counts.get(&sid) == Some(&1),
                         has_live: s.live_row_count() > 0,
+                        is_manifest_backed: is_manifest_backed_segment(
+                            s,
+                            &phase1_manifest_seg_prefix,
+                        ),
                     }
                 })
                 .collect();
@@ -24606,6 +24615,7 @@ impl TrajectDb {
         let mut tape_sids = Vec::new();
         let mut expire_sids: Vec<(u64, PathBuf)> = Vec::new();
         let mut rule_eval_expire_sids: Vec<(u64, PathBuf)> = Vec::new();
+        let mut marked_manifest_check_sids: Vec<(u64, PathBuf, StorageTier)> = Vec::new();
 
         for RetentionSegCandidate {
             sid,
@@ -24616,6 +24626,7 @@ impl TrajectDb {
             del_cnt,
             mounted_once,
             has_live,
+            is_manifest_backed,
         } in seg_meta
         {
             let age_secs = now.saturating_sub(max_start) / 1_000_000_000;
@@ -24629,33 +24640,31 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::Cold => {
-                    if !has_live || is_cold_remote || del_cnt > 0 || !mounted_once {
-                        continue; // zero-live, already offloaded, needs `.tdv` reclamation first, or shares a numeric segment_id
-                    }
-                    let cold_key = format!("cold/{node_id}/segments/{fname}");
-                    if let Some(store) = cold_store {
-                        if is_pinned {
-                            continue; // CoW branch pin protects local `.tseg` from unattached cold unlink
+                    if has_live && !is_cold_remote && del_cnt == 0 && mounted_once {
+                        let cold_key = format!("cold/{node_id}/segments/{fname}");
+                        if let Some(store) = cold_store {
+                            if !is_pinned {
+                                let bytes = fs::read(&path)?;
+                                store.put(&cold_key, &bytes)?;
+                                if !store.exists(&cold_key)? {
+                                    return Err(DbError::Io(std::io::Error::other(format!(
+                                        "cold offload verification failed: '{cold_key}' not present after PUT"
+                                    ))));
+                                }
+                                cold_uploaded.push((sid, cold_key, false));
+                            }
+                        } else if let Some(ref arc_store) = attached_cold {
+                            let bytes = fs::read(&path)?;
+                            arc_store.put(&cold_key, &bytes)?;
+                            if !arc_store.exists(&cold_key)? {
+                                return Err(DbError::Io(std::io::Error::other(format!(
+                                    "cold offload verification failed: '{cold_key}' not present after PUT"
+                                ))));
+                            }
+                            cold_uploaded.push((sid, cold_key, true));
+                        } else {
+                            cold_meta_only.push(sid);
                         }
-                        let bytes = fs::read(&path)?;
-                        store.put(&cold_key, &bytes)?;
-                        if !store.exists(&cold_key)? {
-                            return Err(DbError::Io(std::io::Error::other(format!(
-                                "cold offload verification failed: '{cold_key}' not present after PUT"
-                            ))));
-                        }
-                        cold_uploaded.push((sid, cold_key, false));
-                    } else if let Some(ref arc_store) = attached_cold {
-                        let bytes = fs::read(&path)?;
-                        arc_store.put(&cold_key, &bytes)?;
-                        if !arc_store.exists(&cold_key)? {
-                            return Err(DbError::Io(std::io::Error::other(format!(
-                                "cold offload verification failed: '{cold_key}' not present after PUT"
-                            ))));
-                        }
-                        cold_uploaded.push((sid, cold_key, true));
-                    } else {
-                        cold_meta_only.push(sid);
                     }
                 }
                 StorageTier::ArchiveTape => {
@@ -24672,7 +24681,11 @@ impl TrajectDb {
                             rule_eval_expire_sids.push((sid, path));
                         }
                     }
+                    continue;
                 }
+            }
+            if manifest_retention_v3 && is_manifest_backed && del_cnt > 0 {
+                marked_manifest_check_sids.push((sid, path, target_tier));
             }
         }
 
@@ -24785,6 +24798,8 @@ impl TrajectDb {
             keep_spans: Vec<Span>,
             kept_tier: StorageTier,
             drop_ids: Vec<[u8; 24]>,
+            min_lsn: u64,
+            max_lsn: u64,
         }
         let mut mixed_rewrites: Vec<MixedRetentionRewrite> = Vec::new();
         struct MixedPinnedSoftDelete {
@@ -25030,9 +25045,9 @@ impl TrajectDb {
                     .map(str::to_string)
                     .unwrap_or_else(|| seg.path.display().to_string());
                 let detail = if action == "skipping" {
-                    "hidden on this server only, not due"
+                    "hidden on this server only, neither due nor erased"
                 } else {
-                    "hidden rows that are not due leave the shared list with this file"
+                    "hidden rows that are neither due nor erased leave the shared list with this file"
                 };
                 eprintln!(
                     "[trajectdb] warning: retention {action} shared-manifest segment '{file_label}' ({hidden_count} hidden rows): {detail}"
@@ -25070,6 +25085,8 @@ impl TrajectDb {
             let needs_manifest_test = manifest_retention_v3 && is_manifest && (is_pinned || has_marks);
             let matched_path = seg.path.clone();
             let max_start_seg = seg.zonemap.max_start_ns;
+            let min_lsn = seg.zonemap.min_lsn;
+            let max_lsn = seg.zonemap.max_lsn;
             let mut keep_spans = Vec::new();
             let mut drop_ids = Vec::new();
             let mut drop_row_indices: Vec<u32> = Vec::new();
@@ -25117,27 +25134,45 @@ impl TrajectDb {
             let manifest_test_ok = if check_manifest_test {
                 let mut all_due = living_due_all_due_by_second;
                 if all_due && has_marks {
-                    let n = seg.zonemap.row_count as usize;
-                    let hidden_rows: Vec<usize> =
-                        (0..n).filter(|&i| seg.is_row_deleted(i)).collect();
-                    if !hidden_rows.is_empty() {
-                        let hidden_res = seg.visit_live_span_rows(&hidden_rows, |_, sp| {
-                            if all_due
-                                && eval_span_tier(
-                                    &sp,
-                                    max_start_seg,
-                                    second_matched_rules,
-                                    second_max_start,
-                                ) != StorageTier::Expired
-                            {
+                    let erased_hidden: Vec<u32> =
+                        match db.columnar.tape_purge_erased_hidden_rows(&seg) {
+                            Ok(rows) => rows,
+                            Err(err) => {
+                                if halt_on_rule_read {
+                                    return Err(map_replicated_retention_read_error(err));
+                                }
+                                all_due = false;
+                                Vec::new()
+                            }
+                        };
+                    if all_due {
+                        let n = seg.zonemap.row_count as usize;
+                        let unchecked_hidden_rows: Vec<usize> = (0..n)
+                            .filter(|&i| {
+                                seg.is_row_deleted(i)
+                                    && erased_hidden.binary_search(&(i as u32)).is_err()
+                            })
+                            .collect();
+                        if !unchecked_hidden_rows.is_empty() {
+                            let hidden_res =
+                                seg.visit_live_span_rows(&unchecked_hidden_rows, |_, sp| {
+                                    if all_due
+                                        && eval_span_tier(
+                                            &sp,
+                                            max_start_seg,
+                                            second_matched_rules,
+                                            second_max_start,
+                                        ) != StorageTier::Expired
+                                    {
+                                        all_due = false;
+                                    }
+                                });
+                            if let Err(err) = hidden_res {
+                                if halt_on_rule_read {
+                                    return Err(map_replicated_retention_read_error(err));
+                                }
                                 all_due = false;
                             }
-                        });
-                        if let Err(err) = hidden_res {
-                            if halt_on_rule_read {
-                                return Err(map_replicated_retention_read_error(err));
-                            }
-                            all_due = false;
                         }
                     }
                 }
@@ -25161,7 +25196,7 @@ impl TrajectDb {
                 is_pinned && !(manifest_retention_v3 && is_manifest && manifest_test_ok);
             if keep_spans.is_empty() {
                 if manifest_retention_v3 && seg.live_row_count() == 0 {
-                    if is_manifest && is_pinned && manifest_test_ok {
+                    if is_manifest && (is_pinned || has_marks) && manifest_test_ok {
                         silent_manifest_removes.push((sid, matched_path));
                     }
                 } else {
@@ -25202,6 +25237,82 @@ impl TrajectDb {
                 });
             }
         }
+        // For `.tdv`-marked shared-manifest segments younger than the policy expiry, only the
+        // purge ledger (at or above the segment's `max_lsn`) qualifies hidden rows for silent
+        // shared-manifest exchange or removal; any hidden row not named by the ledger leaves the
+        // bucket object intact.
+        for (sid, seg_path, target_tier) in marked_manifest_check_sids {
+            let Some(seg) = db
+                .columnar
+                .segments
+                .iter()
+                .find(|s| {
+                    s.zonemap.segment_id == sid && (!expiry_by_file || s.path == seg_path)
+                })
+                .cloned()
+            else {
+                continue;
+            };
+            if !is_manifest_backed_segment(&seg, &manifest_seg_prefix)
+                || seg.deleted_row_count() == 0
+            {
+                continue;
+            }
+            let matched_path = seg.path.clone();
+            let erased_hidden = match db.columnar.tape_purge_erased_hidden_rows(&seg) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    if halt_on_rule_read {
+                        return Err(map_replicated_retention_read_error(err));
+                    }
+                    log_manifest_not_due(&seg);
+                    continue;
+                }
+            };
+            let n = seg.zonemap.row_count as usize;
+            let all_hidden_erased = (0..n).all(|i| {
+                !seg.is_row_deleted(i) || erased_hidden.binary_search(&(i as u32)).is_ok()
+            });
+            if !all_hidden_erased {
+                log_manifest_not_due(&seg);
+                continue;
+            }
+            if seg.live_row_count() == 0 {
+                silent_manifest_removes.push((sid, matched_path));
+                continue;
+            }
+            let mut keep_spans = Vec::with_capacity(seg.live_row_count() as usize);
+            let read_res = seg.visit_live_span_bytes(|_, raw_row| {
+                keep_spans.push(Span::decode_bin(raw_row)?);
+                Ok(())
+            });
+            if let Err(err) = read_res {
+                if halt_on_rule_read {
+                    return Err(map_replicated_retention_read_error(err));
+                }
+                continue;
+            }
+            if keep_spans.is_empty() {
+                silent_manifest_removes.push((sid, matched_path));
+            } else {
+                let kept_tier = if target_tier == StorageTier::Warm && !seg.is_cold_remote() {
+                    StorageTier::Warm
+                } else {
+                    db.tier_manager
+                        .records
+                        .get(&sid)
+                        .map(|r| r.tier)
+                        .filter(|&t| t != StorageTier::Expired)
+                        .unwrap_or(StorageTier::Hot)
+                };
+                silent_manifest_mixed.push(SilentManifestMixedCleanup {
+                    old_sid: sid,
+                    old_path: matched_path,
+                    keep_spans,
+                    kept_tier,
+                });
+            }
+        }
         let mut expire_unlink_sids: Vec<(u64, PathBuf)> = Vec::new();
         let mut expire_soft_sids: Vec<(u64, PathBuf)> = Vec::new();
         for (sid, seg_path) in expire_sids {
@@ -25211,14 +25322,19 @@ impl TrajectDb {
                     && (s.live_row_count() > 0
                         || (manifest_retention_v3
                             && is_manifest_backed_segment(s, &manifest_seg_prefix)
-                            && self.branches.is_segment_pinned(sid)))
+                            && (s.deleted_row_count() > 0
+                                || self.branches.is_segment_pinned(sid))))
             }) else {
                 continue;
             };
             let is_manifest = is_manifest_backed_segment(seg, &manifest_seg_prefix);
             let is_pinned = self.branches.is_segment_pinned(sid);
             if seg.live_row_count() == 0 {
-                if manifest_retention_v3 && is_manifest && is_pinned && policy.rules.is_empty() {
+                if manifest_retention_v3
+                    && is_manifest
+                    && (is_pinned || seg.deleted_row_count() > 0)
+                    && policy.rules.is_empty()
+                {
                     silent_manifest_removes.push((sid, seg.path.clone()));
                 }
                 continue;

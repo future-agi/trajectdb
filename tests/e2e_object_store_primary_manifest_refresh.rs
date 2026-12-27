@@ -6543,49 +6543,106 @@ fn apply_retention_pinned_manifest_case16_old_run_then_longer_policy_and_delete_
 
     let now = now_unix_nanos();
     let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
-    let prefix = "ret-pinned-mixed/case16";
-    let writer_dir = TempDir::new("ret-pm-c16-writer");
-    let reader_dir = TempDir::new("ret-pm-c16-reader");
 
-    let (writer, old_key) =
-        seed_pinned_mixed_segment(writer_dir.path(), &store, prefix, now, old_ns, true);
+    for drop_branch_first in [false, true] {
+        let label = if drop_branch_first {
+            "branch-dropped"
+        } else {
+            "branch-kept"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-pinned-mixed/case16-{label}");
+        let writer_dir = TempDir::new(&format!("ret-pm-c16-w-{label}"));
+        let reader_l2_dir = TempDir::new(&format!("ret-pm-c16-rl2-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-pm-c16-r-{label}"));
+        let reader_after_reopen_dir = TempDir::new(&format!("ret-pm-c16-rr-{label}"));
 
-    {
-        let _scope = ApplyLevelScope::enter(2);
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, &prefix, now, old_ns, true);
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old run in case16");
+        }
+        writer.flush().expect("flush after old run");
+        if drop_branch_first {
+            writer.query("DROP BRANCH b").expect("drop branch b");
+        }
+
+        let mut ten_day_policy = retention_keep_policy_1d(now);
+        ten_day_policy.policy_id = "expire_10d_keep".into();
+        ten_day_policy.expire_after_secs = Some(10 * 86_400);
         writer
+            .set_retention_policy(ten_day_policy)
+            .expect("set 10d policy");
+        writer
+            .query("DELETE USER 'alice'")
+            .expect("DELETE USER alice in case16");
+
+        // Apply level 2 preserves legacy behavior: object remains and reader still sees 5.
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("level-2 run with 10d policy");
+        }
+        assert!(
+            store.exists(&old_key).unwrap(),
+            "case16 {label}: level-2 run must leave object in bucket"
+        );
+        let reader_l2 = open_primary_reader(reader_l2_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader_l2, 5, 5, &format!("case16 {label} level-2 reader"));
+        drop(reader_l2);
+
+        // Direct (level 3) run honors the purge ledger at >= max_lsn and replaces the segment.
+        let rep = writer
             .apply_retention(None, None, Some(now))
-            .expect("old run in case16");
+            .expect("direct run with 10d policy");
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(0),
+            "case16 {label}: silent manifest cleanup must report expired=0: {rep:?}"
+        );
+        assert_eq!(
+            rep.get("expired_spans").and_then(JsonValue::as_i64),
+            Some(0),
+            "case16 {label}: silent manifest cleanup must report expired_spans=0: {rep:?}"
+        );
+        assert!(
+            !store.exists(&old_key).unwrap(),
+            "case16 {label}: old shared-manifest object must be gone"
+        );
+        assert_keep_and_alice_counts(&writer, 5, 0, &format!("case16 {label} server"));
+        if !drop_branch_first {
+            assert_eq!(
+                count_rows_on_branch(
+                    &writer,
+                    "b",
+                    "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"
+                ),
+                5,
+                "case16 {label}: branch must still show 5 keep spans"
+            );
+        }
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader, 5, 0, &format!("case16 {label} reader"));
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_keep_and_alice_counts(&reopened, 5, 0, &format!("case16 {label} reopen"));
+        let reader_after_reopen =
+            open_primary_reader(reader_after_reopen_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(
+            &reader_after_reopen,
+            5,
+            0,
+            &format!("case16 {label} reader after reopen"),
+        );
     }
-    writer.flush().expect("flush after old run");
-
-    let mut ten_day_policy = retention_keep_policy_1d(now);
-    ten_day_policy.policy_id = "expire_10d_keep".into();
-    ten_day_policy.expire_after_secs = Some(10 * 86_400);
-    writer
-        .set_retention_policy(ten_day_policy)
-        .expect("set 10d policy");
-    writer
-        .query("DELETE USER 'alice'")
-        .expect("DELETE USER alice in case16");
-
-    writer
-        .apply_retention(None, None, Some(now))
-        .expect("direct run with 10d policy");
-
-    assert!(
-        store.exists(&old_key).unwrap(),
-        "case16: object must remain in bucket under 10-day policy"
-    );
-    assert_keep_and_alice_counts(&writer, 5, 0, "case16 server");
-
-    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
-    assert_keep_and_alice_counts(&reader, 5, 5, "case16 reader");
-    drop(reader);
-    drop(writer);
-
-    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
-    assert_keep_and_alice_counts(&reopened, 5, 0, "case16 reopen");
 }
 
 #[test]
@@ -6716,6 +6773,776 @@ fn apply_retention_pinned_manifest_case19_single_server_migration_keeps_v1132_be
             5,
             expected_server_alice,
             &format!("case19 {label} reopen"),
+        );
+    }
+}
+
+
+fn retention_keep_policy_10d(now: u64) -> trajectdb::storage::tiering::RetentionPolicy {
+    let mut p = retention_keep_policy_1d(now);
+    p.policy_id = "expire_10d_keep".into();
+    p.expire_after_secs = Some(10 * 86_400);
+    p
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case2_only_alice_purge_trace_and_integer_user42() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+
+    // 2a: Only alice in the file (branch kept and branch dropped).
+    for drop_branch_first in [false, true] {
+        let label = if drop_branch_first {
+            "only-alice-dropped"
+        } else {
+            "only-alice-kept"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-old-marks/case2-{label}");
+        let writer_dir = TempDir::new(&format!("ret-om-c2-w-{label}"));
+        let reader_l2_dir = TempDir::new(&format!("ret-om-c2-rl2-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-om-c2-r-{label}"));
+        let reader_reopen_dir = TempDir::new(&format!("ret-om-c2-rr-{label}"));
+
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, &prefix, now, old_ns, false);
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old run on alice-only segment");
+        }
+        writer.flush().expect("flush after old run");
+        if drop_branch_first {
+            writer.query("DROP BRANCH b").expect("drop branch b");
+        }
+
+        writer
+            .set_retention_policy(retention_keep_policy_10d(now))
+            .expect("set 10d policy");
+        writer
+            .query("DELETE USER 'alice'")
+            .expect("DELETE USER alice");
+
+        if !drop_branch_first {
+            {
+                let _scope = ApplyLevelScope::enter(2);
+                writer
+                    .apply_retention(None, None, Some(now))
+                    .expect("level-2 run on pinned alice-only");
+            }
+            assert!(
+                store.exists(&old_key).unwrap(),
+                "case2 {label}: level-2 run must keep pinned alice-only object"
+            );
+            let reader_l2 = open_primary_reader(reader_l2_dir.path(), &store, &prefix);
+            assert_eq!(
+                count_rows(&reader_l2, "SELECT COUNT(*) FROM spans WHERE user_id = 'alice'"),
+                5,
+                "case2 {label}: level-2 reader must still see 5"
+            );
+            drop(reader_l2);
+        }
+
+        let rep = writer
+            .apply_retention(None, None, Some(now))
+            .expect("direct run on alice-only under 10d policy");
+        assert_eq!(
+            rep.get("expired").and_then(JsonValue::as_i64),
+            Some(0),
+            "case2 {label}: expired must be 0: {rep:?}"
+        );
+        assert_eq!(
+            rep.get("expired_spans").and_then(JsonValue::as_i64),
+            Some(0),
+            "case2 {label}: expired_spans must be 0: {rep:?}"
+        );
+        assert!(
+            !store.exists(&old_key).unwrap(),
+            "case2 {label}: old alice-only object must be gone"
+        );
+        assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans"), 0);
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans"), 0);
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans"), 0);
+        let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, &prefix);
+        assert_eq!(count_rows(&reader_rr, "SELECT COUNT(*) FROM spans"), 0);
+    }
+
+    // 2b: PURGE TRACE for each hidden trace of alice (branch kept and branch dropped).
+    for drop_branch_first in [false, true] {
+        let label = if drop_branch_first {
+            "purge-trace-dropped"
+        } else {
+            "purge-trace-kept"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-old-marks/case2-{label}");
+        let writer_dir = TempDir::new(&format!("ret-om-c2-w-{label}"));
+        let reader_partial_dir = TempDir::new(&format!("ret-om-c2-rp-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-om-c2-r-{label}"));
+        let reader_reopen_dir = TempDir::new(&format!("ret-om-c2-rr-{label}"));
+
+        let (writer, old_key) =
+            seed_pinned_mixed_segment(writer_dir.path(), &store, &prefix, now, old_ns, true);
+
+        let alice_traces: Vec<String> = writer
+            .query("SELECT DISTINCT trace_id FROM spans WHERE user_id = 'alice' ORDER BY trace_id")
+            .expect("query alice trace_ids")
+            .rows
+            .into_iter()
+            .map(|row| row[0].as_str().expect("trace_id str").to_string())
+            .collect();
+        assert_eq!(alice_traces.len(), 5);
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old run in purge-trace case");
+        }
+        writer.flush().expect("flush after old run");
+        if drop_branch_first {
+            writer.query("DROP BRANCH b").expect("drop branch b");
+        }
+        writer
+            .set_retention_policy(retention_keep_policy_10d(now))
+            .expect("set 10d policy");
+
+        // Purging only 4 of the 5 hidden traces must keep the bucket object intact.
+        for tid in &alice_traces[..4] {
+            writer
+                .query(&format!("PURGE TRACE '{tid}'"))
+                .expect("PURGE TRACE");
+        }
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("retention after 4/5 trace purges");
+        assert!(
+            store.exists(&old_key).unwrap(),
+            "case2 {label}: object must stay while 1 hidden trace is not purged"
+        );
+        let reader_partial = open_primary_reader(reader_partial_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader_partial, 5, 5, &format!("case2 {label} partial"));
+        drop(reader_partial);
+
+        // Purging the 5th hidden trace lets APPLY RETENTION replace the bucket object.
+        writer
+            .query(&format!("PURGE TRACE '{}'", alice_traces[4]))
+            .expect("PURGE 5th TRACE");
+        let rep = writer
+            .apply_retention(None, None, Some(now))
+            .expect("retention after all 5 trace purges");
+        assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(0));
+        assert_eq!(rep.get("expired_spans").and_then(JsonValue::as_i64), Some(0));
+        assert!(
+            !store.exists(&old_key).unwrap(),
+            "case2 {label}: old object must be gone after all hidden traces purged"
+        );
+        assert_keep_and_alice_counts(&writer, 5, 0, &format!("case2 {label} server"));
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader, 5, 0, &format!("case2 {label} reader"));
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_keep_and_alice_counts(&reopened, 5, 0, &format!("case2 {label} reopen"));
+        let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, &prefix);
+        assert_keep_and_alice_counts(&reader_rr, 5, 0, &format!("case2 {label} reader reopen"));
+    }
+
+    // 2c: DELETE USER '42' on spans with empty user_id and integer attribute user.id = 42.
+    for drop_branch_first in [false, true] {
+        let label = if drop_branch_first {
+            "int42-dropped"
+        } else {
+            "int42-kept"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-old-marks/case2-{label}");
+        let writer_dir = TempDir::new(&format!("ret-om-c2-w-{label}"));
+        let reader_l2_dir = TempDir::new(&format!("ret-om-c2-rl2-{label}"));
+        let reader_dir = TempDir::new(&format!("ret-om-c2-r-{label}"));
+        let reader_reopen_dir = TempDir::new(&format!("ret-om-c2-rr-{label}"));
+
+        let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        let mut spans = make_user_spans(1, 5, old_ns, "keep");
+        for idx in 0..5u64 {
+            let mut sp = Span {
+                trace_id: TraceId::parse_flexible(&format!("{:032x}", 42_000 + idx))
+                    .expect("trace id"),
+                span_id: SpanId::parse_flexible(&format!("{:016x}", 42_000 + idx))
+                    .expect("span id"),
+                name: format!("int42-{idx}"),
+                user_id: String::new(),
+                start_ns: old_ns + 10_000 + idx * 1_000,
+                end_ns: old_ns + 10_500 + idx * 1_000,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("user.id".into(), JsonValue::Int(42));
+            spans.push(sp);
+        }
+        writer.ingest_spans(spans).expect("ingest keep + int42");
+        writer.flush().expect("flush into one file");
+        assert_eq!(
+            count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = ''"),
+            5,
+            "case2 {label}: integer user.id spans must keep empty user_id column"
+        );
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(store.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 1);
+        let old_key = segs[0].object_key.clone();
+
+        writer
+            .set_retention_policy(retention_keep_policy_1d(now))
+            .expect("set 1d policy");
+        writer.query("CREATE BRANCH b").expect("create branch b");
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("old run hides int42 spans");
+        }
+        writer.flush().expect("flush after old run");
+        if drop_branch_first {
+            writer.query("DROP BRANCH b").expect("drop branch b");
+        }
+
+        writer
+            .set_retention_policy(retention_keep_policy_10d(now))
+            .expect("set 10d policy");
+        writer
+            .query("DELETE USER '42'")
+            .expect("DELETE USER 42");
+
+        {
+            let _scope = ApplyLevelScope::enter(2);
+            writer
+                .apply_retention(None, None, Some(now))
+                .expect("level-2 run in int42");
+        }
+        assert!(store.exists(&old_key).unwrap());
+        let reader_l2 = open_primary_reader(reader_l2_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(&reader_l2, "SELECT COUNT(*) FROM spans WHERE user_id = ''"),
+            5,
+            "case2 {label}: level-2 reader must still see 5 int42 spans"
+        );
+        drop(reader_l2);
+
+        let rep = writer
+            .apply_retention(None, None, Some(now))
+            .expect("direct run in int42");
+        assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(0));
+        assert_eq!(rep.get("expired_spans").and_then(JsonValue::as_i64), Some(0));
+        assert!(
+            !store.exists(&old_key).unwrap(),
+            "case2 {label}: old object must be gone after DELETE USER '42' + retention"
+        );
+        assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"), 5);
+        assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = ''"), 0);
+        assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans"), 5);
+
+        let reader = open_primary_reader(reader_dir.path(), &store, &prefix);
+        assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"), 5);
+        assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = ''"), 0);
+        assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans"), 5);
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"), 5);
+        assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = ''"), 0);
+        let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, &prefix);
+        assert_eq!(count_rows(&reader_rr, "SELECT COUNT(*) FROM spans WHERE user_id = 'keep'"), 5);
+        assert_eq!(count_rows(&reader_rr, "SELECT COUNT(*) FROM spans WHERE user_id = ''"), 0);
+    }
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case3_with_bob_waits_until_bob_also_erased() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "ret-old-marks/case3-with-bob";
+    let writer_dir = TempDir::new("ret-om-c3-writer");
+    let reader1_dir = TempDir::new("ret-om-c3-reader1");
+    let reader2_dir = TempDir::new("ret-om-c3-reader2");
+    let reader3_dir = TempDir::new("ret-om-c3-reader3");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    let mut spans = make_user_spans(1, 5, old_ns, "keep");
+    spans.extend(make_user_spans(2, 5, old_ns + 10_000, "alice"));
+    spans.extend(make_user_spans(3, 5, old_ns + 20_000, "bob"));
+    writer.ingest_spans(spans).expect("ingest keep+alice+bob");
+    writer.flush().expect("flush into one file");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let segs = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(store.as_ref())
+        .unwrap();
+    assert_eq!(segs.len(), 1);
+    let old_key = segs[0].object_key.clone();
+
+    writer
+        .set_retention_policy(retention_keep_policy_1d(now))
+        .expect("set 1d policy");
+    writer.query("CREATE BRANCH b").expect("create branch b");
+    {
+        let _scope = ApplyLevelScope::enter(2);
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("old run hides alice and bob");
+    }
+    writer.flush().expect("flush after old run");
+
+    writer
+        .set_retention_policy(retention_keep_policy_10d(now))
+        .expect("set 10d policy");
+    writer
+        .query("DELETE USER 'alice'")
+        .expect("DELETE USER alice");
+
+    let rep1 = writer
+        .apply_retention(None, None, Some(now))
+        .expect("retention while bob is still hidden and unerased");
+    assert_eq!(rep1.get("expired").and_then(JsonValue::as_i64), Some(0));
+    assert!(
+        store.exists(&old_key).unwrap(),
+        "case3: bucket object must stay unchanged while bob is hidden and not erased"
+    );
+
+    let reader1 = open_primary_reader(reader1_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader1, 5, 5, "case3 reader before bob delete");
+    assert_eq!(count_rows(&reader1, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 5);
+    drop(reader1);
+
+    // Reopen before bob erasure to verify persistence of state.
+    drop(writer);
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_keep_and_alice_counts(&writer, 5, 0, "case3 reopen server before bob delete");
+    assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+
+    // Now erase bob and run APPLY RETENTION again -> both alice and bob become 0 on readers!
+    writer
+        .query("DELETE USER 'bob'")
+        .expect("DELETE USER bob");
+    let rep2 = writer
+        .apply_retention(None, None, Some(now))
+        .expect("retention after both alice and bob erased");
+    assert_eq!(rep2.get("expired").and_then(JsonValue::as_i64), Some(0));
+    assert_eq!(rep2.get("expired_spans").and_then(JsonValue::as_i64), Some(0));
+    assert!(
+        !store.exists(&old_key).unwrap(),
+        "case3: bucket object must be gone once bob is also erased"
+    );
+    assert_keep_and_alice_counts(&writer, 5, 0, "case3 server after bob delete");
+    assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+
+    let reader2 = open_primary_reader(reader2_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader2, 5, 0, "case3 reader after bob delete");
+    assert_eq!(count_rows(&reader2, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+    drop(reader2);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_keep_and_alice_counts(&reopened, 5, 0, "case3 final reopen");
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+    let reader3 = open_primary_reader(reader3_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader3, 5, 0, "case3 final reader");
+    assert_eq!(count_rows(&reader3, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"), 0);
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case4_new_span_without_user_in_alice_trace() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "ret-old-marks/case4-new-span-nouser";
+    let writer_dir = TempDir::new("ret-om-c4-writer");
+    let reader_dir = TempDir::new("ret-om-c4-reader");
+    let reader_reopen_dir = TempDir::new("ret-om-c4-reader-reopen");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    let mut spans = make_user_spans(1, 5, old_ns, "keep");
+    spans.extend(make_user_spans(2, 5, old_ns + 10_000, "alice"));
+    spans.extend(make_user_spans(3, 5, old_ns + 20_000, "bob"));
+    writer.ingest_spans(spans).expect("ingest keep+alice+bob");
+    writer.flush().expect("flush initial file");
+
+    let alice_trace_hex = writer
+        .query("SELECT trace_id FROM spans WHERE user_id = 'alice' LIMIT 1")
+        .expect("query alice trace")
+        .rows[0][0]
+        .as_str()
+        .expect("trace_id str")
+        .to_string();
+    let alice_trace = TraceId::parse_flexible(&alice_trace_hex).expect("parse alice trace");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let segs = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(store.as_ref())
+        .unwrap();
+    assert_eq!(segs.len(), 1);
+    let old_key = segs[0].object_key.clone();
+
+    writer
+        .set_retention_policy(retention_keep_policy_1d(now))
+        .expect("set 1d policy");
+    writer.query("CREATE BRANCH b").expect("create branch b");
+    {
+        let _scope = ApplyLevelScope::enter(2);
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("old run in case4");
+    }
+    writer.flush().expect("flush after old run");
+
+    // Write a new span of today WITHOUT a user into one of alice's traces.
+    writer
+        .ingest_spans(vec![Span {
+            trace_id: alice_trace,
+            span_id: SpanId::parse_flexible(&format!("{:016x}", 0x7777u64)).expect("span id"),
+            name: "today-nouser-in-alice-trace".into(),
+            user_id: String::new(),
+            start_ns: now,
+            end_ns: now + 500_000,
+            ..Default::default()
+        }])
+        .expect("ingest new span without user");
+    writer.flush().expect("flush new span without user");
+
+    writer
+        .query("DELETE USER 'alice'")
+        .expect("DELETE USER alice");
+
+    let rep = writer
+        .apply_retention(None, None, Some(now))
+        .expect("direct run in case4");
+    assert_eq!(rep.get("expired").and_then(JsonValue::as_i64), Some(0));
+    assert_eq!(rep.get("expired_spans").and_then(JsonValue::as_i64), Some(0));
+    assert!(
+        !store.exists(&old_key).unwrap(),
+        "case4: old file must be replaced (alice erased by ledger, bob due by 1d policy)"
+    );
+
+    let assert_case4 = |db: &TrajectDb, stage: &str| {
+        assert_keep_and_alice_counts(db, 5, 0, stage);
+        assert_eq!(
+            count_rows(db, "SELECT COUNT(*) FROM spans WHERE user_id = 'bob'"),
+            0,
+            "{stage}: bob count mismatch"
+        );
+        assert_eq!(
+            count_rows(
+                db,
+                &format!(
+                    "SELECT COUNT(*) FROM spans WHERE trace_id = '{alice_trace_hex}' AND user_id = ''"
+                )
+            ),
+            1,
+            "{stage}: new span without user in alice's trace must remain present"
+        );
+    };
+
+    assert_case4(&writer, "case4 server");
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_case4(&reader, "case4 reader");
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_case4(&reopened, "case4 reopen");
+    let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, prefix);
+    assert_case4(&reader_rr, "case4 reader after reopen");
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case5_alice_rewritten_after_delete_same_file_kept() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::storage::columnar_seg::ColumnarSegment;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "ret-old-marks/case5-alice-after-delete";
+    let writer_dir = TempDir::new("ret-om-c5-writer");
+    let reader_dir = TempDir::new("ret-om-c5-reader");
+    let reader_reopen_dir = TempDir::new("ret-om-c5-reader-reopen");
+    let inspect_dir = TempDir::new("ret-om-c5-inspect");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    // Ingest keep (LSN before DELETE USER), run DELETE USER 'alice', then ingest 1 span of alice
+    // into the SAME memtable before FLUSH so min_lsn < erasure_lsn < max_lsn in one single file!
+    writer
+        .ingest_spans(make_user_spans(1, 5, old_ns, "keep"))
+        .expect("ingest keep before delete");
+    writer
+        .query("DELETE USER 'alice'")
+        .expect("DELETE USER alice before alice rewrite");
+    writer
+        .ingest_spans(make_user_spans(2, 1, old_ns + 10_000, "alice"))
+        .expect("ingest 1 alice span after DELETE USER");
+    writer.flush().expect("flush into one file");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let segs = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(store.as_ref())
+        .unwrap();
+    assert_eq!(
+        segs.len(),
+        1,
+        "case5: keep + rewritten alice must land in one single shared-manifest file"
+    );
+    let old_key = segs[0].object_key.clone();
+    let inspect_path = inspect_dir.path().join("inspect_case5.tseg");
+    fs::write(&inspect_path, store.get(&old_key).expect("read seg bytes")).expect("write inspect");
+    let inspected_seg = ColumnarSegment::open(&inspect_path).expect("open inspect seg");
+    assert!(
+        inspected_seg.zonemap.min_lsn < inspected_seg.zonemap.max_lsn,
+        "case5: segment must span min_lsn ({}) < erasure_lsn < max_lsn ({})",
+        inspected_seg.zonemap.min_lsn,
+        inspected_seg.zonemap.max_lsn
+    );
+    drop(inspected_seg);
+
+    writer
+        .set_retention_policy(retention_keep_policy_1d(now))
+        .expect("set 1d policy");
+    writer.query("CREATE BRANCH b").expect("create branch b");
+    {
+        let _scope = ApplyLevelScope::enter(2);
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("old run hides rewritten alice span");
+    }
+    writer.flush().expect("flush after old run");
+
+    writer
+        .set_retention_policy(retention_keep_policy_10d(now))
+        .expect("set 10d policy");
+    writer
+        .apply_retention(None, None, Some(now))
+        .expect("direct run under 10d policy");
+
+    // Because max_lsn > erasure_lsn, the older DELETE USER 'alice' must NOT clear the newer span.
+    assert!(
+        store.exists(&old_key).unwrap(),
+        "case5: bucket object must remain because max_lsn exceeds the earlier DELETE USER LSN"
+    );
+    assert_keep_and_alice_counts(&writer, 5, 0, "case5 server");
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader, 5, 1, "case5 reader");
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_keep_and_alice_counts(&reopened, 5, 0, "case5 reopen");
+    let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, prefix);
+    assert_keep_and_alice_counts(&reader_rr, 5, 1, "case5 reader after reopen");
+}
+
+#[test]
+fn apply_retention_old_marks_erased_case6_case12_with_hidden_alice_in_child_file_two_runs() {
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let young_ns = now.saturating_sub(3_600 * 1_000_000_000);
+
+    for use_young_instead_of_rule in [false, true] {
+        let label = if use_young_instead_of_rule {
+            "young-root"
+        } else {
+            "rule-root"
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = format!("ret-old-marks/case6-{label}");
+        let writer_dir = TempDir::new(&format!("ret-om-c6-w-{label}"));
+        let reader1_dir = TempDir::new(&format!("ret-om-c6-r1-{label}"));
+        let reader2_dir = TempDir::new(&format!("ret-om-c6-r2-{label}"));
+        let reader_reopen_dir = TempDir::new(&format!("ret-om-c6-rr-{label}"));
+
+        let trace1 = TraceId::parse_flexible(&format!("{:032x}", 1u64)).expect("trace 1");
+        let trace1_hex = trace1.to_hex();
+
+        let (file1_entry, file2_key) = {
+            let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+            let root_span = if use_young_instead_of_rule {
+                make_trace_span(1, 10, "", young_ns)
+            } else {
+                make_trace_span(1, 10, "keep", old_ns)
+            };
+            let sibling_ts = if use_young_instead_of_rule {
+                young_ns + 1_000
+            } else {
+                old_ns + 1_000
+            };
+            writer
+                .ingest_spans(vec![root_span, make_trace_span(2, 20, "keep", sibling_ts)])
+                .expect("ingest file1");
+            writer.flush().expect("flush file1");
+
+            // File 2 (child's file): child span of trace 1 (no user, 2 days old) + 5 alice spans.
+            let mut file2_spans = vec![make_trace_span(1, 11, "", old_ns + 2_000)];
+            file2_spans.extend(make_user_spans(50, 5, old_ns + 10_000, "alice"));
+            writer.ingest_spans(file2_spans).expect("ingest file2");
+            writer.flush().expect("flush file2");
+
+            writer
+                .set_retention_policy(retention_keep_policy_1d(now))
+                .expect("set 1d keep policy");
+            writer.query("CREATE BRANCH b").expect("create branch b");
+
+            // Old run while trace 1's root is still live: hides only alice's 5 rows in file2,
+            // keeping trace 1's child span live in file2!
+            {
+                let _scope = ApplyLevelScope::enter(2);
+                writer
+                    .apply_retention(None, None, Some(now))
+                    .expect("old run hides alice in child file");
+            }
+            writer.flush().expect("flush after old run");
+
+            assert_eq!(
+                count_rows(&writer, "SELECT COUNT(*) FROM spans WHERE user_id = 'alice'"),
+                0,
+                "case6 {label}: old run must hide alice in child file"
+            );
+            assert_eq!(
+                count_rows(
+                    &writer,
+                    &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+                ),
+                2,
+                "case6 {label}: trace 1 must have 2 live spans before wrong mark on file1"
+            );
+
+            let catalog = ManifestCatalog::new(Arc::clone(&store), &prefix);
+            let segs = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(store.as_ref())
+                .unwrap();
+            assert_eq!(segs.len(), 2, "case6 {label}: expected 2 manifest segments");
+            (segs[0].clone(), segs[1].object_key.clone())
+        };
+
+        // Write wrong mark hiding trace 1's root span in file1 (as in Case 12).
+        write_wrong_mark_on_manifest_segment(writer_dir.path(), &store, &file1_entry, trace1);
+
+        let writer = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        writer
+            .query("DELETE USER 'alice'")
+            .expect("DELETE USER alice");
+
+        // Run 1: living child of trace 1 fails the second-map test -> file2 stays in bucket and
+        // trace 1's child is soft-deleted locally.
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("direct run 1 in case6");
+        assert!(
+            store.exists(&file1_entry.object_key).unwrap(),
+            "case6 {label} run 1: file1 must stay"
+        );
+        assert!(
+            store.exists(&file2_key).unwrap(),
+            "case6 {label} run 1: file2 must stay"
+        );
+        assert_eq!(
+            count_rows(
+                &writer,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            0,
+            "case6 {label} run 1 server: trace 1 child soft-deleted locally"
+        );
+        let reader1 = open_primary_reader(reader1_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(
+                &reader1,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            2,
+            "case6 {label} run 1 reader: trace 1 must keep 2 spans"
+        );
+        drop(reader1);
+
+        // Run 2: file2 now has 0 live rows (5 erased alice + 1 hidden child of trace 1 protected
+        // by file1's hidden root) -> file2 MUST STILL stay in bucket!
+        writer
+            .apply_retention(None, None, Some(now))
+            .expect("direct run 2 in case6");
+        assert!(
+            store.exists(&file1_entry.object_key).unwrap(),
+            "case6 {label} run 2: file1 must still stay"
+        );
+        assert!(
+            store.exists(&file2_key).unwrap(),
+            "case6 {label} run 2: file2 must still stay"
+        );
+
+        let reader2 = open_primary_reader(reader2_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(
+                &reader2,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            2,
+            "case6 {label} run 2 reader: trace 1 must still keep 2 spans"
+        );
+        drop(reader2);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
+        assert_eq!(
+            count_rows(
+                &reopened,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            0,
+            "case6 {label} reopen: trace 1 stays 0 on server"
+        );
+        let reader_rr = open_primary_reader(reader_reopen_dir.path(), &store, &prefix);
+        assert_eq!(
+            count_rows(
+                &reader_rr,
+                &format!("SELECT COUNT(*) FROM spans WHERE trace_id = '{trace1_hex}'")
+            ),
+            2,
+            "case6 {label} reader after reopen: trace 1 must keep 2 spans"
         );
     }
 }
