@@ -81901,6 +81901,34 @@ fn execute_aggregation(
             _ => e == ge,
         }
     };
+    let output_names_lower: HashSet<String> = columns
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    // Exact match first; if nothing matches and no column in `e` equals an output name
+    // case-insensitively, fall back to case-insensitive `rollup_expr_eq_ci` and evaluate `e`
+    // directly on the group's first row so mixed-case group-key ordering matches disk spill
+    // without shadowing output aliases.
+    let order_by_group_key_match = |e: &Expr| -> Option<(usize, bool)> {
+        if let Some(gi) = resolved_gb
+            .iter()
+            .position(|ge| order_by_matches_group_key(e, ge))
+        {
+            return Some((gi, false));
+        }
+        let mut col_refs = Vec::new();
+        collect_col_refs_deep_expr(e, &mut col_refs);
+        if col_refs
+            .iter()
+            .any(|c| output_names_lower.contains(&c.to_ascii_lowercase()))
+        {
+            return None;
+        }
+        resolved_gb
+            .iter()
+            .position(|ge| rollup_expr_eq_ci(e, ge))
+            .map(|gi| (gi, true))
+    };
 
     let build_sort_env = |out: &RowMap,
                           group_rows: &[&RowMap],
@@ -81944,19 +81972,22 @@ fn execute_aggregation(
             if is_internal_key || !sort_env.contains_key(&ob_key) {
                 let val = if let Some(ref oe) = ob.expr {
                     // Match the spilled aggregation path: check group keys (`resolved_gb`) FIRST
-                    // with exact equality (case-insensitive for plain columns only) so ordering by
-                    // a computed group-key expression reads the group's base-row value (or NULL
-                    // when ROLLUP removed that key) instead of an outer projection alias with the
-                    // same name as a base column.
+                    // with exact equality (then case-insensitive `rollup_expr_eq_ci` when no column
+                    // in `oe` collides with an output name) so ordering by a computed group-key
+                    // expression reads the group's base-row value (or NULL when ROLLUP removed that
+                    // key) instead of an outer projection alias with the same name as a base column.
                     if !legacy_ordinals
-                        && let Some(gi) = resolved_gb
-                            .iter()
-                            .position(|ge| order_by_matches_group_key(oe, ge))
+                        && let Some((gi, eval_order_expr)) = order_by_group_key_match(oe)
                     {
                         if gi < active_k {
+                            let target_expr = if eval_order_expr {
+                                oe
+                            } else {
+                                &resolved_gb[gi]
+                            };
                             group_rows
                                 .first()
-                                .map(|first| eval_expr(&resolved_gb[gi], first, sort_eval_ctx))
+                                .map(|first| eval_expr(target_expr, first, sort_eval_ctx))
                                 .unwrap_or(JsonValue::Null)
                         } else {
                             JsonValue::Null
@@ -81982,14 +82013,17 @@ fn execute_aggregation(
                 } else {
                     let col_e = Expr::Column(ob.column.clone());
                     if !legacy_ordinals
-                        && let Some(gi) = resolved_gb
-                            .iter()
-                            .position(|ge| order_by_matches_group_key(&col_e, ge))
+                        && let Some((gi, eval_order_expr)) = order_by_group_key_match(&col_e)
                     {
                         if gi < active_k {
+                            let target_expr = if eval_order_expr {
+                                &col_e
+                            } else {
+                                &resolved_gb[gi]
+                            };
                             group_rows
                                 .first()
-                                .map(|first| eval_expr(&resolved_gb[gi], first, sort_eval_ctx))
+                                .map(|first| eval_expr(target_expr, first, sort_eval_ctx))
                                 .unwrap_or(JsonValue::Null)
                         } else {
                             JsonValue::Null
@@ -82050,7 +82084,10 @@ fn execute_aggregation(
 
     let detail_lookup = make_group_key_lookup(resolved_gb.len());
     let agg_eval_ctx = with_agg_group_key_lookup(ctx, detail_lookup.clone());
-    let having_eval_ctx = with_agg_group_key_lookup(having_ctx, detail_lookup);
+    let having_eval_ctx = stmt
+        .having
+        .as_ref()
+        .map(|_| with_agg_group_key_lookup(having_ctx, detail_lookup));
 
     let ncols = columns.len();
     let mut out_rows: Vec<(Vec<JsonValue>, RowMap, RowMap)> = Vec::new();
@@ -82091,7 +82128,13 @@ fn execute_aggregation(
             }
         }
         if let Some(hav) = &stmt.having {
-            let hv = eval_agg_expr(hav, &group_rows, &out, &having_eval_ctx, qctx)?;
+            let hv = eval_agg_expr(
+                hav,
+                &group_rows,
+                &out,
+                having_eval_ctx.as_deref().unwrap_or(having_ctx),
+                qctx,
+            )?;
             if !json_truthy(&hv) {
                 continue;
             }
@@ -82114,10 +82157,13 @@ fn execute_aggregation(
             if let Some(ref am) = rollup_attr_maps {
                 rollup_agg_ctx.to_mut().attr_maps = Some(Arc::clone(am));
             }
-            let mut rollup_having_ctx = with_agg_group_key_lookup(having_ctx, rollup_lookup);
-            if let Some(ref am) = rollup_attr_maps {
-                rollup_having_ctx.to_mut().attr_maps = Some(Arc::clone(am));
-            }
+            let rollup_having_ctx = stmt.having.as_ref().map(|_| {
+                let mut hctx = with_agg_group_key_lookup(having_ctx, rollup_lookup);
+                if let Some(ref am) = rollup_attr_maps {
+                    hctx.to_mut().attr_maps = Some(Arc::clone(am));
+                }
+                hctx
+            });
             let mut prefix_groups: HashMap<Vec<TypedGroupKey>, Vec<&RowMap>> = HashMap::new();
             let mut prefix_order: Vec<Vec<TypedGroupKey>> = Vec::new();
             if k == 0 {
@@ -82187,10 +82233,10 @@ fn execute_aggregation(
                         }
                     }
                 }
-                let rollup_passes_having = match &stmt.having {
-                    Some(hav) => {
+                let rollup_passes_having = match (&stmt.having, rollup_having_ctx.as_deref()) {
+                    (Some(hav), Some(rh_ctx)) => {
                         let having_row_owned;
-                        let having_row: &RowMap = if rollup_having_ctx.attr_maps.is_some()
+                        let having_row: &RowMap = if rh_ctx.attr_maps.is_some()
                             && let Some(first) = sub_rows.first()
                         {
                             let mut patched: Option<RowMap> = None;
@@ -82214,10 +82260,10 @@ fn execute_aggregation(
                         } else {
                             &sub_row
                         };
-                        let hv = eval_agg_expr(hav, &sub_rows, having_row, &rollup_having_ctx, qctx)?;
+                        let hv = eval_agg_expr(hav, &sub_rows, having_row, rh_ctx, qctx)?;
                         json_truthy(&hv)
                     }
-                    None => true,
+                    _ => true,
                 };
                 if rollup_passes_having {
                     let sort_env = build_sort_env(&sub_row, &sub_rows, Some(k), &rollup_agg_ctx)?;
@@ -176990,8 +177036,10 @@ mod tests {
         let ctrl_len_having = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, length(team) HAVING amount > 100";
         let ctrl_case_having = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, Amount > 100 HAVING amount > 100";
         let ctrl_case_order = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, Amount > 100 ORDER BY amount > 100 DESC, team LIMIT 1";
+        let q_ci_order = "SELECT team, count(*) AS n FROM payments GROUP BY team, amount > 100 ORDER BY Amount > 100 DESC, team LIMIT 1";
+        let mem_limit = Some(1usize << 30);
 
-        for spill_limit in [None, Some(1usize)] {
+        for spill_limit in [mem_limit, Some(1usize)] {
             let dir = std::env::temp_dir().join(format!(
                 "tdb_group_key_mem_disk_{:?}_{}",
                 spill_limit,
@@ -177088,6 +177136,15 @@ mod tests {
                 rc3.rows
             );
 
+            let r_ci_ob = db.query(q_ci_order).unwrap();
+            assert_eq!(r_ci_ob.rows.len(), 1, "q_ci_order spill={spill_limit:?}: {:?}", r_ci_ob.rows);
+            assert_eq!(
+                r_ci_ob.rows[0][0].as_str(),
+                Some("b"),
+                "q_ci_order spill={spill_limit:?}: {:?}",
+                r_ci_ob.rows
+            );
+
             // Preserve grouping context and Date comparison types when HAVING rebinds an output alias
             db.query("CREATE TABLE dated_events (team String, d Date, ts DateTime64(9)) ENGINE = MergeTree ORDER BY team")
                 .unwrap();
@@ -177127,7 +177184,7 @@ mod tests {
         // - Levels 1 and 2 delete `a` and `b` in memory (leaving []), only `b` on disk (leaving ["a"]).
         // - Level 3 and direct delete only `b` in both memory and disk (leaving ["a"]).
         let q4_delete = format!("DELETE FROM victims WHERE v IN (SELECT team FROM ({q1}) t)");
-        for spill_limit in [None, Some(1usize)] {
+        for spill_limit in [mem_limit, Some(1usize)] {
             for mode in [None, Some(1u32), Some(2u32), Some(3u32)] {
                 let dir = std::env::temp_dir().join(format!(
                     "tdb_group_key_del_{:?}_{:?}_{}",
@@ -177164,14 +177221,38 @@ mod tests {
 
                 let rem = db.query("SELECT v FROM victims ORDER BY v").unwrap();
                 let remaining: Vec<&str> = rem.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
-                let expected: Vec<&str> = match (spill_limit, mode) {
-                    (None, Some(1) | Some(2)) => vec![],
+                let expected: Vec<&str> = match (spill_limit == mem_limit, mode) {
+                    (true, Some(1) | Some(2)) => vec![],
                     _ => vec!["a"],
                 };
                 assert_eq!(
                     remaining, expected,
                     "q4 DELETE spill={spill_limit:?}, mode={mode:?}: expected {expected:?}, got {remaining:?}"
                 );
+
+                // Level-3 DELETE subquery with mixed-case ORDER BY group key removes `b` in both memory and disk.
+                if mode == Some(3u32) {
+                    let q_ci_del = format!("DELETE FROM victims_ci WHERE v IN (SELECT team FROM ({q_ci_order}) t)");
+                    db.query("CREATE TABLE victims_ci (v String) ENGINE = MergeTree ORDER BY v")
+                        .unwrap();
+                    db.query("INSERT INTO victims_ci (v) VALUES ('a'), ('b')")
+                        .unwrap();
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 799, || {
+                        let _guard = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+                        db.query(&q_ci_del).unwrap();
+                    });
+                    let rem_ci = db.query("SELECT v FROM victims_ci ORDER BY v").unwrap();
+                    let remaining_ci: Vec<&str> = rem_ci
+                        .rows
+                        .iter()
+                        .map(|r| r[0].as_str().unwrap())
+                        .collect();
+                    assert_eq!(
+                        remaining_ci,
+                        vec!["a"],
+                        "q_ci_order level-3 DELETE spill={spill_limit:?}: expected ["a"], got {remaining_ci:?}"
+                    );
+                }
 
                 drop(db);
                 let _ = std::fs::remove_dir_all(&dir);
