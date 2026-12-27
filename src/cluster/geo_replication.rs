@@ -6311,6 +6311,10 @@ pub struct WanReplicationStream {
     held_location: Option<HeldBaseLocation>,
     held_key_ring: Mutex<Option<KeyRing>>,
     state: Mutex<WanStreamState>,
+    /// Mirror of `state.hlc` kept behind its own leaf lock so engine write paths that already
+    /// hold `dedup_import_lock` can read the stream's HLC without acquiring `state` (which
+    /// inbound apply takes before `dedup_import_lock`).
+    hlc_copy: Mutex<HybridLogicalClock>,
     /// Committed local span writes and erasures waiting to be stamped, in commit order. Filled
     /// by the engine while it holds an engine write/flush gate (which must not wait on `state`)
     /// and drained under `state` by [`WanReplicationStream::flush_staged_local_spans`].
@@ -6428,6 +6432,10 @@ impl WanReplicationStream {
             .max(log.last_lsn().saturating_add(1));
 
         let max_conflict_entries = config.max_conflict_entries.max(1);
+        let initial_hlc = HybridLogicalClock {
+            physical_ns: persisted_hlc.physical_ns,
+            logical: persisted_hlc.logical,
+        };
 
         Ok(Self {
             local_region,
@@ -6445,10 +6453,7 @@ impl WanReplicationStream {
             held_location,
             held_key_ring: Mutex::new(held_key_ring),
             state: Mutex::new(WanStreamState {
-                hlc: HybridLogicalClock {
-                    physical_ns: persisted_hlc.physical_ns,
-                    logical: persisted_hlc.logical,
-                },
+                hlc: initial_hlc.clone(),
                 vector_clock: initial_vc,
                 next_local_lsn: initial_lsn,
                 log,
@@ -6461,6 +6466,7 @@ impl WanReplicationStream {
                 checkpoints,
                 residency_block_dedup: HashMap::new(),
             }),
+            hlc_copy: Mutex::new(initial_hlc),
             staged: Mutex::new(Vec::new()),
             has_peers: AtomicBool::new(false),
             enqueue_dropped_records: AtomicU64::new(0),
@@ -6471,6 +6477,33 @@ impl WanReplicationStream {
 
     pub fn local_region(&self) -> &RegionId {
         &self.local_region
+    }
+
+    fn sync_hlc_copy(&self, hlc: &HybridLogicalClock) {
+        match self.hlc_copy.lock() {
+            Ok(mut copy) => *copy = hlc.clone(),
+            Err(e) => *e.into_inner() = hlc.clone(),
+        }
+    }
+
+    fn set_hlc(&self, st: &mut WanStreamState, hlc: HybridLogicalClock) {
+        self.sync_hlc_copy(&hlc);
+        st.hlc = hlc;
+    }
+
+    /// Snapshot of this stream's current HLC taken without locking `state`.
+    pub(crate) fn hlc_snapshot(&self) -> HybridLogicalClock {
+        match self.hlc_copy.lock() {
+            Ok(copy) => copy.clone(),
+            Err(e) => e.into_inner().clone(),
+        }
+    }
+
+    /// Replace an inherited `_geo_*` stamp on a locally joined span with a local-region stamp
+    /// without acquiring `state`.
+    pub(crate) fn restamp_joined_local_span(&self, span: &mut Span) {
+        let hlc = self.hlc_snapshot();
+        replace_span_geo_stamp_local(span, &self.local_region, &hlc);
     }
 
     /// Returns `true` when at least one registered remote peer region is streaming
@@ -6848,7 +6881,7 @@ impl WanReplicationStream {
         if !records.is_empty() {
             st.log.append(&records)?;
         }
-        st.hlc = staged_hlc;
+        self.set_hlc(st, staged_hlc);
         st.vector_clock = staged_vc;
         st.next_local_lsn = next_lsn;
         st.conflict_stats = staged_stats;
@@ -7020,7 +7053,7 @@ impl WanReplicationStream {
         } else {
             None
         };
-        st.hlc = staged_hlc;
+        self.set_hlc(st, staged_hlc);
         st.vector_clock = staged_vc;
         st.next_local_lsn = next_lsn;
         st.conflict_stats = staged_stats;
@@ -7097,8 +7130,10 @@ impl WanReplicationStream {
     /// Keep the conflict table within its cap by evicting the entries whose stamp can be read
     /// back from storage: live spans applied from a peer, which are stored with their `_geo_*`
     /// stamp. Table-row entries hold state that exists nowhere else, a local change queued from
-    /// the engine is stored without the stamp, and a deleted span is not returned by reads, so
-    /// those entries are never evicted and can keep the table above the cap.
+    /// the engine is either stored without `_geo_*` attributes or—when a versioned partial update
+    /// joins a stamped row—stored with a local-region LSN-0 stamp rather than the queued outbound
+    /// LSN, and a deleted span is not returned by reads, so those entries are never evicted and
+    /// can keep the table above the cap.
     fn bound_conflict_table(&self, st: &mut WanStreamState) {
         let len = st.conflict_table.len();
         if len <= self.max_conflict_entries || len <= st.conflict_rescan_at {
@@ -7834,7 +7869,7 @@ impl WanReplicationStream {
         }
         append_local_record_after_commit(&mut st, &record, committed)?;
         st.next_local_lsn = st.next_local_lsn.saturating_add(1);
-        st.hlc = staged_hlc;
+        self.set_hlc(&mut st, staged_hlc);
         st.vector_clock = staged_vc;
         st.conflict_stats = staged_stats;
         for (k, v) in staged_conflicts {
@@ -7919,7 +7954,7 @@ impl WanReplicationStream {
         }
         append_local_record_after_commit(&mut st, &record, committed)?;
         st.next_local_lsn = st.next_local_lsn.saturating_add(1);
-        st.hlc = staged_hlc;
+        self.set_hlc(&mut st, staged_hlc);
         st.vector_clock = staged_vc;
         st.conflict_stats = staged_stats;
         for (k, v) in staged_conflicts {
@@ -7965,6 +8000,7 @@ impl WanReplicationStream {
             }
             None => st.hlc.tick(),
         };
+        self.sync_hlc_copy(&st.hlc);
         st.vector_clock.observe(&self.local_region, lsn);
         let stamp = LwwStamp {
             hlc_ts_ns: hlc_ts.physical_ns,
@@ -8024,6 +8060,7 @@ impl WanReplicationStream {
             }
             None => st.hlc.tick(),
         };
+        self.sync_hlc_copy(&st.hlc);
         st.vector_clock.observe(&self.local_region, lsn);
         let stamp = LwwStamp {
             hlc_ts_ns: hlc_ts.physical_ns,
@@ -9768,7 +9805,7 @@ impl WanReplicationStream {
         };
 
         // 7. RT4-P1-4: Commit staged in-memory state ONLY AFTER both DB ingest & checkpoint succeed!
-        st.hlc = staged_hlc;
+        self.set_hlc(&mut st, staged_hlc);
         st.vector_clock = staged_vc;
         st.conflict_stats = staged_stats;
         for (k, v) in staged_conflicts {
@@ -9982,6 +10019,32 @@ fn apply_geo_attrs_to_span(span: &mut Span, stamp: &LwwStamp) {
         ATTR_GEO_ORIGIN_LSN.into(),
         JsonValue::Int(stamp.lsn.min(i64::MAX as u64) as i64),
     );
+}
+
+/// Replace a span's `_geo_*` stamp with a local-region stamp built from the higher of the span's
+/// existing stamp and `hlc_copy`, ticked once on a clone, with LSN `0` (strictly below the LSN
+/// `>= 1` assigned later when the local change is queued for peers).
+pub(crate) fn replace_span_geo_stamp_local(
+    span: &mut Span,
+    local_region: &RegionId,
+    hlc_copy: &HybridLogicalClock,
+) {
+    let base = stored_span_stamp(span)
+        .map(|old| old.hlc().max(hlc_copy.current()))
+        .unwrap_or_else(|| hlc_copy.current());
+    let mut clock = HybridLogicalClock {
+        physical_ns: base.physical_ns,
+        logical: base.logical,
+    };
+    let hlc_ts = clock.tick();
+    let stamp = LwwStamp {
+        hlc_ts_ns: hlc_ts.physical_ns,
+        hlc_logical: hlc_ts.logical,
+        region_id: local_region.clone(),
+        lsn: 0,
+        is_deleted: span.is_lww_deleted(),
+    };
+    apply_geo_attrs_to_span(span, &stamp);
 }
 
 /// Derive a durable, strictly monotonic `_version` from the winning [`LwwStamp`] so restarts
@@ -10912,6 +10975,12 @@ impl WanReplicationMesh {
     /// Queue already-ingested local spans for outbound WAN replication.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
         self.stream.enqueue_local_spans(spans)
+    }
+
+    /// Replace an inherited `_geo_*` stamp on a locally joined span with a local-region stamp
+    /// without acquiring the stream state lock.
+    pub(crate) fn restamp_joined_local_span(&self, span: &mut Span) {
+        self.stream.restamp_joined_local_span(span);
     }
 
     /// Hold committed local span changes for [`Self::flush_staged_local_spans`].
@@ -16379,5 +16448,481 @@ mod tests {
         drop(db_b);
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn local_part_over_peer_row_restamps_and_survives_older_peer_records_after_restart() {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let sid_other = "00f067aa0ba902b8";
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let parse_sp =
+            |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
+
+        let assert_chat_final = |db: &TrajectDb, ctx: &str| {
+            let res = db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE span_id = '{sid}'"
+                ))
+                .unwrap();
+            assert_eq!(res.rows.len(), 1, "{ctx}: expected 1 row, got {:?}", res.rows);
+            assert_eq!(res.rows[0][0].as_str(), Some("chat"), "{ctx}: name");
+            assert_eq!(res.rows[0][1].as_str(), Some("final"), "{ctx}: output_text");
+        };
+
+        let read_stored_stamp = |db: &TrajectDb| -> Option<LwwStamp> {
+            db.get_trace_spans(&TraceId::parse_flexible(tid).unwrap())
+                .unwrap()
+                .into_iter()
+                .find(|sp| sp.span_id == SpanId::parse_flexible(sid).unwrap())
+                .and_then(|sp| stored_span_stamp(&sp))
+        };
+
+        for flush_and_reopen in [false, true] {
+            let mode = if flush_and_reopen {
+                "flush_reopen"
+            } else {
+                "mem"
+            };
+
+            // Case 1: peer row (-30s), local part final (+60s _version), restart, peer delete (-20s) -> chat, final stays.
+            {
+                let dir = tra85_dir(&format!("local_part_stamp_c1_{mode}"));
+                let db_path = dir.join("db");
+                let mut db = Arc::new(TrajectDb::open(crate::DbConfig::new(&db_path)).unwrap());
+                let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+                let now_ns = now_unix_nanos();
+                let peer_draft_ts = now_ns.saturating_sub(30_000_000_000);
+                let peer_del_ts = now_ns.saturating_sub(20_000_000_000);
+                let local_ver = now_ns.saturating_add(60_000_000_000) as i64;
+
+                let draft = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+                ));
+                let wire_draft =
+                    peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 1, peer_draft_ts, draft)]);
+                mesh.stream().apply_incoming_frame(&wire_draft, true).unwrap();
+
+                let local_final = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_ver}}}"#
+                ));
+                db.ingest_spans_lww(vec![local_final]).unwrap();
+
+                let stamp =
+                    read_stored_stamp(&db).expect("joined local part must carry local stamp");
+                assert_eq!(stamp.region_id, us, "case 1 ({mode}): local region stamp");
+                assert_eq!(stamp.lsn, 0, "case 1 ({mode}): LSN 0 placeholder");
+                assert!(
+                    stamp.hlc_ts_ns > peer_del_ts,
+                    "case 1 ({mode}): local stamp must exceed older peer delete"
+                );
+
+                db.detach_wan_mesh();
+                drop(mesh);
+                if flush_and_reopen {
+                    db.flush().unwrap();
+                    drop(db);
+                    db = Arc::new(TrajectDb::open(crate::DbConfig::new(&db_path)).unwrap());
+                }
+                let restarted = WanReplicationStream::new(
+                    Arc::clone(&db),
+                    tra85_registry(&us, &eu),
+                    WanStreamConfig::new(us.clone()),
+                )
+                .unwrap();
+
+                let del = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2,"is_deleted":true}}"#
+                ));
+                let wire_del =
+                    peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 2, peer_del_ts, del)]);
+                restarted.apply_incoming_frame(&wire_del, true).unwrap();
+                assert_chat_final(&db, &format!("case 1 upsert-delete ({mode})"));
+
+                // Also verify a compact SpanDelete stamped -19s is rejected after restart.
+                let span_del = WanWalRecord {
+                    lsn: 3,
+                    tenant_id: "tra85-tenant".into(),
+                    stamp: LwwStamp {
+                        hlc_ts_ns: now_ns.saturating_sub(19_000_000_000),
+                        hlc_logical: 0,
+                        region_id: eu.clone(),
+                        lsn: 3,
+                        is_deleted: true,
+                    },
+                    vector_clock: RegionVectorClock::new(),
+                    op: WanRecordOp::SpanDelete {
+                        trace_id: TraceId::parse_flexible(tid).unwrap(),
+                        span_id: SpanId::parse_flexible(sid).unwrap(),
+                    },
+                };
+                let wire_span_del = peer_frame(&eu, &us, 2, &[span_del]);
+                restarted.apply_incoming_frame(&wire_span_del, true).unwrap();
+                assert_chat_final(&db, &format!("case 1 span-delete ({mode})"));
+
+                drop(restarted);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Case 2: peer row (-30s), local part final (+60s _version), restart, peer part `second` (-20s) -> chat, final stays.
+            {
+                let dir = tra85_dir(&format!("local_part_stamp_c2_{mode}"));
+                let db_path = dir.join("db");
+                let mut db = Arc::new(TrajectDb::open(crate::DbConfig::new(&db_path)).unwrap());
+                let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+                let now_ns = now_unix_nanos();
+                let peer_draft_ts = now_ns.saturating_sub(30_000_000_000);
+                let peer_second_ts = now_ns.saturating_sub(20_000_000_000);
+                let local_ver = now_ns.saturating_add(60_000_000_000) as i64;
+
+                let draft = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+                ));
+                let wire_draft =
+                    peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 1, peer_draft_ts, draft)]);
+                mesh.stream().apply_incoming_frame(&wire_draft, true).unwrap();
+
+                let local_final = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_ver}}}"#
+                ));
+                db.ingest_spans_lww(vec![local_final]).unwrap();
+
+                db.detach_wan_mesh();
+                drop(mesh);
+                if flush_and_reopen {
+                    db.flush().unwrap();
+                    drop(db);
+                    db = Arc::new(TrajectDb::open(crate::DbConfig::new(&db_path)).unwrap());
+                }
+                let restarted = WanReplicationStream::new(
+                    Arc::clone(&db),
+                    tra85_registry(&us, &eu),
+                    WanStreamConfig::new(us.clone()),
+                )
+                .unwrap();
+
+                let second = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"second","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2}}"#
+                ));
+                let wire_second =
+                    peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 2, peer_second_ts, second)]);
+                restarted.apply_incoming_frame(&wire_second, true).unwrap();
+                assert_chat_final(&db, &format!("case 2 peer part second ({mode})"));
+
+                drop(restarted);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Case 3: peer record of another span (+30s) advances HLC before local part; restart;
+            // peer delete (+10s) and peer part (+15s) lose to the HLC-stamped local part.
+            {
+                let dir = tra85_dir(&format!("local_part_stamp_c3_{mode}"));
+                let db_path = dir.join("db");
+                let mut db = Arc::new(TrajectDb::open(crate::DbConfig::new(&db_path)).unwrap());
+                let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+                let now_ns = now_unix_nanos();
+                let peer_draft_ts = now_ns.saturating_sub(30_000_000_000);
+                let peer_other_ts = now_ns.saturating_add(30_000_000_000);
+                let peer_del_ts = now_ns.saturating_add(10_000_000_000);
+                let peer_second_ts = now_ns.saturating_add(15_000_000_000);
+                let local_ver = now_ns.saturating_add(60_000_000_000) as i64;
+
+                let draft = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+                ));
+                let wire_draft =
+                    peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 1, peer_draft_ts, draft)]);
+                mesh.stream().apply_incoming_frame(&wire_draft, true).unwrap();
+
+                let other = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid_other}","name":"other","output":"ahead","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+                ));
+                let wire_other =
+                    peer_frame(&eu, &us, 2, &[peer_upsert(&eu, 2, peer_other_ts, other)]);
+                mesh.stream().apply_incoming_frame(&wire_other, true).unwrap();
+
+                let local_final = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_ver}}}"#
+                ));
+                db.ingest_spans_lww(vec![local_final]).unwrap();
+
+                let stamp =
+                    read_stored_stamp(&db).expect("joined local part must carry HLC-derived stamp");
+                assert_eq!(stamp.region_id, us, "case 3 ({mode}): local region");
+                assert_eq!(stamp.lsn, 0, "case 3 ({mode}): LSN 0");
+                assert!(
+                    stamp.hlc_ts_ns >= peer_other_ts,
+                    "case 3 ({mode}): stamp {} must track stream HLC >= {peer_other_ts}",
+                    stamp.hlc_ts_ns
+                );
+
+                db.detach_wan_mesh();
+                drop(mesh);
+                if flush_and_reopen {
+                    db.flush().unwrap();
+                    drop(db);
+                    db = Arc::new(TrajectDb::open(crate::DbConfig::new(&db_path)).unwrap());
+                }
+                let restarted = WanReplicationStream::new(
+                    Arc::clone(&db),
+                    tra85_registry(&us, &eu),
+                    WanStreamConfig::new(us.clone()),
+                )
+                .unwrap();
+
+                let del = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2,"is_deleted":true}}"#
+                ));
+                let wire_del =
+                    peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 3, peer_del_ts, del)]);
+                restarted.apply_incoming_frame(&wire_del, true).unwrap();
+                assert_chat_final(&db, &format!("case 3 delete +10s ({mode})"));
+
+                let second = parse_sp(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"second","attributes":{{"tenant_id":"tra85-tenant"}},"_version":3}}"#
+                ));
+                let wire_second =
+                    peer_frame(&eu, &us, 2, &[peer_upsert(&eu, 4, peer_second_ts, second)]);
+                restarted.apply_incoming_frame(&wire_second, true).unwrap();
+                assert_chat_final(&db, &format!("case 3 part +15s ({mode})"));
+
+                drop(restarted);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn local_part_over_peer_row_handles_two_part_newer_delete_retries_and_client_stamp() {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let parse_sp =
+            |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
+
+        // Case 4: two peer parts in one frame (-40s and -39s) -> final stays.
+        {
+            let dir = tra85_dir("local_part_stamp_c4");
+            let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+            let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+            let now_ns = now_unix_nanos();
+            let peer_draft_ts = now_ns.saturating_sub(30_000_000_000);
+            let local_ver = now_ns.saturating_add(60_000_000_000) as i64;
+
+            let draft = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let wire_draft = peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 1, peer_draft_ts, draft)]);
+            mesh.stream().apply_incoming_frame(&wire_draft, true).unwrap();
+
+            let local_final = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_ver}}}"#
+            ));
+            db.ingest_spans_lww(vec![local_final]).unwrap();
+
+            db.detach_wan_mesh();
+            drop(mesh);
+            let restarted = WanReplicationStream::new(
+                Arc::clone(&db),
+                tra85_registry(&us, &eu),
+                WanStreamConfig::new(us.clone()),
+            )
+            .unwrap();
+
+            let p1 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"older1","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let p2 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"older2","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2}}"#
+            ));
+            let wire = peer_frame(
+                &eu,
+                &us,
+                1,
+                &[
+                    peer_upsert(&eu, 2, now_ns.saturating_sub(40_000_000_000), p1),
+                    peer_upsert(&eu, 3, now_ns.saturating_sub(39_000_000_000), p2),
+                ],
+            );
+            restarted.apply_incoming_frame(&wire, true).unwrap();
+
+            let res = db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE span_id = '{sid}'"
+                ))
+                .unwrap();
+            assert_eq!(res.rows.len(), 1, "case 4: expected 1 row");
+            assert_eq!(res.rows[0][0].as_str(), Some("chat"), "case 4: name");
+            assert_eq!(res.rows[0][1].as_str(), Some("final"), "case 4: output_text");
+
+            // Also verify an older [part, delete, part] frame (-22s, -21s, -20s) preserves
+            // chat/final and retains the local region's LSN-0 stamp.
+            let pdp1 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","model":"stale_m","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let pdp_del = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2,"is_deleted":true}}"#
+            ));
+            let pdp2 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"stale_p2","attributes":{{"tenant_id":"tra85-tenant"}},"_version":3,"is_deleted":false}}"#
+            ));
+            let wire_pdp = peer_frame(
+                &eu,
+                &us,
+                2,
+                &[
+                    peer_upsert(&eu, 4, now_ns.saturating_sub(22_000_000_000), pdp1),
+                    peer_upsert(&eu, 5, now_ns.saturating_sub(21_000_000_000), pdp_del),
+                    peer_upsert(&eu, 6, now_ns.saturating_sub(20_000_000_000), pdp2),
+                ],
+            );
+            restarted.apply_incoming_frame(&wire_pdp, true).unwrap();
+            let res_pdp = db
+                .query(&format!(
+                    "SELECT name, output_text, model FROM spans WHERE span_id = '{sid}'"
+                ))
+                .unwrap();
+            assert_eq!(res_pdp.rows.len(), 1, "case 4 pdp: expected 1 row");
+            assert_eq!(res_pdp.rows[0][0].as_str(), Some("chat"));
+            assert_eq!(res_pdp.rows[0][1].as_str(), Some("final"));
+            assert_eq!(res_pdp.rows[0][2].as_str(), Some(""));
+            let stamp = db
+                .get_trace_spans(&TraceId::parse_flexible(tid).unwrap())
+                .unwrap()
+                .into_iter()
+                .find(|sp| sp.span_id == SpanId::parse_flexible(sid).unwrap())
+                .and_then(|sp| stored_span_stamp(&sp))
+                .expect("stored stamp must remain present");
+            assert_eq!(stamp.region_id, us);
+            assert_eq!(stamp.lsn, 0);
+
+            drop(restarted);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case 5: peer delete (+30s) -> no row.
+        {
+            let dir = tra85_dir("local_part_stamp_c5");
+            let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+            let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+            let now_ns = now_unix_nanos();
+            let peer_draft_ts = now_ns.saturating_sub(30_000_000_000);
+            let peer_newer_del_ts = now_ns.saturating_add(30_000_000_000);
+            let local_ver = now_ns.saturating_add(60_000_000_000) as i64;
+
+            let draft = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let wire_draft = peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 1, peer_draft_ts, draft)]);
+            mesh.stream().apply_incoming_frame(&wire_draft, true).unwrap();
+
+            let local_final = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_ver}}}"#
+            ));
+            db.ingest_spans_lww(vec![local_final]).unwrap();
+
+            db.detach_wan_mesh();
+            drop(mesh);
+            let restarted = WanReplicationStream::new(
+                Arc::clone(&db),
+                tra85_registry(&us, &eu),
+                WanStreamConfig::new(us.clone()),
+            )
+            .unwrap();
+
+            let newer_del = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2,"is_deleted":true}}"#
+            ));
+            let wire_del =
+                peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 2, peer_newer_del_ts, newer_del)]);
+            restarted.apply_incoming_frame(&wire_del, true).unwrap();
+
+            let res = db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE span_id = '{sid}'"
+                ))
+                .unwrap();
+            assert!(
+                res.rows.is_empty(),
+                "case 5: newer peer delete (+30s) must delete row, got {:?}",
+                res.rows
+            );
+
+            drop(restarted);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case 6: sending the identical local part twice leaves `outbound_log_stats` unchanged.
+        // Also verify a client-supplied `_geo_*` stamp on a partial update is not overwritten.
+        {
+            let dir = tra85_dir("local_part_stamp_c6");
+            let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+            let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+            let now_ns = now_unix_nanos();
+            let peer_draft_ts = now_ns.saturating_sub(30_000_000_000);
+            let local_ver = now_ns.saturating_add(60_000_000_000) as i64;
+
+            let draft = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"draft","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let wire_draft = peer_frame(&eu, &us, 1, &[peer_upsert(&eu, 1, peer_draft_ts, draft)]);
+            mesh.stream().apply_incoming_frame(&wire_draft, true).unwrap();
+
+            let stats_before = mesh.stream().outbound_log_stats().unwrap();
+            let local_final = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"final","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_ver}}}"#
+            ));
+            db.ingest_spans_lww(vec![local_final.clone()]).unwrap();
+            let stats_after_first = mesh.stream().outbound_log_stats().unwrap();
+            assert_eq!(
+                stats_after_first.1,
+                stats_before.1 + 1,
+                "case 6: first local part must queue one outbound record"
+            );
+
+            db.ingest_spans_lww(vec![local_final]).unwrap();
+            let stats_after_second = mesh.stream().outbound_log_stats().unwrap();
+            assert_eq!(
+                stats_after_second, stats_after_first,
+                "case 6: identical retry of local part must leave outbound_log_stats unchanged"
+            );
+
+            // Client-sent `_geo_*` stamp on a partial update must be left untouched.
+            let sid_client = "00f067aa0ba902b9";
+            let draft_c = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_client}","name":"chat","output":"draft","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let wire_c = peer_frame(&eu, &us, 2, &[peer_upsert(&eu, 2, peer_draft_ts, draft_c)]);
+            mesh.stream().apply_incoming_frame(&wire_c, true).unwrap();
+
+            let client_ts = now_ns.saturating_sub(25_000_000_000);
+            let client_part = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_client}","output":"client_stamped","attributes":{{"tenant_id":"tra85-tenant","_geo_hlc_ts_ns":{client_ts},"_geo_hlc_logical":7,"_geo_origin_region":"eu-west-1","_geo_origin_lsn":42}},"_version":{local_ver}}}"#
+            ));
+            db.ingest_spans_lww(vec![client_part]).unwrap();
+            let stored_c = db
+                .get_trace_spans(&TraceId::parse_flexible(tid).unwrap())
+                .unwrap()
+                .into_iter()
+                .find(|sp| sp.span_id == SpanId::parse_flexible(sid_client).unwrap())
+                .and_then(|sp| stored_span_stamp(&sp))
+                .expect("client-sent stamp must remain stored");
+            assert_eq!(stored_c.hlc_ts_ns, client_ts);
+            assert_eq!(stored_c.hlc_logical, 7);
+            assert_eq!(stored_c.region_id, eu);
+            assert_eq!(stored_c.lsn, 42);
+
+            db.detach_wan_mesh();
+            drop(mesh);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

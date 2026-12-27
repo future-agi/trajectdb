@@ -46294,14 +46294,25 @@ impl TrajectDb {
         Ok(live_ids.len() + deleted_applied)
     }
 
+    /// Returns the attached WAN mesh when a span change committed on this thread should feed
+    /// the WAN stream. Always `None` during replicated apply (every voter would queue its own
+    /// differently stamped copy) and while the WAN stream applies a peer's records or its own
+    /// local write.
+    fn wan_feed_mesh(&self) -> Option<Arc<WanReplicationMesh>> {
+        if in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+            || crate::cluster::geo_replication::wan_feed_suppressed()
+        {
+            return None;
+        }
+        self.attached_wan_mesh()
+    }
+
     /// `true` when a span change committed on this thread should be queued for WAN peers.
     /// Never during replicated apply (every voter would queue its own differently stamped
     /// copy) and never while the WAN stream applies a peer's records or its own local write.
     fn wan_feed_enabled(&self) -> bool {
-        !in_replicated_apply()
-            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
-            && !crate::cluster::geo_replication::wan_feed_suppressed()
-            && self.attached_wan_mesh().is_some()
+        self.wan_feed_mesh().is_some()
     }
 
     /// Activate a thread-local guard holding the server-interned text pointers of an in-flight
@@ -49325,6 +49336,10 @@ impl TrajectDb {
         let mut deferred_has_forged_cdc_prefix = false;
         let mut pending_deletes: Vec<(SpanLwwKey, u64, bool, Span)> = Vec::new();
         let mut pre_delete_spans: Vec<Span> = Vec::new();
+        let wan_feed_mesh = (source == SpanWriteSource::Versioned)
+            .then(|| self.wan_feed_mesh())
+            .flatten();
+        let wan_feed_on = wan_feed_mesh.is_some();
 
         for sp_opt in batch_order {
             let Some(mut sp) = sp_opt else {
@@ -49559,10 +49574,13 @@ impl TrajectDb {
                         // stopping at any tombstone barrier before checking identical-retry
                         // equality and reclaiming superseded Merkle refs.
                         let mut pre_join_copy: Option<Span> = None;
+                        let mut join_brought_geo_stamp = false;
                         if !ex.is_tombstoned_only
                             && !ex.partial_candidates.is_empty()
                             && sp.has_incomplete_partial_mask()
                         {
+                            let had_geo_stamp =
+                                crate::cluster::geo_replication::stored_span_stamp(&sp).is_some();
                             if can_split {
                                 pre_join_copy = Some(sp.clone());
                             }
@@ -49575,6 +49593,9 @@ impl TrajectDb {
                             }
                             let (_, _, _, merged_sp) = merger.finalize();
                             sp = merged_sp;
+                            join_brought_geo_stamp = !had_geo_stamp
+                                && crate::cluster::geo_replication::stored_span_stamp(&sp)
+                                    .is_some();
                         }
                         let is_identical_retry = !force_override
                             && in_ver == ex.max_ver
@@ -49600,6 +49621,11 @@ impl TrajectDb {
                             // WAL/memtable/MV/rollup churn; keeps `?dedup_span_id=1`, rebalance
                             // import, and shard-split backfill idempotent).
                             continue;
+                        }
+                        if join_brought_geo_stamp
+                            && let Some(mesh) = wan_feed_mesh.as_ref()
+                        {
+                            mesh.restamp_joined_local_span(&mut sp);
                         }
                         // Winning live update (higher version, resurrection over an older
                         // tombstone, WAN conflict override, or later live write with a changed
@@ -49777,7 +49803,6 @@ impl TrajectDb {
         // Winning tombstones are staged in Phase 5b below while `_flush_write_guard` is held, so
         // an error later in this call cannot drop the feed for changes already stored: a retry of
         // the same version is skipped as a duplicate and would never be queued.
-        let wan_feed_on = source == SpanWriteSource::Versioned && self.wan_feed_enabled();
         let phase5a_empty = live_to_insert.is_empty();
         let (inserted_ids, phase5a_min_lsn) = if phase5a_empty {
             (Vec::new(), None)
