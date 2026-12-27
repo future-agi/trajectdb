@@ -2191,6 +2191,19 @@ fn spawn_three_node_shard_from_dirs(
     Vec<Arc<TrajectDb>>,
     ShardLeaderRouter,
 ) {
+    spawn_three_node_shard_from_dirs_with_apply_level_max(dir, key_rings, with_admin_role, None)
+}
+
+fn spawn_three_node_shard_from_dirs_with_apply_level_max(
+    dir: &std::path::Path,
+    key_rings: Option<&[KeyRing]>,
+    with_admin_role: bool,
+    apply_level_max_override: Option<u32>,
+) -> (
+    Vec<Arc<MultiRaftClusterNode>>,
+    Vec<Arc<TrajectDb>>,
+    ShardLeaderRouter,
+) {
     use std::collections::HashSet;
     use trajectdb::model::ids::now_unix_nanos;
     use trajectdb::security::RoleDef;
@@ -2223,8 +2236,24 @@ fn spawn_three_node_shard_from_dirs(
                 created_ns: now_unix_nanos(),
             });
         }
-        node.add_shard(0, peers, db.clone(), None)
-            .expect("add shard 0");
+        if let Some(level_override) = apply_level_max_override {
+            let mut scfg = trajectdb::cluster::multi_raft::ShardRaftConfig::new(
+                0,
+                node.node_id(),
+                node.addr().to_string(),
+                peers,
+                dir.join(format!("node_{}", node.node_id())).join("shard_0"),
+                db.clone(),
+            );
+            scfg.heartbeat_ms = 35;
+            scfg.election_timeout_ms = 260;
+            scfg.apply_level_max_override = Some(level_override);
+            node.add_shard_with_config(scfg)
+                .expect("add shard 0 with apply_level_max_override");
+        } else {
+            node.add_shard(0, peers, db.clone(), None)
+                .expect("add shard 0");
+        }
         dbs.push(db);
     }
 
@@ -2244,6 +2273,7 @@ fn spawn_three_node_shard_from_dirs(
     let router = ShardLeaderRouter::new(tracker, transport);
     let _ = router.discover_leader(0);
 
+    let expected_apply_level = apply_level_max_override.unwrap_or(APPLY_LEVEL_MAX);
     let settle_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let statuses: Vec<ShardGroupStatus> = nodes
@@ -2258,7 +2288,7 @@ fn spawn_three_node_shard_from_dirs(
             && lc > 0
             && statuses
                 .iter()
-                .all(|s| s.apply_level == APPLY_LEVEL_MAX && s.last_applied >= lc)
+                .all(|s| s.apply_level == expected_apply_level && s.last_applied >= lc)
         {
             break;
         }
@@ -2483,9 +2513,6 @@ fn test_multiraft_refused_bad_input_phrases_do_not_halt_and_survive_restart() {
 
 #[test]
 fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() {
-    let dir = make_temp_dir("missing_name_phrases_repair");
-    let (nodes, dbs, router) = spawn_three_node_shard_from_dirs(&dir, None, true);
-
     let admin_headers = || {
         BTreeMap::from([
             ("x-api-key".into(), "key_admin_super".into()),
@@ -2504,6 +2531,103 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
         "REFRESH MATERIALIZED VIEW 'read-only replica'",
         "REFRESH MATERIALIZED VIEW 'keyring is locked'",
     ];
+
+    // Part 1 (apply level 3): leader shares proposer-side refusals so nobody stops and no
+    // snapshot copy is sent.
+    {
+        let dir = make_temp_dir("missing_name_phrases_level3");
+        let (nodes, dbs, router) = spawn_three_node_shard_from_dirs(&dir, None, true);
+        let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+
+        for sql in &statements {
+            let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+            let body = format!(
+                r#"{{"query":{}}}"#,
+                JsonValue::String((*sql).to_string()).to_canonical_string()
+            );
+            let receipt = router
+                .propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/api/v1/query".into(),
+                    String::new(),
+                    body.as_bytes(),
+                    admin_headers(),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "level 3 missing-name statement `{sql}` must return recorded HTTP 400, got {e:?}"
+                    )
+                });
+            assert_eq!(
+                receipt.http_status,
+                Some(400),
+                "level 3 missing-name statement `{sql}` must return HTTP 400"
+            );
+            assert!(
+                receipt.index > before_commit
+                    && nodes[leader_idx].shard_status(0).unwrap().commit_index > before_commit,
+                "level 3 missing-name statement `{sql}` must advance commit_index past {before_commit}"
+            );
+        }
+
+        let leader_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let all_ready = nodes.iter().enumerate().all(|(i, n)| {
+                !dbs[i].is_multi_raft_apply_halted()
+                    && n.shard_group(0).and_then(|g| g.apply_halted_index()).is_none()
+                    && n.shard_status(0).is_ok_and(|st| st.last_applied >= leader_commit)
+            });
+            if all_ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "level 3 replicas did not apply missing-name entries without halting: {:?}",
+                nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i, dbs[i].is_multi_raft_apply_halted(), n.shard_status(0)))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        for (i, n) in nodes.iter().enumerate() {
+            let st = n.shard_status(0).unwrap();
+            assert_eq!(
+                st.snapshot_index, 0,
+                "level 3 replica {i} must not install a snapshot copy: {st:?}"
+            );
+            assert!(
+                st.last_apply_error.is_none() && !dbs[i].is_multi_raft_apply_halted(),
+                "level 3 replica {i} must not halt: {st:?}"
+            );
+        }
+
+        propose_span_and_verify_all_three(
+            &nodes,
+            &dbs,
+            &router,
+            "00000000000000000000000000000904",
+            "0000000000000904",
+            "span_after_missing_name_level3",
+        );
+
+        for n in &nodes {
+            n.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part 2 (apply level 2 via apply_level_max_override): old behaviour — followers halt on the
+    // first missing-name entry while the leader continues and repairs them via snapshot.
+    let dir = make_temp_dir("missing_name_phrases_repair");
+    let (nodes, dbs, router) =
+        spawn_three_node_shard_from_dirs_with_apply_level_max(&dir, None, true, Some(2));
 
     let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
     let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();

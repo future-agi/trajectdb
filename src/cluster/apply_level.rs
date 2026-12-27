@@ -59,6 +59,7 @@
 //! - [`LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES`]: recognizing OpenLLMetry underscore prompt-cache token aliases (`gen_ai.usage.cache_read_input_tokens` and `gen_ai.usage.cache_creation_input_tokens`) in OTLP span decoding and automatic span cost estimation.
 //! - [`LEVEL_POSITION_NEEDLE_DEPTH`]: counting nested `POSITION(<needle> IN <haystack>)` needle expressions toward the parser recursion depth limit (the outermost needle still adds zero depth).
 //! - [`LEVEL_PRE_PROJECTION_LIMIT`]: pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards.
+//! - [`LEVEL_REFUSALS_SHARED`]: sharing proposer-side apply refusals with followers over `AppendEntries`.
 //! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
@@ -959,6 +960,14 @@ pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
 /// distributed coordinator accumulators), matching direct queries. Below this level (levels 1
 /// and 2), replicated apply keeps the v1.13.2 `NaN` propagation semantics.
 pub const LEVEL_MINMAX_SKIP_NAN: u32 = 3;
+
+/// First level at which Multi-Raft leaders share proposer-side apply refusals with followers via
+/// `AppendEntries` so followers record matching refusals instead of halting. Below level 3
+/// (levels 1 and 2), leaders do not share proposer refusals (matching `v1.13.2`), while the
+/// post-`v1.13.2` unconditional row-policy follower exception (absent in `v1.13.2`, where
+/// followers halted and repaired via snapshot) remains active below level 3 and on shared-DB
+/// multi-shard stores.
+pub const LEVEL_REFUSALS_SHARED: u32 = 3;
 
 /// First level at which Multi-Raft apply resolves dotted span paths (such as `attributes.<key>`
 /// or JSON paths inside span text columns) during bounded `ORDER BY ... LIMIT` scans and skips
