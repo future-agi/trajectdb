@@ -28144,6 +28144,31 @@ impl TrajectDb {
                 Ok(need) => (need, Ok(())),
                 Err(e) => (false, Err(e)),
             }
+        } else if self.should_preserve_bucket_vectors_on_rebuild(&db, false) {
+            struct RestoreUnpersistedErasure {
+                indexes: Arc<RwLock<SecondaryIndexes>>,
+                prev: bool,
+            }
+            impl Drop for RestoreUnpersistedErasure {
+                fn drop(&mut self) {
+                    if let Ok(mut idx) = self.indexes.write() {
+                        idx.has_unpersisted_erasure = self.prev;
+                    }
+                }
+            }
+            let prev_has_unpersisted_erasure = db
+                .indexes
+                .read()
+                .ok()
+                .is_some_and(|idx| idx.has_unpersisted_erasure);
+            let _restore_unpersisted = RestoreUnpersistedErasure {
+                indexes: Arc::clone(&db.indexes),
+                prev: prev_has_unpersisted_erasure,
+            };
+            match prune_secondary_indexes_for_erasure(&mut db, &HashSet::new(), &tset, &[]) {
+                Ok(need) => (need, Ok(())),
+                Err(e) => (false, Err(e)),
+            }
         } else {
             (
                 false,

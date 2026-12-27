@@ -9771,3 +9771,615 @@ fn bucket_index_legacy_crc_pending_leaves_synth_stamp_false_and_blocks_strict_re
     drop(db);
     let _ = fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn bucket_index_snapshot_purge_keeps_k_across_upload_and_reopen() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let v_k = vec![0.0_f32, 1.0, 0.0, 0.0];
+    let v_other = vec![1.0_f32, 0.0, 0.0, 0.0];
+    let v_new = vec![0.0_f32, 0.0, 1.0, 0.0];
+
+    for (label, level, expect_kept) in [("level_2", 2u32, false), ("level_3", 3u32, true)] {
+        let nonce = TraceId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("bucket-idx-snap-{label}-t7-{nonce}"));
+        let store_dir =
+            std::env::temp_dir().join(format!("bucket-idx-snap-{label}-t7-store-{nonce}"));
+        let dir_copy =
+            std::env::temp_dir().join(format!("bucket-idx-snap-{label}-t7-copy-{nonce}"));
+        let store_copy =
+            std::env::temp_dir().join(format!("bucket-idx-snap-{label}-t7-store-copy-{nonce}"));
+
+        let open_osp = |d: &std::path::Path, s: &std::path::Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.vector_dim = 4;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.manifest_poll_interval_ms = 60_000;
+            cfg.cold_store = Some(Arc::new(
+                crate::storage::object_store::LocalFsObjectStore::new(s).unwrap(),
+            ));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = format!("bucket-idx-t7-{label}-{nonce}");
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+        let other_tid = TraceId::new_random();
+        let other_sid = SpanId::new_random();
+
+        {
+            let db = open_osp(&dir, &store_dir);
+            db.ingest_spans(vec![
+                Span {
+                    trace_id: k_tid,
+                    span_id: k_sid,
+                    user_id: "bob".into(),
+                    name: "k".into(),
+                    start_ns: now,
+                    end_ns: now + 500,
+                    embedding: Some(v_k.clone()),
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: other_tid,
+                    span_id: other_sid,
+                    user_id: "alice".into(),
+                    name: "other".into(),
+                    start_ns: now + 100,
+                    end_ns: now + 600,
+                    embedding: Some(v_other.clone()),
+                    ..Span::default()
+                },
+            ])
+            .unwrap();
+            db.flush().unwrap();
+
+            assert!(
+                !db.inner
+                    .read()
+                    .unwrap()
+                    .indexes
+                    .read()
+                    .unwrap()
+                    .has_unpersisted_erasure,
+                "{label}: clean flush must clear has_unpersisted_erasure"
+            );
+
+            {
+                let _scope = ApplyLevelScope::enter(level);
+                db.purge_trace_except(&other_tid, Some(&HashSet::new()))
+                    .unwrap();
+            }
+
+            let hits_k = db.search_vector_raw(&v_k, 5).unwrap();
+            let found_k = hits_k
+                .iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99);
+            assert_eq!(
+                found_k, expect_kept,
+                "{label}: live after snapshot purge expected K presence={expect_kept}, got hits={hits_k:?}"
+            );
+            let hits_other = db.search_vector_raw(&v_other, 5).unwrap();
+            assert!(
+                hits_other.iter().all(|h| h.trace_id != other_tid),
+                "{label}: purged trace must be gone from HNSW (hits={hits_other:?})"
+            );
+
+            if expect_kept {
+                assert!(
+                    !db.inner
+                        .read()
+                        .unwrap()
+                        .indexes
+                        .read()
+                        .unwrap()
+                        .has_unpersisted_erasure,
+                    "{label}: snapshot purge must restore prior has_unpersisted_erasure=false"
+                );
+
+                // Ingest a new span, run flush_with_mode(false) (upload without saving secondary
+                // indexes), and open a copy without flushing: saved vectors.thnsw must stay on
+                // disk so K is still found after reopen.
+                db.ingest_spans(vec![Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    user_id: "carol".into(),
+                    name: "post_purge".into(),
+                    start_ns: now + 200,
+                    end_ns: now + 700,
+                    embedding: Some(v_new.clone()),
+                    ..Span::default()
+                }])
+                .unwrap();
+                db.flush_with_mode(false).unwrap();
+                assert!(
+                    dir.join("indexes").join("vectors.thnsw").exists(),
+                    "{label}: flush_with_mode(false) must not delete saved vectors.thnsw"
+                );
+                let hits_after_upload = db.search_vector_raw(&v_k, 5).unwrap();
+                assert!(
+                    hits_after_upload
+                        .iter()
+                        .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+                    "{label}: K must remain searchable after ingest + flush_with_mode(false)"
+                );
+
+                copy_dir_without_lock(&dir, &dir_copy);
+                copy_dir_without_lock(&store_dir, &store_copy);
+            }
+        }
+
+        if expect_kept {
+            let reopened = open_osp(&dir_copy, &store_copy);
+            let hits_reopen = reopened.search_vector_raw(&v_k, 5).unwrap();
+            assert!(
+                hits_reopen
+                    .iter()
+                    .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+                "{label}: K must still be found after opening a copy (hits={hits_reopen:?})"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&dir_copy);
+        let _ = fs::remove_dir_all(&store_copy);
+    }
+}
+
+#[test]
+fn bucket_index_snapshot_purge_restores_unpersisted_erasure_on_error() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("bucket-idx-snap-err-t7-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("bucket-idx-snap-err-t7-store-{nonce}"));
+    let now = crate::model::ids::now_unix_nanos();
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.vector_dim = 4;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.manifest_poll_interval_ms = 60_000;
+    cfg.cold_store = Some(Arc::new(
+        crate::storage::object_store::LocalFsObjectStore::new(&store_dir).unwrap(),
+    ));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = format!("bucket-idx-snap-err-t7-{nonce}");
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let k_tid = TraceId::new_random();
+    let k_sid = SpanId::new_random();
+    let o_tid = TraceId::new_random();
+    let o_sid = SpanId::new_random();
+    let d_tid = TraceId::new_random();
+    let d_sid = SpanId::new_random();
+    let v_k = vec![0.0_f32, 1.0, 0.0, 0.0];
+    let v_o = vec![1.0_f32, 0.0, 0.0, 0.0];
+    let v_d = vec![0.0_f32, 0.0, 1.0, 0.0];
+
+    let mut sp_d = Span {
+        trace_id: d_tid,
+        span_id: d_sid,
+        user_id: "bob".into(),
+        name: "d_v1".into(),
+        start_ns: now + 200,
+        end_ns: now + 700,
+        embedding: Some(v_d.clone()),
+        ..Span::default()
+    };
+    sp_d.attributes.insert("_version".into(), JsonValue::Int(1));
+
+    db.ingest_spans(vec![
+        Span {
+            trace_id: k_tid,
+            span_id: k_sid,
+            user_id: "bob".into(),
+            name: "k".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(v_k.clone()),
+            ..Span::default()
+        },
+        Span {
+            trace_id: o_tid,
+            span_id: o_sid,
+            user_id: "alice".into(),
+            name: "o".into(),
+            start_ns: now + 100,
+            end_ns: now + 600,
+            embedding: Some(v_o.clone()),
+            ..Span::default()
+        },
+        sp_d,
+    ])
+    .unwrap();
+    db.flush().unwrap();
+
+    // Attach a local .tivf index and persist an LWW tombstone run file, then corrupt the run file
+    // so `prune_secondary_indexes_for_erasure` fails AFTER setting `has_unpersisted_erasure = true`.
+    db.build_ivf_vector_index(
+        &[
+            IvfVectorItem {
+                trace_id: k_tid,
+                span_id: k_sid,
+                tenant_id: String::new(),
+                vector: v_k.clone(),
+            },
+            IvfVectorItem {
+                trace_id: o_tid,
+                span_id: o_sid,
+                tenant_id: String::new(),
+                vector: v_o.clone(),
+            },
+            IvfVectorItem {
+                trace_id: d_tid,
+                span_id: d_sid,
+                tenant_id: String::new(),
+                vector: v_d.clone(),
+            },
+        ],
+        &IvfBuildConfig {
+            dim: 4,
+            metric: DistanceMetric::Cosine,
+            nlist: 1,
+            store_exact_f32: true,
+            ..IvfBuildConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mut d_del = Span {
+        trace_id: d_tid,
+        span_id: d_sid,
+        user_id: "bob".into(),
+        name: "d_del".into(),
+        start_ns: now + 300,
+        end_ns: now + 800,
+        ..Span::default()
+    };
+    d_del.attributes.insert("_version".into(), JsonValue::Int(2));
+    d_del
+        .attributes
+        .insert("is_deleted".into(), JsonValue::Bool(true));
+    db.ingest_spans_lww(vec![d_del]).unwrap();
+    db.flush().unwrap();
+
+    let tomb_dir = dir.join(LWW_TOMBSTONE_DIR);
+    let mut corrupted = 0usize;
+    for entry in fs::read_dir(&tomb_dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("rrun") {
+            fs::write(&p, b"corrupt-lww-tombstone-run-bytes").unwrap();
+            corrupted += 1;
+        }
+    }
+    assert!(corrupted > 0, "expected at least one .rrun file to corrupt");
+
+    // Case 1: prior value is false -> must still be false after prune returns Err.
+    assert!(
+        !db.inner
+            .read()
+            .unwrap()
+            .indexes
+            .read()
+            .unwrap()
+            .has_unpersisted_erasure
+    );
+    {
+        let _scope = ApplyLevelScope::enter(3);
+        let err = db
+            .purge_trace_except(&o_tid, Some(&HashSet::new()))
+            .expect_err("corrupted LWW tombstone run must cause prune to fail");
+        let _ = err;
+    }
+    {
+        let inner = db.inner.read().unwrap();
+        let idx = inner.indexes.read().unwrap();
+        assert!(
+            !idx.has_unpersisted_erasure,
+            "has_unpersisted_erasure must be restored to false even after a prune error"
+        );
+        assert!(
+            idx.vector.contains(k_tid, k_sid),
+            "bucket span K must remain in HNSW"
+        );
+        assert!(
+            !idx.vector.contains(o_tid, o_sid),
+            "purged trace O must already be removed from HNSW"
+        );
+    }
+
+    // Case 2: prior value is true -> must stay true after prune returns Err.
+    db.inner
+        .read()
+        .unwrap()
+        .indexes
+        .write()
+        .unwrap()
+        .has_unpersisted_erasure = true;
+    {
+        let _scope = ApplyLevelScope::enter(3);
+        assert!(
+            db.purge_trace_except(&o_tid, Some(&HashSet::new())).is_err(),
+            "corrupted LWW tombstone run must fail again"
+        );
+    }
+    assert!(
+        db.inner
+            .read()
+            .unwrap()
+            .indexes
+            .read()
+            .unwrap()
+            .has_unpersisted_erasure,
+        "has_unpersisted_erasure must be restored to true when previously true"
+    );
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn bucket_index_vacuum_with_missing_synth_stamp_keeps_k() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let v_k = vec![0.0_f32, 1.0, 0.0, 0.0];
+
+    for (label, level, expect_kept) in [("level_2", 2u32, false), ("level_3", 3u32, true)] {
+        let nonce = TraceId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("bucket-idx-vac-{label}-t9-{nonce}"));
+        let store_dir =
+            std::env::temp_dir().join(format!("bucket-idx-vac-{label}-t9-store-{nonce}"));
+        let dir_reopen =
+            std::env::temp_dir().join(format!("bucket-idx-vac-{label}-t9-reopen-{nonce}"));
+        let store_reopen =
+            std::env::temp_dir().join(format!("bucket-idx-vac-{label}-t9-store-reopen-{nonce}"));
+
+        let open_osp = |d: &std::path::Path, s: &std::path::Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.vector_dim = 4;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.manifest_poll_interval_ms = 60_000;
+            cfg.cold_store = Some(Arc::new(
+                crate::storage::object_store::LocalFsObjectStore::new(s).unwrap(),
+            ));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = format!("bucket-idx-t9-{label}-{nonce}");
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+
+        // Trigger A step 1: write K (user bob) with embedding, FLUSH, stop.
+        {
+            let db = open_osp(&dir, &store_dir);
+            db.ingest_spans(vec![Span {
+                trace_id: k_tid,
+                span_id: k_sid,
+                user_id: "bob".into(),
+                name: "k".into(),
+                start_ns: now,
+                end_ns: now + 500,
+                embedding: Some(v_k.clone()),
+                ..Span::default()
+            }])
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        // Trigger A step 2: delete indexes/multimodal_synth_ids.version, start.
+        let synth_stamp = dir.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+        assert!(synth_stamp.exists(), "{label}: stamp must exist after flush");
+        fs::remove_file(&synth_stamp).unwrap();
+
+        // Trigger A step 3: VACUUM.
+        {
+            let db = open_osp(&dir, &store_dir);
+            assert!(
+                !db.inner
+                    .read()
+                    .unwrap()
+                    .indexes
+                    .read()
+                    .unwrap()
+                    .multimodal_synth_ids_current,
+                "{label}: missing stamp must mark multimodal_synth_ids_current=false on open"
+            );
+
+            let rep = {
+                let _scope = ApplyLevelScope::enter(level);
+                db.vacuum().unwrap()
+            };
+            assert_eq!(
+                rep.get("indexes_rebuilt"),
+                Some(&JsonValue::Bool(true)),
+                "{label}: VACUUM must report indexes_rebuilt=true"
+            );
+
+            let hits_live = db.search_vector_raw(&v_k, 5).unwrap();
+            let found_live = hits_live
+                .iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99);
+            assert_eq!(
+                found_live, expect_kept,
+                "{label}: live after VACUUM expected K presence={expect_kept}, got hits={hits_live:?}"
+            );
+
+            if expect_kept {
+                assert!(
+                    db.inner
+                        .read()
+                        .unwrap()
+                        .indexes
+                        .read()
+                        .unwrap()
+                        .multimodal_synth_ids_current,
+                    "{label}: repaired VACUUM must mark multimodal_synth_ids_current=true"
+                );
+                assert!(
+                    synth_stamp.exists(),
+                    "{label}: repaired VACUUM must persist multimodal_synth_ids.version"
+                );
+                copy_dir_without_lock(&dir, &dir_reopen);
+                copy_dir_without_lock(&store_dir, &store_reopen);
+            }
+        }
+
+        if expect_kept {
+            let reopened = open_osp(&dir_reopen, &store_reopen);
+            let hits_reopen = reopened.search_vector_raw(&v_k, 5).unwrap();
+            assert!(
+                hits_reopen
+                    .iter()
+                    .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+                "{label}: after reopen, K must still be found (hits={hits_reopen:?})"
+            );
+            assert!(
+                reopened
+                    .inner
+                    .read()
+                    .unwrap()
+                    .indexes
+                    .read()
+                    .unwrap()
+                    .multimodal_synth_ids_current,
+                "{label}: after reopen, multimodal_synth_ids_current must be true"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&dir_reopen);
+        let _ = fs::remove_dir_all(&store_reopen);
+    }
+}
+
+#[test]
+fn bucket_index_vacuum_missing_synth_stamp_detached_cold_keeps_k_without_stamping() {
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("bucket-idx-vac-det-t9-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("bucket-idx-vac-det-t9-store-{nonce}"));
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let v_k = vec![0.0_f32, 1.0, 0.0, 0.0];
+
+    let open_plain = |d: &std::path::Path, store: Option<&std::path::Path>| {
+        let mut cfg = DbConfig::new(d);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.cold_store = store.map(|s| {
+            Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap())
+                as Arc<dyn crate::storage::object_store::ObjectStore>
+        });
+        cfg.object_store_primary = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let k_tid = TraceId::new_random();
+    let k_sid = SpanId::new_random();
+
+    {
+        let db = open_plain(&dir, Some(&store_dir));
+        db.ingest_spans(vec![Span {
+            trace_id: k_tid,
+            span_id: k_sid,
+            user_id: "bob".into(),
+            name: "k_cold".into(),
+            start_ns: cold_ns,
+            end_ns: cold_ns + 500,
+            embedding: Some(v_k.clone()),
+            ..Span::default()
+        }])
+        .unwrap();
+        db.flush().unwrap();
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "move_cold".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(3_600),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+        db.apply_retention(None, None, Some(now)).unwrap();
+        db.flush().unwrap();
+    }
+
+    let synth_stamp = dir.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+    assert!(synth_stamp.exists());
+    fs::remove_file(&synth_stamp).unwrap();
+
+    // Open WITHOUT cold_store (detached cold segment + missing stamp), then run VACUUM.
+    {
+        let db = open_plain(&dir, None);
+        assert!(db.has_pending_cold_segments().unwrap());
+        assert!(
+            !db.inner
+                .read()
+                .unwrap()
+                .indexes
+                .read()
+                .unwrap()
+                .multimodal_synth_ids_current
+        );
+
+        let rep = db.vacuum().unwrap();
+        assert_eq!(rep.get("indexes_rebuilt"), Some(&JsonValue::Bool(true)));
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .indexes
+                .read()
+                .unwrap()
+                .vector
+                .contains(k_tid, k_sid),
+            "detached cold K must survive VACUUM with missing stamp"
+        );
+        assert!(
+            !db.inner
+                .read()
+                .unwrap()
+                .indexes
+                .read()
+                .unwrap()
+                .multimodal_synth_ids_current,
+            "multimodal_synth_ids_current must stay false while cold segments are detached"
+        );
+        assert!(
+            !synth_stamp.exists(),
+            "multimodal_synth_ids.version must not be stamped while cold segments are detached"
+        );
+
+        let mounted = db
+            .attach_cold_object_store(Arc::new(
+                crate::storage::object_store::LocalFsObjectStore::new(&store_dir).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(mounted, 1);
+        let hits = db.search_vector_raw(&v_k, 5).unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+            "after attaching cold store, K must still be found (hits={hits:?})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+}

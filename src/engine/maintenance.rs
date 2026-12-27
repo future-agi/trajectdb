@@ -347,19 +347,41 @@ impl TrajectDb {
                     hnsw_ids: HashSet<(TraceId, SpanId)>,
                     scan_segs: Vec<Arc<crate::storage::columnar_seg::ColumnarSegment>>,
                     mem_spans: Vec<Arc<Span>>,
+                    repaired_missing_synth_stamp: bool,
                 },
             }
 
             let plan = {
                 let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
-                let (multimodal_synth_ids_current, persisted_idx_watermark) = {
+                let (mut multimodal_synth_ids_current, persisted_idx_watermark) = {
                     let idx = db
                         .indexes
                         .read()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     (idx.multimodal_synth_ids_current, idx.persisted_watermark_lsn)
                 };
-                let use_bucket_preserve = multimodal_synth_ids_current
+                let repaired_missing_synth_stamp = if !multimodal_synth_ids_current
+                    && self.should_preserve_bucket_vectors_on_rebuild(&db, false)
+                {
+                    db.indexer.sync_barrier();
+                    rebuild_secondary_indexes_inner_with_options(
+                        &mut db,
+                        &HashSet::new(),
+                        &HashSet::new(),
+                        &[],
+                        true,
+                    )?;
+                    multimodal_synth_ids_current = db
+                        .indexes
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .multimodal_synth_ids_current;
+                    true
+                } else {
+                    false
+                };
+                let use_bucket_preserve = (multimodal_synth_ids_current
+                    || repaired_missing_synth_stamp)
                     && self.index_cleanup_by_id_active()
                     && has_bucket_or_pending_cold(&db);
                 if use_bucket_preserve {
@@ -387,6 +409,7 @@ impl TrajectDb {
                             hnsw_ids,
                             scan_segs: db.columnar.snapshot_segments(),
                             mem_spans: db.span_memtable.snapshot_all(),
+                            repaired_missing_synth_stamp,
                         }
                     }
                 } else {
@@ -428,6 +451,7 @@ impl TrajectDb {
                         hnsw_ids,
                         scan_segs,
                         mem_spans,
+                        repaired_missing_synth_stamp,
                     } => {
                         let mut missing_ids = hnsw_ids;
                         for sp in &mem_spans {
@@ -488,13 +512,16 @@ impl TrajectDb {
                         self.pause_maintenance("vacuum_leftovers_before_lock");
 
                         let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
-                        let still_bucket_preserve = db
-                            .indexes
-                            .read()
-                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                            .multimodal_synth_ids_current
+                        let still_bucket_preserve = (repaired_missing_synth_stamp
+                            || db
+                                .indexes
+                                .read()
+                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                                .multimodal_synth_ids_current)
                             && self.index_cleanup_by_id_active()
-                            && has_bucket_or_pending_cold(&db);
+                            && has_bucket_or_pending_cold(&db)
+                            && (!repaired_missing_synth_stamp
+                                || !db.columnar.has_deferred_gdpr_purges());
                         if !still_bucket_preserve {
                             continue;
                         }
