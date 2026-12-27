@@ -3432,7 +3432,11 @@ fn apply_retention_skips_missing_duplicate_id_segment_without_error() {
             .expect("ARCHIVE TO TAPE without OFFLOAD must succeed");
         assert!(tape.exists(), "tape archive must be created");
 
-        let expected_tape = tape.to_string_lossy().into_owned();
+        let expected_tape = fs::canonicalize(&tape).unwrap_or_else(|_| tape.clone());
+        let norm_tape = |opt: Option<&str>| {
+            opt.map(std::path::PathBuf::from)
+                .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        };
         let rec1 = db
             .tier_records()
             .unwrap()
@@ -3440,8 +3444,8 @@ fn apply_retention_skips_missing_duplicate_id_segment_without_error() {
             .find(|r| r.segment_id == 1)
             .expect("record 1");
         assert_eq!(
-            rec1.tape_path.as_deref(),
-            Some(expected_tape.as_str()),
+            norm_tape(rec1.tape_path.as_deref()),
+            Some(expected_tape.clone()),
             "ARCHIVE TO TAPE without OFFLOAD must record tape_path even for duplicate-ID segment: {rec1:?}"
         );
         assert_ne!(rec1.tier, StorageTier::ArchiveTape);
@@ -3459,8 +3463,8 @@ fn apply_retention_skips_missing_duplicate_id_segment_without_error() {
             .find(|r| r.segment_id == 1)
             .expect("record 1 after reopen");
         assert_eq!(
-            rec1.tape_path.as_deref(),
-            Some(expected_tape.as_str()),
+            norm_tape(rec1.tape_path.as_deref()),
+            Some(expected_tape),
             "tape_path must persist across reopen: {rec1:?}"
         );
         assert_eq!(
