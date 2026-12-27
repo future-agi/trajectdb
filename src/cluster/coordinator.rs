@@ -17272,7 +17272,7 @@ fn describe_custom_table_schema(
 type DescribedSchemaCols = Vec<(String, String)>;
 
 /// Variant of [`describe_custom_table_schema`] for read-path type resolution:
-/// falls back to `Ok(None)` on HTTP 400, 403, or an empty `DESCRIBE` answer, and
+/// falls back to `Ok(None)` on HTTP 400, 403, 404, or an empty `DESCRIBE` answer, and
 /// propagates any other error (such as 500/502/503 or cancellation).
 fn describe_custom_table_schema_checked(
     state: &CoordinatorState,
@@ -17314,7 +17314,7 @@ fn describe_custom_table_schema_checked(
         cancelled,
     ) {
         Ok(m) => m,
-        Err((400 | 403, _)) => return Ok(None),
+        Err((400 | 403 | 404, _)) => return Ok(None),
         Err(other) => return Err(other),
     };
     let mut schema_cols: Vec<(String, String)> = Vec::new();
@@ -17352,9 +17352,6 @@ fn collect_select_custom_table_refs(
             crate::query::ast::TableRef::MaterializedView(n) if n != "__dual__" => {
                 raw.unwrap_or(n.as_str()).to_string()
             }
-            crate::query::ast::TableRef::RollupView { name: n } => {
-                raw.unwrap_or(n.as_str()).to_string()
-            }
             crate::query::ast::TableRef::Spans
             | crate::query::ast::TableRef::Scores
             | crate::query::ast::TableRef::Traces
@@ -17382,7 +17379,7 @@ fn collect_select_custom_table_refs(
 
 /// Fetches declared column types per custom table referenced in `sel` via `DESCRIBE TABLE`.
 /// Does not require a split plan; returns an empty vector when no custom tables are referenced
-/// or when `DESCRIBE` returns HTTP 400, 403, or an empty result.
+/// or when `DESCRIBE` returns HTTP 400, 403, 404, or an empty result.
 fn describe_select_custom_table_types(
     state: &CoordinatorState,
     sel: &crate::query::ast::SelectStmt,
@@ -19693,7 +19690,11 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
         let needs_temporal = dremel_plan_needs_temporal_types(plan, sel);
         if needs_sum_if || needs_temporal {
             plan.table_col_types =
-                describe_select_custom_table_types(state, sel, fwd_hdrs, cancelled)?;
+                match describe_select_custom_table_types(state, sel, fwd_hdrs, cancelled) {
+                    Ok(types) => types,
+                    Err(err) if needs_temporal => return Err(err),
+                    Err(_) => Vec::new(),
+                };
             if needs_sum_if {
                 resolve_dremel_sum_or_zero_int_types_from_tables(plan);
             }
@@ -33011,6 +33012,18 @@ struct LatePayloadPass {
     payload_cols: Vec<(usize, String, bool)>,
 }
 
+fn is_written_numeric_literal(mut expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    while let Expr::UnaryNeg(inner) = expr {
+        expr = inner;
+    }
+    match expr {
+        Expr::Literal(Literal::Int(_) | Literal::UInt(_)) => true,
+        Expr::Literal(Literal::Float(f)) => f.is_finite(),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct NumericComparisons {
     sources: crate::query::executor::ComparisonSources,
@@ -33069,7 +33082,7 @@ impl NumericComparisons {
         use crate::storage::custom_tables::CtTemporalKind;
         let mut chosen: Option<&'a crate::storage::custom_tables::CustomColType> = None;
         for b in branches {
-            if matches!(b, Expr::Literal(Literal::Null)) {
+            if matches!(b, Expr::Literal(Literal::Null)) || is_written_numeric_literal(b) {
                 continue;
             }
             let Some(ct) = self.expr_temporal_type(b, inside_agg) else {
@@ -65148,6 +65161,7 @@ mod edge_sync_idempotency_tests {
             ("SELECT k, count(*) AS ts FROM ev GROUP BY k HAVING ts > CAST('2026-12-25 00:00:00' AS DateTime)", false),
             ("SELECT k FROM ev GROUP BY k HAVING max(k) = 'ok'", false),
             ("SELECT model FROM spans GROUP BY model HAVING max(start_ns) > CAST('2026-12-25 00:00:00' AS DateTime)", false),
+            ("SELECT model, SUM(count) FROM rollup('v') GROUP BY model HAVING max(time_bucket_ns) >= 1798156800000000000", false),
             ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 10000000", true),
             ("SELECT k FROM ev GROUP BY k HAVING max(ts) > CAST('2026-12-25 00:00:00' AS DateTime)", true),
             ("SELECT k FROM ev GROUP BY k HAVING max(d) >= '2026-12-01'", true),
@@ -65209,8 +65223,9 @@ mod edge_sync_idempotency_tests {
             Some(&Some(CustomColType::DateTime(None)))
         );
 
-        // Output name wins over column except inside an aggregate; mixed coalesce branches give None.
-        let shadow_sql = "SELECT k, count(*) AS ts, max(ts) AS real_ts,             coalesce(max(ts), max(d)) AS mixed, coalesce(max(ts), min(ts)) AS same_dt             FROM ev GROUP BY k HAVING max(ts) > CAST('2026-12-25 00:00:00' AS DateTime)";
+        // Output name wins over column except inside an aggregate; numeric fallback literals
+        // are skipped in conditional branches while mixed temporal types still give None.
+        let shadow_sql = "SELECT k, count(*) AS ts, max(ts) AS real_ts,             coalesce(max(ts), max(d)) AS mixed, coalesce(max(ts), min(ts)) AS same_dt,             coalesce(max(ts), 0) AS coal_zero, coalesce(max(ts), -1) AS coal_neg,             ifNull(max(ts), 0) AS ifnull_zero,             CASE WHEN count(*) > 0 THEN max(ts) ELSE 0 END AS case_zero,             coalesce(max(ts), max(d), 0) AS mixed_zero,             coalesce(0, -1) AS nums_only,             coalesce(max(ts), max(n)) AS with_int_col             FROM ev GROUP BY k HAVING max(ts) > CAST('2026-12-25 00:00:00' AS DateTime)";
         let (shadow_sel, mut shadow_plan) = build(shadow_sql);
         shadow_plan.table_col_types = vec![DescribedTableTypes {
             table: "ev".into(),
@@ -65219,6 +65234,7 @@ mod edge_sync_idempotency_tests {
                 ("k".into(), CustomColType::String),
                 ("ts".into(), CustomColType::DateTime(None)),
                 ("d".into(), CustomColType::Date),
+                ("n".into(), CustomColType::Int64),
             ],
         }];
         populate_dremel_temporal_types_from_tables(&mut shadow_plan, &shadow_sel);
@@ -65232,6 +65248,25 @@ mod edge_sync_idempotency_tests {
             shadow_plan.numeric.output_temporal_types.get("same_dt"),
             Some(&Some(CustomColType::DateTime(None)))
         );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("coal_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("coal_neg"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("ifnull_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("case_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("mixed_zero"), Some(&None));
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("nums_only"), Some(&None));
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("with_int_col"), Some(&None));
         let col_ts = crate::query::ast::Expr::Column("ts".into());
         let max_ts = crate::query::ast::Expr::Function {
             name: "MAX".into(),
