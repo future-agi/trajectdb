@@ -4438,12 +4438,24 @@ where
             }
         }
     }
-    for mut plan in built_plans {
+    let mut plans = built_plans.into_iter();
+    while let Some(mut plan) = plans.next() {
         let in_cnt = plan.replaced_segments.len();
         let superseded_refs = std::mem::take(&mut plan.superseded_refs);
-        if plan.commit_to_columnar_store_with_pin_check(columnar, &is_pinned)? {
-            total_repacked = total_repacked.saturating_add(in_cnt);
-            all_superseded.extend(superseded_refs);
+        match plan.commit_to_columnar_store_with_pin_check(columnar, &is_pinned) {
+            Ok(true) => {
+                total_repacked = total_repacked.saturating_add(in_cnt);
+                all_superseded.extend(superseded_refs);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                // Remove newly built files of later uncommitted groups; leave the failing
+                // group's files intact in case its commit already landed.
+                for later_plan in plans {
+                    later_plan.cleanup_files();
+                }
+                return Err(e);
+            }
         }
     }
     Ok((total_repacked, all_superseded))
