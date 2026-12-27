@@ -1113,5 +1113,238 @@ fn test_delete_metadata_column_and_combined_predicates_http_ingest() {
                 "flushed={flushed} sql={sql}: wrong surviving spans"
             );
         }
+
+        // 6. Added column `attributes_extra String DEFAULT '{}'`:
+        //    three spans, one with a 3,000-letter note (stored only in the column) and one with
+        //    a short note: `attributes_extra->'note' IS NULL` (any letter case and behind `spans.`)
+        //    removes 2 both normally and as a level 3 entry.
+        let long_ae_note = "a".repeat(3000);
+        for (note_label, extra_json) in [
+            (
+                "long_3000",
+                format!(r#""attributes_extra":{{"note":"{long_ae_note}"}}"#),
+            ),
+            (
+                "short",
+                r#""attributes_extra":{"note":"short"}"#.to_string(),
+            ),
+        ] {
+            for pred in [
+                "attributes_extra->'note' IS NULL",
+                "ATTRIBUTES_EXTRA->'note' IS NULL",
+                "spans.attributes_extra->'note' IS NULL",
+            ] {
+                for as_level3_entry in [false, true] {
+                    for sql in delete_forms(pred) {
+                        let tdb = TempDb::open(&format!("ae_arrow_{note_label}"));
+                        tdb.db
+                            .query(
+                                "ALTER TABLE spans ADD COLUMN attributes_extra String DEFAULT '{}'",
+                            )
+                            .expect("add attributes_extra");
+                        post_three_http_spans(&tdb.db, &extra_json, flushed, &tdb);
+                        let deleted = if as_level3_entry {
+                            let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+                                trajectdb::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH,
+                            );
+                            delete_count(&tdb.db, &sql)
+                        } else {
+                            delete_count(&tdb.db, &sql)
+                        };
+                        assert_eq!(
+                            deleted, 2,
+                            "ae_arrow {note_label} l3={as_level3_entry} flushed={flushed} sql={sql}: deleted mismatch"
+                        );
+                        let remaining_names: Vec<String> = tdb
+                            .db
+                            .query("SELECT name FROM spans ORDER BY start_ns")
+                            .expect("select remaining")
+                            .rows
+                            .into_iter()
+                            .map(|r| r[0].as_str().unwrap().to_string())
+                            .collect();
+                        assert_eq!(
+                            remaining_names,
+                            vec!["s1"],
+                            "ae_arrow {note_label} l3={as_level3_entry} flushed={flushed} sql={sql}: wrong survivors"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 7. Combined #436 + #448: `metadata.region IS NULL AND NOT SEARCH_TEXT('keep')` with an
+        //    added `input_text` column (plus `metadata String DEFAULT '{"note":"please keep"}'`).
+        //    Verifies the per-row text-search skip list holds during rewritten metadata-map WHERE
+        //    copies (skipping metadata's DEFAULT so the third span is deleted) while keeping
+        //    built-in `input_messages` searchable and `metadata.region` spans intact.
+        for pred in [
+            "metadata.region IS NULL AND NOT SEARCH_TEXT('keep')",
+            "metadata.region IS NULL AND input_text != '' AND NOT SEARCH_TEXT('keep')",
+            "metadata.region IS NULL AND input_text != '' AND NOT PHRASE_SEARCH('please keep')",
+            "metadata.region IS NULL AND input_text != '' AND NOT FUZZY_SEARCH('please')",
+        ] {
+            for as_level3_entry in [false, true] {
+                for sql in delete_forms(pred) {
+                    let tdb = TempDb::open("meta_and_search_text_skip");
+                    tdb.db
+                        .query("ALTER TABLE spans ADD COLUMN input_text String")
+                        .expect("add input_text");
+                    tdb.db
+                        .query(
+                            r#"ALTER TABLE spans ADD COLUMN metadata String DEFAULT '{"note":"please keep"}'"#,
+                        )
+                        .expect("add metadata");
+                    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                    let rows = [
+                        // Has metadata.region -> kept by rewritten copy
+                        format!(
+                            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_LLM}","name":"has_region","metadata":{{"region":"eu"}},"input_messages":[{{"role":"user","content":"other"}}],"start_ns":{START_LLM_NS}}}"#
+                        ),
+                        // Built-in input_messages contains 'please keep' -> kept (input_text not skipped)
+                        format!(
+                            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_RERANK}","name":"keep_builtin_input","input_messages":[{{"role":"user","content":"please keep"}}],"start_ns":{START_RERANK_NS}}}"#
+                        ),
+                        // No metadata, other input -> metadata gets DEFAULT '{"note":"please keep"}'
+                        // which must be skipped on both original WHERE and rewritten copy -> deleted
+                        format!(
+                            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_GEN}","name":"drop_default_meta","input_messages":[{{"role":"user","content":"other"}}],"start_ns":{START_GEN_NS}}}"#
+                        ),
+                    ];
+                    Route::Json.post(&http.addr, &rows);
+                    http.stop();
+                    if flushed {
+                        flush_to_segments(&tdb, "meta_and_search_text_skip");
+                    }
+                    let deleted = if as_level3_entry {
+                        let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+                            trajectdb::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH,
+                        );
+                        delete_count(&tdb.db, &sql)
+                    } else {
+                        delete_count(&tdb.db, &sql)
+                    };
+                    assert_eq!(
+                        deleted, 1,
+                        "combined skip guard l3={as_level3_entry} flushed={flushed} sql={sql}: deleted mismatch"
+                    );
+                    let remaining_names: Vec<String> = tdb
+                        .db
+                        .query("SELECT name FROM spans ORDER BY start_ns")
+                        .expect("select remaining")
+                        .rows
+                        .into_iter()
+                        .map(|r| r[0].as_str().unwrap().to_string())
+                        .collect();
+                    assert_eq!(
+                        remaining_names,
+                        vec!["has_region", "keep_builtin_input"],
+                        "combined skip guard l3={as_level3_entry} flushed={flushed} sql={sql}: wrong survivors"
+                    );
+                }
+            }
+        }
+    }
+
+    // Guard: a custom table with its own column named `attributes_extra` keeps the exact same
+    // behaviour for `attributes_extra->'note'` as before (does NOT bind as a Map subscript and
+    // behaves identically to `attributes->'note'`, while `attributes_extra['note']` still reads
+    // the custom Map column).
+    let tdb = TempDb::open("custom_table_attributes_extra_arrow_guard");
+    tdb.db
+        .query(
+            "CREATE TABLE custom_ae_map (id UInt64, attributes_extra Map(String, String), attributes Map(String, String)) ENGINE = MergeTree ORDER BY id",
+        )
+        .expect("create custom_ae_map");
+    tdb.db
+        .query(
+            "INSERT INTO custom_ae_map VALUES (1, map('note', 'from_extra'), map('note', 'from_attrs')), (2, map('other', 'x'), map('note', 'from_attrs'))",
+        )
+        .expect("insert custom_ae_map");
+    tdb.db
+        .query(
+            "CREATE TABLE custom_ae_only (id UInt64, attributes_extra String) ENGINE = MergeTree ORDER BY id",
+        )
+        .expect("create custom_ae_only");
+    tdb.db
+        .query(
+            r#"INSERT INTO custom_ae_only VALUES (1, '{"note":"only_extra"}'), (2, '{}')"#,
+        )
+        .expect("insert custom_ae_only");
+    for flushed in [false, true] {
+        if flushed {
+            tdb.db.custom_tables().flush_table("custom_ae_map").unwrap();
+            tdb.db
+                .custom_tables()
+                .flush_table("custom_ae_only")
+                .unwrap();
+        }
+        let arrow_rows = tdb
+            .db
+            .query("SELECT id, attributes_extra->'note' FROM custom_ae_map ORDER BY id")
+            .unwrap()
+            .rows;
+        let attrs_arrow_rows = tdb
+            .db
+            .query("SELECT id, attributes->'note' FROM custom_ae_map ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            arrow_rows, attrs_arrow_rows,
+            "flushed={flushed}: attributes_extra->'note' must match attributes->'note' on custom table"
+        );
+        let qual_arrow_rows = tdb
+            .db
+            .query("SELECT t.id, t.attributes_extra->'note' FROM custom_ae_map AS t ORDER BY t.id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            qual_arrow_rows, attrs_arrow_rows,
+            "flushed={flushed}: qualified t.attributes_extra->'note' must match attributes->'note'"
+        );
+        let sub_rows = tdb
+            .db
+            .query("SELECT id, attributes_extra['note'] FROM custom_ae_map ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            sub_rows,
+            vec![
+                vec![
+                    trajectdb::codec::json::JsonValue::Int(1),
+                    trajectdb::codec::json::JsonValue::String("from_extra".into()),
+                ],
+                vec![
+                    trajectdb::codec::json::JsonValue::Int(2),
+                    trajectdb::codec::json::JsonValue::String("".into()),
+                ],
+            ],
+            "flushed={flushed}: bracket subscript must keep reading custom Map column"
+        );
+        let only_arrow_rows = tdb
+            .db
+            .query("SELECT id, attributes_extra->'note' FROM custom_ae_only ORDER BY id")
+            .unwrap()
+            .rows;
+        let only_attrs_rows = tdb
+            .db
+            .query("SELECT id, attributes->'note' FROM custom_ae_only ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            only_arrow_rows, only_attrs_rows,
+            "flushed={flushed}: custom table with String attributes_extra must keep arrow behaviour"
+        );
+        let custom_deleted = tdb
+            .db
+            .query("DELETE FROM custom_ae_map WHERE attributes_extra->'note' = 'from_extra'")
+            .unwrap()
+            .rows[0][1]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            custom_deleted, 0,
+            "flushed={flushed}: DELETE on custom table must keep arrow behaviour"
+        );
     }
 }

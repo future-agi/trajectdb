@@ -8519,10 +8519,16 @@ impl Parser<'_> {
                 path.push('.');
                 path.push_str(&seg);
             }
+            let written = full_name.rsplit('.').next().unwrap_or(&full_name);
+            let source_column = if written.eq_ignore_ascii_case("attributes_extra") {
+                SubscriptSource(Some(written.to_string()), SubscriptForm::Arrow)
+            } else {
+                SubscriptSource::default()
+            };
             return Ok(Expr::JsonExtract {
                 column: normalize_map_column(&full_name),
                 path,
-                source_column: SubscriptSource::default(),
+                source_column,
             });
         }
         Ok(Expr::Column(full_name))

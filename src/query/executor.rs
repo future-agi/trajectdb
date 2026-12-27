@@ -27924,7 +27924,7 @@ fn expr_contains_json_extract(expr: &Expr) -> bool {
 
 /// Returns `true` when `Expr::JsonExtract` is a single-level bracket subscript (`col['key']`)
 /// that `split_mv_bracket_subscript` and `eval_mv_expr_outcome_depth` compute accurately per row.
-/// Rejects arrow JSON paths (`source_column.0.is_none()`), `mapContains(...)`, non-ASCII
+/// Rejects arrow JSON paths (`source_column.0.is_none()` or `SubscriptForm::Arrow`), `mapContains(...)`, non-ASCII
 /// identifiers, and keys containing single quotes that cannot round-trip cleanly through
 /// `expr_to_sql`.
 fn mv_json_extract_supported(
@@ -30318,7 +30318,9 @@ fn custom_map_subscript_binding_skipped() -> bool {
 /// on a column named like a span attribute map ([`span_map_function_column`]).
 fn expr_has_written_map_subscript(expr: &Expr) -> bool {
     match expr {
-        Expr::JsonExtract { source_column, .. } => source_column.0.is_some(),
+        Expr::JsonExtract { source_column, .. } => {
+            source_column.0.is_some() && source_column.1 != SubscriptForm::Arrow
+        }
         Expr::Function { name, args } if span_map_function_column(name, args).is_some() => true,
         Expr::Function { args, .. } => args.iter().any(expr_has_written_map_subscript),
         Expr::Window {
@@ -30513,10 +30515,11 @@ fn bind_map_subscripts_in_expr(expr: &mut Expr, sources: &[MapSubscriptSource]) 
         return true;
     }
     let replacement = match &*expr {
-        // An unbound `mapContains` keeps its span lookup: as a subscript it would read the
-        // value type's default for a missing key, and `IS NOT NULL` would always be true.
+        // An unbound `mapContains` or arrow lookup keeps its existing lookup: as a subscript
+        // `mapContains` would read the value type's default for a missing key (making `IS NOT NULL`
+        // always true), and `->` must never bind as a Map subscript.
         Expr::JsonExtract { source_column, .. }
-            if source_column.1 == SubscriptForm::MapContains =>
+            if source_column.1 != SubscriptForm::Subscript =>
         {
             return false;
         }
@@ -145519,6 +145522,171 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
+
+        // Part C: `attributes_extra->'note' IS NULL` with added column
+        // `attributes_extra String DEFAULT '{}'` and a 3,000-letter note (stored only in the
+        // added column) removes 2 at level 3 and keeps v1.13.2 behaviour (removes 3) at level 2.
+        let long_note = "n".repeat(3000);
+        for flushed in [false, true] {
+            for (note_label, note_val) in [("long_3000", long_note.as_str()), ("short", "hi")] {
+                for sql in [
+                    "DELETE FROM spans WHERE attributes_extra->'note' IS NULL",
+                    "ALTER TABLE spans DELETE WHERE attributes_extra->'note' IS NULL",
+                ] {
+                    for (level_label, lvl, expected) in [
+                        ("level_3", LEVEL_DOTTED_ATTR_ROW_PATH, 2i64),
+                        ("level_2", LEVEL_DOTTED_ATTR_ROW_PATH - 1, 3i64),
+                    ] {
+                        let dir = test_temp_dir("meta_del_ae_arrow_l3");
+                        let mut cfg = DbConfig::new(&dir);
+                        cfg.enable_query_cache = false;
+                        let db = TrajectDb::open(cfg).unwrap();
+                        db.query(
+                            "ALTER TABLE spans ADD COLUMN attributes_extra String DEFAULT '{}'",
+                        )
+                        .unwrap();
+                        let tid = TraceId::new_random();
+                        let mut s1 = make_test_span(
+                            tid,
+                            SpanId::new_random(),
+                            "s1",
+                            SpanKind::Llm,
+                            1_700_000_001_000_000_000,
+                            1_700_000_001_000_001_000,
+                        );
+                        s1.attributes.insert(
+                            "attributes_extra".into(),
+                            JsonValue::String(format!(r#"{{"note":"{note_val}"}}"#)),
+                        );
+                        let s2 = make_test_span(
+                            tid,
+                            SpanId::new_random(),
+                            "s2",
+                            SpanKind::Llm,
+                            1_700_000_002_000_000_000,
+                            1_700_000_002_000_001_000,
+                        );
+                        let s3 = make_test_span(
+                            tid,
+                            SpanId::new_random(),
+                            "s3",
+                            SpanKind::Llm,
+                            1_700_000_003_000_000_000,
+                            1_700_000_003_000_001_000,
+                        );
+                        db.ingest_spans(vec![s1, s2, s3]).unwrap();
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+                        let deleted = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                            0,
+                            966,
+                            || {
+                                let _lvl = ApplyLevelScope::enter(lvl);
+                                db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                            },
+                        );
+                        assert_eq!(
+                            deleted, expected,
+                            "ae_arrow {note_label} {level_label} (flushed={flushed}, sql={sql}): deleted mismatch"
+                        );
+                        let remaining = db
+                            .query("SELECT count() FROM spans")
+                            .unwrap()
+                            .rows[0][0]
+                            .as_i64()
+                            .unwrap();
+                        assert_eq!(
+                            remaining,
+                            3 - expected,
+                            "ae_arrow {note_label} {level_label} (flushed={flushed}, sql={sql}): remaining mismatch"
+                        );
+                        drop(db);
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                }
+            }
+        }
+
+        // Part D: Combined #436 + #448 at level 3: `metadata.region IS NULL AND NOT SEARCH_TEXT('keep')`
+        // with added `input_text String` and `metadata String DEFAULT '{"note":"keep"}'`.
+        // The row-scoped text-search skip list must remain active during the rewritten metadata-map
+        // WHERE copy (skipping metadata's DEFAULT 'keep' so s3 is deleted) while keeping s2's
+        // built-in `input_messages` searchable and s1's `metadata.region` intact.
+        for flushed in [false, true] {
+            for sql in [
+                "DELETE FROM spans WHERE metadata.region IS NULL AND NOT SEARCH_TEXT('keep')",
+                "ALTER TABLE spans DELETE WHERE metadata.region IS NULL AND NOT SEARCH_TEXT('keep')",
+            ] {
+                let dir = test_temp_dir("meta_del_skip_guard_l3");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("ALTER TABLE spans ADD COLUMN input_text String")
+                    .unwrap();
+                db.query(
+                    r#"ALTER TABLE spans ADD COLUMN metadata String DEFAULT '{"note":"keep"}'"#,
+                )
+                .unwrap();
+                let tid = TraceId::new_random();
+                let s1_json = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"has_region","kind":"LLM","status":"OK","start_ns":1700000001000000000,"end_ns":1700000001000001000,"metadata":{{"region":"eu"}}}}"#,
+                    tid.to_hex(),
+                    SpanId::new_random().to_hex(),
+                );
+                let s1 = Span::from_json(&crate::codec::json::parse(&s1_json).unwrap()).unwrap();
+                let mut s2 = make_test_span(
+                    tid,
+                    SpanId::new_random(),
+                    "keep_builtin_input",
+                    SpanKind::Llm,
+                    1_700_000_002_000_000_000,
+                    1_700_000_002_000_001_000,
+                );
+                s2.input_messages = vec![crate::model::span::ChatMessage::new(
+                    "user",
+                    "please keep",
+                )];
+                let s3 = make_test_span(
+                    tid,
+                    SpanId::new_random(),
+                    "drop_default_meta",
+                    SpanKind::Llm,
+                    1_700_000_003_000_000_000,
+                    1_700_000_003_000_001_000,
+                );
+                db.ingest_spans(vec![s1, s2, s3]).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                let deleted = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    967,
+                    || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                        db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                    },
+                );
+                assert_eq!(
+                    deleted, 1,
+                    "combined_skip_guard_l3 (flushed={flushed}, sql={sql}): deleted mismatch"
+                );
+                let remaining: Vec<String> = db
+                    .query("SELECT name FROM spans ORDER BY start_ns")
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    remaining,
+                    vec!["has_region", "keep_builtin_input"],
+                    "combined_skip_guard_l3 (flushed={flushed}, sql={sql}): wrong survivors"
+                );
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     #[test]
@@ -145633,6 +145801,53 @@ mod tests {
                 assert_eq!(new_right, orig_right, "subquery must remain unchanged");
             }
             other => panic!("unexpected rewrite: {other:?}"),
+        }
+
+        // 4. `attributes_extra->'<key>'` in any letter case and behind `spans.` rewrites via
+        //    `SubscriptForm::Arrow`, while nested paths and lambda-shadowed params stay untouched.
+        for where_sql in [
+            "attributes_extra->'note' IS NULL",
+            "ATTRIBUTES_EXTRA->'note' IS NULL",
+            "spans.attributes_extra->'note' IS NULL",
+            "default.spans.Attributes_Extra->'note' IS NULL",
+        ] {
+            let mut seen_ae = [false; 3];
+            let expr = parse_where(where_sql);
+            let rw = rewrite_span_meta_maps_in_expr(
+                &expr,
+                &["attributes", "attributes", "attributes_extra"],
+                &mut seen_ae,
+            );
+            assert_eq!(seen_ae, [false, false, true], "where_sql={where_sql}");
+            match rw {
+                Expr::IsNull { expr: inner, negated: false } => match *inner {
+                    Expr::JsonExtract {
+                        column,
+                        path,
+                        source_column,
+                    } => {
+                        assert_eq!(column, "attributes_extra", "where_sql={where_sql}");
+                        assert_eq!(path, "note", "where_sql={where_sql}");
+                        assert_eq!(source_column.0, None, "where_sql={where_sql}");
+                    }
+                    other => panic!("unexpected inner for {where_sql}: {other:?}"),
+                },
+                other => panic!("unexpected rewrite for {where_sql}: {other:?}"),
+            }
+        }
+        for untouched_sql in [
+            "tool_args.attributes_extra->'note' IS NULL",
+            "arrayExists(attributes_extra -> attributes_extra->'note' IS NULL, tags)",
+        ] {
+            let mut seen_neg = [false; 3];
+            let expr = parse_where(untouched_sql);
+            let rw = rewrite_span_meta_maps_in_expr(
+                &expr,
+                &["attributes", "attributes", "attributes_extra"],
+                &mut seen_neg,
+            );
+            assert_eq!(seen_neg, [false, false, false], "untouched_sql={untouched_sql}");
+            assert_eq!(rw, expr, "untouched_sql={untouched_sql}");
         }
     }
 
