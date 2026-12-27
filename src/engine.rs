@@ -44330,15 +44330,25 @@ impl TrajectDb {
             }
         }
 
+        let split_delete_before_part = split_hydrated
+            && (crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_SPAN_DELETE_BEFORE_PART,
+            ) || in_snapshot_install());
         let mut batch_order: Vec<Option<Span>> = vec![None; batch_key_order.len()];
         let mut batch_winners: HashMap<SpanLwwKey, (u64, bool, usize)> =
             HashMap::with_capacity(batch_key_order.len());
         let mut batch_partial_keys: HashSet<SpanLwwKey> = HashSet::new();
+        let mut batch_barrier_deletes: HashMap<SpanLwwKey, Span> = HashMap::new();
         for key in batch_key_order {
             if let Some((slot, merger)) = batch_mergers.remove(&key) {
-                let (ver, del, _, sp) = merger.finalize();
+                let (ver, del, _, sp, barrier_del) = merger.finalize_with_barrier_delete();
                 if !del && sp.has_incomplete_partial_mask() {
                     batch_partial_keys.insert(key.clone());
+                    if split_delete_before_part
+                        && let Some(del_sp) = barrier_del
+                    {
+                        batch_barrier_deletes.insert(key.clone(), del_sp);
+                    }
                 }
                 batch_order[slot] = Some(sp);
                 batch_winners.insert(key, (ver, del, slot));
@@ -44381,6 +44391,34 @@ impl TrajectDb {
         // Persist BOTH live spans AND `is_deleted` tombstones into S3 micro-segments so deletes
         // propagate durably across ALL stateless pods and survive restarts!
         if let Some(s3_eng) = self.stateless_s3() {
+            let pre_delete_outcome = if !batch_barrier_deletes.is_empty() {
+                let mut s3_pre_deletes: Vec<Span> =
+                    Vec::with_capacity(batch_barrier_deletes.len());
+                for sp in batch_order.iter().flatten() {
+                    if let Some(del_sp) = batch_barrier_deletes.remove(&sp.lww_key()) {
+                        s3_pre_deletes.push(del_sp);
+                    }
+                }
+                if !s3_pre_deletes.is_empty() {
+                    let pre_res = self.ingest_spans_lww_with_guard_part(
+                        _guard,
+                        s3_pre_deletes,
+                        write_rls_policies,
+                        writer_rls_scope,
+                        source,
+                        wan_proven_winners,
+                        options,
+                        if_erase_seq,
+                        false,
+                    )?;
+                    Some(pre_res.outcome)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let rest_res = (|| -> Result<LwwIngestOutcome> {
             let mut spans_to_commit: Vec<Span> = always_insert;
             let mut live_ids: Vec<(TraceId, SpanId)> = Vec::new();
             let mut tombstones_to_record: Vec<(SpanLwwKey, u64)> = Vec::new();
@@ -44682,13 +44720,34 @@ impl TrajectDb {
                 };
                 record_tombstones(tombstones_to_record, resurrected_live_keys);
             }
-            return Ok(LwwIngestPartResult::only(LwwIngestOutcome {
+            Ok(LwwIngestOutcome {
                 live_ids,
                 applied_tombstones,
                 applied_versions,
                 rollup_checkpoint,
                 late_publish,
-            }));
+            })
+            })();
+            match rest_res {
+                Ok(rest_outcome) => {
+                    let outcome = match pre_delete_outcome {
+                        Some(mut pre) => {
+                            pre.extend(rest_outcome);
+                            pre
+                        }
+                        None => rest_outcome,
+                    };
+                    return Ok(LwwIngestPartResult::only(outcome));
+                }
+                Err(err) => {
+                    if let Some(pre) = pre_delete_outcome
+                        && (pre.rollup_checkpoint.is_some() || pre.late_publish)
+                    {
+                        self.retry_stateless_rollup_checkpoint_soon();
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         struct ExistingSpanState {
@@ -45144,11 +45203,12 @@ impl TrajectDb {
             || crate::cluster::apply_level::apply_semantics_at_least(
                 crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES,
             );
-        let can_split = split_hydrated && can_hydrate_long_values;
+        let can_split = split_hydrated && (can_hydrate_long_values || split_delete_before_part);
         let mut hydrated_bytes: usize = 0;
         let mut deferred_rows: Vec<(Span, usize)> = Vec::new();
         let mut deferred_has_forged_cdc_prefix = false;
         let mut pending_deletes: Vec<(SpanLwwKey, u64, bool, Span)> = Vec::new();
+        let mut pre_delete_spans: Vec<Span> = Vec::new();
 
         for sp_opt in batch_order {
             let Some(mut sp) = sp_opt else {
@@ -45156,9 +45216,21 @@ impl TrajectDb {
             };
             let key = sp.lww_key();
             let &(mut in_ver, in_del, _) = batch_winners.get(&key).unwrap();
+            let barrier_del = batch_barrier_deletes.remove(&key);
             match existing_state.get(&key) {
                 None => {
-                    if in_del {
+                    if let Some(del_sp) = barrier_del {
+                        if sp
+                            .attributes
+                            .values()
+                            .any(attr_contains_forged_cdc_prefix)
+                        {
+                            deferred_has_forged_cdc_prefix = true;
+                        }
+                        let row_bytes = crate::storage::relations::estimate_span_bytes(&sp);
+                        deferred_rows.push((sp, row_bytes));
+                        pre_delete_spans.push(del_sp);
+                    } else if in_del {
                         // Out-of-order or pending-cold-only tombstone: record watermark AND keep a
                         // compact tombstone copy. Phase 5b writes it to the WAL and, when
                         // detached cold segments exist, to the memtable too, so the key never
@@ -45181,6 +45253,55 @@ impl TrajectDb {
                     }
                 }
                 Some(ex) => {
+                    if let Some(del_sp) = barrier_del {
+                        let del_ver = span_lww_version(&del_sp);
+                        let mut del_force_override = false;
+                        let mut del_stale_by_stamp = false;
+                        if let Some(proven) = wan_proven_winners {
+                            if let (Some(ex_stamp), Some(in_stamp)) = (
+                                ex.stored_stamp.as_ref(),
+                                crate::cluster::geo_replication::stored_span_stamp(&del_sp),
+                            ) {
+                                if in_stamp <= *ex_stamp {
+                                    del_stale_by_stamp = true;
+                                } else {
+                                    del_force_override = true;
+                                }
+                            } else {
+                                del_force_override = proven.contains(&key);
+                            }
+                        }
+                        let del_wins = !del_stale_by_stamp
+                            && (del_force_override
+                                || crate::model::span::lww_winner_replaces(
+                                    ex.max_ver,
+                                    ex.max_ver_has_tombstone,
+                                    0,
+                                    del_ver,
+                                    true,
+                                    1,
+                                ))
+                            && !(ex.is_tombstoned_only
+                                && !del_force_override
+                                && del_ver == ex.max_ver
+                                && !ex.in_memtable
+                                && ex.local_seg_rows.is_empty()
+                                && ex.cold_seg_ids.is_empty()
+                                && !has_pending_cold_snap);
+                        if del_wins {
+                            if sp
+                                .attributes
+                                .values()
+                                .any(attr_contains_forged_cdc_prefix)
+                            {
+                                deferred_has_forged_cdc_prefix = true;
+                            }
+                            let row_bytes = crate::storage::relations::estimate_span_bytes(&sp);
+                            deferred_rows.push((sp, row_bytes));
+                            pre_delete_spans.push(del_sp);
+                            continue;
+                        }
+                    }
                     // Check any `_geo_*` stamp on the highest-version stored row FIRST (even when
                     // `proven` contains the key) so a stale peer record can never supersede a
                     // newer peer winner already persisted on disk. Only when the highest-version
@@ -45452,6 +45573,36 @@ impl TrajectDb {
                 "span attribute uses reserved internal FastCDC blob pointer prefix".into(),
             ));
         }
+
+        let pre_delete_outcome = if !pre_delete_spans.is_empty() {
+            for sp in live_to_insert
+                .iter()
+                .chain(deferred_rows.iter().map(|(sp, _)| sp))
+            {
+                for av in sp.attributes.values() {
+                    if attr_contains_forged_cdc_prefix(av) {
+                        return Err(DbError::InvalidArgument(
+                            "span attribute uses reserved internal FastCDC blob pointer prefix"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            let pre_res = self.ingest_spans_lww_with_guard_part(
+                _guard,
+                pre_delete_spans,
+                write_rls_policies,
+                writer_rls_scope,
+                source,
+                wan_proven_winners,
+                options,
+                if_erase_seq,
+                false,
+            )?;
+            Some(pre_res.outcome)
+        } else {
+            None
+        };
 
         let deferred_deletes: Vec<Span> = if deferred_rows.is_empty() {
             for (key, in_ver, eqver_replaces_ambiguous_cost, sp) in pending_deletes {
@@ -46186,14 +46337,22 @@ impl TrajectDb {
             );
         }
 
+        let current_outcome = LwwIngestOutcome {
+            live_ids: inserted_ids,
+            applied_tombstones: applied_tombstone_count,
+            applied_versions,
+            rollup_checkpoint: None,
+            late_publish: false,
+        };
+        let outcome = match pre_delete_outcome {
+            Some(mut pre) => {
+                pre.extend(current_outcome);
+                pre
+            }
+            None => current_outcome,
+        };
         Ok(LwwIngestPartResult {
-            outcome: LwwIngestOutcome {
-                live_ids: inserted_ids,
-                applied_tombstones: applied_tombstone_count,
-                applied_versions,
-                rollup_checkpoint: None,
-                late_publish: false,
-            },
+            outcome,
             deferred_live: deferred_rows,
             deferred_deletes,
         })
