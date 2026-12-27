@@ -14885,21 +14885,23 @@ impl ShardRaftGroup {
         }
     }
 
+    fn oidc_roles_missing_locally(&self, roles: &[crate::engine::OidcRoleValues]) -> bool {
+        !roles.is_empty() && self.db.any_oidc_pair_missing_for_apply(roles).unwrap_or(true)
+    }
+
     /// Return `true` when `raw_command` may change the catalog ([`CatalogEffect::Changes`]),
-    /// deletes rows from `spans` (`DELETE FROM spans` or `ALTER TABLE <spans-alias> DELETE WHERE`),
-    /// or cannot be decoded cleanly. Inspects the top-level `"op"` via [`log_command_head`] first
-    /// so non-DDL commands (such as span/score/custom-row ingest batches) never decode their
-    /// payloads twice; only `ExecuteDdl`, `ApplyLocalHttpWrite`, unknown ops, or unparseable heads
-    /// invoke [`MultiRaftCmd::decode_log_entry`].
+    /// deletes rows from `spans` (`DELETE FROM spans`, `ALTER TABLE <spans-alias> DELETE WHERE`,
+    /// or a user-scoped `DeleteByFilter` with `user_id`), or cannot be decoded cleanly. With
+    /// `check_oidc_roles`, also returns `true` for a level-3+ entry whose OIDC role or row policy
+    /// is not yet stored locally. Inspects the top-level `"op"` via [`log_command_head`] first so
+    /// non-DDL commands (such as span/score/custom-row ingest batches) never decode their payloads
+    /// twice; only `ExecuteDdl`, `DeleteByFilter`, `ApplyLocalHttpWrite`, unknown ops, or
+    /// unparseable heads invoke [`MultiRaftCmd::decode_log_entry`].
     ///
     /// Ending an apply pass both before and immediately after such an entry persists
     /// `applied_index.state` before it runs and before any subsequent log entry runs so a crash
     /// never replays an earlier entry against state changed by this entry (nor replays this entry
     /// against state changed by a later entry, such as a later span part arriving after a `DELETE`).
-    fn oidc_roles_missing_locally(&self, roles: &[crate::engine::OidcRoleValues]) -> bool {
-        !roles.is_empty() && self.db.any_oidc_pair_missing_for_apply(roles).unwrap_or(true)
-    }
-
     fn entry_needs_isolated_pass(&self, raw_command: &[u8], check_oidc_roles: bool) -> bool {
         let _supported_levels = self.supported_apply_level_scope();
         if let Some(head) = log_command_head(raw_command) {
@@ -69884,6 +69886,15 @@ mod tests {
     #[test]
     fn oidc_role_in_entry_levels_1_2_omit_key_and_halt_follower_and_level_3_is_idempotent() -> Result<()> {
         let dir = temp_dir("oidc_role_in_entry_levels");
+        let oidc_key_ring = crate::crypto::aead::KeyRing::new(
+            1,
+            crate::crypto::aead::derive_key_from_secret("oidc-role-in-entry-levels-test-master"),
+        );
+        let open_oidc_db = |path: PathBuf| -> Result<Arc<TrajectDb>> {
+            let mut cfg = DbConfig::new(path);
+            cfg.key_ring = Some(oidc_key_ring.clone());
+            Ok(Arc::new(TrajectDb::open(cfg)?))
+        };
         let oidc_secret = "unit-oidc-l3-hs256-secret-32-bytes!";
         let mut oidc_cfg = crate::security::OidcConfig::new("https://idp.unit.local", "tdb-unit");
         oidc_cfg.hs256_secret = Some(oidc_secret.into());
@@ -69943,8 +69954,8 @@ mod tests {
         for level in [1u32, 2u32] {
             let l_dir = dir.join(format!("leader_l{level}"));
             let f_dir = dir.join(format!("follower_l{level}"));
-            let leader_db = Arc::new(TrajectDb::open(DbConfig::new(l_dir.join("db")))?);
-            let follower_db = Arc::new(TrajectDb::open(DbConfig::new(f_dir.join("db")))?);
+            let leader_db = open_oidc_db(l_dir.join("db"))?;
+            let follower_db = open_oidc_db(f_dir.join("db"))?;
             leader_db.configure_oidc(oidc_cfg.clone())?;
             follower_db.configure_oidc(oidc_cfg.clone())?;
 
@@ -70014,8 +70025,8 @@ mod tests {
         {
             let l_dir = dir.join("leader_l3");
             let f_dir = dir.join("follower_l3");
-            let leader_db = Arc::new(TrajectDb::open(DbConfig::new(l_dir.join("db")))?);
-            let follower_db = Arc::new(TrajectDb::open(DbConfig::new(f_dir.join("db")))?);
+            let leader_db = open_oidc_db(l_dir.join("db"))?;
+            let follower_db = open_oidc_db(f_dir.join("db"))?;
             leader_db.configure_oidc(oidc_cfg.clone())?;
             follower_db.configure_oidc(oidc_cfg.clone())?;
 
@@ -70640,6 +70651,10 @@ mod tests {
     #[test]
     fn new_oidc_role_entry_ends_apply_pass_and_survives_crash_replay() -> Result<()> {
         let dir = temp_dir("oidc_new_role_ends_pass");
+        let oidc_key_ring = crate::crypto::aead::KeyRing::new(
+            1,
+            crate::crypto::aead::derive_key_from_secret("oidc-new-role-ends-pass-test-master"),
+        );
         let level = crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY;
         let oidc_secret = "unit-oidc-pass-hs256-secret-32-bytes!";
         let mut oidc_cfg = crate::security::OidcConfig::new("https://idp.unit.local", "tdb-unit");
@@ -70697,7 +70712,9 @@ mod tests {
         // Use a leader group to produce authentic level-3 log bytes for a new customer's first
         // span write (carrying its OIDC role and policy) and two steady-state follow-up spans.
         let l_dir = dir.join("leader");
-        let leader_db = Arc::new(TrajectDb::open(DbConfig::new(l_dir.join("db")))?);
+        let mut leader_db_cfg = DbConfig::new(l_dir.join("db"));
+        leader_db_cfg.key_ring = Some(oidc_key_ring.clone());
+        let leader_db = Arc::new(TrajectDb::open(leader_db_cfg)?);
         leader_db.configure_oidc(oidc_cfg.clone())?;
         let leader_group = ShardRaftGroup::open(ShardRaftConfig::new(
             0,
@@ -70802,7 +70819,9 @@ mod tests {
         // policy (no policies exist in the store yet).
         let f_dir = dir.join("follower");
         let open_db = || -> Result<Arc<TrajectDb>> {
-            let db = Arc::new(TrajectDb::open(DbConfig::new(f_dir.join("db")))?);
+            let mut f_cfg = DbConfig::new(f_dir.join("db"));
+            f_cfg.key_ring = Some(oidc_key_ring.clone());
+            let db = Arc::new(TrajectDb::open(f_cfg)?);
             db.configure_oidc(oidc_cfg.clone())?;
             Ok(db)
         };
