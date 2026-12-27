@@ -24025,6 +24025,7 @@ impl TrajectDb {
         let legacy_max_entry_256mib = crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_TAPE_LARGE_ENTRY_RESTORE,
         );
+        let mut held_segment_guards = Vec::new();
         let (restore_res, any_chunk_written, _written_files, any_merge_chunks) =
             restore_tape_archive_checked_with_keyring_and_merge(
                 &validated_tape,
@@ -24103,6 +24104,11 @@ impl TrajectDb {
                         Ok(true)
                     })?;
                     Ok(())
+                },
+                |path| {
+                    held_segment_guards.push(
+                        crate::storage::columnar_seg::SegmentDropGuard::acquire(path),
+                    );
                 },
             );
 
@@ -24328,6 +24334,7 @@ impl TrajectDb {
                     .register_hot_segment(sid, fname, min_s, max_s, fsz, rcnt);
             }
         }
+        drop(held_segment_guards);
         // Fast-forward WAL past any restored segment `max_lsn` / `flushed_lsn` and checkpoint
         // when `flushed_lsn` advanced so subsequent crash recovery sees a clean WAL watermark.
         let seg_max_lsn = db

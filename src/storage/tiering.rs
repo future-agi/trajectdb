@@ -2468,6 +2468,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
         key_ring,
         false,
         check_segment,
+        |_| {},
     );
     (res, any_chunk, written)
 }
@@ -2513,6 +2514,7 @@ struct RestorePreflightVisitor<'a> {
     base: &'a Path,
     segments_only: bool,
     allow_chunk_merge: bool,
+    on_segment: &'a mut dyn FnMut(&Path),
     first_policy_err: Option<DbError>,
     actions: Vec<PlannedRestoreAction>,
     active_compare: Option<LivePrefixCompare>,
@@ -2520,11 +2522,17 @@ struct RestorePreflightVisitor<'a> {
 }
 
 impl<'a> RestorePreflightVisitor<'a> {
-    fn new(base: &'a Path, segments_only: bool, allow_chunk_merge: bool) -> Self {
+    fn new(
+        base: &'a Path,
+        segments_only: bool,
+        allow_chunk_merge: bool,
+        on_segment: &'a mut dyn FnMut(&Path),
+    ) -> Self {
         Self {
             base,
             segments_only,
             allow_chunk_merge,
+            on_segment,
             first_policy_err: None,
             actions: Vec::new(),
             active_compare: None,
@@ -2566,6 +2574,10 @@ impl TapeEntryVisitor for RestorePreflightVisitor<'_> {
         let is_chunk_file = norm_lower == "chunks" || norm_lower.starts_with("chunks/");
         if is_chunk_file && norm_lower.starts_with("chunks/") && !norm_rel.starts_with("chunks/") {
             norm_rel = format!("chunks/{}", &norm_rel["chunks/".len()..]);
+        }
+        if is_segment {
+            let full = self.base.join(&norm_rel);
+            (self.on_segment)(&full);
         }
         if self.segments_only {
             if is_chunk_file {
@@ -2730,6 +2742,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
     key_ring: Option<&crate::crypto::aead::KeyRing>,
     legacy_max_entry_256mib: bool,
     check_segment: impl Fn(&str, &[u8]) -> Result<()>,
+    mut on_segment: impl FnMut(&Path),
 ) -> TapeRestoreMergeOutcome {
     let tape_path_ref = tape_path.as_ref();
     let mut tape_file = match File::open(tape_path_ref) {
@@ -2748,7 +2761,12 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
     // Pass 1 (streaming verify + pre-flight): verify full-tape CRC32C, every entry's CRC32C,
     // LZ4 payloads, and BLAKE3-256 hashes while checking append-only prefix compatibility for
     // live `chunks/` files without buffering whole multi-hundred-MiB entries in RAM.
-    let mut visitor = RestorePreflightVisitor::new(base, segments_only, merge_chunks_dir.is_some());
+    let mut visitor = RestorePreflightVisitor::new(
+        base,
+        segments_only,
+        merge_chunks_dir.is_some(),
+        &mut on_segment,
+    );
     let (mut report, metas) = match scan_and_verify_tape_entries(
         tape_path_ref,
         &mut tape_file,
