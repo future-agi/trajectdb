@@ -3336,4 +3336,86 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn copy_parquet_date_yyyymmdd_strings_are_searchable() {
+        let root = unique_temp_dir("date_yyyymmdd_strings");
+        let data_dir = root.join("data");
+        let copy_dir = root.join("imports");
+        std::fs::create_dir_all(&copy_dir).unwrap();
+
+        let pq_path = copy_dir.join("dates_basic_iso8.parquet");
+        {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("d", DataType::Utf8, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1i64, 2i64])),
+                    Arc::new(StringArray::from(vec!["20240115", "19690720"])),
+                ],
+            )
+            .unwrap();
+            let f = std::fs::File::create(&pq_path).unwrap();
+            let mut w = ArrowWriter::try_new(f, schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        }
+
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.copy_allowed_dir = Some(copy_dir.clone());
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE pq_dates (id Int64, d Date32) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(&format!(
+            "COPY pq_dates FROM '{}' FORMAT PARQUET",
+            pq_path.display()
+        ))
+        .unwrap();
+
+        let query_ids = |sql: &str| -> Vec<i64> {
+            db.query(sql)
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        assert_eq!(query_ids("SELECT id FROM pq_dates WHERE d = '20240115' ORDER BY id"), vec![1]);
+        assert_eq!(query_ids("SELECT id FROM pq_dates WHERE d = '19690720' ORDER BY id"), vec![2]);
+        assert_eq!(
+            query_ids("SELECT id FROM pq_dates WHERE d IN ('20240115') ORDER BY id"),
+            vec![1]
+        );
+        assert_eq!(
+            query_ids("SELECT id FROM pq_dates WHERE d IN ('19690720') ORDER BY id"),
+            vec![2]
+        );
+        assert_eq!(
+            query_ids("SELECT id FROM pq_dates WHERE d IN ('20240115', '19690720') ORDER BY id"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            query_ids("SELECT id FROM pq_dates WHERE d NOT IN ('20240115') ORDER BY id"),
+            vec![2]
+        );
+        assert_eq!(
+            query_ids("SELECT id FROM pq_dates WHERE d NOT IN ('19690720') ORDER BY id"),
+            vec![1]
+        );
+        assert!(
+            query_ids("SELECT id FROM pq_dates WHERE d NOT IN ('20240115', '19690720') ORDER BY id")
+                .is_empty()
+        );
+        assert_eq!(
+            query_ids("SELECT id FROM pq_dates WHERE d = '2024-01-15' ORDER BY id"),
+            vec![1]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

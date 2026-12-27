@@ -62853,6 +62853,12 @@ impl CtTemporalKind {
             return parse_timestamp_str_to_ns(s);
         }
         let t = s.trim();
+        if matches!(self, Self::DateDays)
+            && let Some(norm) = normalize_basic_iso_date_str(t)
+        {
+            return crate::query::executor::parse_iso_str_to_unix_ns_signed(&norm)
+                .and_then(|ns| u64::try_from(ns).ok());
+        }
         if !t.is_empty()
             && t.bytes().all(|b| b.is_ascii_digit())
             && let Ok(i) = t.parse::<i64>()
@@ -92785,6 +92791,32 @@ fn current_utc_nanos_ct() -> i128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0)
+}
+
+/// Convert an 8-digit basic ISO calendar date (`YYYYMMDD`) into canonical `YYYY-MM-DD` text for
+/// `Date` and `Date32` filter comparisons and stored-text scans. Returns `None` for any other
+/// input, invalid calendar dates, replicated apply below
+/// [`crate::cluster::apply_level::LEVEL_DATE_YYYYMMDD_FILTER`], or while
+/// [`legacy_ct_temporal_apply`] is active.
+#[inline]
+pub(crate) fn normalize_basic_iso_date_str(raw: &str) -> Option<String> {
+    if crate::cluster::apply_level::legacy_date_yyyymmdd_filter_active()
+        || legacy_ct_temporal_apply()
+    {
+        return None;
+    }
+    let t = raw.trim();
+    if t.len() != 8 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y: i64 = t[0..4].parse().ok()?;
+    let mo: u32 = t[4..6].parse().ok()?;
+    let d: u32 = t[6..8].parse().ok()?;
+    let max_d = days_in_month_ct(y, mo);
+    if max_d == 0 || d < 1 || d > max_d {
+        return None;
+    }
+    Some(format!("{}-{}-{}", &t[..4], &t[4..6], &t[6..8]))
 }
 
 /// Strictly parse an ISO-8601 / PostgreSQL / ClickHouse date or timestamp string into full

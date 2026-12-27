@@ -2773,3 +2773,257 @@ fn datetime64_storage_topk_malformed_offset_does_not_false_prune() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn date_basic_iso8_filters_and_dml_before_and_after_flush() {
+    let dir = temp_dir("date_basic_iso8_filters_and_dml");
+    let _guard = DirGuard(dir.clone());
+    let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+
+    let query_ids = |sql: &str| -> Vec<i64> {
+        db.query(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect()
+    };
+
+    for (ty_tag, date_ty, date32_ty) in [
+        ("plain", "Date", "Date32"),
+        ("nullable", "Nullable(Date)", "Nullable(Date32)"),
+        ("lowcard", "LowCardinality(Date)", "LowCardinality(Date32)"),
+    ] {
+        for (phase, flush) in [("memtable", false), ("flushed", true)] {
+            // 1. Core filters: >=, > 2262, IN, NOT IN, and column-to-column <= s.
+            let t_sel = format!("date8_sel_{ty_tag}_{phase}");
+            db.query(&format!(
+                "CREATE TABLE {t_sel} (id Int64, d {date_ty}, s String) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {t_sel} VALUES (1, '2026-01-05', '20260105'), (2, '2027-03-01', '20270101')"
+            ))
+            .unwrap();
+            if ty_tag == "nullable" {
+                db.query(&format!("INSERT INTO {t_sel} VALUES (3, NULL, '20260105')"))
+                    .unwrap();
+            }
+            if flush {
+                db.custom_tables().flush_table(&t_sel).unwrap();
+            }
+
+            assert_eq!(
+                query_ids(&format!("SELECT id FROM {t_sel} WHERE d >= '20270101' ORDER BY id")),
+                vec![2],
+                "[{ty_tag}/{phase}] d >= '20270101'"
+            );
+            assert!(
+                query_ids(&format!("SELECT id FROM {t_sel} WHERE d >= '22991231' ORDER BY id"))
+                    .is_empty(),
+                "[{ty_tag}/{phase}] d >= '22991231'"
+            );
+            assert_eq!(
+                query_ids(&format!("SELECT id FROM {t_sel} WHERE d IN ('20260105') ORDER BY id")),
+                vec![1],
+                "[{ty_tag}/{phase}] d IN ('20260105')"
+            );
+            assert_eq!(
+                query_ids(&format!(
+                    "SELECT id FROM {t_sel} WHERE d NOT IN ('20260105') ORDER BY id"
+                )),
+                vec![2],
+                "[{ty_tag}/{phase}] d NOT IN ('20260105')"
+            );
+            assert_eq!(
+                query_ids(&format!("SELECT id FROM {t_sel} WHERE d <= s ORDER BY id")),
+                vec![1],
+                "[{ty_tag}/{phase}] d <= s"
+            );
+            assert_eq!(
+                query_ids(&format!(
+                    "SELECT id FROM {t_sel} WHERE d = '20260105' OR d = '20270301' ORDER BY id"
+                )),
+                vec![1, 2],
+                "[{ty_tag}/{phase}] OR list with YYYYMMDD"
+            );
+            assert_eq!(
+                query_ids(&format!(
+                    "SELECT id FROM {t_sel} WHERE d = '20260105' OR d = '22991231' ORDER BY id"
+                )),
+                vec![1],
+                "[{ty_tag}/{phase}] OR list with post-2262 YYYYMMDD"
+            );
+
+            // 2. DELETE, UPDATE, and ALTER TABLE t DELETE: d >= '22991231' changes nothing,
+            // d >= '20270101' changes only row 2.
+            let t_del = format!("date8_del_{ty_tag}_{phase}");
+            db.query(&format!(
+                "CREATE TABLE {t_del} (id Int64, d {date_ty}, s String) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {t_del} VALUES (1, '2026-01-05', 'orig'), (2, '2027-03-01', 'orig')"
+            ))
+            .unwrap();
+            if flush {
+                db.custom_tables().flush_table(&t_del).unwrap();
+            }
+            db.query(&format!("DELETE FROM {t_del} WHERE d >= '22991231'"))
+                .unwrap();
+            assert_eq!(
+                query_ids(&format!("SELECT id FROM {t_del} ORDER BY id")),
+                vec![1, 2],
+                "[{ty_tag}/{phase}] DELETE >= 22991231 removes nothing"
+            );
+            db.query(&format!("DELETE FROM {t_del} WHERE d >= '20270101'"))
+                .unwrap();
+            assert_eq!(
+                query_ids(&format!("SELECT id FROM {t_del} ORDER BY id")),
+                vec![1],
+                "[{ty_tag}/{phase}] DELETE >= 20270101 removes only row 2"
+            );
+
+            let t_upd = format!("date8_upd_{ty_tag}_{phase}");
+            db.query(&format!(
+                "CREATE TABLE {t_upd} (id Int64, d {date_ty}, s String) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {t_upd} VALUES (1, '2026-01-05', 'orig'), (2, '2027-03-01', 'orig')"
+            ))
+            .unwrap();
+            if flush {
+                db.custom_tables().flush_table(&t_upd).unwrap();
+            }
+            db.query(&format!("UPDATE {t_upd} SET s = 'far' WHERE d >= '22991231'"))
+                .unwrap();
+            assert!(
+                query_ids(&format!("SELECT id FROM {t_upd} WHERE s = 'far' ORDER BY id"))
+                    .is_empty(),
+                "[{ty_tag}/{phase}] UPDATE >= 22991231 updates nothing"
+            );
+            db.query(&format!("UPDATE {t_upd} SET s = 'hit' WHERE d >= '20270101'"))
+                .unwrap();
+            assert_eq!(
+                query_ids(&format!("SELECT id FROM {t_upd} WHERE s = 'hit' ORDER BY id")),
+                vec![2],
+                "[{ty_tag}/{phase}] UPDATE >= 20270101 updates only row 2"
+            );
+
+            let t_alt = format!("date8_alt_{ty_tag}_{phase}");
+            db.query(&format!(
+                "CREATE TABLE {t_alt} (id Int64, d {date_ty}, s String) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {t_alt} VALUES (1, '2026-01-05', 'orig'), (2, '2027-03-01', 'orig')"
+            ))
+            .unwrap();
+            if flush {
+                db.custom_tables().flush_table(&t_alt).unwrap();
+            }
+            db.query(&format!("ALTER TABLE {t_alt} DELETE WHERE d >= '22991231'"))
+                .unwrap();
+            assert_eq!(
+                query_ids(&format!("SELECT id FROM {t_alt} ORDER BY id")),
+                vec![1, 2],
+                "[{ty_tag}/{phase}] ALTER TABLE DELETE >= 22991231 removes nothing"
+            );
+            db.query(&format!("ALTER TABLE {t_alt} DELETE WHERE d >= '20270101'"))
+                .unwrap();
+            assert_eq!(
+                query_ids(&format!("SELECT id FROM {t_alt} ORDER BY id")),
+                vec![1],
+                "[{ty_tag}/{phase}] ALTER TABLE DELETE >= 20270101 removes only row 2"
+            );
+
+            // 3. Stored '9999-12-31' found by = and IN '99991231' in SELECT and DELETE.
+            for (op_tag, pred) in [("eq", "d = '99991231'"), ("in", "d IN ('99991231')")] {
+                let t_far = format!("date8_9999_{ty_tag}_{phase}_{op_tag}");
+                db.query(&format!(
+                    "CREATE TABLE {t_far} (id Int64, d {date_ty}) ENGINE = MergeTree ORDER BY id"
+                ))
+                .unwrap();
+                db.query(&format!(
+                    "INSERT INTO {t_far} VALUES (1, '2026-01-05'), (2, '9999-12-31')"
+                ))
+                .unwrap();
+                if flush {
+                    db.custom_tables().flush_table(&t_far).unwrap();
+                }
+                assert_eq!(
+                    query_ids(&format!("SELECT id FROM {t_far} WHERE {pred} ORDER BY id")),
+                    vec![2],
+                    "[{ty_tag}/{phase}/{op_tag}] SELECT 9999-12-31"
+                );
+                db.query(&format!("DELETE FROM {t_far} WHERE {pred}")).unwrap();
+                assert_eq!(
+                    query_ids(&format!("SELECT id FROM {t_far} ORDER BY id")),
+                    vec![1],
+                    "[{ty_tag}/{phase}/{op_tag}] DELETE 9999-12-31"
+                );
+            }
+
+            // 4. Date32 stored '1969-07-20' found by = and IN '19690720' in SELECT and DELETE.
+            for (op_tag, pred) in [("eq", "d = '19690720'"), ("in", "d IN ('19690720')")] {
+                let t_pre = format!("date8_1969_{ty_tag}_{phase}_{op_tag}");
+                db.query(&format!(
+                    "CREATE TABLE {t_pre} (id Int64, d {date32_ty}) ENGINE = MergeTree ORDER BY id"
+                ))
+                .unwrap();
+                db.query(&format!(
+                    "INSERT INTO {t_pre} VALUES (1, '1969-07-20'), (2, '2026-01-05')"
+                ))
+                .unwrap();
+                if flush {
+                    db.custom_tables().flush_table(&t_pre).unwrap();
+                }
+                assert_eq!(
+                    query_ids(&format!("SELECT id FROM {t_pre} WHERE {pred} ORDER BY id")),
+                    vec![1],
+                    "[{ty_tag}/{phase}/{op_tag}] SELECT Date32 1969-07-20"
+                );
+                db.query(&format!("DELETE FROM {t_pre} WHERE {pred}")).unwrap();
+                assert_eq!(
+                    query_ids(&format!("SELECT id FROM {t_pre} ORDER BY id")),
+                    vec![2],
+                    "[{ty_tag}/{phase}/{op_tag}] DELETE Date32 1969-07-20"
+                );
+            }
+
+            // 5. Numeric day value 20458 (2026-01-05): DELETE with d >= '99991231' removes nothing
+            // without an error.
+            let t_num = format!("date8_num_{ty_tag}_{phase}");
+            db.query(&format!(
+                "CREATE TABLE {t_num} (id Int64, d {date_ty}) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!("INSERT INTO {t_num} VALUES (1, 20458)"))
+                .unwrap();
+            if flush {
+                db.custom_tables().flush_table(&t_num).unwrap();
+            }
+            db.query(&format!("DELETE FROM {t_num} WHERE d >= '99991231'"))
+                .unwrap();
+            assert_eq!(
+                query_ids(&format!("SELECT id FROM {t_num} ORDER BY id")),
+                vec![1],
+                "[{ty_tag}/{phase}] numeric 20458 with DELETE d >= '99991231'"
+            );
+        }
+    }
+
+    // Sanity check: DateTime still interprets 8 digits as Unix seconds (unchanged).
+    db.query("CREATE TABLE dt_digits_unchanged (id Int64, ts DateTime) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO dt_digits_unchanged VALUES (1, '1970-08-23 14:35:01'), (2, '2027-03-01 00:00:00')")
+        .unwrap();
+    assert_eq!(
+        query_ids("SELECT id FROM dt_digits_unchanged WHERE ts >= '20270101' ORDER BY id"),
+        vec![1, 2],
+        "DateTime must keep numeric Unix-seconds interpretation for 8-digit strings"
+    );
+
+    drop(db);
+}

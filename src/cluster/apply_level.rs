@@ -1051,6 +1051,13 @@ pub const LEVEL_RLS_BEFORE_COLUMN_ALIASES: u32 = 3;
 /// keeps the v1.13.2 metadata fast-path behaviour.
 pub const LEVEL_CUSTOM_UINT_MINMAX_FOLD: u32 = 3;
 
+/// First level at which Multi-Raft apply normalizes 8-digit basic ISO calendar dates (`YYYYMMDD`)
+/// to `YYYY-MM-DD` in `Date` and `Date32` filter comparisons, `IN`/`NOT IN` lists, predicate
+/// pushdowns, and stored text scans instead of interpreting them as Unix epoch numbers. Below it
+/// (levels 1 and 2, including on scoped worker pool threads), replicated apply keeps `v1.13.2`
+/// semantics during rolling upgrades.
+pub const LEVEL_DATE_YYYYMMDD_FILTER: u32 = 3;
+
 /// First level at which nested `POSITION(<needle> IN <haystack>)` needle expressions count toward
 /// the parser recursion depth limit (the outermost needle still adds zero depth). Below this level
 /// (levels 1 and 2), replicated apply keeps uncounted needle depth so entries committed under
@@ -1170,6 +1177,7 @@ std::thread_local! {
     static WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_UINT64_TRUTHINESS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_DECIMAL_STRING_ROW_FALLBACK: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_DATE_YYYYMMDD_FILTER: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_MINMAX_SKIP_NAN: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_SPAN_POLICY_BEFORE_PREFILTER: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_RLS_ON_COLUMN_ALIASES: Cell<bool> = const { Cell::new(false) };
@@ -1283,6 +1291,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_strict_temporal_timezone_arg: bool,
     legacy_uint64_truthiness: bool,
     legacy_decimal_string_row_fallback: bool,
+    legacy_date_yyyymmdd_filter: bool,
     legacy_minmax_skip_nan: bool,
     legacy_span_policy_before_prefilter: bool,
     legacy_rls_on_column_aliases: bool,
@@ -1334,6 +1343,7 @@ impl ApplyContextSnapshot {
             || self.legacy_strict_temporal_timezone_arg
             || self.legacy_uint64_truthiness
             || self.legacy_decimal_string_row_fallback
+            || self.legacy_date_yyyymmdd_filter
             || self.legacy_minmax_skip_nan
             || self.legacy_span_policy_before_prefilter
             || self.legacy_rls_on_column_aliases
@@ -1719,6 +1729,16 @@ pub(crate) fn legacy_decimal_string_row_fallback_active() -> bool {
         || WORKER_LEGACY_DECIMAL_STRING_ROW_FALLBACK.with(Cell::get)
 }
 
+/// Returns `true` when `Date` and `Date32` filter comparisons must keep pre-level-3 handling of
+/// 8-digit basic ISO date text (`YYYYMMDD`) instead of normalizing it to `YYYY-MM-DD` (Multi-Raft
+/// levels 1 and 2 only, forwarded to worker threads; direct queries and standalone migrations run
+/// at level 3).
+#[inline]
+pub(crate) fn legacy_date_yyyymmdd_filter_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_DATE_YYYYMMDD_FILTER)
+        || WORKER_LEGACY_DATE_YYYYMMDD_FILTER.with(Cell::get)
+}
+
 /// Returns `true` when `MIN`/`MAX`/`argMin`/`argMax` accumulators must keep v1.13.2 (level 1/2)
 /// `NaN` propagation behavior on this thread or on a scoped worker executing on its behalf.
 /// Standalone statements (including single-server migrations outside Multi-Raft) always use level 3.
@@ -1890,6 +1910,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_strict_temporal_timezone_arg: legacy_strict_temporal_timezone_arg_active(),
         legacy_uint64_truthiness: legacy_uint64_truthiness_active(),
         legacy_decimal_string_row_fallback: legacy_decimal_string_row_fallback_active(),
+        legacy_date_yyyymmdd_filter: legacy_date_yyyymmdd_filter_active(),
         legacy_minmax_skip_nan: legacy_minmax_skip_nan_active(),
         legacy_span_policy_before_prefilter: legacy_span_policy_before_prefilter_active(),
         legacy_rls_on_column_aliases: legacy_rls_on_column_aliases_active(),
@@ -1943,6 +1964,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_strict_temporal_tz: bool,
         prev_uint64_truthiness: bool,
         prev_decimal_string_fallback: bool,
+        prev_date_yyyymmdd_filter: bool,
         prev_minmax_skip_nan: bool,
         prev_span_policy_before_prefilter: bool,
         prev_rls_on_column_aliases: bool,
@@ -2003,6 +2025,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_UINT64_TRUTHINESS.with(|c| c.set(self.prev_uint64_truthiness));
             WORKER_LEGACY_DECIMAL_STRING_ROW_FALLBACK
                 .with(|c| c.set(self.prev_decimal_string_fallback));
+            WORKER_LEGACY_DATE_YYYYMMDD_FILTER.with(|c| c.set(self.prev_date_yyyymmdd_filter));
             WORKER_LEGACY_MINMAX_SKIP_NAN.with(|c| c.set(self.prev_minmax_skip_nan));
             WORKER_LEGACY_SPAN_POLICY_BEFORE_PREFILTER
                 .with(|c| c.set(self.prev_span_policy_before_prefilter));
@@ -2089,6 +2112,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_uint64_truthiness)),
         prev_decimal_string_fallback: WORKER_LEGACY_DECIMAL_STRING_ROW_FALLBACK
             .with(|c| c.replace(ctx.legacy_decimal_string_row_fallback)),
+        prev_date_yyyymmdd_filter: WORKER_LEGACY_DATE_YYYYMMDD_FILTER
+            .with(|c| c.replace(ctx.legacy_date_yyyymmdd_filter)),
         prev_minmax_skip_nan: WORKER_LEGACY_MINMAX_SKIP_NAN
             .with(|c| c.replace(ctx.legacy_minmax_skip_nan)),
         prev_span_policy_before_prefilter: WORKER_LEGACY_SPAN_POLICY_BEFORE_PREFILTER
@@ -4013,10 +4038,11 @@ mod tests {
                 legacy_strict_temporal_timezone_arg_active(),
                 legacy_uint64_truthiness_active(),
                 legacy_decimal_string_row_fallback_active(),
+                legacy_date_yyyymmdd_filter_active(),
             )
         };
-        let all_level3 = (false, false, false, false, false);
-        let all_legacy = (true, true, true, true, true);
+        let all_level3 = (false, false, false, false, false, false);
+        let all_legacy = (true, true, true, true, true, true);
         assert_eq!(snapshot_flags(), all_level3, "direct execution must run at level 3");
 
         let pool = crate::query::morsel::ScopedWorkerPool::new(2);
