@@ -71203,6 +71203,28 @@ fn is_select_wildcard_item(item: &SelectItem) -> bool {
     }
 }
 
+/// Return the 0-based column index of `items[item]` within a projected row of `width` columns when
+/// wildcard expansion leaves its position unambiguous:
+/// - no wildcard before `item`: `Some(item)`
+/// - wildcards only before `item` (none after `item`): `width.checked_sub(items.len() - item)`
+/// - wildcards on both sides of `item` (or out-of-bounds / wildcard item): `None`
+pub(crate) fn select_item_position(
+    items: &[SelectItem],
+    item: usize,
+    width: usize,
+) -> Option<usize> {
+    if item >= items.len() || is_select_wildcard_item(&items[item]) {
+        return None;
+    }
+    if !items[..item].iter().any(is_select_wildcard_item) {
+        return Some(item);
+    }
+    if items[item + 1..].iter().any(is_select_wildcard_item) {
+        return None;
+    }
+    width.checked_sub(items.len() - item)
+}
+
 fn infer_select_sort_types(
     db: &TrajectDb,
     stmt: &SelectStmt,
@@ -76890,23 +76912,41 @@ fn eval_order_key(
         {
             return v.clone();
         }
-        let mut col_cursor = 0usize;
-        for p in projections {
-            match p {
-                SelectItem::Wildcard => {
-                    col_cursor += columns.len().saturating_sub(projections.len().saturating_sub(1));
-                }
-                SelectItem::Expr { expr, alias } => {
-                    if expr == e {
-                        if let Some(v) = projected_vals.get(col_cursor) {
-                            return v.clone();
-                        }
-                        let cname = alias.clone().unwrap_or_else(|| default_expr_name(expr));
-                        if let Some(v) = projected.get(&cname) {
-                            return v.clone();
-                        }
+        if crate::cluster::apply_level::order_by_wildcard_position_active() {
+            for (item, p) in projections.iter().enumerate() {
+                if let SelectItem::Expr { expr, alias } = p
+                    && expr == e
+                    && let Some(pos) = select_item_position(projections, item, projected_vals.len())
+                {
+                    if let Some(v) = projected_vals.get(pos) {
+                        return v.clone();
                     }
-                    col_cursor += 1;
+                    let cname = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                    if let Some(v) = projected.get(&cname) {
+                        return v.clone();
+                    }
+                }
+            }
+        } else {
+            let mut col_cursor = 0usize;
+            for p in projections {
+                match p {
+                    SelectItem::Wildcard => {
+                        col_cursor +=
+                            columns.len().saturating_sub(projections.len().saturating_sub(1));
+                    }
+                    SelectItem::Expr { expr, alias } => {
+                        if expr == e {
+                            if let Some(v) = projected_vals.get(col_cursor) {
+                                return v.clone();
+                            }
+                            let cname = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                            if let Some(v) = projected.get(&cname) {
+                                return v.clone();
+                            }
+                        }
+                        col_cursor += 1;
+                    }
                 }
             }
         }
@@ -142940,6 +142980,240 @@ mod tests {
             assert_pool_select([1, 2], "standalone_migration_pool");
         }
         assert_pool_select([1, 2], "direct_pool_after_legacy");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_item_position_handles_wildcard_layouts() {
+        let col = |name: &str| SelectItem::Expr {
+            expr: Expr::Column(name.into()),
+            alias: None,
+        };
+        let except_star = SelectItem::Expr {
+            expr: Expr::Function {
+                name: "__WILDCARD_EXCEPT__".into(),
+                args: vec![Expr::Column("*".into()), Expr::Literal(Literal::Str("events".into()))],
+            },
+            alias: None,
+        };
+
+        // No wildcards: position is always the SELECT item index.
+        let plain = vec![col("a"), col("b"), col("c")];
+        assert_eq!(select_item_position(&plain, 0, 3), Some(0));
+        assert_eq!(select_item_position(&plain, 2, 3), Some(2));
+        assert_eq!(select_item_position(&plain, 3, 3), None);
+
+        // Wildcard only after item: still item index; wildcard item itself returns None.
+        let trailing = vec![col("a"), col("t.*"), col("b")];
+        assert_eq!(select_item_position(&trailing, 0, 8), Some(0));
+        assert_eq!(select_item_position(&trailing, 1, 8), None);
+        assert_eq!(select_item_position(&trailing, 2, 8), Some(7));
+
+        // Multiple wildcards before item (plain *, qualified *, and * EXCEPT (...)).
+        let leading = vec![SelectItem::Wildcard, col("t.*"), except_star.clone(), col("a"), col("b")];
+        assert_eq!(select_item_position(&leading, 3, 10), Some(8));
+        assert_eq!(select_item_position(&leading, 4, 10), Some(9));
+        // Width smaller than trailing non-wildcard count underflows safely to None.
+        assert_eq!(select_item_position(&leading, 3, 1), None);
+        // Probe with usize::MAX succeeds when wildcards are only on one side.
+        assert_eq!(select_item_position(&leading, 3, usize::MAX), Some(usize::MAX - 2));
+        assert_eq!(select_item_position(&leading, 4, usize::MAX), Some(usize::MAX - 1));
+
+        // Wildcards on both sides: position is indeterminate -> None.
+        let flanked = vec![col("s.*"), col("s.attributes.priority"), col("s.*")];
+        assert_eq!(select_item_position(&flanked, 1, 20), None);
+        assert_eq!(select_item_position(&flanked, 1, usize::MAX), None);
+
+        let flanked_except = vec![except_star, col("s.attributes.priority"), SelectItem::Wildcard];
+        assert_eq!(select_item_position(&flanked_except, 1, 20), None);
+    }
+
+    #[test]
+    fn order_by_wildcard_position_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ORDER_BY_WILDCARD_POSITION};
+
+        let make_orders_db = |tag: &str, enable_cache: bool| -> (std::path::PathBuf, TrajectDb) {
+            let dir = test_temp_dir(&format!("order_by_wc_pos_lvl_{tag}"));
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = enable_cache;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query(
+                "CREATE TABLE orders (id Int64, qty Int64, price Int64)                  ENGINE=MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO orders VALUES (1,5,1),(2,1,100)")
+                .unwrap();
+            (dir, db)
+        };
+
+        let select_sql =
+            "SELECT t.*, t.qty*t.price AS total FROM orders t ORDER BY t.qty*t.price DESC LIMIT 1";
+        let view_id = |db: &TrajectDb, name: &str| -> i64 {
+            let rows = db
+                .query(&format!("SELECT id FROM {name}"))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1, "view {name} must hold exactly one row");
+            rows[0][0].as_i64().unwrap()
+        };
+
+        // 1. CREATE MATERIALIZED VIEW stores id 1 below level 3 (unstamped, level 1, level 2)
+        //    and id 2 at level 3, directly, and in a single-server migration.
+        let (dir, db) = make_orders_db("mv_create_and_refresh", false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 911, || {
+            db.query(&format!(
+                "CREATE MATERIALIZED VIEW mv_unstamped AS {select_sql}"
+            ))
+            .unwrap();
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                db.query(&format!("CREATE MATERIALIZED VIEW mv_lvl1 AS {select_sql}"))
+                    .unwrap();
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION - 1);
+                db.query(&format!("CREATE MATERIALIZED VIEW mv_lvl2 AS {select_sql}"))
+                    .unwrap();
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION);
+                db.query(&format!("CREATE MATERIALIZED VIEW mv_lvl3 AS {select_sql}"))
+                    .unwrap();
+            }
+        });
+        db.query(&format!(
+            "CREATE MATERIALIZED VIEW mv_direct AS {select_sql}"
+        ))
+        .unwrap();
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query(&format!("CREATE MATERIALIZED VIEW mv_mig AS {select_sql}"))
+                .unwrap();
+        }
+
+        assert_eq!(view_id(&db, "mv_unstamped"), 1, "unstamped create");
+        assert_eq!(view_id(&db, "mv_lvl1"), 1, "level 1 create");
+        assert_eq!(view_id(&db, "mv_lvl2"), 1, "level 2 create");
+        assert_eq!(view_id(&db, "mv_lvl3"), 2, "level 3 create");
+        assert_eq!(view_id(&db, "mv_direct"), 2, "direct create");
+        assert_eq!(view_id(&db, "mv_mig"), 2, "single-server migration create");
+
+        // 2. REFRESH MATERIALIZED VIEW follows the exact same apply-level rule.
+        db.query(&format!(
+            "CREATE MATERIALIZED VIEW mv_refresh AS {select_sql}"
+        ))
+        .unwrap();
+        assert_eq!(view_id(&db, "mv_refresh"), 2, "initial direct view");
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 912, || {
+            db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+            assert_eq!(view_id(&db, "mv_refresh"), 1, "unstamped refresh");
+
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION);
+                db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+            }
+            assert_eq!(view_id(&db, "mv_refresh"), 2, "level 3 refresh after unstamped");
+
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+            }
+            assert_eq!(view_id(&db, "mv_refresh"), 1, "level 1 refresh");
+
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION);
+                db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+            }
+            assert_eq!(view_id(&db, "mv_refresh"), 2, "level 3 refresh after level 1");
+
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION - 1);
+                db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+            }
+            assert_eq!(view_id(&db, "mv_refresh"), 1, "level 2 refresh");
+
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION);
+                db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+            }
+            assert_eq!(view_id(&db, "mv_refresh"), 2, "level 3 refresh after level 2");
+
+            // Leave stored view at id 1 so direct and standalone migration refreshes visibly flip it.
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION - 1);
+                db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+            }
+            assert_eq!(view_id(&db, "mv_refresh"), 1, "reset to level 2 before direct refresh");
+        });
+
+        db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+        assert_eq!(view_id(&db, "mv_refresh"), 2, "direct refresh");
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 913, || {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION - 1);
+            db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+        });
+        assert_eq!(view_id(&db, "mv_refresh"), 1, "reset to level 2 before migration refresh");
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            db.query("REFRESH MATERIALIZED VIEW mv_refresh").unwrap();
+        }
+        assert_eq!(view_id(&db, "mv_refresh"), 2, "single-server migration refresh");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. SELECT on ScopedWorkerPool workers (with query cache enabled) follows the exact same
+        //    level rule and never serves direct cached level-3 rows to legacy apply levels.
+        let (dir, db) = make_orders_db("pool_workers", true);
+        let caller_tid = std::thread::current().id();
+        let assert_pool_select = |expected_id: i64, label: &str| {
+            let barrier = std::sync::Barrier::new(2);
+            let results = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                let res = db.query(select_sql).unwrap();
+                assert_eq!(res.rows.len(), 1, "{label}: expected 1 row");
+                let id_idx = res
+                    .columns
+                    .iter()
+                    .position(|c| c == "id")
+                    .expect("id column");
+                let got_id = res.rows[0][id_idx].as_i64().unwrap();
+                (std::thread::current().id(), got_id)
+            });
+            assert!(
+                results.iter().any(|(tid, _)| *tid != caller_tid),
+                "{label}: expected at least one task on a distinct pool worker thread"
+            );
+            for (tid, got) in results {
+                assert_eq!(got, expected_id, "{label}: worker {tid:?} mismatch");
+            }
+        };
+
+        assert_pool_select(2, "direct_pool_cached");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 914, || {
+            assert_pool_select(1, "unstamped_pool");
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert_pool_select(1, "level_1_pool");
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION - 1);
+                assert_pool_select(1, "level_2_pool");
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION);
+                assert_pool_select(2, "level_3_pool");
+            }
+        });
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_pool_select(2, "standalone_migration_pool");
+        }
+        assert_pool_select(2, "direct_pool_after_legacy");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -607,3 +607,103 @@ fn policy_caller() {
         );
     }
 }
+
+#[test]
+fn wildcard_select_order_by_and_limit_by_position() {
+    let dir = TempDirGuard::new("wildcard_select_order_limit_by");
+    let db = open_uncached(&dir.0, None);
+
+    // Statement 1 setup: custom MergeTree table with computed ORDER BY matching SELECT item.
+    db.query("CREATE TABLE orders (id Int64, qty Int64, price Int64) ENGINE=MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO orders VALUES (1,5,1),(2,1,100)")
+        .unwrap();
+
+    // Statements 2 and 3 setup: spans 1, 2, 3 with priority (30, 10, 20) and team (a, a, b).
+    let spans: Vec<Span> = [(1u64, 30i64, "a"), (2, 10, "a"), (3, 20, "b")]
+        .into_iter()
+        .map(|(id, priority, team)| {
+            let mut sp = make_attr_span(id);
+            sp.attributes
+                .insert("priority".into(), JsonValue::Int(priority));
+            sp.attributes
+                .insert("team".into(), JsonValue::String(team.into()));
+            sp
+        })
+        .collect();
+    db.ingest_spans(spans).unwrap();
+
+    let span_ids_of = |sql: &str, phase: &str| -> (Vec<String>, Vec<String>) {
+        let res = db
+            .query(sql)
+            .unwrap_or_else(|e| panic!("{phase} query failed ({sql}): {e}"));
+        let span_id_idx = res
+            .columns
+            .iter()
+            .position(|c| c == "span_id")
+            .unwrap_or_else(|| panic!("{phase}: missing span_id column in {:?} ({sql})", res.columns));
+        let ids: Vec<String> = res
+            .rows
+            .iter()
+            .map(|r| r[span_id_idx].as_str().unwrap_or("").to_string())
+            .collect();
+        (res.columns, ids)
+    };
+
+    for phase in ["memtable", "flushed"] {
+        if phase == "flushed" {
+            db.query("FLUSH").unwrap();
+        }
+
+        // Statement 1: qualified wildcard before computed expression.
+        for sql in [
+            "SELECT t.*, t.qty*t.price AS total FROM orders t ORDER BY t.qty*t.price DESC LIMIT 1",
+            "SELECT t.qty, t.*, t.qty*t.price AS total FROM orders t ORDER BY t.qty*t.price DESC LIMIT 1",
+        ] {
+            let res = db.query(sql).unwrap();
+            let id_idx = res.columns.iter().position(|c| c == "id").unwrap();
+            let total_idx = res.columns.iter().position(|c| c == "total").unwrap();
+            assert_eq!(res.rows.len(), 1, "{phase} {sql}");
+            assert_eq!(res.rows[0][id_idx].as_i64(), Some(2), "{phase} {sql}");
+            assert_eq!(res.rows[0][total_idx].as_i64(), Some(100), "{phase} {sql}");
+        }
+
+        // Statement 2: qualified wildcard, LIMIT/OFFSET, * EXCEPT (events), and trailing wildcard.
+        let (_, ids) = span_ids_of(
+            "SELECT s.*, s.attributes.priority FROM spans s ORDER BY s.attributes.priority DESC",
+            phase,
+        );
+        assert_eq!(ids, hex_ids([1, 3, 2]), "{phase} stmt 2 base");
+
+        let (_, ids_offset) = span_ids_of(
+            "SELECT s.*, s.attributes.priority FROM spans s ORDER BY s.attributes.priority DESC LIMIT 1 OFFSET 1",
+            phase,
+        );
+        assert_eq!(ids_offset, hex_ids([3]), "{phase} stmt 2 LIMIT 1 OFFSET 1");
+
+        for except_sql in [
+            "SELECT * EXCEPT (events), s.attributes.priority FROM spans s ORDER BY s.attributes.priority DESC",
+            "SELECT s.* EXCEPT (events), s.attributes.priority FROM spans s ORDER BY s.attributes.priority DESC",
+        ] {
+            let (cols, ids_except) = span_ids_of(except_sql, phase);
+            assert!(
+                !cols.iter().any(|c| c.eq_ignore_ascii_case("events")),
+                "{phase} EXCEPT must omit events: {except_sql}"
+            );
+            assert_eq!(ids_except, hex_ids([1, 3, 2]), "{phase} {except_sql}");
+        }
+
+        let (_, ids_flanked) = span_ids_of(
+            "SELECT s.*, s.attributes.priority, s.* FROM spans s ORDER BY s.attributes.priority DESC",
+            phase,
+        );
+        assert_eq!(ids_flanked, hex_ids([1, 3, 2]), "{phase} stmt 2 trailing s.*");
+
+        // Statement 3: LIMIT 1 BY attribute expression after qualified wildcard.
+        let (_, ids_limit_by) = span_ids_of(
+            "SELECT s.*, s.attributes.team AS t FROM spans s ORDER BY s.span_id LIMIT 1 BY s.attributes.team",
+            phase,
+        );
+        assert_eq!(ids_limit_by, hex_ids([1, 3]), "{phase} stmt 3 LIMIT 1 BY");
+    }
+}
