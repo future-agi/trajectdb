@@ -2819,6 +2819,7 @@ pub(crate) struct LeaderTrial {
     pub(crate) memory_limit_bytes: usize,
     pub(crate) deadline: Option<Instant>,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
+    pub(crate) shutdown: Option<Arc<AtomicBool>>,
 }
 
 thread_local! {
@@ -4488,6 +4489,8 @@ pub struct TrajectDb {
     test_leader_trial_runs: Arc<AtomicUsize>,
     #[cfg(test)]
     test_leader_trial_hook: Arc<Mutex<Option<LeaderTrialHook>>>,
+    #[cfg(test)]
+    test_leader_trial_query_hook: Arc<Mutex<Option<LeaderTrialHook>>>,
     flush_rows_threshold: usize,
     flush_bytes_threshold: usize,
     /// Indexed auth & RLS lookup cache, separate from `self.inner`.
@@ -10164,6 +10167,8 @@ impl TrajectDb {
             test_leader_trial_runs: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_leader_trial_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_leader_trial_query_hook: Arc::new(Mutex::new(None)),
             flush_rows_threshold,
             flush_bytes_threshold,
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
@@ -37448,8 +37453,29 @@ impl TrajectDb {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_leader_trial_query_hook(&self, hook: Option<LeaderTrialHook>) {
+        *self
+            .test_leader_trial_query_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    fn run_test_leader_trial_query_hook(&self) {
+        let hook = self
+            .test_leader_trial_query_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
     /// Build a [`QueryExecutionContext`] for a Multi-Raft leader trial, honoring [`LeaderTrial`]
-    /// on the current thread first (memory limit `T`, trial deadline, and cancel flag).
+    /// on the current thread first (memory limit `T`, trial deadline, cancel flag, and group
+    /// shutdown flag).
     pub(crate) fn leader_trial_query_ctx(
         &self,
         active_database: Option<&str>,
@@ -37457,7 +37483,7 @@ impl TrajectDb {
         dialect: crate::query::lexer::SqlDialect,
     ) -> QueryExecutionContext {
         let now = Instant::now();
-        let (max_ms, max_mem, cancel, explicit_deadline) =
+        let (max_ms, max_mem, cancel, group_shutdown, explicit_deadline) =
             if let Some(trial) = active_leader_trial() {
                 let rem_ms = trial
                     .deadline
@@ -37466,12 +37492,14 @@ impl TrajectDb {
                     rem_ms,
                     trial.memory_limit_bytes,
                     trial.cancel,
+                    trial.shutdown,
                     trial.deadline,
                 )
             } else {
                 (
                     self.query_config.max_query_ms,
                     self.query_config.max_query_memory_bytes,
+                    None,
                     None,
                     None,
                 )
@@ -37488,6 +37516,7 @@ impl TrajectDb {
             }
         }
         qctx.shutdown = Some(self.shutdown_cancel_flag());
+        qctx.group_shutdown = group_shutdown;
         if let Some(db_name) = active_database {
             qctx = qctx.with_active_database(db_name);
         }
@@ -37541,8 +37570,6 @@ impl TrajectDb {
         name: &str,
         query_sql: &str,
         role: Option<&str>,
-        active_database: Option<&str>,
-        branch: Option<&str>,
     ) -> Result<()> {
         self.ensure_writable()?;
         let (parsed, is_ch) = crate::query::executor::parse_view_sql_with_dialect(query_sql)?;
@@ -37599,16 +37626,16 @@ impl TrajectDb {
             self.query_for_leader_trial(
                 clean_sql,
                 role,
-                active_database,
-                branch,
+                None,
+                None,
                 crate::query::lexer::SqlDialect::ClickHouse,
             )?
         } else {
             self.query_for_leader_trial(
                 query_sql,
                 role,
-                active_database,
-                branch,
+                None,
+                None,
                 crate::query::lexer::SqlDialect::Standard,
             )?
         };
@@ -37622,8 +37649,6 @@ impl TrajectDb {
         &self,
         name: &str,
         caller_role: Option<&str>,
-        active_database: Option<&str>,
-        branch: Option<&str>,
     ) -> Result<()> {
         self.ensure_writable()?;
         let existing = {
@@ -37657,16 +37682,16 @@ impl TrajectDb {
             self.query_for_leader_trial(
                 clean_sql,
                 existing.owner_role.as_deref(),
-                active_database,
-                branch,
+                None,
+                None,
                 crate::query::lexer::SqlDialect::ClickHouse,
             )?
         } else {
             self.query_for_leader_trial(
                 &existing.query_sql,
                 existing.owner_role.as_deref(),
-                active_database,
-                branch,
+                None,
+                None,
                 crate::query::lexer::SqlDialect::Standard,
             )?
         };
@@ -38423,9 +38448,12 @@ impl TrajectDb {
                 }
 
                 let active_trial = active_leader_trial();
+                #[cfg(test)]
+                let in_leader_trial = active_trial.is_some();
                 let cancel_flag = cancel
                     .or_else(|| active_trial.as_ref().and_then(|t| t.cancel.clone()))
                     .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                let group_shutdown = active_trial.as_ref().and_then(|t| t.shutdown.clone());
                 let (stmt_max_query_ms, stmt_max_query_memory_bytes, trial_deadline) =
                     if let Some(trial) = active_trial {
                         let rem_ms = trial.deadline.map(|dl| {
@@ -38462,6 +38490,7 @@ impl TrajectDb {
                     qctx.deadline = Some(dl);
                 }
                 qctx.shutdown = Some(self.shutdown_cancel_flag());
+                qctx.group_shutdown = group_shutdown;
                 if let Some(db_name) = active_database {
                     qctx = qctx.with_active_database(db_name);
                 }
@@ -38548,6 +38577,10 @@ impl TrajectDb {
                     map: self.active_queries.clone(),
                     query_id,
                 };
+                #[cfg(test)]
+                if in_leader_trial {
+                    self.run_test_leader_trial_query_hook();
+                }
                 let is_non_select_mutation = !is_pure_select_stmt(&stmt);
                 let insert_values =
                     matches!(stmt, crate::query::ast::Statement::InsertInto { .. });

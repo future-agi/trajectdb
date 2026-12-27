@@ -10228,7 +10228,7 @@ enum LeaderTrialMode {
     /// part to try before appending.
     CheckAndRequest,
     /// Second pass after the trial completed without refusal: skip requesting another trial and
-    /// pin `pre_check_apply_level` to the tried level.
+    /// compare the tried level against the entry's stamped apply level before appending.
     AlreadyTried(u32),
 }
 
@@ -10249,7 +10249,7 @@ impl Drop for LeaderTrialSlotGuard<'_> {
             .leader_trial_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *active = false;
+        *active = None;
         self.group.leader_trial_cv.notify_one();
     }
 }
@@ -10311,9 +10311,11 @@ pub struct ShardRaftGroup {
     /// append. Acquire it before `runtime`.
     catalog_order: RwLock<()>,
     /// Serializes pre-append leader query trials on this shard (one trial per shard at a time;
-    /// others wait in line up to half of their proposal's time). Never acquired while holding
-    /// `catalog_order`, `apply_lock`, or `runtime`, and never held across shard-lock acquisition.
-    leader_trial_lock: Mutex<bool>,
+    /// others wait in line up to half of their proposal's time) and holds the active trial's own
+    /// cancel flag so group shutdown can stop it immediately without sharing `self.shutdown`.
+    /// Never acquired while holding `catalog_order`, `apply_lock`, or `runtime`, and never held
+    /// across shard-lock acquisition.
+    leader_trial_lock: Mutex<Option<Arc<AtomicBool>>>,
     leader_trial_cv: Condvar,
     /// `ShardRaftConfig::apply_level_max_override`, entered as a
     /// `crate::cluster::apply_level::SupportedApplyLevelScope` wherever this group checks or
@@ -10873,7 +10875,7 @@ impl ShardRaftGroup {
             snapshot_threshold: cfg.snapshot_threshold,
             key_ring: group_key_ring,
             catalog_order: RwLock::new(()),
-            leader_trial_lock: Mutex::new(false),
+            leader_trial_lock: Mutex::new(None),
             leader_trial_cv: Condvar::new(),
             apply_level_max_override: cfg.apply_level_max_override,
             auto_snapshot_repair_delay_ms: cfg.auto_snapshot_repair_delay_ms,
@@ -18433,19 +18435,6 @@ impl ShardRaftGroup {
         }
     }
 
-    /// [`Self::propose_cmd_local_issued`], with the wait for earlier schema changes to apply
-    /// bounded by `catalog_wait` instead of [`CATALOG_CHANGE_APPLY_WAIT`]. The bound counts from
-    /// the call, so it also covers the wait for proposals ordered before this one
-    /// (`catalog_order`); a write that reads or changes the catalog and whose schema changes have
-    /// not applied when it runs out is refused before anything is appended, with the class
-    /// `unavailable`. The propose RPC passes a share of the proposal's own `timeout_ms`
-    /// ([`catalog_change_wait_within`]), so that the leader answers before the router stops
-    /// waiting for the reply.
-    ///
-    /// It also reports how far the command got: `reached_log` is set just before the command is
-    /// handed to the Raft log. An error returned while it is still `false` is the leader's own
-    /// refusal of the command; nothing was appended, so the refusal is the definite answer and a
-    /// retry of the same command gets it again.
     /// Retryable refusal returned when a proposal's time runs out after a leader trial and
     /// before anything is appended to the Raft log. Uses the schema-wait refusal text so
     /// [`ProposeRefusalClass::of_refusal`] marks it `unavailable` rather than reporting an
@@ -18457,7 +18446,7 @@ impl ShardRaftGroup {
             .map(|rt| rt.last_catalog_change_index)
             .unwrap_or(0);
         DbError::ResourceExhausted(format!(
-            "shard {}: the leader has not yet applied an earlier schema change              (log index {}); retry the write",
+            "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {}); retry the write",
             self.shard_id, last_cat_idx
         ))
     }
@@ -18482,7 +18471,7 @@ impl ShardRaftGroup {
             .leader_trial_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *active {
+        while active.is_some() {
             if self.shutdown.load(Ordering::Acquire)
                 || self.db.shutdown_cancel_flag().load(Ordering::Acquire)
             {
@@ -18520,7 +18509,8 @@ impl ShardRaftGroup {
             }
             return Ok(());
         }
-        *active = true;
+        let trial_cancel = Arc::new(AtomicBool::new(false));
+        *active = Some(Arc::clone(&trial_cancel));
         drop(active);
         let _slot_guard = LeaderTrialSlotGuard { group: self };
 
@@ -18538,7 +18528,8 @@ impl ShardRaftGroup {
             let _trial = crate::engine::LeaderTrialGuard::enter(crate::engine::LeaderTrial {
                 memory_limit_bytes: t_bytes,
                 deadline: Some(trial_end_time),
-                cancel: Some(Arc::clone(&self.shutdown)),
+                cancel: Some(Arc::clone(&trial_cancel)),
+                shutdown: Some(Arc::clone(&self.shutdown)),
             });
             let res = crate::query::executor::try_statement_batch_queries(
                 &self.db,
@@ -18586,6 +18577,11 @@ impl ShardRaftGroup {
                 _ => {}
             }
         }
+        if trial_cancel.load(Ordering::Acquire) {
+            return Err(DbError::ResourceExhausted(format!(
+                "{LEADER_TRIAL_REFUSAL_PREFIX}query cancelled by client request"
+            )));
+        }
         if let Some(qd) = query_deadline
             && now >= qd
         {
@@ -18600,6 +18596,19 @@ impl ShardRaftGroup {
         Ok(())
     }
 
+    /// [`Self::propose_cmd_local_issued`], with the wait for earlier schema changes to apply
+    /// bounded by `catalog_wait` instead of [`CATALOG_CHANGE_APPLY_WAIT`]. The bound counts from
+    /// the call, so it also covers the wait for proposals ordered before this one
+    /// (`catalog_order`); a write that reads or changes the catalog and whose schema changes have
+    /// not applied when it runs out is refused before anything is appended, with the class
+    /// `unavailable`. The propose RPC passes a share of the proposal's own `timeout_ms`
+    /// ([`catalog_change_wait_within`]), so that the leader answers before the router stops
+    /// waiting for the reply.
+    ///
+    /// It also reports how far the command got: `reached_log` is set just before the command is
+    /// handed to the Raft log. An error returned while it is still `false` is the leader's own
+    /// refusal of the command; nothing was appended, so the refusal is the definite answer and a
+    /// retry of the same command gets it again.
     #[allow(clippy::too_many_arguments)]
     fn propose_cmd_local_within(
         &self,
@@ -18897,10 +18906,7 @@ impl ShardRaftGroup {
         // REST retention stamping). Checked under the runtime lock against
         // `rt.effective_apply_level()` before appending so an adoption or truncation between
         // pre-check and stamp fails retryably instead of mis-stamping the entry.
-        let mut pre_check_apply_level: Option<u32> = match leader_trial_mode {
-            LeaderTrialMode::AlreadyTried(lvl) => Some(lvl),
-            LeaderTrialMode::Disabled | LeaderTrialMode::CheckAndRequest => None,
-        };
+        let mut pre_check_apply_level: Option<u32> = None;
         let mut trial_candidate: Option<LeaderTrialPlan> = None;
         let mut caller_oidc_role: Option<crate::engine::OidcRoleValues> = None;
         let mut sql_oidc_roles: Vec<crate::engine::OidcRoleValues> = Vec::new();
@@ -20942,6 +20948,15 @@ impl ShardRaftGroup {
                     self.shard_id
                 )));
             }
+            if let LeaderTrialMode::AlreadyTried(tried_level) = leader_trial_mode
+                && tried_level != stamp_level
+            {
+                *apply_level_changed = true;
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {} apply level changed from {tried_level} to {stamp_level} during leader trial; retry write",
+                    self.shard_id
+                )));
+            }
             if let Some(expected_lvl) = expected_spans_clear_apply_level {
                 let expected_is_l2 = expected_lvl
                     >= crate::cluster::apply_level::LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH;
@@ -22503,6 +22518,11 @@ impl ShardRaftGroup {
 
     fn mark_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(active) = self.leader_trial_lock.lock()
+            && let Some(ref cancel) = *active
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
         self.commit_cv.notify_all();
         self.leader_trial_cv.notify_all();
     }
@@ -28314,10 +28334,6 @@ fn is_unknown_op_refusal(msg: &str, op: &str) -> bool {
     rest == needle
 }
 
-/// Pause before the next round of [`ShardLeaderRouter::propose_cmd_with_failover`] after a node
-/// refused the write as unavailable in `consecutive` rounds in a row (counted from 1): 50 ms,
-/// doubling each round up to 1 s, plus up to half of that again taken from `jitter_seed`, so
-/// that routers refused at the same moment do not all retry at the same moment.
 /// `true` when `cmd` carries a statement covered by the leader query trial (`DELETE`/`UPDATE`/
 /// `ALTER TABLE` first action with subqueries, `CREATE MATERIALIZED VIEW name AS ...` excluding
 /// `CreateClickHouseMv`, `REFRESH`, `PROMOTE TO DATASET`, `EXECUTE`, a migration, or a rollback).
@@ -28424,6 +28440,9 @@ fn cmd_wants_leader_trial(cmd: &MultiRaftCmd) -> bool {
                     .unwrap_or_default();
                 return batch_wants_trial(&stmts);
             }
+            if path != "/" && norm != "/api/v1/query" {
+                return false;
+            }
             let Ok(body) = crate::codec::base64::base64_decode(body_b64) else {
                 return false;
             };
@@ -28460,6 +28479,10 @@ fn cmd_wants_leader_trial(cmd: &MultiRaftCmd) -> bool {
     }
 }
 
+/// Pause before the next round of [`ShardLeaderRouter::propose_cmd_with_failover`] after a node
+/// refused the write as unavailable in `consecutive` rounds in a row (counted from 1): 50 ms,
+/// doubling each round up to 1 s, plus up to half of that again taken from `jitter_seed`, so
+/// that routers refused at the same moment do not all retry at the same moment.
 fn propose_unavailable_backoff(consecutive: u32, jitter_seed: u64) -> Duration {
     let base_ms = 50u64
         .saturating_mul(1u64 << consecutive.saturating_sub(1).min(5))
@@ -122055,6 +122078,449 @@ mod routed_replication_tests {
             "ALTER TABLE with two actions must run exactly 1 trial (first action only)"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_prepare_and_view_context() {
+        let dir = temp_dir("leader_trial_prepare_view");
+        let mut cfg = DbConfig::new(dir.join("db"));
+        cfg.max_query_memory_bytes = 64 * 1024;
+        let (db, group) = open_single_leader_at_level(&dir, "prep_view", 3, cfg);
+        db.set_test_entry_memory_floor_bytes(Some(64 * 1024));
+        let mgr = make_leader_trial_manager(&dir, &group);
+
+        let mk_query_cmd = |sql: &str, extra_headers: &[(&str, &str)]| -> MultiRaftCmd {
+            let mut headers =
+                BTreeMap::from([("content-type".into(), "application/json".into())]);
+            for (k, v) in extra_headers {
+                headers.insert((*k).to_string(), (*v).to_string());
+            }
+            let body = JsonValue::Object(BTreeMap::from([(
+                "query".into(),
+                JsonValue::String(sql.to_string()),
+            )]))
+            .to_canonical_string();
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            }
+        };
+
+        // Setup schema, existing database `foo`, branch `b1`, and MV `m` BEFORE seeding heavy spans.
+        for sql in [
+            "CREATE TABLE t (trace_id String, v Int64) ENGINE = MergeTree ORDER BY trace_id",
+            "INSERT INTO t (trace_id, v) VALUES ('keep', 1)",
+            "CREATE DATABASE foo",
+            "CREATE MATERIALIZED VIEW m AS SELECT trace_id FROM spans WHERE model = 'x'",
+        ] {
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, sql.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 200, "setup `{sql}` failed: {txt}");
+            assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+        }
+        let (st_br, v_br, txt_br) = dispatch_propose_cmd(
+            &mgr,
+            &mk_http_cmd("/api/v1/branches", r#"{"name":"b1"}"#),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_br, 200, "setup branch b1 failed: {txt_br}");
+        assert_eq!(
+            v_br.get("http_status").and_then(|x| x.as_i64()),
+            Some(201),
+            "branch b1 create response: {txt_br}"
+        );
+
+        // Seed 300 heavy spans (`model = 'x'`) plus 1 narrow span (`model = 'narrow'`).
+        let _ = seed_300_heavy_spans(&db, 1);
+        let narrow_tid = TraceId::new_random();
+        db.ingest_span(Span {
+            trace_id: narrow_tid,
+            span_id: SpanId::from_hex("0000000000009999").unwrap(),
+            name: "narrow_span".into(),
+            model: "narrow".into(),
+            start_ns: 1_700_000_010_000_000_000,
+            end_ns: 1_700_000_010_000_000_500,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        // 1. `REFRESH MATERIALIZED VIEW default.m` over the limit -> refused before log, log unchanged.
+        {
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "REFRESH MATERIALIZED VIEW default.m".into(),
+                    None,
+                ),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 503, "REFRESH default.m over limit must refuse: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(
+                    v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "REFRESH default.m must return leader trial refusal: {txt}"
+            );
+            assert_eq!(group.status().unwrap().log_len, log_before);
+            assert!(group.status().unwrap().last_apply_error.is_none());
+        }
+
+        // 2. `DELETE FROM t WHERE nosuchfn(v) = 1 AND trace_id IN (..)` over the limit -> 400 (NOT 429/trial refusal).
+        {
+            let bad_del = "DELETE FROM t WHERE nosuchfn(v) = 1 AND trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let (st_http, v_http, txt_http) = dispatch_propose_cmd(
+                &mgr,
+                &mk_query_cmd(bad_del, &[]),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_http, 200,
+                "invalid function DELETE over HTTP should proceed past trial without 503 refusal: {txt_http}"
+            );
+            assert_eq!(
+                v_http.get("http_status").and_then(|x| x.as_i64()),
+                Some(400),
+                "invalid function DELETE must return HTTP 400 (not 429): {txt_http}"
+            );
+            assert!(group.status().unwrap().last_apply_error.is_none());
+
+            let (st_ddl, v_ddl, txt_ddl) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, bad_del.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_ddl, 400,
+                "invalid function DELETE via ExecuteDdl must return 400 (not 503 trial refusal): {txt_ddl}"
+            );
+            assert!(
+                !is_leader_trial_refusal_msg(
+                    v_ddl.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "invalid function DELETE must not produce trial refusal text: {txt_ddl}"
+            );
+        }
+
+        // 3. View with header of another existing database (`foo`), over the limit -> refused before log.
+        for (label, sql) in [
+            (
+                "CREATE MV with X-ClickHouse-Database: foo",
+                "CREATE MATERIALIZED VIEW default.m_foo AS SELECT trace_id FROM spans WHERE model = 'x'",
+            ),
+            (
+                "REFRESH MV with X-ClickHouse-Database: foo",
+                "REFRESH MATERIALIZED VIEW default.m",
+            ),
+        ] {
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &mk_query_cmd(sql, &[("x-clickhouse-database", "foo")]),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 503, "{label}: must refuse over limit: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(
+                    v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "{label}: expected leader trial refusal: {txt}"
+            );
+            assert_eq!(
+                group.status().unwrap().log_len,
+                log_before,
+                "{label}: Raft log length must be unchanged"
+            );
+            assert!(group.status().unwrap().last_apply_error.is_none());
+        }
+
+        // 4. Narrow view with a branch header that fits on `main` -> accepted.
+        // Positive control: running the view body directly on branch `b1` exceeds 64 KiB because
+        // branch scans do not take the columnar span fast path.
+        let branch_direct = db.query_as_role_on_branch(
+            "SELECT trace_id FROM spans WHERE model = 'narrow'",
+            Some("b1"),
+            None,
+        );
+        assert!(
+            matches!(branch_direct, Err(DbError::ResourceExhausted(_))),
+            "positive control: narrow SELECT on branch b1 must exceed 64 KiB, got: {branch_direct:?}"
+        );
+        let (st_mv_br, v_mv_br, txt_mv_br) = dispatch_propose_cmd(
+            &mgr,
+            &mk_query_cmd(
+                "CREATE MATERIALIZED VIEW m_narrow AS SELECT trace_id FROM spans WHERE model = 'narrow'",
+                &[("x-trajectdb-branch", "b1")],
+            ),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(
+            st_mv_br, 200,
+            "narrow view with branch header fitting on main must be accepted: {txt_mv_br}"
+        );
+        assert_eq!(
+            v_mv_br.get("http_status").and_then(|x| x.as_i64()),
+            Some(200),
+            "narrow view create must return HTTP 200: {txt_mv_br}"
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM m_narrow").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]]
+        );
+
+        let (st_ref_br, v_ref_br, txt_ref_br) = dispatch_propose_cmd(
+            &mgr,
+            &mk_query_cmd(
+                "REFRESH MATERIALIZED VIEW m_narrow",
+                &[("x-trajectdb-branch", "b1")],
+            ),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(
+            st_ref_br, 200,
+            "narrow view REFRESH with branch header fitting on main must be accepted: {txt_ref_br}"
+        );
+        assert_eq!(
+            v_ref_br.get("http_status").and_then(|x| x.as_i64()),
+            Some(200),
+            "narrow view REFRESH must return HTTP 200: {txt_ref_br}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_level_change_execute_ddl_retries_trial() {
+        let dir = temp_dir("leader_trial_lvl_change");
+        let cfg = DbConfig::new(dir.join("db"));
+        let (db, group) = open_single_leader_at_level(&dir, "lvl2", 2, cfg);
+        let mgr = make_leader_trial_manager(&dir, &group);
+
+        let (st_ct, _, txt_ct) = dispatch_propose_cmd(
+            &mgr,
+            &MultiRaftCmd::execute_ddl(
+                1,
+                "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id".into(),
+                None,
+            ),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_ct, 200, "setup CREATE TABLE t failed: {txt_ct}");
+        assert_eq!(group.apply_level(), 2);
+
+        let first_only = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_only_c = Arc::clone(&first_only);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        db.reset_test_leader_trial_runs();
+        db.set_test_leader_trial_hook(Some(Arc::new(move || {
+            if first_only_c.swap(false, Ordering::AcqRel) {
+                {
+                    let mut g = entered_c.0.lock().unwrap();
+                    *g = true;
+                    entered_c.1.notify_all();
+                }
+                let mut r = release_c.0.lock().unwrap();
+                while !*r {
+                    r = release_c.1.wait(r).unwrap();
+                }
+            }
+        })));
+
+        let mgr_t = Arc::clone(&mgr);
+        let handle = thread::spawn(move || {
+            dispatch_propose_cmd(
+                &mgr_t,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'none')"
+                        .into(),
+                    None,
+                ),
+                Some(true),
+                10_000,
+            )
+        });
+
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        assert!(
+            group.maybe_propose_apply_level_adoption().unwrap(),
+            "apply level adoption from 2 to 3 must succeed while trial is paused"
+        );
+        assert_eq!(group.apply_level(), 3);
+
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+
+        let (st, v, txt) = handle.join().unwrap();
+        assert_eq!(
+            st, 200,
+            "ExecuteDdl must succeed after retrying trial at new apply level: {txt}"
+        );
+        assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(
+            db.test_leader_trial_runs(),
+            2,
+            "ExecuteDdl must run leader trial twice when apply level changes during paused trial"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_cancelled_view_keeps_group_running() {
+        let dir = temp_dir("leader_trial_cancel_view");
+        let cfg = DbConfig::new(dir.join("db"));
+        let (db, group) = open_single_leader_at_level(&dir, "cancel_view", 3, cfg);
+        let mgr = make_leader_trial_manager(&dir, &group);
+
+        for sql in [
+            "CREATE TABLE t (trace_id String, v Int64) ENGINE = MergeTree ORDER BY trace_id",
+            "CREATE MATERIALIZED VIEW m_ref AS SELECT trace_id FROM spans WHERE model = 'x'",
+        ] {
+            let (st, _, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, sql.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 200, "setup `{sql}` failed: {txt}");
+        }
+
+        for (idx, (label, view_sql)) in [
+            (
+                "CREATE MATERIALIZED VIEW",
+                "CREATE MATERIALIZED VIEW m_cancel AS SELECT trace_id FROM spans WHERE model = 'x'",
+            ),
+            ("REFRESH MATERIALIZED VIEW", "REFRESH MATERIALIZED VIEW m_ref"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_c = Arc::clone(&entered);
+            let release_c = Arc::clone(&release);
+            db.set_test_leader_trial_query_hook(Some(Arc::new(move || {
+                {
+                    let mut g = entered_c.0.lock().unwrap();
+                    *g = true;
+                    entered_c.1.notify_all();
+                }
+                let mut r = release_c.0.lock().unwrap();
+                while !*r {
+                    r = release_c.1.wait(r).unwrap();
+                }
+            })));
+
+            let log_before = group.status().unwrap().log_len;
+            let mgr_t = Arc::clone(&mgr);
+            let sql_owned = view_sql.to_string();
+            let handle = thread::spawn(move || {
+                dispatch_propose_cmd(
+                    &mgr_t,
+                    &MultiRaftCmd::execute_ddl(1, sql_owned, None),
+                    Some(true),
+                    10_000,
+                )
+            });
+
+            {
+                let mut g = entered.0.lock().unwrap();
+                while !*g {
+                    g = entered.1.wait(g).unwrap();
+                }
+            }
+
+            let active = db.list_active_queries();
+            assert!(
+                !active.is_empty(),
+                "{label}: view body trial query must be registered in active_queries"
+            );
+            let cancelled = active.iter().any(|q| db.cancel_query(&q.query_id));
+            assert!(cancelled, "{label}: cancel_query must find and cancel active trial query");
+            assert!(
+                !group.shutdown.load(Ordering::Acquire),
+                "{label}: cancelling view trial must NEVER set shard group shutdown flag"
+            );
+
+            {
+                let mut r = release.0.lock().unwrap();
+                *r = true;
+                release.1.notify_all();
+            }
+
+            let (st, v, txt) = handle.join().unwrap();
+            assert_eq!(st, 503, "{label}: cancelled view trial must be refused: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(
+                    v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "{label}: expected leader trial refusal text: {txt}"
+            );
+            assert_eq!(
+                group.status().unwrap().log_len,
+                log_before,
+                "{label}: Raft log length must be unchanged after cancelled trial"
+            );
+            assert!(
+                !group.shutdown.load(Ordering::Acquire),
+                "{label}: group shutdown flag must stay false after cancelled trial"
+            );
+
+            db.set_test_leader_trial_query_hook(None);
+
+            // Next write to the shard group must succeed cleanly.
+            let ins_sql = format!("INSERT INTO t (trace_id, v) VALUES ('ok_after_cancel_{idx}', {idx})");
+            let (st_next, v_next, txt_next) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, ins_sql, None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_next, 200,
+                "{label}: next write after cancelled view trial must succeed: {txt_next}"
+            );
+            assert_eq!(v_next.get("committed").and_then(|x| x.as_bool()), Some(true));
+        }
+
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM t").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

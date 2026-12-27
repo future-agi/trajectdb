@@ -318,6 +318,9 @@ pub struct QueryExecutionContext {
     /// Optional server shutdown flag; when set, `check()` aborts with a non-ambiguous
     /// `server_shutdown` error so in-flight statements stop cleanly before the final flush.
     pub shutdown: Option<Arc<AtomicBool>>,
+    /// Optional shard-group shutdown flag checked alongside `shutdown` and `cancel` during a
+    /// Multi-Raft leader trial so cancelling the trial query never sets the group's shutdown flag.
+    pub group_shutdown: Option<Arc<AtomicBool>>,
     pub max_memory_bytes: usize,
     pub used_bytes: Arc<AtomicUsize>,
     /// Optional base directory for RAII spill-to-disk external `GROUP BY` / `ORDER BY` runs.
@@ -495,6 +498,7 @@ impl QueryExecutionContext {
             deadline,
             cancel: cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             shutdown: None,
+            group_shutdown: None,
             max_memory_bytes,
             used_bytes: Arc::new(AtomicUsize::new(0)),
             spill_dir: None,
@@ -668,6 +672,16 @@ impl QueryExecutionContext {
     #[inline]
     pub fn check_shutdown_or_cancel(&self) -> Result<()> {
         if let Some(ref sd) = self.shutdown
+            && sd.load(AtomicOrdering::Acquire)
+        {
+            return Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ));
+        }
+        if let Some(ref sd) = self.group_shutdown
             && sd.load(AtomicOrdering::Acquire)
         {
             return Err(DbError::unavailable(
@@ -33162,11 +33176,18 @@ pub(crate) fn try_statement_queries(
     dialect: crate::query::lexer::SqlDialect,
     pending_prepared: Option<&HashMap<String, Option<String>>>,
 ) -> Result<()> {
-    let Some(resolved) = resolve_pre_check_statement(db, stmt, active_role, pending_prepared)
+    let Some(mut resolved) = resolve_pre_check_statement(db, stmt, active_role, pending_prepared)
     else {
         return Ok(());
     };
     if !resolved_stmt_has_leader_trial(&resolved) {
+        return Ok(());
+    }
+    if validate_statement_functions(&resolved).is_err() {
+        return Ok(());
+    }
+    let active_db = active_database.unwrap_or("default");
+    if super::namespace::bind_statement(db, &mut resolved, active_db, false).is_err() {
         return Ok(());
     }
 
@@ -33542,18 +33563,12 @@ pub(crate) fn try_statement_queries(
             } else {
                 query_sql
             };
-            db.try_create_materialized_view_query(
-                &name,
-                &stored_mv_sql,
-                active_role,
-                active_database,
-                branch,
-            )?;
+            db.try_create_materialized_view_query(&name, &stored_mv_sql, active_role)?;
             qctx.check()?;
             Ok(())
         }
         Statement::RefreshMaterializedView { name } => {
-            db.try_refresh_materialized_view_query(&name, active_role, active_database, branch)?;
+            db.try_refresh_materialized_view_query(&name, active_role)?;
             qctx.check()?;
             Ok(())
         }
