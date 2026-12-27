@@ -61,6 +61,7 @@
 //! - [`LEVEL_POSITION_NEEDLE_DEPTH`]: counting nested `POSITION(<needle> IN <haystack>)` needle expressions toward the parser recursion depth limit (the outermost needle still adds zero depth).
 //! - [`LEVEL_PRE_PROJECTION_LIMIT`]: pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards.
 //! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
+//! - [`LEVEL_ROLE_STATEMENT_RULES`]: replacing an existing `OidcScoped` sign-in role on replicated `CREATE ROLE` with a `SqlManaged` record (clearing prior grants while keeping row policies) and stamping replicated `CREATE ROLE`, `GRANT`, `REVOKE`, and `DROP ROLE` versions at least one nanosecond above `role_exact_revision_ns`.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
 //! - [`LEVEL_SPAN_PATH_TOP_N`]: dotted-path span top-N ordering.
@@ -992,6 +993,14 @@ pub const LEVEL_CUSTOM_UINT_MINMAX_FOLD: u32 = 3;
 /// (levels 1 and 2), replicated apply keeps uncounted needle depth so entries committed under
 /// v1.13.2 parse identically on every replica.
 pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
+
+/// First level at which Multi-Raft apply replaces an existing
+/// [`crate::security::RoleOrigin::OidcScoped`] sign-in role on `CREATE ROLE` with a fresh
+/// [`crate::security::RoleOrigin::SqlManaged`] record (clearing prior grants while leaving row
+/// policies unchanged) and stamps replicated `CREATE ROLE`, `GRANT`, `REVOKE`, and `DROP ROLE`
+/// versions at least one nanosecond above any stored revision (`role_exact_revision_ns`).
+/// Holds only inside a Multi-Raft entry stamped at this level or higher (`scoped_apply_level()`).
+pub const LEVEL_ROLE_STATEMENT_RULES: u32 = 3;
 
 /// First level at which Multi-Raft apply skips local IVF vector indexes when evaluating
 /// vector-ordered `spans` queries (reading stored rows directly so every replica computes the
@@ -2307,6 +2316,13 @@ pub(crate) fn scoped_apply_level() -> Option<u32> {
     CURRENT_APPLY_LEVEL.with(|c| c.get()).or_else(|| {
         crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
     })
+}
+
+/// `true` only while applying a Multi-Raft log entry stamped at or above
+/// [`LEVEL_ROLE_STATEMENT_RULES`]. Returns `false` outside any Multi-Raft entry (direct
+/// statements and standalone migrations) and inside entries below level 3.
+pub(crate) fn role_statement_rules_active() -> bool {
+    scoped_apply_level().is_some_and(|l| l >= LEVEL_ROLE_STATEMENT_RULES)
 }
 
 /// `true` while this thread is inside an explicit [`ApplyLevelScope`] or a Multi-Raft apply entry.
@@ -4134,6 +4150,27 @@ mod tests {
         {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
+        }
+    }
+
+    #[test]
+    fn role_statement_rules_gate_requires_scoped_level_3() {
+        assert_eq!(LEVEL_ROLE_STATEMENT_RULES, 3);
+        assert!(!role_statement_rules_active());
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!role_statement_rules_active());
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            assert!(!role_statement_rules_active());
+        });
+        for low_lvl in [1u32, LEVEL_ROLE_STATEMENT_RULES - 1] {
+            let _level = ApplyLevelScope::enter(low_lvl);
+            assert!(!role_statement_rules_active());
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_ROLE_STATEMENT_RULES);
+            assert!(role_statement_rules_active());
         }
     }
 }

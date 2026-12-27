@@ -30407,7 +30407,13 @@ impl TrajectDb {
     // ---- RBAC Roles & Row-Level Security (RLS) ----
 
     /// Strictly create a new RBAC role; rejects duplicate role names with `DbError::InvalidArgument`
-    /// so an existing role's privileges or API key can NEVER be silently overwritten!
+    /// so an existing role's privileges or API key are not silently overwritten. Inside a Multi-Raft
+    /// log entry at or above [`crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES`] (level 3),
+    /// an existing [`RoleOrigin::OidcScoped`] sign-in role is replaced with a fresh
+    /// [`RoleOrigin::SqlManaged`] record (clearing any previously granted rights while keeping row
+    /// policies unchanged) and stamped above any stored revision (`role_exact_revision_ns + 1`);
+    /// existing `SqlManaged`, `CliManaged`, and legacy (origin-less) roles are still rejected.
+    /// Outside a Multi-Raft entry or below level 3, any existing role is rejected.
     pub fn create_role(&self, role: impl Into<GrantedRole>) -> Result<()> {
         let actor = current_audit_actor();
         self.create_role_as_actor(role, &actor)
@@ -30438,6 +30444,24 @@ impl TrajectDb {
         self.create_role_impl(role, &actor, true, RoleOrigin::CliManaged)
     }
 
+    /// Inside a Multi-Raft entry at or above [`crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES`],
+    /// advance the role write/delete version strictly past any stored revision (live record or
+    /// tombstone, in memory or flushed to SST) so a newer stored timestamp cannot silently shadow
+    /// replicated `CREATE ROLE`, `GRANT`, `REVOKE`, or `DROP ROLE` statements.
+    fn next_role_statement_version_ns(
+        eval_lsm: &EvalLsmStore,
+        role_name: &str,
+        base_ns: u64,
+    ) -> Result<u64> {
+        if !crate::cluster::apply_level::role_statement_rules_active() {
+            return Ok(base_ns);
+        }
+        Ok(match eval_lsm.role_exact_revision_ns(role_name)? {
+            Some(prev) => base_ns.max(prev.saturating_add(1)),
+            None => base_ns,
+        })
+    }
+
     fn create_role_impl(
         &self,
         role: impl Into<GrantedRole>,
@@ -30460,7 +30484,11 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if !allow_replace && db.eval_lsm.get_role(&role_name)?.is_some() {
+        let l3_role_rules = crate::cluster::apply_level::role_statement_rules_active();
+        if !allow_replace
+            && let Some((_, existing_origin)) = db.eval_lsm.get_role_with_origin(&role_name)?
+            && !(l3_role_rules && existing_origin == RoleOrigin::OidcScoped)
+        {
             drop(db);
             let _ = self.audit_logger.log_event(
                 actor,
@@ -30520,6 +30548,11 @@ impl TrajectDb {
                 )));
             }
         }
+        role.definition.created_ns = Self::next_role_statement_version_ns(
+            &db.eval_lsm,
+            &role_name,
+            role.definition.created_ns,
+        )?;
         db.wal
             .append(WalRecordType::RolePut, &role.encode_bin_with_origin(origin))?;
         db.eval_lsm.put_role_with_origin(&role, origin)?;
@@ -30550,7 +30583,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let ver = now_unix_nanos();
+        let ver = Self::next_role_statement_version_ns(&db.eval_lsm, name, now_unix_nanos())?;
         let mut payload = Vec::with_capacity(8 + name.len());
         payload.extend_from_slice(&ver.to_le_bytes());
         payload.extend_from_slice(name.as_bytes());
@@ -30599,7 +30632,8 @@ impl TrajectDb {
             table
         };
         role.grant(target.to_ascii_lowercase(), can_write);
-        role.definition.created_ns = now_unix_nanos();
+        role.definition.created_ns =
+            Self::next_role_statement_version_ns(&db.eval_lsm, role_name, now_unix_nanos())?;
         db.wal
             .append(WalRecordType::RolePut, &role.encode_bin_with_origin(origin))?;
         db.eval_lsm.put_role_with_origin(&role, origin)?;
@@ -30682,7 +30716,8 @@ impl TrajectDb {
             table
         };
         role.revoke(target.to_ascii_lowercase(), revoke_read, revoke_write);
-        role.definition.created_ns = now_unix_nanos();
+        role.definition.created_ns =
+            Self::next_role_statement_version_ns(&db.eval_lsm, role_name, now_unix_nanos())?;
         db.wal
             .append(WalRecordType::RolePut, &role.encode_bin_with_origin(origin))?;
         db.eval_lsm.put_role_with_origin(&role, origin)?;
