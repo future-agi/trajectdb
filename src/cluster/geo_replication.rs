@@ -3660,12 +3660,35 @@ impl WanWalRecord {
     }
 }
 
+/// Metadata for the most recent live inbound span dropped during LWW conflict resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostInboundSpan {
+    pub trace_id: TraceId,
+    pub span_id: SpanId,
+    pub source_region: RegionId,
+}
+
+impl LostInboundSpan {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("trace_id".into(), JsonValue::String(self.trace_id.to_hex()));
+        m.insert("span_id".into(), JsonValue::String(self.span_id.to_hex()));
+        m.insert(
+            "source_region".into(),
+            JsonValue::String(self.source_region.as_str().into()),
+        );
+        JsonValue::Object(m)
+    }
+}
+
 /// Cumulative deterministic conflict-resolution metrics for an active-active region.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConflictResolutionStats {
     pub applied_new: u64,
     pub conflicts_won: u64,
     pub conflicts_lost: u64,
+    pub live_spans_lost: u64,
+    pub last_live_span_lost: Option<LostInboundSpan>,
     pub ties_broken_by_region: u64,
     pub duplicates_ignored: u64,
 }
@@ -9699,6 +9722,23 @@ impl WanReplicationStream {
                         spans_to_ingest.push(sp);
                         span_wan_tenants.push(rec_tenant.clone());
                         applied_records += 1;
+                    } else if staged_stats.conflicts_lost > prev_lost
+                        && let WanRecordOp::SpanUpsert { span } = &rec.op
+                        && !rec.stamp.is_deleted
+                        && !span.is_lww_deleted()
+                    {
+                        let winner = staged_conflicts
+                            .get(&ck)
+                            .or_else(|| st.conflict_table.get(&ck));
+                        if winner.is_some_and(|entry| !entry.stamp.is_deleted) {
+                            staged_stats.live_spans_lost =
+                                staged_stats.live_spans_lost.saturating_add(1);
+                            staged_stats.last_live_span_lost = Some(LostInboundSpan {
+                                trace_id: span.trace_id,
+                                span_id: span.span_id,
+                                source_region: header.source_region.clone(),
+                            });
+                        }
                     }
                 }
                 WanRecordOp::TableRowUpsert { .. } | WanRecordOp::TableRowDelete { .. } => {
@@ -16379,5 +16419,216 @@ mod tests {
         drop(db_b);
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn test_live_spans_lost_tracks_live_upsert_losses_and_skips_deletes_and_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wan_live_spans_lost_unit_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        reg.upsert_policy(
+            GeoResidencyPolicy::active_active("global-saas", us.clone(), vec![eu.clone()]).unwrap(),
+        )
+        .unwrap();
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let stream = WanReplicationStream::new(
+            Arc::clone(&db),
+            Arc::clone(&reg),
+            WanStreamConfig::new(eu.clone()),
+        )
+        .unwrap();
+
+        let make_span = |tid: TraceId, sid: SpanId, name: &str| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert(
+                "tenant_id".to_string(),
+                JsonValue::String("global-saas".into()),
+            );
+            Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.into(),
+                start_ns: 1_760_000_000_000_000_000,
+                end_ns: 1_760_000_000_001_000_000,
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+        let make_rec = |lsn: u64, ts_ns: u64, is_deleted: bool, op: WanRecordOp| {
+            let mut vc = RegionVectorClock::new();
+            vc.observe(&us, lsn);
+            WanWalRecord {
+                lsn,
+                tenant_id: "global-saas".into(),
+                stamp: LwwStamp {
+                    hlc_ts_ns: ts_ns,
+                    hlc_logical: 0,
+                    region_id: us.clone(),
+                    lsn,
+                    is_deleted,
+                },
+                vector_clock: vc,
+                op,
+            }
+        };
+
+        let base_ts = now_unix_nanos().saturating_sub(5_000_000);
+
+        // 1. Live SpanUpsert loses to a newer live entry in st.conflict_table -> counts as 1.
+        let tid1 = TraceId::new_random();
+        let sid1 = SpanId::new_random();
+        stream
+            .local_write_span(make_span(tid1, sid1, "local_newer"), Some(base_ts + 2_000))
+            .unwrap();
+        let older_live = make_rec(
+            1,
+            base_ts + 1_000,
+            false,
+            WanRecordOp::SpanUpsert {
+                span: Box::new(make_span(tid1, sid1, "peer_older")),
+            },
+        );
+        let f1 = peer_frame(&us, &eu, 1, &[older_live]);
+        stream.apply_incoming_frame(&f1, true).unwrap();
+        let st1 = stream.conflict_stats().unwrap();
+        assert_eq!(st1.live_spans_lost, 1);
+        assert_eq!(
+            st1.last_live_span_lost,
+            Some(LostInboundSpan {
+                trace_id: tid1,
+                span_id: sid1,
+                source_region: us.clone(),
+            })
+        );
+
+        // 2. Same-frame SpanDelete wins (staged_conflicts) and an older live SpanUpsert in the
+        //    same frame loses against it -> must NOT increment live_spans_lost.
+        let tid2 = TraceId::new_random();
+        let sid2 = SpanId::new_random();
+        let del_winner = make_rec(
+            2,
+            base_ts + 4_000,
+            true,
+            WanRecordOp::SpanDelete {
+                trace_id: tid2,
+                span_id: sid2,
+            },
+        );
+        let live_loser_vs_staged_del = make_rec(
+            3,
+            base_ts + 3_000,
+            false,
+            WanRecordOp::SpanUpsert {
+                span: Box::new(make_span(tid2, sid2, "older_than_staged_delete")),
+            },
+        );
+        let f2 = peer_frame(&us, &eu, 2, &[del_winner, live_loser_vs_staged_del]);
+        stream.apply_incoming_frame(&f2, true).unwrap();
+        let st2 = stream.conflict_stats().unwrap();
+        assert_eq!(st2.live_spans_lost, 1);
+        assert_eq!(st2.last_live_span_lost, st1.last_live_span_lost);
+
+        // 3. Incoming SpanDelete, deleted SpanUpsert, and TableRowUpsert losing -> must NOT count.
+        let incoming_del_loser = make_rec(
+            4,
+            base_ts + 500,
+            true,
+            WanRecordOp::SpanDelete {
+                trace_id: tid1,
+                span_id: sid1,
+            },
+        );
+        let mut tomb_sp = make_span(tid1, sid1, "tomb");
+        tomb_sp
+            .attributes
+            .insert("is_deleted".into(), JsonValue::Bool(true));
+        let incoming_tomb_upsert_loser = make_rec(
+            5,
+            base_ts + 600,
+            true,
+            WanRecordOp::SpanUpsert {
+                span: Box::new(tomb_sp),
+            },
+        );
+        let mut row = BTreeMap::new();
+        row.insert("k".into(), JsonValue::String("v".into()));
+        stream
+            .local_write_table_row("global-saas", "t", "pk1", row.clone(), Some(base_ts + 5_000))
+            .unwrap();
+        let row_loser = make_rec(
+            6,
+            base_ts + 1_000,
+            false,
+            WanRecordOp::TableRowUpsert {
+                table: "t".into(),
+                pk: "pk1".into(),
+                row,
+            },
+        );
+        let f3 = peer_frame(
+            &us,
+            &eu,
+            3,
+            &[incoming_del_loser, incoming_tomb_upsert_loser, row_loser],
+        );
+        stream.apply_incoming_frame(&f3, true).unwrap();
+        let st3 = stream.conflict_stats().unwrap();
+        assert_eq!(st3.live_spans_lost, 1);
+        assert_eq!(st3.last_live_span_lost, st1.last_live_span_lost);
+
+        // 4. Evicted peer entry hydrated into staged_conflicts: losing live SpanUpsert counts as 2.
+        let tid3 = TraceId::new_random();
+        let sid3 = SpanId::new_random();
+        let peer_winner = make_rec(
+            7,
+            base_ts + 6_000,
+            false,
+            WanRecordOp::SpanUpsert {
+                span: Box::new(make_span(tid3, sid3, "peer_newer")),
+            },
+        );
+        let f4 = peer_frame(&us, &eu, 4, &[peer_winner]);
+        stream.apply_incoming_frame(&f4, true).unwrap();
+        {
+            let mut st = stream.state.lock().unwrap();
+            let ck3 = ConflictKey::Span {
+                tenant_id: "global-saas".into(),
+                trace_id: tid3,
+                span_id: sid3,
+            };
+            assert!(st.conflict_table.remove(&ck3).is_some());
+            st.conflict_evictions = st.conflict_evictions.saturating_add(1);
+        }
+        let older_vs_hydrated = make_rec(
+            8,
+            base_ts + 5_500,
+            false,
+            WanRecordOp::SpanUpsert {
+                span: Box::new(make_span(tid3, sid3, "peer_older_after_evict")),
+            },
+        );
+        let f5 = peer_frame(&us, &eu, 5, &[older_vs_hydrated]);
+        stream.apply_incoming_frame(&f5, true).unwrap();
+        let st5 = stream.conflict_stats().unwrap();
+        assert_eq!(st5.live_spans_lost, 2);
+        assert_eq!(
+            st5.last_live_span_lost,
+            Some(LostInboundSpan {
+                trace_id: tid3,
+                span_id: sid3,
+                source_region: us,
+            })
+        );
+
+        drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

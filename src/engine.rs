@@ -71734,6 +71734,7 @@ impl TrajectDb {
         );
         if let Some(mesh) = self.attached_wan_mesh() {
             let reports = mesh.lag_reports().unwrap_or_default();
+            let conflict_stats = mesh.stream().conflict_stats().unwrap_or_default();
             let max_rpo_lag_ms = reports.iter().map(|r| r.lag_ms).max().unwrap_or(0);
             let total_pending_batches: usize = reports.iter().map(|r| r.pending_batches).sum();
             let wan_bind = mesh
@@ -71759,6 +71760,18 @@ impl TrajectDb {
             m.insert(
                 "inbound_records_quarantined".into(),
                 JsonValue::Int(mesh.stream().inbound_records_quarantined() as i64),
+            );
+            m.insert(
+                "inbound_spans_lost".into(),
+                JsonValue::Int(conflict_stats.live_spans_lost.min(i64::MAX as u64) as i64),
+            );
+            m.insert(
+                "last_inbound_span_lost".into(),
+                conflict_stats
+                    .last_live_span_lost
+                    .as_ref()
+                    .map(|lost| lost.to_json())
+                    .unwrap_or(JsonValue::Null),
             );
             m.insert(
                 "peers".into(),
