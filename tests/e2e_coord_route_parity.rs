@@ -4081,3 +4081,1491 @@ fn sql_insert_dict_get_plain_custom_policy_obs_role_and_key_project_scope() {
     drop(sb0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Minimal ClickHouse Native TCP (rev 54405, uncompressed) streaming `INSERT INTO spans (...) VALUES`
+/// helper supporting `String` and `UInt64` columns and API-key / OIDC-JWT `password` auth.
+enum NativeInsertCol<'a> {
+    Str(&'a str, Vec<&'a str>),
+    U64(&'a str, Vec<u64>),
+}
+
+fn native_tcp_insert_spans(
+    tcp_port: u16,
+    password: &str,
+    cols: &[NativeInsertCol<'_>],
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use trajectdb::server::clickhouse_tcp::{
+        read_ch_string, read_varint, write_ch_string, write_varint,
+    };
+
+    let n_rows = match &cols[0] {
+        NativeInsertCol::Str(_, v) => v.len(),
+        NativeInsertCol::U64(_, v) => v.len(),
+    };
+    let col_names: Vec<&str> = cols
+        .iter()
+        .map(|c| match c {
+            NativeInsertCol::Str(n, _) | NativeInsertCol::U64(n, _) => *n,
+        })
+        .collect();
+    let sql = format!("INSERT INTO spans ({}) VALUES", col_names.join(", "));
+
+    let mut stream = TcpStream::connect(("127.0.0.1", tcp_port)).expect("connect native tcp");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+
+    // 1. Client::Hello (rev 54405)
+    let mut hello = Vec::new();
+    write_varint(&mut hello, 0).unwrap();
+    write_ch_string(&mut hello, "coord-parity-native").unwrap();
+    write_varint(&mut hello, 24).unwrap();
+    write_varint(&mut hello, 1).unwrap();
+    write_varint(&mut hello, 54405).unwrap();
+    write_ch_string(&mut hello, "default").unwrap();
+    write_ch_string(&mut hello, "default").unwrap();
+    write_ch_string(&mut hello, password).unwrap();
+    stream.write_all(&hello).unwrap();
+    stream.flush().unwrap();
+
+    // 2. Server::Hello
+    let pkt = read_varint(&mut stream).unwrap();
+    if pkt == 2 {
+        let code = {
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).unwrap();
+            i32::from_le_bytes(b)
+        };
+        let name = read_ch_string(&mut stream, 4096).unwrap();
+        let msg = read_ch_string(&mut stream, 65536).unwrap();
+        panic!("Native TCP Hello failed ({code} {name}): {msg}");
+    }
+    assert_eq!(pkt, 0, "expected Server::Hello");
+    let _srv_name = read_ch_string(&mut stream, 4096).unwrap();
+    let _major = read_varint(&mut stream).unwrap();
+    let _minor = read_varint(&mut stream).unwrap();
+    let srv_rev = read_varint(&mut stream).unwrap();
+    let _tz = read_ch_string(&mut stream, 4096).unwrap();
+    let _disp = read_ch_string(&mut stream, 4096).unwrap();
+    if srv_rev >= 54401 {
+        let _patch = read_varint(&mut stream).unwrap();
+    }
+
+    // 3. Client::Query + empty external-tables Client::Data
+    let mut q = Vec::new();
+    write_varint(&mut q, 1).unwrap();
+    write_ch_string(&mut q, "q-native-ins").unwrap();
+    q.push(0); // ClientInfo: query_kind = 0
+    write_ch_string(&mut q, "").unwrap(); // end of settings
+    write_varint(&mut q, 2).unwrap(); // stage = Complete
+    write_varint(&mut q, 0).unwrap(); // compression = Disabled
+    write_ch_string(&mut q, &sql).unwrap();
+    write_varint(&mut q, 2).unwrap(); // empty Client::Data (external tables)
+    write_ch_string(&mut q, "").unwrap();
+    write_varint(&mut q, 0).unwrap(); // BlockInfo end
+    write_varint(&mut q, 0).unwrap(); // 0 cols
+    write_varint(&mut q, 0).unwrap(); // 0 rows
+    stream.write_all(&q).unwrap();
+    stream.flush().unwrap();
+
+    let drain_exception = |s: &mut TcpStream, ctx: &str| -> ! {
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).unwrap();
+        let code = i32::from_le_bytes(b);
+        let name = read_ch_string(s, 4096).unwrap();
+        let msg = read_ch_string(s, 65536).unwrap();
+        panic!("Native TCP exception during {ctx} ({code} {name}): {msg}");
+    };
+
+    let drain_block_info = |s: &mut TcpStream| {
+        loop {
+            match read_varint(s).unwrap() {
+                0 => break,
+                1 => {
+                    let mut b = [0u8; 1];
+                    s.read_exact(&mut b).unwrap();
+                }
+                2 => {
+                    let mut b = [0u8; 4];
+                    s.read_exact(&mut b).unwrap();
+                }
+                other => panic!("unexpected BlockInfo field {other}"),
+            }
+        }
+    };
+
+    // 4. Read Server::Data sample header block (0 rows)
+    loop {
+        match read_varint(&mut stream).unwrap() {
+            1 => {
+                let _tbl = read_ch_string(&mut stream, 4096).unwrap();
+                drain_block_info(&mut stream);
+                let num_cols = read_varint(&mut stream).unwrap();
+                let num_rows = read_varint(&mut stream).unwrap();
+                assert_eq!(num_rows, 0, "expected 0-row sample header block");
+                for _ in 0..num_cols {
+                    let _cname = read_ch_string(&mut stream, 4096).unwrap();
+                    let _ctype = read_ch_string(&mut stream, 4096).unwrap();
+                }
+                break;
+            }
+            2 => drain_exception(&mut stream, "sample header"),
+            11 => {
+                // Server::TableColumns
+                let _ext = read_ch_string(&mut stream, 4096).unwrap();
+                let _desc = read_ch_string(&mut stream, 65536).unwrap();
+            }
+            other => panic!("unexpected packet {other} waiting for sample header"),
+        }
+    }
+
+    // 5. Send Client::Data with rows + empty terminal Client::Data
+    let mut data = Vec::new();
+    write_varint(&mut data, 2).unwrap(); // Client::Data
+    write_ch_string(&mut data, "").unwrap();
+    write_varint(&mut data, 0).unwrap(); // BlockInfo end
+    write_varint(&mut data, cols.len() as u64).unwrap();
+    write_varint(&mut data, n_rows as u64).unwrap();
+    for col in cols {
+        match col {
+            NativeInsertCol::Str(name, vals) => {
+                write_ch_string(&mut data, name).unwrap();
+                write_ch_string(&mut data, "String").unwrap();
+                for s in vals {
+                    write_ch_string(&mut data, s).unwrap();
+                }
+            }
+            NativeInsertCol::U64(name, vals) => {
+                write_ch_string(&mut data, name).unwrap();
+                write_ch_string(&mut data, "UInt64").unwrap();
+                for v in vals {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    // Terminal empty Client::Data
+    write_varint(&mut data, 2).unwrap();
+    write_ch_string(&mut data, "").unwrap();
+    write_varint(&mut data, 0).unwrap();
+    write_varint(&mut data, 0).unwrap();
+    write_varint(&mut data, 0).unwrap();
+    stream.write_all(&data).unwrap();
+    stream.flush().unwrap();
+
+    // 6. Wait for Server::EndOfStream (5)
+    loop {
+        match read_varint(&mut stream).unwrap() {
+            5 => break,
+            2 => drain_exception(&mut stream, "insert completion"),
+            3 => {
+                // Server::Progress (rev 54405: 3 varints: rows, bytes, total_rows)
+                let _ = read_varint(&mut stream).unwrap();
+                let _ = read_varint(&mut stream).unwrap();
+                let _ = read_varint(&mut stream).unwrap();
+            }
+            6 => {
+                // Server::ProfileInfo
+                let _ = read_varint(&mut stream).unwrap();
+                let _ = read_varint(&mut stream).unwrap();
+                let _ = read_varint(&mut stream).unwrap();
+                let mut b = [0u8; 1];
+                stream.read_exact(&mut b).unwrap();
+                let _ = read_varint(&mut stream).unwrap();
+                stream.read_exact(&mut b).unwrap();
+            }
+            other => panic!("unexpected packet {other} waiting for EndOfStream"),
+        }
+    }
+}
+
+#[test]
+fn coordinator_partial_span_update_preserves_omitted_fields_all_paths() {
+    use std::time::Instant;
+    use trajectdb::security::sign_jwt_hs256;
+
+    let dir = make_temp_dir("tdb_partial_span_all_paths");
+
+    let sql_hdrs = |addr: &str, q: &str, hdrs: &[(&str, &str)]| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            json::JsonValue::String(q.into()).to_canonical_string()
+        );
+        let (st, _, bytes) = http_raw(addr, "POST", "/api/v1/query", hdrs, body.as_bytes());
+        (st, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let ch_jsoneachrow = |addr: &str, row_json: &str, hdrs: &[(&str, &str)]| -> (u16, String) {
+        let mut h = vec![("Content-Type", "text/plain")];
+        h.extend_from_slice(hdrs);
+        let (st, _, bytes) = http_raw(
+            addr,
+            "POST",
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &h,
+            row_json.as_bytes(),
+        );
+        (st, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let fetch_span = |addr: &str, tid: &str, sid: &str, hdrs: &[(&str, &str)]| -> Vec<String> {
+        let (st, body) = sql_hdrs(
+            addr,
+            &format!(
+                "SELECT name, model, input_tokens, start_ns, output_text, attributes['a'], attributes['b'] \
+                 FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ),
+            hdrs,
+        );
+        assert_eq!(st, 200, "query span ({tid}/{sid}) on {addr}: {body}");
+        let rows = query_rows(&body);
+        assert_eq!(rows.len(), 1, "expected 1 merged row on {addr}: {body}");
+        rows.into_iter().next().unwrap()
+    };
+
+    // ── Part A: Plain shards + --api-keys-file (every path in the table) ──
+    let keys_file = dir.join("keys_plain.txt");
+    std::fs::write(&keys_file, "admin:k_admin_p\nwriter:k_writer_p\n").expect("write keys");
+    let keys_str = keys_file.to_str().unwrap().to_string();
+
+    let spawn_keyed = |name: &str| -> (ChildGuard, String) {
+        let addr = format!("127.0.0.1:{}", free_port());
+        let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+            .args([
+                "serve",
+                "--bind",
+                &addr,
+                "--data",
+                dir.join(name).to_str().unwrap(),
+                "--api-keys-file",
+                &keys_str,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn keyed shard");
+        wait_ready(&addr, Duration::from_secs(30));
+        (ChildGuard(child), addr)
+    };
+
+    let (solo_g, solo_addr) = spawn_keyed("solo");
+    let (s0_g, a0) = spawn_keyed("s0");
+    let (s1_g, a1) = spawn_keyed("s1");
+    let coord_tcp_port = free_port();
+    let coord_tcp_str = coord_tcp_port.to_string();
+    let health_p = format!("127.0.0.1:{}", free_port());
+    let (coord_g, coord_addr) = spawn_coord_with_health(
+        &[a0.clone(), a1.clone()],
+        &health_p,
+        &[
+            "--api-keys-file",
+            &keys_str,
+            "--clickhouse-tcp-port",
+            &coord_tcp_str,
+        ],
+    );
+    let writer_hdr = [("X-API-Key", "k_writer_p")];
+    let admin_hdr = [("X-API-Key", "k_admin_p")];
+
+    let ring = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{a0},1=http://{a1}"
+    ))
+    .unwrap();
+    let s1_traces: Vec<String> = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7c00_0000_0000_0000u128 + i))
+        .filter(|tid| {
+            ring.route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .take(5)
+        .collect();
+    assert_eq!(s1_traces.len(), 5);
+
+    // Baseline trigger directly on the standalone shard.
+    let solo_tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let solo_sid = "00f067aa0ba902b7";
+    let (st, b) = sql_hdrs(
+        &solo_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, model, input_tokens, start_ns) VALUES \
+             ('{solo_tid}','{solo_sid}','chat','gpt-4o',100,1760000000000000000)"
+        ),
+        &writer_hdr,
+    );
+    assert_eq!(st, 200, "solo insert 1: {b}");
+    let (st, b) = sql_hdrs(
+        &solo_addr,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{solo_tid}','{solo_sid}','new name')"
+        ),
+        &writer_hdr,
+    );
+    assert_eq!(st, 200, "solo insert 2: {b}");
+    let solo_row = fetch_span(&solo_addr, solo_tid, solo_sid, &admin_hdr);
+    let expected_trigger = vec![
+        "new name".to_string(),
+        "gpt-4o".to_string(),
+        "100".to_string(),
+        "1760000000000000000".to_string(),
+    ];
+    assert_eq!(&solo_row[0..4], expected_trigger.as_slice());
+
+    // A1: SQL VALUES
+    {
+        let tid = &s1_traces[0];
+        let sid = "00f067aa0ba90201";
+        let (st, b) = sql_hdrs(
+            &coord_addr,
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name, model, input_tokens, output_text, start_ns) VALUES \
+                 ('{tid}','{sid}','chat','gpt-4o',100,'keep me',1760000000000000000)"
+            ),
+            &writer_hdr,
+        );
+        assert_eq!(st, 200, "VALUES full: {b}");
+        let (st, b) = sql_hdrs(
+            &coord_addr,
+            &format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}','{sid}','new name')"),
+            &writer_hdr,
+        );
+        assert_eq!(st, 200, "VALUES partial name: {b}");
+        let row = fetch_span(&coord_addr, tid, sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice(), "VALUES trigger parity");
+        assert_eq!(row[4], "keep me");
+
+        let (st, b) = sql_hdrs(
+            &coord_addr,
+            &format!("INSERT INTO spans (trace_id, span_id, output_text) VALUES ('{tid}','{sid}','')"),
+            &writer_hdr,
+        );
+        assert_eq!(st, 200, "VALUES empty output_text: {b}");
+        let row = fetch_span(&coord_addr, tid, sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice(), "VALUES empty output_text keeps rest");
+        assert_eq!(row[4], "", "VALUES output_text must be emptied");
+    }
+
+    // A2: ClickHouse HTTP JSONEachRow
+    {
+        let tid = &s1_traces[1];
+        let sid = "00f067aa0ba90202";
+        let full = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"gpt-4o","input_tokens":100,"output_text":"keep me","start_ns":1760000000000000000,"attributes":{{"a":"va","b":"vb"}}}}"#
+        );
+        let (st, b) = ch_jsoneachrow(&coord_addr, &full, &writer_hdr);
+        assert_eq!(st, 200, "JSONEachRow full: {b}");
+        let (st, b) = ch_jsoneachrow(
+            &coord_addr,
+            &format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"new name"}}"#),
+            &writer_hdr,
+        );
+        assert_eq!(st, 200, "JSONEachRow partial name: {b}");
+        let row = fetch_span(&coord_addr, tid, sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice(), "JSONEachRow trigger parity");
+        assert_eq!((row[4].as_str(), row[5].as_str(), row[6].as_str()), ("keep me", "va", "vb"));
+
+        let (st, b) = ch_jsoneachrow(
+            &coord_addr,
+            &format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","output_text":""}}"#),
+            &writer_hdr,
+        );
+        assert_eq!(st, 200, "JSONEachRow empty output_text: {b}");
+        let row = fetch_span(&coord_addr, tid, sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice());
+        assert_eq!((row[4].as_str(), row[5].as_str(), row[6].as_str()), ("", "va", "vb"));
+
+        let (st, b) = ch_jsoneachrow(
+            &coord_addr,
+            &format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{"a":null}}}}"#),
+            &writer_hdr,
+        );
+        assert_eq!(st, 200, "JSONEachRow clear attr a: {b}");
+        let row = fetch_span(&coord_addr, tid, sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice());
+        assert_eq!(row[4], "");
+        assert!(row[5].is_empty() || row[5] == "null", "attr a must be cleared: {row:?}");
+        assert_eq!(row[6], "vb", "attr b must remain intact: {row:?}");
+    }
+
+    // A3: ClickHouse Native TCP streaming INSERT
+    {
+        let tid = &s1_traces[2];
+        let sid = "00f067aa0ba90203";
+        native_tcp_insert_spans(
+            coord_tcp_port,
+            "k_writer_p",
+            &[
+                NativeInsertCol::Str("trace_id", vec![tid.as_str()]),
+                NativeInsertCol::Str("span_id", vec![sid]),
+                NativeInsertCol::Str("name", vec!["chat"]),
+                NativeInsertCol::Str("model", vec!["gpt-4o"]),
+                NativeInsertCol::U64("input_tokens", vec![100]),
+                NativeInsertCol::Str("output_text", vec!["keep me"]),
+                NativeInsertCol::U64("start_ns", vec![1_760_000_000_000_000_000]),
+            ],
+        );
+        native_tcp_insert_spans(
+            coord_tcp_port,
+            "k_writer_p",
+            &[
+                NativeInsertCol::Str("trace_id", vec![tid.as_str()]),
+                NativeInsertCol::Str("span_id", vec![sid]),
+                NativeInsertCol::Str("name", vec!["new name"]),
+            ],
+        );
+        let row = fetch_span(&coord_addr, tid, sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice(), "Native TCP trigger parity");
+        assert_eq!(row[4], "keep me");
+
+        native_tcp_insert_spans(
+            coord_tcp_port,
+            "k_writer_p",
+            &[
+                NativeInsertCol::Str("trace_id", vec![tid.as_str()]),
+                NativeInsertCol::Str("span_id", vec![sid]),
+                NativeInsertCol::Str("output_text", vec![""]),
+            ],
+        );
+        let row = fetch_span(&coord_addr, tid, sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice(), "Native TCP empty output_text keeps rest");
+        assert_eq!(row[4], "");
+    }
+
+    // A4 & A5: REST `POST /api/v1/spans` and `POST /api/v1/spans/batch`
+    for (idx, (path, is_batch)) in [
+        ("/api/v1/spans", false),
+        ("/api/v1/spans/batch", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tid = &s1_traces[3 + idx];
+        let sid = format!("00f067aa0ba9020{}", 4 + idx);
+        let wrap = |obj: String| if is_batch { format!("[{obj}]") } else { obj };
+        let full = wrap(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"gpt-4o","input_tokens":100,"output_text":"keep me","start_ns":1760000000000000000,"attributes":{{"a":"va","b":"vb"}}}}"#
+        ));
+        let (st, _, b) = http_raw(&coord_addr, "POST", path, &writer_hdr, full.as_bytes());
+        assert!((200..300).contains(&st), "{path} full: {st} {}", String::from_utf8_lossy(&b));
+
+        let upd = wrap(format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"new name"}}"#));
+        let (st, _, b) = http_raw(&coord_addr, "POST", path, &writer_hdr, upd.as_bytes());
+        assert!((200..300).contains(&st), "{path} partial name: {st} {}", String::from_utf8_lossy(&b));
+        let row = fetch_span(&coord_addr, tid, &sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice(), "{path} trigger parity");
+        assert_eq!((row[4].as_str(), row[5].as_str(), row[6].as_str()), ("keep me", "va", "vb"));
+
+        let clr_out = wrap(format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","output_text":""}}"#));
+        let (st, _, b) = http_raw(&coord_addr, "POST", path, &writer_hdr, clr_out.as_bytes());
+        assert!((200..300).contains(&st), "{path} empty output_text: {st} {}", String::from_utf8_lossy(&b));
+        let row = fetch_span(&coord_addr, tid, &sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice());
+        assert_eq!((row[4].as_str(), row[5].as_str(), row[6].as_str()), ("", "va", "vb"));
+
+        let clr_a = wrap(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{"a":null}}}}"#
+        ));
+        let (st, _, b) = http_raw(&coord_addr, "POST", path, &writer_hdr, clr_a.as_bytes());
+        assert!((200..300).contains(&st), "{path} clear attr a: {st} {}", String::from_utf8_lossy(&b));
+        let row = fetch_span(&coord_addr, tid, &sid, &admin_hdr);
+        assert_eq!(&row[0..4], expected_trigger.as_slice());
+        assert_eq!(row[4], "");
+        assert!(row[5].is_empty() || row[5] == "null", "{path} attr a must be cleared: {row:?}");
+        assert_eq!(row[6], "vb", "{path} attr b must stay: {row:?}");
+    }
+
+    // Verify all 5 traces landed only on owner shard 1.
+    for tid in &s1_traces {
+        let (st0, b0) = sql_hdrs(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'"), &admin_hdr);
+        assert_eq!(st0, 200);
+        assert_eq!(query_rows(&b0), vec![vec!["0".to_string()]]);
+        let (st1, b1) = sql_hdrs(&a1, &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'"), &admin_hdr);
+        assert_eq!(st1, 200);
+        assert_eq!(query_rows(&b1), vec![vec!["1".to_string()]]);
+    }
+
+    drop(coord_g);
+    drop(s1_g);
+    drop(s0_g);
+    drop(solo_g);
+
+    // ── Part B: Multi-Raft with OIDC forwarded login (`VALUES`, `JSONEachRow`, native TCP) ──
+    {
+        let bin = env!("CARGO_BIN_EXE_trajectdb");
+        let oidc_secret = "tdb-coord-parity-oidc-secret-32bytes!";
+        let oidc_iss = "https://idp.example.test";
+        let oidc_aud = "trajectdb-parity";
+        let oidc_args = [
+            "--oidc-issuer",
+            oidc_iss,
+            "--oidc-audience",
+            oidc_aud,
+            "--oidc-hs256-secret",
+            oidc_secret,
+            "--oidc-allowed-algs",
+            "HS256",
+            "--oidc-write-roles",
+            "writer",
+            "--oidc-admin-roles",
+            "admin",
+        ];
+
+        let http0 = format!("127.0.0.1:{}", free_port());
+        let http1 = format!("127.0.0.1:{}", free_port());
+        let raft0 = format!("127.0.0.1:{}", free_port());
+        let raft1 = format!("127.0.0.1:{}", free_port());
+        let peers = format!("1={raft0},2={raft1}");
+
+        let spawn_mr_oidc = |nid: &str, http: &str, raft: &str, sub: &str| -> ChildGuard {
+            let data_path = dir.join(sub);
+            let mut args: Vec<&str> = vec![
+                "serve",
+                "--bind",
+                http,
+                "--data",
+                data_path.to_str().unwrap(),
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                nid,
+                "--multi-raft-bind",
+                raft,
+                "--multi-raft-peers",
+                &peers,
+                "--multi-raft-heartbeat-ms",
+                "50",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ];
+            args.extend_from_slice(&oidc_args);
+            ChildGuard(
+                Command::new(bin)
+                    .args(&args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn mr oidc node"),
+            )
+        };
+        let _m0 = spawn_mr_oidc("1", &http0, &raft0, "mr_oidc_0");
+        let _m1 = spawn_mr_oidc("2", &http1, &raft1, "mr_oidc_1");
+        wait_ready(&http0, Duration::from_secs(30));
+        wait_ready(&http1, Duration::from_secs(30));
+
+        let mr_coord = format!("127.0.0.1:{}", free_port());
+        let mr_tcp_port = free_port();
+        let mr_tcp_str = mr_tcp_port.to_string();
+        let mr_spec = format!("0=1@http://{http0}|{raft0}+2@http://{http1}|{raft1}");
+        let mut cargs: Vec<&str> = vec![
+            "coordinator",
+            "--bind",
+            &mr_coord,
+            "--multi-raft-shards",
+            &mr_spec,
+            "--clickhouse-tcp-port",
+            &mr_tcp_str,
+        ];
+        cargs.extend_from_slice(&oidc_args);
+        let _mc = ChildGuard(
+            Command::new(bin)
+                .args(&cargs)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn mr oidc coordinator"),
+        );
+        wait_ready(&mr_coord, Duration::from_secs(30));
+
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let writer_claims_val = json::parse(&format!(
+            r#"{{"iss":"{oidc_iss}","aud":"{oidc_aud}","sub":"oidc-writer","role":"writer","tenant_id":"oidc-t1","exp":{exp}}}"#
+        ))
+        .unwrap();
+        let writer_jwt = sign_jwt_hs256(
+            None,
+            writer_claims_val.as_object().unwrap(),
+            oidc_secret.as_bytes(),
+        );
+        let bearer = format!("Bearer {writer_jwt}");
+        let auth_hdr = [("Authorization", bearer.as_str())];
+        let admin_claims_val = json::parse(&format!(
+            r#"{{"iss":"{oidc_iss}","aud":"{oidc_aud}","sub":"oidc-admin","role":"admin","exp":{exp}}}"#
+        ))
+        .unwrap();
+        let admin_jwt = sign_jwt_hs256(
+            None,
+            admin_claims_val.as_object().unwrap(),
+            oidc_secret.as_bytes(),
+        );
+        let admin_bearer = format!("Bearer {admin_jwt}");
+        let mr_admin_hdr = [("Authorization", admin_bearer.as_str())];
+
+        // Wait for Raft leader election.
+        let ready_tid = "4bf92f3577b34da6a3ce929d0e0e4900";
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (st, body) = sql_hdrs(
+                &mr_coord,
+                &format!(
+                    "INSERT INTO spans (trace_id, span_id, name, start_ns) VALUES ('{ready_tid}','00f067aa0ba90900','ready',1760000000000000000)"
+                ),
+                &auth_hdr,
+            );
+            if st == 200 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Multi-Raft OIDC leader never ready (last={st}: {body})"
+            );
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        let wait_both_replicas = |tid: &str, sid: &str, want_name: &str, want_out: &str| -> Vec<String> {
+            let dl = Instant::now() + Duration::from_secs(15);
+            loop {
+                let mut ok_rows = Vec::new();
+                for ep in [&http0, &http1] {
+                    let (st, body) = sql_hdrs(
+                        ep,
+                        &format!(
+                            "SELECT name, model, input_tokens, start_ns, output_text, attributes['a'], attributes['b'] \
+                             FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                        ),
+                        &mr_admin_hdr,
+                    );
+                    if st == 200 {
+                        let rows = query_rows(&body);
+                        if rows.len() == 1 && rows[0][0] == want_name && rows[0][4] == want_out {
+                            ok_rows.push(rows.into_iter().next().unwrap());
+                        }
+                    }
+                }
+                if ok_rows.len() == 2 {
+                    assert_eq!(ok_rows[0], ok_rows[1], "replicas diverged for {tid}/{sid}");
+                    return ok_rows.into_iter().next().unwrap();
+                }
+                assert!(Instant::now() < dl, "replicas did not converge for {tid}/{sid}");
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        };
+
+        // B1: VALUES via OIDC
+        let t_v = "4bf92f3577b34da6a3ce929d0e0e4901";
+        let s_v = "00f067aa0ba90901";
+        let (st, b) = sql_hdrs(
+            &mr_coord,
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name, model, input_tokens, output_text, start_ns) VALUES \
+                 ('{t_v}','{s_v}','chat','gpt-4o',100,'keep me',1760000000000000000)"
+            ),
+            &auth_hdr,
+        );
+        assert_eq!(st, 200, "MR OIDC VALUES full: {b}");
+        let (st, b) = sql_hdrs(
+            &mr_coord,
+            &format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_v}','{s_v}','new name')"),
+            &auth_hdr,
+        );
+        assert_eq!(st, 200, "MR OIDC VALUES partial: {b}");
+        let r = wait_both_replicas(t_v, s_v, "new name", "keep me");
+        assert_eq!((r[1].as_str(), r[2].as_str()), ("gpt-4o", "100"));
+
+        let (st, b) = sql_hdrs(
+            &mr_coord,
+            &format!("INSERT INTO spans (trace_id, span_id, output_text) VALUES ('{t_v}','{s_v}','')"),
+            &auth_hdr,
+        );
+        assert_eq!(st, 200, "MR OIDC VALUES empty output_text: {b}");
+        let r = wait_both_replicas(t_v, s_v, "new name", "");
+        assert_eq!((r[1].as_str(), r[2].as_str()), ("gpt-4o", "100"));
+
+        // B2: JSONEachRow via OIDC
+        let t_j = "4bf92f3577b34da6a3ce929d0e0e4902";
+        let s_j = "00f067aa0ba90902";
+        let (st, b) = ch_jsoneachrow(
+            &mr_coord,
+            &format!(
+                r#"{{"trace_id":"{t_j}","span_id":"{s_j}","name":"chat","model":"gpt-4o","input_tokens":100,"output_text":"keep me","start_ns":1760000000000000000,"attributes":{{"a":"va","b":"vb"}}}}"#
+            ),
+            &auth_hdr,
+        );
+        assert_eq!(st, 200, "MR OIDC JSONEachRow full: {b}");
+        let (st, b) = ch_jsoneachrow(
+            &mr_coord,
+            &format!(r#"{{"trace_id":"{t_j}","span_id":"{s_j}","name":"new name"}}"#),
+            &auth_hdr,
+        );
+        assert_eq!(st, 200, "MR OIDC JSONEachRow partial: {b}");
+        let r = wait_both_replicas(t_j, s_j, "new name", "keep me");
+        assert_eq!((r[1].as_str(), r[2].as_str(), r[5].as_str(), r[6].as_str()), ("gpt-4o", "100", "va", "vb"));
+
+        let (st, b) = ch_jsoneachrow(
+            &mr_coord,
+            &format!(r#"{{"trace_id":"{t_j}","span_id":"{s_j}","attributes":{{"a":null}}}}"#),
+            &auth_hdr,
+        );
+        assert_eq!(st, 200, "MR OIDC JSONEachRow clear a: {b}");
+        let dl = Instant::now() + Duration::from_secs(15);
+        loop {
+            let r0 = fetch_span(&http0, t_j, s_j, &mr_admin_hdr);
+            let r1 = fetch_span(&http1, t_j, s_j, &mr_admin_hdr);
+            if r0 == r1 && (r0[5].is_empty() || r0[5] == "null") {
+                assert_eq!((r0[0].as_str(), r0[1].as_str(), r0[2].as_str(), r0[6].as_str()), ("new name", "gpt-4o", "100", "vb"));
+                break;
+            }
+            assert!(Instant::now() < dl, "MR OIDC attr clear did not converge: {r0:?} {r1:?}");
+            std::thread::sleep(Duration::from_millis(80));
+        }
+
+        // B3: Native TCP via OIDC
+        let t_n = "4bf92f3577b34da6a3ce929d0e0e4903";
+        let s_n = "00f067aa0ba90903";
+        native_tcp_insert_spans(
+            mr_tcp_port,
+            &writer_jwt,
+            &[
+                NativeInsertCol::Str("trace_id", vec![t_n]),
+                NativeInsertCol::Str("span_id", vec![s_n]),
+                NativeInsertCol::Str("name", vec!["chat"]),
+                NativeInsertCol::Str("model", vec!["gpt-4o"]),
+                NativeInsertCol::U64("input_tokens", vec![100]),
+                NativeInsertCol::Str("output_text", vec!["keep me"]),
+                NativeInsertCol::U64("start_ns", vec![1_760_000_000_000_000_000]),
+            ],
+        );
+        native_tcp_insert_spans(
+            mr_tcp_port,
+            &writer_jwt,
+            &[
+                NativeInsertCol::Str("trace_id", vec![t_n]),
+                NativeInsertCol::Str("span_id", vec![s_n]),
+                NativeInsertCol::Str("name", vec!["new name"]),
+            ],
+        );
+        let r = wait_both_replicas(t_n, s_n, "new name", "keep me");
+        assert_eq!((r[1].as_str(), r[2].as_str()), ("gpt-4o", "100"));
+    }
+
+    // ── Part C: Multi-Raft keyless REST (`POST /api/v1/spans` and `/batch`) keeps old start_ns ──
+    {
+        let bin = env!("CARGO_BIN_EXE_trajectdb");
+        let http0 = format!("127.0.0.1:{}", free_port());
+        let http1 = format!("127.0.0.1:{}", free_port());
+        let raft0 = format!("127.0.0.1:{}", free_port());
+        let raft1 = format!("127.0.0.1:{}", free_port());
+        let peers = format!("1={raft0},2={raft1}");
+        let spawn_mr = |nid: &str, http: &str, raft: &str, sub: &str| -> ChildGuard {
+            ChildGuard(
+                Command::new(bin)
+                    .args([
+                        "serve",
+                        "--bind",
+                        http,
+                        "--data",
+                        dir.join(sub).to_str().unwrap(),
+                        "--multi-raft-shard-id",
+                        "0",
+                        "--multi-raft-node-id",
+                        nid,
+                        "--multi-raft-bind",
+                        raft,
+                        "--multi-raft-peers",
+                        &peers,
+                        "--multi-raft-heartbeat-ms",
+                        "50",
+                        "--multi-raft-election-timeout-ms",
+                        "180",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn mr node"),
+            )
+        };
+        let _k0 = spawn_mr("1", &http0, &raft0, "mr_keyless_0");
+        let _k1 = spawn_mr("2", &http1, &raft1, "mr_keyless_1");
+        wait_ready(&http0, Duration::from_secs(30));
+        wait_ready(&http1, Duration::from_secs(30));
+
+        let mr_coord = format!("127.0.0.1:{}", free_port());
+        let mr_spec = format!("0=1@http://{http0}|{raft0}+2@http://{http1}|{raft1}");
+        let _kc = ChildGuard(
+            Command::new(bin)
+                .args(["coordinator", "--bind", &mr_coord, "--multi-raft-shards", &mr_spec])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn keyless mr coordinator"),
+        );
+        wait_ready(&mr_coord, Duration::from_secs(30));
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (st, _) = http_request(
+                &mr_coord,
+                "POST",
+                "/api/v1/spans",
+                r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4a00","span_id":"00f067aa0ba90a00","name":"ready","start_ns":1760000000000000000}"#,
+            );
+            if (200..300).contains(&st) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "keyless MR leader never ready (last={st})");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        for (idx, (path, is_batch)) in [("/api/v1/spans", false), ("/api/v1/spans/batch", true)]
+            .into_iter()
+            .enumerate()
+        {
+            let tid = format!("4bf92f3577b34da6a3ce929d0e0e4a0{}", idx + 1);
+            let sid = format!("00f067aa0ba90a0{}", idx + 1);
+            let wrap = |obj: String| if is_batch { format!("[{obj}]") } else { obj };
+            let (st, b) = http_request(
+                &mr_coord,
+                "POST",
+                path,
+                &wrap(format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"gpt-4o","input_tokens":100,"output_text":"keep me","start_ns":1760000000000000000,"attributes":{{"a":"va","b":"vb"}}}}"#
+                )),
+            );
+            assert!((200..300).contains(&st), "keyless MR {path} full: {st} {b}");
+            let (st, b) = http_request(
+                &mr_coord,
+                "POST",
+                path,
+                &wrap(format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"new name"}}"#)),
+            );
+            assert!((200..300).contains(&st), "keyless MR {path} partial: {st} {b}");
+            let (st, b) = http_request(
+                &mr_coord,
+                "POST",
+                path,
+                &wrap(format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","output_text":""}}"#)),
+            );
+            assert!((200..300).contains(&st), "keyless MR {path} empty output_text: {st} {b}");
+            let (st, b) = http_request(
+                &mr_coord,
+                "POST",
+                path,
+                &wrap(format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{"a":null}}}}"#)),
+            );
+            assert!((200..300).contains(&st), "keyless MR {path} clear a: {st} {b}");
+
+            let dl = Instant::now() + Duration::from_secs(15);
+            loop {
+                let r0 = fetch_span(&http0, &tid, &sid, &[]);
+                let r1 = fetch_span(&http1, &tid, &sid, &[]);
+                if r0 == r1
+                    && r0[0] == "new name"
+                    && r0[4].is_empty()
+                    && (r0[5].is_empty() || r0[5] == "null")
+                {
+                    assert_eq!(
+                        &r0[0..4],
+                        expected_trigger.as_slice(),
+                        "keyless MR {path} must keep old start_ns, model, and tokens"
+                    );
+                    assert_eq!(r0[6], "vb");
+                    break;
+                }
+                assert!(Instant::now() < dl, "keyless MR {path} replicas did not converge: {r0:?} {r1:?}");
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coordinator_partial_span_scoped_key_enforces_project_id_uuid_column() {
+    let dir = make_temp_dir("tdb_partial_span_scoped_uuid");
+    let p1 = "11111111-1111-4111-8111-111111111111";
+    let p2 = "22222222-2222-4222-8222-222222222222";
+
+    let keys_file = dir.join("keys_scoped.txt");
+    std::fs::write(&keys_file, format!("admin:k_admin_s\nt:K:project_id={p1}\n"))
+        .expect("write keys");
+    let keys_str = keys_file.to_str().unwrap().to_string();
+
+    // Plain shards WITHOUT keys, with column `project_id UUID`.
+    let (s0, a0) = spawn_shard(&dir, "s0");
+    let (s1, a1) = spawn_shard(&dir, "s1");
+    let health = format!("127.0.0.1:{}", free_port());
+    let (coord_g, coord_addr) = spawn_coord_with_health(
+        &[a0.clone(), a1.clone()],
+        &health,
+        &["--api-keys-file", &keys_str],
+    );
+
+    let sql_hdrs = |addr: &str, q: &str, hdrs: &[(&str, &str)]| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            json::JsonValue::String(q.into()).to_canonical_string()
+        );
+        let (st, _, bytes) = http_raw(addr, "POST", "/api/v1/query", hdrs, body.as_bytes());
+        (st, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let ch_jsoneachrow = |addr: &str, row_json: &str, hdrs: &[(&str, &str)]| -> (u16, String) {
+        let mut h = vec![("Content-Type", "text/plain")];
+        h.extend_from_slice(hdrs);
+        let (st, _, bytes) = http_raw(
+            addr,
+            "POST",
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &h,
+            row_json.as_bytes(),
+        );
+        (st, String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    let admin_hdr = [("X-API-Key", "k_admin_s")];
+    let tenant_hdr = [("X-API-Key", "K")];
+    let (st, b) = sql_hdrs(&coord_addr, "ALTER TABLE spans ADD COLUMN project_id UUID", &admin_hdr);
+    assert_eq!(st, 200, "ALTER TABLE ADD COLUMN project_id UUID: {b}");
+
+    let ring = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{a0},1=http://{a1}"
+    ))
+    .unwrap();
+    let s1_traces: Vec<String> = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7d00_0000_0000_0000u128 + i))
+        .filter(|tid| {
+            ring.route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .take(4)
+        .collect();
+    assert_eq!(s1_traces.len(), 4);
+
+    // 1. Full span then only `name` on REST /spans, /batch, JSONEachRow, and VALUES: rest stays and project_id == P1.
+    let read_s1 = |tid: &str, sid: &str| -> Vec<String> {
+        let (st0, b0) = sql_hdrs(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"), &[]);
+        assert_eq!(st0, 200);
+        assert_eq!(query_rows(&b0), vec![vec!["0".to_string()]]);
+        let (st1, b1) = sql_hdrs(
+            &a1,
+            &format!(
+                "SELECT name, model, input_tokens, start_ns, project_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ),
+            &[],
+        );
+        assert_eq!(st1, 200, "read shard 1 ({tid}/{sid}): {b1}");
+        let rows = query_rows(&b1);
+        assert_eq!(rows.len(), 1, "expected 1 row on shard 1: {b1}");
+        rows.into_iter().next().unwrap()
+    };
+
+    // REST /api/v1/spans
+    {
+        let tid = &s1_traces[0];
+        let sid = "0000000000001001";
+        let full = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}}"#
+        );
+        let (st, _, b) = http_raw(&coord_addr, "POST", "/api/v1/spans", &tenant_hdr, full.as_bytes());
+        assert!((200..300).contains(&st), "REST full: {st} {}", String::from_utf8_lossy(&b));
+        let upd = format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"new name"}}"#);
+        let (st, _, b) = http_raw(&coord_addr, "POST", "/api/v1/spans", &tenant_hdr, upd.as_bytes());
+        assert!((200..300).contains(&st), "REST partial: {st} {}", String::from_utf8_lossy(&b));
+        assert_eq!(
+            read_s1(tid, sid),
+            vec!["new name", "gpt-4o", "100", "1760000000000000000", p1]
+        );
+    }
+
+    // JSONEachRow
+    {
+        let tid = &s1_traces[1];
+        let sid = "0000000000001002";
+        let (st, b) = ch_jsoneachrow(
+            &coord_addr,
+            &format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000}}"#
+            ),
+            &tenant_hdr,
+        );
+        assert_eq!(st, 200, "JSONEachRow full: {b}");
+        let (st, b) = ch_jsoneachrow(
+            &coord_addr,
+            &format!(r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"new name"}}"#),
+            &tenant_hdr,
+        );
+        assert_eq!(st, 200, "JSONEachRow partial: {b}");
+        assert_eq!(
+            read_s1(tid, sid),
+            vec!["new name", "gpt-4o", "100", "1760000000000000000", p1]
+        );
+    }
+
+    // SQL VALUES
+    {
+        let tid = &s1_traces[2];
+        let sid = "0000000000001003";
+        let (st, b) = sql_hdrs(
+            &coord_addr,
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name, model, input_tokens, start_ns) VALUES \
+                 ('{tid}','{sid}','chat','gpt-4o',100,1760000000000000000)"
+            ),
+            &tenant_hdr,
+        );
+        assert_eq!(st, 200, "VALUES full: {b}");
+        let (st, b) = sql_hdrs(
+            &coord_addr,
+            &format!("INSERT INTO spans (trace_id, span_id, name) VALUES ('{tid}','{sid}','new name')"),
+            &tenant_hdr,
+        );
+        assert_eq!(st, 200, "VALUES partial: {b}");
+        assert_eq!(
+            read_s1(tid, sid),
+            vec!["new name", "gpt-4o", "100", "1760000000000000000", p1]
+        );
+    }
+
+    // 2. Policy-enforced JSON shapes on BOTH REST (/api/v1/spans, /batch) AND JSONEachRow:
+    //    (a) `Project_ID`: P2
+    //    (b) top-level `project_id`: P2 beside `project_id`: P1 in `attributes`
+    //    (c) `"attributes":{"project_id":null}`
+    //    ALL must be stored on shard 1 as P1!
+    let tid = &s1_traces[3];
+    let cases = [
+        (
+            "upper_project_id",
+            format!(r#""Project_ID":"{p2}""#),
+        ),
+        (
+            "top_p2_beside_attr_p1",
+            format!(r#""project_id":"{p2}","attributes":{{"project_id":"{p1}"}}"#),
+        ),
+        (
+            "attr_project_id_null",
+            r#""attributes":{"project_id":null}"#.to_string(),
+        ),
+    ];
+
+    let mut seq = 1u32;
+    for (label, extra_json) in &cases {
+        // POST /api/v1/spans
+        let sid_r = format!("{:016x}", 0x2000 + seq);
+        seq += 1;
+        let body_r = format!(r#"{{"trace_id":"{tid}","span_id":"{sid_r}","name":"{label}_rest",{extra_json}}}"#);
+        let (st, _, b) = http_raw(&coord_addr, "POST", "/api/v1/spans", &tenant_hdr, body_r.as_bytes());
+        assert!((200..300).contains(&st), "REST {label}: {st} {}", String::from_utf8_lossy(&b));
+        assert_eq!(read_s1(tid, &sid_r)[4], p1, "REST {label} must store project_id={p1}");
+
+        // POST /api/v1/spans/batch
+        let sid_b = format!("{:016x}", 0x2000 + seq);
+        seq += 1;
+        let body_b = format!(r#"[{{"trace_id":"{tid}","span_id":"{sid_b}","name":"{label}_batch",{extra_json}}}]"#);
+        let (st, _, b) = http_raw(&coord_addr, "POST", "/api/v1/spans/batch", &tenant_hdr, body_b.as_bytes());
+        assert!((200..300).contains(&st), "batch {label}: {st} {}", String::from_utf8_lossy(&b));
+        assert_eq!(read_s1(tid, &sid_b)[4], p1, "batch {label} must store project_id={p1}");
+
+        // JSONEachRow
+        let sid_j = format!("{:016x}", 0x2000 + seq);
+        seq += 1;
+        let body_j = format!(r#"{{"trace_id":"{tid}","span_id":"{sid_j}","name":"{label}_ch",{extra_json}}}"#);
+        let (st, b) = ch_jsoneachrow(&coord_addr, &body_j, &tenant_hdr);
+        assert_eq!(st, 200, "JSONEachRow {label}: {b}");
+        assert_eq!(read_s1(tid, &sid_j)[4], p1, "JSONEachRow {label} must store project_id={p1}");
+    }
+
+    // Sanity check: genuine cross-tenant `project_id: P2` alone is refused with 403.
+    let bad = format!(r#"{{"trace_id":"{tid}","span_id":"0000000000009999","name":"bad","project_id":"{p2}"}}"#);
+    let (st, _, b) = http_raw(&coord_addr, "POST", "/api/v1/spans", &tenant_hdr, bad.as_bytes());
+    assert_eq!(st, 403, "cross-tenant P2 must be rejected 403: {}", String::from_utf8_lossy(&b));
+
+    drop(coord_g);
+    drop(s1);
+    drop(s0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn coordinator_move_past_end_ns_preserved_on_both_shards_and_resend() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Instant;
+
+    let dir = make_temp_dir("tdb_move_past_end_ns");
+    let past_end_ns: u64 = 1_700_000_000_000_000_000;
+
+    let sql_hdrs = |addr: &str, q: &str, hdrs: &[(&str, &str)]| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            json::JsonValue::String(q.into()).to_canonical_string()
+        );
+        let (st, _, bytes) = http_raw(addr, "POST", "/api/v1/query", hdrs, body.as_bytes());
+        (st, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let query_end_ns = |addr: &str, tid: &str, sid: &str| -> String {
+        let (st, body) = sql_hdrs(
+            addr,
+            &format!("SELECT end_ns FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"),
+            &[],
+        );
+        assert_eq!(st, 200, "SELECT end_ns on {addr} ({tid}/{sid}): {body}");
+        let rows = query_rows(&body);
+        assert_eq!(rows.len(), 1, "expected 1 row on {addr} ({tid}/{sid}): {body}");
+        rows[0][0].clone()
+    };
+
+    // ── Part A: Active rebalance move (paused in BACKFILLING with dual-write active) ──
+    {
+        let (s0, a0) = spawn_shard(&dir, "m_s0");
+        let (s1, a1) = spawn_shard(&dir, "m_s1");
+        let (s2, a2) = spawn_shard(&dir, "m_s2");
+
+        // Minimal TCP proxy in front of shard 0 that holds `/rebalance/export` until released.
+        let hold_export = Arc::new(AtomicBool::new(true));
+        let export_waiting = Arc::new(AtomicUsize::new(0));
+        let stop_proxy = Arc::new(AtomicBool::new(false));
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap().to_string();
+        proxy_listener.set_nonblocking(true).unwrap();
+
+        let p_hold = hold_export.clone();
+        let p_wait = export_waiting.clone();
+        let p_stop = stop_proxy.clone();
+        let p_up = a0.clone();
+        let proxy_handle = thread::spawn(move || {
+            while !p_stop.load(Ordering::Acquire) {
+                match proxy_listener.accept() {
+                    Ok((mut client, _)) => {
+                        let hold = p_hold.clone();
+                        let wait = p_wait.clone();
+                        let up = p_up.clone();
+                        thread::spawn(move || {
+                            let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let head_end;
+                            loop {
+                                match client.read(&mut tmp) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                            head_end = pos + 4;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let head_str = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                            let content_len: usize = head_str
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())?
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < head_end + content_len {
+                                match client.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            let req_line = head_str.lines().next().unwrap_or("");
+                            if req_line.contains("/api/v1/internal/shard/export")
+                                && !req_line.contains("preflight")
+                            {
+                                wait.fetch_add(1, Ordering::AcqRel);
+                                while hold.load(Ordering::Acquire) {
+                                    thread::sleep(Duration::from_millis(20));
+                                }
+                            }
+                            let mut fwd_head = String::new();
+                            for (i, line) in head_str.split("\r\n").enumerate() {
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                if i > 0
+                                    && line
+                                        .split_once(':')
+                                        .is_some_and(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                                {
+                                    continue;
+                                }
+                                fwd_head.push_str(line);
+                                fwd_head.push_str("\r\n");
+                            }
+                            fwd_head.push_str("Connection: close\r\n\r\n");
+                            let Ok(mut upstream) = TcpStream::connect(&up) else {
+                                return;
+                            };
+                            let _ = upstream.set_read_timeout(Some(Duration::from_secs(30)));
+                            let _ = upstream.write_all(fwd_head.as_bytes());
+                            let _ = upstream.write_all(&buf[head_end..head_end + content_len]);
+                            let mut resp = Vec::new();
+                            let _ = upstream.read_to_end(&mut resp);
+                            let _ = client.write_all(&resp);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let keys_m = dir.join("keys_move.txt");
+        std::fs::write(&keys_m, "admin:k_admin_m\nwriter:k_writer_m\n").unwrap();
+        let state_dir = dir.join("coord_move_state");
+        let health_m = format!("127.0.0.1:{}", free_port());
+        let (coord_g, coord_addr) = spawn_coord_with_health(
+            &[proxy_addr.clone(), a1.clone()],
+            &health_m,
+            &[
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--api-keys-file",
+                keys_m.to_str().unwrap(),
+            ],
+        );
+        let admin_hdr = [("X-API-Key", "k_admin_m")];
+        let writer_hdr = [("X-API-Key", "k_writer_m")];
+
+        let mut ring2 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
+        ring2.add_shard(0, vec![format!("http://{proxy_addr}")]);
+        ring2.add_shard(1, vec![format!("http://{a1}")]);
+        let mut ring3 = ring2.clone();
+        ring3.add_shard(2, vec![format!("http://{a2}")]);
+
+        let moving_tid = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7f00_0000_0000_0000u128 + i))
+            .find(|tid| {
+                let k = trajectdb::cluster::sharding::canonical_shard_key(tid);
+                ring2.route(&k).map(|s| s.shard_id) == Some(0)
+                    && ring3.route(&k).map(|s| s.shard_id) == Some(2)
+            })
+            .expect("find trace moving 0 -> 2");
+
+        // Seed 1 span on shard 0 so BACKFILLING calls shard 0's `/rebalance/export`.
+        let seed = format!(
+            r#"[{{"trace_id":"{moving_tid}","span_id":"0000000000000001","name":"seed","start_ns":1700000000000000000,"end_ns":1700000000000001000}}]"#
+        );
+        let (st, _, b) = http_raw(&coord_addr, "POST", "/api/v1/spans/batch", &writer_hdr, seed.as_bytes());
+        assert!((200..300).contains(&st), "seed span: {st} {}", String::from_utf8_lossy(&b));
+
+        // Start rebalance adding shard 2; it blocks in BACKFILLING with dual-write active.
+        let ca_bg = coord_addr.clone();
+        let a2_bg = a2.clone();
+        let rebal_thread = thread::spawn(move || {
+            let body = format!(r#"{{"shard_id":2,"endpoints":["http://{a2_bg}"]}}"#);
+            http_raw(
+                &ca_bg,
+                "POST",
+                "/api/v1/cluster/rebalance",
+                &[("X-API-Key", "k_admin_m")],
+                body.as_bytes(),
+            )
+        });
+        let dl = Instant::now() + Duration::from_secs(15);
+        loop {
+            if export_waiting.load(Ordering::Acquire) >= 1 {
+                let (st, _, sb) = http_raw(&coord_addr, "GET", "/api/v1/cluster/rebalance/status", &admin_hdr, b"");
+                if st == 200 && String::from_utf8_lossy(&sb).contains("BACKFILLING") {
+                    break;
+                }
+            }
+            assert!(Instant::now() < dl, "rebalance did not reach BACKFILLING");
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // Write rows with ONLY a past `end_ns` across REST /spans, /batch, JSONEachRow, and VALUES.
+        let cases = [
+            ("0000000000003001", "rest_single"),
+            ("0000000000003002", "rest_batch"),
+            ("0000000000003003", "ch_jsoneachrow"),
+            ("0000000000003004", "ch_values"),
+        ];
+        // 1. POST /api/v1/spans
+        let (st, _, b) = http_raw(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &writer_hdr,
+            format!(r#"{{"trace_id":"{moving_tid}","span_id":"0000000000003001","end_ns":{past_end_ns}}}"#).as_bytes(),
+        );
+        assert!((200..300).contains(&st), "move REST single: {st} {}", String::from_utf8_lossy(&b));
+        // 2. POST /api/v1/spans/batch
+        let (st, _, b) = http_raw(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans/batch",
+            &writer_hdr,
+            format!(r#"[{{"trace_id":"{moving_tid}","span_id":"0000000000003002","end_ns":{past_end_ns}}}]"#).as_bytes(),
+        );
+        assert!((200..300).contains(&st), "move REST batch: {st} {}", String::from_utf8_lossy(&b));
+        // 3. JSONEachRow
+        let (st, _, b) = http_raw(
+            &coord_addr,
+            "POST",
+            "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+            &[("Content-Type", "text/plain"), ("X-API-Key", "k_writer_m")],
+            format!(r#"{{"trace_id":"{moving_tid}","span_id":"0000000000003003","end_ns":{past_end_ns}}}"#).as_bytes(),
+        );
+        assert_eq!(st, 200, "move JSONEachRow: {st} {}", String::from_utf8_lossy(&b));
+        // 4. SQL VALUES
+        let (st, b) = sql_hdrs(
+            &coord_addr,
+            &format!("INSERT INTO spans (trace_id, span_id, end_ns) VALUES ('{moving_tid}','0000000000003004',{past_end_ns})"),
+            &writer_hdr,
+        );
+        assert_eq!(st, 200, "move SQL VALUES: {b}");
+
+        let want_end = past_end_ns.to_string();
+        for (sid, label) in cases {
+            assert_eq!(
+                query_end_ns(&a0, &moving_tid, sid),
+                want_end,
+                "{label}: source shard 0 lost past end_ns during move"
+            );
+            assert_eq!(
+                query_end_ns(&a2, &moving_tid, sid),
+                want_end,
+                "{label}: target shard 2 lost past end_ns during move"
+            );
+        }
+
+        // Release export hold and join rebalance cleanly.
+        hold_export.store(false, Ordering::Release);
+        let (rst, _, rb) = rebal_thread.join().expect("rebalance thread");
+        assert_eq!(rst, 200, "rebalance completion: {}", String::from_utf8_lossy(&rb));
+
+        stop_proxy.store(true, Ordering::Release);
+        let _ = proxy_handle.join();
+        drop(coord_g);
+        drop(s2);
+        drop(s1);
+        drop(s0);
+    }
+
+    // ── Part B: Stale-route 409 resend via `resend_stale_refused_span_batches` across real shards ──
+    {
+        let (rs0, ra0) = spawn_shard(&dir, "r_s0");
+        let (rs1, ra1) = spawn_shard(&dir, "r_s1");
+
+        // Mock Raft /topology endpoint: serves epoch=0 until armed, then epoch=5 + dual_write to shard 1.
+        let armed = Arc::new(AtomicBool::new(false));
+        let stop_raft = Arc::new(AtomicBool::new(false));
+        let raft_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let raft_addr = raft_listener.local_addr().unwrap().to_string();
+        raft_listener.set_nonblocking(true).unwrap();
+
+        let r_armed = armed.clone();
+        let r_stop = stop_raft.clone();
+        let ra0_ep = format!("http://{ra0}");
+        let ra1_ep = format!("http://{ra1}");
+        let raft_handle = thread::spawn(move || {
+            let dw_inner = format!(
+                r#"{{"active":true,"shard_id":1,"endpoints":["{ra1_ep}"],"migration_id":"mig-resend-end"}}"#
+            );
+            let dw_escaped = json::JsonValue::String(dw_inner).to_canonical_string();
+            let topo_initial = format!(r#"{{"epoch":0,"shards":{{"0":["{ra0_ep}"]}},"metadata":{{}}}}"#);
+            let topo_armed = format!(
+                r#"{{"epoch":5,"shards":{{"0":["{ra0_ep}"]}},"metadata":{{"rebalance.dual_write":{dw_escaped}}}}}"#
+            );
+            while !r_stop.load(Ordering::Acquire) {
+                match raft_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let _ = s.read(&mut buf);
+                        let body = if r_armed.load(Ordering::Acquire) {
+                            &topo_armed
+                        } else {
+                            &topo_initial
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let health_r = format!("127.0.0.1:{}", free_port());
+        let raft_url = format!("http://{raft_addr}");
+        let (coord_r, coord_r_addr) = spawn_coord_with_health(
+            std::slice::from_ref(&ra0),
+            &health_r,
+            &["--raft-endpoints", &raft_url],
+        );
+
+        let mut ring1 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
+        ring1.add_shard(0, vec![format!("http://{ra0}")]);
+        let mut ring2 = ring1.clone();
+        ring2.add_shard(1, vec![format!("http://{ra1}")]);
+        let resend_tid = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7e50_0000_0000_0000u128 + i))
+            .find(|tid| {
+                let k = trajectdb::cluster::sharding::canonical_shard_key(tid);
+                ring1.route(&k).map(|s| s.shard_id) == Some(0)
+                    && ring2.route(&k).map(|s| s.shard_id) == Some(1)
+            })
+            .expect("find trace migrating 0 -> 1");
+
+        // Fence shard 0 at epoch=5 BEFORE arming mock Raft with epoch=5 + dual_write to shard 1,
+        // so the coordinator's initial send hits HTTP 409 `stale_route` and triggers
+        // `resend_stale_refused_span_batches`.
+        let (fst, _, fb) = http_raw(
+            &ra0,
+            "POST",
+            trajectdb::server::route_fence::ROUTE_FENCE_PATH,
+            &[],
+            br#"{"min_route_epoch":5,"wait_ms":0}"#,
+        );
+        assert_eq!(fst, 200, "fence shard 0 at epoch 5: {}", String::from_utf8_lossy(&fb));
+        armed.store(true, Ordering::Release);
+
+        let body = format!(
+            r#"[{{"trace_id":"{resend_tid}","span_id":"0000000000004001","end_ns":{past_end_ns}}}]"#
+        );
+        let (st, _, b) = http_raw(&coord_r_addr, "POST", "/api/v1/spans/batch", &[], body.as_bytes());
+        assert!((200..300).contains(&st), "stale-route resent batch must succeed: {st} {}", String::from_utf8_lossy(&b));
+
+        let want_end = past_end_ns.to_string();
+        assert_eq!(
+            query_end_ns(&ra0, &resend_tid, "0000000000004001"),
+            want_end,
+            "resent span must keep past end_ns on source shard 0"
+        );
+        assert_eq!(
+            query_end_ns(&ra1, &resend_tid, "0000000000004001"),
+            want_end,
+            "resent span must keep past end_ns on dual target shard 1"
+        );
+
+        stop_raft.store(true, Ordering::Release);
+        let _ = raft_handle.join();
+        drop(coord_r);
+        drop(rs1);
+        drop(rs0);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
