@@ -109057,4 +109057,279 @@ mod routed_replication_tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn one_value_array_join_mv_update_after_mv_flush_follows_apply_level() {
+        let dir = temp_dir("mr_aj1_mv_flush_levels");
+        let ddl = "CREATE MATERIALIZED VIEW one TO one_t AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x'] AS k GROUP BY k";
+        let make_span = |ver: i64| {
+            let mut sp = Span {
+                trace_id: TraceId([0x55; 16]),
+                span_id: SpanId([0x66; 8]),
+                name: format!("aj1_v{ver}"),
+                model: "gpt-4o".into(),
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_001_000_000,
+                cost_usd: ver as f64,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            sp
+        };
+
+        for flush_between in [true, false] {
+            for level in [1u32, 2, 3] {
+                let label = format!("l{level}_flush_{flush_between}");
+                let (db, follower) = open_drop_choice_test_follower(&dir, &label, None);
+                append_commit_on_follower(
+                    &follower,
+                    0,
+                    0,
+                    1,
+                    vec![
+                        RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(0, ddl.into(), None)
+                                .to_log_bytes(level),
+                        },
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::from_spans(0, &[make_span(1)])
+                                .to_log_bytes(level),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                assert_eq!(
+                    db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                        .unwrap()
+                        .rows,
+                    vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]],
+                    "level={level} flush={flush_between}: v1 must count as 1"
+                );
+
+                if flush_between {
+                    db.mv_catalog().flush().unwrap();
+                }
+
+                append_commit_on_follower(
+                    &follower,
+                    2,
+                    1,
+                    1,
+                    vec![RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(0, &[make_span(2)]).to_log_bytes(level),
+                    }],
+                );
+                follower.apply_committed().unwrap();
+                let expected = if flush_between && level < 3 { 2 } else { 1 };
+                assert_eq!(
+                    db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+                        .unwrap()
+                        .rows,
+                    vec![vec![JsonValue::String("x".into()), JsonValue::Int(expected)]],
+                    "level={level} flush={flush_between}: unexpected count after v2"
+                );
+                drop(follower);
+                drop(db);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_value_array_join_mv_reopen_without_flush_uses_saved_apply_level() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, load_apply_level_state, APPLY_LEVEL_STATE_FILE,
+        };
+
+        let dir = temp_dir("mr_aj1_reopen_saved_level");
+        let ddl = "CREATE MATERIALIZED VIEW one TO one_t AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x'] AS k GROUP BY k";
+
+        // 1. 64 separate single-span entries (auto-checkpointing the MV seen SST without a table
+        //    flush), then reopen without flushing: doubled (128) at saved level 2, exact (64) at 3.
+        for saved_level in [2u32, 3u32] {
+            let db_dir = dir.join(format!("spans64_db_l{saved_level}"));
+            let raft_dir = dir.join(format!("spans64_raft_l{saved_level}"));
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(saved_level),
+            )?;
+            {
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                let db = Arc::new(TrajectDb::open(cfg)?);
+                db.set_multi_raft_replica_guard(true);
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:2",
+                    peers,
+                    raft_dir.clone(),
+                    Arc::clone(&db),
+                ))?;
+                assert_eq!(follower.apply_level(), saved_level);
+                assert_eq!(
+                    load_apply_level_state(&db_dir.join("raft_apply_level.state"))?,
+                    Some(saved_level)
+                );
+
+                let mut entries = Vec::with_capacity(65);
+                entries.push(RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(0, ddl.into(), None)
+                        .to_log_bytes(saved_level),
+                });
+                for i in 1..=64u64 {
+                    let mut tb = [0u8; 16];
+                    tb[0..8].copy_from_slice(&i.to_be_bytes());
+                    let mut sb = [0u8; 8];
+                    sb.copy_from_slice(&i.to_be_bytes());
+                    let sp = Span {
+                        trace_id: TraceId(tb),
+                        span_id: SpanId(sb),
+                        name: format!("s_{i}"),
+                        model: "gpt-4o".into(),
+                        start_ns: 1_700_000_000_000_000_000 + i * 1_000,
+                        end_ns: 1_700_000_000_000_000_500 + i * 1_000,
+                        ..Span::default()
+                    };
+                    entries.push(RaftLogEntry {
+                        index: i + 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(0, &[sp]).to_log_bytes(saved_level),
+                    });
+                }
+                append_commit_on_follower(&follower, 0, 0, 1, entries);
+                follower.apply_committed()?;
+                assert_eq!(
+                    db.query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")?
+                        .rows,
+                    vec![vec![JsonValue::String("x".into()), JsonValue::Int(64)]],
+                    "saved_level={saved_level}: 64 spans before reopen"
+                );
+                // Drop without flushing.
+            }
+            let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+            let expected = if saved_level == 2 { 128 } else { 64 };
+            assert_eq!(
+                reopened
+                    .query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")?
+                    .rows,
+                vec![vec![JsonValue::String("x".into()), JsonValue::Int(expected)]],
+                "saved_level={saved_level}: 64 spans reopened without flush"
+            );
+            drop(reopened);
+        }
+
+        // 2. Full snapshot copy of 1 span on a new server, reopened without a flush:
+        //    doubled (2) at saved level 2, exact (1) at saved level 3.
+        for saved_level in [2u32, 3u32] {
+            let src_dir = dir.join(format!("snap_src_l{saved_level}"));
+            let src_db = TrajectDb::open(DbConfig::new(&src_dir))?;
+            src_db.query(ddl)?;
+            let snap_span = Span {
+                trace_id: TraceId([0x99; 16]),
+                span_id: SpanId([0x88; 8]),
+                name: "snap_one".into(),
+                model: "gpt-4o".into(),
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_000_000_001_000_000,
+                ..Span::default()
+            };
+            src_db.ingest_spans(vec![snap_span.clone()])?;
+            assert_eq!(
+                src_db
+                    .query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")?
+                    .rows,
+                vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]]
+            );
+            let mv_json = String::from_utf8(
+                src_db
+                    .mv_catalog()
+                    .export_state_bytes_with_internal_floats(true)?,
+            )
+            .expect("UTF-8 MV state JSON");
+            drop(src_db);
+
+            let payload = ShardSnapshotPayload {
+                snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                shard_id: 0,
+                applied_index: 5,
+                fencing_term: 2,
+                fencing_leader_id: 1,
+                spans: vec![snap_span],
+                scores: Vec::new(),
+                custom_tables_json: None,
+                keyed_tables_json: None,
+                builtin_schema_extensions_json: None,
+                databases_json: None,
+                mv_catalog_json: Some(mv_json),
+                dictionaries_json: None,
+                lww_tombstones: Vec::new(),
+            };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 2,
+                data: payload.to_bytes_at_level(Some(saved_level)),
+            };
+
+            let dst_db_dir = dir.join(format!("snap_dst_db_l{saved_level}"));
+            let dst_raft_dir = dir.join(format!("snap_dst_raft_l{saved_level}"));
+            {
+                let mut cfg = DbConfig::new(&dst_db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                let dst_db = Arc::new(TrajectDb::open(cfg)?);
+                let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dst_raft_dir.clone(),
+                    Arc::clone(&dst_db),
+                ))?;
+                let resp = follower.handle_install_snapshot(&req)?;
+                assert!(resp.success, "saved_level={saved_level}: snapshot install must succeed");
+                assert_eq!(follower.apply_level(), saved_level);
+                assert_eq!(
+                    load_apply_level_state(&dst_db_dir.join("raft_apply_level.state"))?,
+                    Some(saved_level)
+                );
+                assert_eq!(
+                    dst_db
+                        .query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")?
+                        .rows,
+                    vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]],
+                    "saved_level={saved_level}: snapshot installed count before reopen"
+                );
+                // Drop without flushing.
+            }
+            let reopened = TrajectDb::open(DbConfig::new(&dst_db_dir))?;
+            let expected = if saved_level == 2 { 2 } else { 1 };
+            assert_eq!(
+                reopened
+                    .query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")?
+                    .rows,
+                vec![vec![JsonValue::String("x".into()), JsonValue::Int(expected)]],
+                "saved_level={saved_level}: full snapshot copy reopened without flush"
+            );
+            drop(reopened);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

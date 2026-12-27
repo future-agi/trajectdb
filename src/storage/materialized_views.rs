@@ -1508,6 +1508,21 @@ impl MaterializedViewDef {
             .fold(1usize, |acc, (_, vals)| acc.saturating_mul(vals.len()))
     }
 
+    pub(crate) fn seen_lookup_combinations(&self) -> Option<usize> {
+        if self.const_array_joins.is_empty() {
+            return None;
+        }
+        let count = self.const_array_join_expansion_count();
+        if count == 1
+            && !crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_MV_ONE_VALUE_ARRAY_JOIN,
+            )
+        {
+            return None;
+        }
+        Some(count)
+    }
+
     pub(crate) fn const_array_join_combinations(&self) -> Vec<Vec<(String, String)>> {
         if self.const_array_joins.is_empty() {
             return Vec::new();
@@ -4274,7 +4289,11 @@ impl SeenSpanStore {
         self.mem.insert(key, rec);
     }
 
-    fn lookup_for_mv(&self, spans: &[Span], expansion_count: usize) -> SeenLookup {
+    fn lookup_for_mv(
+        &self,
+        spans: &[Span],
+        seen_lookup_combinations: Option<usize>,
+    ) -> SeenLookup {
         let mut keys = HashSet::new();
         if !self.runs.is_empty() {
             for span in spans {
@@ -4282,18 +4301,21 @@ impl SeenSpanStore {
                     continue;
                 }
                 let base_key = encode_span_lww_key(span);
-                if expansion_count <= 1 {
-                    if !self.mem.contains_key(&base_key) {
-                        keys.insert(base_key);
+                match seen_lookup_combinations {
+                    None => {
+                        if !self.mem.contains_key(&base_key) {
+                            keys.insert(base_key);
+                        }
                     }
-                } else {
-                    for idx in 0..expansion_count {
-                        let mut k = Vec::with_capacity(base_key.len() + 5);
-                        k.extend_from_slice(&base_key);
-                        k.push(0xFE);
-                        k.extend_from_slice(&(idx as u32).to_le_bytes());
-                        if !self.mem.contains_key(&k) {
-                            keys.insert(k);
+                    Some(count) => {
+                        for idx in 0..count {
+                            let mut k = Vec::with_capacity(base_key.len() + 5);
+                            k.extend_from_slice(&base_key);
+                            k.push(0xFE);
+                            k.extend_from_slice(&(idx as u32).to_le_bytes());
+                            if !self.mem.contains_key(&k) {
+                                keys.insert(k);
+                            }
                         }
                     }
                 }
@@ -7780,7 +7802,7 @@ impl MaterializedViewCatalog {
                 return Ok(0);
             }
             mv.seen_store
-                .lookup_for_mv(spans, mv.def.const_array_join_expansion_count())
+                .lookup_for_mv(spans, mv.def.seen_lookup_combinations())
         };
         let prefetched = match lookup.read(kr) {
             Ok(entries) => entries,
@@ -13434,6 +13456,52 @@ mod tests {
                 matches!(out, MvEvalOutcome::Unsupported(_)),
                 "expected Unsupported for `{bad}`, got {out:?}"
             );
+        }
+    }
+
+    #[test]
+    fn seen_lookup_combinations_respects_array_join_and_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_MV_ONE_VALUE_ARRAY_JOIN};
+
+        let make_def = |joins: Vec<(String, Vec<String>)>| {
+            MaterializedViewDef::new(
+                "mv_aj",
+                MvSourceTable::Spans,
+                Some("mv_aj_t".into()),
+                vec![MvGroupKey::Column("k".into())],
+                None,
+                vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "*")],
+            )
+            .with_const_array_joins(joins)
+        };
+        let plain = make_def(Vec::new());
+        let one_list = make_def(vec![("k".into(), vec!["x".into()])]);
+        let two_single_lists = make_def(vec![
+            ("k1".into(), vec!["x".into()]),
+            ("k2".into(), vec!["y".into()]),
+        ]);
+        let two_values = make_def(vec![("k".into(), vec!["x".into(), "y".into()])]);
+
+        // Outside a shard: level-3 semantics apply immediately.
+        assert_eq!(plain.seen_lookup_combinations(), None);
+        assert_eq!(one_list.seen_lookup_combinations(), Some(1));
+        assert_eq!(two_single_lists.seen_lookup_combinations(), Some(1));
+        assert_eq!(two_values.seen_lookup_combinations(), Some(2));
+
+        // Levels 1 and 2 keep plain-key lookup for 1 combination; level 3 switches to Some(1).
+        for lvl in [1u32, 2u32] {
+            let _scope = ApplyLevelScope::enter(lvl);
+            assert_eq!(plain.seen_lookup_combinations(), None);
+            assert_eq!(one_list.seen_lookup_combinations(), None);
+            assert_eq!(two_single_lists.seen_lookup_combinations(), None);
+            assert_eq!(two_values.seen_lookup_combinations(), Some(2));
+        }
+        {
+            let _scope = ApplyLevelScope::enter(LEVEL_MV_ONE_VALUE_ARRAY_JOIN);
+            assert_eq!(plain.seen_lookup_combinations(), None);
+            assert_eq!(one_list.seen_lookup_combinations(), Some(1));
+            assert_eq!(two_single_lists.seen_lookup_combinations(), Some(1));
+            assert_eq!(two_values.seen_lookup_combinations(), Some(2));
         }
     }
 }
