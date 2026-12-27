@@ -17966,29 +17966,34 @@ impl ShardRaftGroup {
                     // redacted spans before envelope construction; check every other write route
                     // (REST/OTLP/MCP, migrations after temporal/volatile materialization, EXPLAIN
                     // ANALYZE, EXECUTE, and non-materialized SQL) against the exact logged body.
-                    if let Some(new_body) = final_body_override {
-                        let check_req = HttpRequest {
-                            method: auth_req.method.clone(),
-                            path: auth_req.path.clone(),
-                            query: auth_req.query.clone(),
-                            headers: auth_req.headers.clone(),
-                            body: new_body,
-                        };
-                        pre_check_http_write_branch_cdc_prefix(
-                            &self.db,
-                            &check_req,
-                            verified.resolved_role.as_deref(),
-                            verified.is_superuser,
-                            effective_level,
-                        )?;
-                    } else {
-                        pre_check_http_write_branch_cdc_prefix(
-                            &self.db,
-                            &auth_req,
-                            verified.resolved_role.as_deref(),
-                            verified.is_superuser,
-                            effective_level,
-                        )?;
+                    if !matches!(
+                        deferred_http_write_precheck_err,
+                        Some(DbError::PermissionDenied(_))
+                    ) {
+                        if let Some(new_body) = final_body_override {
+                            let check_req = HttpRequest {
+                                method: auth_req.method.clone(),
+                                path: auth_req.path.clone(),
+                                query: auth_req.query.clone(),
+                                headers: auth_req.headers.clone(),
+                                body: new_body,
+                            };
+                            pre_check_http_write_branch_cdc_prefix(
+                                &self.db,
+                                &check_req,
+                                verified.resolved_role.as_deref(),
+                                verified.is_superuser,
+                                effective_level,
+                            )?;
+                        } else {
+                            pre_check_http_write_branch_cdc_prefix(
+                                &self.db,
+                                &auth_req,
+                                verified.resolved_role.as_deref(),
+                                verified.is_superuser,
+                                effective_level,
+                            )?;
+                        }
                     }
                 }
                 if materialized_builtin_insert_body.is_none()
@@ -49659,6 +49664,216 @@ mod tests {
             commit_and_apply(log_idx());
 
             drop(leader);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn leader_and_standalone_return_403_for_foreign_tenant_with_branch_cdc_prefix() {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+        use crate::server::routes::handle_request;
+
+        let admin_token = "branch-cdc-tenant-admin";
+        let tenant_a_token = "k_tenant_a_branch_cdc";
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+
+        let setup_db = |db: &TrajectDb| {
+            db.set_api_key(vec![admin_token.to_string()]).unwrap();
+            for sql in [
+                format!("CREATE ROLE tenant_a_writer WRITE API_KEY '{tenant_a_token}'"),
+                "GRANT WRITE ON spans TO tenant_a_writer".to_string(),
+                "CREATE POLICY pol_tenant_a_cdc ON spans FOR tenant_a_writer USING (tenant_id = 'tenant_a')"
+                    .to_string(),
+            ] {
+                db.query(&sql).unwrap();
+            }
+            db.create_branch("exp", None, "tenant_a", "").unwrap();
+            db.create_branch("exp", None, "tenant_b", "").unwrap();
+        };
+
+        let make_direct = |path: &str, query: &str, body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert(
+                "authorization".to_string(),
+                format!("Bearer {tenant_a_token}"),
+            );
+            HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            }
+        };
+        let make_propose_http = |path: &str, query: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert(
+                "authorization".to_string(),
+                format!("Bearer {tenant_a_token}"),
+            );
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(tenant_a_token.to_string()),
+                principal: None,
+            };
+            let mut obj = BTreeMap::new();
+            obj.insert("cmd".to_string(), cmd.to_json());
+            obj.insert("timeout_ms".to_string(), JsonValue::Int(500));
+            HttpRequest {
+                method: "POST".into(),
+                path: "/raft/group/0/propose".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: JsonValue::Object(obj).to_canonical_string().into_bytes(),
+            }
+        };
+
+        for level in [2u32, 3u32] {
+            let dir = temp_dir(&format!("foreign_tenant_branch_cdc_l{level}"));
+            fs::create_dir_all(&dir).unwrap();
+
+            let plain = Arc::new(TrajectDb::open(DbConfig::new(dir.join("plain"))).unwrap());
+            setup_db(&plain);
+            let blob = plain
+                .put_blob_fastcdc(b"payload for foreign tenant branch cdc check")
+                .unwrap();
+            let cdc_str = format!("__tdb_cdc__:{}", blob.blob_hash.to_hex());
+
+            let leader_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("leader_db"))).unwrap());
+            setup_db(&leader_db);
+            let _ = leader_db
+                .put_blob_fastcdc(b"payload for foreign tenant branch cdc check")
+                .unwrap();
+
+            let raft_dir = dir.join("raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+
+            let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                leader_db.clone(),
+            ))
+            .unwrap();
+            let _ = leader.trigger_election().unwrap();
+            assert_eq!(leader.effective_apply_level_snapshot(), level);
+
+            let mgr = MultiRaftManager::new(1, dir.join("mgr"), "127.0.0.1:0");
+            mgr.add_shard_group(leader.clone()).unwrap();
+            let log_len_before = leader.status().unwrap().log_len;
+
+            let foreign_span = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"x","start_ns":1760000000000000000,"attributes":{{"tenant_id":"tenant_b","x":"{cdc_str}"}}}}"#
+            );
+            let foreign_batch = format!("[{foreign_span}]");
+            let foreign_otlp = format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"x","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"tenant_id","value":{{"stringValue":"tenant_b"}}}},{{"key":"x","value":{{"stringValue":"{cdc_str}"}}}}]}}]}}]}}]}}"#
+            );
+
+            for (label, path, query, body) in [
+                (
+                    "direct_branch_spans",
+                    "/api/v1/branches/exp/spans",
+                    "",
+                    foreign_span.as_str(),
+                ),
+                (
+                    "native_spans_branch",
+                    "/api/v1/spans",
+                    "branch=exp",
+                    foreign_span.as_str(),
+                ),
+                (
+                    "native_batch_branch",
+                    "/api/v1/spans/batch",
+                    "branch=exp",
+                    foreign_batch.as_str(),
+                ),
+                (
+                    "otlp_traces_branch",
+                    "/v1/traces",
+                    "branch=exp",
+                    foreign_otlp.as_str(),
+                ),
+            ] {
+                let direct_resp = handle_request(&plain, &make_direct(path, query, body));
+                assert_eq!(
+                    direct_resp.status,
+                    403,
+                    "L{level}/{label}: standalone server must return 403 for foreign tenant + reserved prefix, got {}: {}",
+                    direct_resp.status,
+                    String::from_utf8_lossy(&direct_resp.body)
+                );
+
+                let leader_resp = MultiRaftTransport::dispatch_http_request(
+                    &mgr,
+                    &make_propose_http(path, query, body),
+                );
+                assert_eq!(
+                    leader_resp.status,
+                    403,
+                    "L{level}/{label}: Multi-Raft leader must return 403 for foreign tenant + reserved prefix, got {}: {}",
+                    leader_resp.status,
+                    String::from_utf8_lossy(&leader_resp.body)
+                );
+                assert_eq!(
+                    leader.status().unwrap().log_len,
+                    log_len_before,
+                    "L{level}/{label}: refused foreign-tenant write must not grow the Raft log"
+                );
+            }
+
+            // Parked NotFound (own tenant, missing branch) must NOT skip the reserved-prefix check:
+            // both standalone and Multi-Raft leader still answer 400 and the Raft log does not grow.
+            let own_span = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"x","start_ns":1760000000000000000,"attributes":{{"tenant_id":"tenant_a","x":"{cdc_str}"}}}}"#
+            );
+            let direct_missing = handle_request(
+                &plain,
+                &make_direct("/api/v1/branches/no_such_branch/spans", "", &own_span),
+            );
+            assert_eq!(
+                direct_missing.status,
+                400,
+                "L{level}: standalone missing branch + reserved prefix must still return 400, got {}: {}",
+                direct_missing.status,
+                String::from_utf8_lossy(&direct_missing.body)
+            );
+            let leader_missing = MultiRaftTransport::dispatch_http_request(
+                &mgr,
+                &make_propose_http("/api/v1/branches/no_such_branch/spans", "", &own_span),
+            );
+            assert_eq!(
+                leader_missing.status,
+                400,
+                "L{level}: leader missing branch + reserved prefix must still return 400, got {}: {}",
+                leader_missing.status,
+                String::from_utf8_lossy(&leader_missing.body)
+            );
+            assert_eq!(
+                leader.status().unwrap().log_len,
+                log_len_before,
+                "L{level}: refused missing-branch write must not grow the Raft log"
+            );
+
+            drop(mgr);
+            drop(leader);
+            drop(leader_db);
+            drop(plain);
             let _ = fs::remove_dir_all(&dir);
         }
     }

@@ -4472,6 +4472,10 @@ pub struct TrajectDb {
     /// Serializes full `apply_retention` runs (from initial flush through deferred bucket deletes)
     /// so concurrent retention calls never upload and delete the same cold object key.
     retention_run_lock: Arc<Mutex<()>>,
+    /// Packed `(trace_id, span_id)` IDs from a shared-manifest retention purge whose write outcome
+    /// was unconfirmed (`ListChanged` or `Err`). Held in memory across clones and cleared once a
+    /// subsequent retention run finishes its secondary-index check/rebuild without error.
+    retention_unconfirmed_ids: Arc<Mutex<HashSet<[u8; 24]>>>,
     /// Fingerprint of `(has_pending_cold, has_pending_remote_ssts, pitr_base/backups metadata)`
     /// for the most recent failed legacy-upload migration attempt, avoiding repeated full scans
     /// on every `VACUUM` while a persistently unreadable backup remains unchanged.
@@ -10196,6 +10200,7 @@ impl TrajectDb {
             s3_publish_lock,
             repack_lock: Arc::new(Mutex::new(())),
             retention_run_lock: Arc::new(Mutex::new(())),
+            retention_unconfirmed_ids: Arc::new(Mutex::new(HashSet::new())),
             legacy_migration_failed_fp: Arc::new(AtomicU64::new(0)),
             span_chunk_health_cache: Arc::new(Mutex::new(None)),
             span_chunk_health_flight: Arc::new(Mutex::new(())),
@@ -23302,12 +23307,29 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let now = now_ns.unwrap_or_else(now_unix_nanos);
 
-        let mut abandoned_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
+        let has_unconfirmed_ids = !self
+            .retention_unconfirmed_ids
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .is_empty();
+        if has_unconfirmed_ids {
+            refresh_primary_manifest_if_newer_with_mode(
+                &self.inner,
+                &self.manifest_refresh_lock,
+                &self.tde_transition_lock,
+                &self.s3_publish_lock,
+                &self.reader_manifest_epoch,
+                &self.reader_manifest_created_ns,
+                &self.reader_refresh_errors_total,
+                true,
+            )
+            .map_err(map_retention_remote_purge_error)?;
+        }
+
         for attempt in 0..MAX_RETENTION_MANIFEST_ATTEMPTS {
-            match self.apply_retention_once(cold_store, tape_dir, now, &abandoned_ivf_ids)? {
+            match self.apply_retention_once(cold_store, tape_dir, now)? {
                 RetentionAttemptOutcome::Done(report) => return Ok(report),
-                RetentionAttemptOutcome::ListChanged(attempt_ids) => {
-                    abandoned_ivf_ids.extend(attempt_ids);
+                RetentionAttemptOutcome::ListChanged => {
                     if attempt + 1 >= MAX_RETENTION_MANIFEST_ATTEMPTS {
                         return Err(DbError::Storage(format!(
                             "apply_retention exceeded {MAX_RETENTION_MANIFEST_ATTEMPTS} attempts due to concurrent object-store manifest updates"
@@ -23337,7 +23359,6 @@ impl TrajectDb {
         cold_store: Option<&dyn ObjectStore>,
         tape_dir: Option<&Path>,
         now: u64,
-        prior_abandoned_ivf_ids: &HashSet<[u8; 24]>,
     ) -> Result<RetentionAttemptOutcome> {
         self.flush()?;
 
@@ -23535,7 +23556,7 @@ impl TrajectDb {
         delete_deferred_reclaimed_remotes(phase0_deferred_remotes);
         delete_orphan_uploaded_keys(phase0_orphan_uploads);
         if phase0_res? {
-            return Ok(RetentionAttemptOutcome::ListChanged(HashSet::new()));
+            return Ok(RetentionAttemptOutcome::ListChanged);
         }
 
         // Phase 1: Snapshot candidate segments under brief READ lock (plain cold uploads and tape
@@ -23788,16 +23809,42 @@ impl TrajectDb {
                     &db.config.object_store_prefix,
                 )
                 .with_key_ring(db.config.resolved_key_ring());
-                if let Some(latest_manifest) =
-                    pre_cat.load_latest().map_err(map_retention_remote_purge_error)?
-                {
+                let pre_scan_listed: Result<Option<HashSet<String>>> = (|| {
+                    let Some(latest_manifest) =
+                        pre_cat.load_latest().map_err(map_retention_remote_purge_error)?
+                    else {
+                        return Ok(None);
+                    };
                     let listed_keys: HashSet<String> = latest_manifest
                         .all_segments(pre_store.as_ref())
                         .map_err(map_retention_remote_purge_error)?
                         .into_iter()
                         .map(|e| e.object_key)
                         .collect();
-                    if !target_manifest_keys.iter().all(|k| listed_keys.contains(k)) {
+                    Ok(Some(listed_keys))
+                })();
+                match pre_scan_listed {
+                    Ok(Some(listed_keys)) => {
+                        if !target_manifest_keys.iter().all(|k| listed_keys.contains(k)) {
+                            drop(db);
+                            drop(_publish_guard);
+                            let mut all_attempt_cold_keys = stale_cold_keys;
+                            all_attempt_cold_keys.extend(
+                                live_cold_uploaded
+                                    .into_iter()
+                                    .map(|(_, key, use_attached)| (key, use_attached)),
+                            );
+                            cleanup_stale_retention_artifacts(
+                                tape_path_written,
+                                all_attempt_cold_keys,
+                                attached_cold.as_ref(),
+                                cold_store,
+                            );
+                            return Ok(RetentionAttemptOutcome::ListChanged);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
                         drop(db);
                         drop(_publish_guard);
                         let mut all_attempt_cold_keys = stale_cold_keys;
@@ -23812,7 +23859,7 @@ impl TrajectDb {
                             attached_cold.as_ref(),
                             cold_store,
                         );
-                        return Ok(RetentionAttemptOutcome::ListChanged(HashSet::new()));
+                        return Err(err);
                     }
                 }
             }
@@ -24207,9 +24254,9 @@ impl TrajectDb {
                     manifest_purge_pairs = outcome.pairs;
                 }
                 Ok(crate::storage::columnar_seg::RetentionPurgeOutcome::ListChanged) => {
-                    // Only roll back IVF exclusions when the manifest CAS was never attempted;
-                    // once a CAS attempt was sent its write may already have taken the segment
-                    // off the shared manifest (for example, an ambiguous "not written" reply).
+                    // Only roll back IVF exclusions when no manifest write was sent; once a
+                    // manifest write was sent its outcome may be ambiguous (for example, a
+                    // false-negative "not written" reply).
                     if !remote_manifest_committed
                         && !remote_manifest_attempted
                         && let Some(snap) = prev_ivf_journal_snap
@@ -24222,6 +24269,12 @@ impl TrajectDb {
                     }
                     drop(db);
                     drop(_publish_guard);
+                    if remote_manifest_attempted {
+                        self.retention_unconfirmed_ids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(expired_ivf_ids);
+                    }
                     let mut all_attempt_cold_keys = stale_cold_keys;
                     all_attempt_cold_keys.extend(
                         live_cold_uploaded
@@ -24235,7 +24288,7 @@ impl TrajectDb {
                         cold_store,
                     );
                     delete_orphan_uploaded_keys(orphan_uploaded_keys);
-                    return Ok(RetentionAttemptOutcome::ListChanged(expired_ivf_ids));
+                    return Ok(RetentionAttemptOutcome::ListChanged);
                 }
                 Err(storage_err) => {
                     // Do not restore IVF exclusions when the bucket outcome is unknown
@@ -24257,6 +24310,12 @@ impl TrajectDb {
                     }
                     drop(db);
                     drop(_publish_guard);
+                    if remote_manifest_attempted {
+                        self.retention_unconfirmed_ids
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(expired_ivf_ids);
+                    }
                     let mut all_attempt_cold_keys = stale_cold_keys;
                     all_attempt_cold_keys.extend(
                         live_cold_uploaded
@@ -24679,23 +24738,20 @@ impl TrajectDb {
         } else {
             HashSet::new()
         };
-        let mut candidate_dead_ids: HashSet<[u8; 24]> = prior_abandoned_ivf_ids.clone();
-        if let Ok(journal) = load_ivf_exclusions(&db.config.data_dir, ret_kr.as_ref())
-            && !journal.excluded_ids.is_empty()
-        {
-            let tivf_path = db.config.data_dir.join("indexes").join("vectors.tivf");
-            let cur_fp = tivf_path
-                .exists()
-                .then(|| IvfVectorIndex::file_fingerprint(&tivf_path).ok())
-                .flatten();
-            if journal.applied_fp != cur_fp {
-                candidate_dead_ids.extend(journal.excluded_ids);
-            }
-        }
-        candidate_dead_ids.retain(|id| !rebuild_ivf_ids.contains(id));
-        let dead_abandoned_ids = filter_non_living_span_ids(&db, candidate_dead_ids);
-        let has_dead_abandoned_ivf = !dead_abandoned_ids.is_empty();
-        rebuild_ivf_ids.extend(dead_abandoned_ids);
+        let mut candidate_dead_ids: HashSet<[u8; 24]> = self
+            .retention_unconfirmed_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let has_dead_abandoned_ivf = if candidate_dead_ids.is_empty() {
+            false
+        } else {
+            candidate_dead_ids.retain(|id| !rebuild_ivf_ids.contains(id));
+            let dead_abandoned_ids = filter_non_living_span_ids(&db, candidate_dead_ids);
+            let has_dead = !dead_abandoned_ids.is_empty();
+            rebuild_ivf_ids.extend(dead_abandoned_ids);
+            has_dead
+        };
 
         let retention_rebuild_res = if !rebuild_ivf_ids.is_empty() {
             rebuild_secondary_indexes_inner_with_ivf_exclusions(
@@ -24706,6 +24762,12 @@ impl TrajectDb {
         } else {
             Ok(())
         };
+        if retention_rebuild_res.is_ok() {
+            self.retention_unconfirmed_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
 
         if moved_warm > 0
             || moved_cold > 0
@@ -24716,7 +24778,7 @@ impl TrajectDb {
         {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
-        if expired > 0 {
+        if expired > 0 || has_dead_abandoned_ivf {
             // Retention expires raw rows, not the longer-lived aggregates.
             self.mv_catalog.invalidate_span_coverage();
         }
@@ -63769,11 +63831,11 @@ fn is_manifest_backed_segment(
 
 enum RetentionAttemptOutcome {
     Done(JsonValue),
-    ListChanged(HashSet<[u8; 24]>),
+    ListChanged,
 }
 
 /// Delete unlisted remote objects (already enumerating both `.tseg` and `.tidx` keys) outside
-/// database and publish locks; best-effort because manifest GC reclaims any refused deletes.
+/// database and publish locks; a refused delete leaves the object in the bucket; it is only logged.
 fn delete_orphan_uploaded_keys(orphans: Vec<(String, Arc<dyn ObjectStore>)>) {
     for (rkey, store) in orphans {
         if let Err(err) = store.delete(&rkey) {

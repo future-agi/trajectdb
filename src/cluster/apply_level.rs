@@ -920,10 +920,10 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// for cold tier, retention tape, and `ARCHIVE TO TAPE ... OFFLOAD` transitions, (4) local
 /// hot-segment compaction in `OPTIMIZE TABLE spans` and `VACUUM` (`HotMergeOutput::prepare_commit`
 /// and `HotMergeOutput::commit`), (5) segments listed on a shared object-store manifest (matched
-/// by path at every apply level, with refused deletes of their retired bucket objects only logged;
-/// for non-manifest expired files, levels 1 and 2 keep removing the first mounted file with that
-/// number as in `v1.13.2`, while Phase 0 retires unpinned empty shared-manifest files by path at
-/// every level), (6) `DELETE FROM spans`, `DELETE USER`, `PURGE TRACE`, and post-shard-move
+/// by path at every apply level for mixed files and for unpinned empty files retired in Phase 0,
+/// with refused deletes of their retired bucket objects only logged; for a file whose rows all
+/// expire, levels 1 and 2 take the first mounted file with that number, listed or not, as in
+/// `v1.13.2`), (6) `DELETE FROM spans`, `DELETE USER`, `PURGE TRACE`, and post-shard-move
 /// cleanup, and (7) last-write-wins supersession when writing newer versions of a span.
 pub const LEVEL_EXPIRY_BY_FILE: u32 = 3;
 

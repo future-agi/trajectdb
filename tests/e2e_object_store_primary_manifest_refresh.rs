@@ -2179,6 +2179,7 @@ type KeyHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct RetentionHookStore {
     inner: Arc<InMemoryObjectStore>,
+    on_put: Mutex<Option<KeyHook>>,
     on_before_manifest_cas: Mutex<Option<KeyHook>>,
     on_after_manifest_cas_ok: Mutex<Option<KeyHook>>,
     on_get_range: Mutex<Option<KeyHook>>,
@@ -2196,6 +2197,7 @@ impl RetentionHookStore {
     fn new(inner: Arc<InMemoryObjectStore>) -> Self {
         Self {
             inner,
+            on_put: Mutex::new(None),
             on_before_manifest_cas: Mutex::new(None),
             on_after_manifest_cas_ok: Mutex::new(None),
             on_get_range: Mutex::new(None),
@@ -2221,7 +2223,12 @@ impl ObjectStore for RetentionHookStore {
         if self.fail_put_io.load(Ordering::Acquire) {
             return Err(DbError::Io(std::io::Error::other("simulated put io error")));
         }
-        self.inner.put(key, bytes)
+        self.inner.put(key, bytes)?;
+        let hook = self.on_put.lock().unwrap().clone();
+        if let Some(h) = hook {
+            h(key);
+        }
+        Ok(())
     }
 
     fn put_if_none_match(&self, key: &str, bytes: &[u8]) -> trajectdb::Result<bool> {
@@ -4405,7 +4412,10 @@ fn apply_retention_list_changed_preserves_listed_replacement_and_tidx() {
         )
         .unwrap();
     match outcome {
-        ReplaceSegmentsCasOutcome::ListChanged { listed_add_keys } => {
+        ReplaceSegmentsCasOutcome::ListChanged {
+            listed_add_keys,
+            ..
+        } => {
             assert!(
                 listed_add_keys.contains(&add_1_key),
                 "ListChanged must report already-listed replacement key {add_1_key}: {listed_add_keys:?}"
@@ -4439,7 +4449,11 @@ fn apply_retention_ambiguous_manifest_ivf_excludes_expired_spans_after_retry_and
         v
     };
 
-    for (label, cas_mode) in [("lost_answer_err", 1u64), ("not_written_false", 2u64)] {
+    for (label, cas_mode, build_ivf) in [
+        ("lost_answer_err", 1u64, true),
+        ("not_written_false", 2u64, true),
+        ("lost_answer_err_no_ivf", 1u64, false),
+    ] {
         let mem = Arc::new(InMemoryObjectStore::new());
         let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
         let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
@@ -4495,23 +4509,38 @@ fn apply_retention_ambiguous_manifest_ivf_excludes_expired_spans_after_retry_and
         writer.ingest_spans(kept_spans).expect("ingest kept");
         writer.flush().expect("flush kept");
 
-        let ivf_cfg = IvfBuildConfig {
-            dim,
-            nlist: 2,
-            ..IvfBuildConfig::default()
-        };
-        writer
-            .build_ivf_vector_index(&ivf_items, &ivf_cfg)
-            .expect("build .tivf");
-        assert!(
+        if build_ivf {
+            let ivf_cfg = IvfBuildConfig {
+                dim,
+                nlist: 2,
+                ..IvfBuildConfig::default()
+            };
             writer
-                .search_vector_ivf(&unit_vec(0), 10, 0, None)
-                .unwrap()
-                .0
-                .iter()
-                .any(|h| h.span_id == expired_ids[0]),
-            "{label}: expired span 0 must be indexed in .tivf before retention"
-        );
+                .build_ivf_vector_index(&ivf_items, &ivf_cfg)
+                .expect("build .tivf");
+            assert!(
+                writer
+                    .search_vector_ivf(&unit_vec(0), 10, 0, None)
+                    .unwrap()
+                    .0
+                    .iter()
+                    .any(|h| h.span_id == expired_ids[0]),
+                "{label}: expired span 0 must be indexed in .tivf before retention"
+            );
+        } else {
+            assert!(
+                !writer_dir.path().join("indexes").join("vectors.tivf").exists(),
+                "{label}: no .tivf file should exist in no-ivf case"
+            );
+            assert!(
+                writer
+                    .search_vector_raw(&unit_vec(0), 10)
+                    .unwrap()
+                    .iter()
+                    .any(|h| h.span_id == expired_ids[0]),
+                "{label}: expired span 0 must be indexed in search_vector_raw before retention"
+            );
+        }
 
         writer
             .set_retention_policy(retention_keep_policy_1d(now))
@@ -4525,6 +4554,16 @@ fn apply_retention_ambiguous_manifest_ivf_excludes_expired_spans_after_retry_and
                 .apply_retention(None, None, Some(now))
                 .expect_err("lost answer must return error on first run");
             assert!(matches!(err, DbError::Storage(_)), "{label}: got {err:?}");
+            if !build_ivf {
+                assert!(
+                    !writer_dir
+                        .path()
+                        .join("indexes")
+                        .join("ivf_exclusions.bin")
+                        .exists(),
+                    "{label}: no ivf_exclusions.bin should be created without .tivf"
+                );
+            }
             writer
                 .apply_retention(None, None, Some(now))
                 .expect("second run must succeed");
@@ -4536,11 +4575,13 @@ fn apply_retention_ambiguous_manifest_ivf_excludes_expired_spans_after_retry_and
 
         let assert_no_expired_hits = |db: &TrajectDb, phase: &str| {
             for (i, &sid) in expired_ids.iter().enumerate() {
-                let (ivf_hits, _) = db.search_vector_ivf(&unit_vec(i), 10, 0, None).unwrap();
-                assert!(
-                    !ivf_hits.iter().any(|h| h.span_id == sid),
-                    "{label}/{phase}: IVF search must not return expired span {i}"
-                );
+                if build_ivf {
+                    let (ivf_hits, _) = db.search_vector_ivf(&unit_vec(i), 10, 0, None).unwrap();
+                    assert!(
+                        !ivf_hits.iter().any(|h| h.span_id == sid),
+                        "{label}/{phase}: IVF search must not return expired span {i}"
+                    );
+                }
                 let raw_hits = db.search_vector_raw(&unit_vec(i), 10).unwrap();
                 assert!(
                     !raw_hits.iter().any(|h| h.span_id == sid),
@@ -4567,12 +4608,365 @@ fn apply_retention_ambiguous_manifest_ivf_excludes_expired_spans_after_retry_and
         };
 
         assert_no_expired_hits(&writer, "before_reopen");
+        if !build_ivf {
+            writer
+                .flush()
+                .expect("flush rebuilt secondary indexes before clean reopen");
+        }
         drop(writer);
 
         let reopened = open_primary_writer(writer_dir.path(), &store, &prefix, true);
         assert_no_expired_hits(&reopened, "after_reopen");
         drop(reopened);
     }
+}
+
+#[test]
+fn apply_retention_noop_preserves_updated_vector_ivf_after_versioned_delete() {
+    use trajectdb::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let now = now_unix_nanos();
+    let fresh_ns = now.saturating_sub(60 * 1_000_000_000);
+    let dim = 8usize;
+    let unit_vec = |idx: usize| -> Vec<f32> {
+        let mut v = vec![0.0f32; dim];
+        v[idx % dim] = 1.0;
+        v
+    };
+
+    let make_lww_span =
+        |n: u64, ver: i64, deleted: bool, emb: Option<Vec<f32>>| -> Span {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("_version".into(), JsonValue::Int(ver));
+            if deleted {
+                attrs.insert("is_deleted".into(), JsonValue::Int(1));
+            }
+            Span {
+                trace_id: TraceId((n as u128).to_be_bytes()),
+                span_id: SpanId(n.to_be_bytes()),
+                name: format!("s{n}-v{ver}"),
+                user_id: "u1".into(),
+                start_ns: fresh_ns + n * 1_000,
+                end_ns: fresh_ns + n * 1_000 + 500,
+                embedding: emb,
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+
+    for (label, use_object_store_primary) in
+        [("object_store_primary", true), ("local_files", false)]
+    {
+        let dir = TempDir::new(&format!("ret-noop-ivf-{label}"));
+        let db = if use_object_store_primary {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            open_primary_writer(dir.path(), &store, &format!("ret-noop-ivf/{label}"), true)
+        } else {
+            TrajectDb::open(DbConfig::new(dir.path())).expect("open local db")
+        };
+
+        let v1_old = unit_vec(0);
+        let v2 = unit_vec(1);
+        let v3 = unit_vec(2);
+        let v1_new = unit_vec(4);
+
+        let s1 = make_lww_span(1, 1, false, Some(v1_old.clone()));
+        let s2 = make_lww_span(2, 1, false, Some(v2.clone()));
+        let s3 = make_lww_span(3, 1, false, Some(v3.clone()));
+        let s1_id = s1.span_id;
+        let s2_id = s2.span_id;
+        let s3_id = s3.span_id;
+
+        let ivf_items = vec![
+            IvfVectorItem {
+                trace_id: s1.trace_id,
+                span_id: s1.span_id,
+                tenant_id: String::new(),
+                vector: v1_old,
+            },
+            IvfVectorItem {
+                trace_id: s2.trace_id,
+                span_id: s2.span_id,
+                tenant_id: String::new(),
+                vector: v2.clone(),
+            },
+            IvfVectorItem {
+                trace_id: s3.trace_id,
+                span_id: s3.span_id,
+                tenant_id: String::new(),
+                vector: v3.clone(),
+            },
+        ];
+
+        db.ingest_spans_lww(vec![s1, s2, s3]).expect("ingest v1");
+        db.flush().expect("flush v1");
+
+        let ivf_cfg = IvfBuildConfig {
+            dim,
+            nlist: 2,
+            ..IvfBuildConfig::default()
+        };
+        db.build_ivf_vector_index(&ivf_items, &ivf_cfg)
+            .expect("build .tivf");
+
+        // Update S1 with _version 2 and a new vector; delete S2 with _version 2 and is_deleted 1.
+        db.ingest_spans_lww(vec![make_lww_span(1, 2, false, Some(v1_new.clone()))])
+            .expect("update S1 v2");
+        db.ingest_spans_lww(vec![make_lww_span(2, 2, true, None)])
+            .expect("delete S2 v2");
+        db.flush().expect("flush v2 updates");
+
+        let (before_hits, _) = db
+            .search_vector_ivf(&v1_new, 5, 0, None)
+            .expect("search_vector_ivf before retention");
+        assert_eq!(
+            before_hits.first().map(|h| h.span_id),
+            Some(s1_id),
+            "{label}: S1 must rank first for its updated vector before retention, got {before_hits:?}"
+        );
+
+        // APPLY RETENTION that expires nothing must not rebuild secondary indexes from
+        // ivf_exclusions.bin or drop S1's updated vector.
+        db.set_retention_policy(retention_expire_only_policy_1d(now))
+            .expect("set policy");
+        let rep = db
+            .apply_retention(None, None, Some(now))
+            .expect("no-op apply_retention");
+        assert_eq!(
+            rep.get("expired").and_then(|v| v.as_i64()),
+            Some(0),
+            "{label}: retention must expire nothing: {rep:?}"
+        );
+
+        let (after_hits, _) = db
+            .search_vector_ivf(&v1_new, 5, 0, None)
+            .expect("search_vector_ivf after retention");
+        assert_eq!(
+            after_hits.first().map(|h| h.span_id),
+            Some(s1_id),
+            "{label}: search_vector_ivf with S1's new vector must still return S1 first after no-op retention, got {after_hits:?}"
+        );
+        let (s2_hits, _) = db.search_vector_ivf(&v2, 5, 0, None).unwrap();
+        assert!(
+            !s2_hits.iter().any(|h| h.span_id == s2_id),
+            "{label}: deleted S2 must remain excluded from search_vector_ivf"
+        );
+        let (s3_hits, _) = db.search_vector_ivf(&v3, 5, 0, None).unwrap();
+        assert!(
+            s3_hits.iter().any(|h| h.span_id == s3_id),
+            "{label}: surviving S3 must still be returned by search_vector_ivf"
+        );
+    }
+}
+
+#[test]
+fn apply_retention_list_changed_before_write_rolls_back_ivf_exclusions_for_newly_protected_trace() {
+    use trajectdb::storage::compactor::StatelessCompactor;
+    use trajectdb::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let now = now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let dim = 8usize;
+    let unit_vec = |idx: usize| -> Vec<f32> {
+        let mut v = vec![0.0f32; dim];
+        v[idx % dim] = 1.0;
+        v
+    };
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "ret-list-changed-before-write";
+    let writer_dir = TempDir::new("ret-list-changed-before-write-w");
+    let comp_dir = TempDir::new("ret-list-changed-before-write-c");
+
+    let writer = Arc::new(open_primary_writer(writer_dir.path(), &store, prefix, true));
+
+    let v1 = unit_vec(0);
+    let v2 = unit_vec(1);
+    let v3 = unit_vec(2);
+
+    let mut s1 = make_user_spans(101, 1, old_ns, "keep").pop().unwrap();
+    s1.embedding = Some(v1.clone());
+    let mut s2 = make_user_spans(102, 1, old_ns + 1_000, "old").pop().unwrap();
+    s2.embedding = Some(v2.clone());
+    let s2_trace_id = s2.trace_id;
+    let s2_span_id = s2.span_id;
+
+    let mut s3 = make_user_spans(103, 1, old_ns + 2_000, "old").pop().unwrap();
+    s3.embedding = Some(v3.clone());
+    let s3_span_id = s3.span_id;
+
+    let ivf_items = vec![
+        IvfVectorItem {
+            trace_id: s1.trace_id,
+            span_id: s1.span_id,
+            tenant_id: String::new(),
+            vector: v1,
+        },
+        IvfVectorItem {
+            trace_id: s2.trace_id,
+            span_id: s2.span_id,
+            tenant_id: String::new(),
+            vector: v2.clone(),
+        },
+        IvfVectorItem {
+            trace_id: s3.trace_id,
+            span_id: s3.span_id,
+            tenant_id: String::new(),
+            vector: v3.clone(),
+        },
+    ];
+
+    // Segment A is mixed (s1 kept, s2 initially expiring); Segment B is full-expire (s3).
+    writer.ingest_spans(vec![s1, s2]).expect("ingest seg A");
+    writer.flush().expect("flush seg A");
+    writer.ingest_spans(vec![s3]).expect("ingest seg B");
+    writer.flush().expect("flush seg B");
+
+    let ivf_cfg = IvfBuildConfig {
+        dim,
+        nlist: 2,
+        ..IvfBuildConfig::default()
+    };
+    writer
+        .build_ivf_vector_index(&ivf_items, &ivf_cfg)
+        .expect("build .tivf");
+    assert!(
+        writer
+            .search_vector_ivf(&v2, 10, 0, None)
+            .unwrap()
+            .0
+            .iter()
+            .any(|h| h.span_id == s2_span_id),
+        "s2 must be indexed in .tivf before retention"
+    );
+
+    let compactor = Arc::new(
+        StatelessCompactor::new(
+            "comp-before-cas-write",
+            Arc::clone(&mem) as Arc<dyn ObjectStore>,
+            prefix,
+            comp_dir.path(),
+            None,
+        )
+        .expect("create compactor"),
+    );
+
+    let compacted_on_put = Arc::new(AtomicBool::new(false));
+    let comp_key_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cas_calls = Arc::new(AtomicUsize::new(0));
+    let cas_calls_at_refresh = Arc::new(AtomicUsize::new(usize::MAX));
+    let kept_s2_before_attempt2 = Arc::new(AtomicBool::new(false));
+
+    {
+        let calls = Arc::clone(&cas_calls);
+        *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::AcqRel);
+        }));
+    }
+
+    // Run the compactor when attempt 1 uploads the mixed replacement .tseg, strictly BEFORE
+    // replace_segments_cas_with_catalog_v3 loads the manifest or sends any CAS write.
+    {
+        let comp = Arc::clone(&compactor);
+        let flag = Arc::clone(&compacted_on_put);
+        let key_slot = Arc::clone(&comp_key_slot);
+        *hook_store.on_put.lock().unwrap() = Some(Arc::new(move |key| {
+            if key.ends_with(".tseg") && !flag.swap(true, Ordering::AcqRel) {
+                let rep = comp
+                    .compact_once(2, 100_000)
+                    .expect("compact seg A + B on replacement put");
+                assert!(rep.committed);
+                *key_slot.lock().unwrap() = rep.output_key;
+            }
+        }));
+    }
+
+    // Before attempt 2 runs (during the refresh that mounts the compacted segment), ingest a new
+    // span on s2's trace with user_id = 'keep' so attempt 2 must preserve s2 and its .tivf entry.
+    {
+        let weak_writer = Arc::downgrade(&writer);
+        let key_slot = Arc::clone(&comp_key_slot);
+        let flag = Arc::clone(&kept_s2_before_attempt2);
+        let calls = Arc::clone(&cas_calls);
+        let snap_calls = Arc::clone(&cas_calls_at_refresh);
+        *hook_store.on_get_range.lock().unwrap() = Some(Arc::new(move |key| {
+            let matches_compacted = key_slot
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|tk| tk == key);
+            if matches_compacted
+                && !flag.swap(true, Ordering::AcqRel)
+                && let Some(db) = weak_writer.upgrade()
+            {
+                snap_calls.store(calls.load(Ordering::Acquire), Ordering::Release);
+                let mut protector = Span {
+                    trace_id: s2_trace_id,
+                    span_id: SpanId(9999u64.to_be_bytes()),
+                    name: "keep-s2-trace".into(),
+                    user_id: "keep".into(),
+                    start_ns: old_ns + 5_000,
+                    end_ns: old_ns + 5_500,
+                    ..Span::default()
+                };
+                protector.output_text = "protects s2".into();
+                db.ingest_spans(vec![protector])
+                    .expect("ingest protecting span for s2 trace before attempt 2");
+            }
+        }));
+    }
+
+    writer
+        .set_retention_policy(retention_keep_policy_1d(now))
+        .expect("set policy");
+    writer
+        .apply_retention(None, None, Some(now))
+        .expect("apply_retention must succeed on retry");
+
+    assert!(
+        compacted_on_put.load(Ordering::Acquire),
+        "on_put hook must have compacted segments before attempt 1's CAS"
+    );
+    assert!(
+        kept_s2_before_attempt2.load(Ordering::Acquire),
+        "on_get_range hook must have ingested the trace-protecting span before attempt 2"
+    );
+    assert_eq!(
+        cas_calls_at_refresh.load(Ordering::Acquire),
+        0,
+        "attempt 1 must observe ListChanged with write_sent == false (0 manifest CAS calls before refresh)"
+    );
+    assert!(
+        cas_calls.load(Ordering::Acquire) >= 1,
+        "attempt 2 must commit via manifest CAS"
+    );
+
+    let assert_s2_preserved = |db: &TrajectDb, phase: &str| {
+        let (s2_hits, _) = db.search_vector_ivf(&v2, 10, 0, None).unwrap();
+        assert!(
+            s2_hits.iter().any(|h| h.span_id == s2_span_id),
+            "{phase}: search_vector_ivf must still find surviving s2, got {s2_hits:?}"
+        );
+        let (s3_hits, _) = db.search_vector_ivf(&v3, 10, 0, None).unwrap();
+        assert!(
+            !s3_hits.iter().any(|h| h.span_id == s3_span_id),
+            "{phase}: expired s3 must not be returned by search_vector_ivf"
+        );
+        assert_eq!(
+            count_rows(db, "SELECT COUNT(*) FROM spans WHERE user_id = 'old'"),
+            1,
+            "{phase}: only protected s2 should remain among user_id='old' spans"
+        );
+    };
+
+    assert_s2_preserved(&writer, "before_reopen");
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_s2_preserved(&reopened, "after_reopen");
+    drop(reopened);
 }
 
 #[test]

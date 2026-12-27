@@ -586,11 +586,13 @@ pub enum ReplaceSegmentsCasOutcome {
     /// With `require_listed = true`, at least one key in `remove_keys` was no longer present on
     /// the freshly loaded manifest and the prior write had not landed completely (either at least
     /// one removed key is still listed, `add_segments` is empty, or not all `add_segments` are
-    /// present); nothing was written. `listed_add_keys` carries any keys from `add_segments`
-    /// already present on that manifest so callers keep those live objects and their `.tidx`
-    /// sidecars during orphan cleanup.
+    /// present); nothing was written in this round. `listed_add_keys` carries any keys from
+    /// `add_segments` already present on that manifest so callers keep those live objects and
+    /// their `.tidx` sidecars during orphan cleanup. `write_sent` is `true` when an earlier round
+    /// in this call already called `try_commit`, and `false` when no manifest write was sent.
     ListChanged {
         listed_add_keys: HashSet<String>,
+        write_sent: bool,
     },
 }
 
@@ -1413,6 +1415,7 @@ impl ManifestCatalog {
             .iter()
             .map(|s| s.object_key.as_str())
             .collect();
+        let mut write_sent = false;
         for _attempt in 0..max_retries.max(1) {
             let Some(base) = self.load_latest()? else {
                 return Err(DbError::NotFound(format!(
@@ -1479,6 +1482,7 @@ impl ManifestCatalog {
                     }
                     return Ok(ReplaceSegmentsCasOutcome::ListChanged {
                         listed_add_keys: found_add_keys,
+                        write_sent,
                     });
                 }
             }
@@ -1578,6 +1582,7 @@ impl ManifestCatalog {
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
                 span_dedup_needed: base.span_dedup_needed,
             };
+            write_sent = true;
             if self.try_commit(&next)? {
                 if let Some((ref cat, _)) = published_catv3 {
                     CatalogV3::publish_latest_hint(

@@ -12032,6 +12032,7 @@ impl ColumnarStore {
                         crate::fault_hooks::crash_point(
                             "purge_mounted_before_remote_manifest_commit",
                         );
+                        let prev_attempted = remote_attempted.as_deref().copied().unwrap_or(false);
                         if let Some(ref mut attempted) = remote_attempted {
                             **attempted = true;
                         }
@@ -12046,8 +12047,14 @@ impl ColumnarStore {
                         )?;
                         if let crate::storage::compactor::ReplaceSegmentsCasOutcome::ListChanged {
                             listed_add_keys,
+                            write_sent,
                         } = cas_outcome
                         {
+                            if !write_sent
+                                && let Some(ref mut attempted) = remote_attempted
+                            {
+                                **attempted = prev_attempted;
+                            }
                             let keep_tidx: HashSet<String> = listed_add_keys
                                 .iter()
                                 .map(|k| tidx_key_for_segment_key(k))
