@@ -5746,3 +5746,334 @@ fn test_16_two_coordinators_old_shard_503_skips_new_shard_and_idempotent_retry_e
         20
     );
 }
+
+
+fn find_trace_moving_shard0_to_shard3() -> String {
+    use trajectdb::cluster::sharding::{ConsistentHashRing, DEFAULT_VNODES_PER_SHARD};
+
+    let mut ring3 = ConsistentHashRing::new(DEFAULT_VNODES_PER_SHARD);
+    for sid in 0..3u32 {
+        ring3.add_shard(sid, vec![format!("http://shard-{sid}:4318")]);
+    }
+    let mut ring4 = ring3.clone();
+    ring4.add_shard(3, vec!["http://shard-3:4318".into()]);
+
+    for i in 1..10_000u128 {
+        let tid = format!("{:032x}", 0xD000_0000_0000_0000u128 + i);
+        let from = ring3.route_span(Some(&tid), None).map(|g| g.shard_id);
+        let to = ring4.route_span(Some(&tid), None).map(|g| g.shard_id);
+        if from == Some(0) && to == Some(3) {
+            return tid;
+        }
+    }
+    panic!("failed to find trace_id migrating from shard 0 to shard 3");
+}
+
+fn query_single_span_name(addr: &str, trace_id: &str) -> String {
+    let sql = format!("SELECT name FROM spans WHERE trace_id = '{trace_id}'");
+    let (st, body) = sql_exec(addr, &[], &sql);
+    assert_eq!(st, 200, "SELECT name failed ({st}): {body}");
+    let val = json::parse(&body).expect("valid query JSON");
+    let rows = val
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .expect("rows array");
+    assert_eq!(rows.len(), 1, "expected exactly 1 row for {trace_id}: {body}");
+    let cell = match &rows[0] {
+        JsonValue::Array(a) => a.first(),
+        JsonValue::Object(map) => map.get("name").or_else(|| map.values().next()),
+        _ => None,
+    }
+    .expect("name cell");
+    cell.as_str().expect("string name").to_string()
+}
+
+fn run_rebalance_final_delta_preserves_post_cutover_update(use_sql_insert: bool) {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir(if use_sql_insert {
+        "final_delta_sql_insert"
+    } else {
+        "final_delta_http_span"
+    });
+
+    let shard_addrs: Vec<String> = (0..4)
+        .map(|_| format!("127.0.0.1:{}", free_port()))
+        .collect();
+    let mut shards: Vec<ChildGuard> = (0..4)
+        .map(|i| {
+            spawn_plain_shard(
+                bin,
+                &dir.join(format!("shard_{i}")),
+                &format!("s{i}"),
+                &shard_addrs[i],
+            )
+        })
+        .collect();
+
+    wait_until(Duration::from_secs(10), "all 4 shards healthy", || {
+        shard_addrs
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+    });
+
+    let proxy0 = FaultProxy::spawn(shard_addrs[0].clone());
+    let shards_spec = format!(
+        "0=http://{},1=http://{},2=http://{}",
+        proxy0.listen_addr, shard_addrs[1], shard_addrs[2]
+    );
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let state_dir = dir.join("coord_state");
+    let _coord = spawn_rebalance_coordinator(bin, &coord_addr, &shards_spec, &state_dir, None);
+    wait_until(Duration::from_secs(10), "coordinator ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    let trace_id = find_trace_moving_shard0_to_shard3();
+    let span_id = "00000000000000a1";
+
+    // Step 1: Write initial draft span (unversioned) onto shard 0.
+    let draft_body = format!(
+        r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"draft"}}"#
+    );
+    let (st1, body1) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &[],
+        Some(draft_body.as_bytes()),
+    )
+    .expect("post draft span");
+    assert_eq!(st1, 201, "expected 201 for draft span, got {st1}: {body1}");
+
+    // Step 2: Fail prune_traces on shard 0 so adding shard 3 stays in PRUNING.
+    proxy0.cfg.lock().unwrap().fail_prune_500 = true;
+    let rebal_body = format!(
+        r#"{{"shard_id":3,"endpoints":["http://{}"]}}"#,
+        shard_addrs[3]
+    );
+    let (rst, rbody) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/cluster/rebalance",
+        &[],
+        Some(rebal_body.as_bytes()),
+    )
+    .expect("post rebalance");
+    assert!(
+        rst == 502 || rst == 503,
+        "expected PRUNING 502/503 while prune_traces fails, got {rst}: {rbody}"
+    );
+    let (sst, sbody) =
+        http_req(&coord_addr, "GET", "/api/v1/cluster/rebalance/status", &[], None)
+            .expect("rebalance status");
+    assert_eq!(sst, 200, "status failed: {sbody}");
+    assert!(
+        sbody.contains("\"phase\":\"PRUNING\""),
+        "expected PRUNING phase, got: {sbody}"
+    );
+
+    // Step 3: Post-cutover update to `final` routed to the new shard (shard 3).
+    if use_sql_insert {
+        let insert_sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{trace_id}', '{span_id}', 'final')"
+        );
+        let (ist, ibody) = sql_exec(&coord_addr, &[], &insert_sql);
+        assert_eq!(ist, 200, "INSERT INTO spans failed ({ist}): {ibody}");
+    } else {
+        let final_body = format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"final"}}"#
+        );
+        let (st3, body3) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans",
+            &[],
+            Some(final_body.as_bytes()),
+        )
+        .expect("post final span");
+        assert_eq!(st3, 201, "expected 201 for final span, got {st3}: {body3}");
+    }
+
+    // Step 4: Heal prune_traces on shard 0, let final delta + prune reach COMMITTED.
+    proxy0.reset();
+    wait_until(Duration::from_secs(20), "rebalance COMMITTED", || {
+        http_req(&coord_addr, "GET", "/api/v1/cluster/rebalance/status", &[], None)
+            .is_ok_and(|(c, b)| c == 200 && b.contains("\"phase\":\"COMMITTED\""))
+    });
+
+    assert_eq!(
+        query_single_span_name(&coord_addr, &trace_id),
+        "final",
+        "post-cutover update must survive final delta import before restart"
+    );
+
+    // Restart the new shard (shard 3) and confirm `final` persists across reopen.
+    shards[3].kill_now();
+    shards[3] = spawn_plain_shard(bin, &dir.join("shard_3"), "s3", &shard_addrs[3]);
+    wait_until(Duration::from_secs(10), "restarted shard 3 healthy", || {
+        http_req(&shard_addrs[3], "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    assert_eq!(
+        query_single_span_name(&coord_addr, &trace_id),
+        "final",
+        "post-cutover update must persist after restarting the new shard"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rebalance_final_delta_preserves_post_cutover_span_update_after_target_restart() {
+    run_rebalance_final_delta_preserves_post_cutover_update(false);
+}
+
+#[test]
+fn rebalance_final_delta_preserves_post_cutover_sql_insert_after_target_restart() {
+    run_rebalance_final_delta_preserves_post_cutover_update(true);
+}
+
+#[test]
+fn rebalance_final_delta_export_500_preserves_duration_only_span_update() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("final_delta_export_500_duration_ms");
+
+    let shard_addrs: Vec<String> = (0..4)
+        .map(|_| format!("127.0.0.1:{}", free_port()))
+        .collect();
+    let mut shards: Vec<ChildGuard> = (0..4)
+        .map(|i| {
+            spawn_plain_shard(
+                bin,
+                &dir.join(format!("shard_{i}")),
+                &format!("s{i}"),
+                &shard_addrs[i],
+            )
+        })
+        .collect();
+
+    wait_until(Duration::from_secs(10), "all 4 shards healthy", || {
+        shard_addrs
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+    });
+
+    let proxy0 = FaultProxy::spawn(shard_addrs[0].clone());
+    let proxy3 = FaultProxy::spawn(shard_addrs[3].clone());
+    let shards_spec = format!(
+        "0=http://{},1=http://{},2=http://{}",
+        proxy0.listen_addr, shard_addrs[1], shard_addrs[2]
+    );
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let state_dir = dir.join("coord_state");
+    let _coord = spawn_rebalance_coordinator(bin, &coord_addr, &shards_spec, &state_dir, None);
+    wait_until(Duration::from_secs(10), "coordinator ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    let trace_id = find_trace_moving_shard0_to_shard3();
+    let span_id = "00000000000000a1";
+
+    // Step 1: Write initial draft span with duration_ms and no explicit start timestamp.
+    let draft_body = format!(
+        r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"draft","duration_ms":500}}"#
+    );
+    let (st1, body1) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &[],
+        Some(draft_body.as_bytes()),
+    )
+    .expect("post duration-only draft span");
+    assert_eq!(st1, 201, "expected 201 for draft span, got {st1}: {body1}");
+
+    // Step 2: Arm FinalDeltaExport500 on shard 0 right after shard 3 sees Verifying flush #1.
+    proxy0.cfg.lock().unwrap().fail_export_when_armed = true;
+    let fc3 = proxy3.flush_calls.clone();
+    let arm0 = proxy0.export_fail_armed.clone();
+    let stop_arm = proxy0.stop.clone();
+    let arm_thread = thread::spawn(move || {
+        while !stop_arm.load(Ordering::Acquire) {
+            if fc3.load(Ordering::Acquire) >= 1 {
+                arm0.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let rebal_body = format!(
+        r#"{{"shard_id":3,"endpoints":["http://{}"]}}"#,
+        proxy3.listen_addr
+    );
+    let (rst, rbody) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/cluster/rebalance",
+        &[],
+        Some(rebal_body.as_bytes()),
+    )
+    .expect("post rebalance");
+    assert!(
+        rst == 502 || rst == 503,
+        "expected PRUNING 502/503 while final delta export fails, got {rst}: {rbody}"
+    );
+    let (sst, sbody) =
+        http_req(&coord_addr, "GET", "/api/v1/cluster/rebalance/status", &[], None)
+            .expect("rebalance status");
+    assert_eq!(sst, 200, "status failed: {sbody}");
+    assert!(
+        sbody.contains("\"phase\":\"PRUNING\""),
+        "expected PRUNING phase, got: {sbody}"
+    );
+    assert!(
+        proxy0.export_fail_armed.load(Ordering::Acquire),
+        "expected FinalDeltaExport500 arming to have triggered after Verifying flush"
+    );
+    arm_thread.join().expect("arm thread joined");
+
+    // Step 3: Post-cutover duration-only update to `final` routed to the new shard (shard 3).
+    let final_body = format!(
+        r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"final","duration_ms":500}}"#
+    );
+    let (st3, body3) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans",
+        &[],
+        Some(final_body.as_bytes()),
+    )
+    .expect("post duration-only final span");
+    assert_eq!(st3, 201, "expected 201 for final span, got {st3}: {body3}");
+
+    // Step 4: Heal final delta export on shard 0 and let retry reach COMMITTED.
+    proxy0.reset();
+    wait_until(Duration::from_secs(20), "rebalance COMMITTED", || {
+        http_req(&coord_addr, "GET", "/api/v1/cluster/rebalance/status", &[], None)
+            .is_ok_and(|(c, b)| c == 200 && b.contains("\"phase\":\"COMMITTED\""))
+    });
+
+    assert_eq!(
+        query_single_span_name(&coord_addr, &trace_id),
+        "final",
+        "duration-only post-cutover update must survive final delta retry"
+    );
+
+    // Restart the new shard (shard 3) and confirm `final` persists across reopen.
+    shards[3].kill_now();
+    shards[3] = spawn_plain_shard(bin, &dir.join("shard_3"), "s3", &shard_addrs[3]);
+    wait_until(Duration::from_secs(10), "restarted shard 3 healthy", || {
+        http_req(&shard_addrs[3], "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    assert_eq!(
+        query_single_span_name(&coord_addr, &trace_id),
+        "final",
+        "duration-only post-cutover update must persist after restarting the new shard"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

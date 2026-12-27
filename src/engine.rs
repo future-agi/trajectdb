@@ -42882,12 +42882,17 @@ impl TrajectDb {
                 }
             }
         }
+        let replicated = in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
             spans,
             &[],
             SpanWriteSource::StoredRow,
             None,
-            None,
+            LwwIngestOptions {
+                keep_newer: !replicated,
+                ..Default::default()
+            },
             if_erase_seq,
         )?;
         Ok(live_ids)
@@ -43052,12 +43057,16 @@ impl TrajectDb {
         }
         self.validate_span_write_scope(&mut spans, role)?;
         let write_policies = self.resolve_span_write_rls_policies(role)?;
-        let res = self.ingest_spans_lww_inner_with_repairs(
+        let res = self.ingest_spans_lww_inner_with_options(
             spans,
             &write_policies,
             SpanWriteSource::Versioned,
             None,
-            Some(repair_keys),
+            LwwIngestOptions {
+                allow_equal_version_replace: Some(repair_keys),
+                ..Default::default()
+            },
+            None,
         );
         self.flush_wan_lww_feed();
         let (live_ids, _) = res?;
@@ -44085,7 +44094,7 @@ impl TrajectDb {
             SpanWriteSource::Versioned,
             Some(proven_winners),
             Some(wan_tenants),
-            None,
+            LwwIngestOptions::default(),
             None,
         )
     }
@@ -44097,29 +44106,12 @@ impl TrajectDb {
         source: SpanWriteSource,
         wan_tenants: Option<&[String]>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
-        self.ingest_spans_lww_inner_with_repairs(
-            spans,
-            write_rls_policies,
-            source,
-            wan_tenants,
-            None,
-        )
-    }
-
-    fn ingest_spans_lww_inner_with_repairs(
-        &self,
-        spans: Vec<Span>,
-        write_rls_policies: &[RlsPolicy],
-        source: SpanWriteSource,
-        wan_tenants: Option<&[String]>,
-        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
-    ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         self.ingest_spans_lww_inner_with_options(
             spans,
             write_rls_policies,
             source,
             wan_tenants,
-            allow_equal_version_replace,
+            LwwIngestOptions::default(),
             None,
         )
     }
@@ -44130,7 +44122,7 @@ impl TrajectDb {
         write_rls_policies: &[RlsPolicy],
         source: SpanWriteSource,
         wan_tenants: Option<&[String]>,
-        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+        options: LwwIngestOptions<'_>,
         if_erase_seq: Option<u64>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         let guard = self.lock_dedup_import()?;
@@ -44141,7 +44133,7 @@ impl TrajectDb {
             source,
             None,
             wan_tenants,
-            allow_equal_version_replace,
+            options,
             if_erase_seq,
         )?;
         drop(guard);
@@ -44158,7 +44150,7 @@ impl TrajectDb {
         source: SpanWriteSource,
         wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
         wan_tenants: Option<&[String]>,
-        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+        options: LwwIngestOptions<'_>,
         if_erase_seq: Option<u64>,
     ) -> Result<LwwIngestOutcome> {
         self.ensure_writable()?;
@@ -44220,7 +44212,7 @@ impl TrajectDb {
             &writer_rls_scope,
             source,
             wan_proven_winners,
-            allow_equal_version_replace,
+            options,
             if_erase_seq,
             true,
         )?;
@@ -44242,7 +44234,7 @@ impl TrajectDb {
                         &writer_rls_scope,
                         source,
                         wan_proven_winners,
-                        allow_equal_version_replace,
+                        options,
                         if_erase_seq,
                         false,
                     )?;
@@ -44261,7 +44253,7 @@ impl TrajectDb {
                     &writer_rls_scope,
                     source,
                     wan_proven_winners,
-                    allow_equal_version_replace,
+                    options,
                     if_erase_seq,
                     false,
                 )?;
@@ -44277,7 +44269,7 @@ impl TrajectDb {
                 &writer_rls_scope,
                 source,
                 wan_proven_winners,
-                allow_equal_version_replace,
+                options,
                 if_erase_seq,
                 false,
             )?;
@@ -44295,7 +44287,7 @@ impl TrajectDb {
         writer_rls_scope: &str,
         source: SpanWriteSource,
         wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
-        allow_equal_version_replace: Option<&HashSet<SpanLwwKey>>,
+        options: LwwIngestOptions<'_>,
         if_erase_seq: Option<u64>,
         split_hydrated: bool,
     ) -> Result<LwwIngestPartResult> {
@@ -44712,10 +44704,10 @@ impl TrajectDb {
             cold_segs: HashSet<(u64, PathBuf)>,
             existing_refs: Vec<(u64, Vec<Hash256>)>,
             stored_stamp: Option<crate::cluster::geo_replication::LwwStamp>,
-            /// Populated ONLY when the incoming winning span for this key carries an incomplete
-            /// `PartialSpanMask`, carrying `(ver, is_deleted, chronological_rank, span)` across
-            /// memtable and segments so merges are strictly version-ordered and independent of
-            /// flush timing.
+            /// Populated when the incoming winning span for this key carries an incomplete
+            /// `PartialSpanMask` or when `options.keep_newer` is enabled, carrying
+            /// `(ver, is_deleted, chronological_rank, span)` across memtable and segments so
+            /// merges are strictly version-ordered and independent of flush timing.
             partial_candidates: Vec<(u64, bool, u128, Span)>,
         }
 
@@ -44729,7 +44721,7 @@ impl TrajectDb {
         // flush the memtable first so the superseded empty row moves to a columnar segment where
         // TDV deletes only that exact old copy without affecting the newly ingested equal-version
         // repaired copy (and without resurrecting on WAL replay).
-        if let Some(repair_keys) = allow_equal_version_replace
+        if let Some(repair_keys) = options.allow_equal_version_replace
             && !repair_keys.is_empty()
         {
             let repair_pairs: HashSet<(TraceId, SpanId)> = repair_keys
@@ -44792,7 +44784,7 @@ impl TrajectDb {
                     .lookup_many(batch_winners.keys(), tomb_kr.as_ref())?;
                 for (key, t_ver) in found_tombstones {
                     let mut partial_candidates = Vec::new();
-                    if batch_partial_keys.contains(&key) {
+                    if options.keep_newer || batch_partial_keys.contains(&key) {
                         // Tombstone watermark barrier: prevents any later partial update from
                         // inheriting pre-delete fields out of older uncompacted segments!
                         partial_candidates.push((t_ver, true, u128::MAX, Span::default()));
@@ -44820,7 +44812,7 @@ impl TrajectDb {
                 for key in batch_winners.keys() {
                     if let Some(&t_ver) = db.legacy_lww_tombstones.get(key) {
                         let mut partial_candidates = Vec::new();
-                        if batch_partial_keys.contains(key) {
+                        if options.keep_newer || batch_partial_keys.contains(key) {
                             partial_candidates.push((t_ver, true, u128::MAX, Span::default()));
                         }
                         existing_state.insert(
@@ -44861,7 +44853,7 @@ impl TrajectDb {
                     } else {
                         None
                     };
-                    let need_partial = batch_partial_keys.contains(&key);
+                    let need_partial = options.keep_newer || batch_partial_keys.contains(&key);
                     let refs = crate::storage::merkle_dag::span_merkle_refs(sp);
                     match existing_state.entry(key) {
                         std::collections::hash_map::Entry::Occupied(mut occ) => {
@@ -45031,7 +45023,7 @@ impl TrajectDb {
                 } else {
                     None
                 };
-                let need_partial = batch_partial_keys.contains(&key);
+                let need_partial = options.keep_newer || batch_partial_keys.contains(&key);
                 let refs = if !is_cold {
                     crate::storage::merkle_dag::span_merkle_refs(&sp)
                 } else {
@@ -45219,12 +45211,13 @@ impl TrajectDb {
                         );
                         sp.attributes.remove("_peerdb_version");
                     }
-                    let effective_allow_eqver =
-                        allow_equal_version_replace.is_none() && allow_equal_ver_replace;
+                    let effective_allow_eqver = options.allow_equal_version_replace.is_none()
+                        && allow_equal_ver_replace;
                     let incoming_rank = usize::from(
                         effective_allow_eqver
                             || in_del
-                            || allow_equal_version_replace
+                            || options
+                                .allow_equal_version_replace
                                 .is_some_and(|keys| keys.contains(&key)),
                     );
                     if !force_override
@@ -45265,6 +45258,65 @@ impl TrajectDb {
                             .attributes
                             .values()
                             .any(attr_contains_forged_cdc_prefix);
+                        let cost_mode = if in_replicated_apply()
+                            || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+                        {
+                            CostCompareMode::ReplicatedLwwApply
+                        } else {
+                            CostCompareMode::Standalone
+                        };
+                        if options.keep_newer
+                            && !force_override
+                            && in_ver == ex.max_ver
+                            && !ex.max_ver_has_tombstone
+                            && ex.max_ver_live_count >= 2
+                            && let Some((_, _, oldest_rank, oldest_sp)) = ex
+                                .partial_candidates
+                                .iter()
+                                .filter(|(cv, cdel, _, _)| *cv == in_ver && !*cdel)
+                                .min_by_key(|(_, _, crank, _)| *crank)
+                        {
+                            let mut base_merger = crate::model::span::SpanLwwMerger::new(
+                                in_ver,
+                                false,
+                                *oldest_rank,
+                                oldest_sp.clone(),
+                            );
+                            for (cv, cdel, crank, csp) in &ex.partial_candidates {
+                                if *cv < in_ver {
+                                    base_merger.push(*cv, *cdel, *crank, csp.clone());
+                                }
+                            }
+                            let (_, _, _, mut base_sp) = base_merger.finalize();
+                            if base_sp.has_incomplete_partial_mask() {
+                                let copy = base_sp.clone();
+                                base_sp.merge_partial_from(&copy);
+                            }
+                            let merged_imported;
+                            let with_imported = if sp.has_incomplete_partial_mask() {
+                                let mut imp_merger = crate::model::span::SpanLwwMerger::new(
+                                    in_ver,
+                                    false,
+                                    u128::MAX,
+                                    sp.clone(),
+                                );
+                                imp_merger.push(in_ver, false, 0, base_sp.clone());
+                                merged_imported = imp_merger.finalize().3;
+                                &merged_imported
+                            } else {
+                                &sp
+                            };
+                            if spans_logically_equal(
+                                &base_sp,
+                                with_imported,
+                                &merkle_handle,
+                                source,
+                                self.ingest_flags,
+                                cost_mode,
+                            )? {
+                                continue;
+                            }
+                        }
                         // If the incoming span carries an incomplete partial mask, merge older
                         // candidates in strictly descending `(version, is_deleted, rank)` order
                         // stopping at any tombstone barrier before checking identical-retry
@@ -45299,14 +45351,7 @@ impl TrajectDb {
                                     &merkle_handle,
                                     source,
                                     self.ingest_flags,
-                                    if in_replicated_apply()
-                                        || crate::cluster::multi_raft::current_raft_apply_entry()
-                                            .is_some()
-                                    {
-                                        CostCompareMode::ReplicatedLwwApply
-                                    } else {
-                                        CostCompareMode::Standalone
-                                    },
+                                    cost_mode,
                                 ) {
                                     Err(_) if client_pointer => false,
                                     r => r?,
@@ -71156,6 +71201,13 @@ impl LwwIngestPartResult {
     }
 }
 
+/// Options controlling LWW span ingest behavior across callers.
+#[derive(Default, Clone, Copy)]
+struct LwwIngestOptions<'a> {
+    allow_equal_version_replace: Option<&'a HashSet<SpanLwwKey>>,
+    keep_newer: bool,
+}
+
 /// Return value of [`TrajectDb::ingest_spans_lww_with_guard`] carrying committed IDs, applied
 /// tombstone counts, per-key effective storage versions, and deferred stateless rollup publish work.
 pub(crate) struct LwwIngestOutcome {
@@ -91975,6 +92027,527 @@ mod tests {
             );
             drop(ro_db);
 
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rebalance_import_preserves_newer_equal_version_update_with_large_attr() {
+        for do_flush in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_keep_newer_large_{}_{}",
+                do_flush,
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let ts = 1_760_000_000_000_000_000u64;
+            let large_val = "x".repeat(3 * 1024);
+
+            let mut draft = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "draft".into(),
+                start_ns: ts,
+                end_ns: ts,
+                ..Span::default()
+            };
+            draft
+                .attributes
+                .insert("payload".into(), JsonValue::String(large_val.clone()));
+
+            let mut final_sp = draft.clone();
+            final_sp.name = "final".into();
+
+            let imported1 = db.import_rebalanced_spans(vec![draft.clone()]).unwrap();
+            assert_eq!(imported1.len(), 1);
+            if do_flush {
+                db.flush().unwrap();
+            }
+            db.ingest_spans(vec![final_sp]).unwrap();
+
+            let imported2 = db.import_rebalanced_spans(vec![draft]).unwrap();
+            assert!(
+                imported2.is_empty(),
+                "do_flush={do_flush}: unchanged re-imported draft must return no IDs, got {imported2:?}"
+            );
+
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(
+                spans[0].name, "final",
+                "do_flush={do_flush}: expected newer update 'final' to survive re-import"
+            );
+            assert_eq!(
+                spans[0].attributes.get("payload").and_then(|v| v.as_str()),
+                Some(large_val.as_str())
+            );
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rebalance_import_preserves_newer_duration_only_partial_update() {
+        use crate::model::span::PartialSpanMask;
+        use std::collections::BTreeSet;
+
+        for do_flush in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_keep_newer_duration_{}_{}",
+                do_flush,
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let ts = 1_760_000_000_000_000_000u64;
+            let end_ts = ts + 500_000_000u64;
+
+            let mask = PartialSpanMask {
+                present: PartialSpanMask::BIT_NAME | PartialSpanMask::BIT_END_NS,
+                clear_all_attrs: false,
+                cleared_attrs: BTreeSet::new(),
+            };
+
+            let mut draft = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "draft".into(),
+                start_ns: ts,
+                end_ns: end_ts,
+                ..Span::default()
+            };
+            draft.set_partial_mask(Some(&mask));
+
+            let mut final_sp = draft.clone();
+            final_sp.name = "final".into();
+
+            let imported1 = db.import_rebalanced_spans(vec![draft.clone()]).unwrap();
+            assert_eq!(imported1.len(), 1);
+            if do_flush {
+                db.flush().unwrap();
+            }
+            db.ingest_spans(vec![final_sp]).unwrap();
+
+            let imported2 = db.import_rebalanced_spans(vec![draft]).unwrap();
+            assert!(
+                imported2.is_empty(),
+                "do_flush={do_flush}: unchanged duration-only draft re-import must return no IDs, got {imported2:?}"
+            );
+
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(
+                spans[0].name, "final",
+                "do_flush={do_flush}: expected newer duration-only update 'final' to survive re-import"
+            );
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rebalance_import_preserves_newer_versioned_partial_update_and_delete_barrier() {
+        use crate::model::span::PartialSpanMask;
+        use std::collections::BTreeSet;
+
+        let make_v0_input = |tid: TraceId, sid: SpanId, ts: u64| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                start_ns: ts,
+                end_ns: ts,
+                input_messages: vec![ChatMessage::new("user", "v0 prompt")],
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(0));
+            sp.set_partial_mask(Some(&PartialSpanMask {
+                present: PartialSpanMask::BIT_INPUT
+                    | PartialSpanMask::BIT_START_NS
+                    | PartialSpanMask::BIT_END_NS,
+                clear_all_attrs: false,
+                cleared_attrs: BTreeSet::new(),
+            }));
+            sp
+        };
+        let make_v1_name = |tid: TraceId, sid: SpanId, ts: u64, name: &str| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.into(),
+                start_ns: ts,
+                end_ns: ts,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(1));
+            sp.set_partial_mask(Some(&PartialSpanMask {
+                present: PartialSpanMask::BIT_NAME
+                    | PartialSpanMask::BIT_START_NS
+                    | PartialSpanMask::BIT_END_NS,
+                clear_all_attrs: false,
+                cleared_attrs: BTreeSet::new(),
+            }));
+            sp
+        };
+        let make_v0_delete = |tid: TraceId, sid: SpanId, ts: u64| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                start_ns: ts,
+                end_ns: ts,
+                ..Span::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(0));
+            sp.attributes
+                .insert("is_deleted".into(), JsonValue::Bool(true));
+            sp
+        };
+
+        let ts = 1_760_000_000_000_000_000u64;
+
+        // Case A: import v0 (input) and v1 (draft), ingest v1 (final), import v1 (draft).
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_keep_newer_v1_a_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+
+            db.import_rebalanced_spans(vec![make_v0_input(tid, sid, ts)])
+                .unwrap();
+            db.import_rebalanced_spans(vec![make_v1_name(tid, sid, ts, "draft")])
+                .unwrap();
+            db.ingest_spans(vec![make_v1_name(tid, sid, ts, "final")])
+                .unwrap();
+
+            let reimported = db
+                .import_rebalanced_spans(vec![make_v1_name(tid, sid, ts, "draft")])
+                .unwrap();
+            assert!(
+                reimported.is_empty(),
+                "Case A: unchanged v1 draft re-import must return no IDs, got {reimported:?}"
+            );
+
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].name, "final");
+            assert_eq!(spans[0].input_messages.len(), 1);
+            assert_eq!(spans[0].input_messages[0].content, "v0 prompt");
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case B: same with a late delete of version 0 before final.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_keep_newer_v1_b_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+
+            db.import_rebalanced_spans(vec![make_v0_input(tid, sid, ts)])
+                .unwrap();
+            db.import_rebalanced_spans(vec![make_v1_name(tid, sid, ts, "draft")])
+                .unwrap();
+            db.ingest_spans(vec![make_v0_delete(tid, sid, ts)]).unwrap();
+            db.ingest_spans(vec![make_v1_name(tid, sid, ts, "final")])
+                .unwrap();
+
+            let reimported = db
+                .import_rebalanced_spans(vec![make_v1_name(tid, sid, ts, "draft")])
+                .unwrap();
+            assert!(
+                reimported.is_empty(),
+                "Case B: unchanged v1 draft re-import after late v0 delete must return no IDs, got {reimported:?}"
+            );
+
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].name, "final");
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case C: unmerged lower-version candidate with a late delete barrier at version 0.
+        // Verifies that lower-version candidates are folded under the oldest v1 row and that
+        // `SpanLwwMerger` stops at a lower-version delete tombstone.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_keep_newer_v1_c_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+
+            db.ingest_spans(vec![make_v0_input(tid, sid, ts)]).unwrap();
+            db.ingest_spans(vec![make_v1_name(tid, sid, ts, "draft")])
+                .unwrap();
+            db.ingest_spans(vec![make_v0_delete(tid, sid, ts)]).unwrap();
+            db.ingest_spans(vec![make_v1_name(tid, sid, ts, "final")])
+                .unwrap();
+
+            let mut empty_input_v1_draft = make_v1_name(tid, sid, ts, "draft");
+            empty_input_v1_draft.set_partial_mask(Some(&PartialSpanMask {
+                present: PartialSpanMask::BIT_NAME
+                    | PartialSpanMask::BIT_INPUT
+                    | PartialSpanMask::BIT_START_NS
+                    | PartialSpanMask::BIT_END_NS,
+                clear_all_attrs: false,
+                cleared_attrs: BTreeSet::new(),
+            }));
+            let reimported = db
+                .import_rebalanced_spans(vec![empty_input_v1_draft])
+                .unwrap();
+            assert!(
+                reimported.is_empty(),
+                "Case C: unchanged v1 draft re-import behind v0 delete barrier must return no IDs"
+            );
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].name, "final");
+            assert!(
+                spans[0].input_messages.is_empty(),
+                "Case C: v0 delete barrier must prevent inheriting pre-delete input"
+            );
+
+            // Without the v0 delete barrier, importing a materialized v1 draft carrying v0 input
+            // matches the merged oldest v1 + v0 candidate and is skipped as unchanged.
+            let tid2 = TraceId::new_random();
+            let sid2 = SpanId::new_random();
+            db.ingest_spans(vec![make_v0_input(tid2, sid2, ts)]).unwrap();
+            db.ingest_spans(vec![make_v1_name(tid2, sid2, ts, "draft")])
+                .unwrap();
+            db.ingest_spans(vec![make_v1_name(tid2, sid2, ts, "final")])
+                .unwrap();
+
+            let mut materialized_v1_draft = Span {
+                trace_id: tid2,
+                span_id: sid2,
+                name: "draft".into(),
+                start_ns: ts,
+                end_ns: ts,
+                input_messages: vec![ChatMessage::new("user", "v0 prompt")],
+                ..Span::default()
+            };
+            materialized_v1_draft
+                .attributes
+                .insert("_version".into(), JsonValue::Int(1));
+            materialized_v1_draft.set_partial_mask(Some(&PartialSpanMask {
+                present: PartialSpanMask::BIT_NAME
+                    | PartialSpanMask::BIT_INPUT
+                    | PartialSpanMask::BIT_START_NS
+                    | PartialSpanMask::BIT_END_NS,
+                clear_all_attrs: false,
+                cleared_attrs: BTreeSet::new(),
+            }));
+
+            let reimported2 = db
+                .import_rebalanced_spans(vec![materialized_v1_draft])
+                .unwrap();
+            assert!(
+                reimported2.is_empty(),
+                "Case C2: materialized v1 draft matching oldest v1+v0 must return no IDs"
+            );
+            let spans2 = db.get_trace_spans_hydrated(&tid2).unwrap();
+            assert_eq!(spans2.len(), 1);
+            assert_eq!(spans2[0].name, "final");
+            assert_eq!(spans2[0].input_messages.len(), 1);
+            assert_eq!(spans2[0].input_messages[0].content, "v0 prompt");
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rebalance_import_equal_version_replace_and_replicated_levels_unchanged() {
+        let ts = 1_760_000_000_000_000_000u64;
+        let large_val = "x".repeat(3 * 1024);
+
+        // Part 1: As today, importing draft then importing final yields final.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_import_direct_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+
+            let draft = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "draft".into(),
+                start_ns: ts,
+                end_ns: ts,
+                ..Span::default()
+            };
+            let mut final_sp = draft.clone();
+            final_sp.name = "final".into();
+
+            assert_eq!(db.import_rebalanced_spans(vec![draft]).unwrap().len(), 1);
+            assert_eq!(db.import_rebalanced_spans(vec![final_sp]).unwrap().len(), 1);
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].name, "final");
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Part 2: Last import of the flushed-draft + ingested-final sequence inside a replicated
+        // entry keeps `final` at apply level 1 and applies `draft` at apply levels 2 and 3.
+        for (level, expected_name, expected_ids) in
+            [(1u32, "final", 0usize), (2, "draft", 1), (3, "draft", 1)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_replicated_l{}_{}",
+                level,
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+
+            let mut draft = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "draft".into(),
+                start_ns: ts,
+                end_ns: ts,
+                ..Span::default()
+            };
+            draft
+                .attributes
+                .insert("payload".into(), JsonValue::String(large_val.clone()));
+            let mut final_sp = draft.clone();
+            final_sp.name = "final".into();
+
+            db.import_rebalanced_spans(vec![draft.clone()]).unwrap();
+            db.flush().unwrap();
+            db.ingest_spans(vec![final_sp]).unwrap();
+
+            let reimported = {
+                let _apply = ReplicatedApplyGuard::enter(0);
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                db.import_rebalanced_spans(vec![draft]).unwrap()
+            };
+            assert_eq!(
+                reimported.len(),
+                expected_ids,
+                "level={level}: unexpected imported ID count"
+            );
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(
+                spans[0].name, expected_name,
+                "level={level}: replicated import outcome must match existing apply semantics"
+            );
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rebalance_import_open_boundary_cases() {
+        // Open cases: document current boundaries when the re-imported payload differs from the
+        // earliest stored copy or when compaction merged the earlier copy before the last import.
+        let ts = 1_760_000_000_000_000_000u64;
+        let large_val = "x".repeat(3 * 1024);
+
+        // Open case 1: import draft, ingest final, import other -> other.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_open_other_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+
+            let draft = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "draft".into(),
+                start_ns: ts,
+                end_ns: ts,
+                ..Span::default()
+            };
+            let mut final_sp = draft.clone();
+            final_sp.name = "final".into();
+            let mut other_sp = draft.clone();
+            other_sp.name = "other".into();
+
+            db.import_rebalanced_spans(vec![draft]).unwrap();
+            db.ingest_spans(vec![final_sp]).unwrap();
+            let imported = db.import_rebalanced_spans(vec![other_sp]).unwrap();
+            assert_eq!(imported.len(), 1);
+
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].name, "other");
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Open case 2: import draft (3 KB attr), flush, ingest final, compact(), import draft -> draft.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_open_compact_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+
+            let mut draft = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "draft".into(),
+                start_ns: ts,
+                end_ns: ts,
+                ..Span::default()
+            };
+            draft
+                .attributes
+                .insert("payload".into(), JsonValue::String(large_val));
+            let mut final_sp = draft.clone();
+            final_sp.name = "final".into();
+
+            db.import_rebalanced_spans(vec![draft.clone()]).unwrap();
+            db.flush().unwrap();
+            db.ingest_spans(vec![final_sp]).unwrap();
+            db.compact().unwrap();
+
+            let imported = db.import_rebalanced_spans(vec![draft]).unwrap();
+            assert_eq!(imported.len(), 1);
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].name, "draft");
+
+            drop(db);
             let _ = fs::remove_dir_all(&dir);
         }
     }
