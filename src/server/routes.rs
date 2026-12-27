@@ -1626,15 +1626,18 @@ fn dispatch_http_route(
                 && limit == 1
                 && export_id.as_str() != "rebalance-preflight";
             let spans_res = if is_modes_probe {
-                Ok(Vec::new())
+                Ok((Vec::new(), db.erase_seq()))
             } else {
-                db.export_rebalanced_spans_page_for_key(&export_id, offset, limit)
+                db.export_rebalanced_spans_page_for_key_with_erase_seq(&export_id, offset, limit)
             };
             match spans_res {
-                Ok(spans) => {
+                Ok((spans, erase_seq)) => {
                     let arr: Vec<JsonValue> = spans.iter().map(|s| s.to_internal_json()).collect();
                     let mut out = BTreeMap::new();
                     out.insert("count".into(), JsonValue::Int(arr.len() as i64));
+                    if let Some(seq) = erase_seq {
+                        out.insert("erase_seq".into(), JsonValue::Int(seq as i64));
+                    }
                     if let Ok(modes) = db.spans_clear_modes() {
                         let mut mm = BTreeMap::new();
                         for (col, mode) in modes {
@@ -1645,7 +1648,19 @@ fn dispatch_http_route(
                     out.insert("spans".into(), JsonValue::Array(arr));
                     HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
                 }
-                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+                Err(e) => {
+                    let status = e.http_status();
+                    if status == 409
+                        && let Some(seq) = db.erase_seq()
+                    {
+                        let mut out = BTreeMap::new();
+                        out.insert("error".into(), JsonValue::String(e.to_string()));
+                        out.insert("erase_seq".into(), JsonValue::Int(seq as i64));
+                        HttpResponse::json(409, JsonValue::Object(out).to_canonical_string())
+                    } else {
+                        HttpResponse::error_json(status, &e.to_string())
+                    }
+                }
             }
         }
         // Every live score in its lossless replication form, so a rebalance keeps the scope and
@@ -7075,9 +7090,17 @@ fn handle_ingest_spans_impl(
             {
                 return HttpResponse::error_json(e.http_status(), &e.to_string());
             }
+            let if_erase_seq = if replicated {
+                None
+            } else {
+                match parse_if_erase_seq_query(&req.query) {
+                    Ok(seq) => seq,
+                    Err(msg) => return HttpResponse::error_json(400, &msg),
+                }
+            };
             let imported =
                 if parse_query_param(&req.query, "new_span_batch").as_deref() == Some("1") {
-                    db.ingest_spans_dedup(spans)
+                    db.ingest_spans_dedup_if_erase_seq(spans, if_erase_seq)
                 } else {
                     // Gate the replicated-apply mode check on `LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`
                     // so a level-1 target group with a legacy leader cannot diverge from followers
@@ -7104,7 +7127,7 @@ fn handle_ingest_spans_impl(
                             }
                         };
                     match mode_check {
-                        Ok(()) => db.import_rebalanced_spans(spans),
+                        Ok(()) => db.import_rebalanced_spans_if_erase_seq(spans, if_erase_seq),
                         Err(e) => Err(e),
                     }
                 };
@@ -8573,6 +8596,16 @@ fn handle_put_scores(
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
 ) -> HttpResponse {
+    let replicated = crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+    let if_erase_seq = if replicated {
+        None
+    } else {
+        match parse_if_erase_seq_query(&req.query) {
+            Ok(seq) => seq,
+            Err(msg) => return HttpResponse::error_json(400, &msg),
+        }
+    };
     let Ok(s) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8");
     };
@@ -8587,8 +8620,21 @@ fn handle_put_scores(
     } else {
         vec![val]
     };
-    match db.ingest_score_json_as_role(&rows, principal.resolved_role.as_deref()) {
+    match db.ingest_score_json_as_role_if_erase_seq(
+        &rows,
+        principal.resolved_role.as_deref(),
+        if_erase_seq,
+    ) {
         Ok(cnt) => HttpResponse::json(201, format!(r#"{{"upserted":{cnt}}}"#)),
+        Err(e)
+            if matches!(
+                &e,
+                crate::error::DbError::Conflict(m)
+                    if m.starts_with(crate::engine::ERASED_SINCE_EXPORT_ERROR_CLASS)
+            ) =>
+        {
+            db_err_to_http_resp(e)
+        }
         Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
     }
 }
@@ -22347,7 +22393,44 @@ fn db_err_json_resp(e: &crate::error::DbError) -> HttpResponse {
     resp
 }
 
+fn parse_if_erase_seq_query(query: &str) -> std::result::Result<Option<u64>, String> {
+    let Some(raw) = parse_query_param(query, "if_erase_seq") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("invalid if_erase_seq query parameter '{trimmed}'"))
+}
+
+/// Whether a 409 shard response body indicates an `if_erase_seq` mismatch (`erased_since_export`).
+#[cfg(feature = "full")]
+pub(crate) fn is_erased_since_export_body(body: &[u8]) -> bool {
+    let needle = format!(
+        r#""error_class":"{}""#,
+        crate::engine::ERASED_SINCE_EXPORT_ERROR_CLASS
+    );
+    body.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
 fn db_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
+    if matches!(
+        &e,
+        crate::error::DbError::Conflict(m)
+            if m.starts_with(crate::engine::ERASED_SINCE_EXPORT_ERROR_CLASS)
+    ) {
+        let mut m = BTreeMap::new();
+        m.insert("error".into(), JsonValue::String(e.to_string()));
+        m.insert(
+            "error_class".into(),
+            JsonValue::String(crate::engine::ERASED_SINCE_EXPORT_ERROR_CLASS.into()),
+        );
+        return HttpResponse::json(409, JsonValue::Object(m).to_canonical_string());
+    }
     let is_geo_violation = matches!(
         &e,
         crate::error::DbError::PermissionDenied(m) if m.starts_with("geo_residency_violation:")
@@ -23778,7 +23861,17 @@ pub(crate) fn edge_merkle_node_key(node_hash: Hash256) -> Hash256 {
 fn edge_server_dag_key(node_hash: Hash256, pii_enabled: bool) -> Hash256 {
     let mut input = [0u8; 33];
     input[..32].copy_from_slice(&node_hash.0);
-    input[32] = u8::from(pii_enabled);
+    // Encode the active masking rules in the final byte: 0 = no masking, 1 = legacy (v1.13.2)
+    // masking at Multi-Raft levels 1-2, 2 = level-3+ / single-node masking. Keeps v1.13.2 keys
+    // identical below level 3 while preventing a level-3 replica from reusing a level-2 link
+    // whose stored node was masked under the older rules.
+    input[32] = if !pii_enabled {
+        0
+    } else if crate::cluster::apply_level::legacy_chat_input_active() {
+        1
+    } else {
+        2
+    };
     Hash256(crate::crypto::blake3::hmac_sha256(
         EDGE_SERVER_DAG_KEY_PREFIX,
         &input,
@@ -39534,6 +39627,328 @@ mod route_fence_http_tests {
         assert!(
             body_admin.contains("read-only"),
             "expected read-only error for admin, got {body_admin}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_edge_sync_sdag_link_separates_legacy_and_level3_pii_rules() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_OPENAI_CHAT_INPUT};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_sync_sdag_pii_lvl_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let open_pii_db = |name: &str| {
+            let mut cfg = DbConfig::new(dir.join(name));
+            cfg.enable_pii_redaction = true;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+        let db_upgraded = open_pii_db("with_l2_link");
+        let db_fresh = open_pii_db("without_l2_link");
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let turn1_text = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let turn1_bytes = turn1_text.as_bytes();
+        let turn1_blob = Hash256(crate::crypto::blake3::hash(turn1_bytes));
+        let turn1_node = Hash256(crate::edge::compute_merkle_node_hash(
+            None,
+            "user",
+            turn1_bytes,
+        ));
+        let turn1_b64 = base64::base64_encode(turn1_bytes);
+
+        let turn2_text = "follow-up question";
+        let turn2_bytes = turn2_text.as_bytes();
+        let turn2_blob = Hash256(crate::crypto::blake3::hash(turn2_bytes));
+        let turn2_node = Hash256(crate::edge::compute_merkle_node_hash(
+            Some(turn1_node.0),
+            "assistant",
+            turn2_bytes,
+        ));
+        let turn2_b64 = base64::base64_encode(turn2_bytes);
+
+        let push_body_t1 = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{turn1_b64}"}}],"merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}}],"spans":[{{"trace_id":"aaaa0000000000000000000000000001","span_id":"aaaa000000000001","name":"edge-l2","start_ns":1700000000000000000,"end_ns":1700000000100000000,"prompt_head_hash":"{}"}}]}}"#,
+            turn1_blob.to_hex(),
+            turn1_node.to_hex(),
+            turn1_blob.to_hex(),
+            turn1_node.to_hex(),
+        );
+        let push_body_chain = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{turn1_b64}"}},{{"hash":"{}","data_b64":"{turn2_b64}"}}],"merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}},{{"hash":"{}","parent":"{}","role":"assistant","content_blob":"{}"}}],"spans":[{{"trace_id":"aaaa0000000000000000000000000002","span_id":"aaaa000000000002","name":"edge-l3","start_ns":1700000001000000000,"end_ns":1700000001100000000,"prompt_head_hash":"{}"}}]}}"#,
+            turn1_blob.to_hex(),
+            turn2_blob.to_hex(),
+            turn1_node.to_hex(),
+            turn1_blob.to_hex(),
+            turn2_node.to_hex(),
+            turn1_node.to_hex(),
+            turn2_blob.to_hex(),
+            turn2_node.to_hex(),
+        );
+
+        // 1. At apply level 2, push turn 1 onto `db_upgraded` -> persists a level-2 `TEDG-SDAG\0`
+        //    link (key byte 1) pointing to the legacy-masked node (where `\n<api_key>` was untouched).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 10, || {
+            let _l2 = ApplyLevelScope::enter(2);
+            let resp = handle_request(
+                &db_upgraded,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/edge/sync".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: push_body_t1.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                200,
+                "level-2 edge push failed: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        });
+
+        // 2. Advance to apply level 3 and push the full 2-turn chain to BOTH `db_upgraded` (which
+        //    holds the old level-2 link) and `db_fresh` (no link, like a snapshot-installed replica).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_OPENAI_CHAT_INPUT);
+            for (label, db) in [("upgraded", &db_upgraded), ("fresh", &db_fresh)] {
+                let resp = handle_request(
+                    db,
+                    &HttpRequest {
+                        method: "POST".into(),
+                        path: "/api/v1/edge/sync".into(),
+                        query: String::new(),
+                        headers: HashMap::new(),
+                        body: push_body_chain.as_bytes().to_vec(),
+                    },
+                );
+                assert_eq!(
+                    resp.status,
+                    200,
+                    "level-3 edge push on {label} failed: {}",
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+        });
+
+        let tid2 = TraceId::parse_flexible("aaaa0000000000000000000000000002").unwrap();
+        let sp_up = &db_upgraded.get_trace_spans_hydrated(&tid2).unwrap()[0];
+        let sp_fr = &db_fresh.get_trace_spans_hydrated(&tid2).unwrap()[0];
+
+        assert_eq!(
+            sp_up.context_dag_head, sp_fr.context_dag_head,
+            "upgraded replica with level-2 link and fresh replica without link must compute identical context_dag_head at level 3"
+        );
+        for (label, sp) in [("upgraded", sp_up), ("fresh", sp_fr)] {
+            assert_eq!(sp.input_messages.len(), 2, "{label} message count");
+            let c0 = &sp.input_messages[0].content;
+            assert!(
+                !c0.contains(api_key) && c0.contains("[REDACTED_API_KEY]"),
+                "{label} must mask key behind literal \\\\n at level 3: {c0}"
+            );
+        }
+
+        drop((db_upgraded, db_fresh));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+#[cfg(test)]
+mod erase_seq_http_tests {
+    use super::*;
+    use crate::engine::DbConfig;
+    use std::collections::HashMap;
+
+    fn http_call(
+        db: &TrajectDb,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &[u8],
+    ) -> HttpResponse {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        let req = HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: query.to_string(),
+            headers,
+            body: body.to_vec(),
+        };
+        handle_request(db, &req)
+    }
+
+    #[test]
+    fn export_import_and_scores_enforce_if_erase_seq_and_replicated_apply_ignores_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_routes_erase_seq_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        // 1. Export includes erase_seq on standalone and omits it on Multi-Raft shards.
+        let exp0 = http_call(&db, "GET", "/api/v1/internal/shard/export", "offset=0&limit=10", &[]);
+        assert_eq!(exp0.status, 200);
+        let exp0_json = json::parse(&String::from_utf8_lossy(&exp0.body)).unwrap();
+        let seq0 = exp0_json
+            .get("erase_seq")
+            .and_then(|v| v.as_u64())
+            .expect("standalone export must include erase_seq");
+
+        db.set_multi_raft_replica_guard(true);
+        let exp_mr = http_call(&db, "GET", "/api/v1/internal/shard/export", "offset=0&limit=10", &[]);
+        assert_eq!(exp_mr.status, 200);
+        let exp_mr_json = json::parse(&String::from_utf8_lossy(&exp_mr.body)).unwrap();
+        assert!(
+            exp_mr_json.get("erase_seq").is_none(),
+            "Multi-Raft shard export must omit erase_seq: {exp_mr_json:?}"
+        );
+        db.set_multi_raft_replica_guard(false);
+
+        // 2. Missing pin at offset > 0 returns 409 including erase_seq.
+        let miss = http_call(
+            &db,
+            "GET",
+            "/api/v1/internal/shard/export",
+            "offset=10&limit=10&export_id=missing-pin",
+            &[],
+        );
+        assert_eq!(miss.status, 409);
+        let miss_json = json::parse(&String::from_utf8_lossy(&miss.body)).unwrap();
+        assert_eq!(miss_json.get("erase_seq").and_then(|v| v.as_u64()), Some(seq0));
+
+        // 3. Erase bumps erase_seq; stale if_erase_seq on /shard/import and /api/v1/scores gets 409.
+        let unknown_tid = TraceId([0xaa; 16]).to_hex();
+        db.query(&format!("PURGE TRACE '{unknown_tid}'")).unwrap();
+        let seq1 = db.erase_seq().unwrap();
+        assert_ne!(seq1, seq0);
+
+        let tid1 = TraceId([0x11; 16]).to_hex();
+        let sid1 = SpanId([0x11; 8]).to_hex();
+        let span_body = format!(
+            r#"[{{"trace_id":"{tid1}","span_id":"{sid1}","name":"imp-1","start_ns":1700000000000000001,"end_ns":1700000000000001001}}]"#
+        );
+        let stale_imp = http_call(
+            &db,
+            "POST",
+            "/api/v1/internal/shard/import",
+            &format!("if_erase_seq={seq0}"),
+            span_body.as_bytes(),
+        );
+        assert_eq!(stale_imp.status, 409);
+        assert!(is_erased_since_export_body(&stale_imp.body));
+
+        let score_body = format!(
+            r#"[{{"score_id":"s1","trace_id":"{tid1}","name":"acc","value_num":1.0,"source":"API","version_ns":1700000000000000001}}]"#
+        );
+        let stale_sc = http_call(
+            &db,
+            "POST",
+            "/api/v1/scores",
+            &format!("if_erase_seq={seq0}"),
+            score_body.as_bytes(),
+        );
+        assert_eq!(stale_sc.status, 409);
+        assert!(is_erased_since_export_body(&stale_sc.body));
+
+        // Non-erased_since_export errors on POST /api/v1/scores keep the existing error_json format.
+        let bad_sc = http_call(
+            &db,
+            "POST",
+            "/api/v1/scores",
+            "",
+            br#"[{"score_id":"s-bad","trace_id":"not-a-trace","name":"","value_num":1.0}]"#,
+        );
+        assert_eq!(bad_sc.status, 400);
+        let bad_sc_json = json::parse(&String::from_utf8_lossy(&bad_sc.body)).unwrap();
+        assert!(bad_sc_json.get("error").is_some(), "{bad_sc_json:?}");
+        assert!(
+            bad_sc_json.get("error_class").is_none() && bad_sc_json.get("retryable").is_none(),
+            "non-erased_since_export score error must keep error_json format: {bad_sc_json:?}"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]]
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM scores").unwrap().rows,
+            vec![vec![JsonValue::Int(0)]]
+        );
+
+        // 4. Current erase_seq succeeds; malformed returns 400.
+        let bad_imp = http_call(
+            &db,
+            "POST",
+            "/api/v1/internal/shard/import",
+            "if_erase_seq=not-a-number",
+            span_body.as_bytes(),
+        );
+        assert_eq!(bad_imp.status, 400);
+        let ok_imp = http_call(
+            &db,
+            "POST",
+            "/api/v1/internal/shard/import",
+            &format!("if_erase_seq={seq1}"),
+            span_body.as_bytes(),
+        );
+        assert_eq!(ok_imp.status, 201);
+        let ok_sc = http_call(
+            &db,
+            "POST",
+            "/api/v1/scores",
+            &format!("if_erase_seq={seq1}"),
+            score_body.as_bytes(),
+        );
+        assert_eq!(ok_sc.status, 201);
+
+        // 5. Replicated apply ignores stale if_erase_seq on both endpoints.
+        let tid2 = TraceId([0x22; 16]).to_hex();
+        let sid2 = SpanId([0x22; 8]).to_hex();
+        let span_body2 = format!(
+            r#"[{{"trace_id":"{tid2}","span_id":"{sid2}","name":"imp-2","start_ns":1700000000000000002,"end_ns":1700000000000001002}}]"#
+        );
+        let score_body2 = format!(
+            r#"[{{"score_id":"s2","trace_id":"{tid2}","name":"acc","value_num":0.5,"source":"API","version_ns":1700000000000000002}}]"#
+        );
+        let (rep_imp, rep_sc) = {
+            let _rep_guard = crate::engine::ReplicatedApplyGuard::enter(1);
+            let r1 = http_call(
+                &db,
+                "POST",
+                "/api/v1/internal/shard/import",
+                &format!("if_erase_seq={seq0}"),
+                span_body2.as_bytes(),
+            );
+            let r2 = http_call(
+                &db,
+                "POST",
+                "/api/v1/scores",
+                &format!("if_erase_seq={seq0}"),
+                score_body2.as_bytes(),
+            );
+            (r1, r2)
+        };
+        assert_eq!(rep_imp.status, 201);
+        assert_eq!(rep_sc.status, 201);
+        assert_eq!(
+            db.query("SELECT count(*) FROM spans").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]]
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM scores").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]]
         );
 
         drop(db);
