@@ -4516,25 +4516,227 @@ pub(crate) fn validate_constant_regexes_in_select_pub(stmt: &SelectStmt) -> Resu
     validate_constant_regexes_in_select(stmt)
 }
 
+/// Fixed valid UTC timestamp (2024-01-01T00:00:00Z in nanoseconds) substituted for
+/// non-checked timestamp operands during level-3 upfront written-constant checks.
+const PLACEHOLDER_VALID_TIME_NS: i64 = 1_704_067_200_000_000_000;
+
+/// Returns `true` when `expr` is written directly as a literal, optionally negated as a numeric
+/// literal (`-1`, `-1.5`) or wrapped in casts to text types (`String`/`FixedString`, optionally
+/// `Nullable`/`LowCardinality`). Never evaluates calculated expressions or columns.
+fn is_written_literal_expr(expr: &Expr) -> bool {
+    if written_literal(expr).is_some() {
+        return true;
+    }
+    match expr {
+        Expr::UnaryNeg(inner) => matches!(
+            inner.as_ref(),
+            Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Float(_))
+        ),
+        Expr::Cast {
+            expr: inner,
+            target_type,
+        } if is_text_cast_target(target_type) => is_written_literal_expr(inner),
+        _ => false,
+    }
+}
+
+/// Evaluate a synthetic expression built solely from written literals and fixed placeholder
+/// operands through [`eval_expr`], returning any recorded evaluation error so `NULL`, `0`, and
+/// boundary values match row-evaluation semantics identically.
+fn check_const_expr_via_eval(expr: &Expr) -> Result<()> {
+    let row = RowMap::new();
+    let ctx = EvalContext::default();
+    let _ = eval_expr(expr, &row, &ctx);
+    if let Some(err) = ctx.take_eval_error() {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Upfront level-3 check for written-literal arguments of `TIMESTAMP` literals, `dateAdd`,
+/// `date_trunc`, `dateDiff`, `toStartOfInterval`, `time_bucket`, regex functions, and
+/// `LIKE ESCAPE`. Non-literal arguments are skipped; checked expressions run through
+/// [`eval_expr`] with fixed placeholders elsewhere (valid time, empty text, no time zone, and
+/// `1` for a non-constant `dateAdd` count).
+fn check_const_function_args_via_eval(name: &str, args: &[Expr]) -> Result<()> {
+    let valid_time = || Expr::Literal(Literal::Int(PLACEHOLDER_VALID_TIME_NS));
+    let empty_text = || Expr::Literal(Literal::Str(String::new()));
+    let up = name.to_ascii_uppercase();
+    let probe = match up.as_str() {
+        "TIMESTAMP_LIT" => {
+            let Some(arg0) = args.first() else {
+                return Ok(());
+            };
+            if !is_written_literal_expr(arg0) {
+                return Ok(());
+            }
+            Expr::Function {
+                name: "TIMESTAMP_LIT".into(),
+                args: vec![arg0.clone()],
+            }
+        }
+        "DATEADD" | "DATE_ADD" => {
+            if args.len() < 3 || !is_written_literal_expr(&args[0]) {
+                return Ok(());
+            }
+            let count_arg = if is_written_literal_expr(&args[1]) {
+                args[1].clone()
+            } else {
+                Expr::Literal(Literal::Int(1))
+            };
+            Expr::Function {
+                name: up,
+                args: vec![args[0].clone(), count_arg, valid_time()],
+            }
+        }
+        "DATE_TRUNC" => {
+            if args.len() < 2 || !is_written_literal_expr(&args[0]) {
+                return Ok(());
+            }
+            Expr::Function {
+                name: up,
+                args: vec![args[0].clone(), valid_time()],
+            }
+        }
+        "DATEDIFF" | "DATE_DIFF" => {
+            if args.len() < 3 || !is_written_literal_expr(&args[0]) {
+                return Ok(());
+            }
+            Expr::Function {
+                name: up,
+                args: vec![args[0].clone(), valid_time(), valid_time()],
+            }
+        }
+        "TOSTARTOFINTERVAL" => {
+            if args.len() < 2 {
+                return Ok(());
+            }
+            let second_arg = if is_written_literal_expr(&args[1]) {
+                args[1].clone()
+            } else if let Expr::Function {
+                name: iname,
+                args: iargs,
+            } = &args[1]
+                && iname.eq_ignore_ascii_case("INTERVAL")
+                && iargs.len() >= 2
+                && is_written_literal_expr(&iargs[1])
+            {
+                let count_arg = if is_written_literal_expr(&iargs[0]) {
+                    iargs[0].clone()
+                } else {
+                    Expr::Literal(Literal::Int(1))
+                };
+                Expr::Function {
+                    name: "INTERVAL".into(),
+                    args: vec![count_arg, iargs[1].clone()],
+                }
+            } else {
+                return Ok(());
+            };
+            Expr::Function {
+                name: up,
+                args: vec![valid_time(), second_arg],
+            }
+        }
+        "TIME_BUCKET" => {
+            if args.len() < 2 || !is_written_literal_expr(&args[0]) {
+                return Ok(());
+            }
+            Expr::Function {
+                name: up,
+                args: vec![args[0].clone(), valid_time()],
+            }
+        }
+        "REGEXP_LIKE" | "MATCH" => {
+            if args.len() < 2 || !is_written_literal_expr(&args[1]) {
+                return Ok(());
+            }
+            let mut probe_args = vec![empty_text(), args[1].clone()];
+            if let Some(flags) = args.get(2)
+                && is_written_literal_expr(flags)
+            {
+                probe_args.push(flags.clone());
+            }
+            Expr::Function {
+                name: up,
+                args: probe_args,
+            }
+        }
+        "EXTRACT" | "EXTRACTALL" | "COUNTMATCHES" => {
+            if args.len() < 2 || !is_written_literal_expr(&args[1]) {
+                return Ok(());
+            }
+            Expr::Function {
+                name: up,
+                args: vec![empty_text(), args[1].clone()],
+            }
+        }
+        "REGEXP_REPLACE" | "REPLACE_REGEXP_ALL" | "REPLACEREGEXPALL" => {
+            if args.len() < 3 || !is_written_literal_expr(&args[1]) {
+                return Ok(());
+            }
+            let mut probe_args = vec![empty_text(), args[1].clone(), empty_text()];
+            if let Some(flags) = args.get(3)
+                && is_written_literal_expr(flags)
+            {
+                probe_args.push(flags.clone());
+            }
+            Expr::Function {
+                name: up,
+                args: probe_args,
+            }
+        }
+        "__LIKE_ESCAPE__"
+        | "__ILIKE_ESCAPE__"
+        | "__NOT_LIKE_ESCAPE__"
+        | "__NOT_ILIKE_ESCAPE__" => {
+            if args.len() < 3 || !is_written_literal_expr(&args[2]) {
+                return Ok(());
+            }
+            Expr::Function {
+                name: up,
+                args: vec![empty_text(), empty_text(), args[2].clone()],
+            }
+        }
+        _ => return Ok(()),
+    };
+    check_const_expr_via_eval(&probe)
+}
+
 /// Pre-validate all constant regex patterns (`~`, `~*`, `!~`, `!~*`, `REGEXP`, `REGEXP_LIKE`, `MATCH`)
 /// at query start so invalid regexes ALWAYS fail with a clean error instead of flipping to `true` on `!~`!
 fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
+    validate_constant_regexes_in_expr_with_const_args(expr, false)
+}
+
+fn validate_constant_regexes_in_expr_with_const_args(
+    expr: &Expr,
+    check_const_args: bool,
+) -> Result<()> {
     match expr {
         Expr::Binary { left, op, right } => {
-            validate_constant_regexes_in_expr(left)?;
-            validate_constant_regexes_in_expr(right)?;
+            validate_constant_regexes_in_expr_with_const_args(left, check_const_args)?;
+            validate_constant_regexes_in_expr_with_const_args(right, check_const_args)?;
             if matches!(
                 op,
                 BinOp::Regex | BinOp::IRegex | BinOp::NotRegex | BinOp::NotIRegex
-            ) && let Expr::Literal(Literal::Str(pat)) = right.as_ref()
-            {
-                let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
-                crate::query::regex::LinearRegex::compile(pat, ci)?;
+            ) {
+                if let Expr::Literal(Literal::Str(pat)) = right.as_ref() {
+                    let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
+                    crate::query::regex::LinearRegex::compile(pat, ci)?;
+                } else if check_const_args && is_written_literal_expr(right) {
+                    let probe = Expr::Binary {
+                        left: Box::new(Expr::Literal(Literal::Str(String::new()))),
+                        op: *op,
+                        right: Box::new(right.as_ref().clone()),
+                    };
+                    check_const_expr_via_eval(&probe)?;
+                }
             }
         }
         Expr::Function { name, args } => {
             for a in args {
-                validate_constant_regexes_in_expr(a)?;
+                validate_constant_regexes_in_expr_with_const_args(a, check_const_args)?;
             }
             if matches!(name.as_str(), "REGEXP_LIKE" | "MATCH")
                 && let Some(Expr::Literal(Literal::Str(pat))) = args.get(1)
@@ -4626,23 +4828,31 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
                     }
                 }
             }
+            if check_const_args {
+                check_const_function_args_via_eval(name, args)?;
+            }
+        }
+        Expr::Cast { expr: e, .. } => {
+            validate_constant_regexes_in_expr_with_const_args(e, check_const_args)?;
+            if check_const_args && is_written_literal_expr(e) {
+                check_const_expr_via_eval(expr)?;
+            }
         }
         Expr::Not(e)
         | Expr::UnaryNeg(e)
-        | Expr::Cast { expr: e, .. }
         | Expr::IsNull { expr: e, .. }
         | Expr::InList { expr: e, .. }
         | Expr::NotInList { expr: e, .. }
         | Expr::CountDistinct(e)
         | Expr::Lambda { body: e, .. } => {
-            validate_constant_regexes_in_expr(e)?;
+            validate_constant_regexes_in_expr_with_const_args(e, check_const_args)?;
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            validate_constant_regexes_in_expr(expr)?;
-            validate_constant_regexes_in_expr(low)?;
-            validate_constant_regexes_in_expr(high)?;
+            validate_constant_regexes_in_expr_with_const_args(expr, check_const_args)?;
+            validate_constant_regexes_in_expr_with_const_args(low, check_const_args)?;
+            validate_constant_regexes_in_expr_with_const_args(high, check_const_args)?;
         }
         Expr::Case {
             operand,
@@ -4650,18 +4860,18 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
             else_expr,
         } => {
             if let Some(op) = operand {
-                validate_constant_regexes_in_expr(op)?;
+                validate_constant_regexes_in_expr_with_const_args(op, check_const_args)?;
             }
             for (c, v) in branches {
-                validate_constant_regexes_in_expr(c)?;
-                validate_constant_regexes_in_expr(v)?;
+                validate_constant_regexes_in_expr_with_const_args(c, check_const_args)?;
+                validate_constant_regexes_in_expr_with_const_args(v, check_const_args)?;
             }
             if let Some(e) = else_expr {
-                validate_constant_regexes_in_expr(e)?;
+                validate_constant_regexes_in_expr_with_const_args(e, check_const_args)?;
             }
         }
         Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
-            validate_constant_regexes_in_expr(expr)?;
+            validate_constant_regexes_in_expr_with_const_args(expr, check_const_args)?;
             validate_constant_regexes_in_select(subquery)?;
         }
         Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
@@ -4674,14 +4884,14 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
             ..
         } => {
             for a in args {
-                validate_constant_regexes_in_expr(a)?;
+                validate_constant_regexes_in_expr_with_const_args(a, check_const_args)?;
             }
             for pe in partition_by_exprs {
-                validate_constant_regexes_in_expr(pe)?;
+                validate_constant_regexes_in_expr_with_const_args(pe, check_const_args)?;
             }
             for ob in order_by {
                 if let Some(ref e) = ob.expr {
-                    validate_constant_regexes_in_expr(e)?;
+                    validate_constant_regexes_in_expr_with_const_args(e, check_const_args)?;
                 }
             }
         }
@@ -4691,6 +4901,10 @@ fn validate_constant_regexes_in_expr(expr: &Expr) -> Result<()> {
 }
 
 fn validate_constant_regexes_in_select(stmt: &SelectStmt) -> Result<()> {
+    let check_const_args = crate::cluster::apply_level::in_scoped_apply_level()
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_CONSTANT_ARGUMENT_CHECKS,
+        );
     for cte in &stmt.ctes {
         validate_constant_regexes_in_select(&cte.query)?;
     }
@@ -4702,34 +4916,42 @@ fn validate_constant_regexes_in_select(stmt: &SelectStmt) -> Result<()> {
             validate_constant_regexes_in_select(sub)?;
         }
         if let Some(ref on) = j.on {
-            validate_constant_regexes_in_expr(on)?;
+            validate_constant_regexes_in_expr_with_const_args(on, check_const_args)?;
         }
     }
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, .. } = p {
-            validate_constant_regexes_in_expr(expr)?;
+            validate_constant_regexes_in_expr_with_const_args(expr, check_const_args)?;
         }
     }
     if let Some(ref w) = stmt.where_clause {
-        validate_constant_regexes_in_expr(w)?;
+        validate_constant_regexes_in_expr_with_const_args(w, check_const_args)?;
     }
     for ge in &stmt.group_by_exprs {
-        validate_constant_regexes_in_expr(ge)?;
+        validate_constant_regexes_in_expr_with_const_args(ge, check_const_args)?;
     }
     if let Some(ref h) = stmt.having {
-        validate_constant_regexes_in_expr(h)?;
+        validate_constant_regexes_in_expr_with_const_args(h, check_const_args)?;
     }
     for ob in &stmt.order_by {
         if let Some(ref oe) = ob.expr {
-            validate_constant_regexes_in_expr(oe)?;
+            validate_constant_regexes_in_expr_with_const_args(oe, check_const_args)?;
         }
     }
     for aj in &stmt.array_joins {
-        validate_temporal_fn_tz_args_in_expr(&aj.expr, false)?;
+        if check_const_args {
+            validate_constant_regexes_in_expr_with_const_args(&aj.expr, true)?;
+        } else {
+            validate_temporal_fn_tz_args_in_expr(&aj.expr, false)?;
+        }
     }
     if let Some((_, ref limit_by_exprs)) = stmt.limit_by {
         for lbe in limit_by_exprs {
-            validate_temporal_fn_tz_args_in_expr(lbe, false)?;
+            if check_const_args {
+                validate_constant_regexes_in_expr_with_const_args(lbe, true)?;
+            } else {
+                validate_temporal_fn_tz_args_in_expr(lbe, false)?;
+            }
         }
     }
     for (_, right_sel) in &stmt.set_ops {

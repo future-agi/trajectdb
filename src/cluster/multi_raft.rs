@@ -125300,6 +125300,928 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn setup_const_arg_test_db(db_dir: &Path, flushed: bool) -> Arc<TrajectDb> {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(db_dir)).unwrap());
+        // 2025-09-03 09:00:00 UTC (older than December 2026, no _version).
+        let old_ts_ns: u64 = 1_756_890_000_000_000_000;
+        db.ingest_span(Span {
+            trace_id: TraceId([1; 16]),
+            span_id: SpanId([1; 8]),
+            name: "old_span".into(),
+            start_ns: old_ts_ns,
+            end_ns: old_ts_ns + 1_000,
+            ..Default::default()
+        })
+        .unwrap();
+        if flushed {
+            db.flush().unwrap();
+        }
+        db.query("CREATE TABLE labels (span_id String)").unwrap();
+        db.query("INSERT INTO labels VALUES ('keep_1'), ('keep_2')")
+            .unwrap();
+        db
+    }
+
+    fn apply_ddl_entries_at_level(
+        db: Arc<TrajectDb>,
+        raft_dir: &Path,
+        apply_level: u32,
+        sqls: &[&str],
+    ) -> Arc<ShardRaftGroup> {
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            HashMap::from([(1u64, "127.0.0.1:19991".to_string())]),
+            raft_dir,
+            db,
+        );
+        cfg.apply_level_max_override = Some(apply_level);
+        let group = ShardRaftGroup::open(cfg).unwrap();
+        let entries: Vec<RaftLogEntry> = sqls
+            .iter()
+            .enumerate()
+            .map(|(i, sql)| RaftLogEntry {
+                index: (i + 1) as u64,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, (*sql).into(), None)
+                    .to_log_bytes(apply_level),
+            })
+            .collect();
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            leader_commit: entries.len() as u64,
+            entries,
+        };
+        let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success && should_apply);
+        group.apply_committed().unwrap();
+        group
+    }
+
+    fn applied_error_debug(group: &ShardRaftGroup, index: u64) -> Option<String> {
+        group
+            .runtime
+            .lock()
+            .unwrap()
+            .applied_errors
+            .get(&index)
+            .map(|e| format!("{e:?}"))
+    }
+
+    fn label_ids(db: &TrajectDb) -> Vec<String> {
+        db.query("SELECT span_id FROM labels ORDER BY span_id")
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| match &r[0] {
+                JsonValue::String(s) => s.clone(),
+                other => other.to_canonical_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn constant_argument_checks_mv_and_delete_levels_1_2_vs_3_mem_and_flushed() {
+        let dir = temp_dir("const_arg_mv_delete_l123");
+        let conditions: [(&str, &str, &str, bool); 3] = [
+            // (label, mv_cond, del_cond, fails_in_mem_at_level_1)
+            (
+                "dateadd_fortnight",
+                "dateAdd('fortnight', 1, start_time) > 0",
+                "dateAdd('fortnight', 1, start_ns) > 0",
+                true,
+            ),
+            (
+                "timestamp_lit",
+                "start_time < TIMESTAMP '2026-13-45 00:00:00'",
+                "start_ns < TIMESTAMP '2026-13-45 00:00:00'",
+                true,
+            ),
+            (
+                "cast_datetime",
+                "start_time < CAST('2026-13-45' AS DateTime)",
+                "start_ns < CAST('2026-13-45' AS DateTime)",
+                false,
+            ),
+        ];
+
+        for (cond_name, mv_cond, del_cond, fails_l1_mem) in conditions {
+            let mv_select = format!(
+                "SELECT span_id FROM spans WHERE {mv_cond} AND start_time >= '2026-12-01'"
+            );
+            let del_select = format!(
+                "SELECT span_id FROM spans WHERE {del_cond} AND start_ns >= '2026-12-01'"
+            );
+            let mv_sql = format!("CREATE MATERIALIZED VIEW v AS {mv_select}");
+            let del_sql = format!("DELETE FROM labels WHERE span_id NOT IN ({del_select})");
+
+            for apply_level in [1u32, 2u32, 3u32] {
+                for flushed in [false, true] {
+                    let mode = if flushed { "disk" } else { "mem" };
+                    let expect_refused = match apply_level {
+                        1 => !flushed && fails_l1_mem,
+                        2 => !flushed,
+                        3 => true,
+                        _ => unreachable!(),
+                    };
+
+                    // 1. CREATE MATERIALIZED VIEW (new DB per case)
+                    {
+                        let tag = format!("mv_{cond_name}_l{apply_level}_{mode}");
+                        let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                        let group = apply_ddl_entries_at_level(
+                            db.clone(),
+                            &dir.join(format!("{tag}_raft")),
+                            apply_level,
+                            &[&mv_sql, "INSERT INTO labels VALUES ('after_mv')"],
+                        );
+                        assert!(!db.is_multi_raft_apply_halted(), "{tag}: apply must not halt");
+                        assert_eq!(group.last_applied_index(), 2, "{tag}: apply must continue");
+                        let view_res = db.query("SELECT span_id FROM v");
+                        if expect_refused {
+                            assert!(
+                                view_res.is_err(),
+                                "{tag}: expected CREATE MATERIALIZED VIEW to be refused"
+                            );
+                            let err = applied_error_debug(&group, 1)
+                                .unwrap_or_else(|| panic!("{tag}: expected recorded refusal"));
+                            assert!(!err.contains("correlated"), "{tag}: unexpected error {err}");
+                        } else {
+                            let rows = view_res
+                                .unwrap_or_else(|e| panic!("{tag}: expected empty MV, got {e}"))
+                                .rows;
+                            assert!(rows.is_empty(), "{tag}: expected empty MV");
+                        }
+                        assert_eq!(
+                            label_ids(&db),
+                            vec!["after_mv", "keep_1", "keep_2"],
+                            "{tag}: sentinel entry must apply cleanly"
+                        );
+                        drop(group);
+                    }
+
+                    // 2. DELETE FROM labels WHERE span_id NOT IN (...) (new DB per case)
+                    {
+                        let tag = format!("del_{cond_name}_l{apply_level}_{mode}");
+                        let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                        let group = apply_ddl_entries_at_level(
+                            db.clone(),
+                            &dir.join(format!("{tag}_raft")),
+                            apply_level,
+                            &[&del_sql, "INSERT INTO labels VALUES ('after_del')"],
+                        );
+                        assert!(!db.is_multi_raft_apply_halted(), "{tag}: apply must not halt");
+                        assert_eq!(group.last_applied_index(), 2, "{tag}: apply must continue");
+                        let got = label_ids(&db);
+                        if expect_refused {
+                            let err = applied_error_debug(&group, 1)
+                                .unwrap_or_else(|| panic!("{tag}: expected recorded refusal"));
+                            assert!(!err.contains("correlated"), "{tag}: unexpected error {err}");
+                            assert_eq!(
+                                got,
+                                vec!["after_del", "keep_1", "keep_2"],
+                                "{tag}: refused DELETE must leave labels unchanged"
+                            );
+                        } else {
+                            assert!(
+                                applied_error_debug(&group, 1).is_none(),
+                                "{tag}: expected DELETE to succeed, got {:?}",
+                                applied_error_debug(&group, 1)
+                            );
+                            assert_eq!(
+                                got,
+                                vec!["after_del"],
+                                "{tag}: accepted DELETE must remove pre-existing labels"
+                            );
+                        }
+                        drop(group);
+                    }
+                }
+            }
+
+            // 3. REFRESH MATERIALIZED VIEW at level 3 refuses a view created empty at level 2
+            //    even when spans are flushed and no row reaches the mistake.
+            {
+                let tag = format!("refresh_{cond_name}");
+                let db = setup_const_arg_test_db(&dir.join(&tag), true);
+                let raft_dir = dir.join(format!("{tag}_raft"));
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19991".to_string())]),
+                    &raft_dir,
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(3);
+                let group = ShardRaftGroup::open(cfg).unwrap();
+                let entries = vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, mv_sql.clone(), None)
+                            .to_log_bytes(2),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "REFRESH MATERIALIZED VIEW v".into(),
+                            None,
+                        )
+                        .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "INSERT INTO labels VALUES ('after_refresh')".into(),
+                            None,
+                        )
+                        .to_log_bytes(3),
+                    },
+                ];
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    leader_commit: 3,
+                    entries,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert!(!db.is_multi_raft_apply_halted(), "{tag}: apply must not halt");
+                assert_eq!(group.last_applied_index(), 3);
+                assert!(
+                    applied_error_debug(&group, 1).is_none(),
+                    "{tag}: level-2 MV creation on flushed spans must succeed"
+                );
+                assert!(
+                    applied_error_debug(&group, 2).is_some(),
+                    "{tag}: level-3 REFRESH must refuse stored bad-constant view"
+                );
+                assert_eq!(label_ids(&db), vec!["after_refresh", "keep_1", "keep_2"]);
+                drop(group);
+            }
+
+            // 4. Outside a Multi-Raft entry, flushed spans keep existing behavior unchanged.
+            {
+                let tag = format!("direct_{cond_name}");
+                let db = setup_const_arg_test_db(&dir.join(&tag), true);
+                db.query(&mv_sql)
+                    .unwrap_or_else(|e| panic!("{tag}: direct flushed MV must stay unchanged: {e}"));
+                assert!(db.query("SELECT span_id FROM v").unwrap().rows.is_empty());
+                db.query(&del_sql)
+                    .unwrap_or_else(|e| panic!("{tag}: direct flushed DELETE must stay unchanged: {e}"));
+                assert!(label_ids(&db).is_empty());
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_argument_checks_level3_replay_execute_and_migration() {
+        let dir = temp_dir("const_arg_l3_replay_exec_mig");
+        let conditions: [(&str, &str, &str); 3] = [
+            (
+                "dateadd_fortnight",
+                "dateAdd('fortnight', 1, start_time) > 0",
+                "dateAdd('fortnight', 1, start_ns) > 0",
+            ),
+            (
+                "timestamp_lit",
+                "start_time < TIMESTAMP '2026-13-45 00:00:00'",
+                "start_ns < TIMESTAMP '2026-13-45 00:00:00'",
+            ),
+            (
+                "cast_datetime",
+                "start_time < CAST('2026-13-45' AS DateTime)",
+                "start_ns < CAST('2026-13-45' AS DateTime)",
+            ),
+        ];
+
+        for (cond_name, mv_cond, del_cond) in conditions {
+            let mv_sql = format!(
+                "CREATE MATERIALIZED VIEW v AS SELECT span_id FROM spans WHERE {mv_cond} AND start_time >= '2026-12-01'"
+            );
+            let del_sql = format!(
+                "DELETE FROM labels WHERE span_id NOT IN (SELECT span_id FROM spans WHERE {del_cond} AND start_ns >= '2026-12-01')"
+            );
+
+            for (stmt_name, stmt_sql, is_mv) in [
+                ("mv", mv_sql.as_str(), true),
+                ("del", del_sql.as_str(), false),
+            ] {
+                for flushed in [false, true] {
+                    let mode = if flushed { "disk" } else { "mem" };
+
+                    // (a) Entry runs twice (rewind applied_index.state and replay)
+                    {
+                        let tag = format!("replay_{stmt_name}_{cond_name}_{mode}");
+                        let db_dir = dir.join(&tag);
+                        let raft_dir = dir.join(format!("{tag}_raft"));
+                        let watermark;
+                        {
+                            let db = setup_const_arg_test_db(&db_dir, flushed);
+                            let group = apply_ddl_entries_at_level(
+                                db.clone(),
+                                &raft_dir,
+                                3,
+                                &[stmt_sql, "INSERT INTO labels VALUES ('after_first')"],
+                            );
+                            watermark = group.persist_dir.join("applied_index.state");
+                            assert!(!db.is_multi_raft_apply_halted(), "{tag}: run 1 halted");
+                            assert_eq!(group.last_applied_index(), 2);
+                            let err = applied_error_debug(&group, 1)
+                                .unwrap_or_else(|| panic!("{tag}: run 1 must record refusal"));
+                            assert!(!err.contains("correlated"), "{tag}: unexpected error {err}");
+                            if is_mv {
+                                assert!(db.query("SELECT span_id FROM v").is_err());
+                            }
+                            assert_eq!(label_ids(&db), vec!["after_first", "keep_1", "keep_2"]);
+                        }
+                        // Rewind applied_index to 0, reopen, and replay entry 1 + entry 2.
+                        persist_applied_index(&watermark, 0).unwrap();
+                        {
+                            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+                            let mut cfg = ShardRaftConfig::new(
+                                0,
+                                2,
+                                "127.0.0.1:0",
+                                HashMap::from([(1u64, "127.0.0.1:19991".to_string())]),
+                                &raft_dir,
+                                db.clone(),
+                            );
+                            cfg.apply_level_max_override = Some(3);
+                            let group = ShardRaftGroup::open(cfg).unwrap();
+                            assert_eq!(group.last_applied_index(), 0);
+                            let hb = AppendEntriesReq {
+                                term: 1,
+                                leader_id: 1,
+                                prev_log_index: 2,
+                                prev_log_term: 1,
+                                entries: Vec::new(),
+                                leader_commit: 2,
+                            };
+                            let (resp, should_apply) =
+                                group.handle_append_entries_deferred(&hb).unwrap();
+                            assert!(resp.success && should_apply);
+                            group.apply_committed().unwrap();
+                            assert!(!db.is_multi_raft_apply_halted(), "{tag}: replay halted");
+                            assert_eq!(group.last_applied_index(), 2);
+                            let err = applied_error_debug(&group, 1)
+                                .unwrap_or_else(|| panic!("{tag}: replayed entry 1 must refuse"));
+                            assert!(!err.contains("correlated"), "{tag}: unexpected error {err}");
+                            if is_mv {
+                                assert!(
+                                    db.query("SELECT span_id FROM v").is_err(),
+                                    "{tag}: replayed MV must remain refused"
+                                );
+                            }
+                            let got = label_ids(&db);
+                            assert!(
+                                got.iter().any(|s| s == "keep_1")
+                                    && got.iter().any(|s| s == "keep_2"),
+                                "{tag}: labels must remain unchanged after replay, got {got:?}"
+                            );
+                        }
+                    }
+
+                    // (b) Through EXECUTE (PREPARE + EXECUTE + sentinel)
+                    {
+                        let tag = format!("exec_{stmt_name}_{cond_name}_{mode}");
+                        let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                        let prep_sql = format!("PREPARE p_bad AS {stmt_sql}");
+                        let group = apply_ddl_entries_at_level(
+                            db.clone(),
+                            &dir.join(format!("{tag}_raft")),
+                            3,
+                            &[
+                                &prep_sql,
+                                "EXECUTE p_bad",
+                                "INSERT INTO labels VALUES ('after_exec')",
+                            ],
+                        );
+                        assert!(!db.is_multi_raft_apply_halted(), "{tag}: EXECUTE halted");
+                        assert_eq!(group.last_applied_index(), 3);
+                        let err = applied_error_debug(&group, 2)
+                            .unwrap_or_else(|| panic!("{tag}: EXECUTE must record a refusal"));
+                        assert!(!err.contains("correlated"), "{tag}: unexpected error {err}");
+                        if is_mv {
+                            assert!(db.query("SELECT span_id FROM v").is_err());
+                        }
+                        assert_eq!(
+                            label_ids(&db),
+                            vec!["after_exec", "keep_1", "keep_2"],
+                            "{tag}: EXECUTE must leave labels unchanged"
+                        );
+                        drop(group);
+                    }
+
+                    // (c) In a migration (POST /api/v1/admin/migrations/record + sentinel)
+                    {
+                        let tag = format!("mig_{stmt_name}_{cond_name}_{mode}");
+                        let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                        let mut cfg = ShardRaftConfig::new(
+                            0,
+                            2,
+                            "127.0.0.1:0",
+                            HashMap::from([(1u64, "127.0.0.1:19991".to_string())]),
+                            dir.join(format!("{tag}_raft")),
+                            db.clone(),
+                        );
+                        cfg.apply_level_max_override = Some(3);
+                        let group = ShardRaftGroup::open(cfg).unwrap();
+                        let mig_body = JsonValue::Object(BTreeMap::from([
+                            ("version".into(), JsonValue::String(format!("v_{tag}"))),
+                            (
+                                "statements".into(),
+                                JsonValue::Array(vec![JsonValue::String(stmt_sql.to_string())]),
+                            ),
+                        ]))
+                        .to_canonical_string();
+                        let mig_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/admin/migrations/record".into(),
+                            query: String::new(),
+                            body_b64: crate::codec::base64::base64_encode(mig_body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(ReplicatedPrincipal {
+                                actor: "admin".into(),
+                                resolved_role: None,
+                                is_admin: true,
+                                is_superuser: true,
+                                can_write: true,
+                                tenant_scopes: Vec::new(),
+                                unscoped_single_tenant: false,
+                                auth_method: "test".into(),
+                            }),
+                        };
+                        let entries = vec![
+                            RaftLogEntry {
+                                index: 1,
+                                term: 1,
+                                command: mig_cmd.to_log_bytes(3),
+                            },
+                            RaftLogEntry {
+                                index: 2,
+                                term: 1,
+                                command: MultiRaftCmd::execute_ddl(
+                                    1,
+                                    "INSERT INTO labels VALUES ('after_mig')".into(),
+                                    None,
+                                )
+                                .to_log_bytes(3),
+                            },
+                        ];
+                        let ae = AppendEntriesReq {
+                            term: 1,
+                            leader_id: 1,
+                            prev_log_index: 0,
+                            prev_log_term: 0,
+                            leader_commit: 2,
+                            entries,
+                        };
+                        let (resp, should_apply) =
+                            group.handle_append_entries_deferred(&ae).unwrap();
+                        assert!(resp.success && should_apply);
+                        group.apply_committed().unwrap();
+                        assert!(!db.is_multi_raft_apply_halted(), "{tag}: migration halted");
+                        assert_eq!(group.last_applied_index(), 2);
+                        let (http_status, body_bytes) = group
+                            .applied_http_response(1)
+                            .expect("migration entry must record HTTP response");
+                        let body_txt = String::from_utf8_lossy(&body_bytes);
+                        assert_eq!(
+                            http_status, 400,
+                            "{tag}: migration with invalid constant must return 400, got {body_txt}"
+                        );
+                        assert!(
+                            !body_txt.contains("correlated"),
+                            "{tag}: unexpected migration error {body_txt}"
+                        );
+                        if is_mv {
+                            assert!(db.query("SELECT span_id FROM v").is_err());
+                        }
+                        assert_eq!(
+                            label_ids(&db),
+                            vec!["after_mig", "keep_1", "keep_2"],
+                            "{tag}: refused migration must leave labels unchanged"
+                        );
+                        drop(group);
+                    }
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_argument_checks_level3_extra_refusals_accepts_and_clauses() {
+        let dir = temp_dir("const_arg_l3_extras");
+
+        // 1. Additional invalid constant expressions refused at level 3 (both mem and flushed,
+        //    new DB per case), including ARRAY JOIN, LIMIT BY, text-cast wrappers, dateDiff,
+        //    and LIKE ESCAPE.
+        let refused_selects: [(&str, &str, &str); 14] = [
+            (
+                "tostartofinterval_fortnights",
+                "SELECT span_id FROM spans WHERE toStartOfInterval(start_time, '5 fortnights') > 0 AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE toStartOfInterval(start_ns, '5 fortnights') > 0 AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "tostartofinterval_zero",
+                "SELECT span_id FROM spans WHERE toStartOfInterval(start_time, 0) > 0 AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE toStartOfInterval(start_ns, 0) > 0 AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "tostartofinterval_neg",
+                "SELECT span_id FROM spans WHERE toStartOfInterval(start_time, -1) > 0 AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE toStartOfInterval(start_ns, -1) > 0 AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "date_trunc_fortnight",
+                "SELECT span_id FROM spans WHERE date_trunc('fortnight', start_time) > 0 AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE date_trunc('fortnight', start_ns) > 0 AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "date_trunc_cast_fortnight",
+                "SELECT span_id FROM spans WHERE date_trunc(CAST('fortnight' AS String), start_time) > 0 AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE date_trunc(CAST('fortnight' AS String), start_ns) > 0 AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "time_bucket_zero",
+                "SELECT span_id FROM spans WHERE time_bucket(0, start_time) > 0 AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE time_bucket(0, start_ns) > 0 AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "regex_unclosed",
+                "SELECT span_id FROM spans WHERE name ~ '(' AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE name ~ '(' AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "regex_cast_unclosed",
+                "SELECT span_id FROM spans WHERE name ~ CAST('(' AS String) AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE name ~ CAST('(' AS String) AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "datediff_fortnight",
+                "SELECT span_id FROM spans WHERE dateDiff('fortnight', start_time, end_time) > 0 AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE dateDiff('fortnight', start_ns, end_ns) > 0 AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "dateadd_cast_fortnight",
+                "SELECT span_id FROM spans WHERE dateAdd(CAST('fortnight' AS String), 1, start_time) > 0 AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE dateAdd(CAST('fortnight' AS String), 1, start_ns) > 0 AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "like_escape_cast_two_chars",
+                "SELECT span_id FROM spans WHERE name LIKE '%a%' ESCAPE CAST('ab' AS String) AND start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans WHERE name LIKE '%a%' ESCAPE CAST('ab' AS String) AND start_ns >= '2026-12-01'",
+            ),
+            (
+                "array_join_bad_dateadd",
+                "SELECT span_id FROM spans ARRAY JOIN [dateAdd('fortnight', 1, start_time)] AS x WHERE start_time >= '2026-12-01'",
+                "SELECT span_id FROM spans ARRAY JOIN [dateAdd('fortnight', 1, start_ns)] AS x WHERE start_ns >= '2026-12-01'",
+            ),
+            (
+                "limit_by_bad_regex",
+                "SELECT span_id FROM spans WHERE start_time >= '2026-12-01' LIMIT 1 BY name ~ '('",
+                "SELECT span_id FROM spans WHERE start_ns >= '2026-12-01' LIMIT 1 BY name ~ '('",
+            ),
+            (
+                "limit_by_bad_dateadd",
+                "SELECT span_id FROM spans WHERE start_time >= '2026-12-01' LIMIT 1 BY dateAdd('fortnight', 1, start_time)",
+                "SELECT span_id FROM spans WHERE start_ns >= '2026-12-01' LIMIT 1 BY dateAdd('fortnight', 1, start_ns)",
+            ),
+        ];
+
+        for (case_name, mv_select, del_select) in refused_selects {
+            let mv_sql = format!("CREATE MATERIALIZED VIEW v AS {mv_select}");
+            let del_sql = format!("DELETE FROM labels WHERE span_id NOT IN ({del_select})");
+            for flushed in [false, true] {
+                let mode = if flushed { "disk" } else { "mem" };
+
+                // MV
+                {
+                    let tag = format!("ref_mv_{case_name}_{mode}");
+                    let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                    let group = apply_ddl_entries_at_level(
+                        db.clone(),
+                        &dir.join(format!("{tag}_raft")),
+                        3,
+                        &[&mv_sql, "INSERT INTO labels VALUES ('ok')"],
+                    );
+                    assert!(!db.is_multi_raft_apply_halted(), "{tag}: halted");
+                    assert_eq!(group.last_applied_index(), 2);
+                    let err = applied_error_debug(&group, 1)
+                        .unwrap_or_else(|| panic!("{tag}: expected recorded refusal"));
+                    assert!(!err.contains("correlated"), "{tag}: unexpected error {err}");
+                    assert!(
+                        db.query("SELECT span_id FROM v").is_err(),
+                        "{tag}: expected MV refusal"
+                    );
+                    assert_eq!(label_ids(&db), vec!["keep_1", "keep_2", "ok"]);
+                    drop(group);
+                }
+
+                // DELETE
+                {
+                    let tag = format!("ref_del_{case_name}_{mode}");
+                    let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                    let group = apply_ddl_entries_at_level(
+                        db.clone(),
+                        &dir.join(format!("{tag}_raft")),
+                        3,
+                        &[&del_sql, "INSERT INTO labels VALUES ('ok')"],
+                    );
+                    assert!(!db.is_multi_raft_apply_halted(), "{tag}: halted");
+                    assert_eq!(group.last_applied_index(), 2);
+                    let err = applied_error_debug(&group, 1)
+                        .unwrap_or_else(|| panic!("{tag}: expected recorded refusal"));
+                    assert!(!err.contains("correlated"), "{tag}: unexpected error {err}");
+                    assert_eq!(
+                        label_ids(&db),
+                        vec!["keep_1", "keep_2", "ok"],
+                        "{tag}: expected DELETE refusal leaving labels intact"
+                    );
+                    drop(group);
+                }
+            }
+        }
+
+        // 2. Timezone branch runs first at level 3 (checks sit outside the else-if chain).
+        {
+            let tag = "tz_first_tostartofinterval";
+            let db = setup_const_arg_test_db(&dir.join(tag), true);
+            let mv_sql = "CREATE MATERIALIZED VIEW v AS SELECT span_id FROM spans WHERE toStartOfInterval(start_time, '5 fortnights', 'America/New_York') > 0 AND start_time >= '2026-12-01'";
+            let group = apply_ddl_entries_at_level(
+                db.clone(),
+                &dir.join(format!("{tag}_raft")),
+                3,
+                &[mv_sql],
+            );
+            assert!(!db.is_multi_raft_apply_halted());
+            let err_msg = applied_error_debug(&group, 1)
+                .expect("expected refusal for non-UTC timezone on toStartOfInterval");
+            assert!(
+                err_msg.contains("non-UTC timezone"),
+                "expected timezone refusal before interval unit check, got: {err_msg}"
+            );
+            drop(group);
+        }
+
+        // 3. Calculated constant `date_trunc(concat('fort', 'night'), start_time)`:
+        //    level 3 leaves it exactly as at level 2 (flushed: succeeds empty / deletes labels;
+        //    in memory: refused).
+        {
+            let mv_sql = "CREATE MATERIALIZED VIEW v AS SELECT span_id FROM spans WHERE date_trunc(concat('fort', 'night'), start_time) > 0 AND start_time >= '2026-12-01'";
+            let del_sql = "DELETE FROM labels WHERE span_id NOT IN (SELECT span_id FROM spans WHERE date_trunc(concat('fort', 'night'), start_ns) > 0 AND start_ns >= '2026-12-01')";
+            for apply_level in [2u32, 3u32] {
+                for flushed in [false, true] {
+                    let mode = if flushed { "disk" } else { "mem" };
+
+                    // MV
+                    {
+                        let tag = format!("calc_mv_l{apply_level}_{mode}");
+                        let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                        let group = apply_ddl_entries_at_level(
+                            db.clone(),
+                            &dir.join(format!("{tag}_raft")),
+                            apply_level,
+                            &[mv_sql, "INSERT INTO labels VALUES ('ok')"],
+                        );
+                        assert!(!db.is_multi_raft_apply_halted());
+                        if flushed {
+                            assert!(
+                                db.query("SELECT span_id FROM v").unwrap().rows.is_empty(),
+                                "{tag}: flushed calculated date_trunc must match level 2"
+                            );
+                        } else {
+                            assert!(
+                                db.query("SELECT span_id FROM v").is_err(),
+                                "{tag}: in-memory calculated date_trunc must refuse as at level 2"
+                            );
+                        }
+                        drop(group);
+                    }
+
+                    // DELETE
+                    {
+                        let tag = format!("calc_del_l{apply_level}_{mode}");
+                        let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                        let group = apply_ddl_entries_at_level(
+                            db.clone(),
+                            &dir.join(format!("{tag}_raft")),
+                            apply_level,
+                            &[del_sql, "INSERT INTO labels VALUES ('ok')"],
+                        );
+                        assert!(!db.is_multi_raft_apply_halted());
+                        if flushed {
+                            assert!(
+                                applied_error_debug(&group, 1).is_none(),
+                                "{tag}: flushed calculated date_trunc DELETE must succeed as at level 2, got {:?}",
+                                applied_error_debug(&group, 1)
+                            );
+                            assert_eq!(label_ids(&db), vec!["ok"]);
+                        } else {
+                            let err = applied_error_debug(&group, 1)
+                                .unwrap_or_else(|| panic!("{tag}: in-memory must refuse"));
+                            assert!(!err.contains("correlated"), "{tag}: unexpected error {err}");
+                            assert_eq!(label_ids(&db), vec!["keep_1", "keep_2", "ok"]);
+                        }
+                        drop(group);
+                    }
+                }
+            }
+        }
+
+        // 4. Level 3 accepts `toStartOfInterval(start_time, INTERVAL 1 MONTH)` and
+        //    `dateAdd('fortnight', NULL, start_time)` in both memory and flushed states.
+        for (case_name, mv_cond, del_cond) in [
+            (
+                "tostartofinterval_interval_month",
+                "toStartOfInterval(start_time, INTERVAL 1 MONTH) > 0",
+                "toStartOfInterval(start_ns, INTERVAL 1 MONTH) > 0",
+            ),
+            (
+                "dateadd_fortnight_null_count",
+                "dateAdd('fortnight', NULL, start_time) > 0",
+                "dateAdd('fortnight', NULL, start_ns) > 0",
+            ),
+        ] {
+            let mv_sql = format!(
+                "CREATE MATERIALIZED VIEW v AS SELECT span_id FROM spans WHERE {mv_cond} AND start_time >= '2026-12-01'"
+            );
+            let del_sql = format!(
+                "DELETE FROM labels WHERE span_id NOT IN (SELECT span_id FROM spans WHERE {del_cond} AND start_ns >= '2026-12-01')"
+            );
+            for flushed in [false, true] {
+                let mode = if flushed { "disk" } else { "mem" };
+
+                // MV accepted
+                {
+                    let tag = format!("acc_mv_{case_name}_{mode}");
+                    let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                    let group = apply_ddl_entries_at_level(
+                        db.clone(),
+                        &dir.join(format!("{tag}_raft")),
+                        3,
+                        &[&mv_sql],
+                    );
+                    assert!(!db.is_multi_raft_apply_halted());
+                    assert!(
+                        applied_error_debug(&group, 1).is_none(),
+                        "{tag}: expected MV acceptance, got {:?}",
+                        applied_error_debug(&group, 1)
+                    );
+                    assert!(db.query("SELECT span_id FROM v").unwrap().rows.is_empty());
+                    drop(group);
+                }
+
+                // DELETE accepted
+                {
+                    let tag = format!("acc_del_{case_name}_{mode}");
+                    let db = setup_const_arg_test_db(&dir.join(&tag), flushed);
+                    let group = apply_ddl_entries_at_level(
+                        db.clone(),
+                        &dir.join(format!("{tag}_raft")),
+                        3,
+                        &[&del_sql],
+                    );
+                    assert!(!db.is_multi_raft_apply_halted());
+                    assert!(
+                        applied_error_debug(&group, 1).is_none(),
+                        "{tag}: expected DELETE acceptance, got {:?}",
+                        applied_error_debug(&group, 1)
+                    );
+                    assert!(label_ids(&db).is_empty());
+                    drop(group);
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_argument_checks_level3_optimize_old_ttl_dateadd_no_expired_row() {
+        let dir = temp_dir("const_arg_l3_old_ttl_optimize");
+        let db_dir = dir.join("ttl_db");
+        let raft_dir = dir.join("ttl_raft");
+
+        // Create table at level 2 with an old TTL rule containing `dateAdd('fortnight', 1, ts)`
+        // and store a row that is not expired.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let group = apply_ddl_entries_at_level(
+                db.clone(),
+                &raft_dir,
+                2,
+                &[
+                    "CREATE TABLE t_old_ttl_dateadd (id Int64, ts DateTime) ENGINE = MergeTree ORDER BY id TTL ts + INTERVAL 1 DAY DELETE WHERE dateAdd('fortnight', 1, ts) > 0",
+                    "INSERT INTO t_old_ttl_dateadd VALUES (1, '2099-01-01 00:00:00')",
+                ],
+            );
+            assert!(!db.is_multi_raft_apply_halted());
+            assert!(
+                applied_error_debug(&group, 1).is_none(),
+                "level-2 CREATE TABLE with old TTL rule must succeed: {:?}",
+                applied_error_debug(&group, 1)
+            );
+            db.flush().unwrap();
+            drop(group);
+        }
+
+        // Reopen the same shard at apply level 3 and run OPTIMIZE TABLE ... FINAL (entries 3 & 4)
+        // plus direct OPTIMIZE: stored TTL rule must NOT trigger the level-3 SELECT flag.
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19991".to_string())]),
+                &raft_dir,
+                db.clone(),
+            );
+            cfg.apply_level_max_override = Some(3);
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            let entries = vec![
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "OPTIMIZE TABLE t_old_ttl_dateadd FINAL".into(),
+                        None,
+                    )
+                    .to_log_bytes(3),
+                },
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "INSERT INTO t_old_ttl_dateadd VALUES (2, '2099-01-02 00:00:00')".into(),
+                        None,
+                    )
+                    .to_log_bytes(3),
+                },
+            ];
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 2,
+                prev_log_term: 1,
+                leader_commit: 4,
+                entries,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+            assert!(!db.is_multi_raft_apply_halted());
+            assert_eq!(group.last_applied_index(), 4);
+            assert!(
+                applied_error_debug(&group, 3).is_none(),
+                "level-3 OPTIMIZE must succeed for old TTL dateAdd rule with no expired row: {:?}",
+                applied_error_debug(&group, 3)
+            );
+            assert!(
+                applied_error_debug(&group, 4).is_none(),
+                "follow-up INSERT after level-3 OPTIMIZE must succeed: {:?}",
+                applied_error_debug(&group, 4)
+            );
+            let rows = db
+                .query("SELECT id FROM t_old_ttl_dateadd ORDER BY id")
+                .unwrap()
+                .rows;
+            assert_eq!(
+                rows,
+                vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]],
+                "unexpired rows must remain intact after level-3 OPTIMIZE"
+            );
+            drop(group);
+
+            db.query("OPTIMIZE TABLE t_old_ttl_dateadd FINAL")
+                .unwrap_or_else(|e| panic!("direct OPTIMIZE must also succeed: {e}"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn enum_per_column_alter_skip_and_coerced_member_literals() {
         let dir = temp_dir("enum_alter_skip_and_coerced");
