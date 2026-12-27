@@ -7228,3 +7228,370 @@ fn deleted_v1_embedding_excluded_from_ivf_when_higher_partial_has_no_embedding()
         }
     }
 }
+
+#[test]
+fn partial_span_above_delete_mark_preserved_in_ivf_after_vacuum_with_bucket_file() {
+    use trajectdb::engine::VectorSearchIndex;
+    use trajectdb::storage::object_store::LocalFsObjectStore;
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let v3_emb = vec![0.0_f32, 0.0, 1.0, 0.0];
+    let other_emb = vec![0.0_f32, 1.0, 0.0, 0.0];
+    let bucket_emb = vec![0.0_f32, 0.0, 0.0, 1.0];
+    let v1_deleted_emb = vec![1.0_f32, 0.0, 0.0, 0.0];
+
+    let ivf_cfg = IvfBuildConfig {
+        dim: 4,
+        metric: DistanceMetric::Cosine,
+        nlist: 1,
+        store_exact_f32: true,
+        ..IvfBuildConfig::default()
+    };
+
+    let now = trajectdb::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+
+    // Part A: The tests of #426 (both plain & dedup_span_id=1, vector_dim 4 & 8, plus the
+    // deleted-V1 negative guard) with one more file that lies only in the bucket, verified across
+    // VACUUM and reopen.
+    for (mode, query) in [("plain", ""), ("merged", "dedup_span_id=1")] {
+        for vector_dim in [4usize, 8usize] {
+            let tmp = TempDirGuard::new(&format!("del_mark_bucket_vac_{mode}_{vector_dim}"));
+            let data_dir = tmp.path().join("data");
+            let store_dir = tmp.path().join("store");
+            let reopen_dir = tmp.path().join("reopen_data");
+            let reopen_store = tmp.path().join("reopen_store");
+            fs::create_dir_all(&data_dir).unwrap();
+            fs::create_dir_all(&store_dir).unwrap();
+
+            let open_plain_cold = |d: &Path, s: &Path| {
+                let mut cfg = DbConfig::new(d);
+                cfg.vector_dim = vector_dim;
+                cfg.auto_sketch_embeddings = false;
+                cfg.async_secondary_indexing = false;
+                cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(s).unwrap()));
+                cfg.object_store_primary = false;
+                TrajectDb::open(cfg).unwrap()
+            };
+
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let tid_hex = tid.to_hex();
+            let sid_hex = sid.to_hex();
+            let tid_other = TraceId::new_random();
+            let sid_other = SpanId::new_random();
+            let tid_bucket = TraceId::new_random();
+            let sid_bucket = SpanId::new_random();
+            let tid_guard = TraceId::new_random();
+            let sid_guard = SpanId::new_random();
+
+            {
+                let db = open_plain_cold(&data_dir, &store_dir);
+                let post_span = |body: &str, label: &str| {
+                    let (st, txt, _) = post_json_with_query(&db, "/api/v1/spans", query, body);
+                    assert!(
+                        (200..300).contains(&st),
+                        "{mode}/d{vector_dim}/{label}: status={st} body={txt}"
+                    );
+                };
+
+                // One file offloaded so it lies only in the bucket.
+                let bucket_sp = Span {
+                    trace_id: tid_bucket,
+                    span_id: sid_bucket,
+                    user_id: "u1".into(),
+                    name: "bucket_only".into(),
+                    start_ns: cold_ns,
+                    end_ns: cold_ns + 500,
+                    embedding: Some(bucket_emb.clone()),
+                    ..Span::default()
+                };
+                db.ingest_spans(vec![bucket_sp]).unwrap();
+                db.flush().unwrap();
+                db.set_retention_policy(RetentionPolicy {
+                    policy_id: "offload_bucket_only".into(),
+                    warm_after_secs: None,
+                    cold_after_secs: Some(3_600),
+                    tape_after_secs: None,
+                    expire_after_secs: None,
+                    keep_eval_scores_forever: true,
+                    rules: vec![],
+                    created_ns: now,
+                })
+                .unwrap();
+                db.apply_retention(None, None, Some(now)).unwrap();
+
+                // V1 -> D -> partial V3 carrying explicit embedding, plus `other` and guard V1.
+                post_span(
+                    &format!(
+                        r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","output":"old","_version":1}}"#
+                    ),
+                    "v1",
+                );
+                post_span(
+                    &format!(
+                        r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","is_deleted":true,"_version":2}}"#
+                    ),
+                    "d",
+                );
+                post_span(
+                    &format!(
+                        r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","status":"OK","_version":3,"embedding":[0.0,0.0,1.0,0.0]}}"#
+                    ),
+                    "v3",
+                );
+                post_span(
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"other","_version":1,"embedding":[0.0,1.0,0.0,0.0]}}"#,
+                        tid_other.to_hex(),
+                        sid_other.to_hex()
+                    ),
+                    "other",
+                );
+                post_span(
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"guard_v1","_version":1,"embedding":[1.0,0.0,0.0,0.0]}}"#,
+                        tid_guard.to_hex(),
+                        sid_guard.to_hex()
+                    ),
+                    "guard_v1",
+                );
+                db.flush().unwrap();
+
+                let ivf_items = vec![
+                    IvfVectorItem {
+                        trace_id: tid,
+                        span_id: sid,
+                        tenant_id: String::new(),
+                        vector: v3_emb.clone(),
+                    },
+                    IvfVectorItem {
+                        trace_id: tid_other,
+                        span_id: sid_other,
+                        tenant_id: String::new(),
+                        vector: other_emb.clone(),
+                    },
+                    IvfVectorItem {
+                        trace_id: tid_bucket,
+                        span_id: sid_bucket,
+                        tenant_id: String::new(),
+                        vector: bucket_emb.clone(),
+                    },
+                    IvfVectorItem {
+                        trace_id: tid_guard,
+                        span_id: sid_guard,
+                        tenant_id: String::new(),
+                        vector: v1_deleted_emb.clone(),
+                    },
+                ];
+                db.build_ivf_vector_index(&ivf_items, &ivf_cfg).unwrap();
+
+                // Delete guard V1 and write a higher partial version with no embedding.
+                post_span(
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","is_deleted":true,"_version":2}}"#,
+                        tid_guard.to_hex(),
+                        sid_guard.to_hex()
+                    ),
+                    "guard_d",
+                );
+                post_span(
+                    &format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","status":"OK","_version":3}}"#,
+                        tid_guard.to_hex(),
+                        sid_guard.to_hex()
+                    ),
+                    "guard_v3_no_emb",
+                );
+                db.flush().unwrap();
+
+                let vac = db.vacuum().unwrap();
+                assert_eq!(
+                    vac.get("indexes_rebuilt"),
+                    Some(&JsonValue::Bool(true)),
+                    "{mode}/d{vector_dim}: VACUUM must report indexes_rebuilt=true"
+                );
+
+                let assert_state = |check_db: &TrajectDb, stage: &str| {
+                    let (v3_hits, _) = check_db.search_vector_ivf(&v3_emb, 5, 1, None).unwrap();
+                    assert!(
+                        v3_hits
+                            .iter()
+                            .any(|h| h.trace_id == tid && h.span_id == sid && h.similarity > 0.99),
+                        "{mode}/d{vector_dim}/{stage}: V3 must still be found by search_vector_ivf: {v3_hits:?}"
+                    );
+                    let out = check_db
+                        .search_vector_index(&v3_emb, 5, 1, None, true)
+                        .unwrap()
+                        .unwrap_or_else(|| {
+                            panic!("{mode}/d{vector_dim}/{stage}: IVF index must stay attached")
+                        });
+                    assert_eq!(out.index, VectorSearchIndex::Ivf, "{mode}/d{vector_dim}/{stage}");
+                    assert!(
+                        out.hits
+                            .iter()
+                            .any(|h| h.trace_id == tid && h.span_id == sid && h.similarity > 0.99),
+                        "{mode}/d{vector_dim}/{stage}: require_ivf must return V3: {:?}",
+                        out.hits
+                    );
+
+                    let (b_hits, _) = check_db.search_vector_ivf(&bucket_emb, 5, 1, None).unwrap();
+                    assert!(
+                        b_hits.iter().any(|h| h.trace_id == tid_bucket
+                            && h.span_id == sid_bucket
+                            && h.similarity > 0.99),
+                        "{mode}/d{vector_dim}/{stage}: bucket-only span must remain in IVF: {b_hits:?}"
+                    );
+                    let b_raw = check_db.search_vector_raw(&bucket_emb, 5).unwrap();
+                    assert!(
+                        b_raw.iter().any(|h| h.trace_id == tid_bucket
+                            && h.span_id == sid_bucket
+                            && h.similarity > 0.99),
+                        "{mode}/d{vector_dim}/{stage}: bucket-only span must remain in HNSW: {b_raw:?}"
+                    );
+
+                    let (guard_ivf, _) = check_db
+                        .search_vector_ivf(&v1_deleted_emb, 5, 1, None)
+                        .unwrap();
+                    assert!(
+                        guard_ivf.iter().all(|h| h.span_id != sid_guard),
+                        "{mode}/d{vector_dim}/{stage}: deleted guard V1 must stay excluded from IVF: {guard_ivf:?}"
+                    );
+                    let guard_raw = check_db.search_vector_raw(&v1_deleted_emb, 5).unwrap();
+                    assert!(
+                        guard_raw.iter().all(|h| h.span_id != sid_guard),
+                        "{mode}/d{vector_dim}/{stage}: deleted guard V1 must stay excluded from HNSW: {guard_raw:?}"
+                    );
+                };
+
+                assert_state(&db, "after_vacuum");
+                copy_dir_recursive(&data_dir, &reopen_dir);
+                copy_dir_recursive(&store_dir, &reopen_store);
+            }
+
+            let reopened = open_plain_cold(&reopen_dir, &reopen_store);
+            let (v3_hits, _) = reopened.search_vector_ivf(&v3_emb, 5, 1, None).unwrap();
+            assert!(
+                v3_hits
+                    .iter()
+                    .any(|h| h.trace_id == tid && h.span_id == sid && h.similarity > 0.99),
+                "{mode}/d{vector_dim}/after_reopen: V3 must still be found by search_vector_ivf: {v3_hits:?}"
+            );
+            reopened.vacuum().unwrap();
+            let (v3_hits2, _) = reopened.search_vector_ivf(&v3_emb, 5, 1, None).unwrap();
+            assert!(
+                v3_hits2
+                    .iter()
+                    .any(|h| h.trace_id == tid && h.span_id == sid && h.similarity > 0.99),
+                "{mode}/d{vector_dim}/after_reopen_and_vacuum: V3 must still be found: {v3_hits2:?}"
+            );
+            let (b_hits, _) = reopened.search_vector_ivf(&bucket_emb, 5, 1, None).unwrap();
+            assert!(
+                b_hits.iter().any(|h| h.trace_id == tid_bucket
+                    && h.span_id == sid_bucket
+                    && h.similarity > 0.99),
+                "{mode}/d{vector_dim}/after_reopen_and_vacuum: bucket-only span must remain: {b_hits:?}"
+            );
+        }
+    }
+
+    // Part B: `--object-store-primary` where V3 itself lies only in the bucket — exercises
+    // `restore_marked_ivf_delta(..., include_cold = true)` directly inside VACUUM.
+    let v3_emb8 = vec![0.0_f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let other_emb8 = vec![0.0_f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let ivf_cfg8 = IvfBuildConfig {
+        dim: 8,
+        metric: DistanceMetric::Cosine,
+        nlist: 1,
+        store_exact_f32: true,
+        ..IvfBuildConfig::default()
+    };
+    for (mode, query) in [("plain", ""), ("merged", "dedup_span_id=1")] {
+        let tmp = TempDirGuard::new(&format!("del_mark_osp_vac_{mode}"));
+        let data_dir = tmp.path().join("data");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.vector_dim = 8;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.manifest_poll_interval_ms = 60_000;
+        cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(&store_dir).unwrap()));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = format!("del-mark-osp-vac-{mode}");
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let tid_hex = tid.to_hex();
+        let sid_hex = sid.to_hex();
+        let tid_other = TraceId::new_random();
+        let sid_other = SpanId::new_random();
+
+        for (body, label) in [
+            (
+                format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","output":"old","_version":1}}"#
+                ),
+                "v1",
+            ),
+            (
+                format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","is_deleted":true,"_version":2}}"#
+                ),
+                "d",
+            ),
+            (
+                format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","status":"OK","_version":3,"embedding":[0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0]}}"#
+                ),
+                "v3",
+            ),
+            (
+                format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"other","_version":1,"embedding":[0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0]}}"#,
+                    tid_other.to_hex(),
+                    sid_other.to_hex()
+                ),
+                "other",
+            ),
+        ] {
+            let (st, txt, _) = post_json_with_query(&db, "/api/v1/spans", query, &body);
+            assert!((200..300).contains(&st), "osp/{mode}/{label}: status={st} body={txt}");
+        }
+        db.flush().unwrap();
+
+        // Fresh IVF build (empty delta), then VACUUM while V3 lives only in the bucket.
+        db.build_ivf_vector_index(
+            &[
+                IvfVectorItem {
+                    trace_id: tid,
+                    span_id: sid,
+                    tenant_id: String::new(),
+                    vector: v3_emb8.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: tid_other,
+                    span_id: sid_other,
+                    tenant_id: String::new(),
+                    vector: other_emb8.clone(),
+                },
+            ],
+            &ivf_cfg8,
+        )
+        .unwrap();
+        let vac = db.vacuum().unwrap();
+        assert_eq!(vac.get("indexes_rebuilt"), Some(&JsonValue::Bool(true)));
+
+        let (v3_hits, _) = db.search_vector_ivf(&v3_emb8, 5, 1, None).unwrap();
+        assert!(
+            v3_hits
+                .iter()
+                .any(|h| h.trace_id == tid && h.span_id == sid && h.similarity > 0.99),
+            "osp/{mode}/after_vacuum: V3 in bucket must still be found by search_vector_ivf: {v3_hits:?}"
+        );
+    }
+}
+

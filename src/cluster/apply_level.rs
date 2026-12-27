@@ -1038,10 +1038,14 @@ pub const LEVEL_BACKUP_STAGING_NAME: u32 = 3;
 /// committed entries apply identically across rolling upgrades.
 pub const LEVEL_WORKER_FULLTEXT_APPLY: u32 = 3;
 
-/// First level at which open replay cleans expired retention span IDs from secondary indexes by ID
-/// and `APPLY RETENTION` persists rebuilt local secondary indexes when no bucket-only or pending
-/// cold segments are mounted. Below this level (levels 1 and 2), replicated apply and shard open
-/// replay preserve the `v1.13.2` behavior.
+/// First level at which retention expiry and `VACUUM` use by-ID secondary-index cleanup when
+/// bucket-only or pending cold segments exist: open replay cleans expired retention span IDs by ID,
+/// `APPLY RETENTION` cleans expired IDs by ID when bucket-only or pending cold segments exist (and
+/// persists rebuilt local secondary indexes when only local files are mounted), and `VACUUM`
+/// preserves existing secondary indexes, sweeps leftover HNSW IDs across mounted files, and leaves
+/// a remote `.tivf` attached and masked when bucket-only or pending cold segments exist. Below this
+/// level (levels 1 and 2), replicated apply, direct shard calls, and shard open replay preserve the
+/// `v1.13.2` behavior.
 pub const LEVEL_INDEX_CLEANUP_BY_ID: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.

@@ -258,16 +258,151 @@ enum IvfUpdate {
     Detach,
 }
 
+pub(super) enum VacuumIndexOutcome {
+    Replaced,
+    KeptBucket {
+        compact_dead_ids: HashSet<[u8; 24]>,
+    },
+    Deferred,
+}
+
+fn finish_vacuum_bucket_indexes_locked(
+    db: &mut DbInner,
+    compact_dead_ids: HashSet<[u8; 24]>,
+) -> Result<VacuumIndexOutcome> {
+    let keys = db.config.resolved_key_ring();
+    if db.use_durable_lww_tombstones() {
+        db.lww_tombstones.checkpoint(keys.as_ref(), true)?;
+    }
+    db.indexer.sync_barrier();
+    let ivf_present = db
+        .indexes
+        .read()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+        .ivf_vector
+        .is_some();
+    let mut marked_lww_ids = HashSet::new();
+    if ivf_present {
+        db.for_each_active_lww_tombstone_key(keys.as_ref(), |key, _| {
+            marked_lww_ids.insert(pack_ivf_id(key.trace_id, key.span_id));
+        })?;
+    }
+    let mut indexes = db
+        .indexes
+        .write()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    indexes.fulltext_complete = false;
+    if !marked_lww_ids.is_empty() && indexes.ivf_vector.is_some() {
+        let ivf_ref = indexes.ivf_vector.clone();
+        let profile = indexes.compression_profile;
+        let overflowed = indexes.ivf_delta_overflowed;
+        let prev_delta_len = indexes.ivf_delta.len();
+        let SecondaryIndexes {
+            ref mut vector,
+            ref mut vector_partitions,
+            ref mut vector_partition_dims,
+            ref mut ivf_delta,
+            ref mut ivf_delta_tenants,
+            ..
+        } = *indexes;
+        restore_marked_ivf_delta(
+            db,
+            &marked_lww_ids,
+            keys.as_ref(),
+            ivf_ref.as_deref(),
+            vector,
+            vector_partitions,
+            vector_partition_dims,
+            profile,
+            ivf_delta,
+            ivf_delta_tenants,
+            overflowed,
+            true,
+        );
+        if indexes.ivf_delta.len() != prev_delta_len {
+            indexes.ivf_delta_dirty = true;
+            indexes.dirty = true;
+        }
+    }
+    Ok(VacuumIndexOutcome::KeptBucket { compact_dead_ids })
+}
+
 impl TrajectDb {
-    pub(super) fn rebuild_vacuum_indexes(&self) -> Result<bool> {
+    pub(super) fn rebuild_vacuum_indexes(&self) -> Result<VacuumIndexOutcome> {
         let _tde = self
             .tde_transition_lock
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         for _ in 0..MAX_ATTEMPTS {
-            let (generation, sources, linked, ctx, root, keys, ivf, tombstones, watermark) = {
-                let (_gate, db) = self.quiesce_bg_flush_and_lock_write()?;
-                let ctx = QueryExecutionContext::new(None, db.config.max_query_memory_bytes, None);
+            struct RebuildInputs {
+                generation: u64,
+                sources: secondary_rebuild::Sources,
+                linked: crate::storage::eval_lsm::LinkedTextSnapshot,
+                ctx: QueryExecutionContext,
+                root: PathBuf,
+                keys: Option<KeyRing>,
+                ivf: Option<Arc<IvfVectorIndex>>,
+                tombstones: HashSet<[u8; 24]>,
+                watermark: u64,
+            }
+            enum FirstLockPlan {
+                Rebuild(Box<RebuildInputs>),
+                BucketDone(VacuumIndexOutcome),
+                SweepLeftovers {
+                    hnsw_ids: HashSet<(TraceId, SpanId)>,
+                    scan_segs: Vec<Arc<crate::storage::columnar_seg::ColumnarSegment>>,
+                    mem_spans: Vec<Arc<Span>>,
+                },
+            }
+
+            let plan = {
+                let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+                let (multimodal_synth_ids_current, persisted_idx_watermark) = {
+                    let idx = db
+                        .indexes
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    (idx.multimodal_synth_ids_current, idx.persisted_watermark_lsn)
+                };
+                let use_bucket_preserve = multimodal_synth_ids_current
+                    && self.index_cleanup_by_id_active()
+                    && has_bucket_or_pending_cold(&db);
+                if use_bucket_preserve {
+                    let has_pending_cold = db.columnar.has_pending_cold();
+                    let hnsw_ids: HashSet<(TraceId, SpanId)> = {
+                        let idx = db
+                            .indexes
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        let mut ids: HashSet<(TraceId, SpanId)> = idx.vector.live_ids().collect();
+                        for part in idx.vector_partitions.values() {
+                            ids.extend(part.live_ids());
+                        }
+                        ids
+                    };
+                    if has_pending_cold {
+                        eprintln!(
+                            "[trajectdb] warning: VACUUM skipping leftover HNSW sweep because detached cold segments are not mounted"
+                        );
+                        FirstLockPlan::BucketDone(finish_vacuum_bucket_indexes_locked(
+                            &mut db,
+                            HashSet::new(),
+                        )?)
+                    } else if hnsw_ids.is_empty() {
+                        FirstLockPlan::BucketDone(finish_vacuum_bucket_indexes_locked(
+                            &mut db,
+                            HashSet::new(),
+                        )?)
+                    } else {
+                        FirstLockPlan::SweepLeftovers {
+                            hnsw_ids,
+                            scan_segs: db.columnar.snapshot_segments(),
+                            mem_spans: db.span_memtable.snapshot_all(),
+                        }
+                    }
+                } else {
+                    let ctx =
+                        QueryExecutionContext::new(None, db.config.max_query_memory_bytes, None);
                 let ivf = db
                     .indexes
                     .read()
@@ -284,18 +419,177 @@ impl TrajectDb {
                 } else {
                     HashSet::new()
                 };
-                (
-                    db.data_generation.load(Ordering::Acquire),
-                    secondary_rebuild::Sources::capture(&db),
-                    db.eval_lsm.linked_text_snapshot(&ctx)?,
-                    ctx,
-                    self.storage_root.clone(),
-                    db.config.resolved_key_ring(),
-                    ivf,
-                    tombstones,
-                    db.columnar.flushed_lsn,
-                )
+                    FirstLockPlan::Rebuild(Box::new(RebuildInputs {
+                        generation: db.data_generation.load(Ordering::Acquire),
+                        sources: secondary_rebuild::Sources::capture(&db),
+                        linked: db.eval_lsm.linked_text_snapshot(&ctx)?,
+                        ctx,
+                        root: self.storage_root.clone(),
+                        keys: db.config.resolved_key_ring(),
+                        ivf,
+                        tombstones,
+                        watermark: db.columnar.flushed_lsn.max(persisted_idx_watermark),
+                    }))
+                }
             };
+            let (generation, sources, linked, ctx, root, keys, ivf, tombstones, watermark) =
+                match plan {
+                    FirstLockPlan::BucketDone(outcome) => return Ok(outcome),
+                    FirstLockPlan::SweepLeftovers {
+                        hnsw_ids,
+                        scan_segs,
+                        mem_spans,
+                    } => {
+                        let mut missing_ids = hnsw_ids;
+                        for sp in &mem_spans {
+                            if !sp.is_lww_deleted() {
+                                missing_ids.remove(&(sp.trace_id, sp.span_id));
+                            }
+                        }
+                        let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+                        id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+                        id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+                        let mut scan_aborted = false;
+                        for seg in &scan_segs {
+                            if missing_ids.is_empty() {
+                                break;
+                            }
+                            let n = seg.zonemap.row_count as usize;
+                            if n == 0 || seg.live_row_count() == 0 {
+                                continue;
+                            }
+                            let proj = match seg.read_projected_columns(id_mask) {
+                                Ok(proj) => proj,
+                                Err(e) => {
+                                    let loc = seg
+                                        .remote_key
+                                        .as_deref()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| seg.path.display().to_string());
+                                    eprintln!(
+                                        "[trajectdb] warning: VACUUM skipping leftover HNSW sweep because segment '{loc}' could not be read: {e}"
+                                    );
+                                    scan_aborted = true;
+                                    break;
+                                }
+                            };
+                            let (Some(tids), Some(sids)) =
+                                (proj.trace_ids.as_ref(), proj.span_ids.as_ref())
+                            else {
+                                let loc = seg
+                                    .remote_key
+                                    .as_deref()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| seg.path.display().to_string());
+                                eprintln!(
+                                    "[trajectdb] warning: VACUUM skipping leftover HNSW sweep because segment '{loc}' is missing ID columns"
+                                );
+                                scan_aborted = true;
+                                break;
+                            };
+                            let limit = n.min(tids.len()).min(sids.len());
+                            for i in 0..limit {
+                                if !seg.is_row_deleted(i) {
+                                    missing_ids.remove(&(tids[i], sids[i]));
+                                }
+                            }
+                        }
+
+                        let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+                        let still_bucket_preserve = db
+                            .indexes
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                            .multimodal_synth_ids_current
+                            && self.index_cleanup_by_id_active()
+                            && has_bucket_or_pending_cold(&db);
+                        if !still_bucket_preserve {
+                            continue;
+                        }
+                        let mut compact_dead_ids = HashSet::new();
+                        if !scan_aborted
+                            && !missing_ids.is_empty()
+                            && !db.columnar.has_pending_cold()
+                        {
+                            let affected_traces: HashSet<TraceId> =
+                                missing_ids.iter().map(|(tid, _)| *tid).collect();
+                            match db.eval_lsm.multimodal_records_for_traces(&affected_traces) {
+                                Ok((media, actions, voices, chunks)) => {
+                                    for a in &media {
+                                        if a.span_id.is_none() {
+                                            missing_ids.remove(&(
+                                                a.trace_id,
+                                                synthetic_multimodal_span_id("media", &a.asset_id),
+                                            ));
+                                        }
+                                    }
+                                    for act in &actions {
+                                        if act.span_id.is_none() {
+                                            missing_ids.remove(&(
+                                                act.trace_id,
+                                                synthetic_multimodal_span_id(
+                                                    "action",
+                                                    &act.action_id,
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    for vt in &voices {
+                                        if vt.span_id.is_none() {
+                                            missing_ids.remove(&(
+                                                vt.trace_id,
+                                                synthetic_multimodal_span_id("voice", &vt.turn_id),
+                                            ));
+                                        }
+                                    }
+                                    for (tid, track_id, chunk) in &chunks {
+                                        missing_ids.remove(&(
+                                            *tid,
+                                            synthetic_multimodal_span_id(
+                                                "chunk",
+                                                &format!("{track_id}:{}", chunk.chunk_index),
+                                            ),
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[trajectdb] warning: VACUUM skipping leftover HNSW sweep because multimodal records could not be read: {e}"
+                                    );
+                                    missing_ids.clear();
+                                }
+                            }
+                            if !missing_ids.is_empty() {
+                                let leftover_packed: HashSet<[u8; 24]> = missing_ids
+                                    .into_iter()
+                                    .map(|(t, s)| pack_ivf_id(t, s))
+                                    .collect();
+                                let (dead_ids, clean_res) =
+                                    clean_indexes_after_expiry(&mut db, &leftover_packed);
+                                compact_dead_ids = dead_ids;
+                                clean_res?;
+                            }
+                        }
+                        return finish_vacuum_bucket_indexes_locked(&mut db, compact_dead_ids);
+                    }
+                    FirstLockPlan::Rebuild(inputs) => {
+                        let RebuildInputs {
+                            generation,
+                            sources,
+                            linked,
+                            ctx,
+                            root,
+                            keys,
+                            ivf,
+                            tombstones,
+                            watermark,
+                        } = *inputs;
+                        (
+                            generation, sources, linked, ctx, root, keys, ivf, tombstones,
+                            watermark,
+                        )
+                    }
+                };
             #[cfg(test)]
             self.pause_maintenance("index");
             let mut rebuilt = sources.build()?;
@@ -518,6 +812,7 @@ impl TrajectDb {
             let _ = collect_multimodal_vector_tenants(&db.eval_lsm, &mut multimodal_vector_tenants);
             let remote_excluded_ids = std::mem::take(&mut indexes.remote_excluded_ids);
             let remote_excluded_traces = std::mem::take(&mut indexes.remote_excluded_traces);
+            let prev_persisted_wm = indexes.persisted_watermark_lsn;
             let old = std::mem::replace(
                 &mut *indexes,
                 SecondaryIndexes {
@@ -543,6 +838,7 @@ impl TrajectDb {
                     ivf_delta_dirty: false,
                     dirty: true,
                     has_unpersisted_erasure: false,
+                    persisted_watermark_lsn: watermark.max(prev_persisted_wm),
                 },
             );
             db.data_generation.fetch_add(1, Ordering::Release);
@@ -582,11 +878,11 @@ impl TrajectDb {
             drop(_gate);
             drop(old);
             stale_res?;
-            return Ok(true);
+            return Ok(VacuumIndexOutcome::Replaced);
         }
         // Continuous writes have priority. Keep the live indexes (including
         // every newly indexed row) and accurately report the deferred rebuild.
-        Ok(false)
+        Ok(VacuumIndexOutcome::Deferred)
     }
 }
 

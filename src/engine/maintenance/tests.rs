@@ -6622,3 +6622,1778 @@ fn retention_pr1_bucket_no_tivf_crash_before_flush_keeps_s2() {
     let _ = fs::remove_dir_all(&dir_reopen);
     let _ = fs::remove_dir_all(&store_reopen);
 }
+
+fn unit_vec_dim8(axis: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; 8];
+    v[axis % 8] = 1.0;
+    v
+}
+
+fn plain_cold_tier_config(dir: &std::path::Path, store_dir: &std::path::Path) -> DbConfig {
+    let mut cfg = retention_crash_config(dir);
+    cfg.cold_store = Some(Arc::new(
+        crate::storage::object_store::LocalFsObjectStore::new(store_dir)
+            .expect("open LocalFsObjectStore"),
+    ));
+    cfg.object_store_primary = false;
+    cfg
+}
+
+#[test]
+fn retention_keeps_updated_vector_in_bucket() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::tiering::RetentionPolicy;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let v_s1 = unit_vec_dim8(0);
+    let v_s2 = unit_vec_dim8(1);
+    let v_s3 = unit_vec_dim8(2);
+    let v_x = unit_vec_dim8(3);
+    let v_q = unit_vec_dim8(4);
+
+    for (label, apply_level, expect_kept) in [
+        ("direct", None, true),
+        ("level_3", Some(3u32), true),
+        ("level_2", Some(2u32), false),
+        ("level_1", Some(1u32), false),
+    ] {
+        let nonce = TraceId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("ret-keep-upd-{label}-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("ret-keep-upd-store-{label}-{nonce}"));
+        let dir_reopen = std::env::temp_dir().join(format!("ret-keep-upd-reopen-{label}-{nonce}"));
+        let store_reopen =
+            std::env::temp_dir().join(format!("ret-keep-upd-store-reopen-{label}-{nonce}"));
+
+        let s1_tid = TraceId::new_random();
+        let s1_sid = SpanId::new_random();
+        let s2_tid = TraceId::new_random();
+        let s2_sid = SpanId::new_random();
+        let s3_tid = TraceId::new_random();
+        let s3_sid = SpanId::new_random();
+        let x_tid = TraceId::new_random();
+        let x_sid = SpanId::new_random();
+
+        {
+            let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+            let mk = |tid, sid, name: &str, ts, ver: Option<i64>, emb: Vec<f32>| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    user_id: "u1".into(),
+                    name: name.into(),
+                    start_ns: ts,
+                    end_ns: ts + 500,
+                    embedding: Some(emb),
+                    ..Span::default()
+                };
+                if let Some(v) = ver {
+                    sp.attributes.insert("_version".into(), JsonValue::Int(v));
+                }
+                sp
+            };
+
+            // S1, S2, S3 -> FLUSH (bucket-only)
+            db.ingest_spans_lww(vec![
+                mk(s1_tid, s1_sid, "s1_v1", now, Some(1), v_s1.clone()),
+                mk(s2_tid, s2_sid, "s2", now, Some(1), v_s2.clone()),
+                mk(s3_tid, s3_sid, "s3", now, Some(1), v_s3.clone()),
+            ])
+            .unwrap();
+            db.flush().unwrap();
+
+            // Old X -> FLUSH (bucket-only)
+            db.ingest_spans(vec![mk(x_tid, x_sid, "old_x", old_ns, None, v_x.clone())])
+                .unwrap();
+            db.flush().unwrap();
+
+            // Build .tivf with all four.
+            let ivf_items = vec![
+                IvfVectorItem {
+                    trace_id: s1_tid,
+                    span_id: s1_sid,
+                    tenant_id: String::new(),
+                    vector: v_s1.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: s2_tid,
+                    span_id: s2_sid,
+                    tenant_id: String::new(),
+                    vector: v_s2.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: s3_tid,
+                    span_id: s3_sid,
+                    tenant_id: String::new(),
+                    vector: v_s3.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: x_tid,
+                    span_id: x_sid,
+                    tenant_id: String::new(),
+                    vector: v_x.clone(),
+                },
+            ];
+            db.build_ivf_vector_index(
+                &ivf_items,
+                &IvfBuildConfig {
+                    dim: 8,
+                    metric: DistanceMetric::Cosine,
+                    nlist: 1,
+                    store_exact_f32: true,
+                    ..IvfBuildConfig::default()
+                },
+            )
+            .unwrap();
+
+            // S1 version 2 with vector q -> FLUSH (bucket-only).
+            db.ingest_spans_lww(vec![mk(
+                s1_tid,
+                s1_sid,
+                "s1_v2",
+                now,
+                Some(2),
+                v_q.clone(),
+            )])
+            .unwrap();
+            db.flush().unwrap();
+
+            let (pre_q, _) = db.search_vector_ivf(&v_q, 5, 4, None).unwrap();
+            assert!(
+                pre_q
+                    .iter()
+                    .any(|h| h.trace_id == s1_tid && h.span_id == s1_sid && h.similarity > 0.99),
+                "{label}: S1 must match q before expiry"
+            );
+
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "expire_x_only".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(86_400),
+                keep_eval_scores_forever: true,
+                rules: vec![],
+                created_ns: now,
+            })
+            .unwrap();
+
+            {
+                let _scope = apply_level.map(ApplyLevelScope::enter);
+                db.apply_retention(None, None, Some(now)).unwrap();
+            }
+
+            let (hits_q, _) = db.search_vector_ivf(&v_q, 5, 4, None).unwrap();
+            let (hits_x, _) = db.search_vector_ivf(&v_x, 5, 4, None).unwrap();
+            assert!(
+                hits_x.iter().all(|h| h.span_id != x_sid),
+                "{label}: expired X must never be returned by search_vector_ivf (hits={hits_x:?})"
+            );
+            assert!(
+                hits_q.iter().all(|h| h.span_id != x_sid),
+                "{label}: expired X must never be returned for q (hits={hits_q:?})"
+            );
+            let s1_found = hits_q
+                .iter()
+                .any(|h| h.trace_id == s1_tid && h.span_id == s1_sid && h.similarity > 0.99);
+            assert_eq!(
+                s1_found, expect_kept,
+                "{label}: live search_vector_ivf(q) S1 presence mismatch (hits={hits_q:?})"
+            );
+
+            // Reopen = copy directory without flush.
+            copy_dir_without_lock(&dir, &dir_reopen);
+            copy_dir_without_lock(&store_dir, &store_reopen);
+        }
+
+        if expect_kept {
+            let reopened =
+                TrajectDb::open(osp_retention_crash_config(&dir_reopen, &store_reopen)).unwrap();
+            let (hits_q, _) = reopened.search_vector_ivf(&v_q, 5, 4, None).unwrap();
+            let (hits_x, _) = reopened.search_vector_ivf(&v_x, 5, 4, None).unwrap();
+            assert!(
+                hits_q
+                    .iter()
+                    .any(|h| h.trace_id == s1_tid && h.span_id == s1_sid && h.similarity > 0.99),
+                "{label}: after reopen, search_vector_ivf(q) must return S1 (hits={hits_q:?})"
+            );
+            assert!(
+                hits_x.iter().all(|h| h.span_id != x_sid)
+                    && hits_q.iter().all(|h| h.span_id != x_sid),
+                "{label}: after reopen, expired X must never be returned"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&dir_reopen);
+        let _ = fs::remove_dir_all(&store_reopen);
+    }
+}
+
+#[test]
+fn retention_keeps_bucket_vectors_without_tivf_osp_and_plain_cold() {
+    use crate::storage::tiering::RetentionPolicy;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let v_s1 = unit_vec_dim8(0);
+    let v_s2 = unit_vec_dim8(1);
+    let v_s3 = unit_vec_dim8(2);
+    let v_x = unit_vec_dim8(3);
+
+    for (label, use_osp) in [("object_store_primary", true), ("plain_cold_tier", false)] {
+        let nonce = TraceId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("ret-no-tivf-{label}-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("ret-no-tivf-store-{label}-{nonce}"));
+        let dir_reopen = std::env::temp_dir().join(format!("ret-no-tivf-reopen-{label}-{nonce}"));
+        let store_reopen =
+            std::env::temp_dir().join(format!("ret-no-tivf-store-reopen-{label}-{nonce}"));
+
+        let open_cfg = |d: &std::path::Path, s: &std::path::Path| {
+            if use_osp {
+                osp_retention_crash_config(d, s)
+            } else {
+                plain_cold_tier_config(d, s)
+            }
+        };
+
+        let s1_tid = TraceId::new_random();
+        let s1_sid = SpanId::new_random();
+        let s2_tid = TraceId::new_random();
+        let s2_sid = SpanId::new_random();
+        let s3_tid = TraceId::new_random();
+        let s3_sid = SpanId::new_random();
+        let x_tid = TraceId::new_random();
+        let x_sid = SpanId::new_random();
+
+        {
+            let db = TrajectDb::open(open_cfg(&dir, &store_dir)).unwrap();
+            let mk = |tid, sid, name: &str, ts, emb: Vec<f32>| Span {
+                trace_id: tid,
+                span_id: sid,
+                user_id: "u1".into(),
+                name: name.into(),
+                start_ns: ts,
+                end_ns: ts + 500,
+                embedding: Some(emb),
+                ..Span::default()
+            };
+
+            let keep_ts = if use_osp { now } else { cold_ns };
+            db.ingest_spans(vec![
+                mk(s1_tid, s1_sid, "s1", keep_ts, v_s1.clone()),
+                mk(s2_tid, s2_sid, "s2", keep_ts, v_s2.clone()),
+                mk(s3_tid, s3_sid, "s3", keep_ts, v_s3.clone()),
+            ])
+            .unwrap();
+            db.flush().unwrap();
+
+            if !use_osp {
+                // Offload S1/S2/S3 segment into the plain cold tier before adding old X.
+                db.set_retention_policy(RetentionPolicy {
+                    policy_id: "offload_cold".into(),
+                    warm_after_secs: None,
+                    cold_after_secs: Some(3_600),
+                    tape_after_secs: None,
+                    expire_after_secs: None,
+                    keep_eval_scores_forever: true,
+                    rules: vec![],
+                    created_ns: now,
+                })
+                .unwrap();
+                db.apply_retention(None, None, Some(now)).unwrap();
+            }
+
+            {
+                let inner = db.inner.read().unwrap();
+                assert!(
+                    inner.columnar.segments.iter().any(|s| s.is_cold_remote()),
+                    "{label}: fixture must have mounted bucket-only cold segment"
+                );
+            }
+
+            db.ingest_spans(vec![mk(x_tid, x_sid, "old_x", old_ns, v_x.clone())])
+                .unwrap();
+            db.flush().unwrap();
+            assert!(!dir.join("indexes").join("vectors.tivf").exists());
+
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "expire_x_only".into(),
+                warm_after_secs: None,
+                cold_after_secs: if use_osp { None } else { Some(3_600) },
+                tape_after_secs: None,
+                expire_after_secs: Some(86_400),
+                keep_eval_scores_forever: true,
+                rules: vec![],
+                created_ns: now,
+            })
+            .unwrap();
+            db.apply_retention(None, None, Some(now)).unwrap();
+
+            let hits_s2 = db.search_vector_raw(&v_s2, 5).unwrap();
+            let hits_x = db.search_vector_raw(&v_x, 5).unwrap();
+            assert!(
+                hits_s2
+                    .iter()
+                    .any(|h| h.trace_id == s2_tid && h.span_id == s2_sid && h.similarity > 0.99),
+                "{label}: search_vector_raw must still find S2 (hits={hits_s2:?})"
+            );
+            assert!(
+                hits_x.iter().all(|h| h.span_id != x_sid),
+                "{label}: search_vector_raw must not return expired X (hits={hits_x:?})"
+            );
+
+            copy_dir_without_lock(&dir, &dir_reopen);
+            copy_dir_without_lock(&store_dir, &store_reopen);
+        }
+
+        {
+            let reopened = TrajectDb::open(open_cfg(&dir_reopen, &store_reopen)).unwrap();
+            let hits_s2 = reopened.search_vector_raw(&v_s2, 5).unwrap();
+            let hits_x = reopened.search_vector_raw(&v_x, 5).unwrap();
+            assert!(
+                hits_s2
+                    .iter()
+                    .any(|h| h.trace_id == s2_tid && h.span_id == s2_sid && h.similarity > 0.99),
+                "{label}: after reopen, search_vector_raw must still find S2 (hits={hits_s2:?})"
+            );
+            assert!(
+                hits_x.iter().all(|h| h.span_id != x_sid),
+                "{label}: after reopen, expired X must remain absent"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&dir_reopen);
+        let _ = fs::remove_dir_all(&store_reopen);
+    }
+}
+
+#[test]
+fn vacuum_keeps_bucket_vectors_with_and_without_tivf_http_and_detached_cold() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::server::http::HttpRequest;
+    use crate::server::routes::handle_request;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::tiering::RetentionPolicy;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let v_s1 = unit_vec_dim8(0);
+    let v_s2 = unit_vec_dim8(1);
+    let v_s3 = unit_vec_dim8(2);
+    let v_x = unit_vec_dim8(3);
+    let v_q = unit_vec_dim8(4);
+
+    let post_admin_vacuum = |db: &TrajectDb| {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/admin/vacuum".into(),
+            query: String::new(),
+            headers,
+            body: b"{}".to_vec(),
+        };
+        let resp = handle_request(db, &req);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(
+            resp.status, 200,
+            "POST /api/v1/admin/vacuum must return 200, got {}: {text}",
+            resp.status
+        );
+        let parsed = crate::codec::json::parse(&text).expect("parse vacuum JSON");
+        assert_eq!(
+            parsed.get("indexes_rebuilt"),
+            Some(&JsonValue::Bool(true)),
+            "POST /api/v1/admin/vacuum must report indexes_rebuilt=true: {text}"
+        );
+    };
+
+    // Part A: Test 3 fixture with VACUUM (direct, HTTP /api/v1/admin/vacuum, level 3, and levels 1 & 2).
+    for (label, via_http, apply_level, expect_kept) in [
+        ("direct_vacuum", false, None, true),
+        ("http_admin_vacuum", true, None, true),
+        ("level_3_vacuum", false, Some(3u32), true),
+        ("level_2_vacuum", false, Some(2u32), false),
+        ("level_1_vacuum", false, Some(1u32), false),
+    ] {
+        let nonce = TraceId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("vac-tivf-{label}-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("vac-tivf-store-{label}-{nonce}"));
+        let dir_reopen = std::env::temp_dir().join(format!("vac-tivf-reopen-{label}-{nonce}"));
+        let store_reopen =
+            std::env::temp_dir().join(format!("vac-tivf-store-reopen-{label}-{nonce}"));
+
+        let s1_tid = TraceId::new_random();
+        let s1_sid = SpanId::new_random();
+        let s2_tid = TraceId::new_random();
+        let s2_sid = SpanId::new_random();
+        let s3_tid = TraceId::new_random();
+        let s3_sid = SpanId::new_random();
+        let x_tid = TraceId::new_random();
+        let x_sid = SpanId::new_random();
+
+        {
+            let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+            let mk = |tid, sid, name: &str, ver: i64, emb: Vec<f32>| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    user_id: "u1".into(),
+                    name: name.into(),
+                    start_ns: now,
+                    end_ns: now + 500,
+                    embedding: Some(emb),
+                    ..Span::default()
+                };
+                sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+                sp
+            };
+
+            db.ingest_spans_lww(vec![
+                mk(s1_tid, s1_sid, "s1_v1", 1, v_s1.clone()),
+                mk(s2_tid, s2_sid, "s2", 1, v_s2.clone()),
+                mk(s3_tid, s3_sid, "s3", 1, v_s3.clone()),
+            ])
+            .unwrap();
+            db.flush().unwrap();
+
+            db.ingest_spans_lww(vec![mk(x_tid, x_sid, "x", 1, v_x.clone())])
+                .unwrap();
+            db.flush().unwrap();
+
+            let ivf_items = vec![
+                IvfVectorItem {
+                    trace_id: s1_tid,
+                    span_id: s1_sid,
+                    tenant_id: String::new(),
+                    vector: v_s1.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: s2_tid,
+                    span_id: s2_sid,
+                    tenant_id: String::new(),
+                    vector: v_s2.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: s3_tid,
+                    span_id: s3_sid,
+                    tenant_id: String::new(),
+                    vector: v_s3.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: x_tid,
+                    span_id: x_sid,
+                    tenant_id: String::new(),
+                    vector: v_x.clone(),
+                },
+            ];
+            db.build_ivf_vector_index(
+                &ivf_items,
+                &IvfBuildConfig {
+                    dim: 8,
+                    metric: DistanceMetric::Cosine,
+                    nlist: 1,
+                    store_exact_f32: true,
+                    ..IvfBuildConfig::default()
+                },
+            )
+            .unwrap();
+
+            db.ingest_spans_lww(vec![mk(s1_tid, s1_sid, "s1_v2", 2, v_q.clone())])
+                .unwrap();
+            db.flush().unwrap();
+
+            {
+                let _scope = apply_level.map(ApplyLevelScope::enter);
+                if via_http {
+                    post_admin_vacuum(&db);
+                } else {
+                    let rep = db.vacuum().unwrap();
+                    assert_eq!(
+                        rep.get("indexes_rebuilt"),
+                        Some(&JsonValue::Bool(true)),
+                        "{label}: vacuum must report indexes_rebuilt=true"
+                    );
+                }
+            }
+
+            let (hits_q, _) = db.search_vector_ivf(&v_q, 5, 4, None).unwrap();
+            let s1_found = hits_q
+                .iter()
+                .any(|h| h.trace_id == s1_tid && h.span_id == s1_sid && h.similarity > 0.99);
+            assert_eq!(
+                s1_found, expect_kept,
+                "{label}: live search_vector_ivf(q) S1 presence mismatch (hits={hits_q:?})"
+            );
+
+            copy_dir_without_lock(&dir, &dir_reopen);
+            copy_dir_without_lock(&store_dir, &store_reopen);
+        }
+
+        if expect_kept {
+            let reopened =
+                TrajectDb::open(osp_retention_crash_config(&dir_reopen, &store_reopen)).unwrap();
+            let (hits_q, _) = reopened.search_vector_ivf(&v_q, 5, 4, None).unwrap();
+            assert!(
+                hits_q
+                    .iter()
+                    .any(|h| h.trace_id == s1_tid && h.span_id == s1_sid && h.similarity > 0.99),
+                "{label}: after reopen, search_vector_ivf(q) must return S1 (hits={hits_q:?})"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&dir_reopen);
+        let _ = fs::remove_dir_all(&store_reopen);
+    }
+
+    // Part B: Test 4 fixture (no .tivf, search_vector_raw) with VACUUM & HTTP /api/v1/admin/vacuum
+    // on both --object-store-primary and plain cold tier, PLUS open without cold store -> VACUUM -> reopen with cold store.
+    for (label, use_osp) in [("osp", true), ("plain_cold", false)] {
+        let nonce = TraceId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("vac-raw-{label}-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("vac-raw-store-{label}-{nonce}"));
+        let dir_reopen = std::env::temp_dir().join(format!("vac-raw-reopen-{label}-{nonce}"));
+        let store_reopen =
+            std::env::temp_dir().join(format!("vac-raw-store-reopen-{label}-{nonce}"));
+        let dir_detached = std::env::temp_dir().join(format!("vac-raw-det-{label}-{nonce}"));
+        let store_detached =
+            std::env::temp_dir().join(format!("vac-raw-det-store-{label}-{nonce}"));
+        let dir_reattached = std::env::temp_dir().join(format!("vac-raw-reatt-{label}-{nonce}"));
+        let store_reattached =
+            std::env::temp_dir().join(format!("vac-raw-reatt-store-{label}-{nonce}"));
+
+        let open_cfg = |d: &std::path::Path, s: &std::path::Path| {
+            if use_osp {
+                osp_retention_crash_config(d, s)
+            } else {
+                plain_cold_tier_config(d, s)
+            }
+        };
+
+        let s2_tid = TraceId::new_random();
+        let s2_sid = SpanId::new_random();
+
+        {
+            let db = TrajectDb::open(open_cfg(&dir, &store_dir)).unwrap();
+            let sp = Span {
+                trace_id: s2_tid,
+                span_id: s2_sid,
+                user_id: "u1".into(),
+                name: "s2".into(),
+                start_ns: if use_osp { now } else { cold_ns },
+                end_ns: (if use_osp { now } else { cold_ns }) + 500,
+                embedding: Some(v_s2.clone()),
+                ..Span::default()
+            };
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+
+            if !use_osp {
+                db.set_retention_policy(RetentionPolicy {
+                    policy_id: "offload_cold".into(),
+                    warm_after_secs: None,
+                    cold_after_secs: Some(3_600),
+                    tape_after_secs: None,
+                    expire_after_secs: None,
+                    keep_eval_scores_forever: true,
+                    rules: vec![],
+                    created_ns: now,
+                })
+                .unwrap();
+                db.apply_retention(None, None, Some(now)).unwrap();
+            }
+
+            // Snapshot directory for the detached-cold-store subtest.
+            copy_dir_without_lock(&dir, &dir_detached);
+            copy_dir_without_lock(&store_dir, &store_detached);
+
+            // Live POST /api/v1/admin/vacuum with bucket files mounted.
+            post_admin_vacuum(&db);
+            let hits = db.search_vector_raw(&v_s2, 5).unwrap();
+            assert!(
+                hits.iter()
+                    .any(|h| h.trace_id == s2_tid && h.span_id == s2_sid && h.similarity > 0.99),
+                "{label}: POST /api/v1/admin/vacuum must keep bucket S2 (hits={hits:?})"
+            );
+            copy_dir_without_lock(&dir, &dir_reopen);
+            copy_dir_without_lock(&store_dir, &store_reopen);
+        }
+
+        {
+            let reopened = TrajectDb::open(open_cfg(&dir_reopen, &store_reopen)).unwrap();
+            let hits = reopened.search_vector_raw(&v_s2, 5).unwrap();
+            assert!(
+                hits.iter()
+                    .any(|h| h.trace_id == s2_tid && h.span_id == s2_sid && h.similarity > 0.99),
+                "{label}: reopen after VACUUM must still find bucket S2 (hits={hits:?})"
+            );
+        }
+
+        // Opened WITHOUT the cold store -> VACUUM -> reopen WITH the cold store -> vector found!
+        {
+            let mut det_cfg = retention_crash_config(&dir_detached);
+            det_cfg.cold_store = None;
+            det_cfg.object_store_primary = false;
+            let det_db = TrajectDb::open(det_cfg).unwrap();
+            assert!(
+                det_db.has_pending_cold_segments().unwrap(),
+                "{label}: opening without cold store must leave pending cold segments"
+            );
+            let rep = det_db.vacuum().unwrap();
+            assert_eq!(
+                rep.get("indexes_rebuilt"),
+                Some(&JsonValue::Bool(true)),
+                "{label}: detached VACUUM must report indexes_rebuilt=true"
+            );
+            copy_dir_without_lock(&dir_detached, &dir_reattached);
+            copy_dir_without_lock(&store_detached, &store_reattached);
+        }
+
+        {
+            let reattached = TrajectDb::open(open_cfg(&dir_reattached, &store_reattached)).unwrap();
+            let hits = reattached.search_vector_raw(&v_s2, 5).unwrap();
+            assert!(
+                hits.iter()
+                    .any(|h| h.trace_id == s2_tid && h.span_id == s2_sid && h.similarity > 0.99),
+                "{label}: reopen WITH cold store after detached VACUUM must still find S2 (hits={hits:?})"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = fs::remove_dir_all(&dir_reopen);
+        let _ = fs::remove_dir_all(&store_reopen);
+        let _ = fs::remove_dir_all(&dir_detached);
+        let _ = fs::remove_dir_all(&store_detached);
+        let _ = fs::remove_dir_all(&dir_reattached);
+        let _ = fs::remove_dir_all(&store_reattached);
+    }
+
+    // Part C: Remote `.tivf` stays attached and masked across VACUUM when bucket files are mounted.
+    {
+        let nonce = TraceId::new_random().to_hex();
+        let build_dir = std::env::temp_dir().join(format!("vac-rem-ivf-build-{nonce}"));
+        let dir = std::env::temp_dir().join(format!("vac-rem-ivf-db-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("vac-rem-ivf-store-{nonce}"));
+        let store = Arc::new(
+            crate::storage::object_store::LocalFsObjectStore::new(&store_dir).unwrap(),
+        );
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+        let x_tid = TraceId::new_random();
+        let x_sid = SpanId::new_random();
+        let remote_bytes = {
+            let src = TrajectDb::open(retention_crash_config(&build_dir)).unwrap();
+            src.build_ivf_vector_index(
+                &[
+                    IvfVectorItem {
+                        trace_id: k_tid,
+                        span_id: k_sid,
+                        tenant_id: String::new(),
+                        vector: v_s2.clone(),
+                    },
+                    IvfVectorItem {
+                        trace_id: x_tid,
+                        span_id: x_sid,
+                        tenant_id: String::new(),
+                        vector: v_x.clone(),
+                    },
+                ],
+                &IvfBuildConfig {
+                    dim: 8,
+                    metric: DistanceMetric::Cosine,
+                    nlist: 1,
+                    store_exact_f32: true,
+                    ..IvfBuildConfig::default()
+                },
+            )
+            .unwrap();
+            IvfVectorIndex::publish_file_to_object_store(
+                &build_dir.join("indexes").join("vectors.tivf"),
+                store.as_ref(),
+                "remote/vacuum_keep_bucket.tivf",
+            )
+            .unwrap()
+        };
+
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+        let mut sp_k = Span {
+            trace_id: k_tid,
+            span_id: k_sid,
+            user_id: "u1".into(),
+            name: "k".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(v_s2.clone()),
+            ..Span::default()
+        };
+        sp_k.attributes.insert("_version".into(), JsonValue::Int(1));
+        let mut sp_x = Span {
+            trace_id: x_tid,
+            span_id: x_sid,
+            user_id: "u1".into(),
+            name: "x".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(v_x.clone()),
+            ..Span::default()
+        };
+        sp_x.attributes.insert("_version".into(), JsonValue::Int(1));
+        db.ingest_spans_lww(vec![sp_k, sp_x]).unwrap();
+        db.flush().unwrap();
+        db.attach_remote_ivf_vector_index(
+            "remote/vacuum_keep_bucket.tivf",
+            remote_bytes,
+            store.clone(),
+        )
+        .unwrap();
+
+        let mut del_x = Span {
+            trace_id: x_tid,
+            span_id: x_sid,
+            user_id: "u1".into(),
+            name: "x_del".into(),
+            start_ns: now + 1_000,
+            end_ns: now + 1_500,
+            ..Span::default()
+        };
+        del_x.attributes.insert("_version".into(), JsonValue::Int(2));
+        del_x
+            .attributes
+            .insert("is_deleted".into(), JsonValue::Bool(true));
+        db.ingest_spans_lww(vec![del_x]).unwrap();
+
+        let rep = db.vacuum().unwrap();
+        assert_eq!(rep.get("indexes_rebuilt"), Some(&JsonValue::Bool(true)));
+        assert!(
+            db.ivf_vector_summary().unwrap().is_some_and(|s| s.is_remote),
+            "VACUUM with bucket files must leave remote .tivf attached and masked"
+        );
+        let (hits_k, _) = db.search_vector_ivf(&v_s2, 5, 4, None).unwrap();
+        assert!(
+            hits_k
+                .iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+            "remote .tivf after VACUUM must still find living k (hits={hits_k:?})"
+        );
+        let (hits_x, _) = db.search_vector_ivf(&v_x, 5, 4, None).unwrap();
+        assert!(
+            hits_x.iter().all(|h| h.span_id != x_sid),
+            "remote .tivf after VACUUM must keep deleted x masked (hits={hits_x:?})"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&build_dir);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+}
+
+#[test]
+fn retention_without_crash_keeps_living_version() {
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-nocrash-living-ver-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-nocrash-living-ver-store-{nonce}"));
+    let dir_r1 = std::env::temp_dir().join(format!("ret-nocrash-living-ver-r1-{nonce}"));
+    let store_r1 = std::env::temp_dir().join(format!("ret-nocrash-living-ver-store-r1-{nonce}"));
+    let dir_r2 = std::env::temp_dir().join(format!("ret-nocrash-living-ver-r2-{nonce}"));
+    let store_r2 = std::env::temp_dir().join(format!("ret-nocrash-living-ver-store-r2-{nonce}"));
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let vec1 = unit_vec_dim8(0);
+    let vec2 = unit_vec_dim8(1);
+    let vec_recent = unit_vec_dim8(2);
+    let vec_anchor = unit_vec_dim8(1);
+
+    let s_tid = TraceId::new_random();
+    let s_sid = SpanId::new_random();
+    let recent_tid = TraceId::new_random();
+    let recent_sid = SpanId::new_random();
+    let anchor_tid = TraceId::new_random();
+    let anchor_sid = SpanId::new_random();
+
+    let assert_s_is_v1 = |db: &TrajectDb, stage: &str| {
+        let (hits_v1, _) = db.search_vector_ivf(&vec1, 5, 4, None).unwrap();
+        let s_v1_hit = hits_v1
+            .iter()
+            .find(|h| h.trace_id == s_tid && h.span_id == s_sid);
+        assert!(
+            s_v1_hit.is_some_and(|h| h.similarity > 0.99),
+            "{stage}: S must be found by vector 1 (hits={hits_v1:?})"
+        );
+        let (hits_v2, _) = db.search_vector_ivf(&vec2, 5, 4, None).unwrap();
+        let s_v2_high = hits_v2
+            .iter()
+            .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.5);
+        assert!(
+            !s_v2_high,
+            "{stage}: S must NOT match vector 2 after version 2 expired (hits={hits_v2:?})"
+        );
+        assert_eq!(
+            hits_v2[0].span_id, anchor_sid,
+            "{stage}: top hit for vector 2 must be anchor, not S"
+        );
+    };
+
+    {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+
+        let mut s_v1 = Span {
+            trace_id: s_tid,
+            span_id: s_sid,
+            user_id: "u1".into(),
+            name: "s_v1".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 500,
+            embedding: Some(vec1.clone()),
+            ..Span::default()
+        };
+        s_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+        let recent = Span {
+            trace_id: recent_tid,
+            span_id: recent_sid,
+            user_id: "u1".into(),
+            name: "recent".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(vec_recent.clone()),
+            ..Span::default()
+        };
+        let anchor = Span {
+            trace_id: anchor_tid,
+            span_id: anchor_sid,
+            user_id: "u1".into(),
+            name: "anchor_v2_dir".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(vec_anchor.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![s_v1, recent, anchor]).unwrap();
+        db.flush().unwrap();
+
+        let mut s_v2 = Span {
+            trace_id: s_tid,
+            span_id: s_sid,
+            user_id: "u1".into(),
+            name: "s_v2".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 500,
+            embedding: Some(vec2.clone()),
+            ..Span::default()
+        };
+        s_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+        db.ingest_spans(vec![s_v2]).unwrap();
+        db.flush().unwrap();
+
+        let ivf_items = vec![
+            IvfVectorItem {
+                trace_id: s_tid,
+                span_id: s_sid,
+                tenant_id: String::new(),
+                vector: vec2.clone(),
+            },
+            IvfVectorItem {
+                trace_id: recent_tid,
+                span_id: recent_sid,
+                tenant_id: String::new(),
+                vector: vec_recent.clone(),
+            },
+            IvfVectorItem {
+                trace_id: anchor_tid,
+                span_id: anchor_sid,
+                tenant_id: String::new(),
+                vector: vec_anchor.clone(),
+            },
+        ];
+        db.build_ivf_vector_index(
+            &ivf_items,
+            &IvfBuildConfig {
+                dim: 8,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                store_exact_f32: true,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "expire_old_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+
+        db.query("APPLY RETENTION").unwrap();
+        assert_s_is_v1(&db, "live after APPLY RETENTION");
+
+        copy_dir_without_lock(&dir, &dir_r1);
+        copy_dir_without_lock(&store_dir, &store_r1);
+    }
+
+    {
+        let r1 = TrajectDb::open(osp_retention_crash_config(&dir_r1, &store_r1)).unwrap();
+        assert_s_is_v1(&r1, "reopen 1");
+        copy_dir_without_lock(&dir_r1, &dir_r2);
+        copy_dir_without_lock(&store_r1, &store_r2);
+    }
+
+    {
+        let r2 = TrajectDb::open(osp_retention_crash_config(&dir_r2, &store_r2)).unwrap();
+        assert_s_is_v1(&r2, "reopen 2");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&dir_r1);
+    let _ = fs::remove_dir_all(&store_r1);
+    let _ = fs::remove_dir_all(&dir_r2);
+    let _ = fs::remove_dir_all(&store_r2);
+}
+
+#[test]
+fn retention_unreadable_other_version_file_succeeds_and_removes_id() {
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-unread-other-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-unread-other-store-{nonce}"));
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let vec_keep = unit_vec_dim8(0);
+    let vec1 = unit_vec_dim8(1);
+    let vec2 = unit_vec_dim8(2);
+    let vec_recent = unit_vec_dim8(3);
+
+    let keep_tid = TraceId::new_random();
+    let keep_sid = SpanId::new_random();
+    let s_tid = TraceId::new_random();
+    let s_sid = SpanId::new_random();
+    let recent_tid = TraceId::new_random();
+    let recent_sid = SpanId::new_random();
+
+    {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+
+        // Segment 0: unrelated living span in a readable bucket file.
+        let keep_sp = Span {
+            trace_id: keep_tid,
+            span_id: keep_sid,
+            user_id: "u1".into(),
+            name: "keep_other".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(vec_keep.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![keep_sp]).unwrap();
+        db.flush().unwrap();
+
+        // Segment 1: S version 1 beside a recent span (does not expire).
+        let mut s_v1 = Span {
+            trace_id: s_tid,
+            span_id: s_sid,
+            user_id: "u1".into(),
+            name: "s_v1".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 500,
+            embedding: Some(vec1.clone()),
+            ..Span::default()
+        };
+        s_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+        let recent = Span {
+            trace_id: recent_tid,
+            span_id: recent_sid,
+            user_id: "u1".into(),
+            name: "recent".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(vec_recent.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![s_v1, recent]).unwrap();
+        db.flush().unwrap();
+
+        let seg1_remote_key = {
+            let inner = db.inner.read().unwrap();
+            inner
+                .columnar
+                .segments
+                .iter()
+                .find(|s| {
+                    s.zonemap.may_match_trace(&s_tid) && s.zonemap.may_match_span(&s_sid)
+                })
+                .and_then(|s| s.remote_key.clone())
+                .expect("segment 1 must have a remote_key")
+        };
+
+        // Segment 2: S version 2 alone in an old file (expires).
+        let mut s_v2 = Span {
+            trace_id: s_tid,
+            span_id: s_sid,
+            user_id: "u1".into(),
+            name: "s_v2".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 500,
+            embedding: Some(vec2.clone()),
+            ..Span::default()
+        };
+        s_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+        db.ingest_spans(vec![s_v2]).unwrap();
+        db.flush().unwrap();
+
+        let ivf_items = vec![
+            IvfVectorItem {
+                trace_id: keep_tid,
+                span_id: keep_sid,
+                tenant_id: String::new(),
+                vector: vec_keep.clone(),
+            },
+            IvfVectorItem {
+                trace_id: s_tid,
+                span_id: s_sid,
+                tenant_id: String::new(),
+                vector: vec2.clone(),
+            },
+            IvfVectorItem {
+                trace_id: recent_tid,
+                span_id: recent_sid,
+                tenant_id: String::new(),
+                vector: vec_recent.clone(),
+            },
+        ];
+        db.build_ivf_vector_index(
+            &ivf_items,
+            &IvfBuildConfig {
+                dim: 8,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                store_exact_f32: true,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Make segment 1 (the other version's file) unreadable in the bucket.
+        let store =
+            crate::storage::object_store::LocalFsObjectStore::new(&store_dir).unwrap();
+        store.delete(&seg1_remote_key).unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "expire_old_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+
+        // Run must succeed and remove S from both HNSW and IVF while keeping keep_other.
+        db.apply_retention(None, None, Some(now)).unwrap();
+
+        for (label, q) in [("vec1", &vec1), ("vec2", &vec2)] {
+            let raw = db.search_vector_raw(q, 5).unwrap();
+            assert!(
+                raw.iter().all(|h| h.span_id != s_sid),
+                "live raw({label}): S must be gone when other version's file is unreadable (hits={raw:?})"
+            );
+            let (ivf, _) = db.search_vector_ivf(q, 5, 4, None).unwrap();
+            assert!(
+                ivf.iter().all(|h| h.span_id != s_sid),
+                "live ivf({label}): S must be gone when other version's file is unreadable (hits={ivf:?})"
+            );
+        }
+        let raw_keep = db.search_vector_raw(&vec_keep, 5).unwrap();
+        assert!(
+            raw_keep
+                .iter()
+                .any(|h| h.trace_id == keep_tid && h.span_id == keep_sid && h.similarity > 0.99),
+            "live raw: keep_other must stay indexed"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn retention_lost_answer_unversioned_keeps_living_s2_in_ivf() {
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::object_store::ObjectStore;
+    use crate::storage::tiering::{RetentionPolicy, RetentionRule};
+    use std::sync::atomic::AtomicBool;
+
+    struct LostCasAnswerStore {
+        inner: crate::storage::object_store::LocalFsObjectStore,
+        fail_next_manifest_cas: AtomicBool,
+    }
+
+    impl ObjectStore for LostCasAnswerStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            if key.contains("/manifests/")
+                && self.fail_next_manifest_cas.swap(false, Ordering::AcqRel)
+            {
+                return Err(DbError::Io(std::io::Error::other(
+                    "simulated lost manifest CAS reply",
+                )));
+            }
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-lost-ans-unver-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-lost-ans-unver-store-{nonce}"));
+    let dir_reopen = std::env::temp_dir().join(format!("ret-lost-ans-unver-reopen-{nonce}"));
+    let store_reopen =
+        std::env::temp_dir().join(format!("ret-lost-ans-unver-store-reopen-{nonce}"));
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let v1 = unit_vec_dim8(0);
+    let v2 = unit_vec_dim8(1);
+    let v3 = unit_vec_dim8(2);
+
+    let s1_tid = TraceId::new_random();
+    let s1_sid = SpanId::new_random();
+    let s2_tid = TraceId::new_random();
+    let s2_sid = SpanId::new_random();
+    let s3_tid = TraceId::new_random();
+    let s3_sid = SpanId::new_random();
+
+    let hook_store = Arc::new(LostCasAnswerStore {
+        inner: crate::storage::object_store::LocalFsObjectStore::new(&store_dir).unwrap(),
+        fail_next_manifest_cas: AtomicBool::new(false),
+    });
+
+    {
+        let mut cfg = retention_crash_config(&dir);
+        cfg.manifest_poll_interval_ms = 60_000;
+        cfg.cold_store = Some(hook_store.clone() as Arc<dyn ObjectStore>);
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = "retention-lost-ans-unver".to_string();
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // All spans are strictly unversioned (no `_version` attribute anywhere).
+        let s1 = Span {
+            trace_id: s1_tid,
+            span_id: s1_sid,
+            user_id: "keep".into(),
+            name: "s1".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 500,
+            embedding: Some(v1.clone()),
+            ..Span::default()
+        };
+        let s2 = Span {
+            trace_id: s2_tid,
+            span_id: s2_sid,
+            user_id: "old".into(),
+            name: "s2".into(),
+            start_ns: old_ns + 1_000,
+            end_ns: old_ns + 1_500,
+            embedding: Some(v2.clone()),
+            ..Span::default()
+        };
+        let s3 = Span {
+            trace_id: s3_tid,
+            span_id: s3_sid,
+            user_id: "old".into(),
+            name: "s3".into(),
+            start_ns: old_ns + 2_000,
+            end_ns: old_ns + 2_500,
+            embedding: Some(v3.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![s1, s2]).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans(vec![s3]).unwrap();
+        db.flush().unwrap();
+
+        db.build_ivf_vector_index(
+            &[
+                IvfVectorItem {
+                    trace_id: s1_tid,
+                    span_id: s1_sid,
+                    tenant_id: String::new(),
+                    vector: v1.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: s2_tid,
+                    span_id: s2_sid,
+                    tenant_id: String::new(),
+                    vector: v2.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: s3_tid,
+                    span_id: s3_sid,
+                    tenant_id: String::new(),
+                    vector: v3.clone(),
+                },
+            ],
+            &IvfBuildConfig {
+                dim: 8,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                store_exact_f32: true,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "keep_user_keep".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![RetentionRule {
+                rule_id: "keep_rule".into(),
+                match_field: "user_id".into(),
+                match_value: Some("keep".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: None,
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+
+        // Run 1: lose the manifest CAS reply after `remote_manifest_attempted = true`
+        // so s2 & s3 stay in `ivf_exclusions.bin` and `retention_unconfirmed_ids`, while s2
+        // remains alive in storage.
+        hook_store
+            .fail_next_manifest_cas
+            .store(true, Ordering::Release);
+        let err = db
+            .apply_retention(None, None, Some(now))
+            .expect_err("lost answer must fail first retention run");
+        assert!(matches!(err, DbError::Storage(_)), "got {err:?}");
+
+        // Before run 2, protect s2's trace with another unversioned span (still no `_version`!).
+        let protector = Span {
+            trace_id: s2_tid,
+            span_id: SpanId::new_random(),
+            user_id: "keep".into(),
+            name: "protect_s2_trace".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            ..Span::default()
+        };
+        db.ingest_spans(vec![protector]).unwrap();
+        db.flush().unwrap();
+
+        // Verify no LWW dedup is active (pure unversioned store: Step 7 fast-skip path applies
+        // to newly expired s3, while Step 7 & Step 8 still search `retention_unconfirmed_ids` and
+        // restore living s2 into `ivf_delta`).
+        {
+            let inner = db.inner.read().unwrap();
+            assert!(!inner.lww_read_dedup_needed.load(Ordering::Acquire));
+            assert!(!store_may_hold_lww_rows(&inner.columnar));
+            assert!(!inner.has_active_lww_tombstones());
+        }
+
+        // Run 2 succeeds: expires s3, keeps living s2 searchable via search_vector_ivf!
+        db.apply_retention(None, None, Some(now)).unwrap();
+
+        let (hits_s2, _) = db.search_vector_ivf(&v2, 5, 4, None).unwrap();
+        assert!(
+            hits_s2
+                .iter()
+                .any(|h| h.trace_id == s2_tid && h.span_id == s2_sid && h.similarity > 0.99),
+            "live: search_vector_ivf must still find surviving s2 (hits={hits_s2:?})"
+        );
+        let (hits_s3, _) = db.search_vector_ivf(&v3, 5, 4, None).unwrap();
+        assert!(
+            hits_s3.iter().all(|h| h.span_id != s3_sid),
+            "live: expired s3 must be gone from search_vector_ivf (hits={hits_s3:?})"
+        );
+
+        copy_dir_without_lock(&dir, &dir_reopen);
+        copy_dir_without_lock(&store_dir, &store_reopen);
+    }
+
+    {
+        let mut rcfg = retention_crash_config(&dir_reopen);
+        rcfg.manifest_poll_interval_ms = 60_000;
+        rcfg.cold_store = Some(Arc::new(
+            crate::storage::object_store::LocalFsObjectStore::new(&store_reopen).unwrap(),
+        ));
+        rcfg.object_store_primary = true;
+        rcfg.object_store_prefix = "retention-lost-ans-unver".to_string();
+        let reopened = TrajectDb::open(rcfg).unwrap();
+
+        let (hits_s2, _) = reopened.search_vector_ivf(&v2, 5, 4, None).unwrap();
+        assert!(
+            hits_s2
+                .iter()
+                .any(|h| h.trace_id == s2_tid && h.span_id == s2_sid && h.similarity > 0.99),
+            "reopen: search_vector_ivf must still find surviving s2 (hits={hits_s2:?})"
+        );
+        let (hits_s3, _) = reopened.search_vector_ivf(&v3, 5, 4, None).unwrap();
+        assert!(
+            hits_s3.iter().all(|h| h.span_id != s3_sid),
+            "reopen: expired s3 must remain gone from search_vector_ivf (hits={hits_s3:?})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&dir_reopen);
+    let _ = fs::remove_dir_all(&store_reopen);
+}
+
+#[test]
+fn vacuum_leftovers_sweep_cleans_level2_crash_after_level3_adoption() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("vac-leftover-l2-l3-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("vac-leftover-l2-l3-store-{nonce}"));
+    let dir_reopen = std::env::temp_dir().join(format!("vac-leftover-l2-l3-reopen-{nonce}"));
+    let store_reopen =
+        std::env::temp_dir().join(format!("vac-leftover-l2-l3-store-reopen-{nonce}"));
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let keep_vec = unit_vec_dim8(0);
+    let old_vec = unit_vec_dim8(1);
+    let mut keep_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+    let mut old_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(RAFT_APPLY_LEVEL_STATE_FILE),
+        crate::cluster::apply_level::encode_apply_level_state(2),
+    )
+    .unwrap();
+
+    {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+        let mut keep_spans = Vec::new();
+        for i in 0..3u64 {
+            let mut sp = unversioned_span_at(now + i * 1_000, "keep", &format!("keep_{i}"));
+            sp.embedding = Some(keep_vec.clone());
+            keep_ids.insert((sp.trace_id, sp.span_id));
+            keep_spans.push(sp);
+        }
+        db.ingest_spans(keep_spans).unwrap();
+        db.flush().unwrap();
+
+        let mut old_spans = Vec::new();
+        for i in 0..3u64 {
+            let mut sp = unversioned_span_at(old_ns + i * 1_000, "old", &format!("old_{i}"));
+            sp.embedding = Some(old_vec.clone());
+            old_ids.insert((sp.trace_id, sp.span_id));
+            old_spans.push(sp);
+        }
+        db.ingest_spans(old_spans).unwrap();
+        db.flush().unwrap();
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "expire_old_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+    }
+
+    // Crash at level 2 right after the retention WAL record.
+    run_apply_retention_osp_crash_child(
+        &dir,
+        &store_dir,
+        "purge_mounted_before_remote_manifest_commit",
+    );
+
+    // Reopen at level 2, apply the entry again at level 2, adopt level 3, FLUSH (pruning the WAL
+    // so no log record names the expired IDs any more), then VACUUM.
+    {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            db.query("APPLY RETENTION").unwrap();
+        }
+        db.note_raft_apply_level(0, 3).unwrap();
+        db.flush().unwrap();
+
+        // Before VACUUM, the level-2 leftover expired IDs are still present in HNSW.
+        let before_old = db.search_vector_raw(&old_vec, 10).unwrap();
+        assert!(
+            before_old
+                .iter()
+                .any(|h| old_ids.contains(&(h.trace_id, h.span_id))),
+            "before VACUUM, level-2 crash leftovers must still be present in HNSW (hits={before_old:?})"
+        );
+
+        let rep = db.vacuum().unwrap();
+        assert_eq!(
+            rep.get("indexes_rebuilt"),
+            Some(&JsonValue::Bool(true)),
+            "VACUUM must report indexes_rebuilt=true"
+        );
+
+        let after_old = db.search_vector_raw(&old_vec, 10).unwrap();
+        assert!(
+            after_old
+                .iter()
+                .all(|h| !old_ids.contains(&(h.trace_id, h.span_id))),
+            "after VACUUM, expired leftover IDs must be gone from search_vector_raw (hits={after_old:?})"
+        );
+        let after_keep = db.search_vector_raw(&keep_vec, 10).unwrap();
+        assert_eq!(
+            after_keep
+                .iter()
+                .filter(|h| keep_ids.contains(&(h.trace_id, h.span_id)))
+                .count(),
+            3,
+            "after VACUUM, all 3 living bucket vectors must stay in search_vector_raw (hits={after_keep:?})"
+        );
+
+        copy_dir_without_lock(&dir, &dir_reopen);
+        copy_dir_without_lock(&store_dir, &store_reopen);
+    }
+
+    {
+        let reopened =
+            TrajectDb::open(osp_retention_crash_config(&dir_reopen, &store_reopen)).unwrap();
+        let old_hits = reopened.search_vector_raw(&old_vec, 10).unwrap();
+        assert!(
+            old_hits
+                .iter()
+                .all(|h| !old_ids.contains(&(h.trace_id, h.span_id))),
+            "after reopen, expired leftover IDs must stay gone (hits={old_hits:?})"
+        );
+        let keep_hits = reopened.search_vector_raw(&keep_vec, 10).unwrap();
+        assert_eq!(
+            keep_hits
+                .iter()
+                .filter(|h| keep_ids.contains(&(h.trace_id, h.span_id)))
+                .count(),
+            3,
+            "after reopen, all 3 living bucket vectors must remain (hits={keep_hits:?})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&dir_reopen);
+    let _ = fs::remove_dir_all(&store_reopen);
+}
+
+#[test]
+fn retention_plain_cold_v3_above_delete_mark_survives_two_reopens() {
+    use crate::server::http::HttpRequest;
+    use crate::server::routes::handle_request;
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-cold-wm-v3-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-cold-wm-v3-store-{nonce}"));
+    let dir_r1 = std::env::temp_dir().join(format!("ret-cold-wm-v3-r1-{nonce}"));
+    let store_r1 = std::env::temp_dir().join(format!("ret-cold-wm-v3-store-r1-{nonce}"));
+    let dir_r2 = std::env::temp_dir().join(format!("ret-cold-wm-v3-r2-{nonce}"));
+    let store_r2 = std::env::temp_dir().join(format!("ret-cold-wm-v3-store-r2-{nonce}"));
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let v3_vec = unit_vec_dim8(0);
+    let old_vec = unit_vec_dim8(1);
+    let victim_vec = unit_vec_dim8(2);
+
+    let v3_tid = TraceId::new_random();
+    let v3_sid = SpanId::new_random();
+    let v3_tid_hex = v3_tid.to_hex();
+    let v3_sid_hex = v3_sid.to_hex();
+    let old_tid = TraceId::new_random();
+    let old_sid = SpanId::new_random();
+    let victim_tid = TraceId::new_random();
+    let victim_sid = SpanId::new_random();
+
+    let tomb_lsn: u64;
+    {
+        let db = TrajectDb::open(plain_cold_tier_config(&dir, &store_dir)).unwrap();
+        let post_span = |body: &str, label: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            };
+            let resp = handle_request(&db, &req);
+            let txt = String::from_utf8_lossy(&resp.body);
+            assert!(
+                (200..300).contains(&resp.status),
+                "{label}: status={} body={txt}",
+                resp.status
+            );
+        };
+
+        // V1 -> D (version 2) -> partial V3 (version 3, living above active delete mark)
+        // paired with a companion span at `cold_ns` so this segment moves to the cold bucket.
+        post_span(
+            &format!(
+                r#"{{"trace_id":"{v3_tid_hex}","span_id":"{v3_sid_hex}","name":"chat","output":"old","start_ns":{cold_ns},"end_ns":{},"_version":1}}"#,
+                cold_ns + 500
+            ),
+            "v1",
+        );
+        post_span(
+            &format!(
+                r#"{{"trace_id":"{v3_tid_hex}","span_id":"{v3_sid_hex}","is_deleted":true,"_version":2}}"#
+            ),
+            "d",
+        );
+        post_span(
+            &format!(
+                r#"{{"trace_id":"{v3_tid_hex}","span_id":"{v3_sid_hex}","status":"OK","_version":3,"embedding":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}"#
+            ),
+            "v3",
+        );
+        let cold_anchor = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            user_id: "u1".into(),
+            name: "cold_anchor".into(),
+            start_ns: cold_ns,
+            end_ns: cold_ns + 500,
+            ..Span::default()
+        };
+        db.ingest_spans(vec![cold_anchor]).unwrap();
+        db.flush().unwrap();
+
+        // Separate old segment that will expire during APPLY RETENTION.
+        let old_sp = Span {
+            trace_id: old_tid,
+            span_id: old_sid,
+            user_id: "u1".into(),
+            name: "old_x".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 500,
+            embedding: Some(old_vec.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![old_sp]).unwrap();
+        db.flush().unwrap();
+
+        // Another indexed span that is flushed, then deleted with `_version`, advancing
+        // `lww_tombstones.last_mutation_lsn()` and `indexes/watermark.lsn` strictly above
+        // `columnar.flushed_lsn`.
+        let mut victim = Span {
+            trace_id: victim_tid,
+            span_id: victim_sid,
+            user_id: "u1".into(),
+            name: "victim".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(victim_vec.clone()),
+            ..Span::default()
+        };
+        victim
+            .attributes
+            .insert("_version".into(), JsonValue::Int(1));
+        db.ingest_spans_lww(vec![victim]).unwrap();
+        db.flush().unwrap();
+
+        let mut victim_del = Span {
+            trace_id: victim_tid,
+            span_id: victim_sid,
+            user_id: "u1".into(),
+            start_ns: now + 1_000,
+            end_ns: now + 1_500,
+            ..Span::default()
+        };
+        victim_del
+            .attributes
+            .insert("_version".into(), JsonValue::Int(2));
+        victim_del
+            .attributes
+            .insert("is_deleted".into(), JsonValue::Bool(true));
+        db.ingest_spans_lww(vec![victim_del]).unwrap();
+        db.flush().unwrap();
+
+        let (flushed_lsn, persisted_wm, has_v3_mark) = {
+            let inner = db.inner.read().unwrap();
+            let kr = inner.config.resolved_key_ring();
+            let mut found_mark = false;
+            inner
+                .for_each_active_lww_tombstone_key(kr.as_ref(), |k, _| {
+                    if k.trace_id == v3_tid && k.span_id == v3_sid {
+                        found_mark = true;
+                    }
+                })
+                .unwrap();
+            let wm_on_disk: u64 = fs::read_to_string(dir.join("indexes").join("watermark.lsn"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            (
+                inner.columnar.flushed_lsn,
+                wm_on_disk,
+                found_mark,
+            )
+        };
+        tomb_lsn = {
+            let inner = db.inner.read().unwrap();
+            inner.lww_tombstones.last_mutation_lsn()
+        };
+        assert!(has_v3_mark, "fixture must keep V3's delete mark active");
+        assert!(
+            tomb_lsn > flushed_lsn && persisted_wm >= tomb_lsn,
+            "fixture must advance tombstone & index watermark strictly above columnar.flushed_lsn \
+             (flushed_lsn={flushed_lsn}, tomb_lsn={tomb_lsn}, persisted_wm={persisted_wm})"
+        );
+
+        // APPLY RETENTION moves V3's segment to the cold bucket and expires old_x.
+        let apply_now = now.saturating_add(2 * 3_600 * 1_000_000_000);
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "cold_and_expire".into(),
+            warm_after_secs: None,
+            cold_after_secs: Some(3_600),
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+        db.apply_retention(None, None, Some(apply_now)).unwrap();
+
+        {
+            let inner = db.inner.read().unwrap();
+            assert!(
+                inner.columnar.segments.iter().any(|s| s.is_cold_remote()),
+                "V3's segment must have moved to the cold bucket"
+            );
+        }
+        let wm_after_ret: u64 = fs::read_to_string(dir.join("indexes").join("watermark.lsn"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wm_after_ret >= tomb_lsn,
+            "clean_indexes_after_expiry must not regress watermark.lsn below tomb_lsn \
+             (wm_after_ret={wm_after_ret}, tomb_lsn={tomb_lsn})"
+        );
+
+        // Simulate crash without flushing after APPLY RETENTION.
+        copy_dir_without_lock(&dir, &dir_r1);
+        copy_dir_without_lock(&store_dir, &store_r1);
+    }
+
+    // Start #1 (reopen without flush): replays retention record & runs Step 4 cleanup.
+    {
+        let r1 = TrajectDb::open(plain_cold_tier_config(&dir_r1, &store_r1)).unwrap();
+        let hits = r1.search_vector_raw(&v3_vec, 5).unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.trace_id == v3_tid && h.span_id == v3_sid && h.similarity > 0.99),
+            "start 1: search_vector_raw must find V3 (hits={hits:?})"
+        );
+        let wm_after_r1: u64 = fs::read_to_string(dir_r1.join("indexes").join("watermark.lsn"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            wm_after_r1 >= tomb_lsn,
+            "start 1 must not regress watermark.lsn below tomb_lsn \
+             (wm_after_r1={wm_after_r1}, tomb_lsn={tomb_lsn})"
+        );
+
+        // Copy again without flushing for Start #2.
+        copy_dir_without_lock(&dir_r1, &dir_r2);
+        copy_dir_without_lock(&store_r1, &store_r2);
+    }
+
+    // Start #2 (second reopen without flush): V3 must STILL be found by search_vector_raw!
+    {
+        let r2 = TrajectDb::open(plain_cold_tier_config(&dir_r2, &store_r2)).unwrap();
+        let hits_v3 = r2.search_vector_raw(&v3_vec, 5).unwrap();
+        assert!(
+            hits_v3
+                .iter()
+                .any(|h| h.trace_id == v3_tid && h.span_id == v3_sid && h.similarity > 0.99),
+            "start 2: search_vector_raw must STILL find V3 in bucket (hits={hits_v3:?})"
+        );
+        let hits_old = r2.search_vector_raw(&old_vec, 5).unwrap();
+        assert!(
+            hits_old.iter().all(|h| h.span_id != old_sid),
+            "start 2: expired old_x must stay gone (hits={hits_old:?})"
+        );
+        let hits_victim = r2.search_vector_raw(&victim_vec, 5).unwrap();
+        assert!(
+            hits_victim.iter().all(|h| h.span_id != victim_sid),
+            "start 2: deleted victim must stay gone (hits={hits_victim:?})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&dir_r1);
+    let _ = fs::remove_dir_all(&store_r1);
+    let _ = fs::remove_dir_all(&dir_r2);
+    let _ = fs::remove_dir_all(&store_r2);
+}
+
