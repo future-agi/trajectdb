@@ -6174,3 +6174,1945 @@ fn apply_retention_osp_crash_before_remote_manifest_keeps_five_and_zero() {
 fn apply_retention_osp_crash_after_remote_manifest_keeps_five_and_zero() {
     assert_apply_retention_osp_crash_recovery("purge_mounted_after_remote_manifest_commit");
 }
+
+
+// ============================================================================
+// Waiting erasures on object-store-primary mount (Tests 2 through 10)
+// ============================================================================
+
+fn waiting_erasure_base_hour_ns() -> u64 {
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let now = crate::model::ids::now_unix_nanos();
+    ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000
+}
+
+fn waiting_erasure_span(
+    seed: u64,
+    user_id: &str,
+    name: &str,
+    start_ns: u64,
+    trace_id_override: Option<TraceId>,
+) -> Span {
+    let mut s = make_aged_span(seed, name, start_ns);
+    s.user_id = user_id.to_string();
+    if let Some(tid) = trace_id_override {
+        s.trace_id = tid;
+    }
+    s
+}
+
+fn waiting_erasure_primary_cfg(
+    data_dir: &Path,
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    node_id: &str,
+    key_ring: Option<KeyRing>,
+) -> DbConfig {
+    let mut cfg = DbConfig::new(data_dir);
+    cfg.cold_store = Some(store);
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = node_id.to_string();
+    cfg.key_ring = key_ring;
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.enable_query_cache = false;
+    cfg.manifest_poll_interval_ms = 60_000;
+    cfg
+}
+
+fn waiting_erasure_detached_cfg(data_dir: &Path, node_id: &str, key_ring: Option<KeyRing>) -> DbConfig {
+    let mut cfg = DbConfig::new(data_dir);
+    cfg.node_id = node_id.to_string();
+    cfg.key_ring = key_ring;
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.enable_query_cache = false;
+    cfg
+}
+
+fn waiting_erasure_reader_cfg(
+    reader_dir: &Path,
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    key_ring: Option<KeyRing>,
+) -> DbConfig {
+    let mut cfg = DbConfig::new(reader_dir);
+    cfg.cold_store = Some(store);
+    cfg.read_only = true;
+    cfg.object_store_primary = false;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.key_ring = key_ring;
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.enable_query_cache = false;
+    cfg.manifest_poll_interval_ms = 60_000;
+    cfg
+}
+
+fn waiting_erasure_query_rows(db: &TrajectDb) -> Vec<(String, String)> {
+    let res = db
+        .query("SELECT user_id, name FROM spans ORDER BY name")
+        .unwrap();
+    res.rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap().to_string(),
+                r[1].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn expected_right_rows() -> Vec<(String, String)> {
+    vec![
+        ("u1".to_string(), "u1_post".to_string()),
+        ("u2".to_string(), "u2_1".to_string()),
+        ("u2".to_string(), "u2_2".to_string()),
+        ("u2".to_string(), "u2_3".to_string()),
+        ("u2".to_string(), "u2_4".to_string()),
+        ("u2".to_string(), "u2_5".to_string()),
+        ("u3".to_string(), "u3_1".to_string()),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_right_rows_everywhere(
+    label: &str,
+    data_dir: &Path,
+    reader_dir: &Path,
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    node_id: &str,
+    key_ring: Option<KeyRing>,
+    expected: &[(String, String)],
+    expected_bucket_before_flush: &[(String, String)],
+) {
+    let note_path = data_dir.join("segments").join("deferred_gdpr_purges.ledger");
+    let cfg = waiting_erasure_primary_cfg(data_dir, Arc::clone(&store), prefix, node_id, key_ring.clone());
+    let db = TrajectDb::open(cfg.clone())
+        .unwrap_or_else(|e| panic!("{label}: primary open failed: {e}"));
+    assert!(
+        !note_path.exists(),
+        "{label}: deferred_gdpr_purges.ledger must be removed after open"
+    );
+    assert_eq!(
+        waiting_erasure_query_rows(&db),
+        expected,
+        "{label}: writer rows mismatch on first start"
+    );
+
+    // Reader before flush must never see any erased rows.
+    let rdir1 = reader_dir.join("before_flush");
+    let r1 = TrajectDb::open(waiting_erasure_reader_cfg(
+        &rdir1,
+        Arc::clone(&store),
+        prefix,
+        key_ring.clone(),
+    ))
+    .unwrap_or_else(|e| panic!("{label}: reader before flush failed: {e}"));
+    assert_eq!(
+        waiting_erasure_query_rows(&r1),
+        expected_bucket_before_flush,
+        "{label}: reader before flush rows mismatch"
+    );
+    drop(r1);
+
+    // Second start before flush keeps the exact same rows and note stays gone.
+    drop(db);
+    let db2 = TrajectDb::open(cfg.clone())
+        .unwrap_or_else(|e| panic!("{label}: second start failed: {e}"));
+    assert!(!note_path.exists(), "{label}: note must stay gone on second start");
+    assert_eq!(
+        waiting_erasure_query_rows(&db2),
+        expected,
+        "{label}: writer rows mismatch on second start"
+    );
+
+    // Flush publishes local post-purge rows so a reader sees all expected rows too.
+    db2.flush()
+        .unwrap_or_else(|e| panic!("{label}: post-open flush failed: {e}"));
+    let rdir2 = reader_dir.join("after_flush");
+    let r2 = TrajectDb::open(waiting_erasure_reader_cfg(
+        &rdir2,
+        Arc::clone(&store),
+        prefix,
+        key_ring.clone(),
+    ))
+    .unwrap_or_else(|e| panic!("{label}: reader after flush failed: {e}"));
+    assert_eq!(
+        waiting_erasure_query_rows(&r2),
+        expected,
+        "{label}: reader after flush rows mismatch"
+    );
+    drop(r2);
+    drop(db2);
+
+    // Final restart after flush confirms exact rows and note gone.
+    let db3 = TrajectDb::open(cfg)
+        .unwrap_or_else(|e| panic!("{label}: third start after flush failed: {e}"));
+    assert!(!note_path.exists());
+    assert_eq!(waiting_erasure_query_rows(&db3), expected);
+    drop(db3);
+}
+
+struct SetupSState {
+    root: PathBuf,
+    data_dir: PathBuf,
+    reader_dir: PathBuf,
+    raw_store: Arc<dyn ObjectStore>,
+    prefix: String,
+    node_id: String,
+    key_ring: Option<KeyRing>,
+    old_k_key: String,
+    k2_key: String,
+}
+
+fn build_setup_s(
+    tag: &str,
+    delete_old_k: bool,
+    use_purge_trace: bool,
+    key_ring: Option<KeyRing>,
+    saved_apply_level: Option<u32>,
+) -> SetupSState {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::fst_index::tidx_key_for_segment_key;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "we-s-{tag}-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let reader_dir = root.join("reader");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p".to_string();
+    let node_id = "n1".to_string();
+    let base_start = waiting_erasure_base_hour_ns();
+    let trace_u1 = TraceId(11_111u128.to_be_bytes());
+    let trace_u2 = TraceId(22_222u128.to_be_bytes());
+
+    let mut spans = Vec::with_capacity(10);
+    for i in 1u64..=5 {
+        spans.push(waiting_erasure_span(
+            i,
+            "u1",
+            &format!("u1_{i}"),
+            base_start + i * 1_000,
+            use_purge_trace.then_some(trace_u1),
+        ));
+    }
+    for i in 1u64..=5 {
+        spans.push(waiting_erasure_span(
+            100 + i,
+            "u2",
+            &format!("u2_{i}"),
+            base_start + (100 + i) * 1_000,
+            use_purge_trace.then_some(trace_u2),
+        ));
+    }
+
+    let entry_k = {
+        let cfg = waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&faulty_store),
+            &prefix,
+            &node_id,
+            key_ring.clone(),
+        );
+        let db = TrajectDb::open(cfg).unwrap();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        let catalog =
+            ManifestCatalog::new(Arc::clone(&raw_store), &prefix).with_key_ring(key_ring.clone());
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 1);
+        let entry_k = segs[0].clone();
+
+        fail_reads.store(true, Ordering::Release);
+        if use_purge_trace {
+            assert!(
+                db.purge_trace(&trace_u1).is_err(),
+                "{tag}: purge_trace must fail when cold reads fail"
+            );
+        } else {
+            assert!(
+                db.delete_user_data("u1").is_err(),
+                "{tag}: delete_user_data must fail when cold reads fail"
+            );
+        }
+        entry_k
+    };
+
+    // Open without bucket: WAL replay saves the waiting erasure note; ingest u1_post & u3_1 and flush.
+    {
+        let dcfg = waiting_erasure_detached_cfg(&data_dir, &node_id, key_ring.clone());
+        let detached = TrajectDb::open(dcfg).unwrap();
+        assert!(
+            data_dir
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{tag}: detached open must persist deferred_gdpr_purges.ledger"
+        );
+        let post_spans = vec![
+            waiting_erasure_span(
+                501,
+                "u1",
+                "u1_post",
+                base_start + 500_000,
+                use_purge_trace.then_some(TraceId(33_333u128.to_be_bytes())),
+            ),
+            waiting_erasure_span(
+                502,
+                "u3",
+                "u3_1",
+                base_start + 501_000,
+                use_purge_trace.then_some(TraceId(44_444u128.to_be_bytes())),
+            ),
+        ];
+        detached.ingest_spans(post_spans).unwrap();
+        detached.flush().unwrap();
+        drop(detached);
+    }
+
+    if let Some(level) = saved_apply_level {
+        let content = crate::cluster::apply_level::encode_apply_level_state(level);
+        fs::write(data_dir.join(RAFT_APPLY_LEVEL_STATE_FILE), &content).unwrap();
+        let shard_dir = data_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&shard_dir).unwrap();
+        fs::write(
+            shard_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+            &content,
+        )
+        .unwrap();
+    }
+
+    // Replace K by its copy K2 in the bucket manifest.
+    fail_reads.store(false, Ordering::Release);
+    let catalog =
+        ManifestCatalog::new(Arc::clone(&raw_store), &prefix).with_key_ring(key_ring.clone());
+    let mut entry_k2 = entry_k.clone();
+    entry_k2.object_key = format!("{prefix}/segments/seg_{:08}_k2.tseg", entry_k.segment_id);
+    let raw_k = raw_store.get(&entry_k.object_key).unwrap();
+    raw_store.put(&entry_k2.object_key, &raw_k).unwrap();
+    let old_tidx = tidx_key_for_segment_key(&entry_k.object_key);
+    if raw_store.exists(&old_tidx).unwrap() {
+        let tidx_bytes = raw_store.get(&old_tidx).unwrap();
+        let new_tidx = tidx_key_for_segment_key(&entry_k2.object_key);
+        raw_store.put(&new_tidx, &tidx_bytes).unwrap();
+    }
+    catalog
+        .replace_segments_cas(
+            None,
+            std::slice::from_ref(&entry_k.object_key),
+            std::slice::from_ref(&entry_k2),
+            0,
+            16,
+        )
+        .unwrap();
+
+    if delete_old_k {
+        let _ = raw_store.delete(&entry_k.object_key);
+        let _ = raw_store.delete(&old_tidx);
+        assert!(!raw_store.exists(&entry_k.object_key).unwrap());
+    } else {
+        assert!(raw_store.exists(&entry_k.object_key).unwrap());
+    }
+
+    SetupSState {
+        root,
+        data_dir,
+        reader_dir,
+        raw_store,
+        prefix,
+        node_id,
+        key_ring,
+        old_k_key: entry_k.object_key,
+        k2_key: entry_k2.object_key,
+    }
+}
+
+#[test]
+fn waiting_erasure_cleans_list() {
+    use crate::storage::fst_index::tidx_key_for_segment_key;
+
+    let kr = KeyRing::new(1, [0x42; 32]);
+    let expected = expected_right_rows();
+    let expected_bucket: Vec<(String, String)> = (1..=5)
+        .map(|i| ("u2".to_string(), format!("u2_{i}")))
+        .collect();
+
+    let cases = [
+        ("k_deleted", true, false, None, None),
+        ("k_kept", false, false, None, None),
+        ("purge_trace", false, true, None, None),
+        ("encrypted", false, false, Some(kr), None),
+        ("level_1", false, false, None, Some(1)),
+        ("level_2", false, false, None, Some(2)),
+    ];
+
+    for (label, delete_old_k, use_purge_trace, key_ring, saved_level) in cases {
+        let st = build_setup_s(label, delete_old_k, use_purge_trace, key_ring, saved_level);
+        if st.key_ring.is_some() {
+            let ledger_bytes =
+                fs::read(st.data_dir.join("segments").join("deferred_gdpr_purges.ledger"))
+                    .unwrap();
+            assert!(
+                crate::crypto::aead::is_aead_envelope(&ledger_bytes),
+                "{label}: deferred ledger must be AEAD-encrypted"
+            );
+        }
+        assert_right_rows_everywhere(
+            label,
+            &st.data_dir,
+            &st.reader_dir,
+            Arc::clone(&st.raw_store),
+            &st.prefix,
+            &st.node_id,
+            st.key_ring.clone(),
+            &expected,
+            &expected_bucket,
+        );
+        // Both the replaced copy K2 and any kept retired K (with `.tidx`) must be deleted.
+        assert!(
+            !st.raw_store.exists(&st.k2_key).unwrap(),
+            "{label}: old K2 must be deleted after commit"
+        );
+        assert!(
+            !st.raw_store.exists(&st.old_k_key).unwrap(),
+            "{label}: retired old K dropped by reconcile must be deleted before removing the note"
+        );
+        assert!(
+            !st.raw_store
+                .exists(&tidx_key_for_segment_key(&st.old_k_key))
+                .unwrap(),
+            "{label}: retired old K .tidx must be deleted"
+        );
+        let _ = fs::remove_dir_all(&st.root);
+    }
+}
+
+#[test]
+fn waiting_erasure_same_name() {
+    use crate::storage::compactor::{ManifestCatalog, StatelessCompactor};
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "we-same-name-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let reader_dir = root.join("reader");
+    let comp_dir = root.join("compactor");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p";
+    let node_id = "n1";
+    let base_start = waiting_erasure_base_hour_ns();
+
+    {
+        let cfg = waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&faulty_store),
+            prefix,
+            node_id,
+            None,
+        );
+        let db = TrajectDb::open(cfg).unwrap();
+        let batch1: Vec<Span> = (1u64..=3)
+            .map(|i| waiting_erasure_span(i, "u1", &format!("u1_{i}"), base_start + i * 1_000, None))
+            .chain((1u64..=3).map(|i| {
+                waiting_erasure_span(
+                    100 + i,
+                    "u2",
+                    &format!("u2_{i}"),
+                    base_start + (100 + i) * 1_000,
+                    None,
+                )
+            }))
+            .collect();
+        db.ingest_spans(batch1).unwrap();
+        db.flush().unwrap();
+
+        let batch2: Vec<Span> = (4u64..=5)
+            .map(|i| waiting_erasure_span(i, "u1", &format!("u1_{i}"), base_start + i * 1_000, None))
+            .chain((4u64..=5).map(|i| {
+                waiting_erasure_span(
+                    100 + i,
+                    "u2",
+                    &format!("u2_{i}"),
+                    base_start + (100 + i) * 1_000,
+                    None,
+                )
+            }))
+            .collect();
+        db.ingest_spans(batch2).unwrap();
+        db.flush().unwrap();
+
+        fail_reads.store(true, Ordering::Release);
+        assert!(db.delete_user_data("u1").is_err());
+    }
+
+    // Detached open: notes waiting erasure and flushes local seg_00000003.tseg.
+    let local_tseg_name = {
+        let detached = TrajectDb::open(waiting_erasure_detached_cfg(&data_dir, node_id, None)).unwrap();
+        detached
+            .ingest_spans(vec![
+                waiting_erasure_span(501, "u1", "u1_post", base_start + 500_000, None),
+                waiting_erasure_span(502, "u3", "u3_1", base_start + 501_000, None),
+            ])
+            .unwrap();
+        detached.flush().unwrap();
+        drop(detached);
+
+        let local_files: Vec<String> = fs::read_dir(data_dir.join("segments"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let n = e.file_name().to_str()?.to_string();
+                n.ends_with(".tseg").then_some(n)
+            })
+            .collect();
+        assert_eq!(local_files.len(), 1, "expected exactly 1 local .tseg file: {local_files:?}");
+        local_files[0].clone()
+    };
+
+    // Merge K's two files via compact_once; output filename must match the local file's name.
+    fail_reads.store(false, Ordering::Release);
+    let compactor =
+        StatelessCompactor::new("c1", Arc::clone(&raw_store), prefix, &comp_dir, None).unwrap();
+    let report = compactor.compact_once(16, 250_000).unwrap();
+    assert!(report.committed, "compact_once must commit: {report:?}");
+    let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+    let segs = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(raw_store.as_ref())
+        .unwrap();
+    assert_eq!(segs.len(), 1);
+    assert_eq!(
+        segs[0].filename, local_tseg_name,
+        "compacted output filename must equal local file's filename"
+    );
+
+    let expected = expected_right_rows();
+    let expected_bucket: Vec<(String, String)> = (1..=5)
+        .map(|i| ("u2".to_string(), format!("u2_{i}")))
+        .collect();
+    assert_right_rows_everywhere(
+        "waiting_erasure_same_name",
+        &data_dir,
+        &reader_dir,
+        Arc::clone(&raw_store),
+        prefix,
+        node_id,
+        None,
+        &expected,
+        &expected_bucket,
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn waiting_erasure_list_changes() {
+    use crate::storage::compactor::StatelessCompactor;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    type CasHook = Arc<dyn Fn(&str) + Send + Sync>;
+    struct CompactionHookStore {
+        inner: Arc<dyn ObjectStore>,
+        on_before_manifest_cas: Mutex<Option<CasHook>>,
+        on_after_manifest_cas_ok: Mutex<Option<CasHook>>,
+    }
+    impl ObjectStore for CompactionHookStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            let is_manifest = key.contains("/manifests/v") && key.ends_with(".json");
+            if is_manifest {
+                let hook = self.on_before_manifest_cas.lock().unwrap().clone();
+                if let Some(h) = hook {
+                    h(key);
+                }
+            }
+            let ok = self.inner.put_if_none_match(key, data)?;
+            if ok && is_manifest {
+                let hook = self.on_after_manifest_cas_ok.lock().unwrap().clone();
+                if let Some(h) = hook {
+                    h(key);
+                }
+            }
+            Ok(ok)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "we-list-changes-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let reader_dir = root.join("reader");
+    let comp_dir = root.join("compactor");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p";
+    let node_id = "n1";
+    let base_start = waiting_erasure_base_hour_ns();
+
+    // Flush 4 separate files holding u1_1..u1_5 and u2_1..u2_5 in the same hour.
+    {
+        let cfg = waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&faulty_store),
+            prefix,
+            node_id,
+            None,
+        );
+        let db = TrajectDb::open(cfg).unwrap();
+        let batches = [
+            vec![
+                waiting_erasure_span(1, "u1", "u1_1", base_start + 1_000, None),
+                waiting_erasure_span(101, "u2", "u2_1", base_start + 2_000, None),
+            ],
+            vec![
+                waiting_erasure_span(2, "u1", "u1_2", base_start + 3_000, None),
+                waiting_erasure_span(102, "u2", "u2_2", base_start + 4_000, None),
+            ],
+            vec![
+                waiting_erasure_span(3, "u1", "u1_3", base_start + 5_000, None),
+                waiting_erasure_span(103, "u2", "u2_3", base_start + 6_000, None),
+            ],
+            vec![
+                waiting_erasure_span(4, "u1", "u1_4", base_start + 7_000, None),
+                waiting_erasure_span(5, "u1", "u1_5", base_start + 8_000, None),
+                waiting_erasure_span(104, "u2", "u2_4", base_start + 9_000, None),
+                waiting_erasure_span(105, "u2", "u2_5", base_start + 10_000, None),
+            ],
+        ];
+        for b in batches {
+            db.ingest_spans(b).unwrap();
+            db.flush().unwrap();
+        }
+        fail_reads.store(true, Ordering::Release);
+        assert!(db.delete_user_data("u1").is_err());
+    }
+
+    // Detached open: notes waiting erasure and flushes u1_post & u3_1.
+    {
+        let detached = TrajectDb::open(waiting_erasure_detached_cfg(&data_dir, node_id, None)).unwrap();
+        detached
+            .ingest_spans(vec![
+                waiting_erasure_span(501, "u1", "u1_post", base_start + 500_000, None),
+                waiting_erasure_span(502, "u3", "u3_1", base_start + 501_000, None),
+            ])
+            .unwrap();
+        detached.flush().unwrap();
+        drop(detached);
+    }
+
+    fail_reads.store(false, Ordering::Release);
+    let compactor = Arc::new(
+        StatelessCompactor::new("c1", Arc::clone(&raw_store), prefix, &comp_dir, None).unwrap(),
+    );
+    let before_fired = Arc::new(AtomicBool::new(false));
+    let after_fired = Arc::new(AtomicBool::new(false));
+    let hook_store = Arc::new(CompactionHookStore {
+        inner: Arc::clone(&raw_store),
+        on_before_manifest_cas: Mutex::new(None),
+        on_after_manifest_cas_ok: Mutex::new(None),
+    });
+    {
+        let comp = Arc::clone(&compactor);
+        let fired = Arc::clone(&before_fired);
+        *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_| {
+            if !fired.swap(true, Ordering::AcqRel) {
+                let rep = comp.compact_once(2, 250_000).unwrap();
+                assert!(rep.committed, "before-first-write compact_once must commit");
+            }
+        }));
+    }
+    {
+        let comp = Arc::clone(&compactor);
+        let fired = Arc::clone(&after_fired);
+        *hook_store.on_after_manifest_cas_ok.lock().unwrap() = Some(Arc::new(move |_| {
+            if !fired.swap(true, Ordering::AcqRel) {
+                let rep = comp.compact_once(2, 250_000).unwrap();
+                assert!(rep.committed, "after-first-commit compact_once must commit");
+            }
+        }));
+    }
+
+    let expected = expected_right_rows();
+    let expected_bucket: Vec<(String, String)> = (1..=5)
+        .map(|i| ("u2".to_string(), format!("u2_{i}")))
+        .collect();
+    let hook_arc: Arc<dyn ObjectStore> = hook_store.clone();
+    {
+        let db = TrajectDb::open(waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&hook_arc),
+            prefix,
+            node_id,
+            None,
+        ))
+        .unwrap();
+        assert!(before_fired.load(Ordering::Acquire), "before hook must fire");
+        assert!(after_fired.load(Ordering::Acquire), "after hook must fire");
+        assert!(!data_dir.join("segments").join("deferred_gdpr_purges.ledger").exists());
+        assert_eq!(waiting_erasure_query_rows(&db), expected);
+        drop(db);
+    }
+    assert_right_rows_everywhere(
+        "waiting_erasure_list_changes",
+        &data_dir,
+        &reader_dir,
+        Arc::clone(&raw_store),
+        prefix,
+        node_id,
+        None,
+        &expected,
+        &expected_bucket,
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn waiting_erasure_later_row() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::fst_index::tidx_key_for_segment_key;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "we-later-row-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let reader_dir = root.join("reader");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p";
+    let node_id = "n1";
+    let base_start = waiting_erasure_base_hour_ns();
+
+    let entry_k = {
+        let cfg = waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&faulty_store),
+            prefix,
+            node_id,
+            None,
+        );
+        let db = TrajectDb::open(cfg).unwrap();
+        let spans: Vec<Span> = (1u64..=5)
+            .map(|i| waiting_erasure_span(i, "u1", &format!("u1_{i}"), base_start + i * 1_000, None))
+            .chain((1u64..=5).map(|i| {
+                waiting_erasure_span(
+                    100 + i,
+                    "u2",
+                    &format!("u2_{i}"),
+                    base_start + (100 + i) * 1_000,
+                    None,
+                )
+            }))
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let entry_k = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap()[0]
+            .clone();
+
+        // Unflushed u2_late BEFORE the DELETE USER 'u1' so the detached flush writes one local
+        // segment whose min_lsn < purge_lsn and max_lsn > purge_lsn containing u1_post!
+        db.ingest_spans(vec![waiting_erasure_span(
+            200,
+            "u2",
+            "u2_late",
+            base_start + 200_000,
+            None,
+        )])
+        .unwrap();
+
+        fail_reads.store(true, Ordering::Release);
+        assert!(db.delete_user_data("u1").is_err());
+        entry_k
+    };
+
+    // Detached open replays u2_late, notes waiting erasure, ingests u1_post + u3_1, flushes!
+    {
+        let detached = TrajectDb::open(waiting_erasure_detached_cfg(&data_dir, node_id, None)).unwrap();
+        detached
+            .ingest_spans(vec![
+                waiting_erasure_span(501, "u1", "u1_post", base_start + 500_000, None),
+                waiting_erasure_span(502, "u3", "u3_1", base_start + 501_000, None),
+            ])
+            .unwrap();
+        detached.flush().unwrap();
+        drop(detached);
+    }
+
+    fail_reads.store(false, Ordering::Release);
+    let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+    let mut entry_k2 = entry_k.clone();
+    entry_k2.object_key = format!("{prefix}/segments/seg_{:08}_k2.tseg", entry_k.segment_id);
+    raw_store
+        .put(&entry_k2.object_key, &raw_store.get(&entry_k.object_key).unwrap())
+        .unwrap();
+    let old_tidx = tidx_key_for_segment_key(&entry_k.object_key);
+    if raw_store.exists(&old_tidx).unwrap() {
+        raw_store
+            .put(
+                &tidx_key_for_segment_key(&entry_k2.object_key),
+                &raw_store.get(&old_tidx).unwrap(),
+            )
+            .unwrap();
+    }
+    catalog
+        .replace_segments_cas(
+            None,
+            std::slice::from_ref(&entry_k.object_key),
+            std::slice::from_ref(&entry_k2),
+            0,
+            16,
+        )
+        .unwrap();
+
+    let mut expected = expected_right_rows();
+    expected.push(("u2".to_string(), "u2_late".to_string()));
+    expected.sort_by(|a, b| a.1.cmp(&b.1));
+    let expected_bucket: Vec<(String, String)> = (1..=5)
+        .map(|i| ("u2".to_string(), format!("u2_{i}")))
+        .collect();
+    assert_right_rows_everywhere(
+        "waiting_erasure_later_row",
+        &data_dir,
+        &reader_dir,
+        Arc::clone(&raw_store),
+        prefix,
+        node_id,
+        None,
+        &expected,
+        &expected_bucket,
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn waiting_erasure_older_disk() {
+    use crate::storage::compactor::{ManifestCatalog, StatelessCompactor};
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    for with_compact in [false, true] {
+        let label = if with_compact { "mixed_compact" } else { "uncompacted" };
+        let root = std::env::temp_dir().join(format!(
+            "we-older-disk-{label}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let old_dir = root.join("old_dir");
+        let new_dir = root.join("new_dir");
+        let store_dir = root.join("store");
+        let comp_dir = root.join("compactor");
+        fs::create_dir_all(&store_dir).unwrap();
+        let raw_store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+        let fail_reads = Arc::new(AtomicBool::new(false));
+        let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+            inner: Arc::clone(&raw_store),
+            fail_reads: Arc::clone(&fail_reads),
+            fail_writes: Arc::new(AtomicBool::new(false)),
+        });
+        let prefix = "p";
+        let node_id = "n1";
+        let base_start = waiting_erasure_base_hour_ns();
+
+        // 1. Old directory flushes K (u1_1..u1_5, u2_1..u2_5), fails reads, calls delete_user_data("u1").
+        {
+            let cfg = waiting_erasure_primary_cfg(
+                &old_dir,
+                Arc::clone(&faulty_store),
+                prefix,
+                node_id,
+                None,
+            );
+            let db = TrajectDb::open(cfg).unwrap();
+            let spans: Vec<Span> = (1u64..=5)
+                .map(|i| {
+                    waiting_erasure_span(i, "u1", &format!("u1_{i}"), base_start + i * 1_000, None)
+                })
+                .chain((1u64..=5).map(|i| {
+                    waiting_erasure_span(
+                        100 + i,
+                        "u2",
+                        &format!("u2_{i}"),
+                        base_start + (100 + i) * 1_000,
+                        None,
+                    )
+                }))
+                .collect();
+            db.ingest_spans(spans).unwrap();
+            db.flush().unwrap();
+
+            fail_reads.store(true, Ordering::Release);
+            assert!(db.delete_user_data("u1").is_err());
+        }
+
+        // Detached open on old_dir notes waiting erasure and flushes u1_post + u3_1 locally.
+        {
+            let detached =
+                TrajectDb::open(waiting_erasure_detached_cfg(&old_dir, node_id, None)).unwrap();
+            detached
+                .ingest_spans(vec![
+                    waiting_erasure_span(501, "u1", "u1_post", base_start + 500_000, None),
+                    waiting_erasure_span(502, "u3", "u3_1", base_start + 501_000, None),
+                ])
+                .unwrap();
+            detached.flush().unwrap();
+            drop(detached);
+        }
+
+        // 2. Empty directory as n1 publishes 20 u4 rows, then u1_new in the same hour.
+        fail_reads.store(false, Ordering::Release);
+        {
+            let ncfg = waiting_erasure_primary_cfg(
+                &new_dir,
+                Arc::clone(&raw_store),
+                prefix,
+                node_id,
+                None,
+            );
+            let ndb = TrajectDb::open(ncfg).unwrap();
+            let u4_spans: Vec<Span> = (1u64..=20)
+                .map(|i| {
+                    waiting_erasure_span(
+                        600 + i,
+                        "u4",
+                        &format!("u4_{i:02}"),
+                        base_start + (600 + i) * 1_000,
+                        None,
+                    )
+                })
+                .collect();
+            ndb.ingest_spans(u4_spans).unwrap();
+            ndb.flush().unwrap();
+
+            ndb.ingest_spans(vec![waiting_erasure_span(
+                700,
+                "u1",
+                "u1_new",
+                base_start + 700_000,
+                None,
+            )])
+            .unwrap();
+            ndb.flush().unwrap();
+            drop(ndb);
+        }
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        if with_compact {
+            let compactor =
+                StatelessCompactor::new("c1", Arc::clone(&raw_store), prefix, &comp_dir, None)
+                    .unwrap();
+            let rep = compactor.compact_once(16, 250_000).unwrap();
+            assert!(rep.committed, "compact_once must merge K + u4 + u1_new");
+            let before_manifest = catalog.load_latest().unwrap().unwrap();
+            let before_keys: Vec<String> = before_manifest
+                .all_segments(raw_store.as_ref())
+                .unwrap()
+                .into_iter()
+                .map(|s| s.object_key)
+                .collect();
+            assert_eq!(before_keys.len(), 1, "merged mixed segment should be 1 file");
+
+            // Opening old_dir must refuse without changing the manifest or printing user IDs!
+            let ocfg = waiting_erasure_primary_cfg(
+                &old_dir,
+                Arc::clone(&raw_store),
+                prefix,
+                node_id,
+                None,
+            );
+            let err = match TrajectDb::open(ocfg.clone()) {
+                Ok(_) => panic!("mixed segment must refuse startup"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument for mixed segment, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("deferred_gdpr_purges.ledger")
+                    && msg.contains("troubleshooting.md#waiting-erasure-on-mount"),
+                "error must include step 3 recovery guidance: {msg}"
+            );
+            assert!(
+                !msg.contains("u1"),
+                "error message must never print user IDs: {msg}"
+            );
+
+            let after_manifest = catalog.load_latest().unwrap().unwrap();
+            assert_eq!(after_manifest.epoch, before_manifest.epoch, "list epoch must be unchanged");
+            let after_keys: Vec<String> = after_manifest
+                .all_segments(raw_store.as_ref())
+                .unwrap()
+                .into_iter()
+                .map(|s| s.object_key)
+                .collect();
+            assert_eq!(after_keys, before_keys, "list segments must be unchanged");
+            let note_path = old_dir.join("segments").join("deferred_gdpr_purges.ledger");
+            assert!(note_path.exists(), "note must stay on disk after refusal");
+
+            // Step 3 recovery: move ledger aside, start server, repeat delete_user_data("u1").
+            let aside_path = old_dir
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger.aside");
+            fs::rename(&note_path, &aside_path).unwrap();
+            let recovered = TrajectDb::open(ocfg).unwrap();
+            recovered.delete_user_data("u1").unwrap();
+            let rows = waiting_erasure_query_rows(&recovered);
+            assert!(
+                rows.iter().all(|(u, _)| u != "u1"),
+                "repeated erasure must erase all u1 rows (including newer u1_new): {rows:?}"
+            );
+            assert_eq!(rows.len(), 26, "u2(5) + u3(1) + u4(20) = 26 rows must survive");
+            drop(recovered);
+        } else {
+            let ocfg = waiting_erasure_primary_cfg(
+                &old_dir,
+                Arc::clone(&raw_store),
+                prefix,
+                node_id,
+                None,
+            );
+            let opened = TrajectDb::open(ocfg).unwrap();
+            assert!(!old_dir.join("segments").join("deferred_gdpr_purges.ledger").exists());
+            let rows = waiting_erasure_query_rows(&opened);
+            assert!(
+                rows.contains(&("u1".to_string(), "u1_new".to_string())),
+                "u1_new published after erasure must stay: {rows:?}"
+            );
+            assert!(
+                rows.contains(&("u1".to_string(), "u1_post".to_string())),
+                "u1_post must stay: {rows:?}"
+            );
+            for i in 1..=5 {
+                assert!(
+                    !rows.contains(&("u1".to_string(), format!("u1_{i}"))),
+                    "pre-erasure u1_{i} must be removed"
+                );
+                assert!(
+                    rows.contains(&("u2".to_string(), format!("u2_{i}"))),
+                    "u2_{i} must stay"
+                );
+            }
+            assert_eq!(rows.len(), 28, "u1_new(1) + u1_post(1) + u2(5) + u3(1) + u4(20) = 28");
+            drop(opened);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn waiting_erasure_other_node() {
+    use crate::storage::compactor::ManifestCatalog;
+
+    let st = build_setup_s("other-node", false, false, None, None);
+    let catalog = ManifestCatalog::new(Arc::clone(&st.raw_store), &st.prefix);
+    let epoch_before = catalog.load_latest().unwrap().unwrap().epoch;
+
+    let wrong_node_cfg = waiting_erasure_primary_cfg(
+        &st.data_dir,
+        Arc::clone(&st.raw_store),
+        &st.prefix,
+        "n2",
+        None,
+    );
+    let err = match TrajectDb::open(wrong_node_cfg) {
+        Ok(_) => panic!("opening with different node_id while erasure waits must fail"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, DbError::InvalidArgument(_)),
+        "expected InvalidArgument for foreign node_id, got {err:?}"
+    );
+    assert!(
+        !err.to_string().contains("u1"),
+        "error must not print user IDs: {err}"
+    );
+    assert_eq!(
+        catalog.load_latest().unwrap().unwrap().epoch,
+        epoch_before,
+        "epoch must remain unchanged on foreign node_id refusal"
+    );
+    assert!(
+        st.data_dir
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists(),
+        "note must remain after foreign node_id refusal"
+    );
+
+    let expected = expected_right_rows();
+    let expected_bucket: Vec<(String, String)> = (1..=5)
+        .map(|i| ("u2".to_string(), format!("u2_{i}")))
+        .collect();
+    assert_right_rows_everywhere(
+        "waiting_erasure_other_node",
+        &st.data_dir,
+        &st.reader_dir,
+        Arc::clone(&st.raw_store),
+        &st.prefix,
+        &st.node_id,
+        None,
+        &expected,
+        &expected_bucket,
+    );
+    let _ = fs::remove_dir_all(&st.root);
+}
+
+const WAITING_ERASURE_CRASH_DIR_ENV: &str = "TRAJECTDB_TEST_WAITING_ERASURE_CRASH_DIR";
+const WAITING_ERASURE_CRASH_STORE_ENV: &str = "TRAJECTDB_TEST_WAITING_ERASURE_CRASH_STORE";
+
+#[test]
+fn waiting_erasure_stops_crash_child() {
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let (Some(dir), Some(store_dir)) = (
+        std::env::var_os(WAITING_ERASURE_CRASH_DIR_ENV),
+        std::env::var_os(WAITING_ERASURE_CRASH_STORE_ENV),
+    ) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let store_dir = PathBuf::from(store_dir);
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let mut cfg = waiting_erasure_primary_cfg(&dir, store, "p", "n1", None);
+    cfg.vector_dim = 16;
+    match TrajectDb::open(cfg) {
+        Ok(_) => panic!("armed waiting_erasure crash point was not reached (open succeeded)"),
+        Err(e) => panic!("armed waiting_erasure crash point was not reached (open error: {e:?})"),
+    }
+}
+
+#[test]
+fn waiting_erasure_stops() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::fst_index::tidx_key_for_segment_key;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::object_store::LocalFsObjectStore;
+    use crate::storage::vector::DistanceMetric;
+
+    let points = [
+        "purge_mounted_before_remote_manifest_commit",
+        "purge_mounted_after_remote_manifest_commit",
+        "waiting_erasure_after_note_removed",
+    ];
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::waiting_erasure_stops_crash_child"),
+        None => "waiting_erasure_stops_crash_child".to_string(),
+    };
+
+    for point in points {
+        let root = std::env::temp_dir().join(format!(
+            "we-stops-{point}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let data_dir = root.join("data");
+        let store_dir = root.join("store");
+        let reader_dir = root.join("reader");
+        let saved_idx_dir = root.join("saved_idx");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&saved_idx_dir).unwrap();
+        let raw_store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+        let fail_reads = Arc::new(AtomicBool::new(false));
+        let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+            inner: Arc::clone(&raw_store),
+            fail_reads: Arc::clone(&fail_reads),
+            fail_writes: Arc::new(AtomicBool::new(false)),
+        });
+        let prefix = "p";
+        let node_id = "n1";
+        let base_start = waiting_erasure_base_hour_ns();
+
+        let mut u1_vec = vec![0.0f32; 16];
+        u1_vec[0] = 1.0;
+        let mut u2_vec = vec![0.0f32; 16];
+        u2_vec[1] = 1.0;
+        let mut u1_post_vec = vec![0.0f32; 16];
+        u1_post_vec[2] = 1.0;
+        let mut u3_vec = vec![0.0f32; 16];
+        u3_vec[3] = 1.0;
+
+        let mut u1_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+        let entry_k = {
+            let mut cfg = waiting_erasure_primary_cfg(
+                &data_dir,
+                Arc::clone(&faulty_store),
+                prefix,
+                node_id,
+                None,
+            );
+            cfg.vector_dim = 16;
+            let db = TrajectDb::open(cfg).unwrap();
+            let mut spans = Vec::with_capacity(10);
+            let mut ivf_items = Vec::with_capacity(10);
+            for i in 1u64..=5 {
+                let mut s = waiting_erasure_span(
+                    i,
+                    "u1",
+                    &format!("u1_{i}"),
+                    base_start + i * 1_000,
+                    None,
+                );
+                s.output_text = format!("alphauoneonly item_{i}");
+                s.embedding = Some(u1_vec.clone());
+                u1_ids.insert((s.trace_id, s.span_id));
+                ivf_items.push(IvfVectorItem {
+                    trace_id: s.trace_id,
+                    span_id: s.span_id,
+                    tenant_id: String::new(),
+                    vector: u1_vec.clone(),
+                });
+                spans.push(s);
+            }
+            for i in 1u64..=5 {
+                let mut s = waiting_erasure_span(
+                    100 + i,
+                    "u2",
+                    &format!("u2_{i}"),
+                    base_start + (100 + i) * 1_000,
+                    None,
+                );
+                s.output_text = format!("betautwoonly item_{i}");
+                s.embedding = Some(u2_vec.clone());
+                ivf_items.push(IvfVectorItem {
+                    trace_id: s.trace_id,
+                    span_id: s.span_id,
+                    tenant_id: String::new(),
+                    vector: u2_vec.clone(),
+                });
+                spans.push(s);
+            }
+            db.ingest_spans(spans).unwrap();
+            db.flush().unwrap();
+            db.build_ivf_vector_index(
+                &ivf_items,
+                &IvfBuildConfig {
+                    dim: 16,
+                    metric: DistanceMetric::Cosine,
+                    nlist: 2,
+                    store_exact_f32: true,
+                    ..IvfBuildConfig::default()
+                },
+            )
+            .unwrap();
+
+            // Verify both text index and .tivf hold u1 before the erasure.
+            let pre_ft = db
+                .query("SELECT name FROM spans WHERE SEARCH_TEXT('alphauoneonly')")
+                .unwrap();
+            assert_eq!(pre_ft.rows.len(), 5, "{point}: pre-delete text index must hold 5 u1 rows");
+            let (pre_ivf_hits, _, idx_kind) =
+                db.search_vector_ivf_reporting_index(&u1_vec, 20, 2, None).unwrap();
+            assert_eq!(idx_kind, "ivf");
+            assert!(
+                pre_ivf_hits.iter().any(|h| u1_ids.contains(&(h.trace_id, h.span_id))),
+                "{point}: pre-delete .tivf must hold u1 vectors"
+            );
+
+            // Preserve pre-delete fulltext.tidx & vectors.thnsw so the persisted secondary index
+            // files demonstrably still contain u1_1..u1_5 when the primary open runs.
+            let idx_dir = data_dir.join("indexes");
+            fs::copy(idx_dir.join("fulltext.tidx"), saved_idx_dir.join("fulltext.tidx")).unwrap();
+            fs::copy(idx_dir.join("vectors.thnsw"), saved_idx_dir.join("vectors.thnsw")).unwrap();
+
+            let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+            let entry_k = catalog
+                .load_latest()
+                .unwrap()
+                .unwrap()
+                .all_segments(raw_store.as_ref())
+                .unwrap()[0]
+                .clone();
+
+            fail_reads.store(true, Ordering::Release);
+            assert!(db.delete_user_data("u1").is_err());
+            entry_k
+        };
+
+        // Detached open notes waiting erasure, ingests u1_post & u3_1, flushes.
+        {
+            let mut dcfg = waiting_erasure_detached_cfg(&data_dir, node_id, None);
+            dcfg.vector_dim = 16;
+            let detached = TrajectDb::open(dcfg).unwrap();
+            let mut s_post =
+                waiting_erasure_span(501, "u1", "u1_post", base_start + 500_000, None);
+            s_post.output_text = "postuonekept".to_string();
+            s_post.embedding = Some(u1_post_vec.clone());
+            let mut s_u3 = waiting_erasure_span(502, "u3", "u3_1", base_start + 501_000, None);
+            s_u3.output_text = "gammathreeonly".to_string();
+            s_u3.embedding = Some(u3_vec.clone());
+            detached.ingest_spans(vec![s_post, s_u3]).unwrap();
+            detached.flush().unwrap();
+            drop(detached);
+        }
+
+        // Restore pre-delete fulltext.tidx & vectors.thnsw containing u1_1..u1_5 (while
+        // vectors.tivf already still holds u1_1..u1_5) so crash point 3 tests cleaning saved
+        // indexes after the note has already been removed!
+        {
+            let idx_dir = data_dir.join("indexes");
+            fs::copy(saved_idx_dir.join("fulltext.tidx"), idx_dir.join("fulltext.tidx")).unwrap();
+            fs::copy(saved_idx_dir.join("vectors.thnsw"), idx_dir.join("vectors.thnsw")).unwrap();
+        }
+
+        // Replace K by K2 in the bucket.
+        fail_reads.store(false, Ordering::Release);
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let mut entry_k2 = entry_k.clone();
+        entry_k2.object_key = format!("{prefix}/segments/seg_{:08}_k2.tseg", entry_k.segment_id);
+        raw_store
+            .put(&entry_k2.object_key, &raw_store.get(&entry_k.object_key).unwrap())
+            .unwrap();
+        let old_tidx = tidx_key_for_segment_key(&entry_k.object_key);
+        if raw_store.exists(&old_tidx).unwrap() {
+            raw_store
+                .put(
+                    &tidx_key_for_segment_key(&entry_k2.object_key),
+                    &raw_store.get(&old_tidx).unwrap(),
+                )
+                .unwrap();
+        }
+        catalog
+            .replace_segments_cas(
+                None,
+                std::slice::from_ref(&entry_k.object_key),
+                std::slice::from_ref(&entry_k2),
+                0,
+                16,
+            )
+            .unwrap();
+
+        // Spawn crash child armed at `point`.
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+            .env(WAITING_ERASURE_CRASH_DIR_ENV, &data_dir)
+            .env(WAITING_ERASURE_CRASH_STORE_ENV, &store_dir)
+            .env(crate::fault_hooks::ABORT_AT_ENV, point)
+            .output()
+            .expect("spawn waiting_erasure crash child");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+            "child must abort at '{point}'; status={:?}, stderr={stderr}",
+            out.status
+        );
+
+        // Reopen cleanly after the crash and verify right rows AND clean text + .tivf searches!
+        let mut cfg = waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&raw_store),
+            prefix,
+            node_id,
+            None,
+        );
+        cfg.vector_dim = 16;
+        let recovered = TrajectDb::open(cfg.clone())
+            .unwrap_or_else(|e| panic!("{point}: recovery open failed: {e}"));
+        assert!(
+            !data_dir
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "{point}: note must be gone after recovery"
+        );
+        assert_eq!(
+            waiting_erasure_query_rows(&recovered),
+            expected_right_rows(),
+            "{point}: right rows mismatch after recovery"
+        );
+
+        // Text search (both SQL SEARCH_TEXT and in-memory FullTextIndex) must return 0 u1_1..u1_5.
+        let ft_sql = recovered
+            .query("SELECT name FROM spans WHERE SEARCH_TEXT('alphauoneonly')")
+            .unwrap();
+        assert_eq!(
+            ft_sql.rows.len(),
+            0,
+            "{point}: SEARCH_TEXT must return 0 erased u1 rows, got {:?}",
+            ft_sql.rows
+        );
+        {
+            let inner = recovered.inner.read().unwrap();
+            let idx = inner.indexes.read().unwrap();
+            let direct_ft_hits = idx.fulltext.search("alphauoneonly", 20);
+            assert!(
+                direct_ft_hits.is_empty(),
+                "{point}: fulltext index itself must hold 0 erased u1 docs: {direct_ft_hits:?}"
+            );
+            let surviving_ft_hits = idx.fulltext.search("betautwoonly", 20);
+            assert_eq!(
+                surviving_ft_hits.len(),
+                5,
+                "{point}: fulltext index must retain all 5 u2 docs"
+            );
+        }
+
+        // .tivf vector search must answer from "ivf" and return 0 u1_1..u1_5 IDs!
+        let (ivf_hits, _, idx_kind) = recovered
+            .search_vector_ivf_reporting_index(&u1_vec, 20, 2, None)
+            .unwrap();
+        assert_eq!(idx_kind, "ivf", "{point}: vector search must use .tivf");
+        assert!(
+            ivf_hits.iter().all(|h| !u1_ids.contains(&(h.trace_id, h.span_id))),
+            "{point}: .tivf search must return no erased u1_1..u1_5 IDs: {ivf_hits:?}"
+        );
+        drop(recovered);
+
+        // Also check second start and reader after flush.
+        let expected = expected_right_rows();
+        let expected_bucket: Vec<(String, String)> = (1..=5)
+            .map(|i| ("u2".to_string(), format!("u2_{i}")))
+            .collect();
+        assert_right_rows_everywhere(
+            point,
+            &data_dir,
+            &reader_dir,
+            Arc::clone(&raw_store),
+            prefix,
+            node_id,
+            None,
+            &expected,
+            &expected_bucket,
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn waiting_erasure_busy_store() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    struct BusyStore {
+        inner: Arc<dyn ObjectStore>,
+        /// Remaining manifest `put_if_none_match` calls where a competing writer takes the epoch
+        /// with the same segment list and a different `commit_nonce` (returning `Ok(false)`).
+        lose_manifest_writes: AtomicUsize,
+        /// Optional segment key whose data-block `get_range` reads (`start < 128`) fail.
+        unreadable_data_key: Mutex<Option<String>>,
+        /// Recorded `get_range` start offsets per `.tseg` key.
+        range_starts: Mutex<HashMap<String, Vec<u64>>>,
+    }
+    impl ObjectStore for BusyStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            let is_manifest = key.contains("/manifests/v") && key.ends_with(".json");
+            if is_manifest {
+                let prev = self.lose_manifest_writes.load(Ordering::Acquire);
+                if prev > 0
+                    && self
+                        .lose_manifest_writes
+                        .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    // Simulate a competing writer winning this epoch while keeping the previous
+                    // manifest's segment list (different commit_nonce) so CAS sees `Taken`.
+                    if let Some((prefix, _)) = key.split_once("/manifests/") {
+                        let catalog = ManifestCatalog::new(Arc::clone(&self.inner), prefix);
+                        if let Ok(Some(mut competitor)) = catalog.load_latest() {
+                            competitor.parent_epoch = competitor.epoch;
+                            competitor.epoch += 1;
+                            competitor.commit_nonce =
+                                format!("competitor-{}", SpanId::new_random().to_hex());
+                            let comp_key = catalog.manifest_key(competitor.epoch);
+                            let _ = self
+                                .inner
+                                .put_if_none_match(&comp_key, &competitor.to_json_bytes());
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            if key.ends_with(".tseg") {
+                self.range_starts
+                    .lock()
+                    .unwrap()
+                    .entry(key.to_string())
+                    .or_default()
+                    .push(start);
+                if start < 128
+                    && self.unreadable_data_key.lock().unwrap().as_deref() == Some(key)
+                {
+                    return Err(DbError::Storage(format!(
+                        "simulated unreadable segment payload for '{key}'"
+                    )));
+                }
+            }
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    let setup_eight_files = |tag: &str| {
+        let root = std::env::temp_dir().join(format!(
+            "we-busy-{tag}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let data_dir = root.join("data");
+        let store_dir = root.join("store");
+        let reader_dir = root.join("reader");
+        fs::create_dir_all(&store_dir).unwrap();
+        let raw_store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+        let fail_reads = Arc::new(AtomicBool::new(false));
+        let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+            inner: Arc::clone(&raw_store),
+            fail_reads: Arc::clone(&fail_reads),
+            fail_writes: Arc::new(AtomicBool::new(false)),
+        });
+        let prefix = "p";
+        let node_id = "n1";
+        let base_start = waiting_erasure_base_hour_ns();
+
+        {
+            let cfg = waiting_erasure_primary_cfg(
+                &data_dir,
+                Arc::clone(&faulty_store),
+                prefix,
+                node_id,
+                None,
+            );
+            let db = TrajectDb::open(cfg).unwrap();
+            for i in 1u64..=8 {
+                db.ingest_spans(vec![
+                    waiting_erasure_span(
+                        i,
+                        "u1",
+                        &format!("u1_{i}"),
+                        base_start + i * 1_000,
+                        None,
+                    ),
+                    waiting_erasure_span(
+                        100 + i,
+                        "u2",
+                        &format!("u2_{i}"),
+                        base_start + (100 + i) * 1_000,
+                        None,
+                    ),
+                ])
+                .unwrap();
+                db.flush().unwrap();
+            }
+            fail_reads.store(true, Ordering::Release);
+            assert!(db.delete_user_data("u1").is_err());
+        }
+        {
+            let detached =
+                TrajectDb::open(waiting_erasure_detached_cfg(&data_dir, node_id, None)).unwrap();
+            detached
+                .ingest_spans(vec![
+                    waiting_erasure_span(501, "u1", "u1_post", base_start + 500_000, None),
+                    waiting_erasure_span(502, "u3", "u3_1", base_start + 501_000, None),
+                ])
+                .unwrap();
+            detached.flush().unwrap();
+            drop(detached);
+        }
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let keys: Vec<String> = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap()
+            .into_iter()
+            .map(|s| s.object_key)
+            .collect();
+        assert_eq!(keys.len(), 8);
+        (root, data_dir, reader_dir, raw_store, keys)
+    };
+
+    let mut expected_eight: Vec<(String, String)> = (1..=8)
+        .map(|i| ("u2".to_string(), format!("u2_{i}")))
+        .collect();
+    expected_eight.push(("u1".to_string(), "u1_post".to_string()));
+    expected_eight.push(("u3".to_string(), "u3_1".to_string()));
+    expected_eight.sort_by(|a, b| a.1.cmp(&b.1));
+    let expected_bucket_eight: Vec<(String, String)> = (1..=8)
+        .map(|i| ("u2".to_string(), format!("u2_{i}")))
+        .collect();
+
+    // 1. One lost manifest write: opens cleanly, and each of the 8 files is read once.
+    {
+        let (root, data_dir, reader_dir, raw_store, keys) = setup_eight_files("one-lost");
+        let busy = Arc::new(BusyStore {
+            inner: Arc::clone(&raw_store),
+            lose_manifest_writes: AtomicUsize::new(1),
+            unreadable_data_key: Mutex::new(None),
+            range_starts: Mutex::new(HashMap::new()),
+        });
+        let busy_arc: Arc<dyn ObjectStore> = busy.clone();
+        let db = TrajectDb::open(waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&busy_arc),
+            "p",
+            "n1",
+            None,
+        ))
+        .unwrap();
+        assert_eq!(busy.lose_manifest_writes.load(Ordering::Acquire), 0);
+        assert!(!data_dir.join("segments").join("deferred_gdpr_purges.ledger").exists());
+        assert_eq!(waiting_erasure_query_rows(&db), expected_eight);
+
+        let starts_map = busy.range_starts.lock().unwrap();
+        for key in &keys {
+            let starts = starts_map
+                .get(key)
+                .unwrap_or_else(|| panic!("expected range reads for {key}"));
+            let min_start = *starts.iter().min().unwrap();
+            assert!(
+                min_start < 128,
+                "expected payload read for {key}, min_start={min_start}, starts={starts:?}"
+            );
+            let payload_read_count = starts.iter().filter(|&&s| s == min_start).count();
+            assert_eq!(
+                payload_read_count, 1,
+                "segment {key} must be read exactly once on one lost manifest write, starts={starts:?}"
+            );
+        }
+        drop(starts_map);
+        drop(db);
+
+        assert_right_rows_everywhere(
+            "busy_one_lost",
+            &data_dir,
+            &reader_dir,
+            Arc::clone(&raw_store),
+            "p",
+            "n1",
+            None,
+            &expected_eight,
+            &expected_bucket_eight,
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 2. 16 lost manifest writes: error, note kept, next start succeeds with right rows.
+    {
+        let (root, data_dir, reader_dir, raw_store, _keys) = setup_eight_files("16-lost");
+        let busy = Arc::new(BusyStore {
+            inner: Arc::clone(&raw_store),
+            lose_manifest_writes: AtomicUsize::new(16),
+            unreadable_data_key: Mutex::new(None),
+            range_starts: Mutex::new(HashMap::new()),
+        });
+        let busy_arc: Arc<dyn ObjectStore> = busy.clone();
+        let err = match TrajectDb::open(waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&busy_arc),
+            "p",
+            "n1",
+            None,
+        )) {
+            Ok(_) => panic!("16 lost manifest writes must return an error"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, DbError::Storage(_)),
+            "expected Storage error after 16 lost manifest writes, got {err:?}"
+        );
+        assert!(
+            data_dir
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "note must be kept after 16 lost manifest writes"
+        );
+        assert_right_rows_everywhere(
+            "busy_16_lost_retry",
+            &data_dir,
+            &reader_dir,
+            Arc::clone(&raw_store),
+            "p",
+            "n1",
+            None,
+            &expected_eight,
+            &expected_bucket_eight,
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 3. Unreadable file: error, note kept, next start succeeds with right rows.
+    {
+        let (root, data_dir, reader_dir, raw_store, keys) = setup_eight_files("unreadable");
+        let busy = Arc::new(BusyStore {
+            inner: Arc::clone(&raw_store),
+            lose_manifest_writes: AtomicUsize::new(0),
+            unreadable_data_key: Mutex::new(Some(keys[4].clone())),
+            range_starts: Mutex::new(HashMap::new()),
+        });
+        let busy_arc: Arc<dyn ObjectStore> = busy.clone();
+        let err = match TrajectDb::open(waiting_erasure_primary_cfg(
+            &data_dir,
+            Arc::clone(&busy_arc),
+            "p",
+            "n1",
+            None,
+        )) {
+            Ok(_) => panic!("unreadable segment payload must return an error"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, DbError::Storage(_)),
+            "expected Storage error on unreadable file, got {err:?}"
+        );
+        assert!(
+            data_dir
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "note must be kept after unreadable file error"
+        );
+        assert_right_rows_everywhere(
+            "busy_unreadable_retry",
+            &data_dir,
+            &reader_dir,
+            Arc::clone(&raw_store),
+            "p",
+            "n1",
+            None,
+            &expected_eight,
+            &expected_bucket_eight,
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn waiting_erasure_wrong_start() {
+    use crate::storage::compactor::ManifestCatalog;
+
+    let st = build_setup_s("wrong-start", false, false, None, None);
+    let note_path = st.data_dir.join("segments").join("deferred_gdpr_purges.ledger");
+    let note_before = fs::read(&note_path).unwrap();
+
+    // 1. Bucket later without --object-store-primary (Step 6): error, note & K unchanged.
+    {
+        let mut cfg = waiting_erasure_detached_cfg(&st.data_dir, &st.node_id, None);
+        cfg.cold_store = Some(Arc::clone(&st.raw_store));
+        cfg.object_store_primary = false;
+        let err = match TrajectDb::open(cfg) {
+            Ok(_) => panic!("start with bucket but without --object-store-primary must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--object-store-primary") && msg.contains(&st.prefix),
+            "error must ask for --object-store-primary and the right prefix: {msg}"
+        );
+        assert!(!msg.contains("u1"), "error must not print user IDs: {msg}");
+        assert_eq!(fs::read(&note_path).unwrap(), note_before, "note must be unchanged");
+        assert!(st.raw_store.exists(&st.old_k_key).unwrap(), "K must be unchanged");
+    }
+
+    // 2. --object-store-primary with wrong prefix that has NO list of its own (Step 4 First):
+    //    error, note & K unchanged.
+    {
+        let wrong_empty_cfg = waiting_erasure_primary_cfg(
+            &st.data_dir,
+            Arc::clone(&st.raw_store),
+            "wrong_empty",
+            &st.node_id,
+            None,
+        );
+        let err = match TrajectDb::open(wrong_empty_cfg) {
+            Ok(_) => panic!("wrong prefix (empty) must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for wrong empty prefix, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--object-store-primary") && msg.contains(&st.prefix),
+            "error must ask for --object-store-primary and the right prefix: {msg}"
+        );
+        assert!(!msg.contains("u1"), "error must not print user IDs: {msg}");
+        assert_eq!(fs::read(&note_path).unwrap(), note_before, "note must be unchanged");
+        assert!(st.raw_store.exists(&st.old_k_key).unwrap(), "K must be unchanged");
+    }
+
+    // 3. --object-store-primary with wrong prefix that HAS a list owned by n1 of its own (Step 4 First):
+    //    error, note, K, and wrong prefix's own list all unchanged.
+    {
+        let other_dir = st.root.join("other_prefix_dir");
+        let other_prefix = "wrong_owned";
+        let other_cfg = waiting_erasure_primary_cfg(
+            &other_dir,
+            Arc::clone(&st.raw_store),
+            other_prefix,
+            &st.node_id,
+            None,
+        );
+        let odb = TrajectDb::open(other_cfg).unwrap();
+        odb.ingest_spans(vec![waiting_erasure_span(
+            900,
+            "other_u",
+            "other_1",
+            waiting_erasure_base_hour_ns() + 900_000,
+            None,
+        )])
+        .unwrap();
+        odb.flush().unwrap();
+        drop(odb);
+
+        let other_catalog = ManifestCatalog::new(Arc::clone(&st.raw_store), other_prefix);
+        let other_epoch_before = other_catalog.load_latest().unwrap().unwrap().epoch;
+
+        let wrong_owned_cfg = waiting_erasure_primary_cfg(
+            &st.data_dir,
+            Arc::clone(&st.raw_store),
+            other_prefix,
+            &st.node_id,
+            None,
+        );
+        let err = match TrajectDb::open(wrong_owned_cfg) {
+            Ok(_) => panic!("wrong prefix with its own n1 list must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument for wrong owned prefix, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--object-store-primary") && msg.contains(&st.prefix),
+            "error must ask for --object-store-primary and the right prefix: {msg}"
+        );
+        assert!(!msg.contains("u1"), "error must not print user IDs: {msg}");
+        assert_eq!(fs::read(&note_path).unwrap(), note_before, "note must be unchanged");
+        assert!(st.raw_store.exists(&st.old_k_key).unwrap(), "K must be unchanged");
+        assert_eq!(
+            other_catalog.load_latest().unwrap().unwrap().epoch,
+            other_epoch_before,
+            "wrong prefix's own manifest must remain unchanged"
+        );
+    }
+
+    // 4. Right start with --object-store-primary and the right prefix succeeds with right rows!
+    let expected = expected_right_rows();
+    let expected_bucket: Vec<(String, String)> = (1..=5)
+        .map(|i| ("u2".to_string(), format!("u2_{i}")))
+        .collect();
+    assert_right_rows_everywhere(
+        "waiting_erasure_wrong_start_then_right",
+        &st.data_dir,
+        &st.reader_dir,
+        Arc::clone(&st.raw_store),
+        &st.prefix,
+        &st.node_id,
+        None,
+        &expected,
+        &expected_bucket,
+    );
+    assert!(
+        !st.raw_store.exists(&st.old_k_key).unwrap(),
+        "retired old K must be deleted once right start succeeds"
+    );
+    let _ = fs::remove_dir_all(&st.root);
+}

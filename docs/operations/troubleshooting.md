@@ -357,6 +357,35 @@ Determine which case applies to each missing key before running `--drop-missing-
 
 ---
 
+### Waiting erasure refused on startup {#waiting-erasure-on-mount}
+
+**Symptoms:** Starting a server in `--object-store-primary` mode while `segments/deferred_gdpr_purges.ledger` holds one or more waiting erasures fails with one of these errors:
+
+- **Mixed segment spans rows from both before and after a waiting erasure:** `waiting erasure cannot be applied safely to remote segment '<key>' (LSN range <min>..=<max>) because the segment spans rows from both before and after the erasure; stop the server, move segments/deferred_gdpr_purges.ledger aside, start the server, and repeat each waiting erasure at once ...`
+- **Different `--node-id` while an erasure waits:** `cannot apply waiting erasures on object-store prefix '<prefix>' owned by '<owner>' while starting as node '<node_id>'; start the server once with --node-id '<owner>' ...`
+- **Missing `--object-store-primary` or wrong `--object-store-prefix`:** `waiting erasure cannot reconcile cold segment '<key>' against object-store manifest prefix '<prefix>' without primary mode and the matching prefix; restart with --object-store-primary and --object-store-prefix '<prefix>' ...`
+
+#### Recovery for a mixed segment
+
+A remote segment that holds rows from both before and after a waiting erasure (for example after restoring an older data directory whose bucket already compacted newer writes into the same segment) is left unchanged so newer rows are never erased silently. To recover:
+
+1. Stop the server.
+2. Move `segments/deferred_gdpr_purges.ledger` aside (keep a record of the waiting erasures you need to repeat).
+3. Start the server.
+4. Repeat each waiting erasure (`DELETE USER` or `PURGE TRACE`) at once.
+
+> **Important:** Until the repeated erasures run, the previously erased rows are readable. Repeating a `DELETE USER` or `PURGE TRACE` also erases any newer rows written for that user or trace since the original erasure.
+
+#### Recovery for a different `--node-id` (including `trajectdb scrub`)
+
+Starting with another `--node-id` while a waiting erasure exists is refused so another node does not alter the owning node's manifest. Because `trajectdb scrub` opens the directory using the default node ID, start the server once with its own `--node-id` to finish the waiting erasure, then run `scrub`.
+
+#### Recovery for wrong flags or prefix
+
+Restart with `--object-store-primary` and the matching `--object-store-prefix` reported in the error message so the waiting erasure runs against the current manifest.
+
+---
+
 ### 4.8 Slow Query Debugging & Runaway Queries
 
 **Symptoms:** High query P99 latency, `CH_ERR_TIMEOUT_EXCEEDED` (`159`), HTTP `504` `ERR_TIMEOUT`, or `TrajectDbColumnCacheHitRatioLow`.

@@ -948,6 +948,136 @@ fn deferred_user_map(users: &[(String, u64)]) -> HashMap<SpanIdentity<'_>, u64> 
     map
 }
 
+fn wrong_primary_prefix_for_waiting_erasure_err(remote_key: &str, prefix: &str) -> DbError {
+    DbError::InvalidArgument(format!(
+        "waiting erasure cannot reconcile cold segment '{remote_key}' against object-store manifest prefix '{prefix}' without primary mode and the matching prefix; restart with --object-store-primary and --object-store-prefix '{prefix}' (see docs/operations/troubleshooting.md#waiting-erasure-on-mount)"
+    ))
+}
+
+fn mixed_waiting_erasure_err(remote_key: &str, min_lsn: u64, max_lsn: u64) -> DbError {
+    DbError::InvalidArgument(format!(
+        "waiting erasure cannot be applied safely to remote segment '{remote_key}' (LSN range {min_lsn}..={max_lsn}) because the segment spans rows from both before and after the erasure; stop the server, move segments/{DEFERRED_GDPR_LEDGER_FILE} aside, start the server, and repeat each waiting erasure at once (erased rows stay readable until then, and repeating an erasure also erases newer rows; see docs/operations/troubleshooting.md#waiting-erasure-on-mount)"
+    ))
+}
+
+fn waiting_erasure_effective_lsn(
+    span: &Span,
+    user_map: &HashMap<SpanIdentity<'_>, u64>,
+    trace_map: &HashMap<TraceId, u64>,
+) -> Option<u64> {
+    let u_lsn = user_map.get(&purge_identity(span)).copied();
+    let t_lsn = trace_map.get(&span.trace_id).copied();
+    match (u_lsn, t_lsn) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn check_straddling_segments_for_waiting_erasures(
+    segments: &[Arc<ColumnarSegment>],
+    users: &[(String, u64)],
+    traces: &[(TraceId, u64)],
+    user_map: &HashMap<SpanIdentity<'_>, u64>,
+    trace_map: &HashMap<TraceId, u64>,
+    clean_keys: &mut HashSet<String>,
+) -> Result<()> {
+    for seg in segments {
+        let Some(rk) = seg.remote_key.as_deref() else {
+            continue;
+        };
+        if clean_keys.contains(rk) {
+            continue;
+        }
+        let seg_min = seg.zonemap.min_lsn;
+        let seg_max = seg.zonemap.max_lsn;
+        let may_straddle = users.iter().any(|(u, lsn)| {
+            seg_min <= *lsn
+                && seg_max > *lsn
+                && (seg.legacy_crc_pending() || SpanUserMatch::purge(u).may_match(seg))
+        }) || traces.iter().any(|(t, lsn)| {
+            seg_min <= *lsn
+                && seg_max > *lsn
+                && (seg.legacy_crc_pending() || seg.zonemap.may_match_trace(t))
+        });
+        if !may_straddle {
+            continue;
+        }
+        let spans = seg.read_all_spans()?;
+        let mut any_drop = false;
+        for s in &spans {
+            if let Some(e_lsn) = waiting_erasure_effective_lsn(s, user_map, trace_map) {
+                if seg_max <= e_lsn {
+                    any_drop = true;
+                } else if seg_min <= e_lsn {
+                    return Err(mixed_waiting_erasure_err(rk, seg_min, seg_max));
+                }
+            }
+        }
+        if !any_drop {
+            clean_keys.insert(rk.to_string());
+        }
+    }
+    Ok(())
+}
+
+struct WaitingErasureFilterResult {
+    kept: Vec<Span>,
+    dropped: usize,
+    dropped_ids: Vec<([u8; 24], u64)>,
+}
+
+fn filter_segment_for_waiting_erasures(
+    seg: &ColumnarSegment,
+    remote_key: &str,
+    users: &[(String, u64)],
+    traces: &[(TraceId, u64)],
+    user_map: &HashMap<SpanIdentity<'_>, u64>,
+    trace_map: &HashMap<TraceId, u64>,
+) -> Result<WaitingErasureFilterResult> {
+    let seg_min = seg.zonemap.min_lsn;
+    let seg_max = seg.zonemap.max_lsn;
+    let may_match = seg.legacy_crc_pending()
+        || users
+            .iter()
+            .any(|(u, lsn)| seg_min <= *lsn && SpanUserMatch::purge(u).may_match(seg))
+        || traces
+            .iter()
+            .any(|(t, lsn)| seg_min <= *lsn && seg.zonemap.may_match_trace(t));
+    if !may_match {
+        return Ok(WaitingErasureFilterResult {
+            kept: Vec::new(),
+            dropped: 0,
+            dropped_ids: Vec::new(),
+        });
+    }
+    let spans = seg.read_all_spans()?;
+    let mut kept = Vec::with_capacity(spans.len());
+    let mut dropped = 0usize;
+    let mut dropped_ids = Vec::new();
+    for s in spans {
+        if let Some(e_lsn) = waiting_erasure_effective_lsn(&s, user_map, trace_map) {
+            if seg_max <= e_lsn {
+                let mut packed = [0u8; 24];
+                packed[..16].copy_from_slice(&s.trace_id.0);
+                packed[16..24].copy_from_slice(&s.span_id.0);
+                dropped_ids.push((packed, e_lsn));
+                dropped += 1;
+                continue;
+            } else if seg_min <= e_lsn {
+                return Err(mixed_waiting_erasure_err(remote_key, seg_min, seg_max));
+            }
+        }
+        kept.push(s);
+    }
+    Ok(WaitingErasureFilterResult {
+        kept,
+        dropped,
+        dropped_ids,
+    })
+}
+
 impl SegmentZoneMap {
     pub fn may_match_trace(&self, trace_id: &TraceId) -> bool {
         self.trace_bloom.may_contain(&trace_id.0)
@@ -7577,6 +7707,7 @@ pub(crate) struct MountedPurgeOutcome {
     pub(crate) removed_rows: usize,
     pub(crate) pairs: Vec<PurgedSegmentPair>,
     pub(crate) old_remotes: Vec<RemoteSegmentHandle>,
+    pub(crate) committed_manifest: Option<Box<crate::storage::compactor::ObjectStoreManifest>>,
 }
 
 /// Typed outcome of [`ColumnarStore::purge_mounted_segments_for_retention`].
@@ -7692,6 +7823,7 @@ impl ColumnarStore {
             max_mmap_segments,
             max_cached_zonemaps,
             false,
+            false,
         )
     }
 
@@ -7701,6 +7833,7 @@ impl ColumnarStore {
         max_mmap_segments: usize,
         max_cached_zonemaps: usize,
         read_only: bool,
+        skip_deferred_gdpr_recovery: bool,
     ) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
@@ -7921,7 +8054,10 @@ impl ColumnarStore {
         // Crash recovery: if a previous attach committed `MANIFEST` clearing `pending_cold` and
         // crashed before removing the deferred GDPR purge ledger, ensure eligible mounted segments
         // (`is_cold_remote() || min_lsn <= purge_lsn`) are clean and finalize clearing the ledger.
-        if store.pending_cold.is_empty() && store.has_deferred_gdpr_purges() {
+        if !skip_deferred_gdpr_recovery
+            && store.pending_cold.is_empty()
+            && store.has_deferred_gdpr_purges()
+        {
             let users = store.pending_cold_purge_users.clone();
             let traces = store.pending_cold_purge_traces.clone();
             let user_map = deferred_user_map(&users);
@@ -8614,27 +8750,155 @@ impl ColumnarStore {
         self.segments.clone()
     }
 
+    /// Clear all pending deferred GDPR purges and remove `deferred_gdpr_purges.ledger`.
+    pub(crate) fn clear_deferred_gdpr_purges(&mut self) -> Result<()> {
+        self.pending_cold_purge_users.clear();
+        self.pending_cold_purge_traces.clear();
+        self.persist_deferred_gdpr_ledger()
+    }
+
+    /// Record a WAL-replayed user erasure in the in-memory waiting-erasure list so post-replay
+    /// `apply_waiting_erasures` cleans remote segments under `require_listed = true` and the
+    /// segment LSN position rule instead of running `purge_user_during_replay_with` on remote files.
+    pub(crate) fn note_waiting_user_erasure(&mut self, user_id: &str, purge_lsn: u64) {
+        if !user_id.is_empty() {
+            upsert_deferred_user(&mut self.pending_cold_purge_users, user_id, purge_lsn);
+        }
+    }
+
+    /// Record a WAL-replayed trace erasure in the in-memory waiting-erasure list so post-replay
+    /// `apply_waiting_erasures` cleans remote segments under `require_listed = true` and the
+    /// segment LSN position rule.
+    pub(crate) fn note_waiting_trace_erasure(&mut self, trace_id: TraceId, purge_lsn: u64) {
+        upsert_deferred_trace(&mut self.pending_cold_purge_traces, trace_id, purge_lsn);
+    }
+
+    /// Purge only local hot segments (`remote_key.is_none()`) matching `target` at or before
+    /// `purge_lsn` during WAL replay while remote segments are deferred to `apply_waiting_erasures`.
+    pub(crate) fn purge_local_hot_user_for_waiting_replay(
+        &mut self,
+        target: SpanUserMatch<'_>,
+        purge_lsn: u64,
+        mut on_match: impl FnMut(&Span),
+    ) -> Result<(usize, usize)> {
+        self.purge_mounted_segments_matching(
+            |seg| seg.remote_key.is_none() && seg.zonemap.max_lsn <= purge_lsn && target.may_match(seg),
+            |_, s| {
+                let matched = target.matches(s);
+                if matched {
+                    on_match(s);
+                }
+                matched
+            },
+        )
+    }
+
+    /// Purge only local hot segments (`remote_key.is_none()`) matching `trace_id` at or before
+    /// `purge_lsn` during WAL replay while remote segments are deferred to `apply_waiting_erasures`.
+    pub(crate) fn purge_local_hot_trace_for_waiting_replay(
+        &mut self,
+        trace_id: TraceId,
+        purge_lsn: u64,
+    ) -> Result<(usize, usize)> {
+        self.purge_mounted_segments_matching(
+            |seg| {
+                seg.remote_key.is_none()
+                    && seg.zonemap.max_lsn <= purge_lsn
+                    && seg.zonemap.may_match_trace(&trace_id)
+            },
+            |_, s| s.trace_id == trace_id,
+        )
+    }
+
     /// Remove stale cache references under the primary prefix when a same-owner
     /// manifest supersedes them. Keep independent cold tiers intact.
+    ///
+    /// When a deferred erasure ledger is present, verifies first that no pending key outside
+    /// `prefix` belongs to another prefix with its own manifest list, refuses another owner,
+    /// and for the owning node drops all pending keys under `prefix` from memory (returning
+    /// `(true, dropped_keys)` so post-mount `apply_waiting_erasures` cleans the current list
+    /// and removes retired objects before clearing the note).
     pub(crate) fn reconcile_primary_references(
         &mut self,
         store: Arc<dyn ObjectStore>,
         prefix: &str,
         node_id: &str,
         has_local_wal: bool,
-    ) -> Result<()> {
+    ) -> Result<(bool, Vec<String>)> {
+        let has_note = self.has_deferred_gdpr_purges();
         let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), prefix)
             .with_key_ring(self.key_ring.clone());
-        let Some(head) = catalog.load_latest()? else { return Ok(()) };
+        let namespace = format!("{}/segments/", catalog.prefix());
+
+        if has_note {
+            // First, before dropping anything: reject a pending key outside the configured prefix
+            // whose own prefix (the part before `/segments/`) has a manifest list of its own.
+            // Keys of a plain cold tier have no list there and stay as they are.
+            let mut checked_other_prefixes: HashSet<String> = HashSet::new();
+            for (_, key, _) in &self.pending_cold {
+                if key.starts_with(&namespace) {
+                    continue;
+                }
+                let Some(other_prefix) = key
+                    .rsplit_once("/segments/")
+                    .map(|(p, _)| p.trim_matches('/'))
+                    .filter(|p| !p.is_empty())
+                else {
+                    continue;
+                };
+                if !checked_other_prefixes.insert(other_prefix.to_string()) {
+                    continue;
+                }
+                let other_catalog =
+                    crate::storage::compactor::ManifestCatalog::new(store.clone(), other_prefix)
+                        .with_key_ring(self.key_ring.clone());
+                if other_catalog.load_latest()?.is_some() {
+                    return Err(wrong_primary_prefix_for_waiting_erasure_err(
+                        key,
+                        other_prefix,
+                    ));
+                }
+            }
+        }
+
+        let Some(head) = catalog.load_latest()? else {
+            return Ok((false, Vec::new()));
+        };
         head.allow_watermark(prefix, Some(node_id), has_local_wal)?;
         if head.storage_owner() != node_id {
-            return Ok(());
+            if has_note {
+                return Err(DbError::InvalidArgument(format!(
+                    "cannot apply waiting erasures on object-store prefix '{}' owned by '{}' while starting as node '{}'; start the server once with --node-id '{}' (see docs/operations/troubleshooting.md#waiting-erasure-on-mount)",
+                    catalog.prefix(),
+                    head.storage_owner(),
+                    node_id,
+                    head.storage_owner()
+                )));
+            }
+            return Ok((false, Vec::new()));
         }
-        let namespace = format!("{}/segments/", catalog.prefix());
-        let live: std::collections::HashSet<_> = head.all_segments(store.as_ref())?
-            .into_iter().map(|seg| seg.object_key).collect();
-        self.pending_cold.retain(|(_, key, _)| !key.starts_with(&namespace) || live.contains(key));
-        Ok(())
+
+        if has_note {
+            let mut dropped_keys = Vec::new();
+            self.pending_cold.retain(|(_, key, _)| {
+                if key.starts_with(&namespace) {
+                    dropped_keys.push(key.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            return Ok((true, dropped_keys));
+        }
+
+        let live: std::collections::HashSet<_> = head
+            .all_segments(store.as_ref())?
+            .into_iter()
+            .map(|seg| seg.object_key)
+            .collect();
+        self.pending_cold
+            .retain(|(_, key, _)| !key.starts_with(&namespace) || live.contains(key));
+        Ok((false, Vec::new()))
     }
 
     /// Attach a remote `ObjectStore` (S3 / MinIO / LocalFS) so offloaded cold segments remain
@@ -8647,16 +8911,19 @@ impl ColumnarStore {
     /// - Keeps the durable deferred GDPR purge ledger intact until `self.pending_cold` is empty
     ///   and all pending segments have been cleanly processed.
     pub fn attach_cold_store(&mut self, store: Arc<dyn ObjectStore>) -> Result<usize> {
-        self.attach_cold_store_with_prefix(store, None)
+        self.attach_cold_store_with_prefix(store, None, false)
     }
 
     /// Attach a remote `ObjectStore`, enriching missing-segment `NotFound` errors with manifest
     /// recovery context for pending keys under `manifest_prefix` (or the already-attached
-    /// `remote_manifest_prefix`).
+    /// `remote_manifest_prefix`). When `note_waits` is `true`, skips deferred GDPR cleaning and
+    /// manifest writes so post-mount `apply_waiting_erasures` processes the mounted manifest list
+    /// while local `MANIFEST` continues naming the old cold keys if startup stops early.
     pub(crate) fn attach_cold_store_with_prefix(
         &mut self,
         store: Arc<dyn ObjectStore>,
         manifest_prefix: Option<&str>,
+        note_waits: bool,
     ) -> Result<usize> {
         self.cold_store = Some(store.clone());
         if let Some(ref mh) = self.merkle_handle
@@ -8793,7 +9060,7 @@ impl ColumnarStore {
             first_err = err_slot.into_inner().ok().flatten();
         }
 
-        let has_deferred = self.has_deferred_gdpr_purges();
+        let has_deferred = self.has_deferred_gdpr_purges() && !note_waits;
         let mut ready_to_mount: Vec<Arc<ColumnarSegment>> = Vec::with_capacity(opened_entries.len());
         let mut created_local_paths: Vec<PathBuf> = Vec::new();
         let mut local_temp_to_unlink: Vec<PathBuf> = Vec::new();
@@ -9044,6 +9311,14 @@ impl ColumnarStore {
                                     }
                                     temp_unlink = Some(local_p);
                                 }
+                            } else {
+                                if let Some(ref p) = created_local {
+                                    let _ = fs::remove_file(p);
+                                    let _ = fs::remove_file(tidx_path_for_segment(p));
+                                }
+                                return Err(wrong_primary_prefix_for_waiting_erasure_err(
+                                    &rkey, &prefix,
+                                ));
                             }
                         } else if self.remote_manifest_prefix.is_some() {
                             if let Some(ref p) = created_local {
@@ -11292,6 +11567,284 @@ impl ColumnarStore {
         )
     }
 
+    /// Apply all noted deferred GDPR erasures against mounted remote-backed segments on
+    /// `--object-store-primary` startup (after WAL replay).
+    ///
+    /// - Verifies pending legacy segment CRCs first and after each manifest remount.
+    /// - Selects segments strictly by `remote_key.is_some()` (never `is_cold_remote()`), leaving
+    ///   local hot segments untouched because local segments were cleaned when the note was saved.
+    /// - Applies the segment LSN position rule: `max_lsn <= erase_lsn` drops matching rows,
+    ///   `min_lsn > erase_lsn` keeps the segment untouched, and `min_lsn <= erase_lsn < max_lsn`
+    ///   with any matching row fails closed without modifying any segment.
+    /// - Under `prefix`: commits via `purge_mounted_segments_for_retention` in batches of at most
+    ///   64 changed files (remembering clean keys across rounds), switching to 1 file per call on
+    ///   `ListChanged` until a commit succeeds, and failing if the manifest owner or in-memory
+    ///   `flushed_lsn` changes or after 16 rounds without progress.
+    /// - Other remote-backed segments outside `prefix`: cleans via `purge_mounted_segments_with`.
+    /// - Deletes returned old remote objects (`.tseg` + `.tidx`) after each `Committed` call, and
+    ///   before returning deletes any keys dropped by `reconcile_primary_references` that are
+    ///   named in `retired_segments` of the mounted manifest.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_waiting_erasures(
+        &mut self,
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        node_id: &str,
+        has_local_wal: bool,
+        initial_manifest: Option<crate::storage::compactor::ObjectStoreManifest>,
+        dropped_by_reconcile: &[String],
+        mut on_before_commit: impl FnMut(&[([u8; 24], u64)]) -> Result<()>,
+    ) -> Result<Option<crate::storage::compactor::ObjectStoreManifest>> {
+        self.verify_pending_legacy_segments_before_replay()?;
+        let users = self.pending_cold_purge_users.clone();
+        let traces = self.pending_cold_purge_traces.clone();
+        if users.is_empty() && traces.is_empty() {
+            return Ok(initial_manifest);
+        }
+        let user_map = deferred_user_map(&users);
+        let trace_map: HashMap<TraceId, u64> = traces.iter().copied().collect();
+        let clean_prefix =
+            crate::storage::compactor::ManifestCatalog::new(store.clone(), prefix)
+                .prefix()
+                .to_string();
+        let prefix_ns = format!("{clean_prefix}/segments/");
+        let expected_flushed_lsn = self.flushed_lsn;
+
+        let mut latest_manifest = initial_manifest;
+        let mut clean_keys: HashSet<String> = HashSet::new();
+        let mut deleted_old_keys: HashSet<String> = HashSet::new();
+        let mut committed_any = false;
+
+        // Check any straddling remote segment first so a mixed file refuses before any batch
+        // mutates the bucket, while recording clean straddling files so they are never read twice.
+        check_straddling_segments_for_waiting_erasures(
+            &self.segments,
+            &users,
+            &traces,
+            &user_map,
+            &trace_map,
+            &mut clean_keys,
+        )?;
+
+        const MAX_WAITING_ERASURE_BATCH: usize = 64;
+        const MAX_NO_PROGRESS_ROUNDS: usize = 16;
+        let mut batch_limit = MAX_WAITING_ERASURE_BATCH;
+        let mut rounds_without_progress = 0usize;
+
+        loop {
+            let has_unchecked_prefix = self.segments.iter().any(|seg| {
+                seg.remote_key
+                    .as_deref()
+                    .is_some_and(|rk| rk.starts_with(&prefix_ns) && !clean_keys.contains(rk))
+            });
+            if !has_unchecked_prefix {
+                break;
+            }
+
+            struct PrefixBatchState {
+                changed: usize,
+                dropped_ids: Vec<([u8; 24], u64)>,
+                newly_clean: Vec<String>,
+            }
+            let mut batch_state = PrefixBatchState {
+                changed: 0,
+                dropped_ids: Vec::new(),
+                newly_clean: Vec::new(),
+            };
+            let mut remote_committed = false;
+            let outcome = self.purge_mounted_segments_for_retention(
+                &mut batch_state,
+                |st, seg| {
+                    let Some(rk) = seg.remote_key.as_deref() else {
+                        return Ok((Vec::new(), 0));
+                    };
+                    if !rk.starts_with(&prefix_ns) || clean_keys.contains(rk) {
+                        return Ok((Vec::new(), 0));
+                    }
+                    if st.changed >= batch_limit {
+                        return Ok((Vec::new(), 0));
+                    }
+                    let WaitingErasureFilterResult {
+                        kept,
+                        dropped,
+                        dropped_ids: seg_ids,
+                    } = filter_segment_for_waiting_erasures(
+                        seg,
+                        rk,
+                        &users,
+                        &traces,
+                        &user_map,
+                        &trace_map,
+                    )?;
+                    if dropped == 0 {
+                        st.newly_clean.push(rk.to_string());
+                        return Ok((Vec::new(), 0));
+                    }
+                    st.changed += 1;
+                    st.dropped_ids.extend(seg_ids);
+                    Ok((kept, dropped))
+                },
+                |st| {
+                    if !st.dropped_ids.is_empty() {
+                        on_before_commit(&st.dropped_ids)?;
+                    }
+                    Ok(())
+                },
+                &mut remote_committed,
+            )?;
+
+            for rk in batch_state.newly_clean {
+                clean_keys.insert(rk);
+            }
+
+            match outcome {
+                RetentionPurgeOutcome::Committed(res) => {
+                    for (rkey, s) in res.old_remotes {
+                        let _ = s.delete(&rkey);
+                        let _ = s.delete(&tidx_key_for_segment_key(&rkey));
+                        deleted_old_keys.insert(rkey);
+                    }
+                    for pair in &res.pairs {
+                        if let Some(ref new_seg) = pair.new_segment
+                            && let Some(ref new_rk) = new_seg.remote_key
+                        {
+                            clean_keys.insert(new_rk.clone());
+                        }
+                    }
+                    if let Some(m) = res.committed_manifest {
+                        latest_manifest = Some(*m);
+                    }
+                    if res.rewritten > 0 {
+                        committed_any = true;
+                        rounds_without_progress = 0;
+                        batch_limit = MAX_WAITING_ERASURE_BATCH;
+                    } else {
+                        break;
+                    }
+                }
+                RetentionPurgeOutcome::ListChanged => {
+                    rounds_without_progress += 1;
+                    if rounds_without_progress >= MAX_NO_PROGRESS_ROUNDS {
+                        return Err(DbError::Storage(format!(
+                            "waiting erasures exceeded {MAX_NO_PROGRESS_ROUNDS} manifest refresh rounds without progress under prefix '{clean_prefix}'"
+                        )));
+                    }
+                    let Some(new_manifest) = self.mount_latest_manifest(
+                        store.clone(),
+                        prefix,
+                        Some(node_id),
+                        has_local_wal,
+                    )? else {
+                        return Err(DbError::Storage(format!(
+                            "object-store manifest disappeared under prefix '{clean_prefix}' while applying waiting erasures"
+                        )));
+                    };
+                    if new_manifest.storage_owner() != node_id {
+                        return Err(DbError::InvalidArgument(format!(
+                            "object-store manifest owner changed under prefix '{clean_prefix}' while applying waiting erasures"
+                        )));
+                    }
+                    if self.flushed_lsn != expected_flushed_lsn {
+                        return Err(DbError::Storage(format!(
+                            "object-store manifest flushed_lsn changed from {expected_flushed_lsn} to {} under prefix '{clean_prefix}' while applying waiting erasures",
+                            self.flushed_lsn
+                        )));
+                    }
+                    latest_manifest = Some(new_manifest);
+                    self.verify_pending_legacy_segments_before_replay()?;
+                    check_straddling_segments_for_waiting_erasures(
+                        &self.segments,
+                        &users,
+                        &traces,
+                        &user_map,
+                        &trace_map,
+                        &mut clean_keys,
+                    )?;
+                    batch_limit = 1;
+                }
+            }
+        }
+
+        // Other cold files outside `prefix_ns`: clean via `purge_mounted_segments_with`, as replay.
+        let has_other_remote = self.segments.iter().any(|seg| {
+            seg.remote_key
+                .as_deref()
+                .is_some_and(|rk| !rk.starts_with(&prefix_ns) && !clean_keys.contains(rk))
+        });
+        if has_other_remote {
+            let mut other_dropped_ids: Vec<([u8; 24], u64)> = Vec::new();
+            let (other_rewritten, _) = self.purge_mounted_segments_with(
+                &mut other_dropped_ids,
+                |ids, seg| {
+                    let Some(rk) = seg.remote_key.as_deref() else {
+                        return Ok((Vec::new(), 0));
+                    };
+                    if rk.starts_with(&prefix_ns) || clean_keys.contains(rk) {
+                        return Ok((Vec::new(), 0));
+                    }
+                    let WaitingErasureFilterResult {
+                        kept,
+                        dropped,
+                        dropped_ids: seg_ids,
+                    } = filter_segment_for_waiting_erasures(
+                        seg,
+                        rk,
+                        &users,
+                        &traces,
+                        &user_map,
+                        &trace_map,
+                    )?;
+                    if dropped > 0 {
+                        ids.extend(seg_ids);
+                    }
+                    Ok((kept, dropped))
+                },
+                |ids| {
+                    if !ids.is_empty() {
+                        on_before_commit(ids)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if other_rewritten > 0 {
+                committed_any = true;
+            }
+        }
+
+        // Before the note is removed, delete the objects (with `.tidx`) of the keys that
+        // `reconcile_primary_references` dropped and that `retired_segments` of the mounted
+        // manifest names (without a compactor running, nothing else deletes them).
+        if let Some(ref manifest) = latest_manifest
+            && !dropped_by_reconcile.is_empty()
+        {
+            let retired_set: HashSet<&str> = manifest
+                .retired_segments
+                .iter()
+                .map(|r| r.object_key.as_str())
+                .collect();
+            let live_set: HashSet<&str> = self
+                .segments
+                .iter()
+                .filter_map(|s| s.remote_key.as_deref())
+                .collect();
+            for key in dropped_by_reconcile {
+                if retired_set.contains(key.as_str())
+                    && !live_set.contains(key.as_str())
+                    && deleted_old_keys.insert(key.clone())
+                {
+                    let _ = store.delete(key);
+                    let _ = store.delete(&tidx_key_for_segment_key(key));
+                }
+            }
+        }
+
+        if !committed_any && !dropped_by_reconcile.is_empty() {
+            self.commit_manifest()?;
+        }
+
+        Ok(latest_manifest)
+    }
+
     fn purge_mounted_segments_inner<S>(
         &mut self,
         state: &mut S,
@@ -11362,6 +11915,9 @@ impl ColumnarStore {
             // CAS-commit a new `ObjectStoreManifest` retiring `old_remote_records` FIRST!
             let mut local_temp_to_unlink: Vec<PathBuf> = Vec::new();
             let mut old_remote_to_delete: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
+            let mut committed_manifest_out: Option<
+                Box<crate::storage::compactor::ObjectStoreManifest>,
+            > = None;
 
             if !old_remote_records.is_empty() {
                 use crate::storage::compactor::{ManifestCatalog, ManifestSegmentEntry};
@@ -11392,11 +11948,14 @@ impl ColumnarStore {
                 }
 
                 enum RemoteSyncOutcome {
-                    Proceed,
+                    Proceed(Option<Box<crate::storage::compactor::ObjectStoreManifest>>),
                     ListChanged,
                 }
                 let require_listed = for_retention && self.remote_manifest_prefix.is_some();
                 let remote_sync_res: Result<RemoteSyncOutcome> = (|| {
+                    let mut last_committed_manifest: Option<
+                        Box<crate::storage::compactor::ObjectStoreManifest>,
+                    > = None;
                     for (prefix, records) in by_prefix {
                         if prefix.is_empty() {
                             if self.remote_manifest_prefix.is_some() {
@@ -11522,14 +12081,16 @@ impl ColumnarStore {
                             16,
                             require_listed,
                         )?;
-                        if matches!(
-                            cas_outcome,
-                            crate::storage::compactor::ReplaceSegmentsCasOutcome::ListChanged
-                        ) {
-                            for k in uploaded_keys_for_cleanup {
-                                let _ = store.delete(&k);
+                        match cas_outcome {
+                            crate::storage::compactor::ReplaceSegmentsCasOutcome::Committed(m) => {
+                                last_committed_manifest = Some(m);
                             }
-                            return Ok(RemoteSyncOutcome::ListChanged);
+                            crate::storage::compactor::ReplaceSegmentsCasOutcome::ListChanged => {
+                                for k in uploaded_keys_for_cleanup {
+                                    let _ = store.delete(&k);
+                                }
+                                return Ok(RemoteSyncOutcome::ListChanged);
+                            }
                         }
                         // The purged remote rows are gone from the active manifest now, even if
                         // a later prefix or the local MANIFEST commit fails.
@@ -11564,11 +12125,13 @@ impl ColumnarStore {
                             old_remote_to_delete.push((rkey, s));
                         }
                     }
-                    Ok(RemoteSyncOutcome::Proceed)
+                    Ok(RemoteSyncOutcome::Proceed(last_committed_manifest))
                 })();
 
                 match remote_sync_res {
-                    Ok(RemoteSyncOutcome::Proceed) => {}
+                    Ok(RemoteSyncOutcome::Proceed(m)) => {
+                        committed_manifest_out = m;
+                    }
                     Ok(RemoteSyncOutcome::ListChanged) => {
                         for p in created_paths {
                             let _ = fs::remove_file(&p);
@@ -11713,6 +12276,7 @@ impl ColumnarStore {
                 removed_rows,
                 pairs,
                 old_remotes: returned_old_remotes,
+                committed_manifest: committed_manifest_out,
             }));
         }
         Ok(RetentionPurgeOutcome::Committed(MountedPurgeOutcome {
@@ -11720,6 +12284,7 @@ impl ColumnarStore {
             removed_rows,
             pairs: Vec::new(),
             old_remotes: Vec::new(),
+            committed_manifest: None,
         }))
     }
 
