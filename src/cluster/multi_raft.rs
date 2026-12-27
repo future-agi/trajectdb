@@ -144676,11 +144676,11 @@ mod routed_replication_tests {
             assert_eq!(
                 follower.last_applied_index(),
                 3,
-                "level {level}: apply must reach Noop after MCP memory-budget error"
+                "level {level}: apply must reach Noop after MCP query entry"
             );
             assert!(
                 !follower.runtime.lock().unwrap().apply_halted,
-                "level {level}: apply must not halt on MCP memory-budget error"
+                "level {level}: apply must not halt on MCP query entry"
             );
             drop(follower);
             drop(db);
