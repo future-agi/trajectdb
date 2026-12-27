@@ -11115,16 +11115,11 @@ fn test_multiraft_coordinator_sql_insert_ch_mcp_and_empty_url_branch_land_on_mai
             main_rows, expected,
             "replica {idx}: all 4 rows must land on main"
         );
-        let exp_rows: Vec<String> = db
-            .query_as_role_on_branch("SELECT name FROM spans ORDER BY name", Some("exp"), None)
-            .unwrap()
-            .rows
-            .into_iter()
-            .filter_map(|r| r[0].as_str().map(ToString::to_string))
-            .collect();
+        let exp_spans = db.list_branch_spans("exp", "default", None).unwrap();
         assert!(
-            exp_rows.is_empty(),
-            "replica {idx}: branch exp must receive no rows, got {exp_rows:?}"
+            exp_spans.is_empty(),
+            "replica {idx}: branch exp must receive no rows, got {:?}",
+            exp_spans.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
         );
     }
 

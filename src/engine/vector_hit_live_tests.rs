@@ -1470,7 +1470,9 @@ fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
         db.flush().unwrap();
     }
 
-    // Corrupt a data block inside the flushed eval_lsm .tsst file while leaving its header & footer intact.
+    // Corrupt the compressed data block inside the flushed eval_lsm .tsst file while keeping the
+    // file header, metadata, and outer file CRC intact so `EvalLsmStore::open` mounts the SST and
+    // the block corruption surfaces when scanning voice turns during startup.
     let eval_dir = dir.path().join("eval_lsm");
     let mut damaged = 0usize;
     for entry in fs::read_dir(&eval_dir).unwrap() {
@@ -1478,9 +1480,15 @@ fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
         if p.extension().and_then(|e| e.to_str()) == Some("tsst") {
             let mut bytes = fs::read(&p).unwrap();
             assert!(bytes.len() > 64, "expected non-trivial .tsst payload");
-            for b in &mut bytes[16..48] {
+            let meta_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let data_off = 12 + meta_len;
+            let end_off = bytes.len() - 4;
+            assert!(data_off + 8 < end_off, "expected non-empty .tsst data blocks");
+            for b in &mut bytes[data_off + 4..(data_off + 32).min(end_off)] {
                 *b ^= 0xA5;
             }
+            let crc = crate::crypto::crc32c::crc32c(&bytes[..end_off]);
+            bytes[end_off..].copy_from_slice(&crc.to_le_bytes());
             fs::write(&p, &bytes).unwrap();
             damaged += 1;
         }
@@ -1546,32 +1554,25 @@ fn follower_rebalance_prune_aux_clears_multimodal_vector_tenants_across_batches(
     let lsn1 = batch1.last().map(|e| e.lsn).unwrap_or(0);
     follower.apply_replicated_wal_entries(batch1).unwrap();
 
-    // Batch 2: media asset (kind 2)
+    // Batch 2: media track + indexed media chunk (kind 2)
+    let mut track = MediaTrack::from_json(
+        &crate::codec::json::parse(&format!(
+            r#"{{"track_id":"trk_prune_2","trace_id":"{}","user_id":"u1","modality":"audio","codec":"pcm","attributes":{{"tenant_id":"ten_a"}}}}"#,
+            t_media.to_hex()
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    track.attributes.insert("tenant_id".into(), JsonValue::String("ten_a".into()));
+    leader.create_media_track(track).unwrap();
     leader
-        .put_media_blob(
-            b"png",
-            MediaAsset {
-                asset_id: "asset_prune_2".into(),
-                trace_id: t_media,
-                span_id: None,
-                user_id: "u1".into(),
-                step_index: 0,
-                timestamp_ns: 1_700_000_000_000_000_000,
-                modality: MediaModality::Screenshot,
-                mime_type: "image/png".into(),
-                blob_hash: Hash256::ZERO,
-                byte_len: 0,
-                width: Some(8),
-                height: Some(8),
-                duration_ms: None,
-                sample_rate_hz: None,
-                fps: None,
-                codec: "png".into(),
-                transcript: String::new(),
-                caption: "pruneable screenshot frame".into(),
-                storage_tier: "HOT".into(),
-                attributes: BTreeMap::new(),
-            },
+        .append_media_chunk(
+            "trk_prune_2",
+            0,
+            1_000,
+            b"raw-audio-bytes",
+            Some("pruneable chunk transcript"),
+            Some(&[0.0, 1.0, 0.0, 0.0]),
         )
         .unwrap();
     let batch2 = leader.wal_entries_since(lsn1, 1000).unwrap();
