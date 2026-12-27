@@ -1039,6 +1039,12 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    span and `attributes` otherwise) during span `DELETE` and `ALTER TABLE ... DELETE WHERE` so
 ///    missing-key predicates keep spans that hold the value (`metadata.region = 'eu'` still
 ///    removes nothing; `attributes.region` works).
+/// 6. Runs a second span `DELETE` / `ALTER TABLE ... DELETE WHERE` check when `spans` has an added
+///    column whose name or `attr_key` is `attrs_string` and `WHERE` reads `attributes` or
+///    `attrs_string` in any form: whenever the primary decision would delete a span whose stored
+///    `attr_key` value holds keys missing from `attributes` (and the span is not cleared by epoch),
+///    re-evaluates on a temporary copy augmented with those missing keys using fresh error slots
+///    while keeping `attr_maps` and metadata-map copies, deleting only if both checks agree.
 ///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
 /// the v1.13.2 planner hint, materialized view rewrite, fast-path, segment-prefilter,

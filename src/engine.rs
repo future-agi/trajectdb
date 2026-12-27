@@ -25470,7 +25470,8 @@ impl TrajectDb {
         let need_hydrate_for_where = where_clause
             .is_some_and(crate::query::executor::span_where_needs_payload_hydration)
             || eval_ctx.has_span_delete_extensions()
-            || eval_ctx.has_span_delete_meta_maps();
+            || eval_ctx.has_span_delete_meta_maps()
+            || eval_ctx.has_span_delete_attrs_string_fallback();
         let map_del_hydration_err = |e: DbError| {
             if (is_replicated && !is_node_local_hydration_error(&e))
                 || crate::cluster::apply_level::replicated_node_local_halt_active()

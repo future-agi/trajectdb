@@ -22274,6 +22274,16 @@ impl SpanDeleteMetaMaps {
     }
 }
 
+struct SpanDeleteAttrsStringFallback {
+    /// Added `spans` columns whose `name` or `attr_key` is `attrs_string` (case-insensitive),
+    /// ordered with `name` matches first.
+    exts: Vec<BuiltinColumnExtension>,
+    /// Dedicated probe context keeping `attr_maps`, `span_delete_extensions`,
+    /// `span_delete_meta_maps`, and prepared subqueries with fresh error slots, alongside the
+    /// local read-only/keyring block state refreshed from the write lock already held.
+    probe_state: std::sync::Mutex<SpanDeleteMetaProbeState>,
+}
+
 #[inline]
 fn span_has_stored_ext_value(sp: &Span, ext: &BuiltinColumnExtension) -> bool {
     sp.attributes
@@ -22323,6 +22333,10 @@ pub(crate) struct EvalContext {
     /// `resource_attrs`, and `attributes_extra` during span `DELETE` at apply level 3+
     /// (`LEVEL_DOTTED_ATTR_ROW_PATH`). `None` by default.
     span_delete_meta_maps: Option<Arc<SpanDeleteMetaMaps>>,
+    /// Second-pass check for spans stored with values only under an added `attrs_string` column's
+    /// `attr_key` during span `DELETE` at apply level 3+ (`LEVEL_DOTTED_ATTR_ROW_PATH`). `None`
+    /// by default.
+    span_delete_attrs_string_fallback: Option<Arc<SpanDeleteAttrsStringFallback>>,
 }
 
 impl Default for EvalContext {
@@ -22355,6 +22369,7 @@ impl Default for EvalContext {
             attr_maps: None,
             span_delete_extensions: None,
             span_delete_meta_maps: None,
+            span_delete_attrs_string_fallback: None,
         }
     }
 }
@@ -22515,6 +22530,11 @@ impl EvalContext {
         self.span_delete_meta_maps.is_some()
     }
 
+    #[inline]
+    pub(crate) fn has_span_delete_attrs_string_fallback(&self) -> bool {
+        self.span_delete_attrs_string_fallback.is_some()
+    }
+
     pub(crate) fn refresh_span_delete_local_block_state(
         &self,
         state: crate::engine::SpanDeleteLocalBlockState,
@@ -22522,13 +22542,18 @@ impl EvalContext {
         if let Some(meta) = self.span_delete_meta_maps.as_deref()
             && let Ok(mut guard) = meta.probe_state.lock()
         {
+            guard.local_block_state = state.clone();
+        }
+        if let Some(fb) = self.span_delete_attrs_string_fallback.as_deref()
+            && let Ok(mut guard) = fb.probe_state.lock()
+        {
             guard.local_block_state = state;
         }
     }
 
     /// Build an isolated probe context for span `DELETE` metadata-map copies: keeps prepared
-    /// subqueries and `span_delete_extensions` while allocating fresh error slots so per-span
-    /// copy errors never leak to subsequent spans.
+    /// subqueries, `attr_maps`, and `span_delete_extensions` while allocating fresh error slots
+    /// so per-span copy errors never leak to subsequent spans.
     fn for_span_delete_meta_probe(&self) -> Self {
         let mut probe = self.clone();
         probe.permission_error = Arc::new(std::sync::OnceLock::new());
@@ -22537,8 +22562,24 @@ impl EvalContext {
         if let Some(ref mut extras) = probe.extras {
             extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
         }
-        probe.attr_maps = None;
         probe.span_delete_meta_maps = None;
+        probe.span_delete_attrs_string_fallback = None;
+        probe
+    }
+
+    /// Build an isolated probe context for the pre-upgrade `attrs_string` span `DELETE` second
+    /// check: keeps prepared subqueries, `attr_maps`, `span_delete_extensions`, and
+    /// `span_delete_meta_maps` while allocating fresh error slots so per-span errors never leak
+    /// to subsequent spans.
+    fn for_span_delete_attrs_string_probe(&self) -> Self {
+        let mut probe = self.clone();
+        probe.permission_error = Arc::new(std::sync::OnceLock::new());
+        probe.eval_error = Arc::new(std::sync::Mutex::new(None));
+        probe.eval_failed = Arc::new(AtomicBool::new(false));
+        if let Some(ref mut extras) = probe.extras {
+            extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
+        }
+        probe.span_delete_attrs_string_fallback = None;
         probe
     }
 
@@ -22574,6 +22615,7 @@ impl EvalContext {
             attr_maps: self.attr_maps.clone(),
             span_delete_extensions: self.span_delete_extensions.clone(),
             span_delete_meta_maps: None,
+            span_delete_attrs_string_fallback: None,
         };
         if let Some(ref mut extras) = probe.extras {
             extras.scalar_subquery_error = Arc::new(std::sync::OnceLock::new());
@@ -86932,6 +86974,7 @@ fn try_custom_table_bm25_topk(
         attr_maps: ctx.attr_maps.clone(),
         span_delete_extensions: ctx.span_delete_extensions.clone(),
         span_delete_meta_maps: ctx.span_delete_meta_maps.clone(),
+        span_delete_attrs_string_fallback: ctx.span_delete_attrs_string_fallback.clone(),
     };
 
     let default_cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -107323,11 +107366,202 @@ fn conjunct_names_defaulted_builtin_ext(expr: &Expr, exts: &[BuiltinColumnExtens
     })
 }
 
+fn col_reads_span_attributes_or_attrs_string(
+    col: &str,
+    exts: &[BuiltinColumnExtension],
+    shadowed: [bool; 2],
+) -> bool {
+    let matches_target = |s: &str| {
+        (!shadowed[0] && name_starts_with_key_ci(s, "attributes"))
+            || (!shadowed[1] && name_starts_with_key_ci(s, "attrs_string"))
+    };
+    if matches_target(col) {
+        return true;
+    }
+    if let Some((prefix, rest)) = col.split_once('.') {
+        if is_spans_table_alias(prefix) {
+            return matches_target(rest);
+        }
+        if !prefix.is_empty()
+            && !spans_known_columns_from_row().contains(&prefix.to_ascii_lowercase())
+            && let Some((second, rest2)) = rest.split_once('.')
+            && is_spans_table_alias(second)
+        {
+            return matches_target(rest2);
+        }
+    }
+    attr_map_key_parts_with(col, |n| {
+        span_default_row()
+            .keys()
+            .any(|k| name_starts_with_key_ci(n, k))
+            || exts.iter().any(|e| {
+                !is_virtual_attr_map_name(&e.name) && name_starts_with_key_ci(n, &e.name)
+            })
+    })
+    .is_some_and(|(seg, _)| {
+        (!shadowed[0] && seg.eq_ignore_ascii_case("attributes"))
+            || (!shadowed[1] && seg.eq_ignore_ascii_case("attrs_string"))
+    })
+}
+
+fn select_stmt_reads_span_attributes_or_attrs_string(
+    stmt: &SelectStmt,
+    exts: &[BuiltinColumnExtension],
+    shadowed: [bool; 2],
+) -> bool {
+    stmt.projections.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => {
+            expr_reads_span_attributes_or_attrs_string_inner(expr, exts, shadowed)
+        }
+        SelectItem::Wildcard => false,
+    }) || stmt.where_clause.as_ref().is_some_and(|w| {
+        expr_reads_span_attributes_or_attrs_string_inner(w, exts, shadowed)
+    }) || stmt.having.as_ref().is_some_and(|h| {
+        expr_reads_span_attributes_or_attrs_string_inner(h, exts, shadowed)
+    }) || stmt.group_by_exprs.iter().any(|g| {
+        expr_reads_span_attributes_or_attrs_string_inner(g, exts, shadowed)
+    }) || stmt.order_by.iter().any(|ob| {
+        col_reads_span_attributes_or_attrs_string(&ob.column, exts, shadowed)
+            || ob.expr.as_ref().is_some_and(|e| {
+                expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+            })
+    }) || stmt.joins.iter().any(|j| {
+        j.on.as_ref().is_some_and(|on| {
+            expr_reads_span_attributes_or_attrs_string_inner(on, exts, shadowed)
+        })
+    }) || stmt.set_ops.iter().any(|(_, s)| {
+        select_stmt_reads_span_attributes_or_attrs_string(s, exts, shadowed)
+    })
+}
+
+/// Returns `true` when `expr` reads `attributes` or `attrs_string` in any form (bare column,
+/// dotted path, bracket subscript, arrow lookup, typed JSON path, `mapContains`/`mapKeys`/
+/// `mapValues`, `JSONHas`, `JSONExtract*`, `ARRAYELEMENT`, or correlated subquery).
+fn expr_reads_span_attributes_or_attrs_string(
+    expr: &Expr,
+    exts: &[BuiltinColumnExtension],
+) -> bool {
+    expr_reads_span_attributes_or_attrs_string_inner(expr, exts, [false; 2])
+}
+
+fn expr_reads_span_attributes_or_attrs_string_inner(
+    expr: &Expr,
+    exts: &[BuiltinColumnExtension],
+    shadowed: [bool; 2],
+) -> bool {
+    match expr {
+        Expr::Literal(_)
+        | Expr::Ordinal(_)
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
+        Expr::Column(c) => col_reads_span_attributes_or_attrs_string(c, exts, shadowed),
+        Expr::JsonExtract {
+            column,
+            source_column,
+            ..
+        } => {
+            if let Some(written) = source_column.0.as_deref() {
+                let written_matches = (!shadowed[0] && written.eq_ignore_ascii_case("attributes"))
+                    || (!shadowed[1] && written.eq_ignore_ascii_case("attrs_string"));
+                written_matches
+                    && (is_spans_attributes_col(column)
+                        || col_reads_span_attributes_or_attrs_string(column, exts, [false; 2]))
+            } else {
+                col_reads_span_attributes_or_attrs_string(column, exts, shadowed)
+            }
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_reads_span_attributes_or_attrs_string_inner(a, exts, shadowed)),
+        Expr::Lambda { params, body } => {
+            let mut next_shadowed = shadowed;
+            for p in params {
+                if p.eq_ignore_ascii_case("attributes") {
+                    next_shadowed[0] = true;
+                } else if p.eq_ignore_ascii_case("attrs_string") {
+                    next_shadowed[1] = true;
+                }
+            }
+            expr_reads_span_attributes_or_attrs_string_inner(body, exts, next_shadowed)
+        }
+        Expr::CountDistinct(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::Not(e)
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::IsNull { expr: e, .. } => {
+            expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_reads_span_attributes_or_attrs_string_inner(left, exts, shadowed)
+                || expr_reads_span_attributes_or_attrs_string_inner(right, exts, shadowed)
+        }
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            ..
+        } => {
+            expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+                || expr_reads_span_attributes_or_attrs_string_inner(low, exts, shadowed)
+                || expr_reads_span_attributes_or_attrs_string_inner(high, exts, shadowed)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(|o| {
+                expr_reads_span_attributes_or_attrs_string_inner(o, exts, shadowed)
+            }) || branches.iter().any(|(c, v)| {
+                expr_reads_span_attributes_or_attrs_string_inner(c, exts, shadowed)
+                    || expr_reads_span_attributes_or_attrs_string_inner(v, exts, shadowed)
+            }) || else_expr.as_deref().is_some_and(|e| {
+                expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+            })
+        }
+        Expr::InSubquery { expr: e, subquery } | Expr::NotInSubquery { expr: e, subquery } => {
+            expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+                || select_stmt_reads_span_attributes_or_attrs_string(subquery, exts, shadowed)
+        }
+        Expr::Exists(subq) | Expr::ScalarSubquery(subq) => {
+            select_stmt_reads_span_attributes_or_attrs_string(subq, exts, shadowed)
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .any(|a| expr_reads_span_attributes_or_attrs_string_inner(a, exts, shadowed))
+                || partition_by
+                    .iter()
+                    .any(|c| col_reads_span_attributes_or_attrs_string(c, exts, shadowed))
+                || partition_by_exprs
+                    .iter()
+                    .any(|p| expr_reads_span_attributes_or_attrs_string_inner(p, exts, shadowed))
+                || order_by.iter().any(|ob| {
+                    col_reads_span_attributes_or_attrs_string(&ob.column, exts, shadowed)
+                        || ob.expr.as_ref().is_some_and(|e| {
+                            expr_reads_span_attributes_or_attrs_string_inner(e, exts, shadowed)
+                        })
+                })
+        }
+    }
+}
+
 /// Prepare a fresh evaluation context for span `DELETE` and `ALTER TABLE ... DELETE WHERE`.
-/// Operates on at most one copy of `ctx` across three ordered parts:
+/// Operates on at most one copy of `ctx` across four ordered parts:
 /// 1. Added `spans` columns (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`).
 /// 2. Dotted attribute map scan predicates (`LEVEL_DOTTED_ATTR_ROW_PATH`).
 /// 3. Rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
+///    (`LEVEL_DOTTED_ATTR_ROW_PATH`).
+/// 4. Second-pass check for pre-upgrade spans with an added `attrs_string` column
 ///    (`LEVEL_DOTTED_ATTR_ROW_PATH`).
 pub(crate) fn prepare_span_delete<'a>(
     db: &TrajectDb,
@@ -107339,11 +107573,13 @@ pub(crate) fn prepare_span_delete<'a>(
         if ctx.span_delete_extensions.is_some()
             || ctx.attr_maps.is_some()
             || ctx.span_delete_meta_maps.is_some()
+            || ctx.span_delete_attrs_string_fallback.is_some()
         {
             let mut cleared = ctx.clone();
             cleared.span_delete_extensions = None;
             cleared.attr_maps = None;
             cleared.span_delete_meta_maps = None;
+            cleared.span_delete_attrs_string_fallback = None;
             return Ok(std::borrow::Cow::Owned(cleared));
         }
         return Ok(std::borrow::Cow::Borrowed(ctx));
@@ -107577,6 +107813,51 @@ pub(crate) fn prepare_span_delete<'a>(
     {
         let p = prepared.get_or_insert_with(|| ctx.clone());
         p.span_delete_meta_maps = None;
+    }
+
+    // Part 4: pre-upgrade `attrs_string` added-column fallback (`LEVEL_DOTTED_ATTR_ROW_PATH`).
+    // Built after Parts 1–3 so its isolated probe context keeps `span_delete_extensions`,
+    // `attr_maps`, and `span_delete_meta_maps` while allocating fresh error slots.
+    let mut built_attrs_string_fallback = false;
+    if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
+        let mut attrs_string_exts: Vec<BuiltinColumnExtension> = span_exts
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case("attrs_string"))
+            .cloned()
+            .collect();
+        for ext in &span_exts {
+            if ext.attr_key.eq_ignore_ascii_case("attrs_string")
+                && !ext.name.eq_ignore_ascii_case("attrs_string")
+            {
+                attrs_string_exts.push(ext.clone());
+            }
+        }
+        if !attrs_string_exts.is_empty()
+            && expr_reads_span_attributes_or_attrs_string(wc, &span_exts)
+        {
+            let p = prepared.get_or_insert_with(|| ctx.clone());
+            let probe_ctx = p.for_span_delete_attrs_string_probe();
+            let local_block_state = db.span_delete_local_block_state_unlocked();
+            p.span_delete_attrs_string_fallback =
+                Some(Arc::new(SpanDeleteAttrsStringFallback {
+                    exts: attrs_string_exts,
+                    probe_state: std::sync::Mutex::new(SpanDeleteMetaProbeState {
+                        probe_ctx,
+                        local_block_state,
+                    }),
+                }));
+            built_attrs_string_fallback = true;
+        }
+    }
+    if !built_attrs_string_fallback
+        && prepared
+            .as_ref()
+            .map_or(ctx.span_delete_attrs_string_fallback.is_some(), |p| {
+                p.span_delete_attrs_string_fallback.is_some()
+            })
+    {
+        let p = prepared.get_or_insert_with(|| ctx.clone());
+        p.span_delete_attrs_string_fallback = None;
     }
 
     Ok(match prepared {
@@ -107958,8 +108239,115 @@ fn substitute_subqueries_compared_with_attr_map(
     }
 }
 
+fn attrs_string_fallback_copy_span(
+    sp: &Span,
+    exts: &[BuiltinColumnExtension],
+) -> Option<Span> {
+    let write_epoch = sp.write_epoch();
+    let mut copy: Option<Span> = None;
+    for ext in exts {
+        // Skip for a span cleared by epoch (matching #436); keep for older clock-based clears.
+        if ext.cleared_at_epoch > 0 && write_epoch < ext.cleared_at_epoch {
+            continue;
+        }
+        let Some(raw) = sp.attributes.get(&ext.attr_key) else {
+            continue;
+        };
+        if matches!(raw, JsonValue::Null) {
+            continue;
+        }
+        let parsed_owned;
+        let obj = match raw {
+            JsonValue::Object(map) => map,
+            JsonValue::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+                    continue;
+                }
+                let Ok(JsonValue::Object(map)) = crate::codec::json::parse(trimmed) else {
+                    continue;
+                };
+                parsed_owned = map;
+                &parsed_owned
+            }
+            _ => continue,
+        };
+        for (k, v) in obj {
+            if matches!(v, JsonValue::Null) || is_hidden_span_attr(k) {
+                continue;
+            }
+            let target = copy.as_ref().unwrap_or(sp);
+            if target.attributes.contains_key(k) {
+                continue;
+            }
+            let val = match v {
+                JsonValue::String(st) => JsonValue::String(st.clone()),
+                other => JsonValue::String(other.to_canonical_string()),
+            };
+            copy.get_or_insert_with(|| sp.clone())
+                .attributes
+                .insert(k.clone(), val);
+        }
+    }
+    copy
+}
+
+fn eval_span_delete_attrs_string_second_check(
+    expr: &Expr,
+    sp: &Span,
+    ctx: &EvalContext,
+    fallback: &SpanDeleteAttrsStringFallback,
+) -> Result<bool> {
+    let Some(copy_sp) = attrs_string_fallback_copy_span(sp, &fallback.exts) else {
+        return Ok(true);
+    };
+    let mut state = fallback
+        .probe_state
+        .lock()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let res = eval_where_on_span_with_ctx_inner(expr, &copy_sp, &state.probe_ctx);
+    let leftover_err = state.probe_ctx.take_eval_error();
+    state.probe_ctx.clear_prefilter_probe_errors();
+    let (hit, err_opt) = match res {
+        Ok(hit) => (hit, leftover_err),
+        Err(err) => (false, Some(err)),
+    };
+    if let Some(err) = err_opt {
+        if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+            drop(state);
+            return Err(regex_abort_error_from_ctx(ctx));
+        }
+        let keep = is_meta_copy_keep_span_error(&err, || state.local_block_state.is_blocked());
+        drop(state);
+        if keep {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    drop(state);
+    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+        return Err(regex_abort_error_from_ctx(ctx));
+    }
+    Ok(hit)
+}
+
 /// Fallible span `WHERE` evaluator propagating runtime evaluation errors.
 pub(crate) fn eval_where_on_span_with_ctx_checked(
+    expr: &Expr,
+    sp: &Span,
+    ctx: &EvalContext,
+) -> Result<bool> {
+    let first_hit = eval_where_on_span_with_ctx_inner(expr, sp, ctx)?;
+    if !first_hit {
+        return Ok(false);
+    }
+    let Some(fallback) = ctx.span_delete_attrs_string_fallback.as_deref() else {
+        return Ok(true);
+    };
+    eval_span_delete_attrs_string_second_check(expr, sp, ctx, fallback)
+}
+
+fn eval_where_on_span_with_ctx_inner(
     expr: &Expr,
     sp: &Span,
     ctx: &EvalContext,
@@ -150195,6 +150583,644 @@ mod tests {
             );
             assert_eq!(seen_neg, [false, false, false], "untouched_sql={untouched_sql}");
             assert_eq!(rw, expr, "untouched_sql={untouched_sql}");
+        }
+    }
+
+
+    #[test]
+    fn attr_map_pre_upgrade_attrs_string_delete_matrix() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let long_note = "n".repeat(3_000);
+
+        let make_pre_upgrade_span = |name: &str,
+                                     start_ns: u64,
+                                     attrs_string_entries: Vec<(&str, JsonValue)>,
+                                     direct_attrs: Vec<(&str, JsonValue)>|
+         -> Span {
+            let mut sp = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                name,
+                SpanKind::Llm,
+                start_ns,
+                start_ns + 1_000,
+            );
+            for (k, v) in direct_attrs {
+                sp.attributes.insert(k.to_string(), v);
+            }
+            if !attrs_string_entries.is_empty() {
+                let mut m = BTreeMap::new();
+                for (k, v) in attrs_string_entries {
+                    m.insert(k.to_string(), v);
+                }
+                sp.attributes
+                    .insert("attrs_string".to_string(), JsonValue::Object(m));
+            }
+            sp
+        };
+
+        let run_del = |db: &TrajectDb, is_alter: bool, where_sql: &str| -> i64 {
+            let sql = if is_alter {
+                format!("ALTER TABLE spans DELETE WHERE {where_sql}")
+            } else {
+                format!("DELETE FROM spans WHERE {where_sql}")
+            };
+            db.query(&sql)
+                .unwrap_or_else(|e| panic!("failed {sql}: {e:?}"))
+                .rows[0][1]
+                .as_i64()
+                .unwrap()
+        };
+
+        let span_count = |db: &TrajectDb| -> i64 {
+            db.query("SELECT count() FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+
+        // 1. Pre-upgrade span (`note` only in added `attrs_string`, NOT in `attributes`):
+        //    `attrs_string['note'] IS NULL` removes 0 directly, at level 3, and in standalone
+        //    migration; removes 1 at levels 1, 2, and unstamped Raft (flushed & unflushed,
+        //    DELETE & ALTER).
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                type ExecCase = (&'static str, i64, fn(&TrajectDb, bool, &str) -> i64);
+                let cases: [ExecCase; 6] = [
+                    ("direct", 0, |db, alt, w| {
+                        let sql = if alt {
+                            format!("ALTER TABLE spans DELETE WHERE {w}")
+                        } else {
+                            format!("DELETE FROM spans WHERE {w}")
+                        };
+                        db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                    }),
+                    ("level_3", 0, |db, alt, w| {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 970, || {
+                            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        })
+                    }),
+                    ("standalone_migration", 0, |db, alt, w| {
+                        let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                        let sql = if alt {
+                            format!("ALTER TABLE spans DELETE WHERE {w}")
+                        } else {
+                            format!("DELETE FROM spans WHERE {w}")
+                        };
+                        db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                    }),
+                    ("level_1", 1, |db, alt, w| {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 971, || {
+                            let _lvl = ApplyLevelScope::enter(1);
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        })
+                    }),
+                    ("level_2", 1, |db, alt, w| {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 972, || {
+                            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        })
+                    }),
+                    ("unstamped_raft", 1, |db, alt, w| {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 973, || {
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        })
+                    }),
+                ];
+                for (label, expected, exec) in cases {
+                    let dir = test_temp_dir("pre_upg_attrs_str_lvl");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        vec![
+                            ("note", JsonValue::String(long_note.clone())),
+                            ("cfg", JsonValue::String(r#"{"a":1}"#.to_string())),
+                        ],
+                        vec![],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let deleted = exec(&db, is_alter, "attrs_string['note'] IS NULL");
+                    assert_eq!(
+                        deleted, expected,
+                        "{label} (flushed={flushed}, alter={is_alter}): deleted mismatch"
+                    );
+                    assert_eq!(
+                        span_count(&db),
+                        1 - expected,
+                        "{label} (flushed={flushed}, alter={is_alter}): remaining mismatch"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+
+                // 2. `= '<the text>'`, `!= 'x'`, and `LIKE` all remove 0, matching `count()`.
+                let eq_pred = format!("attrs_string['note'] = '{long_note}'");
+                for pred in [
+                    eq_pred.as_str(),
+                    "attrs_string['note'] != 'x'",
+                    "attrs_string['note'] LIKE 'n%'",
+                ] {
+                    let dir = test_temp_dir("pre_upg_attrs_str_cmp");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        vec![("note", JsonValue::String(long_note.clone()))],
+                        vec![],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    let sel_cnt = db
+                        .query(&format!("SELECT count() FROM spans WHERE {pred}"))
+                        .unwrap()
+                        .rows[0][0]
+                        .as_i64()
+                        .unwrap();
+                    assert_eq!(
+                        sel_cnt, 0,
+                        "SELECT count() mismatch for {pred} (flushed={flushed})"
+                    );
+                    let deleted = run_del(&db, is_alter, pred);
+                    assert_eq!(
+                        deleted, sel_cnt,
+                        "DELETE must match count()=0 for {pred} (flushed={flushed}, alter={is_alter})"
+                    );
+                    assert_eq!(span_count(&db), 1);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+
+                // 3. Additional `attributes` / `attrs_string` query forms (arrow, mapContains,
+                //    dotted, qualified `spans.attributes.note`, JSONExtractString, object `cfg`)
+                //    all keep the pre-upgrade span directly and at level 3.
+                for pred in [
+                    "attrs_string['cfg'] IS NULL",
+                    "attrs_string->'note' IS NULL",
+                    "attributes['note'] IS NULL",
+                    "attributes->'note' IS NULL",
+                    "attributes.note IS NULL",
+                    "spans.attributes.note IS NULL",
+                    "NOT mapContains(attrs_string, 'note')",
+                    "JSONExtractString(attributes, 'note') IS NULL",
+                ] {
+                    let dir = test_temp_dir("pre_upg_attrs_str_forms");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        vec![
+                            ("note", JsonValue::String(long_note.clone())),
+                            ("cfg", JsonValue::String(r#"{"a":1}"#.to_string())),
+                        ],
+                        vec![],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    assert_eq!(
+                        run_del(&db, is_alter, pred),
+                        0,
+                        "direct form {pred} (flushed={flushed}, alter={is_alter}) must keep span"
+                    );
+                    let l3_del = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        974,
+                        || {
+                            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                            run_del(&db, is_alter, pred)
+                        },
+                    );
+                    assert_eq!(
+                        l3_del, 0,
+                        "level-3 form {pred} (flushed={flushed}, alter={is_alter}) must keep span"
+                    );
+                    assert_eq!(span_count(&db), 1);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+
+                // 4. After a direct `CLEAR COLUMN attrs_string` (epoch clear):
+                //    `attrs_string['note'] IS NULL` removes 1 for pre-clear span and keeps a
+                //    post-clear span. After a level-1 clock clear (`cleared_at_epoch == 0`):
+                //    level-3 `attrs_string['note'] IS NULL` removes 0.
+                {
+                    let dir = test_temp_dir("pre_upg_attrs_str_clear_epoch");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s_old = make_pre_upgrade_span(
+                        "s_old",
+                        1_700_000_001_000_000_000,
+                        vec![("note", JsonValue::String(long_note.clone()))],
+                        vec![],
+                    );
+                    db.ingest_span(s_old).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    db.query("ALTER TABLE spans CLEAR COLUMN attrs_string")
+                        .unwrap();
+                    let s_new = make_pre_upgrade_span(
+                        "s_new",
+                        1_700_000_002_000_000_000,
+                        vec![("note", JsonValue::String(long_note.clone()))],
+                        vec![],
+                    );
+                    db.ingest_span(s_new).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    assert_eq!(
+                        run_del(&db, is_alter, "attrs_string['note'] IS NULL"),
+                        1,
+                        "direct CLEAR COLUMN must remove cleared span and keep post-clear span (flushed={flushed}, alter={is_alter})"
+                    );
+                    let rem: Vec<String> = db
+                        .query("SELECT name FROM spans")
+                        .unwrap()
+                        .rows
+                        .into_iter()
+                        .map(|r| r[0].as_str().unwrap().to_string())
+                        .collect();
+                    assert_eq!(rem, vec!["s_new"]);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                {
+                    let dir = test_temp_dir("pre_upg_attrs_str_clear_clock");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        vec![("note", JsonValue::String(long_note.clone()))],
+                        vec![],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 975, || {
+                        let _lvl = ApplyLevelScope::enter(1);
+                        db.query("ALTER TABLE spans CLEAR COLUMN attrs_string")
+                            .unwrap();
+                    });
+                    assert_eq!(
+                        db.spans_clear_modes().unwrap().get("attrs_string"),
+                        Some(&crate::engine::SpansClearMode::Level1Timestamp)
+                    );
+                    let l3_del = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        976,
+                        || {
+                            let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                            run_del(&db, is_alter, "attrs_string['note'] IS NULL")
+                        },
+                    );
+                    assert_eq!(
+                        l3_del, 0,
+                        "level-1 clock clear must keep second check at level 3 (flushed={flushed}, alter={is_alter})"
+                    );
+                    assert_eq!(span_count(&db), 1);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+
+                // 5. `attrs_string['k'] = 'x'` with `k` sent in `attributes` removes 1 (both when
+                //    `k` is absent from `attrs_string` and when `attrs_string` holds a different
+                //    value for `k`, because the second copy only fills keys `attributes` lacks).
+                for attrs_str_entries in [
+                    vec![("note", JsonValue::String(long_note.clone()))],
+                    vec![
+                        ("note", JsonValue::String(long_note.clone())),
+                        ("k", JsonValue::String("other".to_string())),
+                    ],
+                ] {
+                    let dir = test_temp_dir("pre_upg_attrs_str_k_in_attrs");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                        .unwrap();
+                    let s1 = make_pre_upgrade_span(
+                        "s1",
+                        1_700_000_001_000_000_000,
+                        attrs_str_entries,
+                        vec![("k", JsonValue::String("x".to_string()))],
+                    );
+                    db.ingest_span(s1).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+                    assert_eq!(
+                        run_del(&db, is_alter, "attrs_string['k'] = 'x'"),
+                        1,
+                        "attrs_string['k'] = 'x' with k in attributes must remove 1 (flushed={flushed}, alter={is_alter})"
+                    );
+                    assert_eq!(span_count(&db), 0);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        // 6. Renamed column (`attr_key == "attrs_string"` after `RENAME COLUMN`), String-typed
+        //    `attrs_string` column, combined `#448` metadata OR check, and isolated scalar
+        //    subquery error handling in the second check.
+        {
+            let dir = test_temp_dir("pre_upg_attrs_str_rename");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            let s1 = make_pre_upgrade_span(
+                "s1",
+                1_700_000_001_000_000_000,
+                vec![("note", JsonValue::String(long_note.clone()))],
+                vec![],
+            );
+            db.ingest_span(s1).unwrap();
+            db.query("ALTER TABLE spans RENAME COLUMN attrs_string TO legacy_attrs")
+                .unwrap();
+            assert_eq!(run_del(&db, false, "attrs_string['note'] IS NULL"), 0);
+            assert_eq!(run_del(&db, false, "attrs_string.note IS NULL"), 0);
+            assert_eq!(span_count(&db), 1);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            let dir = test_temp_dir("pre_upg_attrs_str_string_col");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string String")
+                .unwrap();
+            let mut s1 = make_test_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "s1",
+                SpanKind::Llm,
+                1_700_000_001_000_000_000,
+                1_700_000_001_000_001_000,
+            );
+            s1.attributes.insert(
+                "attrs_string".to_string(),
+                JsonValue::String(format!(r#"{{"note":"{long_note}"}}"#)),
+            );
+            db.ingest_span(s1).unwrap();
+            db.flush().unwrap();
+            assert_eq!(run_del(&db, false, "attrs_string['note'] IS NULL"), 0);
+            assert_eq!(span_count(&db), 1);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            // Combined #448 metadata copy + Step 4 attrs_string second check:
+            // s1 has metadata.region='eu' (in attributes) and long note (only in attrs_string);
+            // s2 has neither -> OR must keep s1 and delete only s2.
+            let dir = test_temp_dir("pre_upg_attrs_str_with_meta");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            let s1 = make_pre_upgrade_span(
+                "s1",
+                1_700_000_001_000_000_000,
+                vec![("note", JsonValue::String(long_note.clone()))],
+                vec![("region", JsonValue::String("eu".to_string()))],
+            );
+            let s2 = make_pre_upgrade_span("s2", 1_700_000_002_000_000_000, vec![], vec![]);
+            db.ingest_spans(vec![s1, s2]).unwrap();
+            db.flush().unwrap();
+            assert_eq!(
+                run_del(
+                    &db,
+                    false,
+                    "metadata.region IS NULL OR attrs_string['note'] IS NULL"
+                ),
+                1
+            );
+            let rem: Vec<String> = db
+                .query("SELECT name FROM spans")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(rem, vec!["s1"]);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        {
+            // Fresh error slots & #448 error rule in second check: two-row scalar subquery
+            // triggered only on the augmented copy keeps s1 without leaking an error to s2.
+            for s1_first in [true, false] {
+                let dir = test_temp_dir("pre_upg_attrs_str_subq_err");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                    .unwrap();
+                db.query("CREATE TABLE two_row_t (v String) ENGINE = MergeTree ORDER BY v")
+                    .unwrap();
+                db.query("INSERT INTO two_row_t (v) VALUES ('a'), ('b')")
+                    .unwrap();
+                let s1 = make_pre_upgrade_span(
+                    "s1",
+                    1_700_000_001_000_000_000,
+                    vec![("note", JsonValue::String(long_note.clone()))],
+                    vec![],
+                );
+                let s2 = make_pre_upgrade_span("s2", 1_700_000_002_000_000_000, vec![], vec![]);
+                let spans = if s1_first { vec![s1, s2] } else { vec![s2, s1] };
+                db.ingest_spans(spans).unwrap();
+                assert_eq!(
+                    run_del(
+                        &db,
+                        false,
+                        "attrs_string['note'] IS NULL OR name = (SELECT v FROM two_row_t)"
+                    ),
+                    1,
+                    "scalar subquery error in second check must keep s1 and delete s2 (s1_first={s1_first})"
+                );
+                let rem: Vec<String> = db
+                    .query("SELECT name FROM spans")
+                    .unwrap()
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(rem, vec!["s1"]);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        // 7. `prepare_span_delete` flag activation boundaries: requires `!legacy`, added
+        //    `attrs_string` column (by name or `attr_key`), and a `WHERE` reading `attributes`
+        //    or `attrs_string`; clears when `where_clause` is `None`.
+        {
+            let parse_where = |where_sql: &str| -> Expr {
+                let stmt = crate::query::parser::parse_query(&format!(
+                    "DELETE FROM spans WHERE {where_sql}"
+                ))
+                .unwrap();
+                match stmt {
+                    Statement::DeleteFrom {
+                        where_clause: Some(e),
+                        ..
+                    } => e,
+                    other => panic!("unexpected stmt: {other:?}"),
+                }
+            };
+            let dir = test_temp_dir("pre_upg_attrs_str_flag");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let base_ctx = EvalContext::default();
+            let w_sub = parse_where("attrs_string['note'] IS NULL");
+            assert!(
+                !prepare_span_delete(&db, Some(&w_sub), &base_ctx)
+                    .unwrap()
+                    .has_span_delete_attrs_string_fallback(),
+                "flag must stay false without an added attrs_string column"
+            );
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            for pos in [
+                "attrs_string['note'] IS NULL",
+                "attributes->'note' IS NULL",
+                "spans.attributes.note IS NULL",
+                "NOT mapContains(attrs_string, 'note')",
+                "JSONExtractString(attributes, 'note') IS NULL",
+            ] {
+                let w = parse_where(pos);
+                let p = prepare_span_delete(&db, Some(&w), &base_ctx).unwrap();
+                assert!(
+                    p.has_span_delete_attrs_string_fallback(),
+                    "expected flag true for {pos}"
+                );
+                assert!(
+                    !prepare_span_delete(&db, None, p.as_ref())
+                        .unwrap()
+                        .has_span_delete_attrs_string_fallback(),
+                    "expected flag cleared when where_clause is None"
+                );
+            }
+            for neg in [
+                "name = 's1'",
+                "metadata.region IS NULL",
+                "tool_args.attrs_string['note'] IS NULL",
+                "arrayExists(attrs_string -> attrs_string['note'] IS NULL, tags)",
+            ] {
+                let w = parse_where(neg);
+                assert!(
+                    !prepare_span_delete(&db, Some(&w), &base_ctx)
+                        .unwrap()
+                        .has_span_delete_attrs_string_fallback(),
+                    "expected flag false for {neg}"
+                );
+            }
+            let l2_flag = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 977, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                prepare_span_delete(&db, Some(&w_sub), &base_ctx)
+                    .unwrap()
+                    .has_span_delete_attrs_string_fallback()
+            });
+            assert!(!l2_flag, "flag must stay false at level 2");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 8. Combined #457 + #448 + Step 4: `metadata.region IS NULL AND attrs_string.k = 'x'`
+        //    deletes the matching span with `k = 'x'` and missing `region` while keeping the span
+        //    with `metadata.region = 'eu'`.
+        {
+            let dir = test_temp_dir("pre_upg_attrs_str_meta_attr_map");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                .unwrap();
+            let s_keep = make_pre_upgrade_span(
+                "s_keep",
+                1_700_000_001_000_000_000,
+                vec![("note", JsonValue::String(long_note.clone()))],
+                vec![
+                    ("k", JsonValue::String("x".to_string())),
+                    ("region", JsonValue::String("eu".to_string())),
+                ],
+            );
+            let s_del = make_pre_upgrade_span(
+                "s_del",
+                1_700_000_002_000_000_000,
+                vec![("note", JsonValue::String(long_note.clone()))],
+                vec![("k", JsonValue::String("x".to_string()))],
+            );
+            db.ingest_spans(vec![s_keep, s_del]).unwrap();
+            assert_eq!(
+                run_del(&db, false, "metadata.region IS NULL AND attrs_string.k = 'x'"),
+                1
+            );
+            let rem: Vec<String> = db
+                .query("SELECT name FROM spans")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(rem, vec!["s_keep"]);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
