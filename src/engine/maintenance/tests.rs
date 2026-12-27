@@ -9486,37 +9486,13 @@ fn lww_tombstone_lookup_failure_during_merge_keeps_rows_and_unreconciled_flag() 
     release.send(()).unwrap();
     worker.join().unwrap().unwrap();
 
-    assert_eq!(
-        count(&db),
-        1,
-        "visible count must stay 1 when mark lookup fails during merge"
-    );
-    assert_eq!(
-        stored_segment_rows(&db),
-        2,
-        "late row must be retained on disk when mark lookup fails"
-    );
-    assert!(
-        dir.join("lww_unreconciled").exists(),
-        "lww_unreconciled marker must remain on disk when mark lookup fails"
-    );
-    assert!(
-        !dir.join("lww_reconciled").exists(),
-        "lww_reconciled marker must not be written when mark lookup fails"
-    );
-    assert!(
-        db.inner
-            .read()
-            .unwrap()
-            .lww_read_dedup_needed
-            .load(Ordering::Acquire),
-        "lww_read_dedup_needed must stay true when mark lookup fails"
-    );
+    // A stale tombstone snapshot retries with a fresh snapshot without clearing `allow_reconcile`,
+    // so the second attempt reconciles cleanly to a single stored row and turns dedup off.
+    assert_fully_reconciled_single_survivor(&dir, &db, "retry after stale mark snapshot");
     drop(db);
 
     let reopened = TrajectDb::open(cfg).unwrap();
-    assert_eq!(count(&reopened), 1);
-    assert!(dir.join("lww_unreconciled").exists());
+    assert_fully_reconciled_single_survivor(&dir, &reopened, "retry after reopen");
     drop(reopened);
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -18292,4 +18268,619 @@ fn bucket_index_vacuum_missing_synth_stamp_detached_cold_keeps_k_without_stampin
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&store_dir);
+}
+
+fn corrupt_lww_tombstone_run_files(dir: &Path) {
+    let tomb_dir = dir.join("lww_tombstones");
+    let mut corrupted = 0usize;
+    for entry in fs::read_dir(&tomb_dir).expect("lww_tombstones dir must exist") {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("rrun") {
+            fs::write(&p, b"corrupt-lww-mark-file").unwrap();
+            corrupted += 1;
+        }
+    }
+    assert!(
+        corrupted >= 1,
+        "expected at least one .rrun file under {}",
+        tomb_dir.display()
+    );
+}
+
+fn seed_delete_mark_under_newer_part_partial_layout(
+    db: &TrajectDb,
+    tid_hex: &str,
+    sid_hex: &str,
+    add_mixed_tenants: bool,
+) {
+    let other = Span::from_json(
+        &crate::codec::json::parse(
+            r#"{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1","span_id":"aaaaaaaaaaaaaaa1","name":"pin_anchor","status":"OK","start_ns":1700000100000000000,"end_ns":1700000100100000000}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let v1 = Span::from_json(
+        &crate::codec::json::parse(&format!(
+            r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","output_text":"old","status":"OK","start_ns":1700000101000000000,"end_ns":1700000101100000000,"_version":1}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let del_v2 = Span::from_json(
+        &crate::codec::json::parse(&format!(
+            r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","is_deleted":true,"_version":2}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let v3_part = Span::from_json(
+        &crate::codec::json::parse(&format!(
+            r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","status":"OK","_version":3}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(v3_part.has_incomplete_partial_mask());
+
+    db.ingest_spans(vec![other]).unwrap();
+    db.flush().unwrap();
+    db.query("CREATE BRANCH b").unwrap();
+
+    db.ingest_spans(vec![v1.clone()]).unwrap();
+    db.ingest_spans_lww(vec![del_v2]).unwrap();
+    db.ingest_spans(vec![v1]).unwrap();
+    if add_mixed_tenants {
+        let p_a = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2","span_id":"aaaaaaaaaaaaaaa2","name":"mix_a1","status":"OK","attributes":{"project_id":"proj_alpha"},"start_ns":1700000102000000000,"end_ns":1700000102100000000}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let p_b = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3","span_id":"aaaaaaaaaaaaaaa3","name":"mix_b1","status":"OK","attributes":{"project_id":"proj_beta"},"start_ns":1700000103000000000,"end_ns":1700000103100000000}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        db.ingest_spans(vec![p_a, p_b]).unwrap();
+    }
+    db.flush().unwrap();
+
+    db.ingest_spans(vec![v3_part]).unwrap();
+    if add_mixed_tenants {
+        let p_a2 = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4","span_id":"aaaaaaaaaaaaaaa4","name":"mix_a2","status":"OK","attributes":{"project_id":"proj_alpha"},"start_ns":1700000104000000000,"end_ns":1700000104100000000}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let p_b2 = Span::from_json(
+            &crate::codec::json::parse(
+                r#"{"trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5","span_id":"aaaaaaaaaaaaaaa5","name":"mix_b2","status":"OK","attributes":{"project_id":"proj_beta"},"start_ns":1700000105000000000,"end_ns":1700000105100000000}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        db.ingest_spans(vec![p_a2, p_b2]).unwrap();
+    }
+    db.flush().unwrap();
+}
+
+#[test]
+fn lww_delete_mark_under_newer_part_partial_merges_single_server() {
+    let tid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1";
+    let sid = "bbbbbbbbbbbbbbb1";
+    let query_fields = |db: &TrajectDb| -> Vec<(String, String, String)> {
+        db.query(&format!(
+            "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        ))
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| {
+            (
+                r[0].as_str().unwrap_or("").to_string(),
+                r[1].as_str().unwrap_or("").to_string(),
+                r[2].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+    };
+
+    for mode in ["vacuum", "compact_tenant_partitioned", "auto_compactor"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-del-mark-part-single-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mut cfg = lww_tombstone_test_cfg(&dir);
+        if mode == "auto_compactor" {
+            cfg = cfg.with_auto_tenant_compaction(
+                crate::storage::compactor::AutoTenantCompactorConfig::default()
+                    .with_enabled(true)
+                    .with_check_interval(Duration::from_secs(3600))
+                    .with_min_mixed_segments(2),
+            );
+        }
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        seed_delete_mark_under_newer_part_partial_layout(&db, tid, sid, mode == "auto_compactor");
+        assert_eq!(
+            db.inner.read().unwrap().columnar.segments.len(),
+            3,
+            "{mode}: expected 3 segments (1 pinned + 2 unpinned)"
+        );
+        assert_eq!(
+            query_fields(&db),
+            vec![(String::new(), String::new(), "OK".to_string())],
+            "{mode}: pre-merge fields must be empty name/output and OK status"
+        );
+        let seg_ids_before: Vec<u64> = db
+            .inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+
+        match mode {
+            "vacuum" => {
+                db.query("VACUUM").unwrap();
+                let segs_after = db.inner.read().unwrap().columnar.segments.len();
+                assert_eq!(
+                    segs_after, 2,
+                    "vacuum: expected unpinned pair to merge into 1 segment next to pinned file"
+                );
+            }
+            "compact_tenant_partitioned" => {
+                let (compacted, _) = db.compact_tenant_partitioned(16_384).unwrap();
+                assert!(
+                    compacted >= 2,
+                    "compact_tenant_partitioned: expected >= 2 unpinned segments merged, got {compacted}"
+                );
+            }
+            "auto_compactor" => {
+                assert!(
+                    db.trigger_auto_tenant_compaction_and_wait(Duration::from_secs(15)),
+                    "auto_compactor: background compaction pass must complete"
+                );
+                let stats = db.auto_tenant_compactor_stats().unwrap();
+                assert!(
+                    stats.segments_repacked >= 2,
+                    "auto_compactor: expected >= 2 segments repacked, got {}",
+                    stats.segments_repacked
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let seg_ids_after: Vec<u64> = db
+            .inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        assert_ne!(
+            seg_ids_before, seg_ids_after,
+            "{mode}: partial merge must rewrite unpinned segments"
+        );
+        assert_eq!(
+            query_fields(&db),
+            vec![(String::new(), String::new(), "OK".to_string())],
+            "{mode}: deleted fields must stay empty after partial merge"
+        );
+        assert!(
+            dir.join("lww_unreconciled").exists(),
+            "{mode}: partial merge must leave lww_unreconciled on disk"
+        );
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire),
+            "{mode}: partial merge must keep read-time dedup enabled"
+        );
+        drop(db);
+
+        let reopened = TrajectDb::open(cfg).unwrap();
+        assert_eq!(
+            query_fields(&reopened),
+            vec![(String::new(), String::new(), "OK".to_string())],
+            "{mode}: deleted fields must stay empty after reopen"
+        );
+        drop(reopened);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn lww_tombstone_unreadable_mark_file_publishes_nothing() {
+    for mode in ["compact", "compact_tenant_partitioned", "final"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-unreadable-full-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let cfg = lww_tombstone_test_cfg(&dir);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        seed_late_copy_after_lww_delete(&db, true, false);
+        let seg_ids_before: Vec<u64> = db
+            .inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        let rows_before = stored_segment_rows(&db);
+        assert_eq!(rows_before, 2);
+
+        corrupt_lww_tombstone_run_files(&dir);
+
+        match mode {
+            "compact" => {
+                let (segs, _) = db.compact().unwrap();
+                assert_eq!(segs, 0);
+            }
+            "compact_tenant_partitioned" => {
+                let (segs, _) = db.compact_tenant_partitioned(16_384).unwrap();
+                assert_eq!(segs, 0);
+            }
+            "final" => {
+                db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let seg_ids_after: Vec<u64> = db
+            .inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        assert_eq!(seg_ids_before, seg_ids_after);
+        assert_eq!(stored_segment_rows(&db), rows_before);
+        assert!(dir.join("lww_unreconciled").exists());
+        assert!(!dir.join("lww_reconciled").exists());
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire)
+        );
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    let tid = "ccccccccccccccccccccccccccccccc1";
+    let sid = "ccccccccccccccc1";
+    for mode in ["compact", "compact_tenant_partitioned", "auto_compactor"] {
+        let dir = std::env::temp_dir().join(format!(
+            "lww-tomb-unreadable-part-{mode}-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let mut cfg = lww_tombstone_test_cfg(&dir);
+        if mode == "auto_compactor" {
+            cfg = cfg.with_auto_tenant_compaction(
+                crate::storage::compactor::AutoTenantCompactorConfig::default()
+                    .with_enabled(true)
+                    .with_check_interval(Duration::from_secs(3600))
+                    .with_min_mixed_segments(2),
+            );
+        }
+        let db = TrajectDb::open(cfg).unwrap();
+        seed_delete_mark_under_newer_part_partial_layout(&db, tid, sid, mode == "auto_compactor");
+        let seg_ids_before: Vec<u64> = db
+            .inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        let rows_before = stored_segment_rows(&db);
+
+        corrupt_lww_tombstone_run_files(&dir);
+
+        match mode {
+            "compact" => {
+                let (segs, _) = db.compact().unwrap();
+                assert_eq!(segs, 0);
+            }
+            "compact_tenant_partitioned" => {
+                let (segs, _) = db.compact_tenant_partitioned(16_384).unwrap();
+                assert_eq!(segs, 0);
+            }
+            "auto_compactor" => {
+                assert!(db.trigger_auto_tenant_compaction_and_wait(Duration::from_secs(15)));
+                assert_eq!(db.auto_tenant_compactor_stats().unwrap().segments_repacked, 0);
+            }
+            _ => unreachable!(),
+        }
+
+        let seg_ids_after: Vec<u64> = db
+            .inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        assert_eq!(seg_ids_before, seg_ids_after);
+        assert_eq!(stored_segment_rows(&db), rows_before);
+        assert!(dir.join("lww_unreconciled").exists());
+        assert!(
+            db.inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire)
+        );
+        drop(db);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn ivf_delta_restore_overflow_falls_back_to_hnsw_on_reopen_and_vacuum() {
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ivf-delta-restore-overflow-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.vector_dim = 4;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.enable_query_cache = false;
+
+    let targets: [(TraceId, SpanId, [f32; 4]); 3] = [
+        (TraceId::new_random(), SpanId::new_random(), [1.0, 0.0, 0.0, 0.0]),
+        (TraceId::new_random(), SpanId::new_random(), [0.0, 1.0, 0.0, 0.0]),
+        (TraceId::new_random(), SpanId::new_random(), [0.0, 0.0, 1.0, 0.0]),
+    ];
+    let anchor: (TraceId, SpanId, [f32; 4]) = (
+        TraceId::new_random(),
+        SpanId::new_random(),
+        [0.6, 0.0, 0.8, 0.0],
+    );
+    let fillers: [(TraceId, SpanId, [f32; 4], [f32; 4]); 2] = [
+        (
+            TraceId::new_random(),
+            SpanId::new_random(),
+            [0.0, 0.0, 0.0, 1.0],
+            [0.2, 0.2, 0.0, 0.95],
+        ),
+        (
+            TraceId::new_random(),
+            SpanId::new_random(),
+            [0.5, 0.5, 0.5, 0.5],
+            [0.0, 0.2, 0.2, 0.95],
+        ),
+    ];
+
+    let make_ivf_items = || -> Vec<IvfVectorItem> {
+        let mut items = Vec::with_capacity(6);
+        items.push(IvfVectorItem {
+            trace_id: anchor.0,
+            span_id: anchor.1,
+            tenant_id: String::new(),
+            vector: anchor.2.to_vec(),
+        });
+        for &(tid, sid, emb) in &targets {
+            items.push(IvfVectorItem {
+                trace_id: tid,
+                span_id: sid,
+                tenant_id: String::new(),
+                vector: emb.to_vec(),
+            });
+        }
+        for &(tid, sid, emb, _) in &fillers {
+            items.push(IvfVectorItem {
+                trace_id: tid,
+                span_id: sid,
+                tenant_id: String::new(),
+                vector: emb.to_vec(),
+            });
+        }
+        items
+    };
+    let ivf_cfg = IvfBuildConfig {
+        dim: 4,
+        nlist: 1,
+        metric: crate::storage::vector::DistanceMetric::Cosine,
+        kmeans_iters: 2,
+        seed: 7,
+        ..IvfBuildConfig::default()
+    };
+
+    let assert_all_three_found = |db: &TrajectDb, stage: &str| {
+        assert!(
+            db.is_ivf_delta_overflowed().unwrap(),
+            "{stage}: ivf_delta_overflowed must be true after restore cap exceeded"
+        );
+        for (i, &(tid, sid, emb)) in targets.iter().enumerate() {
+            let (hits, _, idx_name) = db
+                .search_vector_ivf_reporting_index(&emb, 5, 1, None)
+                .unwrap();
+            assert_eq!(
+                idx_name, "hnsw",
+                "{stage}/span_{i}: overflowed IVF search must fall back to HNSW"
+            );
+            assert!(
+                hits.iter().any(|h| h.trace_id == tid && h.span_id == sid),
+                "{stage}/span_{i}: search_vector_ivf must find deleted-then-partial span: {hits:?}"
+            );
+        }
+    };
+
+    // Seed 3 spans: V1, delete v2, partial V3 with embedding (keeps active delete mark v2),
+    // plus 2 filler spans, flush, and build a fresh IVF index (empty delta, overflowed = false).
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        for &(tid, sid, emb) in &targets {
+            let tid_hex = tid.to_hex();
+            let sid_hex = sid.to_hex();
+            let v1 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"old","_version":1,"embedding":[0.25,0.25,0.25,0.25]}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let del_v2 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","is_deleted":true,"_version":2}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let v3_part = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","status":"OK","_version":3,"embedding":[{},{},{},{}]}}"#,
+                    emb[0], emb[1], emb[2], emb[3]
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(v3_part.has_incomplete_partial_mask());
+            db.ingest_spans(vec![v1]).unwrap();
+            db.ingest_spans(vec![del_v2]).unwrap();
+            db.ingest_spans(vec![v3_part]).unwrap();
+        }
+        let anchor_sp = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"anchor","status":"OK","_version":1,"embedding":[{},{},{},{}]}}"#,
+                anchor.0.to_hex(),
+                anchor.1.to_hex(),
+                anchor.2[0],
+                anchor.2[1],
+                anchor.2[2],
+                anchor.2[3]
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        db.ingest_spans(vec![anchor_sp]).unwrap();
+        for &(tid, sid, emb, _) in &fillers {
+            let fsp = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"filler","status":"OK","_version":1,"embedding":[{},{},{},{}]}}"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    emb[0],
+                    emb[1],
+                    emb[2],
+                    emb[3]
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            db.ingest_spans(vec![fsp]).unwrap();
+        }
+        db.flush().unwrap();
+        db.build_ivf_vector_index(&make_ivf_items(), &ivf_cfg)
+            .unwrap();
+        assert!(!db.is_ivf_delta_overflowed().unwrap());
+    }
+
+    // Case 1: Empty delta at start, cap = 2, 3 marked partial spans -> reopen & VACUUM both set
+    // `ivf_delta_overflowed` and `search_vector_ivf` finds all 3 spans.
+    {
+        let _cap = crate::engine::ivf_delta::IvfDeltaCapTestGuard::set(2);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        assert_all_three_found(&db, "reopen_from_empty_delta");
+
+        // Fresh IVF build clears overflowed, then VACUUM hits the cap via `restore_marked_ivf_delta`.
+        db.build_ivf_vector_index(&make_ivf_items(), &ivf_cfg)
+            .unwrap();
+        assert!(!db.is_ivf_delta_overflowed().unwrap());
+        db.vacuum().unwrap();
+        assert_all_three_found(&db, "vacuum_from_empty_delta");
+
+        // Fresh IVF build clears overflowed, then secondary index rebuild hits the cap too.
+        db.build_ivf_vector_index(&make_ivf_items(), &ivf_cfg)
+            .unwrap();
+        assert!(!db.is_ivf_delta_overflowed().unwrap());
+        db.rebuild_secondary_indexes().unwrap();
+        assert_all_three_found(&db, "rebuild_secondary_from_empty_delta");
+    }
+
+    // Case 2: Zero remaining room at start (`existing_delta.len() == 2 == cap`, `overflowed == false`):
+    // update the 2 filler spans under the normal cap so `ivf_delta` holds 2 entries with
+    // `overflowed == false`, then lower cap to 2 and verify reopen AND VACUUM both report overflow.
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.build_ivf_vector_index(&make_ivf_items(), &ivf_cfg)
+            .unwrap();
+        for &(tid, sid, _, emb2) in &fillers {
+            let upd = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"filler_v2","status":"OK","_version":2,"embedding":[{},{},{},{}]}}"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    emb2[0],
+                    emb2[1],
+                    emb2[2],
+                    emb2[3]
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            db.ingest_spans(vec![upd]).unwrap();
+        }
+        db.flush().unwrap();
+        assert_eq!(db.inner.read().unwrap().indexes.read().unwrap().ivf_delta.len(), 2);
+        assert!(!db.is_ivf_delta_overflowed().unwrap());
+    }
+    {
+        let _cap = crate::engine::ivf_delta::IvfDeltaCapTestGuard::set(2);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        assert_all_three_found(&db, "reopen_with_zero_remaining_room");
+    }
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.build_ivf_vector_index(&make_ivf_items(), &ivf_cfg)
+            .unwrap();
+        for &(tid, sid, _, emb2) in &fillers {
+            let upd = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"filler_v3","status":"OK","_version":3,"embedding":[{},{},{},{}]}}"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    emb2[0],
+                    emb2[1],
+                    emb2[2],
+                    emb2[3]
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            db.ingest_spans(vec![upd]).unwrap();
+        }
+        db.flush().unwrap();
+        assert_eq!(db.inner.read().unwrap().indexes.read().unwrap().ivf_delta.len(), 2);
+        assert!(!db.is_ivf_delta_overflowed().unwrap());
+
+        let _cap = crate::engine::ivf_delta::IvfDeltaCapTestGuard::set(2);
+        db.vacuum().unwrap();
+        assert_all_three_found(&db, "vacuum_with_zero_remaining_room");
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
 }

@@ -10403,7 +10403,6 @@ impl TrajectDb {
             if let Some(ref ivf) = ivf_vector
                 && !restore_delta_candidates.is_empty()
                 && !ivf_delta_overflowed
-                && ivf_delta_set.len() < ivf_delta::MAX_IVF_DELTA_IDS
             {
                 let tomb_snap = if use_durable_lww_at_open {
                     lww_tombstones.snapshot()
@@ -10428,6 +10427,16 @@ impl TrajectDb {
                 if !restored.delta.is_empty() {
                     ivf_delta_set.extend(restored.delta);
                     ivf_delta_tenants.extend(restored.tenants);
+                    ivf_delta_dirty = true;
+                }
+                if restored.overflowed {
+                    if !ivf_delta_overflowed {
+                        eprintln!(
+                            "[trajectdb] warning: IVF delta exceeded {} live updates while restoring storage vectors on open; falling back to HNSW until the IVF index is rebuilt",
+                            ivf_delta::max_ivf_delta_ids()
+                        );
+                    }
+                    ivf_delta_overflowed = true;
                     ivf_delta_dirty = true;
                 }
             }
@@ -10720,6 +10729,7 @@ impl TrajectDb {
             last_replicated_user_delta_lsn,
         }));
         let s3_publish_lock = Arc::new(Mutex::new(()));
+        let multi_raft_active_apply_level = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let auto_tenant_compactor = if auto_comp_cfg.enabled && !is_stateless && !read_only {
             let weak_inner = Arc::downgrade(&inner_arc);
             let weak_paused = Arc::downgrade(&merges_paused);
@@ -10727,6 +10737,9 @@ impl TrajectDb {
             let weak_publish = Arc::downgrade(&s3_publish_lock);
             let weak_tde = Arc::downgrade(&tde_transition_lock);
             let weak_iceberg = Arc::downgrade(&iceberg_scheduler);
+            let weak_raft_apply_level = Arc::downgrade(&raft_apply_level);
+            let weak_multi_raft_active_apply_level =
+                Arc::downgrade(&multi_raft_active_apply_level);
             let pass_cfg = auto_comp_cfg.clone();
             let handle =
                 AutoTenantCompactorHandle::spawn_with_callback(auto_comp_cfg, move || {
@@ -10737,12 +10750,16 @@ impl TrajectDb {
                         Some(branches_strong),
                         Some(publish_lock),
                         Some(tde_lock),
+                        Some(raft_apply_level_strong),
+                        Some(multi_raft_active_apply_level_strong),
                     ) = (
                         weak_inner.upgrade(),
                         weak_paused.upgrade(),
                         weak_branches.upgrade(),
                         weak_publish.upgrade(),
                         weak_tde.upgrade(),
+                        weak_raft_apply_level.upgrade(),
+                        weak_multi_raft_active_apply_level.upgrade(),
                     ) else {
                         return Ok(AutoCompactionPassResult::default());
                     };
@@ -10759,20 +10776,29 @@ impl TrajectDb {
                         compression_profile,
                         write_order,
                         has_unfinished_deletes,
+                        lww_tombstones,
                     ) = {
                         let guard = inner_strong
                             .read()
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        let lww_dedup = guard.lww_read_dedup_needed.load(Ordering::Acquire);
+                        let lww_tombstones = TrajectDb::partial_merge_lww_tombstones_from_atomics(
+                            &guard,
+                            lww_dedup,
+                            &raft_apply_level_strong,
+                            &multi_raft_active_apply_level_strong,
+                        );
                         (
                             guard.columnar.snapshot_segments(),
                             guard.columnar.has_pending_cold(),
-                            guard.lww_read_dedup_needed.load(Ordering::Acquire),
+                            lww_dedup,
                             guard.columnar.dir().to_path_buf(),
                             guard.columnar.key_ring_clone(),
                             guard.merkle.read_handle(),
                             guard.columnar.compression_profile(),
                             guard.columnar.stores_in_write_order(),
                             guard.has_unfinished_span_deletes(),
+                            lww_tombstones,
                         )
                     };
                     // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
@@ -10814,6 +10840,10 @@ impl TrajectDb {
                             Some(&merkle_handle),
                             compression_profile,
                             write_order,
+                            lww_tombstones
+                                .as_ref()
+                                .map(|(snap, tomb_kr, policy)| (snap, tomb_kr.as_ref(), *policy)),
+                            None,
                             || {
                                 let mut guard = inner_strong
                                     .write()
@@ -11159,7 +11189,7 @@ impl TrajectDb {
             wal_sync_faulted: Arc::new(AtomicBool::new(false)),
             multi_raft_replica_guard: Arc::new(AtomicBool::new(false)),
             multi_raft_apply_halted: Arc::new(AtomicBool::new(false)),
-            multi_raft_active_apply_level: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            multi_raft_active_apply_level,
             raft_checkpoint: Arc::new(raft_checkpoint),
             reader_manifest_epoch,
             full_refresh_manifest_epoch,
@@ -15899,13 +15929,17 @@ impl TrajectDb {
         (persisted != u32::MAX && persisted < level) || (active > 0 && active < level)
     }
 
-    /// Effective Multi-Raft shard apply level when executing outside a stamped log entry:
-    /// takes the minimum of active (`multi_raft_active_apply_level > 0`) and persisted
-    /// (`raft_apply_level != u32::MAX`) shard levels, or [`APPLY_LEVEL_MAX`] if neither is set.
+    /// Effective Multi-Raft shard apply level from persisted (`raft_apply_level`) and active
+    /// (`multi_raft_active_apply_level`) atomics when executing outside a stamped log entry:
+    /// takes the minimum of active (`> 0`) and persisted (`!= u32::MAX`) shard levels, or
+    /// [`APPLY_LEVEL_MAX`] if neither is set.
     #[inline]
-    pub(crate) fn raft_shard_effective_apply_level(&self) -> u32 {
-        let persisted = self.raft_apply_level.load(Ordering::Acquire);
-        let active = self.multi_raft_active_apply_level.load(Ordering::Acquire);
+    pub(crate) fn raft_shard_effective_apply_level_from_atomics(
+        raft_apply_level: &std::sync::atomic::AtomicU32,
+        multi_raft_active_apply_level: &std::sync::atomic::AtomicU32,
+    ) -> u32 {
+        let persisted = raft_apply_level.load(Ordering::Acquire);
+        let active = multi_raft_active_apply_level.load(Ordering::Acquire);
         match (persisted != u32::MAX, active > 0) {
             (true, true) => persisted.min(active),
             (true, false) => persisted,
@@ -15914,13 +15948,53 @@ impl TrajectDb {
         }
     }
 
+    /// Effective Multi-Raft shard apply level when executing outside a stamped log entry:
+    /// takes the minimum of active (`multi_raft_active_apply_level > 0`) and persisted
+    /// (`raft_apply_level != u32::MAX`) shard levels, or [`APPLY_LEVEL_MAX`] if neither is set.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn raft_shard_effective_apply_level(&self) -> u32 {
+        Self::raft_shard_effective_apply_level_from_atomics(
+            &self.raft_apply_level,
+            &self.multi_raft_active_apply_level,
+        )
+    }
+
+    /// Whether a Multi-Raft shard (`!write_order`) checks active LWW delete marks during span
+    /// compaction: true starting at [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] (using the entry's
+    /// apply level inside a replicated entry, else the shard's active/persisted apply-level
+    /// atomics). Callable both from `TrajectDb` methods and from background compactor threads.
+    #[inline]
+    pub(crate) fn shard_compaction_uses_lww_tombstones(
+        raft_apply_level: &std::sync::atomic::AtomicU32,
+        multi_raft_active_apply_level: &std::sync::atomic::AtomicU32,
+    ) -> bool {
+        let level = crate::cluster::apply_level::forwarded_apply_level().unwrap_or_else(|| {
+            Self::raft_shard_effective_apply_level_from_atomics(
+                raft_apply_level,
+                multi_raft_active_apply_level,
+            )
+        });
+        level >= crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP
+    }
+
     /// Active LWW tombstone snapshot, key ring, and reconciliation mode for a full hot-segment
-    /// merge:
-    /// - Standalone stores (`db.columnar.write_order()`) drop live rows at or below their mark.
+    /// merge (when read-time LWW dedup is on and active delete marks exist):
+    /// - Standalone stores without a WAN region (`db.columnar.write_order()` and no attached WAN
+    ///   mesh or persisted `<data>/cluster/wan_outbound` / `wan_checkpoint.twnc` region state;
+    ///   see [`Self::lww_tombstone_merge_policy`]) use `DropMatched`, dropping live rows at or
+    ///   below their mark and applying marks below a higher live partial version as backfill
+    ///   barriers.
+    /// - Standalone stores belonging to a WAN-replicated region (mesh attached or WAN state on
+    ///   disk) use `KeepMatchedAndLeaveUnreconciled`, keeping matched live rows (`best_ver <=
+    ///   mark`) on disk, leaving read-time LWW dedup enabled, and applying marks below a higher
+    ///   live partial version as backfill barriers.
     /// - Multi-Raft shards (`!db.columnar.write_order()`) check active marks starting at
     ///   [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] (using the entry's apply level inside a
-    ///   replicated entry, else the shard's active/persisted apply level), keeping matched rows
-    ///   on disk while keeping read-time LWW dedup enabled and logging affected span IDs.
+    ///   replicated entry, else the shard's active/persisted apply level), using
+    ///   `KeepAndPreserveDedup` to keep matched rows on disk while leaving read-time LWW dedup
+    ///   enabled, logging affected trace and span IDs, and applying marks below a higher live
+    ///   partial version as backfill barriers.
     /// - Below that level (levels 1 and 2), Multi-Raft shards preserve `v1.13.2` compaction
     ///   behaviour and skip mark lookups during full merges.
     pub(crate) fn full_merge_lww_tombstones(
@@ -15938,9 +16012,10 @@ impl TrajectDb {
         let policy = if db.columnar.write_order() {
             self.lww_tombstone_merge_policy()
         } else {
-            let level = crate::cluster::apply_level::forwarded_apply_level()
-                .unwrap_or_else(|| self.raft_shard_effective_apply_level());
-            if level < crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP {
+            if !Self::shard_compaction_uses_lww_tombstones(
+                &self.raft_apply_level,
+                &self.multi_raft_active_apply_level,
+            ) {
                 return None;
             }
             crate::storage::columnar_seg::LwwTombstoneMergePolicy::KeepAndPreserveDedup
@@ -15952,6 +16027,62 @@ impl TrajectDb {
         ))
     }
 
+    /// Active LWW tombstone snapshot, key ring, and backfill-barrier policy for a partial span
+    /// merge (a merge that leaves files out) on a standalone single server
+    /// (`db.columnar.write_order()`) or a Multi-Raft shard at apply level
+    /// [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] or above, callable from foreground merges and the
+    /// background `AutoTenantCompactor`.
+    ///
+    /// Returns `None` when read-time LWW dedup is off, there are no active delete marks, or a
+    /// Multi-Raft shard is below level 3 (preserving `v1.13.2` partial-merge behaviour at levels
+    /// 1 and 2). Never drops rows: marks are only pushed as backfill barriers below an open
+    /// partial winner that has older rows below it.
+    pub(crate) fn partial_merge_lww_tombstones_from_atomics(
+        db: &DbInner,
+        lww_dedup: bool,
+        raft_apply_level: &std::sync::atomic::AtomicU32,
+        multi_raft_active_apply_level: &std::sync::atomic::AtomicU32,
+    ) -> Option<(
+        LwwTombstoneSnapshot,
+        Option<KeyRing>,
+        crate::storage::columnar_seg::LwwTombstoneMergePolicy,
+    )> {
+        if !lww_dedup || !db.has_active_lww_tombstones() {
+            return None;
+        }
+        if !db.columnar.write_order()
+            && !Self::shard_compaction_uses_lww_tombstones(
+                raft_apply_level,
+                multi_raft_active_apply_level,
+            )
+        {
+            return None;
+        }
+        Some((
+            db.active_lww_tombstone_snapshot(),
+            db.config.resolved_key_ring(),
+            crate::storage::columnar_seg::LwwTombstoneMergePolicy::PartialBackfillBarrierOnly,
+        ))
+    }
+
+    /// Partial-merge LWW tombstone snapshot for foreground merges that leave files out.
+    pub(crate) fn partial_merge_lww_tombstones(
+        &self,
+        db: &DbInner,
+        lww_dedup: bool,
+    ) -> Option<(
+        LwwTombstoneSnapshot,
+        Option<KeyRing>,
+        crate::storage::columnar_seg::LwwTombstoneMergePolicy,
+    )> {
+        Self::partial_merge_lww_tombstones_from_atomics(
+            db,
+            lww_dedup,
+            &self.raft_apply_level,
+            &self.multi_raft_active_apply_level,
+        )
+    }
+
     /// Whether a tenant-partitioned full merge on an empty store (no local or cold segments) may
     /// switch `lww_read_dedup_needed` off: allowed for standalone single servers and for
     /// Multi-Raft shards at apply level [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`] or above; leaves
@@ -15961,16 +16092,19 @@ impl TrajectDb {
         if db.columnar.write_order() {
             return true;
         }
-        let level = crate::cluster::apply_level::forwarded_apply_level()
-            .unwrap_or_else(|| self.raft_shard_effective_apply_level());
-        level >= crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP
+        Self::shard_compaction_uses_lww_tombstones(
+            &self.raft_apply_level,
+            &self.multi_raft_active_apply_level,
+        )
     }
 
-    /// When a Multi-Raft shard adopts [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`], durably re-enable
-    /// read-time LWW dedup if any active LWW delete marks exist and invalidate cached reads.
-    /// Callers invoke this before persisting level 3 (covering an intervening crash) and again
-    /// once the active apply level is 3 (covering any level-2 compaction that ran in between, and
-    /// bumping `data_generation` so an in-flight level-2 merge cannot clear dedup on commit).
+    /// When a Multi-Raft shard adopts or opens at [`LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP`],
+    /// durably re-enable read-time LWW dedup if any active LWW delete marks exist and invalidate
+    /// cached reads. Callers invoke this before persisting level 3 (covering an intervening
+    /// crash), again once the active apply level is 3 (covering any level-2 compaction that ran in
+    /// between, and bumping `data_generation` so an in-flight level-2 merge cannot clear dedup on
+    /// commit), and when opening a shard group already at level 3 (covering a crash between saving
+    /// `applied_index.state` and the post-install call).
     pub(crate) fn ensure_lww_dedup_enabled_if_active_tombstones(&self) -> Result<()> {
         let (_flush_write_guard, db) = self.lock_for_lww_clear_decision()?;
         if db.has_active_lww_tombstones() || !db.lww_tombstones.is_empty() {
@@ -38837,7 +38971,7 @@ impl TrajectDb {
             overflowed = false;
         }
         ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
-        if !masked_ids.is_empty() && !overflowed && kept_delta.len() < ivf_delta::MAX_IVF_DELTA_IDS {
+        if !masked_ids.is_empty() && !overflowed {
             let tomb_snap = db.active_lww_tombstone_snapshot();
             let profile = idx.compression_profile;
             let SecondaryIndexes {
@@ -38863,6 +38997,13 @@ impl TrajectDb {
             );
             kept_delta.extend(restored.delta);
             carried_tenants.extend(restored.tenants);
+            if restored.overflowed {
+                eprintln!(
+                    "[trajectdb] warning: IVF delta exceeded {} live updates while restoring storage vectors on remote IVF attach; falling back to HNSW until the IVF index is rebuilt",
+                    ivf_delta::max_ivf_delta_ids()
+                );
+                overflowed = true;
+            }
         }
         idx.ivf_delta = kept_delta;
         idx.ivf_delta_tenants = carried_tenants;
@@ -43443,6 +43584,7 @@ impl TrajectDb {
                 )
             } else {
                 let merkle_handle = db.merkle.read_handle();
+                let lww_tombstones = self.partial_merge_lww_tombstones(&db, lww_dedup);
                 let (compacted, superseded_refs) =
                     compact_local_tenant_partitioned_unpinned_with_reclaim_and_barriers(
                         &mut db.columnar,
@@ -43451,6 +43593,9 @@ impl TrajectDb {
                         |seg_id| self.branches.is_segment_pinned(seg_id),
                         &barriers,
                         lww_dedup,
+                        lww_tombstones
+                            .as_ref()
+                            .map(|(snap, kr, policy)| (snap, kr.as_ref(), *policy)),
                     )?;
                 (compacted, false, false, superseded_refs)
             };
@@ -55897,6 +56042,7 @@ fn replayed_lww_superseded_ids(
 struct RestoredIvfDelta {
     delta: HashSet<[u8; 24]>,
     tenants: HashMap<[u8; 24], ivf_delta::DeltaTenantHashes>,
+    overflowed: bool,
 }
 
 /// Reconstruct in-memory IVF delta entries for `candidate_ids` whose current live LWW winner in
@@ -56101,8 +56247,8 @@ fn restore_ivf_delta_from_storage(
     include_cold: bool,
 ) -> RestoredIvfDelta {
     let ivf_dim = ivf.dim();
-    let remaining_cap = ivf_delta::MAX_IVF_DELTA_IDS.saturating_sub(existing_delta.len());
-    if candidate_ids.is_empty() || ivf_dim == 0 || remaining_cap == 0 {
+    let remaining_cap = ivf_delta::max_ivf_delta_ids().saturating_sub(existing_delta.len());
+    if candidate_ids.is_empty() || ivf_dim == 0 {
         return RestoredIvfDelta::default();
     }
     let cand_pairs: HashSet<(TraceId, SpanId)> = candidate_ids
@@ -56147,12 +56293,15 @@ fn restore_ivf_delta_from_storage(
         .into_iter()
         .map(|(id, (rank, span))| LiveCandidate { id, rank, span })
         .collect();
+    let mut out = RestoredIvfDelta::default();
     if chosen.len() > remaining_cap {
+        out.overflowed = true;
+        if remaining_cap == 0 {
+            return out;
+        }
         chosen.sort_by(|a, b| b.rank.cmp(&a.rank).then_with(|| a.id.cmp(&b.id)));
         chosen.truncate(remaining_cap);
     }
-
-    let mut out = RestoredIvfDelta::default();
     let hnsw_dim = hnsw.dim();
     for LiveCandidate {
         id: packed,
@@ -56225,16 +56374,13 @@ fn restore_marked_ivf_delta(
     compression_profile: crate::codec::compress::CompressionProfile,
     ivf_delta: &mut HashSet<[u8; 24]>,
     ivf_delta_tenants: &mut HashMap<[u8; 24], ivf_delta::DeltaTenantHashes>,
-    ivf_delta_overflowed: bool,
+    ivf_delta_overflowed: &mut bool,
     include_cold: bool,
 ) {
     let Some(ivf) = ivf else {
         return;
     };
-    if marked_ids.is_empty()
-        || ivf_delta_overflowed
-        || ivf_delta.len() >= ivf_delta::MAX_IVF_DELTA_IDS
-    {
+    if marked_ids.is_empty() || *ivf_delta_overflowed {
         return;
     }
     let candidates: HashSet<[u8; 24]> = marked_ids
@@ -56268,11 +56414,19 @@ fn restore_marked_ivf_delta(
         ivf_delta,
         include_cold,
     );
-    if restored.delta.is_empty() {
-        return;
+    if !restored.delta.is_empty() {
+        ivf_delta.extend(restored.delta);
+        ivf_delta_tenants.extend(restored.tenants);
     }
-    ivf_delta.extend(restored.delta);
-    ivf_delta_tenants.extend(restored.tenants);
+    if restored.overflowed {
+        if !*ivf_delta_overflowed {
+            eprintln!(
+                "[trajectdb] warning: IVF delta exceeded {} live updates while restoring LWW-marked vectors; falling back to HNSW until the IVF index is rebuilt",
+                ivf_delta::max_ivf_delta_ids()
+            );
+        }
+        *ivf_delta_overflowed = true;
+    }
 }
 
 #[inline]
@@ -56429,7 +56583,7 @@ fn clean_indexes_after_expiry_split(
         if !marked_lww_ids.is_empty() {
             let ivf_ref = idx.ivf_vector.clone();
             let profile = idx.compression_profile;
-            let overflowed = idx.ivf_delta_overflowed;
+            let prev_overflowed = idx.ivf_delta_overflowed;
             let prev_delta_len = idx.ivf_delta.len();
             let SecondaryIndexes {
                 ref mut vector,
@@ -56437,6 +56591,7 @@ fn clean_indexes_after_expiry_split(
                 ref mut vector_partition_dims,
                 ref mut ivf_delta,
                 ref mut ivf_delta_tenants,
+                ref mut ivf_delta_overflowed,
                 ..
             } = *idx;
             restore_marked_ivf_delta(
@@ -56450,10 +56605,10 @@ fn clean_indexes_after_expiry_split(
                 profile,
                 ivf_delta,
                 ivf_delta_tenants,
-                overflowed,
+                ivf_delta_overflowed,
                 true,
             );
-            if idx.ivf_delta.len() != prev_delta_len {
+            if idx.ivf_delta.len() != prev_delta_len || idx.ivf_delta_overflowed != prev_overflowed {
                 idx.ivf_delta_dirty = true;
             }
         }
@@ -58283,13 +58438,13 @@ fn prune_secondary_indexes_for_erasure(
         idx.ivf_delta_overflowed &= idx.ivf_vector.is_some() || remote_dim.is_some();
         let ivf_ref = idx.ivf_vector.clone();
         let profile = idx.compression_profile;
-        let overflowed = idx.ivf_delta_overflowed;
         let SecondaryIndexes {
             ref mut vector,
             ref mut vector_partitions,
             ref mut vector_partition_dims,
             ref mut ivf_delta,
             ref mut ivf_delta_tenants,
+            ref mut ivf_delta_overflowed,
             ..
         } = *idx;
         restore_marked_ivf_delta(
@@ -58303,7 +58458,7 @@ fn prune_secondary_indexes_for_erasure(
             profile,
             ivf_delta,
             ivf_delta_tenants,
-            overflowed,
+            ivf_delta_overflowed,
             false,
         );
         idx.ivf_delta_dirty = true;
@@ -58640,13 +58795,13 @@ fn rebuild_secondary_indexes_inner_with_options(
             carried_overflowed && (idx.ivf_vector.is_some() || remote_dim.is_some());
         let ivf_ref = idx.ivf_vector.clone();
         let profile = idx.compression_profile;
-        let overflowed = idx.ivf_delta_overflowed;
         let SecondaryIndexes {
             ref mut vector,
             ref mut vector_partitions,
             ref mut vector_partition_dims,
             ref mut ivf_delta,
             ref mut ivf_delta_tenants,
+            ref mut ivf_delta_overflowed,
             ..
         } = *idx;
         restore_marked_ivf_delta(
@@ -58660,7 +58815,7 @@ fn rebuild_secondary_indexes_inner_with_options(
             profile,
             ivf_delta,
             ivf_delta_tenants,
-            overflowed,
+            ivf_delta_overflowed,
             false,
         );
         if !db.config.read_only {
