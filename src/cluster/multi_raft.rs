@@ -22169,6 +22169,11 @@ impl ShardRaftGroup {
                         &auth_req.body,
                         &verified,
                     )?;
+                    crate::server::routes::pre_check_shard_import_geo_residency(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    )?;
                 }
                 let kms_check_wrapped = !self.is_already_applied_migration_record(&auth_req)?;
                 if pre_check_http_write_kms_ddl(&auth_req, effective_level, kms_check_wrapped)? {

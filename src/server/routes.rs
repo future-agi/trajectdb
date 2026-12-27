@@ -5329,6 +5329,53 @@ pub(crate) fn pre_check_local_http_write_geo_residency(
     Ok(())
 }
 
+/// Leader pre-proposal geo-residency check for `POST /api/v1/internal/shard/import`.
+///
+/// Enforced at every apply level whenever geo-residency enforcement is active so shard imports
+/// carrying a disallowed span are refused before entering the Raft log instead of stopping
+/// followers at apply. Non-UTF-8, malformed, oversized, and empty bodies pass through so the
+/// route handler produces its normal response.
+pub(crate) fn pre_check_shard_import_geo_residency(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if req.method != "POST"
+        || req.path != "/api/v1/internal/shard/import"
+        || !db.geo_residency_enforcement_active()
+    {
+        return Ok(());
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return Ok(());
+    };
+    let Ok(mut val) = json::parse(body_str) else {
+        return Ok(());
+    };
+    // Matches `MAX_INGEST_BATCH_SPANS` in `handle_ingest_spans_impl`.
+    const MAX_SHARD_IMPORT_BATCH_SPANS: usize = 10_000;
+    let spans = match parse_http_ingest_spans_from_json(
+        db,
+        &mut val,
+        principal,
+        true,
+        MAX_SHARD_IMPORT_BATCH_SPANS,
+    ) {
+        Ok(s) => s,
+        Err((403, msg)) => return Err(crate::error::DbError::PermissionDenied(msg)),
+        Err(_) => return Ok(()),
+    };
+    if spans.is_empty() {
+        return Ok(());
+    }
+    db.enforce_geo_residency_for_spans(&spans).map_err(|e| match e {
+        crate::error::DbError::PermissionDenied(_) => {
+            crate::error::DbError::PermissionDenied(e.to_string())
+        }
+        other => other,
+    })
+}
+
 struct StoreMemoryErr {
     status: u16,
     msg: String,
