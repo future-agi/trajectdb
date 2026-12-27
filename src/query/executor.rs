@@ -22094,6 +22094,17 @@ struct EvalContextExtras {
     corr_in_tables: Vec<Arc<CorrInTable>>,
     /// Bounded per-query memoization cache for non-decorrelated correlated subquery fallbacks.
     corr_fallback_cache: Option<CorrFallbackCache>,
+    /// Computed `GROUP BY` keys (with their `GROUP BY` position) that reference a column sharing
+    /// an exact output name, paired with the grouping context so in-memory `eval_agg_expr`
+    /// resolves matching group keys from the group's input row before projected output aliases.
+    agg_group_key_lookup: Option<AggGroupKeyLookup>,
+}
+
+#[derive(Clone)]
+struct AggGroupKeyLookup {
+    keys: Arc<Vec<(usize, Expr)>>,
+    active_prefix_len: usize,
+    grouping_ctx: Arc<EvalContext>,
 }
 
 fn is_temporal_col_type(ty: &CustomColType) -> bool {
@@ -75775,6 +75786,25 @@ fn resolve_group_by_exprs(stmt: &SelectStmt) -> Vec<Expr> {
 
 type AggResult = (Vec<String>, Vec<(Vec<JsonValue>, RowMap, RowMap)>);
 
+fn with_agg_group_key_lookup<'a>(
+    base: &'a EvalContext,
+    lookup: Option<AggGroupKeyLookup>,
+) -> std::borrow::Cow<'a, EvalContext> {
+    let has_existing = base
+        .extras
+        .as_deref()
+        .is_some_and(|e| e.agg_group_key_lookup.is_some());
+    if lookup.is_none() && !has_existing {
+        return std::borrow::Cow::Borrowed(base);
+    }
+    let mut cloned = base.clone();
+    cloned
+        .extras
+        .get_or_insert_with(Default::default)
+        .agg_group_key_lookup = lookup;
+    std::borrow::Cow::Owned(cloned)
+}
+
 fn execute_aggregation(
     stmt: &SelectStmt,
     rows: &[RowMap],
@@ -76061,9 +76091,59 @@ fn execute_aggregation(
         is_rollup_key_in_range(expr, None, range)
     };
 
+    let legacy_ordinals =
+        crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
+    let colliding_group_keys: Option<Arc<Vec<(usize, Expr)>>> =
+        if legacy_ordinals || resolved_gb.is_empty() {
+            None
+        } else {
+            let output_names: HashSet<&str> = columns.iter().map(String::as_str).collect();
+            let mut keys = Vec::new();
+            let mut col_refs = Vec::new();
+            for (gi, ge) in resolved_gb.iter().enumerate() {
+                if matches!(ge, Expr::Column(_) | Expr::Literal(_)) || expr_contains_agg(ge) {
+                    continue;
+                }
+                col_refs.clear();
+                collect_col_refs_deep_expr(ge, &mut col_refs);
+                if col_refs.iter().any(|c| output_names.contains(c.as_str())) {
+                    keys.push((gi, ge.clone()));
+                }
+            }
+            if keys.is_empty() {
+                None
+            } else {
+                Some(Arc::new(keys))
+            }
+        };
+    let grouping_ctx_for_keys: Option<Arc<EvalContext>> = colliding_group_keys
+        .as_ref()
+        .map(|_| Arc::new(with_agg_group_key_lookup(ctx, None).into_owned()));
+    let make_group_key_lookup = |active_prefix_len: usize| -> Option<AggGroupKeyLookup> {
+        let keys = colliding_group_keys.as_ref()?;
+        let grouping_ctx = grouping_ctx_for_keys.as_ref()?;
+        if keys.iter().any(|(pos, _)| *pos < active_prefix_len) {
+            Some(AggGroupKeyLookup {
+                keys: Arc::clone(keys),
+                active_prefix_len,
+                grouping_ctx: Arc::clone(grouping_ctx),
+            })
+        } else {
+            None
+        }
+    };
+
+    let order_by_matches_group_key = |e: &Expr, ge: &Expr| -> bool {
+        match (e, ge) {
+            (Expr::Column(a), Expr::Column(b)) => a.eq_ignore_ascii_case(b),
+            _ => e == ge,
+        }
+    };
+
     let build_sort_env = |out: &RowMap,
                           group_rows: &[&RowMap],
-                          rollup_prefix_len: Option<usize>|
+                          rollup_prefix_len: Option<usize>,
+                          sort_eval_ctx: &EvalContext|
      -> Result<RowMap> {
         let mut sort_env = out.clone();
         let active_k = rollup_prefix_len.unwrap_or(resolved_gb.len());
@@ -76078,8 +76158,6 @@ fn execute_aggregation(
                 }
             }
         }
-        let legacy_ordinals =
-            crate::cluster::apply_level::legacy_sql_ordinal_and_alias_rules_active();
         for (ob_idx, ob) in stmt.order_by.iter().enumerate() {
             let skip_ord_or_lit = match ob.expr.as_ref() {
                 Some(Expr::Ordinal(_)) | Some(Expr::Literal(Literal::Int(_))) => true,
@@ -76104,11 +76182,14 @@ fn execute_aggregation(
             if is_internal_key || !sort_env.contains_key(&ob_key) {
                 let val = if let Some(ref oe) = ob.expr {
                     // Match the spilled aggregation path: check group keys (`resolved_gb`) FIRST
-                    // so ordering by a rewritten group-key expression reads the group's base-row
-                    // value (or NULL when ROLLUP removed that key) instead of an outer projection
-                    // alias with the same name as a base column.
+                    // with exact equality (case-insensitive for plain columns only) so ordering by
+                    // a computed group-key expression reads the group's base-row value (or NULL
+                    // when ROLLUP removed that key) instead of an outer projection alias with the
+                    // same name as a base column.
                     if !legacy_ordinals
-                        && let Some(gi) = resolved_gb.iter().position(|ge| rollup_expr_eq_ci(oe, ge))
+                        && let Some(gi) = resolved_gb
+                            .iter()
+                            .position(|ge| order_by_matches_group_key(oe, ge))
                     {
                         if gi < active_k {
                             group_rows
@@ -76133,7 +76214,7 @@ fn execute_aggregation(
                         if rolled_up {
                             JsonValue::Null
                         } else {
-                            eval_agg_expr(oe, group_rows, out, ctx, qctx)?
+                            eval_agg_expr(oe, group_rows, out, sort_eval_ctx, qctx)?
                         }
                     }
                 } else {
@@ -76141,7 +76222,7 @@ fn execute_aggregation(
                     if !legacy_ordinals
                         && let Some(gi) = resolved_gb
                             .iter()
-                            .position(|ge| rollup_expr_eq_ci(&col_e, ge))
+                            .position(|ge| order_by_matches_group_key(&col_e, ge))
                     {
                         if gi < active_k {
                             group_rows
@@ -76158,7 +76239,7 @@ fn execute_aggregation(
                         if rolled_up {
                             JsonValue::Null
                         } else {
-                            eval_agg_expr(&col_e, group_rows, out, ctx, qctx)?
+                            eval_agg_expr(&col_e, group_rows, out, sort_eval_ctx, qctx)?
                         }
                     }
                 };
@@ -76168,7 +76249,7 @@ fn execute_aggregation(
         for we in &win_agg_subexprs {
             let wagg_key = format!("__wagg_{we:?}");
             if let std::collections::btree_map::Entry::Vacant(e) = sort_env.entry(wagg_key) {
-                let v = eval_agg_expr(we, group_rows, out, ctx, qctx)?;
+                let v = eval_agg_expr(we, group_rows, out, sort_eval_ctx, qctx)?;
                 e.insert(v);
             }
         }
@@ -76205,6 +76286,10 @@ fn execute_aggregation(
         ctx
     };
 
+    let detail_lookup = make_group_key_lookup(resolved_gb.len());
+    let agg_eval_ctx = with_agg_group_key_lookup(ctx, detail_lookup.clone());
+    let having_eval_ctx = with_agg_group_key_lookup(having_ctx, detail_lookup);
+
     let ncols = columns.len();
     let mut out_rows: Vec<(Vec<JsonValue>, RowMap, RowMap)> = Vec::new();
     for (gi, (_key, group_rows)) in groups.into_iter().enumerate() {
@@ -76232,7 +76317,7 @@ fn execute_aggregation(
                     let val = if has_window && expr_contains_window(expr) {
                         JsonValue::Null
                     } else {
-                        eval_agg_expr(expr, &group_rows, &out, ctx, qctx)?
+                        eval_agg_expr(expr, &group_rows, &out, &agg_eval_ctx, qctx)?
                     };
                     vals.push(val.clone());
                     if alias.is_some() {
@@ -76244,12 +76329,12 @@ fn execute_aggregation(
             }
         }
         if let Some(hav) = &stmt.having {
-            let hv = eval_agg_expr(hav, &group_rows, &out, having_ctx, qctx)?;
+            let hv = eval_agg_expr(hav, &group_rows, &out, &having_eval_ctx, qctx)?;
             if !json_truthy(&hv) {
                 continue;
             }
         }
-        let sort_env = build_sort_env(&out, &group_rows, None)?;
+        let sort_env = build_sort_env(&out, &group_rows, None, &agg_eval_ctx)?;
         out_rows.push((vals, out, sort_env));
     }
 
@@ -76257,6 +76342,9 @@ fn execute_aggregation(
     if stmt.with_rollup && !resolved_gb.is_empty() && !rows.is_empty() {
         let n_keys = resolved_gb.len();
         for k in (0..n_keys).rev() {
+            let rollup_lookup = make_group_key_lookup(k);
+            let rollup_agg_ctx = with_agg_group_key_lookup(ctx, rollup_lookup.clone());
+            let rollup_having_ctx = with_agg_group_key_lookup(having_ctx, rollup_lookup);
             let mut prefix_groups: HashMap<Vec<TypedGroupKey>, Vec<&RowMap>> = HashMap::new();
             let mut prefix_order: Vec<Vec<TypedGroupKey>> = Vec::new();
             if k == 0 {
@@ -76315,7 +76403,7 @@ fn execute_aggregation(
                             let val = if is_rolled_up || (has_window && expr_contains_window(expr)) {
                                 JsonValue::Null
                             } else {
-                                eval_agg_expr(expr, &sub_rows, &sub_row, ctx, qctx)?
+                                eval_agg_expr(expr, &sub_rows, &sub_row, &rollup_agg_ctx, qctx)?
                             };
                             sub_vals.push(val.clone());
                             if alias.is_some() {
@@ -76328,13 +76416,13 @@ fn execute_aggregation(
                 }
                 let rollup_passes_having = match &stmt.having {
                     Some(hav) => {
-                        let hv = eval_agg_expr(hav, &sub_rows, &sub_row, having_ctx, qctx)?;
+                        let hv = eval_agg_expr(hav, &sub_rows, &sub_row, &rollup_having_ctx, qctx)?;
                         json_truthy(&hv)
                     }
                     None => true,
                 };
                 if rollup_passes_having {
-                    let sort_env = build_sort_env(&sub_row, &sub_rows, Some(k))?;
+                    let sort_env = build_sort_env(&sub_row, &sub_rows, Some(k), &rollup_agg_ctx)?;
                     out_rows.push((sub_vals, sub_row, sort_env));
                 }
             }
@@ -77481,6 +77569,22 @@ fn eval_agg_expr(
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
 ) -> Result<JsonValue> {
+    if let Some(lookup) = ctx
+        .extras
+        .as_deref()
+        .and_then(|e| e.agg_group_key_lookup.as_ref())
+        && let Some((_, key_expr)) = lookup
+            .keys
+            .iter()
+            .find(|(pos, key)| *pos < lookup.active_prefix_len && key == expr)
+    {
+        let val = group
+            .first()
+            .map(|first| eval_expr_temp(key_expr, first, &lookup.grouping_ctx))
+            .unwrap_or(JsonValue::Null);
+        agg_finish_eval_error(&lookup.grouping_ctx)?;
+        return Ok(val);
+    }
     match expr {
         Expr::Binary { left, op, right } => {
             // A replicated or Multi-Raft log entry keeps the earlier evaluation, so a committed
@@ -161184,6 +161288,268 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
+    }
+
+    #[test]
+    fn test_group_key_memory_disk_parity_and_apply_levels() {
+        let seed_payments = |db: &TrajectDb| {
+            db.query("CREATE TABLE payments (team String, amount Int64) ENGINE = MergeTree ORDER BY team")
+                .unwrap();
+            let mut values = Vec::with_capacity(40);
+            values.extend(std::iter::repeat_n("('a', 60)", 2));
+            values.extend(std::iter::repeat_n("('b', 150)", 38));
+            let insert_sql = format!(
+                "INSERT INTO payments (team, amount) VALUES {}",
+                values.join(", ")
+            );
+            db.query(&insert_sql).unwrap();
+        };
+
+        let q1 = "SELECT team, sum(amount) AS amount FROM (SELECT team, amount, amount > 100 AS big FROM payments) s GROUP BY team, big HAVING big";
+        let q2 = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, amount > 100 ORDER BY CASE WHEN amount > 100 THEN 0 ELSE 1 END, team LIMIT 1";
+        let q3 = "SELECT team, sum(amount) AS amount, amount > 100 AS big FROM payments GROUP BY team, amount > 100";
+        let q1_order_case = "SELECT team, sum(amount) AS amount FROM (SELECT team, amount, amount > 100 AS big FROM payments) s GROUP BY team, big ORDER BY CASE WHEN big THEN 0 ELSE 1 END, team LIMIT 1";
+        let q2_having_not = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, amount > 100 HAVING NOT (amount > 100)";
+        let q2_having_and = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, amount > 100 HAVING amount > 100 AND count(*) > 1";
+        let ctrl_len_having = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, length(team) HAVING amount > 100";
+        let ctrl_case_having = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, Amount > 100 HAVING amount > 100";
+        let ctrl_case_order = "SELECT team, sum(amount) AS amount FROM payments GROUP BY team, Amount > 100 ORDER BY amount > 100 DESC, team LIMIT 1";
+
+        for spill_limit in [None, Some(1usize)] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_group_key_mem_disk_{:?}_{}",
+                spill_limit,
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.query_spill_threshold_bytes = spill_limit;
+            let db = TrajectDb::open(cfg).unwrap();
+            seed_payments(&db);
+
+            // Query 1: HAVING on derived computed group key `big` (`amount > 100`)
+            let r1 = db.query(q1).unwrap();
+            let teams1: Vec<&str> = r1.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(teams1, vec!["b"], "q1 spill={spill_limit:?}: {:?}", r1.rows);
+            assert_eq!(r1.rows[0][1].as_i64(), Some(5700));
+
+            // Query 2: ORDER BY CASE WHEN amount > 100 THEN 0 ELSE 1 END, team LIMIT 1
+            let r2 = db.query(q2).unwrap();
+            assert_eq!(r2.rows.len(), 1, "q2 spill={spill_limit:?}: {:?}", r2.rows);
+            assert_eq!(r2.rows[0][0].as_str(), Some("b"), "q2 spill={spill_limit:?}: {:?}", r2.rows);
+            assert_eq!(r2.rows[0][1].as_i64(), Some(5700));
+
+            // Query 3: later SELECT item `amount > 100 AS big` after `sum(amount) AS amount`
+            let r3 = db.query(q3).unwrap();
+            let mut rows3: Vec<(String, i64, bool)> = r3
+                .rows
+                .iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap().to_string(),
+                        r[1].as_i64().unwrap(),
+                        r[2].as_bool().unwrap(),
+                    )
+                })
+                .collect();
+            rows3.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                rows3,
+                vec![("a".to_string(), 120, false), ("b".to_string(), 5700, true)],
+                "q3 spill={spill_limit:?}: {rows3:?}"
+            );
+
+            // Query 1 with ORDER BY CASE WHEN big THEN 0 ELSE 1 END, team LIMIT 1
+            let r1_ob = db.query(q1_order_case).unwrap();
+            assert_eq!(r1_ob.rows.len(), 1, "q1_order_case spill={spill_limit:?}: {:?}", r1_ob.rows);
+            assert_eq!(
+                r1_ob.rows[0][0].as_str(),
+                Some("b"),
+                "q1_order_case spill={spill_limit:?}: {:?}",
+                r1_ob.rows
+            );
+            assert_eq!(r1_ob.rows[0][1].as_i64(), Some(5700));
+
+            // Query 2 without ORDER BY/LIMIT: HAVING NOT (amount > 100) -> a
+            let r2_not = db.query(q2_having_not).unwrap();
+            let teams2_not: Vec<&str> = r2_not.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                teams2_not,
+                vec!["a"],
+                "q2_having_not spill={spill_limit:?}: {:?}",
+                r2_not.rows
+            );
+            assert_eq!(r2_not.rows[0][1].as_i64(), Some(120));
+
+            // Query 2 without ORDER BY/LIMIT: HAVING amount > 100 AND count(*) > 1 -> b
+            let r2_and = db.query(q2_having_and).unwrap();
+            let teams2_and: Vec<&str> = r2_and.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                teams2_and,
+                vec!["b"],
+                "q2_having_and spill={spill_limit:?}: {:?}",
+                r2_and.rows
+            );
+            assert_eq!(r2_and.rows[0][1].as_i64(), Some(5700));
+
+            // Unchanged controls
+            let rc1 = db.query(ctrl_len_having).unwrap();
+            let mut tc1: Vec<&str> = rc1.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            tc1.sort_unstable();
+            assert_eq!(tc1, vec!["a", "b"], "ctrl_len_having spill={spill_limit:?}: {:?}", rc1.rows);
+
+            let rc2 = db.query(ctrl_case_having).unwrap();
+            let mut tc2: Vec<&str> = rc2.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            tc2.sort_unstable();
+            assert_eq!(tc2, vec!["a", "b"], "ctrl_case_having spill={spill_limit:?}: {:?}", rc2.rows);
+
+            let rc3 = db.query(ctrl_case_order).unwrap();
+            assert_eq!(rc3.rows.len(), 1, "ctrl_case_order spill={spill_limit:?}: {:?}", rc3.rows);
+            assert_eq!(
+                rc3.rows[0][0].as_str(),
+                Some("a"),
+                "ctrl_case_order spill={spill_limit:?}: {:?}",
+                rc3.rows
+            );
+
+            // Preserve grouping context and Date comparison types when HAVING rebinds an output alias
+            db.query("CREATE TABLE dated_events (team String, d Date, ts DateTime64(9)) ENGINE = MergeTree ORDER BY team")
+                .unwrap();
+            db.query(
+                "INSERT INTO dated_events (team, d, ts) VALUES \
+                 ('a', '2025-01-01', '2026-01-01 00:00:00'), \
+                 ('a', '2025-01-01', '2026-01-02 00:00:00'), \
+                 ('b', '2025-09-01', '2026-01-01 00:00:00')",
+            )
+            .unwrap();
+            let r_date = db
+                .query("SELECT team, max(ts) AS d FROM dated_events GROUP BY team, d > '2025-06-01' HAVING d > '2025-06-01'")
+                .unwrap();
+            let date_teams: Vec<&str> = r_date.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                date_teams,
+                vec!["b"],
+                "Date group key must evaluate with grouping context (spill={spill_limit:?}): {:?}",
+                r_date.rows
+            );
+            let r_todate = db
+                .query("SELECT team, max(ts) AS d FROM dated_events GROUP BY team, toDate(d) HAVING toDate(d) > '2025-06-01'")
+                .unwrap();
+            let todate_teams: Vec<&str> = r_todate.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+            assert_eq!(
+                todate_teams,
+                vec!["b"],
+                "Computed Date group key comparison must keep Date typing (spill={spill_limit:?}): {:?}",
+                r_todate.rows
+            );
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Query 4 as a replicated log entry across levels 1, 2, 3 (and direct) in memory and on disk:
+        // - Levels 1 and 2 delete `a` and `b` in memory (leaving []), only `b` on disk (leaving ["a"]).
+        // - Level 3 and direct delete only `b` in both memory and disk (leaving ["a"]).
+        let q4_delete = format!("DELETE FROM victims WHERE v IN (SELECT team FROM ({q1}) t)");
+        for spill_limit in [None, Some(1usize)] {
+            for mode in [None, Some(1u32), Some(2u32), Some(3u32)] {
+                let dir = std::env::temp_dir().join(format!(
+                    "tdb_group_key_del_{:?}_{:?}_{}",
+                    spill_limit,
+                    mode,
+                    SpanId::new_random().to_hex()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let mut cfg = DbConfig::new(&dir);
+                cfg.query_spill_threshold_bytes = spill_limit;
+                let db = TrajectDb::open(cfg).unwrap();
+                seed_payments(&db);
+                db.query("CREATE TABLE victims (v String) ENGINE = MergeTree ORDER BY v")
+                    .unwrap();
+                db.query("INSERT INTO victims (v) VALUES ('a'), ('b')")
+                    .unwrap();
+
+                match mode {
+                    None => {
+                        db.query(&q4_delete).unwrap();
+                    }
+                    Some(level) => {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                            0,
+                            700 + u64::from(level),
+                            || {
+                                let _guard =
+                                    crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                                db.query(&q4_delete).unwrap();
+                            },
+                        );
+                    }
+                }
+
+                let rem = db.query("SELECT v FROM victims ORDER BY v").unwrap();
+                let remaining: Vec<&str> = rem.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+                let expected: Vec<&str> = match (spill_limit, mode) {
+                    (None, Some(1) | Some(2)) => vec![],
+                    _ => vec!["a"],
+                };
+                assert_eq!(
+                    remaining, expected,
+                    "q4 DELETE spill={spill_limit:?}, mode={mode:?}: expected {expected:?}, got {remaining:?}"
+                );
+
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        // ROLLUP always stays in memory:
+        // - `GROUP BY amount > 100, team WITH ROLLUP HAVING amount > 100`
+        //   -> (b, 5700), (NULL, 5700), (NULL, 5820)
+        // - `GROUP BY team, amount > 100 WITH ROLLUP HAVING amount > 100`
+        //   -> (b, 5700), (a, 120), (b, 5700), (NULL, 5820)
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_group_key_rollup_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        seed_payments(&db);
+
+        let r_roll1 = db
+            .query("SELECT team, sum(amount) AS amount FROM payments GROUP BY amount > 100, team WITH ROLLUP HAVING amount > 100")
+            .unwrap();
+        let roll1: Vec<(Option<&str>, i64)> = r_roll1
+            .rows
+            .iter()
+            .map(|r| (r[0].as_str(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            roll1,
+            vec![(Some("b"), 5700), (None, 5700), (None, 5820)],
+            "ROLLUP (amount > 100, team): {roll1:?}"
+        );
+
+        let r_roll2 = db
+            .query("SELECT team, sum(amount) AS amount FROM payments GROUP BY team, amount > 100 WITH ROLLUP HAVING amount > 100")
+            .unwrap();
+        let roll2: Vec<(Option<&str>, i64)> = r_roll2
+            .rows
+            .iter()
+            .map(|r| (r[0].as_str(), r[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            roll2,
+            vec![
+                (Some("b"), 5700),
+                (Some("a"), 120),
+                (Some("b"), 5700),
+                (None, 5820),
+            ],
+            "ROLLUP (team, amount > 100): {roll2:?}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -754,11 +754,14 @@ pub const LEVEL_STRICT_ENUM_VALUES: u32 = 3;
 pub const LEVEL_DECIMAL_STRING_ROW_FALLBACK: u32 = 3;
 
 /// First level at which Multi-Raft apply treats only written SQL ordinals (`Expr::Ordinal`) as
-/// 1-based projection positions in `ORDER BY`/`GROUP BY` and clears derived-table `ORDER BY`
-/// column names when substituted with expressions (matching direct queries and standalone
-/// migrations). Below it (levels 1 and 2, matching `v1.13.2`), replicated apply treats positive
-/// integer literals as 1-based positions and leaves derived-table `ORDER BY` column names
-/// untouched so rolling upgrades never diverge.
+/// 1-based projection positions in `ORDER BY`/`GROUP BY`, clears derived-table `ORDER BY` column
+/// names when substituted with expressions, and resolves computed `GROUP BY` keys (that reference
+/// a column sharing an output name) from the group's input row in `SELECT`, `HAVING`, and
+/// `ORDER BY` during in-memory aggregation so memory and spilled-to-disk execution agree
+/// (matching direct queries and standalone migrations). Below it (levels 1 and 2, matching
+/// `v1.13.2`), replicated apply treats positive integer literals as 1-based positions, leaves
+/// derived-table `ORDER BY` column names untouched, and keeps in-memory output-name resolution
+/// before computed group keys so rolling upgrades remain deterministic with `v1.13.2`.
 pub const LEVEL_SQL_ORDINAL_AND_ALIAS_RULES: u32 = 3;
 
 /// First level at which Multi-Raft apply uses unified numeric Iceberg metadata selection across
@@ -1785,10 +1788,11 @@ pub(crate) fn legacy_optional_sensor_frame_pose_hz_active() -> bool {
         || WORKER_LEGACY_OPTIONAL_SENSOR_FRAME_POSE_HZ.with(Cell::get)
 }
 
-/// Returns `true` when SQL `ORDER BY` / `GROUP BY` ordinal and derived-table alias rewriting must
-/// preserve `v1.13.2` (level 1/2) behavior inside a Multi-Raft apply entry below
-/// [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`] or on a scoped worker executing on its behalf. Direct
-/// statements, standalone migrations, and Multi-Raft apply at or above level 3 return `false`.
+/// Returns `true` when SQL `ORDER BY` / `GROUP BY` ordinal, derived-table alias rewriting, and
+/// in-memory computed group-key lookup must preserve `v1.13.2` (level 1/2) behavior inside a
+/// Multi-Raft apply entry below [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`] or on a scoped worker
+/// executing on its behalf. Direct statements, standalone migrations, and Multi-Raft apply at or
+/// above level 3 return `false`.
 #[inline]
 pub(crate) fn legacy_sql_ordinal_and_alias_rules_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_SQL_ORDINAL_AND_ALIAS_RULES)
