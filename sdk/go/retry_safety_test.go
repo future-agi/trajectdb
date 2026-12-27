@@ -719,7 +719,7 @@ func TestBatchSpanProcessorMultiBatchBoundedShutdownAgainstSlowServer(t *testing
 			Timeout:            10 * time.Second,
 			MaxRetries:         3,
 			BatchExport:        true,
-			BatchSize:          2,
+			BatchSize:          16, // Keep > totalSpans so spans remain queued until Shutdown(0)
 			BatchFlushInterval: time.Hour,
 			MaxQueueSize:       32,
 			OnExportError: func(batch []map[string]any, _ error) {

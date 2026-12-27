@@ -21,13 +21,17 @@ import (
 	"io"
 	"math"
 	mrand "math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -36,6 +40,7 @@ const (
 	DefaultMaxRetries  = 3
 	DefaultBackoffBase = 200 * time.Millisecond
 	DefaultBackoffMax  = 10 * time.Second
+	DefaultMaxBatchAge = 15 * time.Minute
 )
 
 // HTTPError represents a definite HTTP 4xx/5xx error response from TrajectDB.
@@ -84,6 +89,10 @@ type BatchSpanProcessorConfig struct {
 	MaxBatchSize  int
 	FlushInterval time.Duration
 	MaxQueueSize  int
+	// MaxBatchAge bounds how long a failed retryable batch may be retained
+	// before it is dropped and reported via OnExportError. Zero defaults to
+	// DefaultMaxBatchAge (15m).
+	MaxBatchAge   time.Duration
 	OnDrop        func(span map[string]any)
 	OnExportError func(batch []map[string]any, err error)
 }
@@ -110,6 +119,7 @@ type ClientConfig struct {
 	BatchSize          int
 	BatchFlushInterval time.Duration
 	MaxQueueSize       int
+	MaxBatchAge        time.Duration
 	OnDrop             func(span map[string]any)
 	OnExportError      func(batch []map[string]any, err error)
 }
@@ -282,13 +292,20 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		maxRetries:  maxRetries,
 		backoffBase: cfg.BackoffBase,
 		backoffMax:  cfg.BackoffMax,
-		httpClient:  &http.Client{Transport: tr, Timeout: cfg.Timeout},
+		httpClient: &http.Client{
+			Transport: tr,
+			Timeout:   cfg.Timeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 	if cfg.BatchExport {
 		cli.BatchProcessor = NewBatchSpanProcessor(cli, BatchSpanProcessorConfig{
 			MaxBatchSize:  cfg.BatchSize,
 			FlushInterval: cfg.BatchFlushInterval,
 			MaxQueueSize:  cfg.MaxQueueSize,
+			MaxBatchAge:   cfg.MaxBatchAge,
 			OnDrop:        cfg.OnDrop,
 			OnExportError: cfg.OnExportError,
 		})
@@ -329,19 +346,59 @@ func (c *Client) DroppedSpans() int64 {
 	return c.BatchProcessor.DroppedSpans()
 }
 
+type queuedSpan struct {
+	raw      json.RawMessage
+	snapshot map[string]any
+}
+
+type pendingBatchState struct {
+	items      []queuedSpan
+	idempKey   string
+	retainedAt time.Time
+	lastErr    error
+}
+
+type exportErrorEvent struct {
+	batch []map[string]any
+	err   error
+	done  chan struct{}
+}
+
+type responseDecodeError struct {
+	err error
+}
+
+func (e *responseDecodeError) Error() string {
+	return fmt.Sprintf("trajectdb invalid response payload: %v", e.err)
+}
+
+func (e *responseDecodeError) Unwrap() error {
+	return e.err
+}
+
 // BatchSpanProcessor batches spans asynchronously in a background goroutine,
 // tracking exported, queue-dropped, and export-failed spans separately.
+// Spans are serialized on Enqueue so callers may safely reuse or mutate maps afterwards.
 type BatchSpanProcessor struct {
 	client        *Client
 	maxBatchSize  int
 	flushInterval time.Duration
+	maxBatchAge   time.Duration
 	onDrop        func(span map[string]any)
 	onExportError func(batch []map[string]any, err error)
 
-	queue    chan map[string]any
-	flushReq chan chan struct{}
-	stopCh   chan struct{}
-	doneCh   chan struct{}
+	queue      chan queuedSpan
+	batchReady chan struct{}
+	flushReq   chan chan error
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+
+	errMu        sync.Mutex
+	errCond      *sync.Cond
+	errQueue     []exportErrorEvent
+	errClosed    bool
+	errDoneCh    chan struct{}
+	errWorkerGID atomic.Uint64
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -351,6 +408,10 @@ type BatchSpanProcessor struct {
 	aborted          bool
 	shutdownDeadline time.Time
 	activeCancel     context.CancelFunc
+
+	pendingBatch  *pendingBatchState
+	outageAttempt int
+	outageUntil   time.Time
 
 	exportedSpans atomic.Int64
 	droppedSpans  atomic.Int64
@@ -374,19 +435,32 @@ func NewBatchSpanProcessor(client *Client, cfg BatchSpanProcessorConfig) *BatchS
 	if maxQueue <= 0 {
 		maxQueue = 10_000
 	}
+	maxBatchAge := cfg.MaxBatchAge
+	if maxBatchAge <= 0 {
+		maxBatchAge = DefaultMaxBatchAge
+	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	p := &BatchSpanProcessor{
 		client:        client,
 		maxBatchSize:  maxBatch,
 		flushInterval: interval,
+		maxBatchAge:   maxBatchAge,
 		onDrop:        cfg.OnDrop,
 		onExportError: cfg.OnExportError,
-		queue:         make(chan map[string]any, maxQueue),
-		flushReq:      make(chan chan struct{}, 1),
+		queue:         make(chan queuedSpan, maxQueue),
+		batchReady:    make(chan struct{}, 1),
+		flushReq:      make(chan chan error, 1),
 		stopCh:        make(chan struct{}),
 		doneCh:        make(chan struct{}),
+		errDoneCh:     make(chan struct{}),
 		rootCtx:       rootCtx,
 		rootCancel:    rootCancel,
+	}
+	p.errCond = sync.NewCond(&p.errMu)
+	if p.onExportError != nil {
+		go p.runErrCallbacks()
+	} else {
+		close(p.errDoneCh)
 	}
 	go p.run()
 	return p
@@ -408,16 +482,251 @@ func (p *BatchSpanProcessor) notifyDrop(span map[string]any) {
 	}
 }
 
-func (p *BatchSpanProcessor) notifyExportError(batch []map[string]any, err error) {
-	if p.onExportError != nil {
-		defer func() { _ = recover() }()
-		cp := make([]map[string]any, len(batch))
-		copy(cp, batch)
-		p.onExportError(cp, err)
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	s := strings.TrimPrefix(string(buf[:n]), "goroutine ")
+	if idx := strings.IndexByte(s, ' '); idx > 0 {
+		if id, err := strconv.ParseUint(s[:idx], 10, 64); err == nil {
+			return id
+		}
+	}
+	return 0
+}
+
+func (p *BatchSpanProcessor) runErrCallbacks() {
+	p.errWorkerGID.Store(currentGoroutineID())
+	defer close(p.errDoneCh)
+	for {
+		p.errMu.Lock()
+		for len(p.errQueue) == 0 && !p.errClosed {
+			p.errCond.Wait()
+		}
+		if len(p.errQueue) == 0 && p.errClosed {
+			p.errMu.Unlock()
+			return
+		}
+		ev := p.errQueue[0]
+		p.errQueue[0] = exportErrorEvent{}
+		p.errQueue = p.errQueue[1:]
+		if len(p.errQueue) == 0 {
+			p.errQueue = nil
+		}
+		p.errMu.Unlock()
+
+		if ev.done != nil {
+			close(ev.done)
+			continue
+		}
+		func() {
+			defer func() { _ = recover() }()
+			p.onExportError(ev.batch, ev.err)
+		}()
 	}
 }
 
-// Enqueue adds a span without blocking. Returns false and invokes OnDrop when full or closed.
+func (p *BatchSpanProcessor) flushErrCallbacks(ctx context.Context) error {
+	if p.onExportError == nil {
+		return nil
+	}
+	if gid := p.errWorkerGID.Load(); gid != 0 && gid == currentGoroutineID() {
+		return nil
+	}
+	done := make(chan struct{})
+	p.errMu.Lock()
+	if p.errClosed {
+		p.errMu.Unlock()
+		select {
+		case <-p.errDoneCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	p.errQueue = append(p.errQueue, exportErrorEvent{done: done})
+	p.errCond.Signal()
+	p.errMu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-p.errDoneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *BatchSpanProcessor) closeErrQueue() {
+	p.errMu.Lock()
+	if !p.errClosed {
+		p.errClosed = true
+		p.errCond.Broadcast()
+	}
+	p.errMu.Unlock()
+}
+
+func (p *BatchSpanProcessor) waitErrCallbacks(wait time.Duration) error {
+	if p.onExportError == nil {
+		return nil
+	}
+	// If Close/Shutdown is invoked re-entrantly from inside OnExportError,
+	// avoid waiting for the callback goroutine on itself; it will drain and
+	// exit as soon as the current callback returns.
+	if gid := p.errWorkerGID.Load(); gid != 0 && gid == currentGoroutineID() {
+		return nil
+	}
+	if wait <= 0 {
+		select {
+		case <-p.errDoneCh:
+			return nil
+		default:
+			return context.DeadlineExceeded
+		}
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-p.errDoneCh:
+		return nil
+	case <-timer.C:
+		return context.DeadlineExceeded
+	}
+}
+
+func (p *BatchSpanProcessor) notifyExportError(batch []map[string]any, err error) {
+	if p.onExportError == nil {
+		return
+	}
+	cp := make([]map[string]any, len(batch))
+	copy(cp, batch)
+	p.errMu.Lock()
+	if p.errClosed {
+		p.errMu.Unlock()
+		return
+	}
+	p.errQueue = append(p.errQueue, exportErrorEvent{batch: cp, err: err})
+	p.errCond.Signal()
+	p.errMu.Unlock()
+}
+
+func snapshotQueuedSpans(items []queuedSpan) []map[string]any {
+	out := make([]map[string]any, len(items))
+	for i, it := range items {
+		out[i] = it.snapshot
+	}
+	return out
+}
+
+func buildRawSpansBatchPayload(items []queuedSpan) []byte {
+	var buf bytes.Buffer
+	buf.WriteString(`{"spans":[`)
+	for i, it := range items {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(it.raw)
+	}
+	buf.WriteString(`]}`)
+	return buf.Bytes()
+}
+
+func hasNonEmptyStringField(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return false
+	}
+	s, ok := v.(string)
+	return ok && strings.TrimSpace(s) != ""
+}
+
+func isConnectionTransportErr(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETRESET) ||
+		errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.EHOSTDOWN) {
+		return true
+	}
+	return false
+}
+
+func isRetryableOutageErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var decErr *responseDecodeError
+	if errors.As(err, &decErr) {
+		return false
+	}
+	var (
+		tlsVerifyErr   *tls.CertificateVerificationError
+		tlsRecordErr   tls.RecordHeaderError
+		tlsAlertErr    tls.AlertError
+		x509Unknown    x509.UnknownAuthorityError
+		x509Invalid    x509.CertificateInvalidError
+		x509Hostname   x509.HostnameError
+		x509Constraint x509.ConstraintViolationError
+		x509SysRoots   x509.SystemRootsError
+		x509Critical   x509.UnhandledCriticalExtension
+		httpProtoErr   *http.ProtocolError
+	)
+	if errors.As(err, &tlsVerifyErr) ||
+		errors.As(err, &tlsRecordErr) ||
+		errors.As(err, &tlsAlertErr) ||
+		errors.As(err, &x509Unknown) ||
+		errors.As(err, &x509Invalid) ||
+		errors.As(err, &x509Hostname) ||
+		errors.As(err, &x509Constraint) ||
+		errors.As(err, &x509SysRoots) ||
+		errors.As(err, &x509Critical) ||
+		errors.As(err, &httpProtoErr) {
+		return false
+	}
+	var amb *AmbiguousWriteError
+	if errors.As(err, &amb) {
+		if amb.Status != 0 {
+			return amb.Status == http.StatusConflict ||
+				amb.Status == http.StatusTooManyRequests ||
+				amb.Status == http.StatusBadGateway ||
+				amb.Status == http.StatusServiceUnavailable ||
+				amb.Status == http.StatusGatewayTimeout
+		}
+		return isRetryableOutageErr(amb.Err)
+	}
+	var he *HTTPError
+	if errors.As(err, &he) {
+		return he.Status == http.StatusTooManyRequests ||
+			he.Status == http.StatusBadGateway ||
+			he.Status == http.StatusServiceUnavailable ||
+			he.Status == http.StatusGatewayTimeout
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return isConnectionTransportErr(err)
+}
+
+// Enqueue snapshots and adds a span without blocking. Returns false and invokes OnDrop when full or closed.
+// Missing or empty trace_id and span_id fields are populated on enqueue without mutating the caller's map
+// so delayed outage retries remain idempotent even after the server's Idempotency-Key window expires.
 func (p *BatchSpanProcessor) Enqueue(span map[string]any) bool {
 	p.mu.Lock()
 	closed := p.closed
@@ -427,17 +736,51 @@ func (p *BatchSpanProcessor) Enqueue(span map[string]any) bool {
 		p.notifyDrop(span)
 		return false
 	}
+	needsTraceID := !hasNonEmptyStringField(span, "trace_id")
+	needsSpanID := !hasNonEmptyStringField(span, "span_id")
+	toMarshal := span
+	if needsTraceID || needsSpanID {
+		copied := make(map[string]any, len(span)+2)
+		for k, v := range span {
+			copied[k] = v
+		}
+		if needsTraceID {
+			copied["trace_id"] = NewTraceID()
+		}
+		if needsSpanID {
+			copied["span_id"] = NewSpanID()
+		}
+		toMarshal = copied
+	}
+	raw, err := json.Marshal(toMarshal)
+	if err != nil {
+		p.failedSpans.Add(1)
+		p.notifyExportError([]map[string]any{span}, err)
+		return false
+	}
+	var snap map[string]any
+	if err := unmarshalJSONLossless(raw, &snap); err != nil {
+		snap = toMarshal
+	}
+	entry := queuedSpan{raw: json.RawMessage(raw), snapshot: snap}
 	select {
-	case p.queue <- span:
+	case p.queue <- entry:
+		if len(p.queue) >= p.maxBatchSize {
+			select {
+			case p.batchReady <- struct{}{}:
+			default:
+			}
+		}
 		return true
 	default:
 		p.droppedSpans.Add(1)
-		p.notifyDrop(span)
+		p.notifyDrop(snap)
 		return false
 	}
 }
 
-// Flush triggers an immediate drain of queued spans and waits until done or ctx expires.
+// Flush triggers an immediate drain of currently queued spans and waits until done or ctx expires.
+// Returns an error if a retained batch remains pending after the flush attempt.
 func (p *BatchSpanProcessor) Flush(ctx context.Context) error {
 	p.mu.Lock()
 	closed := p.closed
@@ -445,12 +788,12 @@ func (p *BatchSpanProcessor) Flush(ctx context.Context) error {
 	if closed {
 		select {
 		case <-p.doneCh:
-			return nil
+			return p.flushErrCallbacks(ctx)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	ack := make(chan struct{})
+	ack := make(chan error, 1)
 	select {
 	case p.flushReq <- ack:
 	case <-p.doneCh:
@@ -459,10 +802,22 @@ func (p *BatchSpanProcessor) Flush(ctx context.Context) error {
 		return ctx.Err()
 	}
 	select {
-	case <-ack:
-		return nil
+	case err := <-ack:
+		if err != nil {
+			_ = p.flushErrCallbacks(ctx)
+			return err
+		}
+		return p.flushErrCallbacks(ctx)
 	case <-p.doneCh:
-		return nil
+		select {
+		case err := <-ack:
+			if err != nil {
+				_ = p.flushErrCallbacks(ctx)
+				return err
+			}
+		default:
+		}
+		return p.flushErrCallbacks(ctx)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -475,7 +830,8 @@ func (p *BatchSpanProcessor) Close() error {
 
 // Shutdown stops accepting spans, attempts a bounded final drain within
 // timeout, permanently cancels any remaining exports once the shutdown grace
-// window expires, and waits for the worker goroutine to exit before returning.
+// window expires, and waits up to the shutdown bound for both the export worker
+// and the serialized OnExportError callback goroutine to finish.
 func (p *BatchSpanProcessor) Shutdown(timeout time.Duration) error {
 	if timeout < 0 {
 		timeout = 0
@@ -496,8 +852,14 @@ func (p *BatchSpanProcessor) Shutdown(timeout time.Duration) error {
 
 	if timeout == 0 {
 		p.abortExports()
-		<-p.doneCh
-		return nil
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-p.doneCh:
+		case <-timer.C:
+			return context.DeadlineExceeded
+		}
+		return p.waitErrCallbacks(250 * time.Millisecond)
 	}
 	grace := time.Duration(float64(timeout) * 0.7)
 	if grace < 10*time.Millisecond {
@@ -507,12 +869,30 @@ func (p *BatchSpanProcessor) Shutdown(timeout time.Duration) error {
 	defer timer.Stop()
 	select {
 	case <-p.doneCh:
-		return nil
+		rem := time.Until(deadline)
+		if rem < 100*time.Millisecond {
+			rem = 100 * time.Millisecond
+		}
+		return p.waitErrCallbacks(rem)
 	case <-timer.C:
 		p.abortExports()
 	}
-	<-p.doneCh
-	return nil
+	rem := time.Until(deadline)
+	if rem < 100*time.Millisecond {
+		rem = 100 * time.Millisecond
+	}
+	finalTimer := time.NewTimer(rem)
+	defer finalTimer.Stop()
+	select {
+	case <-p.doneCh:
+	case <-finalTimer.C:
+		return context.DeadlineExceeded
+	}
+	cbRem := time.Until(deadline)
+	if cbRem < 50*time.Millisecond {
+		cbRem = 50 * time.Millisecond
+	}
+	return p.waitErrCallbacks(cbRem)
 }
 
 func (p *BatchSpanProcessor) abortExports() {
@@ -524,6 +904,12 @@ func (p *BatchSpanProcessor) abortExports() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (p *BatchSpanProcessor) isClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed || p.aborted
 }
 
 func (p *BatchSpanProcessor) exportContext() (context.Context, context.CancelFunc, error) {
@@ -556,12 +942,15 @@ func (p *BatchSpanProcessor) clearActiveCancel(cancel context.CancelFunc) {
 	}
 }
 
-func (p *BatchSpanProcessor) drainBatch() []map[string]any {
-	batch := make([]map[string]any, 0, p.maxBatchSize)
-	for len(batch) < p.maxBatchSize {
+func (p *BatchSpanProcessor) drainBatchUpTo(limit int) []queuedSpan {
+	if limit <= 0 || limit > p.maxBatchSize {
+		limit = p.maxBatchSize
+	}
+	batch := make([]queuedSpan, 0, limit)
+	for len(batch) < limit {
 		select {
 		case sp := <-p.queue:
-			if sp != nil {
+			if len(sp.raw) > 0 {
 				batch = append(batch, sp)
 			}
 		default:
@@ -571,12 +960,12 @@ func (p *BatchSpanProcessor) drainBatch() []map[string]any {
 	return batch
 }
 
-func (p *BatchSpanProcessor) drainAllRemaining() []map[string]any {
-	var rem []map[string]any
+func (p *BatchSpanProcessor) drainAllRemaining() []queuedSpan {
+	var rem []queuedSpan
 	for {
 		select {
 		case sp := <-p.queue:
-			if sp != nil {
+			if len(sp.raw) > 0 {
 				rem = append(rem, sp)
 			}
 		default:
@@ -585,42 +974,135 @@ func (p *BatchSpanProcessor) drainAllRemaining() []map[string]any {
 	}
 }
 
-func (p *BatchSpanProcessor) exportBatch(batch []map[string]any) bool {
-	if len(batch) == 0 {
-		return true
+// exportBatch returns (keepDraining, outagePaused).
+func (p *BatchSpanProcessor) exportBatch(items []queuedSpan, idempKey string, retainedAt time.Time, allowRequeue bool) (bool, bool) {
+	if len(items) == 0 {
+		return true, false
+	}
+	if idempKey == "" {
+		idempKey = NewTraceID()
 	}
 	ctx, cancel, preErr := p.exportContext()
 	if preErr != nil {
-		p.failedSpans.Add(int64(len(batch)))
-		p.notifyExportError(batch, preErr)
-		return false
+		p.failedSpans.Add(int64(len(items)))
+		p.notifyExportError(snapshotQueuedSpans(items), preErr)
+		return false, false
 	}
 	defer p.clearActiveCancel(cancel)
-	_, err := p.client.IngestSpans(ctx, batch)
-	if err != nil {
-		p.failedSpans.Add(int64(len(batch)))
-		p.notifyExportError(batch, err)
-		return ctx.Err() == nil && p.rootCtx.Err() == nil
+	payload := buildRawSpansBatchPayload(items)
+	raw, err := p.client.doRawWithIdempotencyKey(ctx, http.MethodPost, "/api/v1/spans/batch", payload, idempKey)
+	if err == nil {
+		var out map[string]any
+		if decErr := unmarshalJSONLossless(raw, &out); decErr != nil {
+			err = &responseDecodeError{err: decErr}
+		} else if out == nil {
+			err = &responseDecodeError{err: errors.New("expected JSON object response")}
+		}
 	}
-	p.exportedSpans.Add(int64(len(batch)))
-	return p.rootCtx.Err() == nil
+	if err != nil {
+		if allowRequeue && p.client.maxRetries > 0 && !p.isClosed() && ctx.Err() == nil && p.rootCtx.Err() == nil && isRetryableOutageErr(err) {
+			now := time.Now()
+			if retainedAt.IsZero() {
+				retainedAt = now
+			}
+			if now.Sub(retainedAt) < p.maxBatchAge {
+				p.pendingBatch = &pendingBatchState{
+					items:      items,
+					idempKey:   idempKey,
+					retainedAt: retainedAt,
+					lastErr:    err,
+				}
+				shift := p.outageAttempt
+				if shift > 10 {
+					shift = 10
+				}
+				delay := p.client.backoffBase * time.Duration(1<<shift)
+				if delay <= 0 || delay > p.client.backoffMax {
+					delay = p.client.backoffMax
+				}
+				p.outageAttempt++
+				p.outageUntil = now.Add(delay)
+				return false, true
+			}
+		}
+		if !retainedAt.IsZero() {
+			p.outageAttempt = 0
+			p.outageUntil = time.Time{}
+		}
+		p.failedSpans.Add(int64(len(items)))
+		p.notifyExportError(snapshotQueuedSpans(items), err)
+		return ctx.Err() == nil && p.rootCtx.Err() == nil, false
+	}
+	p.exportedSpans.Add(int64(len(items)))
+	p.outageAttempt = 0
+	p.outageUntil = time.Time{}
+	return p.rootCtx.Err() == nil, false
 }
 
 func (p *BatchSpanProcessor) run() {
 	defer func() {
 		p.rootCancel()
+		p.closeErrQueue()
 		close(p.doneCh)
 	}()
 	ticker := time.NewTicker(p.flushInterval)
 	defer ticker.Stop()
 
-	drainAll := func() bool {
+	expirePendingIfAgedOut := func() {
+		if p.pendingBatch == nil {
+			return
+		}
+		if time.Since(p.pendingBatch.retainedAt) < p.maxBatchAge {
+			return
+		}
+		pb := p.pendingBatch
+		p.pendingBatch = nil
+		p.outageAttempt = 0
+		p.outageUntil = time.Time{}
+		expErr := pb.lastErr
+		if expErr == nil {
+			expErr = errors.New("trajectdb pending batch exceeded maximum retention age")
+		}
+		p.failedSpans.Add(int64(len(pb.items)))
+		p.notifyExportError(snapshotQueuedSpans(pb.items), expErr)
+	}
+
+	flushPending := func(allowRequeue bool) (bool, bool) {
+		expirePendingIfAgedOut()
+		if p.pendingBatch == nil {
+			return true, false
+		}
+		pb := p.pendingBatch
+		p.pendingBatch = nil
+		return p.exportBatch(pb.items, pb.idempKey, pb.retainedAt, allowRequeue)
+	}
+
+	// drainSnapshot drains at most maxSpans items (plus pendingBatch) so steady traffic
+	// cannot starve Flush() or shrink batches indefinitely.
+	drainSnapshot := func(maxSpans int, fullBatchesOnly bool, allowRequeue bool) bool {
+		if ok, paused := flushPending(allowRequeue); !ok || paused {
+			return ok && !paused
+		}
+		drained := 0
 		for {
-			batch := p.drainBatch()
+			if fullBatchesOnly && len(p.queue) < p.maxBatchSize {
+				return true
+			}
+			rem := maxSpans - drained
+			if maxSpans > 0 && rem <= 0 {
+				return true
+			}
+			limit := p.maxBatchSize
+			if maxSpans > 0 && rem < limit {
+				limit = rem
+			}
+			batch := p.drainBatchUpTo(limit)
 			if len(batch) == 0 {
 				return true
 			}
-			if !p.exportBatch(batch) {
+			drained += len(batch)
+			ok, paused := p.exportBatch(batch, "", time.Time{}, allowRequeue)
+			if !ok || paused {
 				return false
 			}
 		}
@@ -628,29 +1110,63 @@ func (p *BatchSpanProcessor) run() {
 
 	for {
 		select {
+		case <-p.batchReady:
+			expirePendingIfAgedOut()
+			if p.pendingBatch != nil && time.Now().Before(p.outageUntil) {
+				continue
+			}
+			// Drain full batches promptly while keeping partial spans buffered until tick/Flush.
+			drainSnapshot(0, true, true)
 		case <-ticker.C:
-			drainAll()
+			expirePendingIfAgedOut()
+			if p.pendingBatch != nil && time.Now().Before(p.outageUntil) {
+				continue
+			}
+			snap := len(p.queue)
+			if snap > 0 || p.pendingBatch != nil {
+				drainSnapshot(snap, false, true)
+			}
 		case ack := <-p.flushReq:
-			drainAll()
+			expirePendingIfAgedOut()
+			snap := len(p.queue)
+			drainSnapshot(snap, false, true)
+			if p.pendingBatch != nil {
+				if p.pendingBatch.lastErr != nil {
+					ack <- fmt.Errorf("trajectdb flush incomplete: pending batch retained: %w", p.pendingBatch.lastErr)
+				} else {
+					ack <- errors.New("trajectdb flush incomplete: pending batch retained")
+				}
+			} else {
+				ack <- nil
+			}
 			close(ack)
 		case <-p.stopCh:
 			// Final bounded drain; every export inherits shutdownDeadline and rootCtx.
-			for {
-				batch := p.drainBatch()
-				if len(batch) == 0 {
-					break
-				}
-				if !p.exportBatch(batch) {
-					break
+			if ok, _ := flushPending(false); ok {
+				for {
+					batch := p.drainBatchUpTo(p.maxBatchSize)
+					if len(batch) == 0 {
+						break
+					}
+					if keepGoing, _ := p.exportBatch(batch, "", time.Time{}, false); !keepGoing {
+						break
+					}
 				}
 			}
-			if leftover := p.drainAllRemaining(); len(leftover) > 0 {
+			var leftover []queuedSpan
+			if p.pendingBatch != nil {
+				leftover = append(leftover, p.pendingBatch.items...)
+				p.pendingBatch = nil
+			}
+			leftover = append(leftover, p.drainAllRemaining()...)
+			if len(leftover) > 0 {
 				p.failedSpans.Add(int64(len(leftover)))
-				p.notifyExportError(leftover, errors.New("trajectdb BatchSpanProcessor closed with unsent spans"))
+				p.notifyExportError(snapshotQueuedSpans(leftover), errors.New("trajectdb BatchSpanProcessor closed with unsent spans"))
 			}
 			// Unblock any pending flush waiter.
 			select {
 			case ack := <-p.flushReq:
+				ack <- nil
 				close(ack)
 			default:
 			}
@@ -855,14 +1371,18 @@ func ParseRetryAfter(value string, maxDelay time.Duration, now time.Time) (time.
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path string, payload []byte) ([]byte, error) {
+	return c.doRawWithIdempotencyKey(ctx, method, path, payload, "")
+}
+
+func (c *Client) doRawWithIdempotencyKey(ctx context.Context, method, path string, payload []byte, explicitIdempKey string) ([]byte, error) {
 	url := c.baseURL + path
-	idempKey := ""
+	idempKey := explicitIdempKey
 	mutating := method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
 	canRetryAfterSend := true
 	if method == http.MethodPost {
 		var serverDeduped, autoRetryable bool
 		mutating, serverDeduped, autoRetryable = classifyPostRoute(path, payload)
-		if serverDeduped {
+		if idempKey == "" && serverDeduped {
 			idempKey = NewTraceID()
 		}
 		canRetryAfterSend = autoRetryable || idempKey != ""
@@ -906,7 +1426,7 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload []byte)
 			if sent && mutating && idempKey != "" {
 				outcomeAmbiguous = true
 			}
-			mayRetry := (!sent) || canRetryAfterSend
+			mayRetry := ((!sent) || canRetryAfterSend) && isRetryableOutageErr(err)
 			if mayRetry && attempt < c.maxRetries && ctx.Err() == nil {
 				if c.sleepBackoff(ctx, attempt, "") {
 					continue
@@ -924,7 +1444,7 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload []byte)
 			if mutating && idempKey != "" {
 				outcomeAmbiguous = true
 			}
-			if canRetryAfterSend && attempt < c.maxRetries && ctx.Err() == nil {
+			if canRetryAfterSend && isRetryableOutageErr(readErr) && attempt < c.maxRetries && ctx.Err() == nil {
 				if c.sleepBackoff(ctx, attempt, "") {
 					continue
 				}
@@ -958,16 +1478,27 @@ func (c *Client) doRaw(ctx context.Context, method, path string, payload []byte)
 				continue
 			}
 		}
-		if resp.StatusCode >= 400 {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			bodyStr := string(data)
+			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+				if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+					prefix := fmt.Sprintf("Unexpected HTTP %d redirect to %s", resp.StatusCode, loc)
+					if bodyStr != "" {
+						bodyStr = prefix + ": " + bodyStr
+					} else {
+						bodyStr = prefix
+					}
+				}
+			}
 			if isRetryableStatus && outcomeAmbiguous && idempKey != "" {
 				return nil, &AmbiguousWriteError{
 					IdempotencyKey: idempKey,
 					Path:           path,
 					Status:         resp.StatusCode,
-					Body:           string(data),
+					Body:           bodyStr,
 				}
 			}
-			return nil, &HTTPError{Status: resp.StatusCode, Body: string(data), Path: path}
+			return nil, &HTTPError{Status: resp.StatusCode, Body: bodyStr, Path: path}
 		}
 		return data, nil
 	}
@@ -1080,6 +1611,97 @@ func (c *Client) QueryArrowIPC(ctx context.Context, sql string) ([]byte, error) 
 	return c.doRaw(ctx, http.MethodPost, "/api/v1/flight/query", b)
 }
 
+func resolveParquetTargetPath(outPath string) (targetPath string, existingMode os.FileMode, exists bool, isRegular bool, err error) {
+	curr := outPath
+	const maxSymlinkHops = 40
+	for range maxSymlinkHops {
+		fi, lstatErr := os.Lstat(curr)
+		if lstatErr != nil {
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				return curr, 0, false, true, nil
+			}
+			return "", 0, false, false, lstatErr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			linkDest, rlErr := os.Readlink(curr)
+			if rlErr != nil {
+				return "", 0, false, false, rlErr
+			}
+			if !filepath.IsAbs(linkDest) {
+				linkDest = filepath.Join(filepath.Dir(curr), linkDest)
+			}
+			curr = linkDest
+			continue
+		}
+		if fi.IsDir() {
+			return "", 0, true, false, fmt.Errorf("trajectdb parquet output path %s is a directory", curr)
+		}
+		return curr, fi.Mode().Perm(), true, fi.Mode().IsRegular(), nil
+	}
+	return "", 0, false, false, fmt.Errorf("trajectdb parquet output path %s: too many levels of symbolic links", outPath)
+}
+
+func writeParquetAtomic(outPath string, raw []byte) error {
+	targetPath, existingMode, exists, isRegular, err := resolveParquetTargetPath(outPath)
+	if err != nil {
+		return err
+	}
+	if exists && !isRegular {
+		return os.WriteFile(targetPath, raw, existingMode)
+	}
+	dir := filepath.Dir(targetPath)
+	var tmp *os.File
+	if exists {
+		tmp, err = os.CreateTemp(dir, ".trajectdb-parquet-*.tmp")
+	} else {
+		// Create new file with mode 0644 masked by process umask.
+		for range 16 {
+			candidate := filepath.Join(dir, ".trajectdb-parquet-"+NewSpanID()+".tmp")
+			f, openErr := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+			if openErr == nil {
+				tmp = f
+				err = nil
+				break
+			}
+			err = openErr
+			if !errors.Is(openErr, os.ErrExist) {
+				break
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if exists {
+		if err := os.Chmod(tmpPath, existingMode); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // ExportParquet exports a SQL/ATQL query result directly as Zstd-compressed Apache Parquet v2.
 func (c *Client) ExportParquet(ctx context.Context, sql string, outPath string) ([]byte, error) {
 	b, err := json.Marshal(map[string]string{"sql": sql})
@@ -1091,7 +1713,7 @@ func (c *Client) ExportParquet(ctx context.Context, sql string, outPath string) 
 		return nil, err
 	}
 	if outPath != "" {
-		if err := os.WriteFile(outPath, raw, 0o644); err != nil {
+		if err := writeParquetAtomic(outPath, raw); err != nil {
 			return nil, err
 		}
 	}
