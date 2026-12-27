@@ -1033,12 +1033,23 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    expressions from the first row, using `span_attr_value` on unflushed spans, leaving the
 ///    fast path on segments with `incomplete_attr_index()` for dotted/`$` keys, hydrating
 ///    non-inline keys in top-N `ORDER BY` and single-node migrations).
+/// 5. Keeps a leading `$` that starts a key name (`$name`, `$items[0]`, `$a.b`) in
+///    [`crate::codec::json::strip_json_path_root`] across `JsonValue::json_path`,
+///    `resolve_json_nested_path`, and `eval_span_top_key_path`, stripping `$` only when it is
+///    the entire path or followed by `.` or `[`. This applies to span attributes, custom `JSON`
+///    columns, JSON extraction functions, `ORDER BY ... LIMIT` paths (`attributes.$x`,
+///    `tool_args.$x`), and row-policy columns (`$tenant`, `$a.b`). Leader-materialized built-in
+///    `INSERT` values follow `mat_level < LEVEL_DOTTED_ATTR_ROW_PATH` via
+///    [`with_worker_legacy_dotted_attr_row_path`], coordinator-computed `INSERT` values use the
+///    new rule immediately across all shard levels, and stored custom-table `TTL ... DELETE
+///    WHERE` rules keep reading `'$name'` as `name` at every level (use `'$.$name'` in TTL
+///    predicates to match literal `$name` under both rules).
 ///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
 /// the v1.13.2 planner hint, materialized view rewrite, fast-path, segment-prefilter,
-/// prefix-priority dotted attribute extraction, and whole-row span evaluation / `DELETE`
-/// behaviour so entries committed under earlier builds produce identical results across
-/// mixed-version replicas. Standalone single-node migrations use level-3 behaviour.
+/// prefix-priority dotted attribute extraction, leading-`$` path stripping, and whole-row span
+/// evaluation / `DELETE` behaviour so entries committed under earlier builds produce identical
+/// results across mixed-version replicas. Standalone single-node migrations use level-3 behaviour.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
 /// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging
@@ -1737,6 +1748,22 @@ pub(crate) fn legacy_optional_sensor_frame_pose_hz_active() -> bool {
 pub(crate) fn legacy_sql_ordinal_and_alias_rules_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_SQL_ORDINAL_AND_ALIAS_RULES)
         || WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES.with(Cell::get)
+}
+
+/// Run `f` with this thread's [`legacy_dotted_attr_row_path_active`] worker flag set to
+/// `legacy`, restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_dotted_attr_row_path<R>(
+    legacy: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.replace(legacy)));
+    f()
 }
 
 /// Run `f` with this thread's [`legacy_relational_type_coercion_active`] worker flag set to
@@ -4373,6 +4400,25 @@ mod tests {
             });
         }
         assert!(helper_checked_mig.load(Ordering::SeqCst));
+
+        // Explicit worker override toggles the gate and restores on return and unwind.
+        assert!(!legacy_dotted_attr_row_path_active());
+        with_worker_legacy_dotted_attr_row_path(true, || {
+            assert!(legacy_dotted_attr_row_path_active());
+            with_worker_legacy_dotted_attr_row_path(false, || {
+                assert!(!legacy_dotted_attr_row_path_active());
+            });
+            assert!(legacy_dotted_attr_row_path_active());
+        });
+        assert!(!legacy_dotted_attr_row_path_active());
+        let unwound = std::panic::catch_unwind(|| {
+            with_worker_legacy_dotted_attr_row_path(true, || {
+                assert!(legacy_dotted_attr_row_path_active());
+                panic!("unwind restore check");
+            });
+        });
+        assert!(unwound.is_err());
+        assert!(!legacy_dotted_attr_row_path_active());
     }
 
     /// Names of the `LEVEL_*` constants with the value 3. Real constants start at column 0.

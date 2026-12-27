@@ -15668,7 +15668,15 @@ impl CustomTableTtlPlan {
                 let cond_ok = match rule.where_expr.as_ref() {
                     None => true,
                     Some(e) => crate::query::executor::with_stored_ttl_allow_non_utc_tz(|| {
-                        crate::query::executor::eval_standalone_where_expr_checked(e, &row.data)
+                        crate::cluster::apply_level::with_worker_legacy_dotted_attr_row_path(
+                            true,
+                            || {
+                                crate::query::executor::eval_standalone_where_expr_checked(
+                                    e,
+                                    &row.data,
+                                )
+                            },
+                        )
                     })?,
                 };
                 if cond_ok {
@@ -148513,6 +148521,85 @@ mod compaction_rules_tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_ttl_keeps_dollar_reading() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let old_ts = now_secs() - 5 * DAY_SECS;
+        let after_expiry = secs_to_ns(old_ts + 2 * DAY_SECS);
+
+        let run_ttl_case = |label: &str,
+                            ttl_pred: &str,
+                            mode: Option<Option<u32>>,
+                            expected_left_id: i64| {
+            let dir = temp_dir(label);
+            let store = CustomTableStore::open(&dir).unwrap();
+            let mut schema = CustomTableSchema::new(
+                "ev",
+                vec![
+                    CustomColDef::new("id", CustomColType::Int64),
+                    CustomColDef::new("ts", CustomColType::Int64),
+                    CustomColDef::new("data", CustomColType::Json),
+                ],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            );
+            schema.ttl = Some(format!("ts + INTERVAL 1 DAY DELETE WHERE {ttl_pred}"));
+            store.create_table(schema, false).unwrap();
+            let r1 = CustomRow::from([
+                ("id".into(), JsonValue::Int(1)),
+                ("ts".into(), JsonValue::Int(old_ts)),
+                ("data".into(), json::parse(r#"{"$temp":"1"}"#).unwrap()),
+            ]);
+            let r2 = CustomRow::from([
+                ("id".into(), JsonValue::Int(2)),
+                ("ts".into(), JsonValue::Int(old_ts)),
+                ("data".into(), json::parse(r#"{"temp":"1"}"#).unwrap()),
+            ]);
+            store.insert_rows("ev", vec![r1, r2]).unwrap();
+            let rep = match mode {
+                None => store.compact_table("ev").unwrap(),
+                Some(None) => with_raft_apply_compaction_entry_for_test(0, 10, after_expiry, true, || {
+                    store.compact_table("ev").unwrap()
+                }),
+                Some(Some(level)) => {
+                    with_raft_apply_compaction_entry_for_test(0, 10 + u64::from(level), after_expiry, true, || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        store.compact_table("ev").unwrap()
+                    })
+                }
+            };
+            assert_eq!(
+                rep.ttl_expired, 1,
+                "{label} ({ttl_pred}, mode={mode:?}): expected exactly 1 expired row"
+            );
+            let left = ids(store.scan_rows("ev", false).unwrap());
+            assert_eq!(
+                left,
+                vec![expected_left_id],
+                "{label} ({ttl_pred}, mode={mode:?}): unexpected surviving row IDs"
+            );
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        };
+
+        let modes = [
+            ("direct", None),
+            ("stamped_unstamped", Some(None)),
+            ("stamped_level_1", Some(Some(1u32))),
+            ("stamped_level_2", Some(Some(LEVEL_DOTTED_ATTR_ROW_PATH - 1))),
+            ("stamped_level_3", Some(Some(LEVEL_DOTTED_ATTR_ROW_PATH))),
+        ];
+        for (name, mode) in modes {
+            // `data->'$temp' = '1'` preserves the pre-level-3 reading (`temp` expires, `$temp` stays)
+            // at every apply level and on direct compaction.
+            run_ttl_case(&format!("ttl_legacy_{name}"), "data->'$temp' = '1'", mode, 1);
+            // `data->'$.$temp' = '1'` explicitly targets `$temp` under both rules (`$temp` expires,
+            // `temp` stays) at every apply level and on direct compaction.
+            run_ttl_case(&format!("ttl_root_{name}"), "data->'$.$temp' = '1'", mode, 2);
+        }
     }
 
 }
