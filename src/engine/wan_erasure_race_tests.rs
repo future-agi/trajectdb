@@ -384,3 +384,223 @@ fn lww_write_paused_before_wan_flush_linearizes_with_delete_spans_and_purge_trac
     db_a.detach_wan_mesh();
     db_b.detach_wan_mesh();
 }
+
+
+#[test]
+fn lww_cold_purge_after_pause_flush_preserves_same_id_v2_segment() {
+    use crate::storage::compactor::StatelessCompactor;
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    struct TogglePutFailStore {
+        inner: InMemoryObjectStore,
+        fail_puts: AtomicBool,
+    }
+
+    impl TogglePutFailStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryObjectStore::new(),
+                fail_puts: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ObjectStore for TogglePutFailStore {
+        fn uri_root(&self) -> Result<Option<String>> {
+            self.inner.uri_root()
+        }
+        fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            if self.fail_puts.load(AtomicOrdering::SeqCst) {
+                return Err(DbError::Storage("injected put failure".into()));
+            }
+            self.inner.put(key, bytes)
+        }
+        fn put_if_none_match(&self, key: &str, bytes: &[u8]) -> Result<bool> {
+            if self.fail_puts.load(AtomicOrdering::SeqCst) {
+                return Err(DbError::Storage("injected cas failure".into()));
+            }
+            self.inner.put_if_none_match(key, bytes)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    // Exercise both:
+    // - upload_succeeds=true: `flush()` uploads v2 as remote seg 3 and reconciles compactor
+    //   remote seg 3 so two cold segments share segment_id 3 with distinct paths.
+    // - upload_succeeds=false: `flush()` leaves v2 in local seg 3 while manifest refresh mounts
+    //   compactor remote seg 3 so a cold segment and a local segment share segment_id 3.
+    for upload_succeeds in [true, false] {
+        let tag = if upload_succeeds {
+            "remote_dup3"
+        } else {
+            "local_dup3"
+        };
+        let writer_dir = TempDir::new(&format!("cold_purge_race_{tag}"));
+        let comp_dir = TempDir::new(&format!("cold_purge_comp_{tag}"));
+        let reader_dir = TempDir::new(&format!("cold_purge_reader_{tag}"));
+        let toggle_store = Arc::new(TogglePutFailStore::new());
+        let store: Arc<dyn ObjectStore> = toggle_store.clone();
+        let prefix = format!("wan-race/cold-purge-dup-id-{tag}");
+
+        let open_writer = || {
+            let mut cfg = DbConfig::new(&writer_dir.0).with_manifest_poll_interval_ms(60_000);
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = prefix.clone();
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+
+        let db = open_writer();
+
+        // 1. Upload file 1 (trace 1 v1) and file 2 (trace 2 v1).
+        db.ingest_spans_lww(vec![lww_span(1, 1, "u1", "trace1_v1", "T1_V1", 1)])
+            .unwrap();
+        db.flush().unwrap();
+
+        db.ingest_spans_lww(vec![lww_span(2, 2, "u2", "trace2_v1", "T2_V1", 1)])
+            .unwrap();
+        db.flush().unwrap();
+
+        // 2. External compactor merges files 1 & 2 into remote file 3; writer has NOT refreshed yet.
+        let compactor = StatelessCompactor::new(
+            format!("compactor-{tag}"),
+            Arc::clone(&store),
+            &prefix,
+            &comp_dir.0,
+            None,
+        )
+        .unwrap();
+        let rep = compactor.compact_once(8, 100_000).unwrap();
+        assert!(rep.committed);
+        assert_eq!(rep.retired_keys.len(), 2);
+
+        // 3. Write version 2 of trace 1, pause right after Phase 5a commit (before Phase 5b).
+        let (committed_rx, resume_tx) = pause_next_lww_live_commit(&db);
+        let db_writer = Arc::clone(&db);
+        let writer = std::thread::spawn(move || {
+            db_writer
+                .ingest_spans_lww(vec![lww_span(1, 1, "u1", "trace1_v2", "T1_V2", 2)])
+                .unwrap()
+        });
+        committed_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("LWW writer must reach post-commit pause hook");
+
+        // 4. Flush while paused so version 2 lands in a segment numbered 3 alongside compactor seg 3.
+        if upload_succeeds {
+            db.flush().unwrap();
+        } else {
+            toggle_store.fail_puts.store(true, AtomicOrdering::SeqCst);
+            assert!(db.flush().is_err());
+            toggle_store.fail_puts.store(false, AtomicOrdering::SeqCst);
+            db.refresh_object_store_manifest().unwrap();
+        }
+
+        // Confirm the exact numeric segment_id 3 collision with two distinct paths is mounted.
+        {
+            let guard = db.inner.read().unwrap();
+            let seg3_paths: Vec<PathBuf> = guard
+                .columnar
+                .segments
+                .iter()
+                .filter(|s| s.zonemap.segment_id == 3)
+                .map(|s| s.path.clone())
+                .collect();
+            assert_eq!(
+                seg3_paths.len(),
+                2,
+                "{tag}: expected two mounted segments sharing numeric segment_id 3, got {seg3_paths:?}"
+            );
+            assert_ne!(
+                seg3_paths[0], seg3_paths[1],
+                "{tag}: duplicate segment_id 3 segments must have distinct paths"
+            );
+        }
+
+        // 5. Resume Phase 5b and verify trace 1 has exactly one row (version 2) and trace 2 stays.
+        resume_tx.send(()).unwrap();
+        writer.join().unwrap();
+
+        let assert_ok = |check_db: &TrajectDb, stage: &str| {
+            let t1_hex = TraceId([1u8; 16]).to_hex();
+            let t2_hex = TraceId([2u8; 16]).to_hex();
+            assert_eq!(
+                count_query(check_db, "SELECT COUNT(*) FROM spans"),
+                2,
+                "{tag}/{stage}: expected 2 total spans (trace 1 v2 and trace 2 v1)"
+            );
+            let r1 = check_db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE trace_id = '{t1_hex}'"
+                ))
+                .unwrap();
+            assert_eq!(
+                r1.rows.len(),
+                1,
+                "{tag}/{stage}: trace 1 must have exactly 1 row, got {:?}",
+                r1.rows
+            );
+            assert_eq!(
+                r1.rows[0][0],
+                JsonValue::String("trace1_v2".into()),
+                "{tag}/{stage}: trace 1 must hold version 2"
+            );
+            assert_eq!(
+                r1.rows[0][1],
+                JsonValue::String("T1_V2".into()),
+                "{tag}/{stage}: trace 1 output_text must hold version 2"
+            );
+            let r2 = check_db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE trace_id = '{t2_hex}'"
+                ))
+                .unwrap();
+            assert_eq!(
+                r2.rows.len(),
+                1,
+                "{tag}/{stage}: trace 2 must remain intact, got {:?}",
+                r2.rows
+            );
+            assert_eq!(r2.rows[0][0], JsonValue::String("trace2_v1".into()));
+        };
+
+        assert_ok(&db, "immediate");
+        db.flush().unwrap();
+        assert_ok(&db, "after_flush");
+        drop(db);
+
+        let reopened = open_writer();
+        assert_ok(&reopened, "after_reopen");
+        drop(reopened);
+
+        let mut reader_cfg = DbConfig::new(&reader_dir.0)
+            .with_read_only(true)
+            .with_manifest_poll_interval_ms(60_000);
+        reader_cfg.cold_store = Some(Arc::clone(&store));
+        reader_cfg.object_store_primary = true;
+        reader_cfg.object_store_prefix = prefix.clone();
+        let reader = TrajectDb::open(reader_cfg).unwrap();
+        assert_ok(&reader, "new_reader");
+    }
+}
