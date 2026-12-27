@@ -4521,6 +4521,11 @@ pub struct TrajectDb {
     raft_apply_level_shards: Arc<Mutex<BTreeMap<u32, u32>>>,
     /// Number of matching ingest batches applied to rollup views since last `.timv` checkpoint.
     rollup_batches_since_checkpoint: Arc<AtomicUsize>,
+    /// Set when span rows were appended to the main WAL without being fed to rollup views
+    /// (replicated WAL shipping or a delete-mark append that returned early before view
+    /// retraction). While set, live ingest and rollup fills leave per-view `fed_lsn` unchanged
+    /// until the next open replays the WAL.
+    rollup_wal_has_unfed_rows: Arc<AtomicBool>,
     /// Serializes `.timv` saves so each one subtracts only the batches it counted before
     /// taking its snapshot.
     rollup_save_lock: Arc<Mutex<()>>,
@@ -6817,6 +6822,7 @@ impl TrajectDb {
                 )));
             }
         }
+        let stale_rollup_fed_lsn = rollup_engine.reset_fed_lsn_above(wal.last_lsn())?;
         let last_replicated_lsn = if read_only {
             0
         } else {
@@ -7044,7 +7050,7 @@ impl TrajectDb {
         let allow_replay_eqver = replay_apply_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
         let mut mv_replay_spans: Vec<Span> = Vec::new();
-        let mut rollup_replay_spans: Vec<Span> = Vec::new();
+        let mut rollup_replay_spans: Vec<(u64, Span)> = Vec::new();
         let mut pre_mv_wm_spans: Vec<Span> = Vec::new();
         let mut pre_rollup_wm_spans: Vec<Span> = Vec::new();
         let mut mv_replay_scores: Vec<EvalScore> = Vec::new();
@@ -7295,7 +7301,7 @@ impl TrajectDb {
                             }
                             if has_rollups_at_open {
                                 if entry.lsn > rollup_replay_floor {
-                                    rollup_replay_spans.push(sp.clone());
+                                    rollup_replay_spans.push((entry.lsn, sp.clone()));
                                 } else if allow_replay_eqver {
                                     pre_rollup_wm_spans.push(sp.clone());
                                 }
@@ -7488,7 +7494,7 @@ impl TrajectDb {
                             // a failed save keeps the WAL instead of pruning it. Rollups skip a
                             // span they already hold at the same version.
                             if has_rollups_at_open && entry.lsn > rollup_replay_floor {
-                                rollup_replay_spans.push(sp);
+                                rollup_replay_spans.push((entry.lsn, sp));
                             }
                         }
                 }
@@ -9018,45 +9024,49 @@ impl TrajectDb {
         // rollups start dirty so no flush prunes the WAL they need before a save succeeds
         // .
         let mut rollup_replay_unsaved = false;
-        if has_rollups_at_open && !rebuild_views && !rollup_replay_spans.is_empty() {
-            if allow_replay_eqver {
-                let seen_ok = rollup_engine.spans_with_live_seen_in_all_rollups(&rollup_replay_spans);
-                if !seen_ok.is_empty() {
-                    rollup_replay_spans = filter_identical_replay_spans(
-                        rollup_replay_spans,
-                        &columnar.segments,
-                        &pre_rollup_wm_spans,
-                        &seen_ok,
-                        &merkle.read_handle(),
-                        replay_ingest_flags,
-                        replay_apply_level.is_some(),
-                    );
-                }
-            }
+        if has_rollups_at_open && !rebuild_views {
+            let mut matched = 0usize;
             if !rollup_replay_spans.is_empty() {
-                let mut matched = rollup_engine.ingest_batch_counted(&rollup_replay_spans)?;
-                if has_global_rollup_views.load(Ordering::Acquire) {
-                    let tagged: Vec<Span> = rollup_replay_spans
-                        .iter()
-                        .filter(|s| !s.routing_tenant().is_empty())
-                        .cloned()
-                        .collect();
-                    if !tagged.is_empty() {
-                        matched += rollup_engine.ingest_batch_global(&tagged)?;
-                    }
-                }
-                if matched > 0 {
-                    if let Err(e) = rollup_engine.save_snapshot(&rollup_path, key_ring.as_ref()) {
-                        eprintln!("[trajectdb] rollup WAL-replay checkpoint warning: {e}");
-                        rollup_replay_unsaved = true;
-                    } else {
-                        let _ = write_watermark_atomic(
-                            &rollup_watermark_path,
-                            &wal.last_lsn().to_string(),
+                if allow_replay_eqver {
+                    let seen_ok =
+                        rollup_engine.spans_with_live_seen_in_all_rollups(&rollup_replay_spans);
+                    if !seen_ok.is_empty() {
+                        rollup_replay_spans = filter_identical_replay_spans_with_lsn(
+                            rollup_replay_spans,
+                            &columnar.segments,
+                            &pre_rollup_wm_spans,
+                            &seen_ok,
+                            &merkle.read_handle(),
+                            replay_ingest_flags,
+                            replay_apply_level.is_some(),
                         );
                     }
                 }
+                if !rollup_replay_spans.is_empty() {
+                    matched = rollup_engine.replay_wal_spans(
+                        &rollup_replay_spans,
+                        has_global_rollup_views.load(Ordering::Acquire),
+                    )?;
+                }
             }
+            if !read_only && (matched > 0 || stale_rollup_fed_lsn > 0) {
+                let wal_end = wal.last_lsn();
+                rollup_engine.advance_all_fed_lsn(wal_end)?;
+                if let Err(e) = rollup_engine.save_snapshot(&rollup_path, key_ring.as_ref()) {
+                    eprintln!("[trajectdb] rollup WAL-replay checkpoint warning: {e}");
+                    rollup_replay_unsaved = true;
+                    if stale_rollup_fed_lsn > 0 {
+                        wal.fast_forward_lsn(stale_rollup_fed_lsn);
+                    }
+                } else {
+                    let _ = write_watermark_atomic(
+                        &rollup_watermark_path,
+                        &wal_end.to_string(),
+                    );
+                }
+            }
+        } else if !read_only && stale_rollup_fed_lsn > 0 {
+            wal.fast_forward_lsn(stale_rollup_fed_lsn);
         }
         drop(_legacy_eqver_view_replay_guard);
 
@@ -10040,6 +10050,7 @@ impl TrajectDb {
             rollup_batches_since_checkpoint: Arc::new(AtomicUsize::new(usize::from(
                 rollup_replay_unsaved,
             ))),
+            rollup_wal_has_unfed_rows: Arc::new(AtomicBool::new(false)),
             rollup_save_lock: Arc::new(Mutex::new(())),
             rollup_bg_fills,
             _rollup_bg_fills_guard: rollup_bg_fills_guard,
@@ -17362,13 +17373,21 @@ impl TrajectDb {
             );
             self.mv_catalog.invalidate_span_state_corrupt();
         }
+        let rollup_fed_through = (self.active_ingest_writers.load(Ordering::Acquire) == 1
+            && !self.rollup_wal_has_unfed_rows.load(Ordering::Acquire))
+            .then_some(ack.max_lsn);
+        #[cfg(test)]
+        if rollup_spans.is_some() || late_rollup_spans.is_some() {
+            rollup_backfill_tests::pause_plain_write_before_rollup_feed(self.instance_id);
+        }
         if let (Some(r_feed), Some(guard)) = (rollup_spans, &rollup_guard)
-            && let Err(e) = self.feed_incremental_rollups(&r_feed, guard)
+            && let Err(e) =
+                self.feed_incremental_rollups_through(&r_feed, guard, rollup_fed_through)
         {
             eprintln!("[trajectdb] post-commit rollup update error (local spans already accepted={accepted}): {e}");
         }
         if let Some(r_feed) = late_rollup_spans {
-            self.feed_incremental_rollups_unsaved(&r_feed);
+            self.feed_incremental_rollups_unsaved_through(&r_feed, rollup_fed_through);
         }
 
         drop(cut);
@@ -18330,6 +18349,8 @@ impl TrajectDb {
                 let tde_lock_arc = self.tde_transition_lock.clone();
                 let bg_state = self.bg_flush_state.clone();
                 let alerts_arc = self.streaming_alerts.clone();
+                #[cfg(test)]
+                let bg_instance_id = self.instance_id;
                 let spawn_res = std::thread::Builder::new()
                     .name(format!("tdb-bg-flush-{}", job.seg_id))
                     .spawn(move || {
@@ -18389,6 +18410,8 @@ impl TrajectDb {
                         } else {
                             true
                         };
+                        #[cfg(test)]
+                        rollup_backfill_tests::pause_bg_flush_before_rollup_save(bg_instance_id);
                         let rollup_sync_ok = if job.has_rollups {
                             if let Ok(_tde) = tde_lock_arc.read()
                                 && let Ok(_save) = rollup_save_lock_arc.lock()
@@ -31640,6 +31663,7 @@ impl TrajectDb {
                             db.lww_tombstones
                                 .advance_floor_lsn(predicted_lsn, tomb_kr.as_ref())?;
                         }
+                        self.rollup_wal_has_unfed_rows.store(true, Ordering::Release);
                         let lsn = db.wal.append(WalRecordType::Span, &wal_bin)?;
                         // Applied rows are never reconciled against this store's other versions
                         // (followers and PITR restores both land here), so a span with any LWW
@@ -44424,6 +44448,7 @@ impl TrajectDb {
                         db.data_generation.fetch_add(1, Ordering::Relaxed);
                         // Phase 5a may already have committed newer live versions whose
                         // superseded copies are still stored: keep those hidden.
+                        self.rollup_wal_has_unfed_rows.store(true, Ordering::Release);
                         if !live_updates_to_prune.is_empty() {
                             set_lww_dedup_needed_durable(&db);
                         }
@@ -44614,13 +44639,16 @@ impl TrajectDb {
             if db.use_durable_lww_tombstones() {
                 let tomb_lsn = db.wal.last_lsn();
                 let tomb_kr = db.config.resolved_key_ring();
-                if !live_updates_to_prune.is_empty() || !tombstones_to_apply.is_empty() {
-                    let _ = db.lww_tombstones.apply_batch(
+                if (!live_updates_to_prune.is_empty() || !tombstones_to_apply.is_empty())
+                    && let Err(e) = db.lww_tombstones.apply_batch(
                         live_updates_to_prune.iter().map(|(k, &v)| (k, v)),
                         tombstones_to_apply.iter().map(|(k, &v)| (k, v)),
                         tomb_lsn,
                         tomb_kr.as_ref(),
-                    )?;
+                    )
+                {
+                    self.rollup_wal_has_unfed_rows.store(true, Ordering::Release);
+                    return Err(e);
                 }
             } else {
                 for key in live_updates_to_prune.keys() {
@@ -44638,8 +44666,10 @@ impl TrajectDb {
                 {
                     let tomb_lsn = db.wal.last_lsn();
                     let tomb_kr = db.config.resolved_key_ring();
-                    db.lww_tombstones
-                        .advance_floor_lsn(tomb_lsn, tomb_kr.as_ref())?;
+                    if let Err(e) = db.lww_tombstones.advance_floor_lsn(tomb_lsn, tomb_kr.as_ref()) {
+                        self.rollup_wal_has_unfed_rows.store(true, Ordering::Release);
+                        return Err(e);
+                    }
                 }
             }
             if !superseded_merkle_refs.is_empty()
@@ -44676,6 +44706,10 @@ impl TrajectDb {
             }
             drop(db);
             crate::fault_hooks::crash_point("lww_after_delete_before_feed");
+            #[cfg(test)]
+            if !winning_tombstones.is_empty() {
+                rollup_backfill_tests::pause_lww_delete_before_rollup_feed(self.instance_id);
+            }
             // Superseded live updates were already retracted via
             // `ingest_spans_internal(live_to_insert)`.
             self.feed_lww_tombstones_to_views(&winning_tombstones);
@@ -46263,12 +46297,35 @@ fn filter_identical_replay_spans(
     flags: IngestPrepFlags,
     replicated_cost_mode: bool,
 ) -> Vec<Span> {
+    filter_identical_replay_spans_with_lsn(
+        replay_spans.into_iter().map(|sp| (0u64, sp)).collect(),
+        segments,
+        pre_wm_spans,
+        seen_ok,
+        merkle,
+        flags,
+        replicated_cost_mode,
+    )
+    .into_iter()
+    .map(|(_, sp)| sp)
+    .collect()
+}
+
+fn filter_identical_replay_spans_with_lsn(
+    replay_spans: Vec<(u64, Span)>,
+    segments: &[Arc<ColumnarSegment>],
+    pre_wm_spans: &[Span],
+    seen_ok: &HashSet<usize>,
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+    flags: IngestPrepFlags,
+    replicated_cost_mode: bool,
+) -> Vec<(u64, Span)> {
     use crate::storage::columnar_seg::ColMask;
 
     let mut candidate_keys: HashSet<SpanLwwKey> = HashSet::new();
     let mut id_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
     for &idx in seen_ok {
-        if let Some(sp) = replay_spans.get(idx)
+        if let Some((_, sp)) = replay_spans.get(idx)
             && !sp.span_id.is_zero()
             && !span_is_deleted(sp)
         {
@@ -46384,7 +46441,7 @@ fn filter_identical_replay_spans(
     let allow_eqver_replay = crate::cluster::apply_level::equal_version_span_replace_active();
     let mut mutated_in_replay: HashSet<SpanLwwKey> = HashSet::new();
     let mut kept = Vec::with_capacity(replay_spans.len());
-    for (idx, mut sp) in replay_spans.into_iter().enumerate() {
+    for (idx, (lsn, mut sp)) in replay_spans.into_iter().enumerate() {
         if seen_ok.contains(&idx) && !sp.span_id.is_zero() && !span_is_deleted(&sp) {
             let key = sp.lww_key();
             let in_ver = span_lww_version(&sp);
@@ -46439,7 +46496,7 @@ fn filter_identical_replay_spans(
             }
             mutated_in_replay.insert(key);
         }
-        kept.push(sp);
+        kept.push((lsn, sp));
     }
     kept
 }
@@ -63905,6 +63962,9 @@ enum RollupFillSource {
         /// only), so it leaves out the spans held only in them. Read under the same engine
         /// lock as `segments`.
         misses_cold: bool,
+        /// Main WAL tip LSN read under the same engine lock as the pinned spans (`None` while
+        /// the WAL holds unfed span rows or when detached cold segments are missing).
+        wal_lsn: Option<u64>,
     },
     Stateless(Vec<crate::storage::stateless_ingest::StatelessSegmentMeta>),
 }
@@ -64027,6 +64087,7 @@ struct RollupBackfillRunner {
     storage_root: PathBuf,
     rollup_watermark_path: PathBuf,
     inner: Arc<RwLock<DbInner>>,
+    memtable_flush_gate: Arc<RwLock<()>>,
     tde_transition_lock: Arc<RwLock<()>>,
     tde_required: Arc<AtomicBool>,
     rollup_engine: Arc<IncrementalRollupEngine>,
@@ -64140,6 +64201,119 @@ impl RollupBackfillRunner {
         }
     }
 
+    /// Check stored live rows hidden by an LWW delete mark against filling views at level >=
+    /// `LEVEL_ROLLUP_FILL_REFUSAL`. Synchronizes past in-flight delete writers via
+    /// `memtable_flush_gate.write()` before loading view records, and hydrates attributes only for
+    /// hidden rows with a losing record (failing closed on missing blobs unless another `WHERE`
+    /// filter rejects the row).
+    fn check_hidden_fill_rows(
+        &self,
+        fills: &[RollupBackfill],
+        hidden_live: &mut [Span],
+        merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+        is_stopped: &impl Fn() -> bool,
+    ) -> Result<()> {
+        let mut matching_fills: Vec<(&RollupBackfill, Vec<usize>)> = Vec::new();
+        for fill in fills {
+            if !self.rollup_engine.is_fill_current(fill)
+                || !self.rollup_engine.needs_lost_fill_check(fill)
+            {
+                continue;
+            }
+            let tenant_id = fill.tenant_id();
+            let indices: Vec<usize> = hidden_live
+                .iter()
+                .enumerate()
+                .filter(|(_, sp)| {
+                    !sp.is_lww_deleted()
+                        && (tenant_id.is_empty() || tenant_id == sp.routing_tenant().as_ref())
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !indices.is_empty() {
+                matching_fills.push((fill, indices));
+            }
+        }
+        if matching_fills.is_empty() {
+            return Ok(());
+        }
+        // Views receive the delete only after the LWW delete mark is recorded, while the writer
+        // still holds `memtable_flush_gate` (shared for plain writes, exclusive for LWW ingest).
+        // Taking and releasing the exclusive gate guarantees every writer whose mark is visible
+        // above has finished feeding the rollup views before we load their per-span records.
+        {
+            let _gate = self
+                .memtable_flush_gate
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        }
+        if is_stopped() {
+            return Ok(());
+        }
+        let mut per_fill_lost: Vec<(&RollupBackfill, Vec<usize>)> = Vec::new();
+        let mut needed_row_indices: Vec<usize> = Vec::new();
+        for (fill, indices) in matching_fills {
+            if !self.rollup_engine.is_fill_current(fill) {
+                continue;
+            }
+            let lost = self
+                .rollup_engine
+                .lost_hidden_fill_row_indices(fill, hidden_live, &indices)?;
+            if !lost.is_empty() {
+                needed_row_indices.extend_from_slice(&lost);
+                per_fill_lost.push((fill, lost));
+            }
+        }
+        if per_fill_lost.is_empty() {
+            return Ok(());
+        }
+        needed_row_indices.sort_unstable();
+        needed_row_indices.dedup();
+        let mut missing_by_row: HashMap<usize, HashSet<String>> = HashMap::new();
+        for &row_idx in &needed_row_indices {
+            let sp = &mut hidden_live[row_idx];
+            let mut missing_keys: HashSet<String> = HashSet::new();
+            for (key, value) in sp.attributes.iter_mut() {
+                if !value.as_str().is_some_and(|v| {
+                    v.starts_with(ATTR_CDC_STR_PREFIX) || v.starts_with(ATTR_CDC_JSON_PREFIX)
+                }) {
+                    continue;
+                }
+                let needed = per_fill_lost.iter().any(|(f, lost)| {
+                    lost.binary_search(&row_idx).is_ok() && f.reads_lost_fill_attribute(key)
+                });
+                if !needed {
+                    continue;
+                }
+                match hydrate_attr_value_inner(value, merkle) {
+                    Ok(_) => {}
+                    Err(DbError::NotFound(_)) => {
+                        missing_keys.insert(key.clone());
+                    }
+                    Err(DbError::Io(ref io)) if io.kind() == std::io::ErrorKind::NotFound => {
+                        missing_keys.insert(key.clone());
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !missing_keys.is_empty() {
+                missing_by_row.insert(row_idx, missing_keys);
+            }
+        }
+        for (fill, lost) in per_fill_lost {
+            if !self.rollup_engine.is_fill_current(fill) {
+                continue;
+            }
+            self.rollup_engine.apply_lost_hidden_fill_rows(
+                fill,
+                hidden_live,
+                &lost,
+                &missing_by_row,
+            )?;
+        }
+        Ok(())
+    }
+
     fn fill_rollup_views(
         &self,
         fills: &[RollupBackfill],
@@ -64207,6 +64381,7 @@ impl RollupBackfillRunner {
                 mem,
                 merkle,
                 misses_cold: _,
+                wal_lsn,
             } => {
                 let kr = self.require_unlocked_tde_keyring()?;
                 let mut attrs: HashMap<String, bool> = HashMap::new();
@@ -64221,7 +64396,7 @@ impl RollupBackfillRunner {
                         if is_stopped() {
                             return Ok(());
                         }
-                        let mut kept: Vec<Span> = {
+                        let (mut kept, mut hidden_live): (Vec<Span>, Vec<Span>) = {
                             let (tomb_snap, tomb_kr) = {
                                 let db = self
                                     .inner
@@ -64233,7 +64408,7 @@ impl RollupBackfillRunner {
                                 )
                             };
                             if tomb_snap.is_empty() {
-                                batch.to_vec()
+                                (batch.to_vec(), Vec::new())
                             } else {
                                 let keys: Vec<SpanLwwKey> = batch
                                     .iter()
@@ -64241,24 +64416,52 @@ impl RollupBackfillRunner {
                                     .map(Span::lww_key)
                                     .collect();
                                 let tombs = tomb_snap.lookup_many(keys.iter(), tomb_kr.as_ref())?;
-                                batch
-                                    .iter()
-                                    .filter(|sp| {
-                                        sp.span_id.is_zero()
-                                            || tombs
-                                                .get(&sp.lww_key())
-                                                .is_none_or(|&t| t < span_lww_version(sp))
-                                    })
-                                    .cloned()
-                                    .collect()
+                                let track_hidden = fills.iter().any(|f| {
+                                    self.rollup_engine.is_fill_current(f)
+                                        && self.rollup_engine.needs_lost_fill_check(f)
+                                });
+                                let mut kept = Vec::with_capacity(batch.len());
+                                let mut hidden_live = Vec::new();
+                                for sp in batch.iter() {
+                                    let hidden = !sp.span_id.is_zero()
+                                        && tombs
+                                            .get(&sp.lww_key())
+                                            .is_some_and(|&t| t >= span_lww_version(sp));
+                                    if !hidden {
+                                        kept.push(sp.clone());
+                                    } else if track_hidden && !sp.is_lww_deleted() {
+                                        hidden_live.push(sp.clone());
+                                    }
+                                }
+                                (kept, hidden_live)
                             }
                         };
+                        if !hidden_live.is_empty() {
+                            self.check_hidden_fill_rows(
+                                fills,
+                                &mut hidden_live,
+                                &merkle,
+                                &is_stopped,
+                            )?;
+                            if is_stopped() {
+                                return Ok(());
+                            }
+                        }
                         hydrate_view_attributes(&mut kept, &merkle, &mut attrs, |key| {
                             fills.iter().any(|f| f.reads_attribute(key))
                         })?;
                         feed(kept.as_slice())
                     },
                 )?;
+                if !is_stopped()
+                    && let Some(lsn) = wal_lsn
+                {
+                    for fill in fills {
+                        if self.rollup_engine.is_fill_current(fill) {
+                            self.rollup_engine.advance_fill_fed_lsn(fill, lsn)?;
+                        }
+                    }
+                }
             }
         }
         Ok(!is_stopped())
@@ -65400,16 +65603,27 @@ impl TrajectDb {
     /// checkpoint, and the caller claims that checkpoint or, while no published bundle lists
     /// covered segments, saves and publishes the snapshot after its span guards drop.
     fn feed_incremental_rollups_unsaved(&self, spans: &[Span]) -> bool {
+        self.feed_incremental_rollups_unsaved_through(spans, None)
+    }
+
+    fn feed_incremental_rollups_unsaved_through(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> bool {
         if spans.is_empty() {
             return false;
         }
-        let fed = self.rollup_engine.ingest_batch_counted(spans).and_then(|n| {
-            if self.has_global_rollup_views.load(Ordering::Acquire) {
-                Ok(n + self.feed_global_rollup_views(spans)?)
-            } else {
-                Ok(n)
-            }
-        });
+        let fed = self
+            .rollup_engine
+            .ingest_batch_counted_through(spans, fed_through)
+            .and_then(|n| {
+                if self.has_global_rollup_views.load(Ordering::Acquire) {
+                    Ok(n + self.feed_global_rollup_views_through(spans, fed_through)?)
+                } else {
+                    Ok(n)
+                }
+            });
         match fed {
             Ok(0) => false,
             Ok(_) => {
@@ -65446,13 +65660,24 @@ impl TrajectDb {
         spans: &[Span],
         guard: &std::sync::RwLockReadGuard<'_, ()>,
     ) -> Result<usize> {
+        self.feed_incremental_rollups_through(spans, guard, None)
+    }
+
+    fn feed_incremental_rollups_through(
+        &self,
+        spans: &[Span],
+        guard: &std::sync::RwLockReadGuard<'_, ()>,
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
         const ROLLUP_CHECKPOINT_EVERY: usize = 64;
         if spans.is_empty() || !self.has_rollup_views.load(Ordering::Acquire) {
             return Ok(0);
         }
-        let mut matched = self.rollup_engine.ingest_batch_counted(spans)?;
+        let mut matched = self
+            .rollup_engine
+            .ingest_batch_counted_through(spans, fed_through)?;
         if self.has_global_rollup_views.load(Ordering::Acquire) {
-            matched += self.feed_global_rollup_views(spans)?;
+            matched += self.feed_global_rollup_views_through(spans, fed_through)?;
         }
         if matched == 0 {
             return Ok(0);
@@ -65485,13 +65710,23 @@ impl TrajectDb {
     /// Untagged spans (`routing_tenant().is_empty()`) were already routed into `""` views by
     /// `self.rollup_engine.ingest_batch_counted(spans)`.
     fn feed_global_rollup_views(&self, spans: &[Span]) -> Result<usize> {
+        self.feed_global_rollup_views_through(spans, None)
+    }
+
+    fn feed_global_rollup_views_through(
+        &self,
+        spans: &[Span],
+        fed_through: Option<u64>,
+    ) -> Result<usize> {
         let tagged: Vec<Span> = spans
             .iter()
             .filter(|s| !s.routing_tenant().is_empty())
             .cloned()
             .collect();
         if !tagged.is_empty() {
-            return self.rollup_engine.ingest_batch_global(&tagged);
+            return self
+                .rollup_engine
+                .ingest_batch_global_through(&tagged, fed_through);
         }
         Ok(0)
     }
@@ -65513,6 +65748,7 @@ impl TrajectDb {
             storage_root: self.storage_root.clone(),
             rollup_watermark_path: self.rollup_watermark_path.clone(),
             inner: Arc::clone(&self.inner),
+            memtable_flush_gate: Arc::clone(&self.memtable_flush_gate),
             tde_transition_lock: Arc::clone(&self.tde_transition_lock),
             tde_required: Arc::clone(&self.tde_required),
             rollup_engine: Arc::clone(&self.rollup_engine),
@@ -65539,6 +65775,20 @@ impl TrajectDb {
         &self,
     ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         rollup_backfill_tests::pause_next_create(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_lww_delete_before_rollup_feed(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        rollup_backfill_tests::pause_next_lww_delete_before_rollup_feed(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_plain_write_before_rollup_feed(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        rollup_backfill_tests::pause_next_plain_write_before_rollup_feed(self)
     }
 
     /// Create an O(1) incremental rollup materialized view and backfill it from stored spans.
@@ -65713,11 +65963,14 @@ impl TrajectDb {
         if misses_cold && let Some(fill) = create_fill {
             self.rollup_engine.mark_fill_needing_rebuild(fill)?;
         }
+        let wal_lsn = (!misses_cold && !self.rollup_wal_has_unfed_rows.load(Ordering::Acquire))
+            .then(|| db.wal.last_lsn());
         Ok(RollupFillSource::Local {
             segments: db.columnar.in_write_order_or_id(),
             mem: db.snapshot_all_memtable(),
             merkle: db.merkle.read_handle(),
             misses_cold,
+            wal_lsn,
         })
     }
 
