@@ -6669,6 +6669,157 @@ fn send_keyed_write_rerouting_stale(
 /// Per-shard outcome of a span batch write: shard, dual-write copy, span count, reply.
 type SpanBatchOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
 
+/// Compute a concrete non-zero `start_ns` for a span JSON row whose caller omitted start time
+/// before forwarding across Multi-Raft or rebalance dual-write: uses the row's parsed start
+/// (which preserves an explicit `end_ns` so past end timestamps are not clamped to the current
+/// clock by engine ingest), else the current clock, and never `0`.
+fn pinned_omitted_start_ns(row: &JsonValue) -> u64 {
+    Span::from_json(row)
+        .ok()
+        .map(|sp| sp.start_ns)
+        .filter(|&ns| ns > 0)
+        .unwrap_or_else(crate::model::ids::now_unix_nanos)
+}
+
+/// Serialize a policy-checked [`Span`] for HTTP forwarding to a shard while preserving its
+/// [`crate::model::span::PartialSpanMask`] so the shard keeps omitted fields and applies
+/// explicit clears.
+///
+/// `omitted` is the caller's omitted-start flag (`None` = explicit start given, `Some(true)` =
+/// start omitted with an explicit end timestamp, `Some(false)` = start omitted without an
+/// explicit end timestamp).
+fn span_to_http_forward_json(span: &Span, omitted: Option<bool>) -> JsonValue {
+    use crate::model::span::PartialSpanMask;
+
+    let mut val = span.to_json();
+    let JsonValue::Object(ref mut m) = val else {
+        return val;
+    };
+    let mask = span.partial_mask().unwrap_or_else(PartialSpanMask::full);
+
+    const SIMPLE_FIELDS: &[(u64, &str)] = &[
+        (PartialSpanMask::BIT_PARENT_SPAN_ID, "parent_span_id"),
+        (PartialSpanMask::BIT_CONVERSATION_ID, "conversation_id"),
+        (PartialSpanMask::BIT_AGENT_NAME, "agent_name"),
+        (PartialSpanMask::BIT_AGENT_VERSION, "agent_version"),
+        (PartialSpanMask::BIT_GENERATION_ID, "generation_id"),
+        (PartialSpanMask::BIT_ROLLOUT_GROUP_ID, "rollout_group_id"),
+        (PartialSpanMask::BIT_EMBODIMENT_ID, "embodiment_id"),
+        (PartialSpanMask::BIT_NAME, "name"),
+        (PartialSpanMask::BIT_OPERATION_NAME, "operation_name"),
+        (PartialSpanMask::BIT_KIND, "kind"),
+        (PartialSpanMask::BIT_PROVIDER, "provider"),
+        (PartialSpanMask::BIT_MODEL, "model"),
+        (PartialSpanMask::BIT_STATUS, "status"),
+        (PartialSpanMask::BIT_STATUS_MESSAGE, "status_message"),
+        (PartialSpanMask::BIT_FINISH_REASON, "finish_reason"),
+        (PartialSpanMask::BIT_INPUT_TOKENS, "input_tokens"),
+        (PartialSpanMask::BIT_OUTPUT_TOKENS, "output_tokens"),
+        (PartialSpanMask::BIT_CACHE_READ_TOKENS, "cache_read_tokens"),
+        (PartialSpanMask::BIT_CACHE_WRITE_TOKENS, "cache_write_tokens"),
+        (PartialSpanMask::BIT_REASONING_TOKENS, "reasoning_tokens"),
+        (PartialSpanMask::BIT_COST_USD, "cost_usd"),
+        (PartialSpanMask::BIT_STEP_INDEX, "step_index"),
+        (PartialSpanMask::BIT_TOOL_NAME, "tool_name"),
+        (PartialSpanMask::BIT_TOOL_ARGS, "tool_args"),
+        (PartialSpanMask::BIT_TOOL_RESULT, "tool_result"),
+        (PartialSpanMask::BIT_MCP_METHOD, "mcp_method"),
+        (PartialSpanMask::BIT_MCP_RESOURCE_URI, "mcp_resource_uri"),
+        (PartialSpanMask::BIT_OUTPUT_TEXT, "output_text"),
+        (PartialSpanMask::BIT_EXPERIMENT_ID, "experiment_id"),
+        (PartialSpanMask::BIT_DATASET_ITEM_ID, "dataset_item_id"),
+        (PartialSpanMask::BIT_FORKED_FROM_TRACE, "forked_from_trace"),
+        (PartialSpanMask::BIT_EMBEDDING, "embedding"),
+        (PartialSpanMask::BIT_TAGS, "tags"),
+        (PartialSpanMask::BIT_EVENTS, "events"),
+    ];
+    for &(bit, key) in SIMPLE_FIELDS {
+        if mask.has(bit) {
+            if !m.contains_key(key) {
+                m.insert(key.into(), JsonValue::Null);
+            }
+        } else {
+            m.remove(key);
+        }
+    }
+
+    // Keep a non-empty `user_id` or `session_id` even when omitted from the incoming mask,
+    // because the key write-scope policy may have stamped it onto the span.
+    if !mask.has(PartialSpanMask::BIT_USER_ID) && span.user_id.is_empty() {
+        m.remove("user_id");
+    }
+    if !mask.has(PartialSpanMask::BIT_SESSION_ID) && span.session_id.is_empty() {
+        m.remove("session_id");
+    }
+
+    if mask.has(PartialSpanMask::BIT_INPUT) {
+        if !m.contains_key("input_messages") {
+            m.insert("input_messages".into(), JsonValue::Null);
+        }
+    } else {
+        m.remove("input_messages");
+        m.remove("context_dag_head");
+        m.remove("context_depth");
+    }
+
+    if mask.has(PartialSpanMask::BIT_FORKED_FROM_STEP) {
+        if !m.contains_key("forked_from_step") {
+            let v = match span.forked_from_step {
+                Some(fs) => JsonValue::Int(fs as i64),
+                None => JsonValue::Null,
+            };
+            m.insert("forked_from_step".into(), v);
+        }
+    } else {
+        m.remove("forked_from_step");
+    }
+
+    let has_start = mask.has(PartialSpanMask::BIT_START_NS);
+    let has_end = mask.has(PartialSpanMask::BIT_END_NS);
+    if !has_start {
+        m.remove("start_ns");
+    }
+    if !has_end {
+        m.remove("end_ns");
+        m.remove("duration_ms");
+    } else if !has_start && omitted == Some(false) {
+        // Latency without start and explicit end: emit `duration_ms` instead of `end_ns`.
+        m.remove("end_ns");
+    } else {
+        m.remove("duration_ms");
+    }
+
+    if mask.clear_all_attrs {
+        m.insert("metadata".into(), JsonValue::Null);
+    } else if !mask.cleared_attrs.is_empty() {
+        let to_clear: Vec<&String> = mask
+            .cleared_attrs
+            .iter()
+            .filter(|k| {
+                !crate::model::span::is_hidden_span_attr(k)
+                    && !span.attributes.contains_key(*k)
+            })
+            .collect();
+        if !to_clear.is_empty() {
+            let attrs = match m.get_mut("attributes") {
+                Some(JsonValue::Object(obj)) => obj,
+                _ => {
+                    m.insert("attributes".into(), JsonValue::Object(BTreeMap::new()));
+                    match m.get_mut("attributes") {
+                        Some(JsonValue::Object(obj)) => obj,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            for k in to_clear {
+                attrs.insert(k.clone(), JsonValue::Null);
+            }
+        }
+    }
+
+    val
+}
+
 /// Resend the spans of every batch that a shard fenced at a newer routing epoch refused, after
 /// one topology sync, to their owners in the synced ring (including dual-write target copies
 /// when a rebalance dual-write is active after the sync). A refused batch stored nothing on the
@@ -6733,23 +6884,30 @@ fn resend_stale_refused_span_batches(
                     } else {
                         false
                     };
-                    if needs_dual && let JsonValue::Object(ref mut map) = sp {
-                        let has_tid = map
-                            .get("trace_id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty());
-                        if !has_tid {
-                            map.insert("trace_id".into(), JsonValue::String(key.clone()));
-                        }
-                        let has_sid = map
-                            .get("span_id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty());
-                        if !has_sid {
-                            map.insert(
-                                "span_id".into(),
-                                JsonValue::String(SpanId::new_random().to_hex()),
-                            );
+                    if needs_dual {
+                        let pinned_start = crate::model::span::json_omits_span_start_time(&sp)
+                            .then(|| pinned_omitted_start_ns(&sp));
+                        if let JsonValue::Object(ref mut map) = sp {
+                            let has_tid = map
+                                .get("trace_id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            if !has_tid {
+                                map.insert("trace_id".into(), JsonValue::String(key.clone()));
+                            }
+                            let has_sid = map
+                                .get("span_id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                            if !has_sid {
+                                map.insert(
+                                    "span_id".into(),
+                                    JsonValue::String(SpanId::new_random().to_hex()),
+                                );
+                            }
+                            if let Some(start_ns) = pinned_start {
+                                map.insert("start_ns".into(), JsonValue::Int(start_ns as i64));
+                            }
                         }
                     }
                     if let Some(span_id) = sp.get("span_id").and_then(|v| v.as_str())
@@ -12115,6 +12273,19 @@ fn route_span_write(
         Ok(scope) => scope,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
+    let allow_direct_multiraft = branch_target.is_none()
+        && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
+    // A scope is stamped on the spans below and carried as data only when the coordinator
+    // proposes the batch itself. A shard handling a forwarded or whole-request write would see
+    // the batch without it, so refuse every other path before anything is written.
+    let proposes_directly = state.multi_raft_router.is_some() && allow_direct_multiraft;
+    if lww_scope.is_some() && !proposes_directly {
+        return HttpResponse::error_json(
+            400,
+            "lww_scope through the coordinator requires Multi-Raft shards and a coordinator \
+             admin key; on other clusters send the write to the shard",
+        );
+    }
     let enforce_policy = !state.api_key_policies.is_empty()
         || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty());
     if enforce_policy || lww_scope.is_some() {
@@ -12135,20 +12306,15 @@ fn route_span_write(
         {
             return HttpResponse::error_json(400, &e.to_string());
         }
-        spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
-    }
-    let allow_direct_multiraft = branch_target.is_none()
-        && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
-    // A scope is stamped on the spans above and carried as data only when the coordinator
-    // proposes the batch itself. A shard handling a forwarded or whole-request write would see
-    // the batch without it, so refuse every other path before anything is written.
-    let proposes_directly = state.multi_raft_router.is_some() && allow_direct_multiraft;
-    if lww_scope.is_some() && !proposes_directly {
-        return HttpResponse::error_json(
-            400,
-            "lww_scope through the coordinator requires Multi-Raft shards and a coordinator \
-             admin key; on other clusters send the write to the shard",
-        );
+        spans = if proposes_directly {
+            parsed_spans.iter().map(|sp| sp.to_internal_json()).collect()
+        } else {
+            parsed_spans
+                .iter()
+                .zip(&start_omitted_flags)
+                .map(|(sp, omitted)| span_to_http_forward_json(sp, *omitted))
+                .collect()
+        };
     }
 
     let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
@@ -12171,6 +12337,21 @@ fn route_span_write(
             false
         };
         let needs_trace_id_pin = needs_dual || state.multi_raft_router.is_some();
+        // Pin `start_ns` only when the row is forwarded through Multi-Raft HTTP or sent to two
+        // shards during a move; direct Multi-Raft proposals carry `partial_mask()` verbatim so
+        // an omitted start preserves an older copy's `start_ns`.
+        let needs_start_pin =
+            needs_dual || (state.multi_raft_router.is_some() && !proposes_directly);
+        let pinned_start = if needs_start_pin
+            && omitted.is_some()
+            && sp
+                .get("start_ns")
+                .is_none_or(|x| matches!(x, JsonValue::Null) || x.as_u64() == Some(0))
+        {
+            Some(pinned_omitted_start_ns(&sp))
+        } else {
+            None
+        };
         if needs_trace_id_pin && let JsonValue::Object(ref mut map) = sp {
             let has_tid = map
                 .get("trace_id")
@@ -12189,18 +12370,8 @@ fn route_span_write(
                     JsonValue::String(SpanId::new_random().to_hex()),
                 );
             }
-            // Pin a deterministic coordinator clock once when `start_ns` was omitted and policy
-            // normalization did not run above, so every Multi-Raft replica and dual target stores
-            // identical timestamps while `omitted` preserves retry gating on the shard leader.
-            if omitted.is_some()
-                && map
-                    .get("start_ns")
-                    .is_none_or(|x| matches!(x, JsonValue::Null) || x.as_u64() == Some(0))
-            {
-                map.insert(
-                    "start_ns".into(),
-                    JsonValue::Int(crate::model::ids::now_unix_nanos() as i64),
-                );
+            if let Some(start_ns) = pinned_start {
+                map.insert("start_ns".into(), JsonValue::Int(start_ns as i64));
             }
         }
 
@@ -23903,7 +24074,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
             );
         }
 
-        type ChShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>)>);
+        type ChShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>, bool)>);
         let mut by_shard: BTreeMap<u32, ChShardBatch> = BTreeMap::new();
         for (sp, omitted) in parsed_spans.into_iter().zip(omitted_starts) {
             let key = extract_span_partition_key(&sp);
@@ -23917,25 +24088,30 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                     );
                 }
             };
-            if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
-                && t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
-                && primary_sg.shard_id != new_sid
-            {
+            let dual_dest = dual_write_target
+                .as_ref()
+                .and_then(|(new_sid, new_eps, t_ring)| {
+                    (t_ring.route(&key).map(|s| s.shard_id) == Some(*new_sid)
+                        && primary_sg.shard_id != *new_sid)
+                        .then_some((*new_sid, new_eps))
+                });
+            let goes_to_two_shards = dual_dest.is_some();
+            if let Some((new_sid, new_eps)) = dual_dest {
                 by_shard
                     .entry(new_sid)
                     .or_insert_with(|| (new_eps.clone(), true, Vec::new()))
                     .2
-                    .push((sp.clone(), omitted));
+                    .push((sp.clone(), omitted, goes_to_two_shards));
             }
             by_shard
                 .entry(primary_sg.shard_id)
                 .or_insert_with(|| (primary_sg.endpoints.clone(), false, Vec::new()))
                 .2
-                .push((sp, omitted));
+                .push((sp, omitted, goes_to_two_shards));
         }
 
         type ChShardInsertOutcome = (u32, bool, Result<(u16, Vec<u8>)>);
-        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, Option<bool>)>);
+        type ChShardInsertJob = (u32, Vec<String>, bool, Vec<(Span, Option<bool>, bool)>);
         let jobs: Vec<ChShardInsertJob> = by_shard
             .into_iter()
             .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
@@ -23975,7 +24151,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                             if allow_direct_multiraft {
                                 let mut spans_only = Vec::with_capacity(batch.len());
                                 let mut omitted_hints = Vec::new();
-                                for (idx, (sp, omitted)) in batch.into_iter().enumerate() {
+                                for (idx, (sp, omitted, _)) in batch.into_iter().enumerate() {
                                     if let Some(has_explicit_end) = omitted {
                                         omitted_hints.push((idx, has_explicit_end));
                                     }
@@ -23995,12 +24171,26 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                             let omitted_hints: Vec<(usize, bool)> = batch
                                 .iter()
                                 .enumerate()
-                                .filter_map(|(idx, (_, omitted))| {
+                                .filter_map(|(idx, (_, omitted, _))| {
                                     omitted.map(|explicit_end| (idx, explicit_end))
                                 })
                                 .collect();
                             let payload = JsonValue::Array(
-                                batch.iter().map(|(s, _)| s.to_json()).collect(),
+                                batch
+                                    .iter()
+                                    .map(|(s, omitted, _)| {
+                                        let mut row = span_to_http_forward_json(s, *omitted);
+                                        if omitted.is_some()
+                                            && let JsonValue::Object(ref mut m) = row
+                                        {
+                                            m.insert(
+                                                "start_ns".into(),
+                                                JsonValue::Int(s.start_ns as i64),
+                                            );
+                                        }
+                                        row
+                                    })
+                                    .collect(),
                             )
                             .to_canonical_string()
                             .into_bytes();
@@ -24033,7 +24223,22 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                             return (sid, is_dual, res);
                         }
                         let payload = JsonValue::Array(
-                            batch.iter().map(|(s, _)| s.to_json()).collect(),
+                            batch
+                                .iter()
+                                .map(|(s, omitted, goes_to_two_shards)| {
+                                    let mut row = span_to_http_forward_json(s, *omitted);
+                                    if *goes_to_two_shards
+                                        && omitted.is_some()
+                                        && let JsonValue::Object(ref mut m) = row
+                                    {
+                                        m.insert(
+                                            "start_ns".into(),
+                                            JsonValue::Int(s.start_ns as i64),
+                                        );
+                                    }
+                                    row
+                                })
+                                .collect(),
                         )
                         .to_canonical_string()
                         .into_bytes();
@@ -49931,6 +50136,36 @@ mod lww_scope_tests {
         );
         assert!(!c3_txt.contains("PR #"));
 
+        // 4. Without keys, a later partial REST update omitting `start_ns` keeps the older copy's
+        //    `start_ns`, `model`, and `input_tokens` on the shard.
+        let part_sid = SpanId::new_random();
+        let part_sid_hex = part_sid.to_hex();
+        let orig_start: u64 = 1_760_000_000_000_000_000;
+        let part_v1 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{part_sid_hex}","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":{orig_start},"_version":1}}]"#
+        );
+        let p1 = route_span_write(st, &mk_rest(&part_v1), &[]);
+        assert_eq!(p1.status, 201, "keyless REST full span: {}", String::from_utf8_lossy(&p1.body));
+        let part_v2 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{part_sid_hex}","name":"new name","_version":2}}]"#
+        );
+        let p2 = route_span_write(st, &mk_rest(&part_v2), &[]);
+        assert_eq!(p2.status, 201, "keyless REST partial update: {}", String::from_utf8_lossy(&p2.body));
+        let parsed_tid = TraceId::parse_flexible(&tid).unwrap();
+        let merged = db
+            .get_trace_spans(&parsed_tid)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.span_id == part_sid)
+            .expect("merged keyless REST span");
+        assert_eq!(merged.name, "new name");
+        assert_eq!(merged.model, "gpt-4o");
+        assert_eq!(merged.input_tokens, 100);
+        assert_eq!(
+            merged.start_ns, orig_start,
+            "without keys a later REST part must keep the older copy's start_ns"
+        );
+
         // Committed Raft log entries MUST never persist non-persisted `omitted_start_hints`.
         let raft_log_bytes = std::fs::read(
             dir.join("raft_s0")
@@ -50511,6 +50746,76 @@ mod lww_scope_tests {
             .collect();
         assert_eq!(otlp_target_rows.len(), 1, "OTLP dual target must deduplicate identical retry");
         assert_eq!((otlp_target_rows[0].start_ns, otlp_target_rows[0].end_ns), otlp_ts);
+
+        // 3b. Older copy's `model` and `input_tokens` stay on all 3 shard-0 replicas AND dual
+        //     target shard 1 after a partial omitted-start update via both REST and ClickHouse
+        //     JSONEachRow.
+        let rest_part_sid = SpanId::new_random();
+        let ch_part_sid = SpanId::new_random();
+        let seed_rest = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000,"_version":1}}]"#,
+            tid.to_hex(),
+            rest_part_sid.to_hex(),
+        );
+        let sr = route_span_write(st, &mk_rest(&seed_rest), &fwd_hdrs);
+        assert_eq!(sr.status, 201, "seed REST full span: {}", String::from_utf8_lossy(&sr.body));
+        let upd_rest = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"new rest name","_version":2}}]"#,
+            tid.to_hex(),
+            rest_part_sid.to_hex(),
+        );
+        let ur = route_span_write(st, &mk_rest(&upd_rest), &fwd_hdrs);
+        assert_eq!(ur.status, 201, "partial REST update: {}", String::from_utf8_lossy(&ur.body));
+        let _ = assert_all_replicas_and_dual_match("REST partial preserve", rest_part_sid);
+
+        let seed_ch = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"chat","model":"gpt-4o","input_tokens":100,"start_ns":1760000000000000000,"_version":1}}"#,
+            tid.to_hex(),
+            ch_part_sid.to_hex(),
+        );
+        let sc = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &seed_ch, &fwd_hdrs);
+        assert_eq!(sc.status, 200, "seed CH full span: {}", String::from_utf8_lossy(&sc.body));
+        let upd_ch = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"new ch name","_version":2}}"#,
+            tid.to_hex(),
+            ch_part_sid.to_hex(),
+        );
+        let uc = route_clickhouse_jsoneachrow_insert(st, &ch_req, ch_hdr, &upd_ch, &fwd_hdrs);
+        assert_eq!(uc.status, 200, "partial CH update: {}", String::from_utf8_lossy(&uc.body));
+        let _ = assert_all_replicas_and_dual_match("CH partial preserve", ch_part_sid);
+
+        for (label, sid, want_name) in [
+            ("REST partial preserve", rest_part_sid, "new rest name"),
+            ("CH partial preserve", ch_part_sid, "new ch name"),
+        ] {
+            wait_until(&format!("{label} merged on all 4 servers"), || {
+                s0_dbs
+                    .iter()
+                    .chain(std::iter::once(&s1_db))
+                    .all(|db| {
+                        db.get_trace_spans(&tid).is_ok_and(|rows| {
+                            rows.iter().any(|s| s.span_id == sid && s.name == want_name)
+                        })
+                    })
+            });
+            for (srv_idx, db) in s0_dbs.iter().chain(std::iter::once(&s1_db)).enumerate() {
+                let sp = db
+                    .get_trace_spans(&tid)
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.span_id == sid)
+                    .unwrap();
+                assert_eq!(sp.name, want_name, "{label} server {srv_idx} name");
+                assert_eq!(
+                    sp.model, "gpt-4o",
+                    "{label} server {srv_idx} must keep older model"
+                );
+                assert_eq!(
+                    sp.input_tokens, 100,
+                    "{label} server {srv_idx} must keep older input_tokens"
+                );
+            }
+        }
 
         // 4. Verify committed Raft log bytes never contain `omitted_start_hints` on any replica.
         for log_path in [
@@ -54665,6 +54970,348 @@ mod tests {
                 .any(|r| r.starts_with("POST /api/v1/spans/batch?dedup_span_id=1")),
             "target shard must receive dual-write batch with dedup_span_id=1"
         );
+        drop(coord);
+    }
+
+    #[test]
+    fn span_to_http_forward_json_roundtrips_all_40_fields_set_and_null() {
+        use crate::model::span::{
+            PartialSpanMask, json_has_explicit_span_end_time, json_omits_span_start_time,
+        };
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let pid = "1122334455667788";
+        let ftrace = "0123456789abcdef0123456789abcdef";
+
+        let fields: Vec<(u64, &str, JsonValue)> = vec![
+            (PartialSpanMask::BIT_PARENT_SPAN_ID, "parent_span_id", JsonValue::String(pid.into())),
+            (PartialSpanMask::BIT_SESSION_ID, "session_id", JsonValue::String("sess-1".into())),
+            (PartialSpanMask::BIT_CONVERSATION_ID, "conversation_id", JsonValue::String("conv-1".into())),
+            (PartialSpanMask::BIT_USER_ID, "user_id", JsonValue::String("user-1".into())),
+            (PartialSpanMask::BIT_AGENT_NAME, "agent_name", JsonValue::String("planner".into())),
+            (PartialSpanMask::BIT_AGENT_VERSION, "agent_version", JsonValue::String("2.1.0".into())),
+            (PartialSpanMask::BIT_GENERATION_ID, "generation_id", JsonValue::String("gen-9".into())),
+            (PartialSpanMask::BIT_ROLLOUT_GROUP_ID, "rollout_group_id", JsonValue::String("rg-3".into())),
+            (PartialSpanMask::BIT_EMBODIMENT_ID, "embodiment_id", JsonValue::String("arm-7".into())),
+            (PartialSpanMask::BIT_NAME, "name", JsonValue::String("chat".into())),
+            (PartialSpanMask::BIT_OPERATION_NAME, "operation_name", JsonValue::String("chat.complete".into())),
+            (PartialSpanMask::BIT_KIND, "kind", JsonValue::String("llm".into())),
+            (PartialSpanMask::BIT_PROVIDER, "provider", JsonValue::String("openai".into())),
+            (PartialSpanMask::BIT_MODEL, "model", JsonValue::String("gpt-4o".into())),
+            (PartialSpanMask::BIT_START_NS, "start_ns", JsonValue::Int(1_760_000_000_000_000_000)),
+            (PartialSpanMask::BIT_END_NS, "end_ns", JsonValue::Int(1_760_000_000_500_000_000)),
+            (PartialSpanMask::BIT_STATUS, "status", JsonValue::String("error".into())),
+            (PartialSpanMask::BIT_STATUS_MESSAGE, "status_message", JsonValue::String("timeout".into())),
+            (PartialSpanMask::BIT_FINISH_REASON, "finish_reason", JsonValue::String("stop".into())),
+            (PartialSpanMask::BIT_INPUT_TOKENS, "input_tokens", JsonValue::Int(123)),
+            (PartialSpanMask::BIT_OUTPUT_TOKENS, "output_tokens", JsonValue::Int(45)),
+            (PartialSpanMask::BIT_CACHE_READ_TOKENS, "cache_read_tokens", JsonValue::Int(67)),
+            (PartialSpanMask::BIT_CACHE_WRITE_TOKENS, "cache_write_tokens", JsonValue::Int(89)),
+            (PartialSpanMask::BIT_REASONING_TOKENS, "reasoning_tokens", JsonValue::Int(12)),
+            (PartialSpanMask::BIT_COST_USD, "cost_usd", JsonValue::Float(0.125)),
+            (PartialSpanMask::BIT_STEP_INDEX, "step_index", JsonValue::Int(4)),
+            (PartialSpanMask::BIT_TOOL_NAME, "tool_name", JsonValue::String("web_search".into())),
+            (PartialSpanMask::BIT_TOOL_ARGS, "tool_args", JsonValue::String(r#"{"q":"rust"}"#.into())),
+            (PartialSpanMask::BIT_TOOL_RESULT, "tool_result", JsonValue::String(r#"{"hits":3}"#.into())),
+            (PartialSpanMask::BIT_MCP_METHOD, "mcp_method", JsonValue::String("tools/call".into())),
+            (PartialSpanMask::BIT_MCP_RESOURCE_URI, "mcp_resource_uri", JsonValue::String("file:///tmp/a".into())),
+            (
+                PartialSpanMask::BIT_INPUT,
+                "input_messages",
+                json::parse(r#"[{"role":"user","content":"hello"}]"#).unwrap(),
+            ),
+            (PartialSpanMask::BIT_OUTPUT_TEXT, "output_text", JsonValue::String("world".into())),
+            (PartialSpanMask::BIT_EXPERIMENT_ID, "experiment_id", JsonValue::String("exp-1".into())),
+            (PartialSpanMask::BIT_DATASET_ITEM_ID, "dataset_item_id", JsonValue::String("item-2".into())),
+            (PartialSpanMask::BIT_FORKED_FROM_TRACE, "forked_from_trace", JsonValue::String(ftrace.into())),
+            (PartialSpanMask::BIT_FORKED_FROM_STEP, "forked_from_step", JsonValue::Int(7)),
+            (
+                PartialSpanMask::BIT_EMBEDDING,
+                "embedding",
+                JsonValue::Array(vec![
+                    JsonValue::Float(0.25),
+                    JsonValue::Float(-0.5),
+                    JsonValue::Float(1.0),
+                ]),
+            ),
+            (
+                PartialSpanMask::BIT_TAGS,
+                "tags",
+                JsonValue::Array(vec![JsonValue::String("prod".into()), JsonValue::String("v2".into())]),
+            ),
+            (
+                PartialSpanMask::BIT_EVENTS,
+                "events",
+                json::parse(r#"[{"name":"tok","timestamp_ns":1760000000100000000,"attributes":{"k":"v"}}]"#).unwrap(),
+            ),
+        ];
+
+        assert_eq!(fields.len(), 40);
+        let mut covered_bits = 0u64;
+
+        let assert_same_span_fields = |label: &str, expected: &Span, actual: &Span, check_start: bool, check_end: bool| {
+            assert_eq!(actual.trace_id, expected.trace_id, "{label}: trace_id");
+            assert_eq!(actual.span_id, expected.span_id, "{label}: span_id");
+            assert_eq!(actual.parent_span_id, expected.parent_span_id, "{label}: parent_span_id");
+            assert_eq!(actual.session_id, expected.session_id, "{label}: session_id");
+            assert_eq!(actual.conversation_id, expected.conversation_id, "{label}: conversation_id");
+            assert_eq!(actual.user_id, expected.user_id, "{label}: user_id");
+            assert_eq!(actual.agent_name, expected.agent_name, "{label}: agent_name");
+            assert_eq!(actual.agent_version, expected.agent_version, "{label}: agent_version");
+            assert_eq!(actual.generation_id, expected.generation_id, "{label}: generation_id");
+            assert_eq!(actual.rollout_group_id, expected.rollout_group_id, "{label}: rollout_group_id");
+            assert_eq!(actual.embodiment_id, expected.embodiment_id, "{label}: embodiment_id");
+            assert_eq!(actual.name, expected.name, "{label}: name");
+            assert_eq!(actual.operation_name, expected.operation_name, "{label}: operation_name");
+            assert_eq!(actual.kind, expected.kind, "{label}: kind");
+            assert_eq!(actual.provider, expected.provider, "{label}: provider");
+            assert_eq!(actual.model, expected.model, "{label}: model");
+            if check_start {
+                assert_eq!(actual.start_ns, expected.start_ns, "{label}: start_ns");
+            }
+            if check_end {
+                assert_eq!(actual.end_ns, expected.end_ns, "{label}: end_ns");
+            }
+            assert_eq!(actual.status, expected.status, "{label}: status");
+            assert_eq!(actual.status_message, expected.status_message, "{label}: status_message");
+            assert_eq!(actual.finish_reason, expected.finish_reason, "{label}: finish_reason");
+            assert_eq!(actual.input_tokens, expected.input_tokens, "{label}: input_tokens");
+            assert_eq!(actual.output_tokens, expected.output_tokens, "{label}: output_tokens");
+            assert_eq!(actual.cache_read_tokens, expected.cache_read_tokens, "{label}: cache_read_tokens");
+            assert_eq!(actual.cache_write_tokens, expected.cache_write_tokens, "{label}: cache_write_tokens");
+            assert_eq!(actual.reasoning_tokens, expected.reasoning_tokens, "{label}: reasoning_tokens");
+            assert_eq!(actual.cost_usd.to_bits(), expected.cost_usd.to_bits(), "{label}: cost_usd");
+            assert_eq!(actual.step_index, expected.step_index, "{label}: step_index");
+            assert_eq!(actual.tool_name, expected.tool_name, "{label}: tool_name");
+            assert_eq!(actual.tool_args, expected.tool_args, "{label}: tool_args");
+            assert_eq!(actual.tool_result, expected.tool_result, "{label}: tool_result");
+            assert_eq!(actual.mcp_method, expected.mcp_method, "{label}: mcp_method");
+            assert_eq!(actual.mcp_resource_uri, expected.mcp_resource_uri, "{label}: mcp_resource_uri");
+            assert_eq!(
+                actual.input_messages.iter().map(|m| m.to_json()).collect::<Vec<_>>(),
+                expected.input_messages.iter().map(|m| m.to_json()).collect::<Vec<_>>(),
+                "{label}: input_messages"
+            );
+            assert_eq!(actual.output_text, expected.output_text, "{label}: output_text");
+            assert_eq!(actual.experiment_id, expected.experiment_id, "{label}: experiment_id");
+            assert_eq!(actual.dataset_item_id, expected.dataset_item_id, "{label}: dataset_item_id");
+            assert_eq!(actual.forked_from_trace, expected.forked_from_trace, "{label}: forked_from_trace");
+            assert_eq!(actual.forked_from_step, expected.forked_from_step, "{label}: forked_from_step");
+            assert_eq!(actual.embedding, expected.embedding, "{label}: embedding");
+            assert_eq!(actual.tags, expected.tags, "{label}: tags");
+            assert_eq!(
+                actual.events.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+                expected.events.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+                "{label}: events"
+            );
+            assert_eq!(actual.partial_mask(), expected.partial_mask(), "{label}: partial_mask");
+        };
+
+        for (bit, key, set_val) in &fields {
+            covered_bits |= *bit;
+            for (variant, val) in [("set", set_val.clone()), ("null", JsonValue::Null)] {
+                let mut raw_map = BTreeMap::new();
+                raw_map.insert("trace_id".into(), JsonValue::String(tid.into()));
+                raw_map.insert("span_id".into(), JsonValue::String(sid.into()));
+                raw_map.insert((*key).into(), val);
+                let raw = JsonValue::Object(raw_map);
+
+                let omitted = json_omits_span_start_time(&raw)
+                    .then(|| json_has_explicit_span_end_time(&raw));
+                let orig = Span::from_json(&raw)
+                    .unwrap_or_else(|e| panic!("orig parse failed for {key} ({variant}): {e}"));
+                let fwd = span_to_http_forward_json(&orig, omitted);
+                let roundtripped = Span::from_json(&fwd)
+                    .unwrap_or_else(|e| panic!("roundtrip parse failed for {key} ({variant}): {e}; fwd={}", fwd.to_canonical_string()));
+
+                let label = format!("{key}:{variant}");
+                let check_start = *bit == PartialSpanMask::BIT_START_NS && variant == "set";
+                let check_end = *bit == PartialSpanMask::BIT_END_NS && variant == "set";
+                assert_same_span_fields(&label, &orig, &roundtripped, check_start, check_end);
+                if variant == "set" {
+                    assert_eq!(
+                        roundtripped.partial_mask().unwrap().present,
+                        *bit,
+                        "{label}: expected exact single bit"
+                    );
+                } else if *bit != PartialSpanMask::BIT_START_NS && *bit != PartialSpanMask::BIT_END_NS {
+                    assert_eq!(
+                        roundtripped.partial_mask().unwrap().present,
+                        *bit,
+                        "{label}: null must preserve single bit"
+                    );
+                } else {
+                    assert_eq!(
+                        roundtripped.partial_mask().unwrap().present,
+                        0,
+                        "{label}: null timestamp must keep bit unset"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            covered_bits,
+            PartialSpanMask::ALL_FIELD_BITS,
+            "test must cover every single one of the 40 PartialSpanMask bits"
+        );
+
+        // Latency without start and explicit end: emits `duration_ms` instead of `end_ns`.
+        let lat_raw = json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","latency_ms":50}}"#
+        ))
+        .unwrap();
+        let lat_omitted = json_omits_span_start_time(&lat_raw)
+            .then(|| json_has_explicit_span_end_time(&lat_raw));
+        assert_eq!(lat_omitted, Some(false));
+        let lat_orig = Span::from_json(&lat_raw).unwrap();
+        let lat_fwd = span_to_http_forward_json(&lat_orig, lat_omitted);
+        assert!(lat_fwd.get("start_ns").is_none());
+        assert!(lat_fwd.get("end_ns").is_none());
+        assert_eq!(lat_fwd.get("duration_ms").and_then(|v| v.as_f64()), Some(50.0));
+        let lat_rt = Span::from_json(&lat_fwd).unwrap();
+        assert_eq!(lat_rt.end_ns - lat_rt.start_ns, 50_000_000);
+        assert_eq!(lat_rt.partial_mask(), lat_orig.partial_mask());
+
+        // Single cleared attribute and policy-overridden cleared attribute.
+        let clr_raw = json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{"a":null,"project_id":null}}}}"#
+        ))
+        .unwrap();
+        let mut clr_sp = Span::from_json(&clr_raw).unwrap();
+        // Simulate key policy stamping `project_id = P1` after parsing.
+        clr_sp
+            .attributes
+            .insert("project_id".into(), JsonValue::String("P1".into()));
+        let clr_fwd = span_to_http_forward_json(&clr_sp, Some(false));
+        let clr_rt = Span::from_json(&clr_fwd).unwrap();
+        assert_eq!(
+            clr_rt.attributes.get("project_id"),
+            Some(&JsonValue::String("P1".into()))
+        );
+        let clr_mask = clr_rt.partial_mask().unwrap();
+        assert!(!clr_mask.clear_all_attrs);
+        assert!(clr_mask.cleared_attrs.contains("a"));
+        assert!(!clr_mask.cleared_attrs.contains("project_id"));
+
+        // Clear-all attributes (`attributes: {}` or `null`) + policy-stamped attribute -> `"metadata": null`.
+        let clr_all_raw = json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","attributes":{{}}}}"#
+        ))
+        .unwrap();
+        let mut clr_all_sp = Span::from_json(&clr_all_raw).unwrap();
+        clr_all_sp
+            .attributes
+            .insert("project_id".into(), JsonValue::String("P1".into()));
+        let clr_all_fwd = span_to_http_forward_json(&clr_all_sp, Some(false));
+        assert_eq!(clr_all_fwd.get("metadata"), Some(&JsonValue::Null));
+        let clr_all_rt = Span::from_json(&clr_all_fwd).unwrap();
+        assert!(clr_all_rt.partial_mask().unwrap().clear_all_attrs);
+        assert_eq!(
+            clr_all_rt.attributes.get("project_id"),
+            Some(&JsonValue::String("P1".into()))
+        );
+
+        // Key-policy stamped `user_id` and `session_id` stay even when omitted from incoming mask.
+        let id_raw = json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"only_name"}}"#
+        ))
+        .unwrap();
+        let mut id_sp = Span::from_json(&id_raw).unwrap();
+        id_sp.user_id = "policy-user".into();
+        id_sp.session_id = "policy-sess".into();
+        let id_fwd = span_to_http_forward_json(&id_sp, Some(false));
+        let id_rt = Span::from_json(&id_fwd).unwrap();
+        assert_eq!(id_rt.user_id, "policy-user");
+        assert_eq!(id_rt.session_id, "policy-sess");
+
+        // Full span with `partial_mask() == None` round-trips back to `partial_mask() == None`.
+        let mut full_map = BTreeMap::new();
+        full_map.insert("trace_id".into(), JsonValue::String(tid.into()));
+        full_map.insert("span_id".into(), JsonValue::String(sid.into()));
+        full_map.insert("attributes".into(), JsonValue::Object(BTreeMap::new()));
+        for (_, key, val) in &fields {
+            full_map.insert((*key).into(), val.clone());
+        }
+        let full_orig = Span::from_json(&JsonValue::Object(full_map)).unwrap();
+        assert!(full_orig.partial_mask().is_none());
+        let full_fwd = span_to_http_forward_json(&full_orig, None);
+        let full_rt = Span::from_json(&full_fwd).unwrap();
+        assert!(full_rt.partial_mask().is_none());
+        assert_same_span_fields("full_span", &full_orig, &full_rt, true, true);
+    }
+
+    #[test]
+    fn resend_stale_refused_span_batches_preserves_past_end_ns_and_never_pins_zero_start() {
+        let (src_addr, src_seen) = spawn_recording_json_http(r#"{"ingested":2}"#.to_string());
+        let (target_addr, target_seen) = spawn_recording_json_http(r#"{"ingested":2}"#.to_string());
+        let src_ep = format!("http://{src_addr}");
+        let target_ep = format!("http://{target_addr}");
+        let dw_json = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            "rebal-dw-past-end",
+            false,
+        ))
+        .to_canonical_string();
+        let topo = format!(
+            r#"{{"epoch":5,"shards":{{}},"metadata":{{"rebalance.dual_write":{dw_json}}}}}"#
+        );
+        let (raft_addr, _) = spawn_recording_json_http(topo);
+
+        let ring = parse_shard_spec(&format!("0={src_ep}")).unwrap();
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+
+        let migrating_tid = (1..1000u32)
+            .map(|i| format!("{i:032x}"))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                target_ring.route(&key).map(|s| s.shard_id) == Some(3)
+            })
+            .expect("find migrating trace_id");
+
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st = coord.state();
+
+        let past_end: i64 = 1_700_000_000_000_000_000;
+        let sp_past = json::parse(&format!(
+            r#"{{"trace_id":"{migrating_tid}","span_id":"0123456789abcde1","end_ns":{past_end}}}"#
+        ))
+        .unwrap();
+        let sp_zero_end = json::parse(&format!(
+            r#"{{"trace_id":"{migrating_tid}","span_id":"0123456789abcde2","end_ns":0}}"#
+        ))
+        .unwrap();
+        let jobs = vec![(0u32, vec![src_ep], false, vec![sp_past, sp_zero_end])];
+        let refusal = br#"{"error":"stale route","error_class":"stale_route","min_route_epoch":5}"#
+            .to_vec();
+        let outcomes: Vec<SpanBatchOutcome> = vec![(0, false, 2, Ok((409, refusal)))];
+
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[]);
+        assert_eq!(out.len(), 2, "expected primary + dual resend outcomes: {out:?}");
+
+        let extract_batch = |reqs: &[String]| -> Vec<JsonValue> {
+            let req = reqs
+                .iter()
+                .find(|r| r.starts_with("POST /api/v1/spans/batch"))
+                .expect("recorded batch POST");
+            let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            json::parse(body).unwrap().as_array().unwrap().to_vec()
+        };
+        let src_batch = extract_batch(&src_seen.lock().unwrap());
+        let tgt_batch = extract_batch(&target_seen.lock().unwrap());
+        assert_eq!(src_batch.len(), 2);
+        assert_eq!(src_batch, tgt_batch, "both shards must receive identical resent rows");
+
+        assert_eq!(src_batch[0].get("start_ns").and_then(|v| v.as_i64()), Some(past_end));
+        assert_eq!(src_batch[0].get("end_ns").and_then(|v| v.as_i64()), Some(past_end));
+        let zero_end_start = src_batch[1].get("start_ns").and_then(|v| v.as_u64()).unwrap_or(0);
+        assert!(zero_end_start > 0, "resend must never pin start_ns = 0");
+
         drop(coord);
     }
 
