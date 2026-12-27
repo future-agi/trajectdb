@@ -3296,3 +3296,382 @@ fn coordinator_datetime_and_date_having_and_computed_columns_match_single_node()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn coordinator_simple_merge_alias_of_total_matches_single_node() {
+    let dir = make_temp_dir("coord_alias_of_total_p1");
+    let spawn_node = |path: std::path::PathBuf| {
+        let db = trajectdb::TrajectDb::open(trajectdb::DbConfig::new(path)).unwrap();
+        let srv = trajectdb::server::http::spawn_server(db.clone(), "127.0.0.1:0", 8).unwrap();
+        let addr = srv.addr.clone();
+        (db, addr, srv)
+    };
+    let (single_db, single, _single_srv) = spawn_node(dir.join("single"));
+    let (s0_db, a0, _s0_srv) = spawn_node(dir.join("shard0"));
+    let (s1_db, a1, _s1_srv) = spawn_node(dir.join("shard1"));
+    let (s2_db, a2, _s2_srv) = spawn_node(dir.join("shard2"));
+    let (_coord_h, coord) = spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], &[]);
+
+    let ingest_both = |shard_db: &trajectdb::TrajectDb, sp: trajectdb::Span| {
+        shard_db.ingest_span(sp.clone()).unwrap();
+        single_db.ingest_span(sp).unwrap();
+    };
+
+    // Three rows of model `m1` on each of 3 shards (9 total), with distinct costs per shard
+    // and colocated traces for `GROUP BY trace_id`.
+    let base_ns: u64 = 1_798_279_200 * 1_000_000_000;
+    let shard_dbs = [&s0_db, &s1_db, &s2_db];
+    for (si, sdb) in shard_dbs.iter().enumerate() {
+        let tid = trajectdb::TraceId::new_random();
+        for ri in 0..3u64 {
+            let start_ns = base_ns + (si as u64) * 100_000_000_000 + ri * 5_000_000_000;
+            let end_ns = start_ns + 2_000_000_000;
+            let sp = trajectdb::Span {
+                trace_id: tid,
+                span_id: trajectdb::SpanId::new_random(),
+                name: format!("op_{si}_{ri}"),
+                model: "m1".into(),
+                provider: format!("prov_{si}"),
+                start_ns,
+                end_ns,
+                input_tokens: 10 + (si as u64) * 5,
+                output_tokens: 5,
+                cost_usd: 1.0 + (si as f64) * 2.0 + (ri as f64) * 0.25,
+                ..trajectdb::Span::default()
+            };
+            ingest_both(sdb, sp);
+        }
+    }
+
+    // 1. Statement 1: `count(*) AS n, n * 2 AS d` -> `(m1, 9, 18)`, and chained `d + 1 AS e`.
+    let rows_stmt1 = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, count(*) AS n, n * 2 AS d FROM spans GROUP BY model",
+        1e-9,
+        "alias_total_stmt1",
+    );
+    assert_eq!(
+        rows_stmt1,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::Int(18),
+        ]]
+    );
+
+    let rows_chained = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, count(*) AS n, n * 2 AS d, d + 1 AS e FROM spans GROUP BY model",
+        1e-9,
+        "alias_total_chained_d_plus_1",
+    );
+    assert_eq!(
+        rows_chained,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::Int(18),
+            JsonValue::Int(19),
+        ]]
+    );
+
+    // 2. `model AS m, count(*) AS n, if(n > 5, model, 'few') AS s`: returns model name (`m1`).
+    //    With `provider` as second argument: rule b is skipped because `provider` is not in the
+    //    merged row; all three shards sent `'few'` (each shard has n = 3 <= 5), so rule c keeps
+    //    `'few'` rather than silently evaluating missing `provider` as NULL.
+    let rows_if_model = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model AS m, count(*) AS n, if(n > 5, model, 'few') AS s FROM spans GROUP BY model",
+        1e-9,
+        "alias_total_if_model_key",
+    );
+    assert_eq!(
+        rows_if_model,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::String("m1".into()),
+        ]]
+    );
+    let doc_if_provider = run_sql_ok(
+        &coord,
+        "SELECT model AS m, count(*) AS n, if(n > 5, provider, 'few') AS s FROM spans GROUP BY model",
+    );
+    let rows_if_provider = extract_rows(&doc_if_provider, "if_provider");
+    assert_eq!(
+        rows_if_provider,
+        vec![vec![
+            JsonValue::String("m1".into()),
+            JsonValue::Int(9),
+            JsonValue::String("few".into()),
+        ]],
+        "missing non-key column `provider` must keep shard `'few'`, never NULL"
+    );
+
+    // 3. `sum(total_tokens) AS total_tokens, if(total_tokens > 30, 'big', 'small') AS s` with
+    //    15 on shard 0 and 25 on shard 1: stays `'small'` (matching single server).
+    for (sdb, tok) in [(&s0_db, 15u64), (&s1_db, 25u64)] {
+        let sp = trajectdb::Span {
+            trace_id: trajectdb::TraceId::new_random(),
+            span_id: trajectdb::SpanId::new_random(),
+            name: "tok_check".into(),
+            model: "tok_m".into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000_000,
+            input_tokens: tok,
+            output_tokens: 0,
+            cost_usd: 0.5,
+            ..trajectdb::Span::default()
+        };
+        ingest_both(sdb, sp);
+    }
+    let rows_tok = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, sum(total_tokens) AS total_tokens, if(total_tokens > 30, 'big', 'small') AS s FROM spans WHERE model = 'tok_m' GROUP BY model",
+        1e-9,
+        "alias_total_shadowed_total_tokens",
+    );
+    assert_eq!(
+        rows_tok,
+        vec![vec![
+            JsonValue::String("tok_m".into()),
+            JsonValue::Int(40),
+            JsonValue::String("small".into()),
+        ]]
+    );
+
+    // 4. `sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r`, different costs per shard: 400
+    //    naming `r`. Wrapping in `SELECT sum(cost_usd) FROM (...)` reruns unmarked and returns
+    //    the full total matching the single server.
+    let cost_sql =
+        "SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model = 'm1' GROUP BY model";
+    let (st_cost, body_cost) = run_sql_status(&coord, cost_sql);
+    assert_eq!(
+        st_cost, 400,
+        "expected HTTP 400 for shadowed function alias `r`, got {st_cost}: {body_cost}"
+    );
+    assert!(
+        body_cost.contains("'r'") || body_cost.contains("r"),
+        "HTTP 400 message must name the column `r`: {body_cost}"
+    );
+
+    let outer_sum_sql = format!("SELECT sum(cost_usd) AS total_cost FROM ({cost_sql}) sub");
+    let rows_outer = assert_rows_parity(
+        &coord,
+        &single,
+        &outer_sum_sql,
+        1e-9,
+        "alias_total_derived_rerun_unmarked",
+    );
+    let expected_m1_cost: f64 = (0..3)
+        .flat_map(|si| (0..3).map(move |ri| 1.0 + (si as f64) * 2.0 + (ri as f64) * 0.25))
+        .sum();
+    let got_m1_cost = rows_outer[0][0].as_f64().expect("float total_cost");
+    assert!(
+        (got_m1_cost - expected_m1_cost).abs() < 1e-6,
+        "outer derived sum mismatch: got={got_m1_cost} expected={expected_m1_cost}"
+    );
+
+    // 5. `min(start_ns) AS t0, max(end_ns) AS t1, dateDiff('second', t0, t1) AS s`,
+    //    GROUP BY trace_id: matches single server (and rule a avoids issuing DESCRIBE).
+    let trace_diff_sql =
+        "SELECT trace_id, min(start_ns) AS t0, max(end_ns) AS t1, dateDiff('second', t0, t1) AS s FROM spans GROUP BY trace_id ORDER BY trace_id";
+    let m_before_trace = read_coordinator_scatter_queries_total(&coord);
+    let rows_trace_diff = assert_rows_parity(
+        &coord,
+        &single,
+        trace_diff_sql,
+        1e-9,
+        "alias_total_trace_datediff",
+    );
+    let m_after_trace = read_coordinator_scatter_queries_total(&coord);
+    assert_eq!(
+        rows_trace_diff.len(),
+        5,
+        "expected 3 m1 traces + 2 tok_m traces"
+    );
+    assert_eq!(
+        m_after_trace - m_before_trace,
+        1,
+        "rule a on single-shard trace_id groups must not issue an extra DESCRIBE scatter query"
+    );
+
+    // 6. Scatter counter: multi-group rule b calls DESCRIBE TABLE at most once per query.
+    let m_before_b = read_coordinator_scatter_queries_total(&coord);
+    run_sql_ok(
+        &coord,
+        "SELECT model, count(*) AS n, n * 2 AS d, d + 1 AS e FROM spans GROUP BY model ORDER BY model",
+    );
+    let m_after_b = read_coordinator_scatter_queries_total(&coord);
+    assert_eq!(
+        m_after_b - m_before_b,
+        2,
+        "rule b must issue at most one DESCRIBE scatter query across all marked items and groups"
+    );
+
+    // 7. Date/DateTime column read via key/MIN/MAX/ANY: rule b does not evaluate it.
+    let dt_ddl =
+        "CREATE TABLE alias_dt_ev (k String, ts DateTime, d Date) ENGINE = MergeTree ORDER BY k";
+    run_sql_ok(&coord, dt_ddl);
+    run_sql_ok(&single, dt_ddl);
+    for (addr, ins) in [
+        (&a0, "INSERT INTO alias_dt_ev VALUES ('g', 1798279200, 20813)"),
+        (&a0, "INSERT INTO alias_dt_ev VALUES ('g', 1798279260, 20814)"),
+        (&a1, "INSERT INTO alias_dt_ev VALUES ('g', 1798365600, 20820)"),
+        (&a1, "INSERT INTO alias_dt_ev VALUES ('g', 1798365720, 20822)"),
+    ] {
+        run_sql_ok(addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let dt_alias_sql =
+        "SELECT k, min(ts) AS t0, max(ts) AS t1, t1 - t0 AS s FROM alias_dt_ev GROUP BY k";
+    let (st_dt, body_dt) = run_sql_status(&coord, dt_alias_sql);
+    assert_eq!(
+        st_dt, 400,
+        "DateTime total read across shards must not use rule b, got {st_dt}: {body_dt}"
+    );
+    assert!(body_dt.contains("'s'"), "400 must name column `s`: {body_dt}");
+
+    let date_alias_sql =
+        "SELECT k, min(d) AS d0, max(d) AS d1, d1 - d0 AS days FROM alias_dt_ev GROUP BY k";
+    let (st_date, body_date) = run_sql_status(&coord, date_alias_sql);
+    assert_eq!(
+        st_date, 400,
+        "Date total read across shards must not use rule b, got {st_date}: {body_date}"
+    );
+    assert!(
+        body_date.contains("'days'"),
+        "400 must name column `days`: {body_date}"
+    );
+
+    // Date read by key (`GROUP BY d`): shard 0 has 1 row for day 20813 (n=1 -> 0),
+    // shard 1 has 2 rows for day 20813 (n=2 -> 20813); rule b must be blocked by Bullet 4 -> 400.
+    for (addr, ins) in [
+        (&a1, "INSERT INTO alias_dt_ev VALUES ('dk', 1798279200, 20813)"),
+        (&a1, "INSERT INTO alias_dt_ev VALUES ('dk', 1798279201, 20813)"),
+    ] {
+        run_sql_ok(addr, ins);
+        run_sql_ok(&single, ins);
+    }
+    let date_key_sql =
+        "SELECT d, count(*) AS n, if(n > 1, d, 0) AS dk FROM alias_dt_ev WHERE d = 20813 GROUP BY d";
+    let (st_dk, body_dk) = run_sql_status(&coord, date_key_sql);
+    assert_eq!(
+        st_dk, 400,
+        "Date key read in marked item must not use rule b, got {st_dk}: {body_dk}"
+    );
+    assert!(
+        body_dk.contains("'dk'"),
+        "400 must name column `dk`: {body_dk}"
+    );
+
+    // 8. Added column on `spans` is discovered via `DESCRIBE TABLE spans`: a function reading an
+    //    alias that matches an added column blocks rule b (400 when shard values differ).
+    let alter_sql = "ALTER TABLE spans ADD COLUMN added_metric Float64 DEFAULT 0.0";
+    for addr in [&a0, &a1, &a2, &single] {
+        run_sql_ok(addr, alter_sql);
+    }
+    for (si, sdb) in [(&s0_db, 1.25f64), (&s1_db, 2.75f64)] {
+        let mut sp = trajectdb::Span {
+            trace_id: trajectdb::TraceId::new_random(),
+            span_id: trajectdb::SpanId::new_random(),
+            name: "ext_span".into(),
+            model: "ext_m".into(),
+            start_ns: base_ns,
+            end_ns: base_ns + 1_000_000_000,
+            ..trajectdb::Span::default()
+        };
+        sp.attributes
+            .insert("added_metric".into(), JsonValue::Float(sdb));
+        ingest_both(si, sp);
+    }
+    let ext_sql =
+        "SELECT model, sum(added_metric) AS added_metric, round(added_metric, 2) AS r FROM spans WHERE model = 'ext_m' GROUP BY model";
+    let (st_ext, body_ext) = run_sql_status(&coord, ext_sql);
+    assert_eq!(
+        st_ext, 400,
+        "added spans column shadowed by aggregate alias must block rule b, got {st_ext}: {body_ext}"
+    );
+    assert!(body_ext.contains("'r'"), "400 must name `r`: {body_ext}");
+
+    // 8b. UNION ALL (`subquery_depth > 0`) over a rule-d query reruns unmarked and preserves
+    //     outer sum totals.
+    let union_outer_sql = format!(
+        "SELECT sum(cost_usd) AS total_cost FROM (({cost_sql}) UNION ALL (SELECT model, sum(cost_usd) AS cost_usd, round(cost_usd, 2) AS r FROM spans WHERE model = 'tok_m' GROUP BY model)) u"
+    );
+    let rows_union_outer = assert_rows_parity(
+        &coord,
+        &single,
+        &union_outer_sql,
+        1e-9,
+        "alias_total_union_rerun_unmarked",
+    );
+    let got_union_cost = rows_union_outer[0][0].as_f64().expect("float union total_cost");
+    assert!(
+        (got_union_cost - (expected_m1_cost + 1.0)).abs() < 1e-6,
+        "UNION ALL outer sum mismatch: got={got_union_cost} expected={}",
+        expected_m1_cost + 1.0
+    );
+
+    // 9. DESCRIBE failure (400 / 403 / 503 / empty) means no answer -> no rule b (falls through
+    //    to rule c when shards agree, or rule d HTTP 400 when shards differ — never HTTP 503).
+    let stmt1_sql = "SELECT model, count(*) AS n, n * 2 AS d FROM spans WHERE model = 'm1' GROUP BY model";
+    let agree_sql = "SELECT model, count(*) AS n, if(n > 5, model, 'few') AS s FROM spans WHERE model = 'm1' GROUP BY model";
+    for (status, body) in [
+        (400u16, r#"{"error":"describe bad request"}"#),
+        (403u16, r#"{"error":"describe forbidden"}"#),
+        (200u16, r#"{"columns":["name","type"],"rows":[]}"#),
+        (503u16, r#"{"error":"describe unavailable"}"#),
+    ] {
+        let mut stops = Vec::new();
+        let mut paddrs = Vec::new();
+        for upstream in [&a0, &a1, &a2] {
+            let (paddr, stop) =
+                spawn_describe_status_proxy(upstream.clone(), status, body.to_string());
+            paddrs.push(paddr);
+            stops.push(stop);
+        }
+        let (_pc, pcoord) = spawn_coordinator(&paddrs, &[]);
+        // All 3 shards have n = 3 so every shard sends d = 6 (rule c keeps 6 when rule b has no answer).
+        let doc_c = run_sql_ok(&pcoord, stmt1_sql);
+        let rows_c = extract_rows(&doc_c, "describe_fail_rule_c");
+        assert_eq!(
+            rows_c,
+            vec![vec![
+                JsonValue::String("m1".into()),
+                JsonValue::Int(9),
+                JsonValue::Int(6),
+            ]],
+            "DESCRIBE status {status}: no rule b should fall through to rule c"
+        );
+        // With differing per-shard counts (`m1` has 3/3/3 vs `ext_m` has 1/1 -> add 1 row to s0),
+        // test via `agree_sql` (all shards send `'few'`, rule c keeps `'few'`).
+        let doc_agree = run_sql_ok(&pcoord, agree_sql);
+        assert_eq!(
+            extract_rows(&doc_agree, "describe_fail_agree"),
+            vec![vec![
+                JsonValue::String("m1".into()),
+                JsonValue::Int(9),
+                JsonValue::String("few".into()),
+            ]]
+        );
+        // When shards send different values for a marked item and DESCRIBE fails, rule d returns 400 (never 503).
+        let diff_sql = "SELECT model, sum(cost_usd) AS c, c * 2 AS d FROM spans WHERE model = 'm1' GROUP BY model";
+        let (st_diff, body_diff) = run_sql_status(&pcoord, diff_sql);
+        assert_eq!(
+            st_diff, 400,
+            "DESCRIBE status {status} with differing shard values must return 400 (no rule b), got {st_diff}: {body_diff}"
+        );
+        assert!(body_diff.contains("'d'"), "400 must name `d`: {body_diff}");
+        for s in stops {
+            s.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

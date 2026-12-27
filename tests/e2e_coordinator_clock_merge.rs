@@ -1101,8 +1101,8 @@ fn coordinator_aggregate_alias_queries_preserve_baseline_behavior() {
         assert_eq!(cr, rr, "rows differ for `{exact_sql}`");
     }
 
-    // Grouped queries referencing an aggregate alias preserve baseline status, columns, and row counts.
-    let baseline_shapes = [
+    // Grouped simple-merge queries referencing an aggregate alias now match the single server.
+    let merged_alias_queries = [
         (
             "SELECT model, count(*) AS n, n * 2 AS d FROM spans GROUP BY model ORDER BY model",
             vec!["model", "n", "d"],
@@ -1116,23 +1116,35 @@ fn coordinator_aggregate_alias_queries_preserve_baseline_behavior() {
         (
             "SELECT model, sum(cost_usd) AS cost_usd, cost_usd * 1000 AS milli FROM spans GROUP BY model ORDER BY model",
             vec!["model", "cost_usd", "milli"],
-            9usize,
+            3usize,
         ),
         (
             "SELECT model, max(end_ns) AS e, toDateTime(e) AS t FROM spans GROUP BY model ORDER BY model",
             vec!["model", "e", "t"],
-            9usize,
+            3usize,
         ),
         (
             "SELECT model, sum(prompt_tokens) AS prompt_tokens, round(prompt_tokens / 1000, 1) AS k FROM spans GROUP BY model ORDER BY model",
             vec!["model", "prompt_tokens", "k"],
-            5usize,
+            3usize,
         ),
     ];
-    for (sql, expected_cols, expected_rows) in baseline_shapes {
-        let (cols, rows) = query_ok(fx.coord_addr(), sql);
-        assert_eq!(cols, expected_cols, "cols for `{sql}`");
-        assert_eq!(rows.len(), expected_rows, "row count for `{sql}`: {rows:?}");
+    for (sql, expected_cols, expected_rows) in merged_alias_queries {
+        let (c_cols, c_rows) = query_ok(fx.coord_addr(), sql);
+        let (r_cols, r_rows) = query_ok(fx.ref_addr(), sql);
+        assert_eq!(c_cols, expected_cols, "cols for `{sql}`");
+        assert_eq!(c_cols, r_cols, "cols vs single server for `{sql}`");
+        assert_eq!(c_rows.len(), expected_rows, "row count for `{sql}`: {c_rows:?}");
+        assert_eq!(c_rows.len(), r_rows.len(), "row count vs single server for `{sql}`");
+        for (ri, (cr, rr)) in c_rows.iter().zip(r_rows.iter()).enumerate() {
+            assert_eq!(cr.len(), rr.len(), "row {ri} width for `{sql}`");
+            for (ci, (cv, rv)) in cr.iter().zip(rr.iter()).enumerate() {
+                assert!(
+                    json_approx_eq(cv, rv, 1e-9),
+                    "row {ri} col {ci} mismatch for `{sql}`: coord={cv:?} ref={rv:?}"
+                );
+            }
+        }
     }
 }
 
