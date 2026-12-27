@@ -9591,3 +9591,109 @@ fn test_multiraft_iceberg_commit_and_refs_unwritable_folder_refused_before_log()
     run_at_level(2);
     run_at_level(3);
 }
+
+/// Three real Multi-Raft servers on a shard group at apply level 3: pushing spans without a start
+/// time (missing time, `"end_ns":0`, `"latency_ms":50`, and a follow-up `_version:1,"end_ns":0`
+/// update) through `POST /api/v1/edge/sync` stores identical `start_ns` and `end_ns` on every
+/// replica.
+#[test]
+fn test_three_server_edge_sync_span_without_time_stores_equal_times() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_shard_with_router("edge_span_entry_time_three_servers");
+
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let push1 = format!(
+        r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902b7","name":"plan"}},{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902b8","name":"plan_end_zero","end_ns":0}},{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902b9","name":"plan_latency","latency_ms":50}},{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902ba","name":"plan_then_v1_end_zero"}}]}}"#
+    );
+    let r1 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/edge/sync".into(),
+            String::new(),
+            push1.as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("propose edge sync push without start time");
+    assert_eq!(r1.http_status, Some(200), "edge sync push 1 HTTP status");
+
+    // Follow-up entry for the fourth span with `_version: 1, "end_ns": 0` in a separate log entry.
+    std::thread::sleep(Duration::from_millis(5));
+    let push2 = format!(
+        r#"{{"mode":"push","spans":[{{"trace_id":"{trace_id}","span_id":"00f067aa0ba902ba","_version":1,"end_ns":0}}]}}"#
+    );
+    let r2 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/edge/sync".into(),
+            String::new(),
+            push2.as_bytes(),
+            BTreeMap::new(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("propose edge sync follow-up v1 end_ns:0 push");
+    assert_eq!(r2.http_status, Some(200), "edge sync push 2 HTTP status");
+
+    wait_all_replicas_applied(&nodes, r1.index.max(r2.index), Duration::from_secs(10));
+
+    let mut plain_start = 0u64;
+    let mut updated_start = 0u64;
+    for (span_id, expected_duration_ns) in [
+        ("00f067aa0ba902b7", 0u64),
+        ("00f067aa0ba902b8", 0u64),
+        ("00f067aa0ba902b9", 50_000_000u64),
+        ("00f067aa0ba902ba", 0u64),
+    ] {
+        let sql = format!(
+            "SELECT start_ns, end_ns FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+        );
+        let mut replica_times: Vec<(u64, u64)> = Vec::with_capacity(dbs.len());
+        for (i, db) in dbs.iter().enumerate() {
+            let rows = db.query(&sql).expect("query span times").rows;
+            assert_eq!(
+                rows.len(),
+                1,
+                "replica {i} span {span_id}: expected 1 row, got {}",
+                rows.len()
+            );
+            let start_ns = rows[0][0].as_u64().expect("start_ns u64");
+            let end_ns = rows[0][1].as_u64().expect("end_ns u64");
+            assert!(start_ns > 0, "replica {i} span {span_id}: start_ns must be > 0");
+            assert_eq!(
+                end_ns,
+                start_ns + expected_duration_ns,
+                "replica {i} span {span_id}: unexpected duration"
+            );
+            replica_times.push((start_ns, end_ns));
+        }
+        assert_eq!(
+            replica_times[0], replica_times[1],
+            "span {span_id}: replica 0 and replica 1 times differ: {replica_times:?}"
+        );
+        assert_eq!(
+            replica_times[0], replica_times[2],
+            "span {span_id}: replica 0 and replica 2 times differ: {replica_times:?}"
+        );
+        if span_id == "00f067aa0ba902b7" {
+            plain_start = replica_times[0].0;
+        } else if span_id == "00f067aa0ba902ba" {
+            updated_start = replica_times[0].0;
+        }
+    }
+    assert!(
+        updated_start > plain_start,
+        "follow-up v1 end_ns:0 entry must adopt the later entry time: updated={updated_start} plain={plain_start}"
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(nodes);
+    drop(router);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}

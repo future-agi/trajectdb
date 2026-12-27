@@ -27695,9 +27695,19 @@ fn handle_edge_sync_push_with_compat(
     if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
         spans.reserve(arr.len());
         repair_candidate_flags.reserve(arr.len());
+        let span_entry_time_ns = crate::engine::replicated_span_entry_time_ns();
         for (idx, item) in arr.iter().enumerate() {
             let norm = normalize_edge_sync_span_json(item);
-            match Span::from_json(&norm) {
+            let parsed = match span_entry_time_ns {
+                Some(time) => Span::from_json_with_defaults(
+                    &norm,
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    time,
+                ),
+                None => Span::from_json(&norm),
+            };
+            match parsed {
                 Ok(mut sp) => {
                     if let Some(sref) = deferred_span_refs.get(idx)
                         && let Some(h) = sref.attrs_blob
