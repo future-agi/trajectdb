@@ -7916,14 +7916,14 @@ impl TrajectDb {
                             if mv_catalog.has_spans_mvs() {
                                 if entry.lsn > span_watermark {
                                     mv_replay_spans.push(sp.clone());
-                                } else if allow_replay_eqver {
+                                } else if view_replay_eqver {
                                     pre_mv_wm_spans.push(sp.clone());
                                 }
                             }
                             if has_rollups_at_open {
                                 if entry.lsn > rollup_replay_floor {
                                     rollup_replay_spans.push((entry.lsn, sp.clone()));
-                                } else if allow_replay_eqver {
+                                } else if view_replay_eqver {
                                     pre_rollup_wm_spans.push(sp.clone());
                                 }
                             }
@@ -10057,7 +10057,7 @@ impl TrajectDb {
         if has_rollups_at_open && !rebuild_views {
             let mut matched = 0usize;
             if !rollup_replay_spans.is_empty() {
-                if allow_replay_eqver {
+                if view_replay_eqver {
                     let seen_ok =
                         rollup_engine.spans_with_live_seen_in_all_rollups(&rollup_replay_spans);
                     if !seen_ok.is_empty() {
