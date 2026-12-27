@@ -1147,12 +1147,12 @@
     return true;
   }
 
-  async function saveProfilesToServer() {
+  async function saveProfilesToServer(nextProfiles = state.profiles) {
     if (!state.profilesLoaded) {
       toast('Cannot save profiles before authenticating and loading existing profiles', 'err');
       return false;
     }
-    const reqPayload = { profiles: state.profiles };
+    const reqPayload = { profiles: nextProfiles };
     if (state.profilesRevision !== null) {
       reqPayload.expectedRevision = state.profilesRevision;
     }
@@ -1174,8 +1174,10 @@
         state.profilesLoaded = false;
       }
       const errData = await r.json().catch(() => null);
+      let conflictReconnectServer = '';
       if (r.status === 409 && errData && Array.isArray(errData.profiles)) {
-        const beforeActive = state.activeId;
+        const beforeActiveId = state.activeId;
+        const beforeProf = state.profiles.find((p) => p.id === beforeActiveId) || null;
         state.profiles = errData.profiles;
         if (typeof errData.revision === 'string') state.profilesRevision = errData.revision;
         const activeMissing = !state.profiles.some((p) => p.id === state.activeId);
@@ -1183,17 +1185,33 @@
           state.activeId = state.profiles[0]?.id || '';
           persistLocal();
         }
+        const afterProf = state.profiles.find((p) => p.id === state.activeId) || null;
+        const activeChanged = Boolean(afterProf) && (
+          !beforeProf ||
+          beforeActiveId !== afterProf.id ||
+          (beforeProf.url || '') !== (afterProf.url || '') ||
+          (beforeProf.database || 'default') !== (afterProf.database || 'default') ||
+          (beforeProf.authType || 'none') !== (afterProf.authType || 'none')
+        );
         renderServerSelect();
         renderSrvList();
-        if (activeMissing && state.activeId !== beforeActive) {
+        if (activeChanged) {
+          conflictReconnectServer = afterProf.name || afterProf.url || afterProf.id;
           connectActiveServer();
         }
       }
-      toast('Failed to save profiles: ' + ((errData && errData.error) || ('HTTP ' + r.status)), 'err');
+      const errMsg = (errData && errData.error) || ('HTTP ' + r.status);
+      toast(
+        conflictReconnectServer
+          ? `Failed to save profiles: ${errMsg} Reconnecting to ${conflictReconnectServer}.`
+          : `Failed to save profiles: ${errMsg}`,
+        'err'
+      );
       return false;
     }
     const d = await r.json().catch(() => null);
     if (d && Array.isArray(d.profiles)) state.profiles = d.profiles;
+    else state.profiles = nextProfiles.slice();
     if (d && typeof d.revision === 'string') state.profilesRevision = d.revision;
     return true;
   }
@@ -1247,19 +1265,25 @@
     const isStaleCatalog = () => catalogSeq !== state.catalogSeq || activeProfile().id !== targetProf.id;
     try {
       // 1. Databases
-      let nextDatabases = ['default'];
+      let databasesLoaded = false;
+      let nextDatabases = state.databases.length ? state.databases.slice() : ['default'];
       try {
         const dbs = await runQueryRaw('SELECT name FROM system.databases ORDER BY name', 'default', targetProf);
         if (isStaleCatalog()) return;
         const list = (dbs.rows || []).map((r) => String(r[0])).filter(Boolean);
         nextDatabases = list.length ? list : ['default'];
+        databasesLoaded = true;
       } catch {
         if (isStaleCatalog()) return;
-        nextDatabases = ['default'];
       }
-      state.databases = nextDatabases;
-      if (!state.databases.includes(state.activeDb)) state.activeDb = state.databases[0] || 'default';
-      $('db-select').innerHTML = state.databases.map((d) =>
+      if (databasesLoaded) {
+        state.databases = nextDatabases;
+        if (!state.databases.includes(state.activeDb)) state.activeDb = state.databases[0] || 'default';
+      }
+      const dbOptions = state.databases.includes(state.activeDb)
+        ? state.databases
+        : [state.activeDb, ...state.databases].filter(Boolean);
+      $('db-select').innerHTML = dbOptions.map((d) =>
         `<option value="${esc(d)}" ${d === state.activeDb ? 'selected' : ''}>${esc(d)}</option>`
       ).join('');
 
@@ -1279,7 +1303,7 @@
       const iRows = cols.findIndex((c) => c === 'total_rows' || c === 'rows' || c === 'row_count');
       const iBytes = cols.findIndex((c) => c === 'total_bytes' || c === 'bytes' || c === 'size_bytes');
 
-      state.tables = (tblRes.rows || []).map((r) => ({
+      const nextTables = (tblRes.rows || []).map((r) => ({
         name: String(r[iName] ?? ''),
         database: iDb >= 0 ? String(r[iDb] ?? 'default') : 'default',
         engine: iEng >= 0 ? String(r[iEng] ?? '') : '',
@@ -1288,18 +1312,26 @@
       })).filter((t) => t.name && !t.name.startsWith('system.'));
 
       // 3. Columns (best-effort single batch query)
-      state.columnsByTable = {};
+      const nextColumnsByTable = {};
       try {
-        const colRes = await runQueryRaw('SELECT table, name, type FROM system.columns ORDER BY table, name', 'default');
+        const colRes = await runQueryRaw('SELECT table, name, type FROM system.columns ORDER BY table, name', 'default', targetProf);
+        if (isStaleCatalog()) return;
         for (const r of (colRes.rows || [])) {
           const tn = String(r[0]);
-          (state.columnsByTable[tn] ||= []).push({ name: String(r[1]), type: String(r[2] ?? '') });
+          (nextColumnsByTable[tn] ||= []).push({ name: String(r[1]), type: String(r[2] ?? '') });
         }
-      } catch { /* loaded lazily on expand */ }
+      } catch {
+        if (isStaleCatalog()) return;
+        /* loaded lazily on expand */
+      }
+      if (isStaleCatalog()) return;
+      state.tables = nextTables;
+      state.columnsByTable = nextColumnsByTable;
 
       renderTree();
       populateImportTables();
     } catch (e) {
+      if (isStaleCatalog()) return;
       $('tree-body').innerHTML = `<div class="err-banner">Catalog error: ${esc(e.message)}</div>`;
     }
   }
@@ -1600,29 +1632,48 @@
     const querySeq = ++state.querySeq;
     const targetProf = Object.assign({}, activeProfile());
     const targetDb = state.activeDb || 'default';
-    // Drop a response only when a newer query has superseded it; if the user merely switched
-    // tabs, databases, or servers without starting a new query, show the response labelled with
-    // its originating server and database so the UI never stays stuck on "Running…".
+    // Drop result-pane updates only when a newer query has superseded it; if the user merely
+    // switched tabs, databases, or servers without starting a new query, show the response labelled
+    // with its originating server and database so the UI never stays stuck on "Running…".
     const isStaleQuery = () => querySeq !== state.querySeq;
+    const sqlNoComments = sql.replace(/^\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/\s*)*/g, '');
+    const isWriteQuery = /^(CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|TRUNCATE|RENAME|REPLACE|MERGE|OPTIMIZE|VACUUM|GRANT|REVOKE|ATTACH|DETACH|COPY)\b/i.test(sqlNoComments);
     $('res-stats').innerHTML = `<span class="pill accent">Running…</span><span class="pill">${esc(targetProf.name)} · ${esc(targetDb)}</span>`;
     $('res-main').innerHTML = `<div class="empty-state">Executing query on <b>${esc(targetProf.name)}</b> (${esc(targetDb)})…</div>`;
     state.sortCol = -1;
     try {
       const data = await runQueryRaw(sql, targetDb, targetProf);
-      if (isStaleQuery()) return;
+      if (isStaleQuery()) {
+        if (isWriteQuery) {
+          pushHistoryEntry({ sql, ms: Number(data.elapsed_ms ?? data.rtt_ms ?? 0), ts: Date.now() });
+          if (activeProfile().id === targetProf.id) {
+            refreshCatalog();
+          }
+        }
+        return;
+      }
       state.lastResult = Object.assign({ sql, serverName: targetProf.name, serverId: targetProf.id, database: targetDb }, data);
       pushHistoryEntry({ sql, ms: Number(data.elapsed_ms ?? data.rtt_ms ?? 0), ts: Date.now() });
       renderResult();
       // Auto-refresh catalog after DDL/DML only when still viewing the same server
       if (activeProfile().id === targetProf.id) {
-        if (/^\s*(CREATE|DROP|ALTER|INSERT|TRUNCATE|RENAME)/i.test(sql)) {
+        if (isWriteQuery) {
           refreshCatalog();
         } else {
           renderTree();
         }
       }
     } catch (e) {
-      if (isStaleQuery()) return;
+      if (isStaleQuery()) {
+        if (isWriteQuery) {
+          pushHistoryEntry({ sql, ms: 0, ts: Date.now() });
+          if (activeProfile().id === targetProf.id) renderTree();
+          const errText = String(e && e.message || e);
+          const shortErr = errText.length > 140 ? errText.slice(0, 137) + '…' : errText;
+          toast(`Earlier write on ${targetProf.name} (${targetDb}) failed: ${shortErr}`, 'err');
+        }
+        return;
+      }
       state.lastResult = null;
       $('res-stats').innerHTML = `<span class="pill err">Error</span><span class="pill">${esc(targetProf.name)} · ${esc(targetDb)}</span>`;
       $('res-main').innerHTML = `<div class="err-banner">${esc(e.message)}</div>`;
@@ -2129,8 +2180,9 @@
     return "'" + String(v).replace(/'/g, "''") + "'";
   }
   function buildImportBatches(rows, chunkSz = 250) {
-    const groups = [];
-    const groupBySig = new Map();
+    const batches = [];
+    let cur = null;
+    let curSig = null;
     for (const r of rows) {
       if (!r || typeof r !== 'object' || Array.isArray(r)) {
         throw new Error('Each imported row must be a JSON object');
@@ -2140,35 +2192,28 @@
         throw new Error('Imported rows contain no columns');
       }
       const sig = JSON.stringify(keys.slice().sort());
-      let grp = groupBySig.get(sig);
-      if (!grp) {
-        grp = { cols: keys, rows: [] };
-        groupBySig.set(sig, grp);
-        groups.push(grp);
-      }
-      grp.rows.push(r);
-    }
-    const batches = [];
-    for (const grp of groups) {
-      for (let i = 0; i < grp.rows.length; i += chunkSz) {
-        batches.push({ cols: grp.cols, rows: grp.rows.slice(i, i + chunkSz) });
+      if (!cur || sig !== curSig || cur.rows.length >= chunkSz) {
+        cur = { cols: keys, rows: [r] };
+        curSig = sig;
+        batches.push(cur);
+      } else {
+        cur.rows.push(r);
       }
     }
     return batches;
   }
-  $('btn-run-import').onclick = async () => {
-    const tbl = $('imp-table').value;
-    if (!tbl) return toast('Select a target table first', 'warn');
+  async function runImportRows(tbl, rawText, chunkSz = 250) {
+    if (!tbl) { toast('Select a target table first', 'warn'); return { ok: false, done: 0, total: 0 }; }
     const targetProf = Object.assign({}, activeProfile());
     const targetDb = state.activeDb || 'default';
     let rows = [];
     let done = 0;
     try {
-      rows = parseImportRows($('imp-text').value);
-      if (!rows.length) return toast('No rows found to import', 'warn');
+      rows = parseImportRows(rawText);
+      if (!rows.length) { toast('No rows found to import', 'warn'); return { ok: false, done: 0, total: 0 }; }
       const tableCols = await ensureColumns(tbl);
       const typeByCol = new Map((tableCols || []).map((c) => [c.name, c.type]));
-      const batches = buildImportBatches(rows, 250);
+      const batches = buildImportBatches(rows, chunkSz);
       const sqlLit = (v, colName) => sqlLitForType(v, typeByCol.get(colName) || '');
       for (let bi = 0; bi < batches.length; bi++) {
         if (bi > 0) {
@@ -2183,7 +2228,7 @@
             const msg = `Import stopped: destination changed mid-import. Wrote ${fmtNum(done)} / ${fmtNum(rows.length)} rows into ${tbl} on ${targetProf.name} (db=${targetDb}).`;
             $('imp-status').textContent = msg;
             toast(msg, 'warn');
-            return;
+            return { ok: false, stopped: true, done, total: rows.length };
           }
         }
         const batch = batches[bi];
@@ -2195,13 +2240,16 @@
       $('imp-status').textContent = `Successfully imported ${fmtNum(done)} rows into ${tbl} on ${targetProf.name} (db=${targetDb})!`;
       toast(`Imported ${fmtNum(done)} rows into ${tbl} on ${targetProf.name} (db=${targetDb})`, 'ok');
       await refreshCatalog();
+      return { ok: true, done, total: rows.length };
     } catch (e) {
       const reason = String(e && e.message || e).replace(/[.\s]+$/, '');
       const wrote = `Wrote ${fmtNum(done)} / ${fmtNum(rows.length)} rows into ${tbl} on ${targetProf.name} (db=${targetDb}) before the error.`;
       $('imp-status').textContent = `Import error: ${reason}. ${wrote}`;
       toast(`Import failed: ${reason}. ${wrote}`, 'err');
+      return { ok: false, error: reason, done, total: rows.length };
     }
-  };
+  }
+  $('btn-run-import').onclick = () => runImportRows($('imp-table').value, $('imp-text').value);
 
   // ── Vector & FTS Playground ────────────────────────────────────────────────────────────────
   function buildVectorSql() {
@@ -2347,18 +2395,10 @@
   });
   async function deleteServerProfile(delId) {
     if (!state.profilesLoaded) { toast('Authenticate and load profiles first', 'err'); return false; }
-    const prevProfiles = state.profiles.slice();
     const prevActive = state.activeId;
-    const prevRev = state.profilesRevision;
-    state.profiles = state.profiles.filter((x) => x.id !== delId);
-    const ok = await saveProfilesToServer();
+    const nextProfiles = state.profiles.filter((x) => x.id !== delId);
+    const ok = await saveProfilesToServer(nextProfiles);
     if (!ok) {
-      if (state.profilesRevision === prevRev) {
-        state.profiles = prevProfiles;
-        state.activeId = prevActive;
-      } else if (state.profiles.some((p) => p.id === prevActive)) {
-        state.activeId = prevActive;
-      }
       renderServerSelect();
       renderSrvList();
       return false;
@@ -2374,19 +2414,11 @@
     return true;
   }
   async function saveServerProfile(obj) {
-    const prevProfiles = state.profiles.slice();
-    const prevActive = state.activeId;
-    const prevRev = state.profilesRevision;
-    const idx = state.profiles.findIndex((x) => x.id === obj.id);
-    if (idx >= 0) state.profiles[idx] = obj; else state.profiles.push(obj);
-    const ok = await saveProfilesToServer();
+    const nextProfiles = state.profiles.slice();
+    const idx = nextProfiles.findIndex((x) => x.id === obj.id);
+    if (idx >= 0) nextProfiles[idx] = obj; else nextProfiles.push(obj);
+    const ok = await saveProfilesToServer(nextProfiles);
     if (!ok) {
-      if (state.profilesRevision === prevRev) {
-        state.profiles = prevProfiles;
-        state.activeId = prevActive;
-      } else if (state.profiles.some((p) => p.id === prevActive)) {
-        state.activeId = prevActive;
-      }
       renderServerSelect();
       renderSrvList();
       return false;

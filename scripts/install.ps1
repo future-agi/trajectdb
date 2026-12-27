@@ -143,12 +143,22 @@
         if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
             throw 'TRAJECTDB_BUILD_LOCAL=1 requires cargo on PATH.'
         }
+        $cargoTargetDir = Get-EnvOrDefault 'CARGO_TARGET_DIR' ''
+        if ($cargoTargetDir -ne '') {
+            if ([System.IO.Path]::IsPathRooted($cargoTargetDir)) {
+                $targetDir = $cargoTargetDir
+            } else {
+                $targetDir = Join-Path $checkoutRoot $cargoTargetDir
+            }
+        } else {
+            $targetDir = Join-Path $checkoutRoot 'target'
+        }
         Write-Host '==> Building TrajectDB from local source (--locked --release)...'
         Push-Location -LiteralPath $checkoutRoot
         try {
             $global:LASTEXITCODE = 1
             $ErrorActionPreference = 'Continue'
-            & cargo build --locked --release --bin trajectdb
+            & cargo build --locked --release --target-dir $targetDir --bin trajectdb
             $ok = $?
             $code = $global:LASTEXITCODE
             $ErrorActionPreference = 'Stop'
@@ -158,16 +168,7 @@
         } finally {
             Pop-Location
         }
-        $cargoTargetDir = Get-EnvOrDefault 'CARGO_TARGET_DIR' ''
-        if ($cargoTargetDir -ne '') {
-            if ([System.IO.Path]::IsPathRooted($cargoTargetDir)) {
-                $builtExe = Join-Path $cargoTargetDir 'release\trajectdb.exe'
-            } else {
-                $builtExe = Join-Path (Join-Path $checkoutRoot $cargoTargetDir) 'release\trajectdb.exe'
-            }
-        } else {
-            $builtExe = Join-Path $checkoutRoot 'target\release\trajectdb.exe'
-        }
+        $builtExe = Join-Path $targetDir 'release\trajectdb.exe'
         $dest = Install-Binary $builtExe
     } else {
         # Same platform check as install.sh: prebuilt Windows binaries exist for x86_64 only.

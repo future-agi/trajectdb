@@ -101,6 +101,13 @@ unavailable, run `TRAJECTDB_BUILD_LOCAL=1 ./scripts/install.sh --with-studio`
 from the checkout instead.
 This requires [build tools](installation.md#build-from-source) and Python.
 
+Both `scripts/install.sh` and `studio/install.sh` exit non-zero before
+installing anything when given an unknown option. `scripts/install.sh` also
+stops before downloading or installing when `--with-studio` is passed without
+`python3` on `PATH`, and both `scripts/install.sh` and `scripts/install.ps1`
+stop with an error when `TRAJECTDB_BUILD_LOCAL=1` is run outside a TrajectDB
+source checkout instead of falling back to a release download.
+
 ## Homebrew
 
 The [formula](https://github.com/future-agi/trajectdb/blob/main/Formula/trajectdb.rb)

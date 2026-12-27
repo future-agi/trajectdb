@@ -27,6 +27,13 @@ SHARE_DIR="${TRAJECTDB_STUDIO_SHARE_DIR:-$HOME/.local/share/trajectdb-studio}"
 BIN_DIR="${TRAJECTDB_STUDIO_BIN_DIR:-$HOME/.local/bin}"
 BIN_PATH="$BIN_DIR/trajectdb-studio"
 
+usage() {
+  echo "TrajectDB Studio Installer"
+  echo "  ./install.sh             Install trajectdb-studio to $BIN_PATH"
+  echo "  ./install.sh --launch    Install and immediately open in browser"
+  echo "  ./install.sh --uninstall Remove trajectdb-studio"
+}
+
 LAUNCH=0
 UNINSTALL=0
 for arg in "$@"; do
@@ -34,11 +41,13 @@ for arg in "$@"; do
     --launch) LAUNCH=1 ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help)
-      echo "TrajectDB Studio Installer"
-      echo "  ./install.sh             Install trajectdb-studio to $BIN_PATH"
-      echo "  ./install.sh --launch    Install and immediately open in browser"
-      echo "  ./install.sh --uninstall Remove trajectdb-studio"
+      usage
       exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown option: ${arg}" >&2
+      usage >&2
+      exit 1
       ;;
   esac
 done

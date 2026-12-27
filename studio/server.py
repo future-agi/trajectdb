@@ -142,6 +142,7 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _PROFILES_LOCK = threading.Lock()
+_PROFILES_REVISION_KEY = secrets.token_bytes(32)
 
 
 class ProfileStoreError(RuntimeError):
@@ -150,7 +151,7 @@ class ProfileStoreError(RuntimeError):
 
 def profiles_revision(profiles: list[dict[str, Any]]) -> str:
     canonical = json.dumps(profiles, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()[:32]
+    return hmac.new(_PROFILES_REVISION_KEY, canonical, hashlib.sha256).hexdigest()[:32]
 
 
 def _default_profiles(default_target: str) -> list[dict[str, Any]]:
@@ -174,6 +175,8 @@ def load_profiles(default_target: str) -> list[dict[str, Any]]:
             raw = p.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError) as exc:
             raise ProfileStoreError(f"Unable to read Studio profiles file {p}: {exc}") from exc
+        if not raw.strip():
+            return _default_profiles(default_target)
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -250,11 +253,17 @@ def resolve_allowed_target(
     """
     target_base = validate_target_url(raw_target)
     want_key = canonical_target_key(target_base)
-    with _PROFILES_LOCK:
-        profiles = load_profiles(default_target)
+    is_default_target = want_key == canonical_target_key(default_target)
+    try:
+        with _PROFILES_LOCK:
+            profiles = load_profiles(default_target)
+    except ProfileStoreError:
+        if is_default_target:
+            return (target_base, None)
+        raise
 
     matched_profile: dict[str, Any] | None = None
-    allowed = want_key == canonical_target_key(default_target)
+    allowed = is_default_target
     for p in profiles:
         if not isinstance(p, dict):
             continue

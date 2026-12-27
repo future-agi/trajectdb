@@ -46,6 +46,11 @@ else
   exit 1
 fi
 
+if [ -d "${INSTALL_DIR}/trajectdb" ]; then
+  echo "ERROR: ${INSTALL_DIR}/trajectdb is a directory; refusing to install." >&2
+  exit 1
+fi
+
 if [ "$WITH_STUDIO" -eq 1 ] && ! command -v python3 >/dev/null 2>&1; then
   echo "ERROR: python3 (>= 3.9) is required to run TrajectDB Studio (--with-studio); nothing was installed." >&2
   exit 1
@@ -77,7 +82,7 @@ if [ "$WITH_STUDIO" -eq 1 ] && [ -n "$SCRIPT_CHECKOUT_ROOT" ] && [ -f "${SCRIPT_
 fi
 
 STUDIO_SHARE_DIR=""
-if [ "$WITH_STUDIO" -eq 1 ] && [ "$STUDIO_FROM_CHECKOUT" -ne 1 ]; then
+if [ "$WITH_STUDIO" -eq 1 ]; then
   if [ -n "${TRAJECTDB_STUDIO_SHARE_DIR:-}" ]; then
     STUDIO_SHARE_DIR="$TRAJECTDB_STUDIO_SHARE_DIR"
   elif [ -n "${HOME:-}" ]; then
@@ -136,11 +141,20 @@ TMP_DIR="$(mktemp -d)"
 STAGED_BIN=""
 cleanup() {
   rm -rf "$TMP_DIR"
-  if [ -n "$STAGED_BIN" ] && [ -e "$STAGED_BIN" ]; then
+  if [ -n "$STAGED_BIN" ]; then
     rm -f "$STAGED_BIN"
   fi
 }
+on_signal() {
+  _sig="$1"
+  cleanup
+  trap - "$_sig" EXIT
+  kill -s "$_sig" "$$"
+}
 trap cleanup EXIT
+trap 'on_signal HUP' HUP
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
 STUDIO_STAGE_DIR="${TMP_DIR}/studio-stage"
 
 # Stage the candidate binary under INSTALL_DIR before executing --version so hosts whose
@@ -157,6 +171,10 @@ install_verified_binary() {
     if [ -n "$_err_hint" ]; then
       echo "$_err_hint" >&2
     fi
+    exit 1
+  fi
+  if [ -d "${INSTALL_DIR}/trajectdb" ]; then
+    echo "ERROR: ${INSTALL_DIR}/trajectdb is a directory; refusing to install." >&2
     exit 1
   fi
   mv -f "$STAGED_BIN" "${INSTALL_DIR}/trajectdb"
@@ -207,7 +225,7 @@ install_studio_if_requested() {
   fi
   echo "==> Installing standalone TrajectDB Studio (${VERSION})..."
   if [ "$STUDIO_FROM_CHECKOUT" -eq 1 ]; then
-    TRAJECTDB_STUDIO_BIN_DIR="$INSTALL_DIR" TRAJECTDB_VERSION="$VERSION" bash "${SCRIPT_CHECKOUT_ROOT}/studio/install.sh"
+    TRAJECTDB_STUDIO_BIN_DIR="$INSTALL_DIR" TRAJECTDB_STUDIO_SHARE_DIR="$STUDIO_SHARE_DIR" TRAJECTDB_VERSION="$VERSION" bash "${SCRIPT_CHECKOUT_ROOT}/studio/install.sh"
   else
     mkdir -p "$STUDIO_SHARE_DIR" "$INSTALL_DIR"
     install -m 0755 "${STUDIO_STAGE_DIR}/server.py" "${STUDIO_SHARE_DIR}/server.py"
@@ -235,8 +253,6 @@ if [ "$BUILD_LOCAL" -eq 1 ]; then
   fi
   mkdir -p "$INSTALL_DIR"
   stage_studio_if_requested
-  echo "==> Building TrajectDB from local source (--locked --release)..."
-  (cd "$LOCAL_CHECKOUT_ROOT" && cargo build --locked --release --bin trajectdb)
   if [ -n "${CARGO_TARGET_DIR:-}" ]; then
     case "$CARGO_TARGET_DIR" in
       /*) _target_dir="$CARGO_TARGET_DIR" ;;
@@ -245,6 +261,8 @@ if [ "$BUILD_LOCAL" -eq 1 ]; then
   else
     _target_dir="${LOCAL_CHECKOUT_ROOT}/target"
   fi
+  echo "==> Building TrajectDB from local source (--locked --release)..."
+  (cd "$LOCAL_CHECKOUT_ROOT" && cargo build --locked --release --target-dir "$_target_dir" --bin trajectdb)
   _built_bin="${_target_dir}/release/trajectdb"
   install_verified_binary "$_built_bin" ""
   echo "==> Installed $INSTALL_DIR/trajectdb (${INSTALLED_VER})"
