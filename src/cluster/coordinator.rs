@@ -6440,7 +6440,14 @@ fn propose_http_write_via_multiraft_full(
             format!(r#"{{"error":{}}}"#, JsonValue::String(msg).to_canonical_string())
                 .into_bytes(),
         )),
-        Err(e) => Ok((503, multiraft_write_failure_body(sid, &e))),
+        Err(e) => {
+            let status = if crate::cluster::multi_raft::is_leader_trial_refusal_error(&e) {
+                429
+            } else {
+                503
+            };
+            Ok((status, multiraft_write_failure_body(sid, &e)))
+        }
     }
 }
 
@@ -6916,10 +6923,17 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
         // A refusal that carries a retry hint, such as an overloaded leader, keeps its reason and
         // hint in a JSON body, so a reply that is this body alone gets a `Retry-After` header.
         e @ DbError::Unavailable { .. } => (503, multiraft_write_failure_body(sid, &e)),
-        other => (
-            503,
-            format!("Multi-Raft quorum write failed for shard {sid}: {other}").into_bytes(),
-        ),
+        other => {
+            let status = if crate::cluster::multi_raft::is_leader_trial_refusal_error(&other) {
+                429
+            } else {
+                503
+            };
+            (
+                status,
+                format!("Multi-Raft quorum write failed for shard {sid}: {other}").into_bytes(),
+            )
+        }
     }
 }
 
@@ -21678,6 +21692,8 @@ fn broadcast_cluster_ddl(
     if !failed.is_empty() {
         let (status, effective_hints) = if any_outcome_unknown {
             (500, ShardRetryHints::default())
+        } else if !committed.is_empty() && first_code == 429 {
+            (503, hints)
         } else {
             (first_code, hints)
         };
@@ -63926,6 +63942,217 @@ mod edge_sync_idempotency_tests {
         assert_ne!(ku1[0], ku2[0]);
         assert_eq!(u1[0].get("trace_id").and_then(|v| v.as_str()), Some(ku1[0].as_str()));
         assert_eq!(u2[0].get("trace_id").and_then(|v| v.as_str()), Some(ku2[0].as_str()));
+    }
+
+    #[test]
+    fn leader_trial_refusal_maps_to_429_503_241_and_53200() {
+        use crate::cluster::multi_raft::{
+            LEADER_TRIAL_REFUSAL_PREFIX, ShardLeaderRouter, ShardReplicaEndpoint,
+        };
+
+        let trial_msg = format!(
+            "{LEADER_TRIAL_REFUSAL_PREFIX}query memory budget exceeded (limit 65536 bytes)"
+        );
+        let trial_err = DbError::ResourceExhausted(trial_msg.clone());
+        let other_re = DbError::ResourceExhausted("shard 0 apply halted".into());
+
+        // 1. map_multiraft_propose_err_to_http: 429 for leader-trial refusal text (same body), 503 else.
+        let (st_trial, body_trial) = map_multiraft_propose_err_to_http(0, trial_err.clone_class());
+        assert_eq!(st_trial, 429);
+        let expected_trial_body = format!("Multi-Raft quorum write failed for shard 0: {trial_err}");
+        assert_eq!(String::from_utf8_lossy(&body_trial), expected_trial_body);
+
+        let (st_other, body_other) = map_multiraft_propose_err_to_http(0, other_re.clone_class());
+        assert_eq!(st_other, 503);
+        assert_eq!(
+            String::from_utf8_lossy(&body_other),
+            format!("Multi-Raft quorum write failed for shard 0: {other_re}")
+        );
+
+        // 2. ClickHouse Native TCP (241) and PostgreSQL (53200) on relayed bodies.
+        let json_body = String::from_utf8_lossy(&multiraft_write_failure_body(0, &trial_err)).to_string();
+        for relayed in [expected_trial_body.clone(), json_body.clone()] {
+            assert_eq!(
+                crate::server::clickhouse_tcp::map_db_error_to_clickhouse_code(
+                    &DbError::InvalidArgument(relayed.clone())
+                ),
+                crate::server::clickhouse_tcp::CH_ERR_MEMORY_LIMIT_EXCEEDED,
+                "ClickHouse must map leader-trial refusal to 241: {relayed}"
+            );
+            assert_eq!(
+                crate::server::pgwire::pg_sqlstate(&DbError::InvalidArgument(relayed.clone()), false),
+                "53200",
+                "PostgreSQL must map leader-trial refusal to 53200: {relayed}"
+            );
+        }
+
+        // Helper: minimal stub Raft HTTP responder returning custom (status, json) on `/propose`.
+        let spawn_stub_shard = |propose_status: u16, propose_body: String| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let _ = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { continue };
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break Some(p + 4);
+                                }
+                            }
+                        }
+                    };
+                    let Some(head_end) = head_end else { continue };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let body_len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + body_len {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {propose_status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{propose_body}",
+                        propose_body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            });
+            addr
+        };
+
+        let trial_propose_body = format!(
+            r#"{{"error":{},"reason":"resource_exhausted"}}"#,
+            JsonValue::String(trial_msg.clone()).to_canonical_string()
+        );
+        let other_propose_body =
+            r#"{"error":"shard 0 apply halted","reason":"resource_exhausted"}"#.to_string();
+        let ok_propose_body =
+            r#"{"shard_id":0,"committed":true,"index":1,"term":1,"leader_id":1,"http_status":200,"http_body_b64":"e30="}"#.to_string();
+
+        let make_router_and_coord = |shards: Vec<(u32, String)>| {
+            let mut replicas = HashMap::new();
+            let mut spec_parts = Vec::new();
+            for (sid, addr) in &shards {
+                replicas.insert(
+                    *sid,
+                    vec![ShardReplicaEndpoint::new(
+                        u64::from(*sid) + 1,
+                        *sid,
+                        format!("http://{addr}"),
+                        addr.clone(),
+                    )],
+                );
+                spec_parts.push(format!("{sid}=http://{addr}"));
+            }
+            let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+            for (sid, addr) in &shards {
+                router.tracker().update_replica_supported_ops(
+                    *sid,
+                    addr,
+                    vec![
+                        "apply_local_http_write".to_string(),
+                        "execute_ddl".to_string(),
+                    ],
+                );
+            }
+            let ring = parse_shard_spec(&spec_parts.join(",")).unwrap();
+            let coord = spawn_coordinator_with_config(
+                ring,
+                CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(Arc::clone(&router)),
+            )
+            .unwrap();
+            (router, coord)
+        };
+
+        // 3. propose_http_write_via_multiraft: 429 for leader-trial refusal, 503 for other ResourceExhausted.
+        let a_trial = spawn_stub_shard(503, trial_propose_body.clone());
+        let a_other = spawn_stub_shard(503, other_propose_body);
+        let (r_http, _c_http) = make_router_and_coord(vec![(0, a_trial.clone()), (1, a_other)]);
+        let (st_http_trial, b_http_trial) = propose_http_write_via_multiraft(
+            &r_http,
+            0,
+            "POST",
+            "/api/v1/query",
+            br#"{"query":"DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')"}"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            st_http_trial,
+            429,
+            "propose_http_write_via_multiraft must map trial refusal to 429: {}",
+            String::from_utf8_lossy(&b_http_trial)
+        );
+        let (st_http_other, b_http_other) = propose_http_write_via_multiraft(
+            &r_http,
+            1,
+            "POST",
+            "/api/v1/query",
+            br#"{"query":"DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')"}"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            st_http_other,
+            503,
+            "propose_http_write_via_multiraft must keep 503 for non-trial ResourceExhausted: {}",
+            String::from_utf8_lossy(&b_http_other)
+        );
+
+        // 4. broadcast_cluster_ddl:
+        //    (a) 0 shards committed + leader-trial refusal => 429 (and CH 241 / PG 53200).
+        let a_ref0 = spawn_stub_shard(503, trial_propose_body.clone());
+        let a_ref1 = spawn_stub_shard(503, trial_propose_body.clone());
+        let (_r_all_ref, c_all_ref) = make_router_and_coord(vec![(0, a_ref0), (1, a_ref1)]);
+        let del_sql = "REFRESH MATERIALIZED VIEW m";
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let err_all_ref = broadcast_cluster_ddl(c_all_ref.state(), &req, del_sql, &[]).unwrap_err();
+        assert_eq!(
+            err_all_ref.status,
+            429,
+            "broadcast_cluster_ddl with zero committed shards must return 429: {}",
+            String::from_utf8_lossy(&err_all_ref.body)
+        );
+        let all_ref_body = String::from_utf8_lossy(&err_all_ref.body).to_string();
+        assert_eq!(
+            crate::server::clickhouse_tcp::map_db_error_to_clickhouse_code(
+                &DbError::InvalidArgument(all_ref_body.clone())
+            ),
+            crate::server::clickhouse_tcp::CH_ERR_MEMORY_LIMIT_EXCEEDED
+        );
+        assert_eq!(
+            crate::server::pgwire::pg_sqlstate(&DbError::InvalidArgument(all_ref_body), false),
+            "53200"
+        );
+
+        //    (b) 1 shard committed + 1 shard leader-trial refusal => keeps 503!
+        let a_ok = spawn_stub_shard(200, ok_propose_body);
+        let a_ref = spawn_stub_shard(503, trial_propose_body);
+        let (_r_partial, c_partial) = make_router_and_coord(vec![(0, a_ok), (1, a_ref)]);
+        let err_partial = broadcast_cluster_ddl(c_partial.state(), &req, del_sql, &[]).unwrap_err();
+        assert_eq!(
+            err_partial.status,
+            503,
+            "broadcast_cluster_ddl must keep 503 when another shard committed: {}",
+            String::from_utf8_lossy(&err_partial.body)
+        );
     }
 }
 

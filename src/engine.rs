@@ -2899,6 +2899,48 @@ pub(crate) fn entry_query_memory_limit_bytes(configured_bytes: usize) -> usize {
     }
 }
 
+/// Limits installed on the current thread while a Multi-Raft shard leader tries the read part
+/// of a replicated statement before appending it to the Raft log.
+#[derive(Clone, Debug)]
+pub(crate) struct LeaderTrial {
+    pub(crate) memory_limit_bytes: usize,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    pub(crate) shutdown: Option<Arc<AtomicBool>>,
+}
+
+thread_local! {
+    static ACTIVE_LEADER_TRIAL: std::cell::RefCell<Option<LeaderTrial>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the enclosing [`LeaderTrial`] scope on early return or unwind.
+pub(crate) struct LeaderTrialGuard {
+    prev: Option<LeaderTrial>,
+}
+
+impl LeaderTrialGuard {
+    pub(crate) fn enter(trial: LeaderTrial) -> Self {
+        let prev = ACTIVE_LEADER_TRIAL.with(|cell| cell.borrow_mut().replace(trial));
+        Self { prev }
+    }
+}
+
+impl Drop for LeaderTrialGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_LEADER_TRIAL.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Active [`LeaderTrial`] on the current thread, if any.
+#[inline]
+pub(crate) fn active_leader_trial() -> Option<LeaderTrial> {
+    ACTIVE_LEADER_TRIAL.with(|cell| cell.borrow().clone())
+}
+
 /// `true` while the current thread executes a statement applied from a replicated log. The
 /// executor then never runs the operator full LWW reconcile (`OPTIMIZE TABLE <span table> FINAL`)
 /// and runs the ordinary compaction instead.
@@ -4481,6 +4523,9 @@ struct SpanChunkHealthCache {
     unhealthy_reason: Option<String>,
 }
 
+#[cfg(test)]
+type LeaderTrialHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TrajectDb {
     instance_id: u64,
@@ -4535,6 +4580,14 @@ pub struct TrajectDb {
     active_tx_count: Arc<AtomicUsize>,
     expired_tx_count: Arc<AtomicUsize>,
     query_config: QueryConfigDefaults,
+    #[cfg(test)]
+    test_entry_memory_floor_override: Arc<AtomicUsize>,
+    #[cfg(test)]
+    test_leader_trial_runs: Arc<AtomicUsize>,
+    #[cfg(test)]
+    test_leader_trial_hook: Arc<Mutex<Option<LeaderTrialHook>>>,
+    #[cfg(test)]
+    test_leader_trial_query_hook: Arc<Mutex<Option<LeaderTrialHook>>>,
     flush_rows_threshold: usize,
     flush_bytes_threshold: usize,
     /// Indexed auth & RLS lookup cache, separate from `self.inner`.
@@ -10267,6 +10320,14 @@ impl TrajectDb {
             active_tx_count: Arc::new(AtomicUsize::new(0)),
             expired_tx_count: Arc::new(AtomicUsize::new(0)),
             query_config,
+            #[cfg(test)]
+            test_entry_memory_floor_override: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_leader_trial_runs: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_leader_trial_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_leader_trial_query_hook: Arc::new(Mutex::new(None)),
             flush_rows_threshold,
             flush_bytes_threshold,
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
@@ -38977,6 +39038,328 @@ impl TrajectDb {
         qctx
     }
 
+    /// Configured `max_query_ms` timeout from [`DbConfig`].
+    #[inline]
+    pub(crate) fn configured_max_query_ms(&self) -> Option<u64> {
+        self.query_config.max_query_ms
+    }
+
+    /// Effective entry query memory floor in bytes (`ENTRY_QUERY_MEMORY_FLOOR_BYTES`, or the
+    /// per-instance test override when configured in unit tests).
+    #[inline]
+    fn effective_entry_memory_floor_bytes(&self) -> usize {
+        #[cfg(test)]
+        {
+            let ov = self.test_entry_memory_floor_override.load(Ordering::Acquire);
+            if ov > 0 {
+                return ov;
+            }
+        }
+        ENTRY_QUERY_MEMORY_FLOOR_BYTES
+    }
+
+    /// Effective query memory limit `T` for a replicated log entry at `apply_level` on this DB.
+    #[inline]
+    pub(crate) fn effective_entry_memory_limit_bytes(&self, apply_level: u32) -> usize {
+        let configured = self.query_config.max_query_memory_bytes;
+        if apply_level >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT {
+            let floor = self.effective_entry_memory_floor_bytes();
+            if floor == ENTRY_QUERY_MEMORY_FLOOR_BYTES {
+                entry_query_memory_limit_bytes(configured)
+            } else if configured == 0 {
+                0
+            } else {
+                configured.max(floor)
+            }
+        } else {
+            configured
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_entry_memory_floor_bytes(&self, bytes: Option<usize>) {
+        self.test_entry_memory_floor_override
+            .store(bytes.unwrap_or(0), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_test_leader_trial_run(&self) {
+        self.test_leader_trial_runs.fetch_add(1, Ordering::AcqRel);
+        let hook = self
+            .test_leader_trial_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_leader_trial_runs(&self) -> usize {
+        self.test_leader_trial_runs.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_test_leader_trial_runs(&self) {
+        self.test_leader_trial_runs.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_leader_trial_hook(&self, hook: Option<LeaderTrialHook>) {
+        *self
+            .test_leader_trial_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_leader_trial_query_hook(&self, hook: Option<LeaderTrialHook>) {
+        *self
+            .test_leader_trial_query_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    fn run_test_leader_trial_query_hook(&self) {
+        let hook = self
+            .test_leader_trial_query_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    /// Build a [`QueryExecutionContext`] for a Multi-Raft leader trial, honoring [`LeaderTrial`]
+    /// on the current thread first (memory limit `T`, trial deadline, cancel flag, and group
+    /// shutdown flag).
+    pub(crate) fn leader_trial_query_ctx(
+        &self,
+        active_database: Option<&str>,
+        branch: Option<&str>,
+        dialect: crate::query::lexer::SqlDialect,
+    ) -> QueryExecutionContext {
+        let now = Instant::now();
+        let (max_ms, max_mem, cancel, group_shutdown, explicit_deadline) =
+            if let Some(trial) = active_leader_trial() {
+                let rem_ms = trial
+                    .deadline
+                    .map(|dl| dl.saturating_duration_since(now).as_millis() as u64);
+                (
+                    rem_ms,
+                    trial.memory_limit_bytes,
+                    trial.cancel,
+                    trial.shutdown,
+                    trial.deadline,
+                )
+            } else {
+                (
+                    self.query_config.max_query_ms,
+                    self.query_config.max_query_memory_bytes,
+                    None,
+                    None,
+                    None,
+                )
+            };
+        let mut qctx = QueryExecutionContext::new(max_ms, max_mem, cancel)
+            .with_start_deadline(now, max_ms);
+        if let Some(dl) = explicit_deadline {
+            qctx.deadline = Some(dl);
+        }
+        if let Some(thresh) = self.query_config.query_spill_threshold_bytes {
+            qctx = qctx.with_spill(self.query_config.data_dir.clone(), thresh);
+            if let Ok(db) = self.inner.read() {
+                qctx = qctx.with_spill_key_ring(db.config.resolved_key_ring());
+            }
+        }
+        qctx.shutdown = Some(self.shutdown_cancel_flag());
+        qctx.group_shutdown = group_shutdown;
+        if let Some(db_name) = active_database {
+            qctx = qctx.with_active_database(db_name);
+        }
+        if let Some(br) = branch.map(str::trim).filter(|b| !b.is_empty() && *b != MAIN_BRANCH) {
+            qctx = qctx.with_branch(br);
+        }
+        if dialect == crate::query::lexer::SqlDialect::ClickHouse {
+            qctx = qctx.with_clickhouse_dialect(true);
+        }
+        qctx
+    }
+
+    /// Run a read-only SQL query during a Multi-Raft leader trial, going through
+    /// [`Self::query_inner_full`] so [`LeaderTrial`] controls memory, deadline, and cancellation.
+    pub(crate) fn query_for_leader_trial(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        active_database: Option<&str>,
+        branch: Option<&str>,
+        dialect: crate::query::lexer::SqlDialect,
+    ) -> Result<QueryResult> {
+        let cancel = active_leader_trial().and_then(|t| t.cancel);
+        self.query_inner_full(
+            sql,
+            role,
+            DEFAULT_TX_SESSION,
+            cancel,
+            false,
+            false,
+            active_database,
+            None,
+            false,
+            dialect,
+            None,
+            false,
+            false,
+            branch,
+            None,
+            None,
+            false,
+            None,
+        )
+    }
+
+    /// Read-only trial of `CREATE MATERIALIZED VIEW name AS <query_sql>`: performs the same
+    /// validation and body query as [`Self::create_materialized_view_as_role`] without writing
+    /// anything, dropping the rows.
+    pub(crate) fn try_create_materialized_view_query(
+        &self,
+        name: &str,
+        query_sql: &str,
+        role: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let (parsed, is_ch) = crate::query::executor::parse_view_sql_with_dialect(query_sql)?;
+        if !is_pure_select_stmt(&parsed) {
+            return Err(DbError::InvalidArgument(
+                "CREATE MATERIALIZED VIEW only permits pure SELECT / UNION read-only queries"
+                    .into(),
+            ));
+        }
+        let (caller_is_admin, caller_low) = self.role_admin_info(role)?;
+        let low_name = name.to_ascii_lowercase();
+        if is_builtin_table_name(&low_name) {
+            return Err(DbError::InvalidArgument(format!(
+                "cannot create materialized view '{name}': name conflicts with a built-in table"
+            )));
+        }
+        let existing_opt = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db.eval_lsm.user_table_exists(&low_name)? {
+                return Err(DbError::InvalidArgument(format!(
+                    "cannot create materialized view '{name}': name conflicts with an existing user table"
+                )));
+            }
+            db.eval_lsm.get_materialized_view(&low_name)?
+        };
+        if let Some(existing) = existing_opt
+            && !caller_is_admin
+            && existing.owner_role != caller_low
+        {
+            let can_reclaim_unowned_legacy = existing.owner_role.is_none()
+                && match role {
+                    None => true,
+                    Some(rname) => {
+                        let db = self
+                            .inner
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        db.eval_lsm
+                            .get_role(rname)?
+                            .is_some_and(|r| r.is_superuser || r.can_admin)
+                    }
+                };
+            if !can_reclaim_unowned_legacy {
+                return Err(DbError::InvalidArgument(format!(
+                    "permission denied: materialized view '{name}' is owned by another role"
+                )));
+            }
+        }
+        let res = if is_ch {
+            let (clean_sql, _) = crate::query::executor::strip_view_dialect_prefix(query_sql);
+            self.query_for_leader_trial(
+                clean_sql,
+                role,
+                None,
+                None,
+                crate::query::lexer::SqlDialect::ClickHouse,
+            )?
+        } else {
+            self.query_for_leader_trial(
+                query_sql,
+                role,
+                None,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+            )?
+        };
+        drop(res);
+        Ok(())
+    }
+
+    /// Read-only trial of `REFRESH MATERIALIZED VIEW name`: checks permission and runs the stored
+    /// view body as its owner without writing anything, dropping the rows.
+    pub(crate) fn try_refresh_materialized_view_query(
+        &self,
+        name: &str,
+        caller_role: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let existing = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.eval_lsm
+                .get_materialized_view(name)?
+                .ok_or_else(|| DbError::NotFound(format!("materialized view '{name}'")))?
+        };
+        let (caller_is_admin, caller_low) = self.role_admin_info(caller_role)?;
+        if !caller_is_admin && existing.owner_role != caller_low {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied: only the owner or an admin may refresh materialized view '{name}'"
+            )));
+        }
+        let (parsed, is_ch) =
+            crate::query::executor::parse_view_sql_with_dialect(&existing.query_sql)?;
+        if !is_pure_select_stmt(&parsed) {
+            return Err(DbError::InvalidArgument(
+                "materialized view contains non-SELECT query and cannot be refreshed".into(),
+            ));
+        }
+        let run_as_non_owner = existing.owner_role != caller_low;
+        let _clear_any_policy = run_as_non_owner
+            .then(|| crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(None));
+        let res = if is_ch {
+            let (clean_sql, _) =
+                crate::query::executor::strip_view_dialect_prefix(&existing.query_sql);
+            self.query_for_leader_trial(
+                clean_sql,
+                existing.owner_role.as_deref(),
+                None,
+                None,
+                crate::query::lexer::SqlDialect::ClickHouse,
+            )?
+        } else {
+            self.query_for_leader_trial(
+                &existing.query_sql,
+                existing.owner_role.as_deref(),
+                None,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+            )?
+        };
+        drop(_clear_any_policy);
+        drop(res);
+        Ok(())
+    }
+
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         self.query_inner_with_cancel(sql, None, DEFAULT_TX_SESSION, None, true, true)
     }
@@ -39724,24 +40107,38 @@ impl TrajectDb {
                     }
                 }
 
-                let cancel_flag = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                let stmt_max_query_ms =
-                    if matches!(stmt, crate::query::ast::Statement::CopyFrom { .. })
-                        || crate::cluster::apply_level::forwarded_apply_level().is_some_and(|l| {
-                            l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS
-                        })
-                    {
-                        None
+                let active_trial = active_leader_trial();
+                #[cfg(test)]
+                let in_leader_trial = active_trial.is_some();
+                let cancel_flag = cancel
+                    .or_else(|| active_trial.as_ref().and_then(|t| t.cancel.clone()))
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                let group_shutdown = active_trial.as_ref().and_then(|t| t.shutdown.clone());
+                let (stmt_max_query_ms, stmt_max_query_memory_bytes, trial_deadline) =
+                    if let Some(trial) = active_trial {
+                        let rem_ms = trial.deadline.map(|dl| {
+                            dl.saturating_duration_since(q_start).as_millis() as u64
+                        });
+                        (rem_ms, trial.memory_limit_bytes, trial.deadline)
                     } else {
-                        max_query_ms
-                    };
-                let stmt_max_query_memory_bytes =
-                    if crate::cluster::apply_level::forwarded_apply_level().is_some_and(|l| {
-                        l >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT
-                    }) {
-                        entry_query_memory_limit_bytes(max_query_memory_bytes)
-                    } else {
-                        max_query_memory_bytes
+                        let ms = if matches!(stmt, crate::query::ast::Statement::CopyFrom { .. })
+                            || crate::cluster::apply_level::forwarded_apply_level().is_some_and(|l| {
+                                l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS
+                            })
+                        {
+                            None
+                        } else {
+                            max_query_ms
+                        };
+                        let mem = if let Some(lvl) =
+                            crate::cluster::apply_level::forwarded_apply_level()
+                            && lvl >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT
+                        {
+                            self.effective_entry_memory_limit_bytes(lvl)
+                        } else {
+                            max_query_memory_bytes
+                        };
+                        (ms, mem, None)
                     };
                 let mut qctx = QueryExecutionContext::new(
                     stmt_max_query_ms,
@@ -39749,7 +40146,11 @@ impl TrajectDb {
                     Some(cancel_flag.clone()),
                 )
                 .with_start_deadline(q_start, stmt_max_query_ms);
+                if let Some(dl) = trial_deadline {
+                    qctx.deadline = Some(dl);
+                }
                 qctx.shutdown = Some(self.shutdown_cancel_flag());
+                qctx.group_shutdown = group_shutdown;
                 if let Some(db_name) = active_database {
                     qctx = qctx.with_active_database(db_name);
                 }
@@ -39836,6 +40237,10 @@ impl TrajectDb {
                     map: self.active_queries.clone(),
                     query_id,
                 };
+                #[cfg(test)]
+                if in_leader_trial {
+                    self.run_test_leader_trial_query_hook();
+                }
                 let is_non_select_mutation = !is_pure_select_stmt(&stmt);
                 let insert_values =
                     matches!(stmt, crate::query::ast::Statement::InsertInto { .. });

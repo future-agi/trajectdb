@@ -8516,11 +8516,14 @@ fn relayed_node_fault_code(msg: &str) -> Option<i32> {
     match crate::server::pgwire::pg_shard_sqlstate(msg)? {
         "57P03" | "40003" => Some(CH_ERR_UNKNOWN_EXCEPTION),
         "53100" => Some(CH_ERR_NOT_ENOUGH_SPACE),
+        "53200" if msg.contains(crate::cluster::multi_raft::LEADER_TRIAL_REFUSAL_PREFIX) => {
+            Some(CH_ERR_MEMORY_LIMIT_EXCEEDED)
+        }
         _ => None,
     }
 }
 
-fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
+pub(crate) fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
     match err {
         DbError::PermissionDenied(_) => CH_ERR_ACCESS_DENIED,
         DbError::NotFound(_) => CH_ERR_UNKNOWN_TABLE,
@@ -8703,6 +8706,32 @@ mod tests {
             "Multi-Raft quorum write failed for shard 2: Storage full: x".into(),
         );
         assert_eq!(map_db_error_to_clickhouse_code(&multiraft_full_text), CH_ERR_NOT_ENOUGH_SPACE);
+        // Relayed leader-trial refusal maps to MEMORY_LIMIT_EXCEEDED (241).
+        let trial_refusal = DbError::InvalidArgument(
+            r#"{"error":"Multi-Raft quorum write failed for shard 0: Resource exhausted: refused before the log, this attempt wrote nothing on this shard: query memory budget exceeded"}"#
+                .into(),
+        );
+        assert_eq!(
+            map_db_error_to_clickhouse_code(&trial_refusal),
+            CH_ERR_MEMORY_LIMIT_EXCEEDED
+        );
+        let trial_nested = DbError::InvalidArgument(
+            r#"{"committed_shards":[],"error":"shard_insert_failure","failed_shards":[{"error":"HTTP 429: Multi-Raft quorum write failed for shard 0: Resource exhausted: refused before the log, this attempt wrote nothing on this shard: query memory budget exceeded","shard_id":0}]}"#
+                .into(),
+        );
+        assert_eq!(
+            map_db_error_to_clickhouse_code(&trial_nested),
+            CH_ERR_MEMORY_LIMIT_EXCEEDED
+        );
+        // Unrelated 503 ResourceExhausted does NOT map to 241.
+        let other_re = DbError::InvalidArgument(
+            r#"{"error":"Multi-Raft quorum write failed for shard 0: Resource exhausted: shard 0 apply halted"}"#
+                .into(),
+        );
+        assert_ne!(
+            map_db_error_to_clickhouse_code(&other_re),
+            CH_ERR_MEMORY_LIMIT_EXCEEDED
+        );
         // Positive control: a plain missing table keeps UNKNOWN_TABLE.
         let missing = DbError::InvalidArgument("table 'x' does not exist".into());
         assert_eq!(map_db_error_to_clickhouse_code(&missing), CH_ERR_UNKNOWN_TABLE);
