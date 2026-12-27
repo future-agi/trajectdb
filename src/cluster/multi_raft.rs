@@ -13765,6 +13765,7 @@ impl ShardRaftGroup {
                 may_have_run_before,
             ) {
                 Ok(outcome) => {
+                    self.db.clear_unfinished_span_deletes_for_shard(self.shard_id);
                     applied_results_batch.push((
                         entry.index,
                         entry.term,
@@ -110854,22 +110855,42 @@ mod routed_replication_tests {
         let del_name_chat =
             MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'chat'".into(), None);
 
-        // 1a. Error on 2nd MANIFEST write, verify snapshot refused & all 5 merges skipped, then retry -> 0 rows.
+        // 1a. Error on 2nd MANIFEST write, verify snapshot refused & all merge paths leave two
+        //     mixed-tenant files untouched while a record exists, then retry -> part two deleted.
         {
             let db_dir = root.join("t1a_db");
             let raft_dir = root.join("t1a_raft");
             let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, false, |cfg| {
                 cfg.auto_tenant_compaction.enabled = true;
                 cfg.auto_tenant_compaction.check_interval = Duration::from_secs(60);
+                cfg.auto_tenant_compaction.min_mixed_segments = 2;
+                cfg.auto_tenant_compaction.tenant_split_threshold_rows = 1;
             });
+            let mix1_a = r#"{"trace_id":"1af92f3577b34da6a3ce929d0e0e4736","span_id":"10f067aa0ba902b7","project_id":"tenant_a","name":"keep_a1","status":"OK","start_ns":1760000000000000001}"#;
+            let mix1_b = r#"{"trace_id":"1bf92f3577b34da6a3ce929d0e0e4736","span_id":"11f067aa0ba902b7","project_id":"tenant_b","name":"keep_b1","status":"OK","start_ns":1760000000000000002}"#;
+            let mix2_a = r#"{"trace_id":"2af92f3577b34da6a3ce929d0e0e4736","span_id":"20f067aa0ba902b7","project_id":"tenant_a","name":"keep_a2","status":"OK","start_ns":1760000000000000003}"#;
+            let mix2_b = r#"{"trace_id":"2bf92f3577b34da6a3ce929d0e0e4736","span_id":"21f067aa0ba902b7","project_id":"tenant_b","name":"keep_b2","status":"OK","start_ns":1760000000000000004}"#;
+
+            // Seg 1: part 1 (dropped on 1st MANIFEST write).
             replicated_span_del_append(&grp, 1, 3, &replicated_span_del_cmd(&part1));
             grp.apply_committed().unwrap();
             db.flush().unwrap();
-            replicated_span_del_append(&grp, 2, 3, &replicated_span_del_cmd(&part2));
+            // Seg 2: mixed-tenant file #1 (tenant_a + tenant_b).
+            replicated_span_del_append(&grp, 2, 3, &replicated_span_del_cmd(mix1_a));
+            replicated_span_del_append(&grp, 3, 3, &replicated_span_del_cmd(mix1_b));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            // Seg 3: mixed-tenant file #2 (tenant_a + tenant_b).
+            replicated_span_del_append(&grp, 4, 3, &replicated_span_del_cmd(mix2_a));
+            replicated_span_del_append(&grp, 5, 3, &replicated_span_del_cmd(mix2_b));
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+            // Seg 4: part 2 (2nd MANIFEST write fails once).
+            replicated_span_del_append(&grp, 6, 3, &replicated_span_del_cmd(&part2));
             grp.apply_committed().unwrap();
             db.flush().unwrap();
 
-            replicated_span_del_append(&grp, 3, 3, &del_name_chat);
+            replicated_span_del_append(&grp, 7, 3, &del_name_chat);
             {
                 let fail = ScopedFailManifestWriteOnce::arm(2);
                 let err = grp.apply_committed();
@@ -110907,39 +110928,105 @@ mod routed_replication_tests {
                 matches!(snap_res, Err(DbError::Storage(_))),
                 "Raft snapshot build must fail with Storage while unfinished span delete record exists, got {snap_res:?}"
             );
-            // All 5 span merge paths do nothing while a record exists.
-            let segs_before: Vec<u64> = db
-                .inner
-                .read()
-                .unwrap()
-                .columnar
-                .segments
-                .iter()
-                .map(|s| s.zonemap.segment_id)
-                .collect();
-            assert_eq!(db.compact_tenant_partitioned(10_000).unwrap(), (0, 0));
-            assert!(db.reconcile_lww_full().unwrap().is_none());
-            let _ = db.trigger_auto_tenant_compaction_and_wait(Duration::from_secs(5));
-            let segs_after: Vec<u64> = db
-                .inner
-                .read()
-                .unwrap()
-                .columnar
-                .segments
-                .iter()
-                .map(|s| s.zonemap.segment_id)
-                .collect();
+            // Verify the two mixed-tenant files are genuinely multi-tenant candidates and that
+            // VACUUM, compact_tenant_partitioned, reconcile_lww_full, and one pass of the
+            // background auto-tenant compactor leave both files untouched while a record exists.
+            let (segs_before, mixed_before): (Vec<u64>, Vec<u64>) = {
+                let guard = db.inner.read().unwrap();
+                let all = guard
+                    .columnar
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                let mixed = guard
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| crate::storage::compactor::is_mixed_tenant_segment(s))
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                (all, mixed)
+            };
             assert_eq!(
-                segs_before, segs_after,
-                "auto-tenant-compactor must not merge span files while unfinished span delete exists"
+                mixed_before.len(),
+                2,
+                "expected two mixed-tenant files before merge checks, got {mixed_before:?}"
+            );
+            let seg_ids_now = || -> Vec<u64> {
+                db.inner
+                    .read()
+                    .unwrap()
+                    .columnar
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect()
+            };
+            db.query("VACUUM").unwrap();
+            assert_eq!(
+                seg_ids_now(),
+                segs_before,
+                "VACUUM must leave both mixed-tenant files untouched while unfinished span delete exists"
+            );
+            assert_eq!(db.compact_tenant_partitioned(10_000).unwrap(), (0, 0));
+            assert_eq!(
+                seg_ids_now(),
+                segs_before,
+                "compact_tenant_partitioned must leave both mixed-tenant files untouched while unfinished span delete exists"
+            );
+            assert!(db.reconcile_lww_full().unwrap().is_none());
+            assert_eq!(
+                seg_ids_now(),
+                segs_before,
+                "reconcile_lww_full must leave both mixed-tenant files untouched while unfinished span delete exists"
+            );
+            assert!(
+                db.trigger_auto_tenant_compaction_and_wait(Duration::from_secs(5)),
+                "background auto-tenant compactor pass must complete"
+            );
+            assert_eq!(
+                seg_ids_now(),
+                segs_before,
+                "auto-tenant-compactor must leave both mixed-tenant files untouched while unfinished span delete exists"
             );
 
-            // Retry applies the same entry using the saved decision -> 0 rows remain.
+            // Retry applies the same entry using the saved decision -> part two is deleted while
+            // the four surviving rows in the two mixed-tenant files remain intact.
             grp.apply_committed().unwrap();
             assert_eq!(db.unfinished_span_delete_count(), 0);
             assert!(
-                db.query("SELECT span_id FROM spans").unwrap().rows.is_empty(),
+                db.query(&format!(
+                    "SELECT span_id FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows
+                .is_empty(),
                 "retry must delete surviving part two"
+            );
+            assert_eq!(
+                db.query("SELECT span_id FROM spans").unwrap().rows.len(),
+                4,
+                "surviving rows in the two mixed-tenant files must remain intact"
+            );
+            // Once the unfinished-delete record is cleared, one pass of the background compactor
+            // repacks the two mixed-tenant files (proving the guard above actually held it back).
+            assert!(
+                db.trigger_auto_tenant_compaction_and_wait(Duration::from_secs(5)),
+                "background auto-tenant compactor pass after clear must complete"
+            );
+            let mixed_after_clear: usize = db
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .filter(|s| crate::storage::compactor::is_mixed_tenant_segment(s))
+                .count();
+            assert_eq!(
+                mixed_after_clear, 0,
+                "after unfinished delete clears, background compactor must repack the two mixed-tenant files"
             );
             drop(grp);
             drop(db);
@@ -111100,6 +111187,51 @@ mod routed_replication_tests {
             let _ = grp.apply_committed().unwrap();
             db.flush().unwrap(); // publishes part 2 as cold remote segment
 
+            // Attach a `vectors.tivf` indexing the two-part `chat` span so we can verify a
+            // recorded `NotFound` rolls back `ivf_exclusions.bin` and never strips the living
+            // span from IVF search after a later flush, another DELETE, VACUUM, or reopen.
+            use crate::storage::ivf_vector::{IvfBuildConfig, IvfQuantBits, IvfVectorItem};
+            let chat_tid = TraceId::parse_flexible(tid).unwrap();
+            let chat_sid = SpanId::parse_flexible(sid).unwrap();
+            let ivf_dim = 16usize;
+            let mut chat_vec = vec![0.0f32; ivf_dim];
+            chat_vec[0] = 1.0;
+            let mut ivf_items = Vec::with_capacity(8);
+            ivf_items.push(IvfVectorItem {
+                trace_id: chat_tid,
+                span_id: chat_sid,
+                tenant_id: String::new(),
+                vector: chat_vec.clone(),
+            });
+            for i in 1..8usize {
+                let mut v = vec![0.0f32; ivf_dim];
+                v[i % ivf_dim] = 1.0;
+                ivf_items.push(IvfVectorItem {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    tenant_id: String::new(),
+                    vector: v,
+                });
+            }
+            let ivf_cfg = IvfBuildConfig {
+                dim: ivf_dim,
+                nlist: 2,
+                kmeans_iters: 4,
+                store_exact_f32: true,
+                rabitq_bits: IvfQuantBits::Bits1,
+                ..IvfBuildConfig::default()
+            };
+            db.build_ivf_vector_index(&ivf_items, &ivf_cfg).unwrap();
+            assert!(db.ivf_vector_summary().unwrap().is_some());
+            let (pre_hits, _, pre_idx) = db
+                .search_vector_ivf_reporting_index(&chat_vec, 10, 0, None)
+                .unwrap();
+            assert_eq!(pre_idx, "ivf");
+            assert!(
+                pre_hits.iter().any(|h| h.span_id == chat_sid),
+                "chat span must be searchable in vectors.tivf before failed DELETE"
+            );
+
             armed.store(true, Ordering::Release);
             let (del_idx, _, _) = grp
                 .propose_cmd_local(del_name_chat.clone(), None)
@@ -111127,7 +111259,9 @@ mod routed_replication_tests {
                 "no unfinished span delete record may remain after leader records NotFound"
             );
 
-            // Flush, merge, and snapshot build must all succeed now.
+            // Flush newer spans, delete another span (triggering `.tivf` exclusion compaction),
+            // run VACUUM, compact, snapshot, and reopen: `search_vector_ivf` must keep finding
+            // the living span of the failed DELETE at every step.
             let extra1 = r#"{"trace_id":"9bf92f3577b34da6a3ce929d0e0e4736","span_id":"90f067aa0ba902b7","name":"ok1","status":"OK","start_ns":1760000000000000010}"#;
             let extra2 = r#"{"trace_id":"abf92f3577b34da6a3ce929d0e0e4736","span_id":"a0f067aa0ba902b7","name":"ok2","status":"OK","start_ns":1760000000000000011}"#;
             grp.propose_cmd_local(replicated_span_del_cmd(extra1), None)
@@ -111140,11 +111274,68 @@ mod routed_replication_tests {
                 .unwrap();
             let _ = grp.apply_committed().unwrap();
             db.flush().unwrap();
+
+            let del_ok2 =
+                MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'ok2'".into(), None);
+            let (del_ok2_idx, _, _) = grp.propose_cmd_local(del_ok2, None).unwrap().unwrap();
+            let _ = grp.apply_committed().unwrap();
+            assert!(
+                !grp.runtime
+                    .lock()
+                    .unwrap()
+                    .applied_errors
+                    .contains_key(&del_ok2_idx),
+                "deleting ok2 must succeed"
+            );
+            let (after_del_hits, _, after_del_idx) = db
+                .search_vector_ivf_reporting_index(&chat_vec, 10, 0, None)
+                .unwrap();
+            assert_eq!(after_del_idx, "ivf");
+            assert!(
+                after_del_hits.iter().any(|h| h.span_id == chat_sid),
+                "search_vector_ivf must still find the living span after another span is deleted"
+            );
+
+            db.query("VACUUM").unwrap();
+            let (after_vac_hits, _, after_vac_idx) = db
+                .search_vector_ivf_reporting_index(&chat_vec, 10, 0, None)
+                .unwrap();
+            assert_eq!(after_vac_idx, "ivf");
+            assert!(
+                after_vac_hits.iter().any(|h| h.span_id == chat_sid),
+                "search_vector_ivf must still find the living span after VACUUM"
+            );
+
             let _ = db.compact().unwrap();
             let pinned = db.pin_export_snapshot("t1d_ok").unwrap();
             assert!(pinned > 0);
             let snap_idx = grp.force_compact_snapshot().unwrap();
             assert!(snap_idx > 0);
+            drop(grp);
+            drop(db);
+
+            // Reopen and verify `search_vector_ivf` still finds the living span of the failed DELETE.
+            let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, true, |cfg| {
+                cfg.object_store_primary = true;
+                cfg.object_store_prefix = "t1d_notfound".into();
+                cfg.cold_store = Some(store.clone());
+            });
+            let (reopen_hits, _, reopen_idx) = db
+                .search_vector_ivf_reporting_index(&chat_vec, 10, 0, None)
+                .unwrap();
+            assert_eq!(reopen_idx, "ivf");
+            assert!(
+                reopen_hits.iter().any(|h| h.span_id == chat_sid),
+                "search_vector_ivf must still find the living span after reopen"
+            );
+            assert_eq!(
+                db.query("SELECT span_id FROM spans WHERE name = 'chat'")
+                    .unwrap()
+                    .rows
+                    .len(),
+                1,
+                "living span of the failed DELETE must remain queryable after reopen"
+            );
             drop(grp);
             drop(db);
         }
@@ -111184,6 +111375,188 @@ mod routed_replication_tests {
             drop(db);
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// When a replicated level-3 visible-span DELETE records `NotFound` as its entry outcome and a
+    /// subsequent entry in the same apply pass halts apply, the unfinished-delete record is cleared
+    /// immediately on the recorded outcome so a following flush and reopen keep the rows of the
+    /// failed DELETE intact and leave no unfinished-delete record behind.
+    #[test]
+    fn replicated_delete_recorded_not_found_cleared_before_later_halt_in_same_pass() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        struct NotFoundOnManifestGetStore {
+            inner: InMemoryObjectStore,
+            armed: Arc<AtomicBool>,
+            fired: Arc<AtomicBool>,
+        }
+        impl ObjectStore for NotFoundOnManifestGetStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                if self.armed.load(Ordering::Acquire)
+                    && (key.contains("/catalog_v3/root_")
+                        || (key.contains("/manifests/v") && key.ends_with(".json")))
+                {
+                    self.fired.store(true, Ordering::Release);
+                    return Err(DbError::NotFound(format!(
+                        "simulated bucket NotFound for {key}"
+                    )));
+                }
+                self.inner.get(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let root = temp_dir("replicated_del_notfound_then_halt");
+        let tid = "4ef92f3577b34da6a3ce929d0e0e4736";
+        let sid = "0ef067aa0ba902b7";
+        let part1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","start_ns":1760000000000000000}}"#
+        );
+        let del_name_chat =
+            MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'chat'".into(), None);
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicBool::new(false));
+        let store: Arc<dyn ObjectStore> = Arc::new(NotFoundOnManifestGetStore {
+            inner: InMemoryObjectStore::new(),
+            armed: armed.clone(),
+            fired: fired.clone(),
+        });
+        let db_dir = root.join("db");
+        let raft_dir = root.join("raft");
+        let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, true, |cfg| {
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = "t_nf_halt".into();
+            cfg.cold_store = Some(store.clone());
+        });
+        grp.trigger_election().unwrap();
+        let _ = grp.apply_committed().unwrap();
+
+        let (r1_idx, _, _) = grp
+            .propose_cmd_local(replicated_span_del_cmd(&part1), None)
+            .unwrap()
+            .unwrap();
+        assert!(r1_idx > 0);
+        let _ = grp.apply_committed().unwrap();
+        db.flush().unwrap();
+        let (r2_idx, _, _) = grp
+            .propose_cmd_local(replicated_span_del_cmd(&part2), None)
+            .unwrap()
+            .unwrap();
+        assert!(r2_idx > r1_idx);
+        let _ = grp.apply_committed().unwrap();
+        db.flush().unwrap();
+
+        // Append both the locally proposed DELETE and a subsequent undecodable entry before
+        // calling `apply_committed()` so both execute in the exact same apply pass: the DELETE
+        // records `NotFound` and the following entry halts that same pass.
+        let (del_idx, halt_idx) = {
+            let mut rt = grp.runtime.lock().unwrap();
+            let cur_term = rt.node.current_term;
+            let del_idx = rt.node.propose(del_name_chat.to_log_bytes(3)).unwrap();
+            rt.locally_proposed_entries.insert(del_idx, cur_term);
+            let halt_idx = rt
+                .node
+                .propose(br#"{"op":"unknown_future_op_halt"}"#.to_vec())
+                .unwrap();
+            rt.node.commit_index = rt.node.commit_index.max(halt_idx);
+            (del_idx, halt_idx)
+        };
+        assert_eq!(halt_idx, del_idx + 1);
+
+        armed.store(true, Ordering::Release);
+        let pass_res = grp.apply_committed();
+        armed.store(false, Ordering::Release);
+        assert!(
+            pass_res.is_err(),
+            "subsequent entry in the same pass must halt apply, got {pass_res:?}"
+        );
+        assert!(fired.load(Ordering::Acquire), "bucket NotFound must have fired");
+        assert!(
+            matches!(
+                grp.runtime.lock().unwrap().applied_errors.get(&del_idx),
+                Some(AppliedEntryError::NotFound(_))
+            ),
+            "DELETE entry must have recorded NotFound outcome, got {:?}",
+            grp.runtime.lock().unwrap().applied_errors.get(&del_idx)
+        );
+        assert_eq!(
+            grp.apply_halted_index(),
+            Some(halt_idx),
+            "apply must have halted on the subsequent entry in the same pass"
+        );
+        assert_eq!(
+            db.unfinished_span_delete_count(),
+            0,
+            "unfinished span delete record must be cleared on recorded NotFound before later halt"
+        );
+
+        // Flush must not re-log the failed DELETE's WAL frames; reopen must keep the rows intact
+        // and leave no unfinished-delete record.
+        db.flush().unwrap();
+        drop(grp);
+        drop(db);
+
+        let (db, grp) = open_replicated_span_del_shard(&db_dir, &raft_dir, 3, true, |cfg| {
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = "t_nf_halt".into();
+            cfg.cold_store = Some(store.clone());
+        });
+        assert_eq!(
+            db.unfinished_span_delete_count(),
+            0,
+            "no unfinished span delete record may remain after reopen"
+        );
+        let rows = db
+            .query(&format!(
+                "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows.len(),
+            1,
+            "rows of the failed DELETE must remain present after flush and reopen, got {rows:?}"
+        );
+        assert_eq!(rows[0][0].as_str(), Some("chat"));
+        assert_eq!(rows[0][1].as_str(), Some("4"));
+        assert_eq!(rows[0][2].as_str(), Some("OK"));
+        let live_rows: u64 = db
+            .inner
+            .read()
+            .unwrap()
+            .columnar
+            .segments
+            .iter()
+            .map(|s| s.live_row_count())
+            .sum();
+        assert_eq!(
+            live_rows, 2,
+            "both stored parts of the failed DELETE must remain live after flush and reopen"
+        );
+        drop(grp);
+        drop(db);
         let _ = fs::remove_dir_all(&root);
     }
 

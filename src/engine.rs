@@ -26128,7 +26128,7 @@ impl TrajectDb {
             let (_, mut total_deleted) = match purge_res {
                 Ok(v) => v,
                 Err(e) => {
-                    if plan.wal_written
+                    let saved_unfinished = if plan.wal_written
                         && let Some(sel) = visible_selection.as_ref()
                         && let Some(step) = raft_apply_step
                     {
@@ -26137,12 +26137,23 @@ impl TrajectDb {
                             Arc::clone(sel),
                             std::mem::take(&mut plan.frames),
                         );
-                    } else if !remote_committed
+                        true
+                    } else {
+                        false
+                    };
+                    let keep_journal = saved_unfinished
+                        && matches!(
+                            e,
+                            DbError::Storage(_) | DbError::Io(_) | DbError::Corruption(_)
+                        );
+                    if !remote_committed
+                        && !keep_journal
                         && let Some(snap) = plan.prev_journal_snap.take()
                     {
                         // Roll the journal back only while nothing was removed. Once a remote
-                        // manifest CAS retired purged cold rows, their exclusions must stay
-                        // journaled even though the statement failed.
+                        // manifest CAS retired purged cold rows (or a saved replicated delete
+                        // failed with Storage/Io/Corruption where the bucket may have committed
+                        // despite a lost answer), their exclusions stay journaled.
                         let _ = restore_ivf_exclusions_snapshot(
                             &db.config.data_dir,
                             snap,
