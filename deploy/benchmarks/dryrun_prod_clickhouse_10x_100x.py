@@ -13,7 +13,7 @@ SAFETY GUARANTEE:
     bounded sample from ClickHouse:
       clickhouse-client --query="SELECT * FROM spans LIMIT 1000 FORMAT JSONEachRow
         SETTINGS max_execution_time=3, max_bytes_to_read=50000000" > sample.jsonl
-    and replay-amplify it 10x/100x 100% locally with zero ongoing production load.
+    and blend its custom `attrs_string` attributes onto the local synthetic workload with zero ongoing production load.
 
 Verifies ALL 15 FutureAGI Production Query Classes (SQL query cache explicitly bypassed!):
   Q1.  Global Paginated Span List (`ORDER BY start_ns DESC LIMIT 50`)          [Segment-Order Top-K]
@@ -141,12 +141,75 @@ def stop_server(proc: subprocess.Popen):
         proc.wait()
 
 
+def _extract_first_int(rows: list) -> int:
+    if not rows:
+        return 0
+    r0 = rows[0]
+    val = next(iter(r0.values())) if isinstance(r0, dict) else r0[0]
+    return int(val)
+
+
+def _assert_exact_count(rows: list, expected: int, qid: str) -> None:
+    got = _extract_first_int(rows)
+    assert got == expected, f"{qid}: expected COUNT(*) == {expected}, got {got}"
+
+
+def _assert_positive_count(rows: list, qid: str) -> None:
+    got = _extract_first_int(rows)
+    assert got > 0, f"{qid}: expected COUNT(*) > 0, got {got}"
+
+
+def _assert_contains(rows: list, needle: str, qid: str) -> None:
+    dumped = json.dumps(rows)
+    assert needle in dumped, f"{qid}: expected needle {needle!r} in rows, got {dumped[:200]}"
+
+
+def parse_scales(scales_arg: str, tier_defs: dict) -> list[str]:
+    tokens = [s.strip() for s in scales_arg.split(",") if s.strip()]
+    if not tokens:
+        raise ValueError(f"--scales must specify at least one tier from {list(tier_defs)}")
+    unknown = [t for t in tokens if t not in tier_defs]
+    if unknown:
+        raise ValueError(f"Unknown --scales value(s): {unknown}; valid values: {list(tier_defs)}")
+    return tokens
+
+
 def pct(vals: list[float], q: float) -> float:
     if not vals:
         return 0.0
     s = sorted(vals)
     idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
     return s[idx]
+
+
+RESERVED_SAMPLE_ATTR_KEYS = frozenset(
+    {
+        "project_id",
+        "org_id",
+        "fi.usage.scope",
+        "fi.cost.kind",
+        "gen_ai.request.model",
+        "gen_ai.request.temperature",
+        "customer",
+        "service.name",
+    }
+)
+
+
+def blend_sample_attributes(attrs: dict, sample_row: dict, limit: int = 6) -> None:
+    """Blend custom string attributes from a sample row without overwriting reserved generator keys."""
+    raw_attrs = sample_row.get("attrs_string")
+    if not isinstance(raw_attrs, dict):
+        return
+    added = 0
+    for k, v in raw_attrs.items():
+        ks = str(k)
+        if ks in RESERVED_SAMPLE_ATTR_KEYS or ks.startswith("customer."):
+            continue
+        attrs[ks] = str(v)
+        added += 1
+        if added >= limit:
+            break
 
 
 def load_prod_sample(path: Path | None) -> list[dict]:
@@ -158,9 +221,15 @@ def load_prod_sample(path: Path | None) -> list[dict]:
             line = line.strip()
             if not line:
                 continue
-            rows.append(json.loads(line))
-            if len(rows) >= 2000:
-                break
+            obj = json.loads(line)
+            if isinstance(obj, dict) and isinstance(obj.get("attrs_string"), dict) and obj["attrs_string"]:
+                rows.append(obj)
+                if len(rows) >= 2000:
+                    break
+    if not rows:
+        raise ValueError(
+            f"--prod-sample-jsonl {path} contained no JSON objects with a non-empty 'attrs_string' dict"
+        )
     return rows
 
 
@@ -260,12 +329,10 @@ def run_tier(label: str, total_spans: int, num_projects: int, num_scores: int, s
                         },
                         "service.name": f"agent-svc-{p_idx % 12}",
                     }
-                    # If replaying a real prod sample, blend its custom attributes cleanly
+                    # Blend custom attributes from sample without overwriting reserved generator keys
                     if sample_rows:
                         sr = sample_rows[gidx % len(sample_rows)]
-                        if isinstance(sr.get("attrs_string"), dict):
-                            for k, v in list(sr["attrs_string"].items())[:6]:
-                                attrs[k] = str(v)
+                        blend_sample_attributes(attrs, sr, limit=6)
 
                     sp = {
                         "trace_id": tid,
@@ -306,6 +373,7 @@ def run_tier(label: str, total_spans: int, num_projects: int, num_scores: int, s
         t0 = time.perf_counter()
         sample_tids: list[tuple[str, str]] = []
         total_raw_bytes = 0
+        total_sent_spans = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=writers) as ex:
             futs = [ex.submit(writer_worker, w) for w in range(writers)]
             while any(not f.done() for f in futs):
@@ -313,10 +381,12 @@ def run_tier(label: str, total_spans: int, num_projects: int, num_scores: int, s
                 time.sleep(0.25)
             for f in futs:
                 s_cnt, rb, kt = f.result()
+                total_sent_spans += s_cnt
                 total_raw_bytes += rb
                 sample_tids.extend(kt)
+        assert total_sent_spans == actual_spans, f"sent {total_sent_spans} != planned {actual_spans}"
         ingest_s = time.perf_counter() - t0
-        ingest_rate = actual_spans / ingest_s
+        ingest_rate = total_sent_spans / ingest_s
 
         # Ingest late-arriving eval scores (Mutable LWW Eval LSM — ZERO ClickHouse FINAL!)
         eval_metrics = ["hallucination", "faithfulness", "toxicity", "tool_accuracy", "latency_sla"]
@@ -362,7 +432,16 @@ def run_tier(label: str, total_spans: int, num_projects: int, num_scores: int, s
         print(f"  Peak RSS     : {peak_rss:.1f} MiB (after ingest + flush)")
 
         # Run ALL 15 FutureAGI Production Query Classes (SQL cache bypassed via unique `-- r{i}`!)
-        def run_sql_bench(qid: str, desc: str, sql: str, min_rows: int, iters: int = 9, headers: dict | None = None):
+        def run_sql_bench(
+            qid: str,
+            desc: str,
+            sql: str,
+            min_rows: int,
+            iters: int = 9,
+            headers: dict | None = None,
+            exact_rows: int | None = None,
+            validate_rows=None,
+        ):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
             hdrs = {"Content-Type": "application/json"}
             if headers:
@@ -389,6 +468,10 @@ def run_tier(label: str, total_spans: int, num_projects: int, num_scores: int, s
             conn.close()
             rows = last_res.get("rows", [])
             assert len(rows) >= min_rows, f"{qid} ({desc}) expected >= {min_rows} rows, got {len(rows)}"
+            if exact_rows is not None:
+                assert len(rows) == exact_rows, f"{qid} ({desc}) expected == {exact_rows} rows, got {len(rows)}"
+            if validate_rows is not None:
+                validate_rows(rows)
             p50 = pct(lats, 0.50)
             p99 = pct(lats, 0.99)
             pruned = last_res.get("segments_pruned", 0)
@@ -432,49 +515,64 @@ def run_tier(label: str, total_spans: int, num_projects: int, num_scores: int, s
             "Q4", "Attr Exact Value (CH 022 attr_val_bloom)",
             f"SELECT trace_id, user_id, attributes->'customer.tier' FROM spans WHERE project_id = '{target_proj}' AND attributes->'customer.tier' = 'enterprise_vip'",
             1,
+            exact_rows=1,
+            validate_rows=lambda rs: _assert_contains(rs, "enterprise_vip", "Q4"),
         ))
         q_results.append(run_sql_bench(
             "Q5", "Nested Numeric Attr + Cost (ALP+SIMD)",
             f"SELECT COUNT(*), SUM(cost_usd), AVG(duration_ms) FROM spans WHERE project_id = '{target_proj}' AND attributes->'gen_ai.request.temperature' > 0.7 AND cost_usd > 0.005",
             1,
+            exact_rows=1,
+            validate_rows=lambda rs: _assert_positive_count(rs, "Q5"),
         ))
         q_results.append(run_sql_bench(
             "Q6", "Attr Substring ILIKE (CH 023 ngrambf)",
             "SELECT trace_id, user_id, attributes->'customer.email' FROM spans WHERE attributes->'customer.email' ILIKE '%hyperquantum-labs%'",
             1,
+            exact_rows=1,
+            validate_rows=lambda rs: _assert_contains(rs, "hyperquantum-labs.io", "Q6"),
         ))
         q_results.append(run_sql_bench(
             "Q7", "Exact End-User Search (user_bloom)",
             f"SELECT trace_id, span_id, model, cost_usd FROM spans WHERE user_id = '{exact_user_id}' LIMIT 50",
             1,
+            validate_rows=lambda rs: _assert_contains(rs, exact_user_id, "Q7"),
         ))
         q_results.append(run_sql_bench(
             "Q8", "Substring End-User ILIKE (trigram)",
             "SELECT trace_id, user_id, model FROM spans WHERE user_id ILIKE '%needle_user_42%'",
             1,
+            exact_rows=1,
+            validate_rows=lambda rs: _assert_contains(rs, "alice_needle_user_42_prod", "Q8"),
         ))
         q_results.append(run_sql_bench(
             "Q9", "Substring Span Name ILIKE (trigram)",
             "SELECT trace_id, name, model, cost_usd FROM spans WHERE name ILIKE '%stripe_checkout_webhook%'",
             1,
+            exact_rows=1,
+            validate_rows=lambda rs: _assert_contains(rs, "stripe_checkout_webhook_v2", "Q9"),
         ))
         q_results.append(run_sql_bench(
             "Q10", "Multi-Model IN (...) Tenant GROUP BY",
             f"SELECT model, COUNT(*), SUM(cost_usd), AVG(duration_ms) FROM spans WHERE project_id = '{target_proj}' AND model IN ('claude-4-sonnet', 'gpt-5') AND status = 'OK' GROUP BY model",
             2,
+            exact_rows=2,
         ))
         q_results.append(run_sql_bench(
             "Q11", f"Global {actual_spans//1000}k-Span Rollup GROUP BY model",
             "SELECT model, COUNT(*), SUM(cost_usd), AVG(duration_ms), SUM(input_tokens) FROM spans GROUP BY model",
             6,
+            exact_rows=6,
         ))
         q_results.append(run_sql_bench(
             "Q12", f"Global {actual_spans//1000}k-Span O(1) Metadata KPI",
             "SELECT COUNT(*), MIN(cost_usd), MAX(cost_usd), MAX(duration_ms) FROM spans",
             1,
+            exact_rows=1,
+            validate_rows=lambda rs: _assert_exact_count(rs, total_sent_spans, "Q12"),
         ))
 
-        # Q13: Trace tree reconstruction over full dataset
+        # Q13: Trace tree reconstruction over full dataset (each generated trace has 5 spans)
         t_tid = sample_tids[0][0]
         tree_lats = []
         for _ in range(7):
@@ -482,7 +580,7 @@ def run_tier(label: str, total_spans: int, num_projects: int, num_scores: int, s
             _, traw = http_req(port, "GET", f"/api/v1/traces/{t_tid}/tree")
             tree_lats.append((time.perf_counter() - t1) * 1000.0)
             tdoc = json.loads(traw)
-            assert tdoc.get("span_count", 0) >= 1
+            assert tdoc.get("span_count", 0) == 5, f"Q13 expected 5 spans in trace {t_tid}, got {tdoc.get('span_count')}"
         print(
             f"  {'Q13':<4} {'Single Trace Tree Reconstruction':<44} | cold={tree_lats[0]:6.2f}ms | "
             f"p50={pct(tree_lats[1:],0.5):6.2f}ms | p99={pct(tree_lats[1:],0.99):6.2f}ms | span_count={tdoc.get('span_count')}"
@@ -614,16 +712,70 @@ def run_tier(label: str, total_spans: int, num_projects: int, num_scores: int, s
             print(f"  {qid:<4} {desc:<44} | cold={cold:6.2f}ms | p50={p50:6.2f}ms | p99={p99:6.2f}ms | rows={len(rows)}")
             return {"qid": qid, "desc": desc, "cold_ms": round(cold, 2), "p50_ms": round(p50, 2), "p99_ms": round(p99, 2), "rows": len(rows)}
 
-        q_results.append(run_rls_sql_bench(
+        _, t_allow_raw = http_req(
+            port,
+            "POST",
+            "/api/v1/query",
+            {"sql": f"SELECT DISTINCT trace_id FROM spans WHERE project_id = '{target_proj}' AND attributes->'customer.tier' = 'enterprise_vip'"},
+            headers=admin_hdrs,
+        )
+        allowed_vip_tids = {
+            (r["trace_id"] if isinstance(r, dict) else r[0])
+            for r in json.loads(t_allow_raw).get("rows", [])
+        }
+        _, u_allow_raw = http_req(
+            port,
+            "POST",
+            "/api/v1/query",
+            {"sql": f"SELECT DISTINCT user_id FROM spans WHERE project_id = '{target_proj}'"},
+            headers=admin_hdrs,
+        )
+        allowed_tenant_uids = {
+            (r["user_id"] if isinstance(r, dict) else r[0])
+            for r in json.loads(u_allow_raw).get("rows", [])
+        }
+
+        q20_res = run_rls_sql_bench(
             "Q20", "Columnar Traces + Child-Attr Filter (RLS)",
             "SELECT trace_id, user_id, span_count, cost_usd, start_ns, end_ns FROM traces WHERE attributes->'customer.tier' = 'enterprise_vip' ORDER BY start_ns DESC LIMIT 50",
             1,
-        ))
-        q_results.append(run_rls_sql_bench(
+        )
+        _, q20_check_raw = http_req(
+            port,
+            "POST",
+            "/api/v1/query",
+            {"sql": "SELECT trace_id FROM traces WHERE attributes->'customer.tier' = 'enterprise_vip' LIMIT 50"},
+            headers={"Authorization": "Bearer rls_key_42"},
+        )
+        q20_tids = {
+            (r["trace_id"] if isinstance(r, dict) else r[0])
+            for r in json.loads(q20_check_raw).get("rows", [])
+        }
+        assert q20_tids and q20_tids.issubset(allowed_vip_tids), (
+            f"Q20 RLS tenant isolation violation: returned {q20_tids - allowed_vip_tids}"
+        )
+        q_results.append(q20_res)
+
+        q21_res = run_rls_sql_bench(
             "Q21", "Columnar Users Rollup Top-20 Spend (RLS)",
             "SELECT user_id, trace_count, session_count, span_count, total_cost_usd FROM users ORDER BY total_cost_usd DESC LIMIT 20",
             1,
-        ))
+        )
+        _, q21_check_raw = http_req(
+            port,
+            "POST",
+            "/api/v1/query",
+            {"sql": "SELECT user_id FROM users ORDER BY total_cost_usd DESC LIMIT 20"},
+            headers={"Authorization": "Bearer rls_key_42"},
+        )
+        q21_uids = {
+            (r["user_id"] if isinstance(r, dict) else r[0])
+            for r in json.loads(q21_check_raw).get("rows", [])
+        }
+        assert q21_uids and q21_uids.issubset(allowed_tenant_uids), (
+            f"Q21 RLS tenant isolation violation: returned {q21_uids - allowed_tenant_uids}"
+        )
+        q_results.append(q21_res)
 
         # Q22: Instant O(dict_len) Attribute Values Autocomplete + Tenant-Safe Clustering!
         av_lats = []
@@ -709,7 +861,10 @@ def main():
         "10x": (500_000, 500, 10_000),
         "100x": (5_000_000, 1_000, 25_000),
     }
-    selected = [s.strip() for s in args.scales.split(",") if s.strip() in tier_defs]
+    try:
+        selected = parse_scales(args.scales, tier_defs)
+    except ValueError as exc:
+        ap.error(str(exc))
     summary = []
     for s in selected:
         spans, projs, scs = tier_defs[s]

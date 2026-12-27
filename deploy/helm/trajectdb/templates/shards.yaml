@@ -442,8 +442,13 @@ spec:
           persistentVolumeClaim:
             claimName: {{ required "backupVerify.sharedBackupClaimName is required when backupVerify.enabled is true" .Values.backupVerify.sharedBackupClaimName | quote }}
         {{- end }}
+        {{- if .Values.statelessS3.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
         - name: tmp
           emptyDir: {}
+  {{- if not .Values.statelessS3.enabled }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -455,6 +460,7 @@ spec:
         resources:
           requests:
             storage: {{ .Values.shards.storageSize }}
+  {{- end }}
 {{- if .Values.podDisruptionBudget.enabled }}
 ---
 apiVersion: policy/v1
@@ -465,7 +471,11 @@ metadata:
   labels:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 spec:
+  {{- if .Values.multiRaft.enabled }}
+  maxUnavailable: 1
+  {{- else }}
   minAvailable: {{ .Values.shards.minAvailable }}
+  {{- end }}
   selector:
     matchLabels:
       app: {{ include "trajectdb.fullname" . }}-shard

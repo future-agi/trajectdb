@@ -504,7 +504,24 @@ def query_raft_status(raft_addr: str, shard_id: int = 0) -> Optional[Dict[str, A
     return None
 
 
+_PS_MISSING_LOGGED = False
+
+
 def sample_rss_mb(pid: int) -> Optional[float]:
+    global _PS_MISSING_LOGGED
+    proc_status = Path(f"/proc/{pid}/status")
+    try:
+        if proc_status.is_file():
+            for line in proc_status.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        rss_kb = int(parts[1])
+                        if rss_kb > 0:
+                            return round(rss_kb / 1024.0, 2)
+                    break
+    except Exception:
+        pass
     try:
         out = subprocess.check_output(
             ["ps", "-o", "rss=", "-p", str(pid)],
@@ -516,6 +533,14 @@ def sample_rss_mb(pid: int) -> Optional[float]:
             rss_kb = int(out)
             if rss_kb > 0:
                 return round(rss_kb / 1024.0, 2)
+    except FileNotFoundError:
+        if not _PS_MISSING_LOGGED:
+            _PS_MISSING_LOGGED = True
+            print(
+                f"[sandbox] WARNING: unable to sample RSS for pid {pid}: /proc/{pid}/status unavailable and `ps` not found",
+                file=sys.stderr,
+                flush=True,
+            )
     except Exception:
         pass
     return None
@@ -1322,9 +1347,12 @@ def run_gate_b(
             )
         parsed = json.loads(res.stdout.strip().splitlines()[-1])
         metrics["tcp_results"] = parsed
-        metrics["lz4_tested"] = bool(parsed.get("lz4"))
+        lz4_tested = bool(parsed.get("lz4"))
+        metrics["lz4_tested"] = lz4_tested
+        mode_desc = "uncompressed + LZ4" if lz4_tested else "uncompressed only (lz4 unavailable)"
+        title_suffix = "(Uncompressed + LZ4)" if lz4_tested else "(Uncompressed only — LZ4 unavailable)"
         details.append(
-            "clickhouse-driver Native TCP :9000 passed uncompressed + LZ4 across "
+            f"clickhouse-driver Native TCP :9000 passed {mode_desc} across "
             "spans, traces, trace_sessions, spans_per_session, trajectory_items, trace_dict"
         )
         details.append(
@@ -1332,7 +1360,7 @@ def run_gate_b(
         )
         return GateResult(
             gate="B",
-            title="Live Python clickhouse-driver Native TCP (:9000) + Schema Evolution (Uncompressed + LZ4)",
+            title=f"Live Python clickhouse-driver Native TCP (:9000) + Schema Evolution {title_suffix}",
             passed=True,
             duration_secs=round(time.monotonic() - t0, 3),
             metrics=metrics,
@@ -1356,7 +1384,9 @@ def run_gate_b(
 # ── Gate C: 3-Node Multi-Raft + Coordinator (HTTP & TCP :9000) + SIGKILL ──────
 
 
-def run_gate_c(sandbox: SandboxManager, bin_path: Path) -> GateResult:
+def run_gate_c(
+    sandbox: SandboxManager, bin_path: Path, *, skip_native_tcp: bool = False
+) -> GateResult:
     t0 = time.monotonic()
     details: List[str] = []
     metrics: Dict[str, Any] = {}
@@ -1490,7 +1520,9 @@ def run_gate_c(sandbox: SandboxManager, bin_path: Path) -> GateResult:
         # Verify Coordinator Native TCP :9000 responds before failover
         tcp_check_ok = False
         has_driver, _ = check_clickhouse_driver_available()
-        if has_driver:
+        if skip_native_tcp:
+            pass
+        elif has_driver:
             from clickhouse_driver import Client  # type: ignore
 
             c = Client(host="127.0.0.1", port=coord_tcp_port, connect_timeout=10, send_receive_timeout=20)
@@ -1520,7 +1552,15 @@ def run_gate_c(sandbox: SandboxManager, bin_path: Path) -> GateResult:
             if probe.returncode != 0:
                 raise RuntimeError(f"Coordinator TCP probe failed: {probe.stderr or probe.stdout}")
             tcp_check_ok = True
+        if not tcp_check_ok:
+            if not skip_native_tcp:
+                raise RuntimeError(
+                    "Gate C requires `clickhouse-driver` or `uv` to verify Coordinator Native TCP :9000 "
+                    "(or pass --skip-native-tcp to explicitly skip Native TCP verification)"
+                )
+            details.append("Coordinator Native TCP :9000 query check skipped (--skip-native-tcp)")
         metrics["coordinator_tcp_verified"] = tcp_check_ok
+        metrics["coordinator_tcp_skipped"] = not tcp_check_ok
 
         # SIGKILL the active Multi-Raft leader after acknowledging pre-kill batch!
         victim_proc = node_procs[leader1_idx]
@@ -1640,9 +1680,14 @@ def run_gate_c(sandbox: SandboxManager, bin_path: Path) -> GateResult:
         details.append(
             f"Verified 0 lost committed spans ({coord_count}/{expected_total}) & 100% DDL schema consistency across all 3 replicas"
         )
+        gate_c_title = (
+            "3-Node Multi-Raft + Coordinator (HTTP & TCP :9000) + SIGKILL Failover"
+            if tcp_check_ok
+            else "3-Node Multi-Raft + Coordinator (HTTP only; TCP :9000 skipped) + SIGKILL Failover"
+        )
         return GateResult(
             gate="C",
-            title="3-Node Multi-Raft + Coordinator (HTTP & TCP :9000) + SIGKILL Failover",
+            title=gate_c_title,
             passed=True,
             duration_secs=round(time.monotonic() - t0, 3),
             metrics=metrics,
@@ -2106,6 +2151,23 @@ def run_gate_e(
         src_migs_cnt = len(
             extract_rows(src_sql("SELECT version FROM system.migrations"))
         )
+        src_spans_rows = extract_rows(
+            src_sql("SELECT name, model, input_tokens, output_tokens, cost_usd FROM spans ORDER BY name ASC")
+        )
+        src_scores_rows = extract_rows(
+            src_sql("SELECT name, value, comment FROM scores ORDER BY name ASC")
+        )
+        src_sessions_rows = extract_rows(
+            src_sql(
+                f"SELECT external_session_id, is_deleted FROM trace_sessions FINAL "
+                f"WHERE project_id = '{proj_id}' ORDER BY external_session_id ASC"
+            )
+        )
+        src_sps_rows = extract_rows(
+            src_sql(
+                f"SELECT countMerge(span_count) AS cnt FROM spans_per_session WHERE project_id = '{proj_id}'"
+            )
+        )
 
         # 6. Run live `trajectdb backup --url ... --out ...`
         b_t0 = time.monotonic()
@@ -2206,12 +2268,41 @@ def run_gate_e(
                 f"SELECT dictGetOrDefault('trace_dict', 'name', '{tr_id}', 'missing')",
             )
         )
-        dst_tables = json.dumps(dst_sql("SELECT name FROM system.tables"))
+        dst_tables_res = dst_sql("SELECT name FROM system.tables")
+        dst_table_cols = dst_tables_res.get("columns", [])
+        dst_table_names = [
+            str(row_value(r, dst_table_cols, "name", 0)) for r in extract_rows(dst_tables_res)
+        ]
+        dst_spans_rows = extract_rows(
+            dst_sql("SELECT name, model, input_tokens, output_tokens, cost_usd FROM spans ORDER BY name ASC")
+        )
+        dst_scores_rows = extract_rows(
+            dst_sql("SELECT name, value, comment FROM scores ORDER BY name ASC")
+        )
+        dst_sessions_rows = extract_rows(
+            dst_sql(
+                f"SELECT external_session_id, is_deleted FROM trace_sessions FINAL "
+                f"WHERE project_id = '{proj_id}' ORDER BY external_session_id ASC"
+            )
+        )
+        dst_sps_before_rows = extract_rows(
+            dst_sql(
+                f"SELECT countMerge(span_count) AS cnt FROM spans_per_session WHERE project_id = '{proj_id}'"
+            )
+        )
 
         if dst_spans_cnt != src_spans_cnt:
             raise RuntimeError(f"Restored spans count mismatch: {dst_spans_cnt} != {src_spans_cnt}")
+        if dst_spans_rows != src_spans_rows:
+            raise RuntimeError(f"Restored spans content mismatch: {dst_spans_rows} != {src_spans_rows}")
         if dst_scores_cnt != src_scores_cnt:
             raise RuntimeError(f"Restored scores count mismatch: {dst_scores_cnt} != {src_scores_cnt}")
+        if dst_scores_rows != src_scores_rows:
+            raise RuntimeError(f"Restored scores content mismatch: {dst_scores_rows} != {src_scores_rows}")
+        if dst_sessions_rows != src_sessions_rows or not dst_sessions_rows:
+            raise RuntimeError(f"Restored trace_sessions mismatch: {dst_sessions_rows} != {src_sessions_rows}")
+        if dst_sps_before_rows != src_sps_rows:
+            raise RuntimeError(f"Restored spans_per_session mismatch: {dst_sps_before_rows} != {src_sps_rows}")
         if dst_evo_rows != src_evo_rows:
             raise RuntimeError(f"Restored evolved custom table mismatch: {dst_evo_rows} != {src_evo_rows}")
         if dst_migs_cnt != src_migs_cnt:
@@ -2222,18 +2313,55 @@ def run_gate_e(
             )
         if "backup-verified-trace" not in json.dumps(dst_dict):
             raise RuntimeError(f"Restored dictionary lookup mismatch: {dst_dict}")
-        if "spans_per_session" not in dst_tables:
-            raise RuntimeError("Restored catalog missing MV target table spans_per_session")
+        if "spans_per_session" not in dst_table_names:
+            raise RuntimeError(f"Restored catalog missing MV target table spans_per_session: {dst_table_names}")
+        if "spans_per_session_mv" not in dst_table_names:
+            raise RuntimeError(f"Restored catalog missing materialized view spans_per_session_mv: {dst_table_names}")
+
+        # Verify restored materialized view still fires on newly ingested spans.
+        before_mv_cnt = (
+            int(row_value(dst_sps_before_rows[0], [], "cnt", 0)) if dst_sps_before_rows else 0
+        )
+        post_mv_span = make_span_dict(
+            "backup_post_restore_mv_probe",
+            trace_id=tr_id,
+            project_id=proj_id,
+            session_id=sess_id,
+            input_tokens=42,
+            output_tokens=18,
+            cost_usd=0.001,
+        )
+        st_post, _, raw_post = http_json(
+            dst_url, "POST", "/api/v1/spans/batch", [post_mv_span], api_key=api_key
+        )
+        if st_post not in (200, 201, 202):
+            raise RuntimeError(f"Gate E post-restore MV probe ingest failed ({st_post}): {raw_post}")
+        dst_sps_after_rows = extract_rows(
+            dst_sql(
+                f"SELECT countMerge(span_count) AS cnt FROM spans_per_session WHERE project_id = '{proj_id}'"
+            )
+        )
+        after_mv_cnt = (
+            int(row_value(dst_sps_after_rows[0], [], "cnt", 0)) if dst_sps_after_rows else 0
+        )
+        if after_mv_cnt <= before_mv_cnt:
+            raise RuntimeError(
+                f"Restored spans_per_session_mv did not increment after post-restore span ingest "
+                f"(before={before_mv_cnt}, after={after_mv_cnt})"
+            )
 
         metrics.update(
             {
                 "spans_equal": dst_spans_cnt,
                 "scores_equal": dst_scores_cnt,
+                "trace_sessions_equal": len(dst_sessions_rows),
                 "custom_table_rows_equal": len(dst_evo_rows),
                 "migrations_equal": dst_migs_cnt,
                 "spans_extension_restored": True,
                 "dictionary_restored": True,
                 "mv_restored": True,
+                "mv_post_restore_before_cnt": before_mv_cnt,
+                "mv_post_restore_after_cnt": after_mv_cnt,
             }
         )
         details.append(
@@ -2281,6 +2409,7 @@ def run_gate_f(
     worker_join_timeout_secs: Optional[float] = None,
     rss_sample_interval_secs: float = GATE_F_RSS_SAMPLE_INTERVAL_SECS,
     maintenance_interval_secs: Optional[float] = None,
+    skip_native_tcp: bool = False,
 ) -> GateResult:
     t0 = time.monotonic()
     details: List[str] = []
@@ -2397,7 +2526,24 @@ def run_gate_f(
         sql_query(base_url, "SELECT count() FROM spans WHERE SEARCH_TEXT('soak_needle_alpha_0')", api_key=api_key)
 
         has_driver, _ = check_clickhouse_driver_available()
-        use_tcp_writer = tcp_port is not None and has_driver
+        has_uv = shutil.which("uv") is not None
+        use_tcp_writer = False
+        use_uv_tcp_writer = False
+        tcp_writer_skipped = False
+        if tcp_port is not None:
+            if skip_native_tcp:
+                tcp_writer_skipped = True
+                details.append("Native TCP writer skipped (--skip-native-tcp)")
+            elif has_driver:
+                use_tcp_writer = True
+            elif has_uv:
+                use_tcp_writer = True
+                use_uv_tcp_writer = True
+            else:
+                raise RuntimeError(
+                    "Gate F embedded mode requires `clickhouse-driver` or `uv` for the Native TCP writer "
+                    "(or pass --skip-native-tcp to explicitly run HTTP-only soak)"
+                )
 
         cluster_health_no_rss_gauge = [False]
         if cluster_url:
@@ -2478,6 +2624,61 @@ def run_gate_f(
                 stop_event.wait(0.05)
 
         def tcp_writer_worker(wid: int) -> None:
+            if use_uv_tcp_writer:
+                assert tcp_port is not None
+                uv_script = (
+                    "import json, sys, time\n"
+                    "from clickhouse_driver import Client\n"
+                    "port = int(sys.argv[1]); dur = float(sys.argv[2]); wid = int(sys.argv[3])\n"
+                    "c = Client(host='127.0.0.1', port=port, connect_timeout=10, send_receive_timeout=20)\n"
+                    "end = time.monotonic() + dur; seq = 0; lats = []; errs = []\n"
+                    "try:\n"
+                    "  while time.monotonic() < end:\n"
+                    "    seq += 1; t0 = time.monotonic()\n"
+                    "    try:\n"
+                    "      c.execute('INSERT INTO soak_events (id, worker, payload, _version) VALUES', [(wid*1000000+seq, f'tcp-w{wid}', f'soak-tcp-payload-{seq%100}', seq)])\n"
+                    "      lats.append((time.monotonic() - t0) * 1000.0)\n"
+                    "    except Exception as e:\n"
+                    "      errs.append(str(e))\n"
+                    "    time.sleep(0.05)\n"
+                    "finally:\n"
+                    "  c.disconnect()\n"
+                    "print(json.dumps({'ops': len(lats), 'lats': lats, 'errors': errs[:5]}))\n"
+                )
+                try:
+                    res = subprocess.run(
+                        [
+                            "uv",
+                            "run",
+                            "--quiet",
+                            "--with",
+                            "clickhouse-driver",
+                            "python3",
+                            "-c",
+                            uv_script,
+                            str(tcp_port),
+                            str(soak_secs),
+                            str(wid),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=max(60.0, soak_secs + 45.0),
+                    )
+                    if res.returncode != 0:
+                        with stats_lock:
+                            errors.append(f"tcp_writer_{wid} (uv rc={res.returncode}): {(res.stderr or res.stdout)[:200]}")
+                    else:
+                        data = json.loads(res.stdout.strip().splitlines()[-1])
+                        with stats_lock:
+                            counters["tcp_write_ops"] += int(data.get("ops", 0))
+                            counters["custom_rows_written"] += int(data.get("ops", 0))
+                            write_lat_ms.extend(float(x) for x in data.get("lats", []))
+                            for err_msg in data.get("errors", []):
+                                errors.append(f"tcp_writer_{wid}: {err_msg}")
+                except Exception as e:
+                    with stats_lock:
+                        errors.append(f"tcp_writer_{wid} (uv): {e}")
+                return
             client: Any = None
             seq = 0
             try:
@@ -2746,6 +2947,7 @@ def run_gate_f(
             {
                 "soak_duration_secs": round(actual_soak_secs, 2),
                 "tcp_writer_enabled": use_tcp_writer,
+                "tcp_writer_skipped": tcp_writer_skipped,
                 "spans_written": counters_snap["spans_written"],
                 "spans_per_sec": round(counters_snap["spans_written"] / actual_soak_secs, 2),
                 "http_write_ops": counters_snap["http_write_ops"],
@@ -2844,9 +3046,13 @@ def run_gate_f(
             f"final={rss_final} MB (steady-state growth={rss_growth:+.2f} MB <= {max_rss_growth_mb} MB, "
             f"{len(post_warmup_vals)} post-warmup samples)"
         )
+        gate_f_title = (
+            f"Sustained {soak_secs}s Concurrent Stress, Maintenance & RSS Stability Soak"
+            + (" (HTTP only; Native TCP skipped)" if tcp_writer_skipped else "")
+        )
         return GateResult(
             gate="F",
-            title=f"Sustained {soak_secs}s Concurrent Stress, Maintenance & RSS Stability Soak",
+            title=gate_f_title,
             passed=True,
             duration_secs=round(time.monotonic() - t0, 3),
             metrics=metrics,
@@ -3189,7 +3395,7 @@ def run_gate_g(
         driver_script_path = sandbox.subdir("scripts") / "gate_g_driver.py"
         driver_script_path.write_text(GATE_G_DRIVER_SCRIPT, encoding="utf-8")
 
-        driver_args = [
+        base_driver_args = [
             "127.0.0.1",
             str(tcp_port),
             project_id,
@@ -3197,11 +3403,13 @@ def run_gate_g(
             session_id,
             item_hash_sys,
             item_hash_usr,
-            "1" if (has_lz4 or (not has_driver and shutil.which("uv"))) else "0",
         ]
         if has_driver and has_lz4:
-            cmd = [sys.executable, str(driver_script_path), *driver_args]
+            run_lz4_flag = "1"
+            cmd = [sys.executable, str(driver_script_path), *base_driver_args, run_lz4_flag]
+            metrics["driver_runner"] = "current_python"
         elif shutil.which("uv"):
+            run_lz4_flag = "1"
             cmd = [
                 "uv",
                 "run",
@@ -3210,10 +3418,14 @@ def run_gate_g(
                 "clickhouse-driver[lz4]",
                 "python3",
                 str(driver_script_path),
-                *driver_args,
+                *base_driver_args,
+                run_lz4_flag,
             ]
+            metrics["driver_runner"] = "uv_with_clickhouse_driver_lz4"
         elif has_driver:
-            cmd = [sys.executable, str(driver_script_path), *driver_args]
+            run_lz4_flag = "0"
+            cmd = [sys.executable, str(driver_script_path), *base_driver_args, run_lz4_flag]
+            metrics["driver_runner"] = "current_python_no_lz4"
         else:
             raise RuntimeError(
                 "Neither `clickhouse-driver` nor `uv` is available to run Gate G Native TCP query builders"
@@ -3227,15 +3439,19 @@ def run_gate_g(
             )
         parsed = json.loads(res.stdout.strip().splitlines()[-1])
         metrics["query_builder_results"] = parsed
+        lz4_tested = bool(parsed.get("lz4"))
+        metrics["lz4_tested"] = lz4_tested
         metrics["query_builder_domains_verified"] = 10
+        mode_desc = "uncompressed + LZ4" if lz4_tested else "uncompressed only (lz4 unavailable)"
+        title_suffix = " (Uncompressed + LZ4)" if lz4_tested else " (Uncompressed only — LZ4 unavailable)"
         details.append(
-            "Verified all 10 FutureAGI production query builder domains over Native TCP :9000 "
+            f"Verified all 10 FutureAGI production query builder domains over Native TCP :9000 ({mode_desc}) "
             "(spans, traces, sessions, users, dashboards, evals, voice calls, agent graphs, "
             "property catalog, trajectory hydration)"
         )
         return GateResult(
             gate="G",
-            title="Real FutureAGI Production Query Builders Live Verification over Native TCP (:9000)",
+            title=f"Real FutureAGI Production Query Builders Live Verification over Native TCP (:9000){title_suffix}",
             passed=True,
             duration_secs=round(time.monotonic() - t0, 3),
             metrics=metrics,
@@ -3324,16 +3540,20 @@ def write_reports(report_base: Optional[str], report: Dict[str, Any]) -> Tuple[O
 
 
 def resolve_binary(bin_arg: Optional[str]) -> Path:
-    candidates: List[Path] = []
     if bin_arg:
-        candidates.append(Path(bin_arg).expanduser())
+        explicit = Path(bin_arg).expanduser()
+        if not explicit.exists():
+            raise FileNotFoundError(f"Explicit --bin path does not exist: {explicit}")
+        if not explicit.is_file():
+            raise FileNotFoundError(f"Explicit --bin path is not a regular file: {explicit}")
+        if not os.access(explicit, os.X_OK):
+            raise PermissionError(f"Explicit --bin path is not executable: {explicit}")
+        return explicit.resolve()
     repo_root = Path(__file__).resolve().parents[2]
-    candidates.extend(
-        [
-            repo_root / "target" / "release" / "trajectdb",
-            Path("./target/release/trajectdb"),
-        ]
-    )
+    candidates: List[Path] = [
+        repo_root / "target" / "release" / "trajectdb",
+        Path("./target/release/trajectdb"),
+    ]
     which_tdb = shutil.which("trajectdb")
     if which_tdb:
         candidates.append(Path(which_tdb))
@@ -3377,8 +3597,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--max-rss-growth-mb",
         type=float,
-        default=512.0,
-        help="Max allowed post-warmup RSS growth in MB during Gate F (default: 512.0)",
+        default=256.0,
+        help="Max allowed post-warmup RSS growth in MB during Gate F (default: 256.0)",
+    )
+    parser.add_argument(
+        "--skip-native-tcp",
+        action="store_true",
+        help="Explicitly allow skipping Native TCP verification in Gates C and F when clickhouse-driver/uv are unavailable",
     )
     parser.add_argument(
         "--cluster-url",
@@ -3447,7 +3672,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         runners: Dict[str, Callable[[], GateResult]] = {
             "A": lambda: run_gate_a(sandbox, bin_path, migrations_dir, used_builtin),
             "B": lambda: run_gate_b(sandbox, bin_path, migrations_dir),
-            "C": lambda: run_gate_c(sandbox, bin_path),
+            "C": lambda: run_gate_c(sandbox, bin_path, skip_native_tcp=args.skip_native_tcp),
             "D": lambda: run_gate_d(sandbox, bin_path),
             "E": lambda: run_gate_e(sandbox, bin_path, migrations_dir),
             "F": lambda: run_gate_f(
@@ -3460,6 +3685,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cluster_url=args.cluster_url,
                 api_key=args.api_key,
                 cluster_health_url=args.cluster_health_url,
+                skip_native_tcp=args.skip_native_tcp,
             ),
             "G": lambda: run_gate_g(sandbox, bin_path, migrations_dir),
         }
@@ -3502,7 +3728,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             ],
         }
 
-        json_path, md_path = write_reports(args.report, report)
+        report_target = args.report
+        if not report_target:
+            report_target = str(
+                Path(tempfile.gettempdir())
+                / f"trajectdb-sandbox-report-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
+            )
+        json_path, md_path = write_reports(report_target, report)
         print("\n" + render_markdown_report(report), flush=True)
         if json_path and md_path:
             print(f"[sandbox] Wrote JSON report: {json_path}", flush=True)

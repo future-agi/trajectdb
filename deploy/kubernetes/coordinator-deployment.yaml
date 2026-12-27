@@ -4,7 +4,7 @@ metadata:
   name: trajectdb-coordinator
   namespace: trajectdb
 spec:
-  replicas: 2
+  # Replica count is managed by the HorizontalPodAutoscaler below.
   selector:
     matchLabels:
       app: trajectdb-coordinator

@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 LOG = logging.getLogger("clickhouse_to_trajectdb")
@@ -253,7 +254,10 @@ def cutoff_predicate_for_table(
         return ""
     ts_col = (ts_col_override or TABLE_TS_COLUMNS.get(table.strip().lower(), "")).strip()
     if not ts_col:
-        return ""
+        raise ValueError(
+            f"Cannot apply --cutoff-ts to table {table!r}: no default timestamp column is known; "
+            "specify --cutoff-ts-col <column>"
+        )
     validate_sql_ident(ts_col, "cutoff timestamp column")
     ts_lit = escape_sql_literal(effective_cutoff_ts)
     prec = (
@@ -274,7 +278,10 @@ def tdb_cutoff_predicate_for_table(
         return ""
     ts_col = (ts_col_override or TABLE_TS_COLUMNS.get(table.strip().lower(), "")).strip()
     if not ts_col:
-        return ""
+        raise ValueError(
+            f"Cannot apply --cutoff-ts to table {table!r}: no default timestamp column is known; "
+            "specify --cutoff-ts-col <column>"
+        )
     validate_sql_ident(ts_col, "cutoff timestamp column")
     ts_lit = escape_tdb_sql_literal(effective_cutoff_ts)
     return f"{ts_col} <= '{ts_lit}'"
@@ -368,13 +375,23 @@ def load_secret_from_file(path: str, label: str) -> str:
         return fh.read().rstrip("\r\n")
 
 
+ERROR_STATUS_VALUES: Tuple[str, ...] = (
+    "ERROR",
+    "ERR",
+    "STATUS_CODE_ERROR",
+    "FAILED",
+    "FAIL",
+    "2",
+)
+
+
 def normalize_status(raw: Any) -> str:
     if raw is None:
         return "UNSET"
     s = str(raw).strip().upper()
     if s in ("OK", "STATUS_CODE_OK", "1", "SUCCESS"):
         return "OK"
-    if s in ("ERROR", "ERR", "STATUS_CODE_ERROR", "FAILED", "FAIL", "2"):
+    if s in ERROR_STATUS_VALUES:
         return "ERROR"
     return "UNSET"
 
@@ -1570,7 +1587,7 @@ class ClickHouseClient:
         password: str = "",
         max_bytes_per_query: int = DEFAULT_MAX_BYTES_PER_QUERY,
         max_execution_time: int = DEFAULT_MAX_EXECUTION_TIME,
-        timeout_secs: float = 30.0,
+        timeout_secs: Optional[float] = None,
         max_retries: int = 5,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -1579,7 +1596,11 @@ class ClickHouseClient:
         self.password = password
         self.max_bytes_per_query = max(1, int(max_bytes_per_query))
         self.max_execution_time = max(1, int(max_execution_time))
-        self.timeout_secs = max(1.0, float(timeout_secs))
+        if timeout_secs is None:
+            # Default HTTP socket timeout exceeds server max_execution_time so bounded queries finish.
+            self.timeout_secs = max(30.0, float(self.max_execution_time) + 15.0)
+        else:
+            self.timeout_secs = max(0.1, float(timeout_secs))
         self.max_retries = max(1, int(max_retries))
 
     def _headers(self) -> Dict[str, str]:
@@ -1592,6 +1613,23 @@ class ClickHouseClient:
             hdrs["X-ClickHouse-Key"] = self.password
         return hdrs
 
+    def _cancel_query_best_effort(self, query_id: str) -> None:
+        """Best-effort cancel of a timed-out ClickHouse query before retrying."""
+        if not query_id:
+            return
+        try:
+            qid_lit = escape_sql_literal(query_id)
+            cancel_qs = urllib.parse.urlencode({"database": self.database})
+            cancel_url = f"{self.base_url}/?{cancel_qs}"
+            cancel_body = f"KILL QUERY WHERE query_id = '{qid_lit}' SYNC".encode("utf-8")
+            cancel_req = urllib.request.Request(
+                cancel_url, data=cancel_body, headers=self._headers(), method="POST"
+            )
+            with urllib.request.urlopen(cancel_req, timeout=min(5.0, self.timeout_secs)) as resp:
+                resp.read()
+        except Exception:
+            pass
+
     def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
         clean_sql = sql.strip().rstrip(";")
         bounded_sql = (
@@ -1601,28 +1639,31 @@ class ClickHouseClient:
             f"date_time_output_format='iso' "
             f"FORMAT JSONEachRow"
         )
-        qs = urllib.parse.urlencode(
-            {
-                "database": self.database,
-                "readonly": "1",
-                "max_execution_time": str(self.max_execution_time),
-                "max_bytes_to_read": str(self.max_bytes_per_query),
-                "session_timezone": "UTC",
-                "date_time_output_format": "iso",
-            }
-        )
-        url = f"{self.base_url}/?{qs}"
         body = bounded_sql.encode("utf-8")
 
         last_err: Optional[Exception] = None
         for attempt in range(self.max_retries):
+            query_id = f"chmig_{uuid.uuid4().hex}"
+            qs = urllib.parse.urlencode(
+                {
+                    "database": self.database,
+                    "readonly": "1",
+                    "max_execution_time": str(self.max_execution_time),
+                    "max_bytes_to_read": str(self.max_bytes_per_query),
+                    "session_timezone": "UTC",
+                    "date_time_output_format": "iso",
+                    "query_id": query_id,
+                }
+            )
+            url = f"{self.base_url}/?{qs}"
             req = urllib.request.Request(url, data=body, headers=self._headers(), method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
                 rows: List[Dict[str, Any]] = []
-                for line in raw.splitlines():
-                    line = line.strip()
+                # Split strictly on LF so Unicode line separators (e.g. U+0085 NEL) inside JSON strings stay intact.
+                for line in raw.split("\n"):
+                    line = line.rstrip("\r").strip(" \t")
                     if not line:
                         continue
                     rows.append(json.loads(line))
@@ -1643,6 +1684,13 @@ class ClickHouseClient:
                 raise last_err from e
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 last_err = e
+                is_timeout = (
+                    isinstance(e, TimeoutError)
+                    or (isinstance(e, urllib.error.URLError) and isinstance(getattr(e, "reason", None), TimeoutError))
+                    or "timed out" in str(e).lower()
+                )
+                if is_timeout:
+                    self._cancel_query_best_effort(query_id)
                 if attempt + 1 < self.max_retries:
                     time.sleep(min(10.0, 0.2 * (2 ** attempt)))
                     continue
@@ -1905,6 +1953,31 @@ class ClickHouseClient:
             parts.append(offset_clause)
         sql = " ".join(parts)
         return self.query_json_each_row(sql)
+
+    def count_partition_rows(
+        self,
+        table: str,
+        partition_mode: str,
+        partition_key: str,
+        effective_cutoff_ts: str = "",
+        cutoff_ts_col: str = "",
+    ) -> int:
+        """Return exact ClickHouse `SELECT count() ... FINAL` for one partition + cutoff."""
+        validate_sql_ident(table, "table")
+        pk_lit = escape_sql_literal(partition_key)
+        predicates: List[str] = []
+        if partition_mode == "partition_id":
+            predicates.append(f"_partition_id = '{pk_lit}'")
+        elif partition_mode == "date":
+            predicates.append(f"toString(toDate(start_time)) = '{pk_lit}'")
+        cutoff_pred = cutoff_predicate_for_table(table, effective_cutoff_ts, cutoff_ts_col)
+        if cutoff_pred:
+            predicates.append(cutoff_pred)
+        where_clause = f"WHERE {' AND '.join(predicates)}" if predicates else ""
+        rows = self.query_json_each_row(
+            f"SELECT count() AS total_rows FROM `{table}` FINAL {where_clause}".strip()
+        )
+        return to_int(_first_val(rows, "total_rows", "count()", "COUNT(*)"), 0)
 
 
 # ClickHouse column kinds that `SELECT *` does not return (so a cursor cannot read them from rows).
@@ -2506,6 +2579,14 @@ def migrate_partition(
                 continue
 
         if resumed_from_journal:
+            if kind == "custom" and custom_order_cols and cursor_id:
+                parsed_vals, _ = _parse_custom_order_cursor(cursor_id, len(custom_order_cols))
+                if parsed_vals is None:
+                    raise RuntimeError(
+                        f"Cannot resume custom table {table!r} partition {partition_key!r}: "
+                        f"checkpoint cursor {cursor_id!r} is not a tie-safe JSON keyset cursor "
+                        f"for columns {list(custom_order_cols)!r}; restart this table with a fresh --checkpoint-db"
+                    )
             _validate_resumed_datetime_cursor(
                 table=table,
                 partition_key=partition_key,
@@ -2805,6 +2886,20 @@ def migrate_partition(
         if len(raw_rows) < batch_size:
             break
 
+    if kind in ("custom", "scores", "annotations"):
+        expected_final_rows = ch.count_partition_rows(
+            table=table,
+            partition_mode=partition_mode,
+            partition_key=partition_key,
+            effective_cutoff_ts=effective_cutoff_ts,
+            cutoff_ts_col=cutoff_ts_col,
+        )
+        if batch_offset != expected_final_rows:
+            raise RuntimeError(
+                f"Partition row-count verification failed for {table!r} partition {partition_key!r}: "
+                f"migrated {batch_offset} row(s), but ClickHouse FINAL count is {expected_final_rows}"
+            )
+
     journal.upsert_partition(
         table,
         partition_key,
@@ -2857,37 +2952,39 @@ def run_migration(
                     break
         elif kind == "custom":
             col_info = ch.get_table_column_types(table)
-            cols = [name for name, _, _ in col_info]
-            if "id" in cols:
-                custom_keyset_col = "id"
-            else:
-                if not col_info:
-                    # Without the column list no total page order can be built, and a partial
-                    # order lets `OFFSET tie_skip` skip or resend tied rows silently.
-                    raise RuntimeError(
-                        f"Cannot deterministically paginate custom table {table!r}: "
-                        "no 'id' column and system.columns is unavailable"
-                    )
-                # The cursor reads key values back from `SELECT *` rows, so only columns that
-                # `SELECT *` returns (not MATERIALIZED / ALIAS / EPHEMERAL) can be keyset columns.
-                selectable = [
-                    name for name, _, dk in col_info if dk not in _CH_NON_SELECT_STAR_KINDS
-                ]
-                sk_cols = ch.get_table_sorting_key(table)
-                if sk_cols:
-                    custom_order_cols = [c for c in sk_cols if c in selectable]
-                if not custom_order_cols:
-                    custom_order_cols = [c for c in selectable if SQL_IDENT_RE.match(c)]
-                if not custom_order_cols:
-                    raise RuntimeError(
-                        f"Cannot deterministically paginate custom table {table!r}: "
-                        "no 'id' column and no usable sorting-key or identifier columns"
-                    )
-                custom_tiebreak_cols = custom_tiebreak_columns(col_info, custom_order_cols)
-                order_col_set = set(custom_order_cols)
-                custom_order_col_types = {
-                    name: ch_type for name, ch_type, _ in col_info if name in order_col_set
-                }
+            if not col_info:
+                # Without the column list no total page order can be built, and a partial
+                # order lets `OFFSET tie_skip` skip or resend tied rows silently.
+                raise RuntimeError(
+                    f"Cannot deterministically paginate custom table {table!r}: "
+                    "system.columns is unavailable"
+                )
+            # Always use tie-safe composite keyset + total tiebreak ordering for custom tables,
+            # including tables that have a non-unique or nullable `id` column.
+            selectable = [
+                name for name, _, dk in col_info if dk not in _CH_NON_SELECT_STAR_KINDS
+            ]
+            sk_cols = ch.get_table_sorting_key(table)
+            ordered_keys: List[str] = []
+            if "id" in selectable:
+                ordered_keys.append("id")
+            if sk_cols:
+                for c in sk_cols:
+                    if c in selectable and c not in ordered_keys:
+                        ordered_keys.append(c)
+            if not ordered_keys:
+                ordered_keys = [c for c in selectable if SQL_IDENT_RE.match(c)]
+            if not ordered_keys:
+                raise RuntimeError(
+                    f"Cannot deterministically paginate custom table {table!r}: "
+                    "no usable sorting-key or identifier columns"
+                )
+            custom_order_cols = ordered_keys
+            custom_tiebreak_cols = custom_tiebreak_columns(col_info, custom_order_cols)
+            order_col_set = set(custom_order_cols)
+            custom_order_col_types = {
+                name: ch_type for name, ch_type, _ in col_info if name in order_col_set
+            }
         partition_mode, partitions = ch.discover_partitions(
             table,
             effective_cutoff_ts=effective_cutoff_ts,
@@ -3127,7 +3224,7 @@ def run_shadow_diff(
             _first_val(
                 ch.query_json_each_row(
                     f"SELECT countIf(upperUTF8(toString(status)) IN "
-                    f"('ERROR', 'ERR', 'FAILED', 'STATUS_CODE_ERROR', '2')) AS error_count "
+                    f"({', '.join(repr(v) for v in ERROR_STATUS_VALUES)})) AS error_count "
                     f"FROM `{span_tbl}` FINAL{span_where}"
                 ),
                 "error_count",
@@ -3645,7 +3742,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"ClickHouse SETTINGS max_execution_time safety cap in seconds (default: {DEFAULT_MAX_EXECUTION_TIME})",
     )
     p.add_argument("--max-retries", type=int, default=5, help="Max HTTP retry attempts (default: 5)")
-    p.add_argument("--timeout-secs", type=float, default=30.0, help="HTTP request timeout in seconds")
+    p.add_argument(
+        "--timeout-secs",
+        type=float,
+        default=None,
+        help="HTTP request timeout in seconds (default: max_execution_time + 15s for ClickHouse, 30s for TrajectDB)",
+    )
     p.add_argument(
         "--sample-size",
         type=int,
@@ -3729,7 +3831,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tdb = TrajectDbClient(
         base_url=args.tdb_url,
         api_key=tdb_api_key,
-        timeout_secs=args.timeout_secs,
+        timeout_secs=30.0 if args.timeout_secs is None else args.timeout_secs,
         max_retries=args.max_retries,
     )
 

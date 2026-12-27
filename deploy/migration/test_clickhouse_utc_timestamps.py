@@ -469,6 +469,10 @@ class TestKeysetPaginationAndCutoffUtc(unittest.TestCase):
                 if "FROM system.parts" in sql:
                     cnt = self.conn.execute("SELECT COUNT(*) FROM `historical_events`").fetchone()[0]
                     return [{"partition_key": "all", "total_rows": cnt}]
+                if sql.strip().upper().startswith("SELECT COUNT()"):
+                    cnt_sql = re.sub(r"\bFINAL\b", "", sql).replace("count()", "COUNT(*)")
+                    cnt = self.conn.execute(cnt_sql).fetchone()[0]
+                    return [{"total_rows": cnt}]
                 sqlite_sql = re.sub(r"\bFINAL\b", "", sql)
                 out: List[Dict[str, Any]] = []
                 for row in self.conn.execute(sqlite_sql).fetchall():
@@ -1018,6 +1022,10 @@ class TestResumeUpgradeCursorGuardAndSpanTypeGating(unittest.TestCase):
                 if "FROM system.parts" in sql:
                     cnt = self.conn.execute("SELECT COUNT(*) FROM `zoned_events`").fetchone()[0]
                     return [{"partition_key": "all", "total_rows": cnt}]
+                if sql.strip().upper().startswith("SELECT COUNT()"):
+                    cnt_sql = re.sub(r"\bFINAL\b", "", sql).replace("count()", "COUNT(*)")
+                    cnt = self.conn.execute(cnt_sql).fetchone()[0]
+                    return [{"total_rows": cnt}]
                 sqlite_sql = re.sub(r"\bFINAL\b", "", sql)
                 out: List[Dict[str, Any]] = []
                 for row in self.conn.execute(sqlite_sql).fetchall():
@@ -1922,6 +1930,16 @@ class TestHumanScoreMigrationPreservation(unittest.TestCase):
                     rows = [r for r in rows if str(r.get("id") or "") > last_id]
                 return rows[:batch_size]
 
+            def count_partition_rows(
+                self,
+                table: str,
+                partition_mode: str,
+                partition_key: str,
+                effective_cutoff_ts: str = "",
+                cutoff_ts_col: str = "",
+            ) -> int:
+                return len(table_partitions.get(table, {}).get(partition_key, []))
+
         return FakeScoresCH()
 
     def test_resume_after_partial_human_batch(self):
@@ -2441,6 +2459,16 @@ class TestEmptyTraceScoreMigration(unittest.TestCase):
                 if last_id:
                     rows = [r for r in rows if str(r.get("id") or "") > last_id]
                 return rows[:batch_size]
+
+            def count_partition_rows(
+                self,
+                table: str,
+                partition_mode: str,
+                partition_key: str,
+                effective_cutoff_ts: str = "",
+                cutoff_ts_col: str = "",
+            ) -> int:
+                return len(table_partitions.get(table, {}).get(partition_key, []))
 
         return FakeScoresCH()
 

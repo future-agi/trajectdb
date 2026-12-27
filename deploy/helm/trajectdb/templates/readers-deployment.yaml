@@ -47,7 +47,9 @@ metadata:
     app: {{ $full }}-readers
     app.kubernetes.io/component: cold-readers
 spec:
+  {{- if not .Values.readers.hpa.enabled }}
   replicas: {{ .Values.readers.replicas }}
+  {{- end }}
   serviceName: {{ $full }}-readers
   podManagementPolicy: Parallel
   {{- if $readerPersist }}

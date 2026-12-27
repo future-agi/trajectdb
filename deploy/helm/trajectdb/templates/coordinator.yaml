@@ -8,7 +8,9 @@ metadata:
   labels:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 spec:
+  {{- if not .Values.coordinator.hpa.enabled }}
   replicas: {{ .Values.coordinator.replicas }}
+  {{- end }}
   {{- if and (not .Values.raft.enabled) $coordStateDir.existingClaim }}
   # A ReadWriteOnce state-dir claim cannot attach to a surge pod during a rolling update.
   strategy:

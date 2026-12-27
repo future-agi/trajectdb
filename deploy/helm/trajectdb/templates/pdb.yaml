@@ -18,6 +18,9 @@ spec:
   maxUnavailable: {{ .Values.pdb.shards.maxUnavailable }}
   {{- else if $hasShardMin }}
   minAvailable: {{ .Values.pdb.shards.minAvailable }}
+  {{- else if .Values.multiRaft.enabled }}
+  # Limit voluntary evictions to 1 pod at a time so no Multi-Raft shard group loses quorum.
+  maxUnavailable: 1
   {{- else }}
   minAvailable: {{ .Values.shards.minAvailable }}
   {{- end }}
@@ -76,7 +79,8 @@ spec:
   {{- else if $hasRaftMin }}
   minAvailable: {{ .Values.pdb.raft.minAvailable }}
   {{- else }}
-  minAvailable: {{ .Values.raft.minAvailable }}
+  {{- $raftQuorum := add (div (int .Values.raft.replicas) 2) 1 }}
+  minAvailable: {{ max (int .Values.raft.minAvailable) $raftQuorum }}
   {{- end }}
   {{- if .Values.pdb.raft.unhealthyPodEvictionPolicy }}
   unhealthyPodEvictionPolicy: {{ .Values.pdb.raft.unhealthyPodEvictionPolicy }}
