@@ -124,7 +124,7 @@ Endpoints that serialize typed `DbError` responses return structured JSON `{"err
 
 **Permanent Prevention:**
 - Size `--block-cache-mb` to **25%–35%** of container memory limit (e.g., `--block-cache-mb 4096` for a `16Gi` shard pod; `--block-cache-mb 1024` for a `4Gi` pod).
-- Bound per-query RAM with `--max-query-memory-mb` (e.g., `1024` on `16Gi` pods) and limit worker concurrency (`--workers`, `--pg-max-conns`).
+- Bound per-query RAM with `--max-query-memory-mb` (e.g., `1024` on `16Gi` pods) and limit worker concurrency (`--workers`, `--pg-max-conns`). In a Multi-Raft cluster at apply level 3, SQL statements inside a replicated log entry may use at least 1 GiB (or the configured setting if higher; `0` stays unlimited).
 - Set container `requests.memory == limits.memory` in Helm (`shards.resources`) to guarantee `Guaranteed` QoS and avoid noisy-neighbor evictions.
 
 ---

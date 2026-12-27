@@ -2881,6 +2881,24 @@ thread_local! {
     static SNAPSHOT_INSTALL_APPLY_LEVEL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Minimum query memory limit (1 GiB) applied to SQL statements inside a replicated Multi-Raft
+/// log entry at or above [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`].
+pub(crate) const ENTRY_QUERY_MEMORY_FLOOR_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Effective query memory limit for a SQL statement executed inside a replicated Multi-Raft log
+/// entry at or above [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`].
+///
+/// Keeps `0` as `0` (unlimited) and raises any smaller positive setting to at least
+/// [`ENTRY_QUERY_MEMORY_FLOOR_BYTES`] (1 GiB); settings above 1 GiB are returned unchanged.
+#[inline]
+pub(crate) fn entry_query_memory_limit_bytes(configured_bytes: usize) -> usize {
+    if configured_bytes == 0 {
+        0
+    } else {
+        configured_bytes.max(ENTRY_QUERY_MEMORY_FLOOR_BYTES)
+    }
+}
+
 /// `true` while the current thread executes a statement applied from a replicated log. The
 /// executor then never runs the operator full LWW reconcile (`OPTIMIZE TABLE <span table> FINAL`)
 /// and runs the ordinary compaction instead.
@@ -39717,9 +39735,17 @@ impl TrajectDb {
                     } else {
                         max_query_ms
                     };
+                let stmt_max_query_memory_bytes =
+                    if crate::cluster::apply_level::forwarded_apply_level().is_some_and(|l| {
+                        l >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT
+                    }) {
+                        entry_query_memory_limit_bytes(max_query_memory_bytes)
+                    } else {
+                        max_query_memory_bytes
+                    };
                 let mut qctx = QueryExecutionContext::new(
                     stmt_max_query_ms,
-                    max_query_memory_bytes,
+                    stmt_max_query_memory_bytes,
                     Some(cancel_flag.clone()),
                 )
                 .with_start_deadline(q_start, stmt_max_query_ms);

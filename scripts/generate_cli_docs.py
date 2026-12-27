@@ -317,6 +317,8 @@ For NVMe capacity, `--nvme-cache-gb` and then `TRAJECTDB_NVME_CACHE_GB` are chec
 | Block cache | `--block-cache-mb 64` | 64 MiB |
 | HTTP | `--bind 127.0.0.1:4318` | No listener |
 
+In a Multi-Raft cluster at apply level 3, SQL statements inside a replicated log entry may use at least 1 GiB (or the configured setting if higher; `0` stays unlimited).
+
 ### Embedded fields
 
 The following [constructor expressions](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) apply before caller overrides.
