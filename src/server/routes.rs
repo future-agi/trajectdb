@@ -26096,6 +26096,9 @@ fn handle_edge_sync_push_with_compat(
 
             // Identify earlier equal-version empty-payload spans in this batch that can be
             // repaired in place WITHOUT synthesizing a higher `_version`.
+            let mark_edge_push_texts = crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_EDGE_PUSH_TEXT_MARKS,
+            );
             let mut repair_keys: std::collections::HashSet<crate::model::span::SpanLwwKey> =
                 std::collections::HashSet::new();
             if resolve_blobs {
@@ -26134,15 +26137,28 @@ fn handle_edge_sync_push_with_compat(
                     if let Some(ex) = existing_by_key.get(&key)
                         && existing_span_is_empty_payload_repair_target(ex, sp)
                     {
+                        let push_present = mark_edge_push_texts.then(|| {
+                            sp.partial_mask()
+                                .map_or(crate::model::span::PartialSpanMask::ALL_FIELD_BITS, |m| {
+                                    m.present
+                                })
+                        });
                         merge_empty_payload_repair_fields(ex, sp);
+                        if let Some(push_present) = push_present
+                            && let Some(mut mask) = sp.partial_mask()
+                        {
+                            let merged = mask.present | push_present;
+                            if merged != mask.present {
+                                mask.present = merged;
+                                sp.set_partial_mask(Some(&mask));
+                            }
+                        }
                         repair_keys.insert(key);
                     }
                 }
             }
 
-            if crate::cluster::apply_level::apply_semantics_at_least(
-                crate::cluster::apply_level::LEVEL_EDGE_PUSH_TEXT_MARKS,
-            ) {
+            if mark_edge_push_texts {
                 for (local_idx, sp) in batch_spans.iter_mut().enumerate() {
                     if repair_candidate_flags
                         .get(cursor + local_idx)

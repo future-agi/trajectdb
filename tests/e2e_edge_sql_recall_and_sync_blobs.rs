@@ -5060,31 +5060,149 @@ fn edge_push_repair_after_textless_rest_span_keeps_texts_on_later_cost() {
     let db = reopen_local_db(&dir);
     let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
 
+    let text_bytes = b"abc";
+    let text_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(text_bytes)).to_hex();
+    let text_b64 = trajectdb::codec::base64::base64_encode(text_bytes);
+    let attrs_bytes = br#"{"env":"prod","region":"us"}"#;
+    let attrs_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(attrs_bytes)).to_hex();
+    let attrs_b64 = trajectdb::codec::base64::base64_encode(attrs_bytes);
+
     let rest_body = format!(
         r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","model":"gpt-4o","start_ns":1760000000000000000}}"#
     );
     let (st1, b1) = http_post_json(&srv.addr, "/api/v1/spans", &rest_body);
     assert_eq!(st1, 201, "textless REST span failed: {b1}");
 
-    let push_body = build_all_five_texts_edge_push(trace_id, span_id);
+    let push_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{text_hex}","data_b64":"{text_b64}"}},{{"hash":"{attrs_hex}","data_b64":"{attrs_b64}"}}],"spans":[{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"cost_usd":0.5,"input_tokens":120,"output_tokens":45,"cache_read_tokens":10,"cache_write_tokens":5,"reasoning_tokens":7,"tool_name":"search_docs","kind":"TOOL","finish_reason":"stop","prompt_head_hash":"{text_hex}","output_blob":"{text_hex}","tool_args_blob":"{text_hex}","tool_result_blob":"{text_hex}","error_blob":"{text_hex}","attrs_blob":"{attrs_hex}"}}]}}"#
+    );
     let (st2, b2) = http_post_json(&srv.addr, "/api/v1/edge/sync", &push_body);
     assert_eq!(st2, 200, "repair edge push failed: {b2}");
 
-    let cost_body = format!(
-        r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","cost_usd":0.1}}"#
-    );
-    let (st3, b3) = http_post_json(&srv.addr, "/api/v1/spans?dedup_span_id=1", &cost_body);
-    assert_eq!(st3, 201, "cost part failed: {b3}");
+    let status_part = format!(r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","status":"OK"}}"#);
+    let (st3, b3) = http_post_json(&srv.addr, "/api/v1/spans?dedup_span_id=1", &status_part);
+    assert_eq!(st3, 201, "status part failed: {b3}");
 
-    assert_edge_span_texts_and_attrs(&db, trace_id, span_id, "abc", 0.1, "repair + cost live");
-    let model_qr = db
-        .query(&format!(
-            "SELECT model FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
-        ))
-        .expect("query model");
-    assert_eq!(model_qr.rows[0][0].as_str(), Some("gpt-4o"));
+    let assert_repaired_fields = |db: &TrajectDb, stage: &str| {
+        assert_edge_span_texts_and_attrs(db, trace_id, span_id, "abc", 0.5, stage);
+        let qr = db
+            .query(&format!(
+                "SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,                  reasoning_tokens, tool_name, kind, status, finish_reason                  FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+            ))
+            .expect("query repaired span fields");
+        assert_eq!(qr.rows.len(), 1, "{stage}: row count");
+        let r = &qr.rows[0];
+        assert_eq!(r[0].as_str(), Some("gpt-4o"), "{stage}: model");
+        assert_eq!(r[1].as_i64(), Some(120), "{stage}: input_tokens");
+        assert_eq!(r[2].as_i64(), Some(45), "{stage}: output_tokens");
+        assert_eq!(r[3].as_i64(), Some(10), "{stage}: cache_read_tokens");
+        assert_eq!(r[4].as_i64(), Some(5), "{stage}: cache_write_tokens");
+        assert_eq!(r[5].as_i64(), Some(7), "{stage}: reasoning_tokens");
+        assert_eq!(r[6].as_str(), Some("search_docs"), "{stage}: tool_name");
+        assert_eq!(r[7].as_str(), Some("TOOL"), "{stage}: kind");
+        assert_eq!(r[8].as_str(), Some("OK"), "{stage}: status");
+        assert_eq!(r[9].as_str(), Some("stop"), "{stage}: finish_reason");
+    };
 
+    assert_repaired_fields(&db, "repair + status part live");
     srv.stop();
-    flush_compact_reopen_and_assert(&dir, db, trace_id, span_id, "abc", 0.1, "repair + cost");
+    db.flush().expect("flush");
+    assert_repaired_fields(&db, "repair + status part after flush");
+    let filler = Span::from_json(
+        &json::parse(
+            r#"{"trace_id":"ffffffffffffffffffffffffffffffff","span_id":"ffffffffffffff03","name":"filler","start_ns":1760000009000000000}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    db.ingest_spans(vec![filler]).expect("ingest filler");
+    db.flush().expect("flush filler");
+    db.compact().expect("compact");
+    assert_repaired_fields(&db, "repair + status part after compact");
+    drop(db);
+    let reopened = reopen_local_db(&dir);
+    assert_repaired_fields(&reopened, "repair + status part after reopen");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_push_attrs_blob_text_attributes_survive_later_partial_write() {
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4739";
+    let span_id = "00f067aa0ba902bb";
+    let dir = make_temp_dir("edge_push_attrs_blob_texts");
+    let db = reopen_local_db(&dir);
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn server");
+
+    let attrs_bytes = br#"{"input":"prompt from attrs","output_text":"out from attrs","tool_args":"{\"q\":1}","tool_result":"res from attrs","env":"prod"}"#;
+    let attrs_hex =
+        trajectdb::model::ids::Hash256(trajectdb::crypto::blake3::hash(attrs_bytes)).to_hex();
+    let attrs_b64 = trajectdb::codec::base64::base64_encode(attrs_bytes);
+
+    let push_body = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{attrs_hex}","data_b64":"{attrs_b64}"}}],"spans":[{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"chat","start_ns":1760000000000000000,"attrs_blob":"{attrs_hex}"}}]}}"#
+    );
+    let (st1, b1) = http_post_json(&srv.addr, "/api/v1/edge/sync", &push_body);
+    assert_eq!(st1, 200, "attrs_blob edge push failed: {b1}");
+
+    let cost_body = format!(r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","cost_usd":0.1}}"#);
+    let (st2, b2) = http_post_json(&srv.addr, "/api/v1/spans?dedup_span_id=1", &cost_body);
+    assert_eq!(st2, 201, "later cost part failed: {b2}");
+
+    let check = |db: &TrajectDb, stage: &str| {
+        let qr = db
+            .query(&format!(
+                "SELECT input, attributes->'input', attributes->'output_text',                  attributes->'tool_args', attributes->'tool_result', attributes->'env', cost_usd                  FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{span_id}'"
+            ))
+            .expect("query attrs_blob texts");
+        assert_eq!(qr.rows.len(), 1, "{stage}: row count");
+        let r = &qr.rows[0];
+        assert_eq!(r[0].as_str(), Some("prompt from attrs"), "{stage}: input");
+        assert_eq!(
+            r[1].as_str(),
+            Some("prompt from attrs"),
+            "{stage}: attributes->'input'"
+        );
+        assert_eq!(
+            r[2].as_str(),
+            Some("out from attrs"),
+            "{stage}: attributes->'output_text'"
+        );
+        assert_eq!(
+            r[3].as_str(),
+            Some(r#"{"q":1}"#),
+            "{stage}: attributes->'tool_args'"
+        );
+        assert_eq!(
+            r[4].as_str(),
+            Some("res from attrs"),
+            "{stage}: attributes->'tool_result'"
+        );
+        assert_eq!(r[5].as_str(), Some("prod"), "{stage}: attributes->'env'");
+        let cost = r[6].as_f64().unwrap_or(f64::NAN);
+        assert!((cost - 0.1).abs() < 1e-9, "{stage}: cost_usd got {cost:?}");
+    };
+
+    check(&db, "live");
+    srv.stop();
+    db.flush().expect("flush");
+    check(&db, "after flush");
+    let filler = Span::from_json(
+        &json::parse(
+            r#"{"trace_id":"ffffffffffffffffffffffffffffffff","span_id":"ffffffffffffff04","name":"filler","start_ns":1760000009000000000}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    db.ingest_spans(vec![filler]).expect("ingest filler");
+    db.flush().expect("flush filler");
+    db.compact().expect("compact");
+    check(&db, "after compact");
+    drop(db);
+    let reopened = reopen_local_db(&dir);
+    check(&reopened, "after reopen");
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }

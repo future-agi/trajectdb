@@ -46256,6 +46256,179 @@ mod tests {
             let _ = fs::remove_dir_all(dir);
         }
 
+        // 3. Repair after a textless REST part: pushed cost_usd, tokens, tool_name, kind, and
+        //    texts survive a later status-only part (live, after flush, and after reopen) at
+        //    level 3, while level 2 preserves prior rolling-upgrade apply behavior.
+        let repair_span_id = "00f067aa0ba902c0";
+        let rest_name_body = format!(
+            r#"{{"trace_id":"{trace_id}","span_id":"{repair_span_id}","name":"chat","model":"gpt-4o","start_ns":1760000000000000000}}"#
+        );
+        let repair_push_body = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{text_hex}","data_b64":"{text_b64}"}},{{"hash":"{attrs_hex}","data_b64":"{attrs_b64}"}}],"spans":[{{"trace_id":"{trace_id}","span_id":"{repair_span_id}","name":"chat","start_ns":1760000000000000000,"cost_usd":0.5,"input_tokens":120,"output_tokens":45,"tool_name":"search_docs","kind":"TOOL","prompt_head_hash":"{text_hex}","output_blob":"{text_hex}","tool_args_blob":"{text_hex}","tool_result_blob":"{text_hex}","error_blob":"{text_hex}","attrs_blob":"{attrs_hex}"}}]}}"#
+        );
+        let status_ok_body =
+            format!(r#"{{"trace_id":"{trace_id}","span_id":"{repair_span_id}","status":"OK"}}"#);
+        let repair_query_sql = format!(
+            "SELECT input, output, tool_args, tool_result, status_message, cost_usd,              input_tokens, output_tokens, tool_name, kind, status, model, attributes->'env'              FROM spans WHERE trace_id = '{trace_id}' AND span_id = '{repair_span_id}'"
+        );
+
+        for (level, shard_id, tag) in [
+            (LEVEL_EDGE_PUSH_TEXT_MARKS, 13u32, "repair_l3"),
+            (LEVEL_EDGE_SYNC_BLOB_RESOLUTION, 14u32, "repair_l2"),
+        ] {
+            let dir = temp_dir(&format!("edge_push_text_marks_{tag}"));
+            let db_dir = dir.join("db");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            let mut cfg =
+                ShardRaftConfig::new(shard_id, 1, "127.0.0.1:0", HashMap::new(), &dir, db);
+            cfg.apply_level_max_override = Some(level);
+            let group = ShardRaftGroup::open(cfg)?;
+
+            let e1 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: make_http_cmd("/api/v1/spans", "", &rest_name_body).to_log_bytes(level),
+            };
+            let e2 = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: make_http_cmd("/api/v1/edge/sync", "", &repair_push_body)
+                    .to_log_bytes(level),
+            };
+            let e3 = RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: make_http_cmd("/api/v1/spans", "dedup_span_id=1", &status_ok_body)
+                    .to_log_bytes(level),
+            };
+
+            assert_eq!(
+                group
+                    .apply_single_entry(&e1, false)?
+                    .http_response
+                    .as_ref()
+                    .map(|(s, _)| *s),
+                Some(201),
+                "{tag}: textless REST part"
+            );
+            assert_eq!(
+                group
+                    .apply_single_entry(&e2, false)?
+                    .http_response
+                    .as_ref()
+                    .map(|(s, _)| *s),
+                Some(200),
+                "{tag}: repair edge push"
+            );
+            assert_eq!(
+                group
+                    .apply_single_entry(&e3, false)?
+                    .http_response
+                    .as_ref()
+                    .map(|(s, _)| *s),
+                Some(201),
+                "{tag}: status OK part"
+            );
+
+            let check_rows = |db: &TrajectDb, stage: &str| -> Result<()> {
+                let rows = db.query(&repair_query_sql)?.rows;
+                assert_eq!(rows.len(), 1, "{tag} {stage}: row count");
+                let r = &rows[0];
+                if level >= LEVEL_EDGE_PUSH_TEXT_MARKS {
+                    assert!(
+                        r[0].as_str().is_some_and(|s| s.contains("abc")),
+                        "{tag} {stage}: input got {:?}",
+                        r[0]
+                    );
+                    assert_eq!(r[1].as_str(), Some("abc"), "{tag} {stage}: output");
+                    assert_eq!(r[2].as_str(), Some("abc"), "{tag} {stage}: tool_args");
+                    assert_eq!(r[3].as_str(), Some("abc"), "{tag} {stage}: tool_result");
+                    assert_eq!(r[4].as_str(), Some("abc"), "{tag} {stage}: status_message");
+                    let cost = r[5].as_f64().unwrap_or(f64::NAN);
+                    assert!(
+                        (cost - 0.5).abs() < 1e-9,
+                        "{tag} {stage}: cost got {cost:?}"
+                    );
+                    assert_eq!(r[6].as_i64(), Some(120), "{tag} {stage}: input_tokens");
+                    assert_eq!(r[7].as_i64(), Some(45), "{tag} {stage}: output_tokens");
+                    assert_eq!(
+                        r[8].as_str(),
+                        Some("search_docs"),
+                        "{tag} {stage}: tool_name"
+                    );
+                    assert_eq!(r[9].as_str(), Some("TOOL"), "{tag} {stage}: kind");
+                } else {
+                    assert_eq!(
+                        r[0].as_str(),
+                        Some(""),
+                        "{tag} {stage}: input emptied at L2"
+                    );
+                    assert_eq!(
+                        r[1].as_str(),
+                        Some(""),
+                        "{tag} {stage}: output emptied at L2"
+                    );
+                    assert_eq!(
+                        r[2].as_str(),
+                        Some(""),
+                        "{tag} {stage}: tool_args emptied at L2"
+                    );
+                    assert_eq!(
+                        r[3].as_str(),
+                        Some(""),
+                        "{tag} {stage}: tool_result emptied at L2"
+                    );
+                    assert_eq!(
+                        r[4].as_str(),
+                        Some(""),
+                        "{tag} {stage}: status_message emptied at L2"
+                    );
+                    let cost = r[5].as_f64().unwrap_or(f64::NAN);
+                    assert!(
+                        cost.abs() < 1e-9,
+                        "{tag} {stage}: cost dropped at L2, got {cost:?}"
+                    );
+                    assert_eq!(
+                        r[6].as_i64(),
+                        Some(0),
+                        "{tag} {stage}: input_tokens dropped at L2"
+                    );
+                    assert_eq!(
+                        r[7].as_i64(),
+                        Some(0),
+                        "{tag} {stage}: output_tokens dropped at L2"
+                    );
+                    assert_eq!(
+                        r[8].as_str(),
+                        Some(""),
+                        "{tag} {stage}: tool_name dropped at L2"
+                    );
+                    assert_eq!(
+                        r[9].as_str(),
+                        Some("CUSTOM"),
+                        "{tag} {stage}: kind dropped at L2"
+                    );
+                }
+                assert_eq!(r[10].as_str(), Some("OK"), "{tag} {stage}: status");
+                assert_eq!(r[11].as_str(), Some("gpt-4o"), "{tag} {stage}: model");
+                assert_eq!(
+                    r[12].as_str(),
+                    Some("prod"),
+                    "{tag} {stage}: attrs_blob env"
+                );
+                Ok(())
+            };
+
+            check_rows(&group.db, "live")?;
+            group.db.flush()?;
+            check_rows(&group.db, "after flush")?;
+            drop(group);
+            let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+            check_rows(&reopened, "after reopen")?;
+            drop(reopened);
+            let _ = fs::remove_dir_all(dir);
+        }
+
         Ok(())
     }
 
