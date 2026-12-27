@@ -2059,3 +2059,202 @@ SQL: {stmt}"));
         }
     }
 }
+
+#[test]
+fn test_delete_metadata_resource_attrs_attributes_extra_matrix() {
+    let make_json_span = |tid: TraceId, name: &str, start_ns: u64, extra: &str| -> Span {
+        let sid = SpanId::new_random();
+        let body = if extra.is_empty() {
+            format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"{name}","kind":"LLM","status":"OK","start_ns":{start_ns},"end_ns":{}}}"#,
+                tid.to_hex(),
+                sid.to_hex(),
+                start_ns + 1_000,
+            )
+        } else {
+            format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"{name}","kind":"LLM","status":"OK","start_ns":{start_ns},"end_ns":{},{extra}}}"#,
+                tid.to_hex(),
+                sid.to_hex(),
+                start_ns + 1_000,
+            )
+        };
+        Span::from_json(&trajectdb::codec::json::parse(&body).unwrap()).unwrap()
+    };
+
+    let make_three_for_map = |extra_on_first: &str, first_last: bool| -> Vec<Span> {
+        let tid = TraceId::new_random();
+        let s1 = make_json_span(tid, "s1", 1_791_000_001_000_000_000, extra_on_first);
+        let s2 = make_json_span(tid, "s2", 1_791_000_002_000_000_000, "");
+        let s3 = make_json_span(tid, "s3", 1_791_000_003_000_000_000, "");
+        if first_last {
+            vec![s2, s3, s1]
+        } else {
+            vec![s1, s2, s3]
+        }
+    };
+
+    let run_delete_case = |label: &str,
+                           setup: &dyn Fn(&TrajectDb),
+                           spans: Vec<Span>,
+                           where_sql: &str,
+                           flushed: bool,
+                           is_alter: bool,
+                           expected_removed: i64| {
+        with_uncached_db(|db| {
+            setup(db);
+            let total = spans.len() as i64;
+            db.ingest_spans(spans).unwrap();
+            if flushed {
+                db.flush().unwrap();
+            }
+            let sql = if is_alter {
+                format!("ALTER TABLE spans DELETE WHERE {where_sql}")
+            } else {
+                format!("DELETE FROM spans WHERE {where_sql}")
+            };
+            let res = db
+                .query(&sql)
+                .unwrap_or_else(|e| panic!("{label} (flushed={flushed}, sql={sql}): {e:?}"));
+            let deleted = res.rows[0][1].as_i64().unwrap();
+            assert_eq!(
+                deleted, expected_removed,
+                "{label} (flushed={flushed}, sql={sql}): deleted count mismatch"
+            );
+            assert_eq!(
+                rows(db, "SELECT count() FROM spans"),
+                vec![vec![Int(total - expected_removed)]],
+                "{label} (flushed={flushed}, sql={sql}): remaining count mismatch"
+            );
+        });
+    };
+
+    let noop = |_: &TrajectDb| {};
+
+    for flushed in [false, true] {
+        for is_alter in [false, true] {
+            // 1. metadata map: dotted, arrow, subscript, mapContains, uppercase, qualified,
+            //    plus JSONHas / JSONExtractString / mapKeys / mapValues.
+            let meta_extra = r#""metadata":{"environment":"prod","region":"eu"}"#;
+            for where_sql in [
+                "metadata.region IS NULL",
+                "metadata.environment IS NULL",
+                "metadata->'region' IS NULL",
+                "metadata['region'] IS NULL",
+                "NOT mapContains(metadata, 'region')",
+                "METADATA.region IS NULL",
+                "spans.metadata.region IS NULL",
+                "NOT JSONHas(metadata, 'region')",
+                "JSONExtractString(metadata, 'region') IS NULL",
+                "empty(mapKeys(metadata))",
+                "empty(mapValues(metadata))",
+            ] {
+                run_delete_case(
+                    "metadata_map",
+                    &noop,
+                    make_three_for_map(meta_extra, false),
+                    where_sql,
+                    flushed,
+                    is_alter,
+                    2,
+                );
+            }
+
+            // 2. resource_attrs map: region in all forms -> 2.
+            let res_extra = r#""resource_attrs":{"region":"eu"}"#;
+            for where_sql in [
+                "resource_attrs.region IS NULL",
+                "resource_attrs->'region' IS NULL",
+                "resource_attrs['region'] IS NULL",
+                "NOT mapContains(resource_attrs, 'region')",
+                "RESOURCE_ATTRS.region IS NULL",
+                "spans.resource_attrs.region IS NULL",
+            ] {
+                run_delete_case(
+                    "resource_attrs_map",
+                    &noop,
+                    make_three_for_map(res_extra, false),
+                    where_sql,
+                    flushed,
+                    is_alter,
+                    2,
+                );
+            }
+
+            // 3. attributes_extra map: region in all forms -> 2.
+            let ae_extra = r#""attributes_extra":{"region":"eu"}"#;
+            for where_sql in [
+                "attributes_extra.region IS NULL",
+                "attributes_extra->'region' IS NULL",
+                "attributes_extra['region'] IS NULL",
+                "NOT mapContains(attributes_extra, 'region')",
+                "ATTRIBUTES_EXTRA.region IS NULL",
+                "spans.attributes_extra.region IS NULL",
+            ] {
+                run_delete_case(
+                    "attributes_extra_map",
+                    &noop,
+                    make_three_for_map(ae_extra, false),
+                    where_sql,
+                    flushed,
+                    is_alter,
+                    2,
+                );
+            }
+
+            // 4. Scalar subquery with 2 rows in `t`: span with region sent first AND sent last -> 2.
+            let setup_two_row_t = |db: &TrajectDb| {
+                db.query("CREATE TABLE t (v String) ENGINE = MergeTree ORDER BY v")
+                    .unwrap();
+                db.query("INSERT INTO t (v) VALUES ('a'), ('b')").unwrap();
+            };
+            for region_last in [false, true] {
+                run_delete_case(
+                    if region_last {
+                        "scalar_subq_region_last"
+                    } else {
+                        "scalar_subq_region_first"
+                    },
+                    &setup_two_row_t,
+                    make_three_for_map(meta_extra, region_last),
+                    "metadata.region IS NULL OR name = (SELECT v FROM t)",
+                    flushed,
+                    is_alter,
+                    2,
+                );
+            }
+
+            // 5. `name = 's1' OR metadata.region = 'us'` -> 1; `metadata.region = 'eu'` -> 0.
+            run_delete_case(
+                "or_name_eq_s1",
+                &noop,
+                make_three_for_map(meta_extra, false),
+                "name = 's1' OR metadata.region = 'us'",
+                flushed,
+                is_alter,
+                1,
+            );
+            run_delete_case(
+                "metadata_eq_eu_keeps_all",
+                &noop,
+                make_three_for_map(meta_extra, false),
+                "metadata.region = 'eu'",
+                flushed,
+                is_alter,
+                0,
+            );
+
+            // 6. Nested path `tool_args.metadata.region = 'eu'` must NOT be rewritten -> 1.
+            let tool_args_extra = r#""tool_args":{"metadata":{"region":"eu"}}"#;
+            run_delete_case(
+                "tool_args_nested_metadata",
+                &noop,
+                make_three_for_map(tool_args_extra, false),
+                "tool_args.metadata.region = 'eu'",
+                flushed,
+                is_alter,
+                1,
+            );
+        }
+    }
+}
