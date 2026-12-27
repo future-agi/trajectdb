@@ -13699,7 +13699,14 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.indexer.sync_barrier();
-        rebuild_secondary_indexes_inner(&mut db)?;
+        let preserve_bucket = self.should_preserve_bucket_vectors_on_rebuild(&db, false);
+        rebuild_secondary_indexes_inner_with_options(
+            &mut db,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+            preserve_bucket,
+        )?;
         let docs = db
             .indexes
             .read()
@@ -15040,6 +15047,23 @@ impl TrajectDb {
         crate::cluster::apply_level::apply_semantics_at_least(L)
             && (crate::cluster::apply_level::in_scoped_apply_level()
                 || !self.shard_apply_level_below(L))
+    }
+
+    #[inline]
+    pub(super) fn should_preserve_bucket_vectors_on_rebuild(
+        &self,
+        db: &DbInner,
+        strict_legacy_crc: bool,
+    ) -> bool {
+        self.index_cleanup_by_id_active()
+            && has_bucket_or_pending_cold(db)
+            && !db.columnar.has_deferred_gdpr_purges()
+            && (!strict_legacy_crc
+                || !db
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.is_cold_remote() && s.legacy_crc_pending()))
     }
 
     /// Active apply level advertised on HTTP `/health` (`APPLY_LEVEL_MAX` on standalone nodes, or
@@ -26592,10 +26616,13 @@ impl TrajectDb {
             // stamp may contain pre-existing random-SpanId multimodal documents that targeted
             // pruning cannot match. Rebuild once from surviving data and persist the stamp so
             // subsequent erasures use the fast O(k) targeted prune path.
-            let res = rebuild_secondary_indexes_inner_with_ivf_exclusions(
+            let preserve_bucket = self.should_preserve_bucket_vectors_on_rebuild(&db, true);
+            let res = rebuild_secondary_indexes_inner_with_options(
                 &mut db,
                 &ivf_excluded_ids,
                 &HashSet::new(),
+                &extra_lsm_ids,
+                preserve_bucket,
             );
             if res.is_ok()
                 && let Ok(mut idx) = db.indexes.write()
@@ -26624,12 +26651,13 @@ impl TrajectDb {
                                 &idx_dir.join(SKETCH_INPUT_STAMP_FILE),
                             );
                         }
-                        let stamped = write_multimodal_synth_id_stamp(
-                            &tidx_path,
-                            &thnsw_path,
-                            &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
-                        )
-                        .is_ok();
+                        let stamped = idx.multimodal_synth_ids_current
+                            && write_multimodal_synth_id_stamp(
+                                &tidx_path,
+                                &thnsw_path,
+                                &idx_dir.join(MULTIMODAL_SYNTH_ID_STAMP_FILE),
+                            )
+                            .is_ok();
                         let wm_to_write =
                             db.columnar.flushed_lsn.max(idx.persisted_watermark_lsn);
                         let wm_ok = write_watermark_atomic(
@@ -34378,10 +34406,13 @@ impl TrajectDb {
             || !replicated_ivf_excluded_traces.is_empty()
         {
             db.indexer.sync_barrier();
-            rebuild_secondary_indexes_inner_with_ivf_exclusions(
+            let preserve_bucket = self.should_preserve_bucket_vectors_on_rebuild(&db, true);
+            rebuild_secondary_indexes_inner_with_options(
                 &mut db,
                 &replicated_ivf_excluded_ids,
                 &replicated_ivf_excluded_traces,
+                &[],
+                preserve_bucket,
             )?;
         }
         if auth_dirty {
@@ -53982,17 +54013,33 @@ fn index_multimodal_docs_into_secondary(
     Ok(())
 }
 
-fn rebuild_secondary_indexes_inner(db: &mut DbInner) -> Result<()> {
-    rebuild_secondary_indexes_inner_with_ivf_exclusions(db, &HashSet::new(), &HashSet::new())
-}
-
 fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
     db: &mut DbInner,
     explicit_excluded_ids: &HashSet<[u8; 24]>,
     excluded_traces: &HashSet<TraceId>,
 ) -> Result<()> {
+    rebuild_secondary_indexes_inner_with_options(
+        db,
+        explicit_excluded_ids,
+        excluded_traces,
+        &[],
+        false,
+    )
+}
+
+fn rebuild_secondary_indexes_inner_with_options(
+    db: &mut DbInner,
+    explicit_excluded_ids: &HashSet<[u8; 24]>,
+    excluded_traces: &HashSet<TraceId>,
+    extra_removed_ids: &[(TraceId, SpanId)],
+    preserve_bucket_vectors: bool,
+) -> Result<()> {
     let dim = db.config.vector_dim;
     let auto_sketch = db.config.auto_sketch_embeddings;
+    let mut sources = secondary_rebuild::Sources::capture(db);
+    if preserve_bucket_vectors {
+        sources.collect_exclusions = true;
+    }
     let secondary_rebuild::Built {
         fulltext: mut new_ft,
         complete: new_ft_complete,
@@ -54001,7 +54048,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         vector_partition_dims: mut new_part_dims,
         skipped_explicit_dims: new_skipped_dims,
         excluded: mut ivf_excluded_ids,
-    } = secondary_rebuild::Sources::capture(db).build()?;
+    } = sources.build()?;
     let existing_ivf = db
         .indexes
         .read()
@@ -54015,6 +54062,15 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         ivf_excluded_ids.insert(packed);
         marked_lww_ids.insert(packed);
     })?;
+    let repair_removed_ids: HashSet<(TraceId, SpanId)> = if preserve_bucket_vectors {
+        let mut ids: HashSet<(TraceId, SpanId)> =
+            HashSet::with_capacity(ivf_excluded_ids.len() + extra_removed_ids.len());
+        ids.extend(ivf_excluded_ids.iter().map(ivf_delta::unpack));
+        ids.extend(extra_removed_ids.iter().copied());
+        ids
+    } else {
+        HashSet::new()
+    };
     index_multimodal_docs_into_secondary(
         &db.eval_lsm,
         &mut new_ft,
@@ -54063,19 +54119,59 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
             new_ft.is_at_capacity(MAX_INMEM_FULLTEXT_DOCS),
             Ordering::Relaxed,
         );
-        db.indexer.vector_full.store(
-            new_vec.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
-            Ordering::Relaxed,
-        );
         idx.fulltext = new_ft;
         idx.fulltext_complete = new_ft_complete;
-        idx.vector = new_vec;
-        idx.vector_partitions = new_parts;
-        idx.vector_partition_dims = new_part_dims;
+        if preserve_bucket_vectors {
+            let bucket_segments: Vec<Arc<ColumnarSegment>> = db
+                .columnar
+                .segments
+                .iter()
+                .filter(|s| s.is_cold_remote())
+                .cloned()
+                .collect();
+            let has_detached = db.columnar.has_pending_cold();
+            let has_bucket_legacy_crc = bucket_segments.iter().any(|s| s.legacy_crc_pending());
+            let compression_profile = db.config.compression_profile;
+            let SecondaryIndexes {
+                ref mut vector,
+                ref mut vector_partitions,
+                ref mut vector_partition_dims,
+                ref mut skipped_explicit_dims,
+                ..
+            } = *idx;
+            let outcome = secondary_rebuild::repair_loaded_vectors(
+                vector,
+                vector_partitions,
+                vector_partition_dims,
+                skipped_explicit_dims,
+                &new_vec,
+                &new_parts,
+                new_skipped_dims,
+                &repair_removed_ids,
+                excluded_traces,
+                &bucket_segments,
+                has_detached,
+                compression_profile,
+            );
+            if !outcome.kept_by_bucket_or_detached {
+                idx.sketches_current = true;
+            }
+            if !has_detached && !has_bucket_legacy_crc {
+                idx.multimodal_synth_ids_current = true;
+            }
+        } else {
+            idx.vector = new_vec;
+            idx.vector_partitions = new_parts;
+            idx.vector_partition_dims = new_part_dims;
+            idx.skipped_explicit_dims = new_skipped_dims;
+            idx.sketches_current = true;
+            idx.multimodal_synth_ids_current = true;
+        }
+        db.indexer.vector_full.store(
+            idx.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
+            Ordering::Relaxed,
+        );
         idx.multimodal_vector_tenants = new_mm_tenants;
-        idx.skipped_explicit_dims = new_skipped_dims;
-        idx.sketches_current = true;
-        idx.multimodal_synth_ids_current = true;
         idx.ivf_vector = match &ivf_res {
             Ok(v) => v.clone(),
             Err(DbError::Corruption(_)) => {

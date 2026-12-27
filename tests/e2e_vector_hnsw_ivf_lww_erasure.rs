@@ -7595,3 +7595,491 @@ fn partial_span_above_delete_mark_preserved_in_ivf_after_vacuum_with_bucket_file
     }
 }
 
+
+
+#[test]
+fn bucket_index_delete_user_missing_synth_stamp_keeps_bucket_dims_and_removes_erased() {
+    use trajectdb::storage::object_store::LocalFsObjectStore;
+
+    let tmp = TempDirGuard::new("bucket_idx_del_user_t1");
+    let data_dir = tmp.path().join("data");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+
+    let open_osp = |d: &Path, s: &Path| {
+        let mut cfg = DbConfig::new(d);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.manifest_poll_interval_ms = 60_000;
+        cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(s).unwrap()));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = "bucket-idx-t1".into();
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let now = trajectdb::model::ids::now_unix_nanos();
+    let k_tid = TraceId::new_random();
+    let k_sid = SpanId::new_random();
+    let l_tid = TraceId::new_random();
+    let l_sid = SpanId::new_random();
+    let x_tid = TraceId::new_random();
+    let x_sid = SpanId::new_random();
+
+    {
+        let db = open_osp(&data_dir, &store_dir);
+        db.ingest_spans(vec![
+            mk_span(
+                k_tid,
+                k_sid,
+                "bob",
+                "k_4d",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                now,
+                None,
+                None,
+            ),
+            mk_span(
+                l_tid,
+                l_sid,
+                "bob",
+                "l_2d",
+                Some(vec![0.0, 1.0]),
+                now + 100,
+                None,
+                None,
+            ),
+            mk_span(
+                x_tid,
+                x_sid,
+                "alice",
+                "x_4d",
+                Some(vec![1.0, 0.0, 0.0, 0.0]),
+                now + 200,
+                None,
+                None,
+            ),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    let synth_stamp = data_dir.join("indexes").join("multimodal_synth_ids.version");
+    assert!(synth_stamp.exists(), "flush must write multimodal_synth_ids.version");
+    fs::remove_file(&synth_stamp).unwrap();
+
+    let assert_vectors = |db: &TrajectDb, stage: &str| {
+        let (st_k, txt_k, j_k) = post_json(
+            db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[0.0,1.0,0.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st_k, 200, "{stage}/k: {txt_k}");
+        let k_hits = hit_span_ids(&j_k);
+        assert!(
+            k_hits.contains(&k_sid.to_hex()),
+            "{stage}: K must be found by POST /api/v1/vectors/search: {txt_k}"
+        );
+        assert!(
+            !k_hits.contains(&x_sid.to_hex()),
+            "{stage}: erased X must never appear in K search: {txt_k}"
+        );
+
+        let (st_l, txt_l, j_l) =
+            post_json(db, "/api/v1/vectors/search", r#"{"vector":[0.0,1.0],"k":5}"#);
+        assert_eq!(st_l, 200, "{stage}/l: {txt_l}");
+        let l_hits = hit_span_ids(&j_l);
+        assert!(
+            l_hits.contains(&l_sid.to_hex()),
+            "{stage}: L (dim 2) must be found by POST /api/v1/vectors/search: {txt_l}"
+        );
+        assert!(
+            !l_hits.contains(&x_sid.to_hex()),
+            "{stage}: erased X must never appear in L search: {txt_l}"
+        );
+
+        let (st_x, txt_x, j_x) = post_json(
+            db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[1.0,0.0,0.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st_x, 200, "{stage}/x: {txt_x}");
+        let x_hits = hit_span_ids(&j_x);
+        assert!(
+            !x_hits.contains(&x_sid.to_hex()),
+            "{stage}: erased X must never be returned: {txt_x}"
+        );
+
+        let raw_x = db.search_vector_raw(&[1.0, 0.0, 0.0, 0.0], 5).unwrap();
+        assert!(
+            raw_x.iter().all(|h| h.span_id != x_sid),
+            "{stage}: erased X must be absent from raw HNSW: {raw_x:?}"
+        );
+    };
+
+    {
+        let db = open_osp(&data_dir, &store_dir);
+        db.delete_user_data("alice").unwrap();
+        assert_vectors(&db, "after_delete_user");
+        db.flush().unwrap();
+        assert_vectors(&db, "after_flush");
+    }
+
+    {
+        let reopened = open_osp(&data_dir, &store_dir);
+        assert_vectors(&reopened, "after_reopen");
+    }
+}
+
+#[test]
+fn bucket_index_missing_open_stamps_keep_cold_vector_and_sketch_stamp_stays_absent() {
+    use trajectdb::storage::object_store::LocalFsObjectStore;
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let now = trajectdb::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+
+    for stamp_file in ["sketch_input.version", "vector_partitions.v1"] {
+        let tmp = TempDirGuard::new(&format!("bucket_idx_stamp_{stamp_file}"));
+        let data_dir = tmp.path().join("data");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let open_cold = |d: &Path, s: &Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.vector_dim = 4;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(s).unwrap()));
+            cfg.object_store_primary = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+
+        {
+            let db = open_cold(&data_dir, &store_dir);
+            db.ingest_spans(vec![mk_span(
+                k_tid,
+                k_sid,
+                "bob",
+                "k_cold",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                cold_ns,
+                None,
+                None,
+            )])
+            .unwrap();
+            db.flush().unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "move_cold".into(),
+                warm_after_secs: None,
+                cold_after_secs: Some(3_600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: vec![],
+                created_ns: now,
+            })
+            .unwrap();
+            db.apply_retention(None, None, Some(now)).unwrap();
+        }
+
+        let stamp_path = data_dir.join("indexes").join(stamp_file);
+        assert!(
+            stamp_path.exists(),
+            "{stamp_file}: stamp must exist before removal"
+        );
+        fs::remove_file(&stamp_path).unwrap();
+
+        {
+            let db = open_cold(&data_dir, &store_dir);
+            let (st, txt, j) = post_json(
+                &db,
+                "/api/v1/vectors/search",
+                r#"{"vector":[0.0,1.0,0.0,0.0],"k":5}"#,
+            );
+            assert_eq!(st, 200, "{stamp_file}/open: {txt}");
+            assert!(
+                hit_span_ids(&j).contains(&k_sid.to_hex()),
+                "{stamp_file}: K in bucket must stay searchable after open: {txt}"
+            );
+            if stamp_file == "sketch_input.version" {
+                assert!(
+                    !stamp_path.exists(),
+                    "deleted sketch_input.version must not be rewritten on open"
+                );
+                db.flush().unwrap();
+                assert!(
+                    !stamp_path.exists(),
+                    "deleted sketch_input.version must not be rewritten on flush while bucket kept an entry"
+                );
+            }
+        }
+
+        if stamp_file == "sketch_input.version" {
+            let reopened = open_cold(&data_dir, &store_dir);
+            let (st, txt, j) = post_json(
+                &reopened,
+                "/api/v1/vectors/search",
+                r#"{"vector":[0.0,1.0,0.0,0.0],"k":5}"#,
+            );
+            assert_eq!(st, 200, "{stamp_file}/reopen: {txt}");
+            assert!(
+                hit_span_ids(&j).contains(&k_sid.to_hex()),
+                "{stamp_file}/reopen: K must remain searchable: {txt}"
+            );
+            assert!(
+                !stamp_path.exists(),
+                "deleted sketch_input.version must remain absent across reopen"
+            );
+        }
+    }
+}
+
+#[test]
+fn bucket_index_missing_open_stamps_start_without_store_then_attach_finds_both() {
+    use trajectdb::storage::object_store::LocalFsObjectStore;
+    use trajectdb::storage::tiering::RetentionPolicy;
+
+    let now = trajectdb::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+
+    for stamp_file in ["sketch_input.version", "vector_partitions.v1"] {
+        let tmp = TempDirGuard::new(&format!("bucket_idx_detached_{stamp_file}"));
+        let data_dir = tmp.path().join("data");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+        let local_tid = TraceId::new_random();
+        let local_sid = SpanId::new_random();
+
+        {
+            let mut cfg = DbConfig::new(&data_dir);
+            cfg.vector_dim = 4;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(&store_dir).unwrap()));
+            cfg.object_store_primary = false;
+            let db = TrajectDb::open(cfg).unwrap();
+
+            db.ingest_spans(vec![mk_span(
+                k_tid,
+                k_sid,
+                "bob",
+                "k_bucket",
+                Some(vec![0.0, 1.0, 0.0, 0.0]),
+                cold_ns,
+                None,
+                None,
+            )])
+            .unwrap();
+            db.flush().unwrap();
+
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "move_cold".into(),
+                warm_after_secs: None,
+                cold_after_secs: Some(3_600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: vec![],
+                created_ns: now,
+            })
+            .unwrap();
+            db.apply_retention(None, None, Some(now)).unwrap();
+
+            // Write a second span in a local segment so local files exist while the cold file is detached.
+            db.ingest_spans(vec![mk_span(
+                local_tid,
+                local_sid,
+                "bob",
+                "local_span",
+                Some(vec![0.0, 0.0, 1.0, 0.0]),
+                now,
+                None,
+                None,
+            )])
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        let stamp_path = data_dir.join("indexes").join(stamp_file);
+        assert!(
+            stamp_path.exists(),
+            "{stamp_file}: stamp must exist before removal"
+        );
+        fs::remove_file(&stamp_path).unwrap();
+
+        // Start WITHOUT the cold store, then attach it.
+        let mut cfg = DbConfig::new(&data_dir);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.cold_store = None;
+        cfg.object_store_primary = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let mounted = db
+            .attach_cold_object_store(Arc::new(LocalFsObjectStore::new(&store_dir).unwrap()))
+            .unwrap();
+        assert_eq!(mounted, 1, "{stamp_file}: expected 1 detached cold segment to mount");
+
+        let (st_k, txt_k, j_k) = post_json(
+            &db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[0.0,1.0,0.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st_k, 200, "{stamp_file}/k: {txt_k}");
+        assert!(
+            hit_span_ids(&j_k).contains(&k_sid.to_hex()),
+            "{stamp_file}: bucket K must be found after attach: {txt_k}"
+        );
+
+        let (st_l, txt_l, j_l) = post_json(
+            &db,
+            "/api/v1/vectors/search",
+            r#"{"vector":[0.0,0.0,1.0,0.0],"k":5}"#,
+        );
+        assert_eq!(st_l, 200, "{stamp_file}/local: {txt_l}");
+        assert!(
+            hit_span_ids(&j_l).contains(&local_sid.to_hex()),
+            "{stamp_file}: local span must be found after attach: {txt_l}"
+        );
+    }
+}
+
+#[test]
+fn bucket_index_delete_user_missing_synth_stamp_preserves_ivf_delta_update() {
+    use trajectdb::engine::VectorSearchIndex;
+    use trajectdb::storage::object_store::LocalFsObjectStore;
+
+    let tmp = TempDirGuard::new("bucket_idx_ivf_update_t4");
+    let data_dir = tmp.path().join("data");
+    let store_dir = tmp.path().join("store");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&store_dir).unwrap();
+
+    let open_osp = |d: &Path, s: &Path| {
+        let mut cfg = DbConfig::new(d);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.manifest_poll_interval_ms = 60_000;
+        cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(s).unwrap()));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = "bucket-idx-t4".into();
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let now = trajectdb::model::ids::now_unix_nanos();
+    let k_tid = TraceId::new_random();
+    let k_sid = SpanId::new_random();
+    let other_tid = TraceId::new_random();
+    let other_sid = SpanId::new_random();
+    let v_k_old = vec![0.0_f32, 1.0, 0.0, 0.0];
+    let v_k_new = vec![0.0_f32, 0.0, 0.0, 1.0];
+    let v_other = vec![0.0_f32, 0.0, 1.0, 0.0];
+    let ivf_cfg = IvfBuildConfig {
+        dim: 4,
+        metric: DistanceMetric::Cosine,
+        nlist: 1,
+        store_exact_f32: true,
+        ..IvfBuildConfig::default()
+    };
+
+    {
+        let db = open_osp(&data_dir, &store_dir);
+        db.ingest_spans_lww(vec![
+            mk_span(k_tid, k_sid, "bob", "k_v1", Some(v_k_old.clone()), now, Some(1), None),
+            mk_span(
+                other_tid,
+                other_sid,
+                "bob",
+                "other",
+                Some(v_other.clone()),
+                now + 100,
+                Some(1),
+                None,
+            ),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+
+        db.build_ivf_vector_index(
+            &[
+                IvfVectorItem {
+                    trace_id: k_tid,
+                    span_id: k_sid,
+                    tenant_id: String::new(),
+                    vector: v_k_old.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: other_tid,
+                    span_id: other_sid,
+                    tenant_id: String::new(),
+                    vector: v_other.clone(),
+                },
+            ],
+            &ivf_cfg,
+        )
+        .unwrap();
+
+        // Update K to [0, 0, 0, 1] and flush into the bucket.
+        db.ingest_spans_lww(vec![mk_span(
+            k_tid,
+            k_sid,
+            "bob",
+            "k_v2",
+            Some(v_k_new.clone()),
+            now + 200,
+            Some(2),
+            None,
+        )])
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    let synth_stamp = data_dir.join("indexes").join("multimodal_synth_ids.version");
+    assert!(synth_stamp.exists(), "multimodal_synth_ids.version must exist");
+    fs::remove_file(&synth_stamp).unwrap();
+
+    let assert_ivf_finds_k = |db: &TrajectDb, stage: &str| {
+        let (hits, _) = db.search_vector_ivf(&v_k_new, 5, 1, None).unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+            "{stage}: search_vector_ivf must find updated K: {hits:?}"
+        );
+        let out = db
+            .search_vector_index(&v_k_new, 5, 1, None, true)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{stage}: IVF index must stay attached"));
+        assert_eq!(out.index, VectorSearchIndex::Ivf, "{stage}");
+        assert!(
+            out.hits
+                .iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+            "{stage}: require_ivf must find updated K: {:?}",
+            out.hits
+        );
+    };
+
+    {
+        let db = open_osp(&data_dir, &store_dir);
+        db.delete_user_data("nobody").unwrap();
+        assert_ivf_finds_k(&db, "after_delete_user");
+        db.flush().unwrap();
+    }
+
+    {
+        let reopened = open_osp(&data_dir, &store_dir);
+        assert_ivf_finds_k(&reopened, "after_reopen");
+    }
+}

@@ -1038,14 +1038,18 @@ pub const LEVEL_BACKUP_STAGING_NAME: u32 = 3;
 /// committed entries apply identically across rolling upgrades.
 pub const LEVEL_WORKER_FULLTEXT_APPLY: u32 = 3;
 
-/// First level at which retention expiry and `VACUUM` use by-ID secondary-index cleanup when
-/// bucket-only or pending cold segments exist: open replay cleans expired retention span IDs by ID,
-/// `APPLY RETENTION` cleans expired IDs by ID when bucket-only or pending cold segments exist (and
-/// persists rebuilt local secondary indexes when only local files are mounted), and `VACUUM`
-/// preserves existing secondary indexes, sweeps leftover HNSW IDs across mounted files, and leaves
-/// a remote `.tivf` attached and masked when bucket-only or pending cold segments exist. Below this
-/// level (levels 1 and 2), replicated apply, direct shard calls, and shard open replay preserve the
-/// `v1.13.2` behavior.
+/// First level at which retention expiry, `VACUUM`, and secondary-index rebuilds preserve
+/// bucket-backed HNSW vector entries when bucket-only or pending cold segments exist: open replay
+/// cleans expired retention span IDs by ID, `APPLY RETENTION` cleans expired IDs by ID when
+/// bucket-only or pending cold segments exist (and persists rebuilt local secondary indexes when
+/// only local files are mounted), `VACUUM` preserves existing secondary indexes, sweeps leftover
+/// HNSW IDs across mounted files, and leaves a remote `.tivf` attached and masked when bucket-only
+/// or pending cold segments exist, and secondary-index rebuilds (`DELETE USER`, WAL follower
+/// apply, and open-time or explicit `rebuild_secondary_indexes`) repair loaded HNSW vector graphs
+/// in place without reading bucket files (falling back to the local-only rebuild while deferred
+/// GDPR purges exist or, in `DELETE USER` and WAL follower apply, while a bucket file has an
+/// unverified legacy CRC). Below this level (levels 1 and 2), replicated apply, direct shard calls,
+/// and shard open replay preserve the `v1.13.2` behavior.
 pub const LEVEL_INDEX_CLEANUP_BY_ID: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
