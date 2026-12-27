@@ -4559,3 +4559,378 @@ fn test_wan_local_part_over_replicated_row_survives_older_peer_delete_and_update
     drop(us_db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn wait_for_clock_advance_after(prev_ns: i64) {
+    while now_unix_nanos_i64() <= prev_ns {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn assert_last_inbound_span_lost(
+    status: &JsonValue,
+    expected_trace_id: &str,
+    expected_span_id: &str,
+    expected_source_region: &str,
+    ctx: &str,
+) {
+    let last = status
+        .get("last_inbound_span_lost")
+        .unwrap_or_else(|| panic!("{ctx}: missing last_inbound_span_lost in {status:?}"));
+    assert_eq!(
+        last.get("trace_id").and_then(|v| v.as_str()),
+        Some(expected_trace_id),
+        "{ctx}: trace_id mismatch in {last:?}"
+    );
+    assert_eq!(
+        last.get("span_id").and_then(|v| v.as_str()),
+        Some(expected_span_id),
+        "{ctx}: span_id mismatch in {last:?}"
+    );
+    assert_eq!(
+        last.get("source_region").and_then(|v| v.as_str()),
+        Some(expected_source_region),
+        "{ctx}: source_region mismatch in {last:?}"
+    );
+}
+
+#[test]
+fn test_wan_split_span_parts_across_regions_reports_inbound_spans_lost() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_split_span_inbound_lost");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "00f067aa0ba902b7";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    // Step 1: Region A receives the first part of the span.
+    let part1 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"input_messages":[{{"role":"user","content":"What is 2+2?"}}],"attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    us_db.ingest_spans(vec![part1]).unwrap();
+    let after_step1_ns = now_unix_nanos_i64();
+    wait_for_clock_advance_after(after_step1_ns);
+
+    // Step 2: Region B receives the second part before Step 1 is replicated.
+    let part2 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","output":"4","status":"OK","attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    eu_db.ingest_spans_dedup_as_role(vec![part2], None).unwrap();
+
+    // Sync both ways.
+    us_mesh.sync_peer(&eu).unwrap();
+    eu_mesh.sync_peer(&us).unwrap();
+
+    // Region B dropped Region A's older live part and reports it in geo_replication_status and
+    // SHOW REPLICATION STATUS; Region A applied Region B's newer part cleanly with 0 lost.
+    let eu_status = eu_db.geo_replication_status().unwrap();
+    assert_eq!(
+        eu_status.get("inbound_spans_lost").and_then(|v| v.as_u64()),
+        Some(1),
+        "region B must report inbound_spans_lost == 1: {eu_status:?}"
+    );
+    assert_last_inbound_span_lost(&eu_status, tid_str, sid_str, "us-east-1", "eu status");
+
+    let sql_status = eu_db
+        .query("SHOW REPLICATION STATUS")
+        .unwrap()
+        .extra_json
+        .expect("SHOW REPLICATION STATUS extra_json");
+    assert_eq!(
+        sql_status
+            .get("inbound_spans_lost")
+            .and_then(|v| v.as_u64()),
+        Some(1),
+        "SHOW REPLICATION STATUS must expose inbound_spans_lost == 1"
+    );
+    assert_last_inbound_span_lost(&sql_status, tid_str, sid_str, "us-east-1", "eu SQL status");
+
+    let us_status = us_db.geo_replication_status().unwrap();
+    assert_eq!(
+        us_status.get("inbound_spans_lost").and_then(|v| v.as_u64()),
+        Some(0),
+        "region A must report inbound_spans_lost == 0: {us_status:?}"
+    );
+    assert_eq!(
+        us_status.get("last_inbound_span_lost"),
+        Some(&JsonValue::Null),
+        "region A must have null last_inbound_span_lost: {us_status:?}"
+    );
+
+    // Confirm Region A holds both parts while Region B only holds the second part.
+    let us_sp = &us_db.get_trace_spans_hydrated(&tid).unwrap()[0];
+    let eu_sp = &eu_db.get_trace_spans_hydrated(&tid).unwrap()[0];
+    assert_eq!(us_sp.input_messages.len(), 1);
+    assert_eq!(us_sp.input_messages[0].content, "What is 2+2?");
+    assert_eq!(us_sp.output_text, "4");
+    assert!(eu_sp.input_messages.is_empty());
+    assert_eq!(eu_sp.output_text, "4");
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_replaying_raw_frame_does_not_change_inbound_spans_lost() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_replay_frame_inbound_lost");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "00f067aa0ba902b7";
+
+    let part1 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"input_messages":[{{"role":"user","content":"What is 2+2?"}}],"attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    us_db.ingest_spans(vec![part1]).unwrap();
+    let after_step1_ns = now_unix_nanos_i64();
+    wait_for_clock_advance_after(after_step1_ns);
+
+    let part2 = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","output":"4","status":"OK","attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    eu_db.ingest_spans_dedup_as_role(vec![part2], None).unwrap();
+
+    // Capture the raw US -> EU frame before syncing so we can replay the exact bytes.
+    us_mesh.stream().enqueue_batches_for_peer(&eu, false).unwrap();
+    let captured_us_batch = us_mesh
+        .stream()
+        .peek_pending_batch(&eu)
+        .unwrap()
+        .expect("pending US->EU batch");
+
+    us_mesh.sync_peer(&eu).unwrap();
+    eu_mesh.sync_peer(&us).unwrap();
+
+    let eu_before = eu_db.geo_replication_status().unwrap();
+    assert_eq!(
+        eu_before.get("inbound_spans_lost").and_then(|v| v.as_u64()),
+        Some(1)
+    );
+    assert_last_inbound_span_lost(&eu_before, tid_str, sid_str, "us-east-1", "before replay");
+
+    // Replaying the exact same frame must be deduplicated without changing the counter.
+    let dup_ack = us_mesh
+        .send_raw_frame_to_peer(&eu, &captured_us_batch.wire_frame)
+        .expect("replay duplicate frame");
+    assert!(dup_ack.accepted);
+    assert!(dup_ack.duplicate);
+    assert_eq!(dup_ack.applied_records, 0);
+
+    let eu_after = eu_db.geo_replication_status().unwrap();
+    assert_eq!(
+        eu_after.get("inbound_spans_lost").and_then(|v| v.as_u64()),
+        Some(1),
+        "replaying the same frame must not increment inbound_spans_lost: {eu_after:?}"
+    );
+    assert_last_inbound_span_lost(&eu_after, tid_str, sid_str, "us-east-1", "after replay");
+
+    let us_after = us_db.geo_replication_status().unwrap();
+    assert_eq!(
+        us_after.get("inbound_spans_lost").and_then(|v| v.as_u64()),
+        Some(0)
+    );
+    assert_eq!(
+        us_after.get("last_inbound_span_lost"),
+        Some(&JsonValue::Null)
+    );
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_concurrent_update_and_delete_keeps_inbound_spans_lost_zero() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_update_vs_delete_inbound_lost");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "00f067aa0ba902b7";
+    let q = format!("SELECT count() FROM spans WHERE span_id = '{sid_str}'");
+
+    // Put the span in both regions first.
+    let initial = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","user_id":"alice","start_ns":1760000000000000000,"input_messages":[{{"role":"user","content":"What is 2+2?"}}],"attributes":{{"tenant_id":"global-saas"}}}}"#
+    ));
+    us_db.ingest_spans(vec![initial]).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    eu_mesh.sync_peer(&us).unwrap();
+    assert_eq!(count_query(&us_db, &q), 1);
+    assert_eq!(count_query(&eu_db, &q), 1);
+
+    // Region A updates the span; Region B deletes it afterward before sync.
+    let update_ver = now_unix_nanos_i64();
+    let update = parse_span_json(&format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","output":"4","status":"OK","attributes":{{"tenant_id":"global-saas","_version":{update_ver}}}}}"#
+    ));
+    us_db.ingest_spans_dedup_as_role(vec![update], None).unwrap();
+    let after_update_ns = now_unix_nanos_i64();
+    wait_for_clock_advance_after(after_update_ns);
+
+    eu_db.query("DELETE USER 'alice'").unwrap();
+    assert_eq!(count_query(&eu_db, &q), 0);
+
+    // Sync both ways: US's live update loses to EU's newer delete without bumping
+    // inbound_spans_lost, and the span stays deleted in both regions.
+    us_mesh.sync_peer(&eu).unwrap();
+    eu_mesh.sync_peer(&us).unwrap();
+
+    assert!(
+        eu_mesh.stream().conflict_stats().unwrap().conflicts_lost >= 1,
+        "region B must have observed the older update losing to its delete"
+    );
+    let eu_status = eu_db.geo_replication_status().unwrap();
+    assert_eq!(
+        eu_status.get("inbound_spans_lost").and_then(|v| v.as_u64()),
+        Some(0),
+        "losing to a delete must keep inbound_spans_lost at 0: {eu_status:?}"
+    );
+    assert_eq!(
+        eu_status.get("last_inbound_span_lost"),
+        Some(&JsonValue::Null)
+    );
+    let us_status = us_db.geo_replication_status().unwrap();
+    assert_eq!(
+        us_status.get("inbound_spans_lost").and_then(|v| v.as_u64()),
+        Some(0),
+        "region A must also keep inbound_spans_lost at 0: {us_status:?}"
+    );
+    assert_eq!(
+        us_status.get("last_inbound_span_lost"),
+        Some(&JsonValue::Null)
+    );
+
+    assert_eq!(
+        count_query(&eu_db, &q),
+        0,
+        "span must stay deleted in region B"
+    );
+    assert_eq!(
+        count_query(&us_db, &q),
+        0,
+        "span must be deleted in region A after sync"
+    );
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_same_whole_span_written_in_both_regions_reports_inbound_spans_lost_one() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_same_whole_span_both_regions");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid_str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid_str = "00f067aa0ba902b7";
+
+    let full_json = format!(
+        r#"{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"input_messages":[{{"role":"user","content":"What is 2+2?"}}],"output":"4","status":"OK","attributes":{{"tenant_id":"global-saas"}}}}"#
+    );
+    us_db
+        .ingest_spans(vec![parse_span_json(&full_json)])
+        .unwrap();
+    let after_us_ns = now_unix_nanos_i64();
+    wait_for_clock_advance_after(after_us_ns);
+    eu_db
+        .ingest_spans(vec![parse_span_json(&full_json)])
+        .unwrap();
+
+    us_mesh.sync_peer(&eu).unwrap();
+    eu_mesh.sync_peer(&us).unwrap();
+
+    let eu_status = eu_db.geo_replication_status().unwrap();
+    assert_eq!(
+        eu_status.get("inbound_spans_lost").and_then(|v| v.as_u64()),
+        Some(1),
+        "writing the same whole span in both regions must report inbound_spans_lost == 1 in region B: {eu_status:?}"
+    );
+    assert_last_inbound_span_lost(&eu_status, tid_str, sid_str, "us-east-1", "same whole span");
+
+    let us_status = us_db.geo_replication_status().unwrap();
+    assert_eq!(
+        us_status.get("inbound_spans_lost").and_then(|v| v.as_u64()),
+        Some(0)
+    );
+    assert_eq!(
+        us_status.get("last_inbound_span_lost"),
+        Some(&JsonValue::Null)
+    );
+
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
