@@ -79353,17 +79353,33 @@ mod tests {
                 open_three_replica_group_at_level(&dir, level, &admin_token);
             let mgr1 = MultiRaftManager::new(1, dir.join("n1"), "127.0.0.1:19961");
             mgr1.add_shard_group(g1.clone()).unwrap();
+            let is_retryable_catalog_msg = |msg: &str| {
+                msg.contains("not proposed")
+                    || msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
+                    || msg.contains("retry the write")
+            };
+            let propose_local_retry = |cmd: &MultiRaftCmd| {
+                for attempt in 0..20 {
+                    match g1.propose_cmd_local(cmd.clone(), None) {
+                        Ok(inner) => return inner.unwrap(),
+                        Err(DbError::ResourceExhausted(ref msg))
+                            if attempt < 19 && is_retryable_catalog_msg(msg) =>
+                        {
+                            sync_three_replicas(&g1, &g2, &g3);
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e) => panic!("unexpected propose_cmd_local error: {e}"),
+                    }
+                }
+                unreachable!()
+            };
             for sql in setup_sqls {
-                g1.propose_cmd_local(
-                    MultiRaftCmd::ExecuteDdl {
-                        fencing_term: 0,
-                        sql: sql.into(),
-                        caller_role: None,
-                    },
-                    None,
-                )
-                .unwrap()
-                .unwrap();
+                let cmd = MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: sql.into(),
+                    caller_role: None,
+                };
+                propose_local_retry(&cmd);
                 sync_three_replicas(&g1, &g2, &g3);
             }
             assert!(!db1.is_multi_raft_apply_halted());
@@ -79471,8 +79487,22 @@ mod tests {
 
                 let log_len_before = g1.status().unwrap().log_len;
                 let cmd = make_post(path, token, body);
-                let propose_resp =
+                let mut propose_resp =
                     MultiRaftTransport::dispatch_http_request(&mgr1, &make_propose_http(&cmd));
+                for _ in 0..20 {
+                    if propose_resp.status == 503
+                        && is_retryable_catalog_msg(&String::from_utf8_lossy(&propose_resp.body))
+                    {
+                        sync_three_replicas(&g1, &g2, &g3);
+                        std::thread::sleep(Duration::from_millis(20));
+                        propose_resp = MultiRaftTransport::dispatch_http_request(
+                            &mgr1,
+                            &make_propose_http(&cmd),
+                        );
+                    } else {
+                        break;
+                    }
+                }
                 assert_eq!(
                     propose_resp.status, *expected_status,
                     "level {level} {label}: /raft/group/0/propose status mismatch: {}",
@@ -79528,13 +79558,11 @@ mod tests {
                 let row_key = format!("k_{level}_{idx}");
                 let row_val = format!("v_{level}_{idx}");
                 let ok_body = format!(r#"[{{"k":"{row_key}","v":"{row_val}"}}]"#);
-                let (w_idx, _, _) = g1
-                    .propose_cmd_local(
-                        make_post("/api/v1/dictionaries/d/rows", &admin_token, &ok_body),
-                        None,
-                    )
-                    .unwrap()
-                    .unwrap();
+                let (w_idx, _, _) = propose_local_retry(&make_post(
+                    "/api/v1/dictionaries/d/rows",
+                    &admin_token,
+                    &ok_body,
+                ));
                 sync_three_replicas(&g1, &g2, &g3);
                 for (node_label, node_g, node_db) in [
                     ("node1", &g1, &db1),
@@ -84402,23 +84430,45 @@ mod tests {
                 }
             }
             let log_before = last_log();
+            let propose_retry = |cmd: MultiRaftCmd| -> Result<LocalProposeResult> {
+                for attempt in 0..20 {
+                    let res = leader.propose_cmd_local_within(
+                        cmd.clone(),
+                        None,
+                        None,
+                        None,
+                        Duration::from_secs(2),
+                        &mut false,
+                        false,
+                    );
+                    match res {
+                        Err(DbError::ResourceExhausted(ref msg))
+                            if attempt < 19
+                                && (msg.contains("not proposed")
+                                    || msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
+                                    || msg.contains("retry the write")) =>
+                        {
+                            let mut rt = leader.runtime.lock().unwrap();
+                            let peers = rt.node.peers.clone();
+                            for p in peers {
+                                rt.peer_last_ack.insert(p, Instant::now());
+                            }
+                            drop(rt);
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        other => return other,
+                    }
+                }
+                unreachable!()
+            };
 
             // 1. ExecuteDdl with IF NOT EXISTS -> OK no-op without writing a Raft log entry.
-            let res = leader
-                .propose_cmd_local_within(
-                    MultiRaftCmd::execute_ddl(
-                        0,
-                        "CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)".into(),
-                        None,
-                    ),
-                    None,
-                    None,
-                    None,
-                    Duration::from_secs(2),
-                    &mut false,
-                    false,
-                )
-                .unwrap();
+            let res = propose_retry(MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)".into(),
+                None,
+            ))
+            .unwrap();
             assert!(
                 matches!(res, LocalProposeResult::Replayed(_)),
                 "level {lvl} ExecuteDdl IF NOT EXISTS must return Replayed no-op receipt, got {res:?}"
@@ -84435,17 +84485,7 @@ mod tests {
                 "/api/v1/query",
                 r#"{"query":"CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)"}"#,
             );
-            let rest_res = leader
-                .propose_cmd_local_within(
-                    rest_cmd,
-                    None,
-                    None,
-                    None,
-                    Duration::from_secs(2),
-                    &mut false,
-                    false,
-                )
-                .unwrap();
+            let rest_res = propose_retry(rest_cmd).unwrap();
             let LocalProposeResult::Replayed(rest_receipt) = rest_res else {
                 panic!("level {lvl} REST IF NOT EXISTS must return Replayed no-op receipt");
             };
@@ -84470,17 +84510,7 @@ mod tests {
                 "/",
                 "CREATE TABLE IF NOT EXISTS mv_keep (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model",
             );
-            let ch_res = leader
-                .propose_cmd_local_within(
-                    ch_cmd,
-                    None,
-                    None,
-                    None,
-                    Duration::from_secs(2),
-                    &mut false,
-                    false,
-                )
-                .unwrap();
+            let ch_res = propose_retry(ch_cmd).unwrap();
             let LocalProposeResult::Replayed(ch_receipt) = ch_res else {
                 panic!("level {lvl} ClickHouse IF NOT EXISTS must return Replayed no-op receipt");
             };
@@ -84492,19 +84522,11 @@ mod tests {
             );
 
             // 4. Plain CREATE TABLE (without IF NOT EXISTS) -> error without appending.
-            let plain_err = leader.propose_cmd_local_within(
-                MultiRaftCmd::execute_ddl(
-                    0,
-                    "CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id".into(),
-                    None,
-                ),
+            let plain_err = propose_retry(MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE orders (id Int64, v String) ENGINE = MergeTree ORDER BY id".into(),
                 None,
-                None,
-                None,
-                Duration::from_secs(2),
-                &mut false,
-                false,
-            );
+            ));
             assert!(
                 matches!(plain_err, Err(DbError::InvalidArgument(_))),
                 "level {lvl} plain CREATE TABLE collision must return InvalidArgument, got {plain_err:?}"
@@ -84512,19 +84534,11 @@ mod tests {
             assert_eq!(last_log(), log_before);
 
             // 5. EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS below level 3 -> clear error without appending.
-            let ea_err = leader.propose_cmd_local_within(
-                MultiRaftCmd::execute_ddl(
-                    0,
-                    "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)".into(),
-                    None,
-                ),
+            let ea_err = propose_retry(MultiRaftCmd::execute_ddl(
+                0,
+                "EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS orders (id INT, v TEXT)".into(),
                 None,
-                None,
-                None,
-                Duration::from_secs(2),
-                &mut false,
-                false,
-            );
+            ));
             assert!(
                 matches!(ea_err, Err(DbError::InvalidArgument(_))),
                 "level {lvl} EXPLAIN ANALYZE CREATE TABLE IF NOT EXISTS must fail cleanly, got {ea_err:?}"
