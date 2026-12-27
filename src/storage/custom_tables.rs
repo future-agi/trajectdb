@@ -9831,6 +9831,24 @@ fn strip_named_tuple_field(part: &str) -> Option<&str> {
     .then_some(rest)
 }
 
+/// Returns `true` when [`eval_default_expr`] reads wall-clock time or randomness
+/// (so different replicas can compute different values for the same row).
+pub fn is_volatile_default_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "now()"
+        || lower.starts_with("now(")
+        || lower.contains("tounixtimestamp64nano")
+        || lower.contains("tounixtimestamp64micro")
+        || lower.contains("tounixtimestamp64milli")
+        || strip_wrapper(trimmed, "now64").is_some()
+        || lower == "now64()"
+        || lower == "generateuuidv4()"
+}
+
 /// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
 /// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal).
 pub fn eval_default_expr(expr: &str) -> JsonValue {
