@@ -7085,6 +7085,7 @@ fn try_route_sql_insert(
     req: &HttpRequest,
     sql_text: &str,
     fwd_hdrs: &[(String, String)],
+    branch_target: Option<&str>,
 ) -> Option<HttpResponse> {
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
     let Ok(crate::query::ast::Statement::InsertInto {
@@ -7117,6 +7118,11 @@ fn try_route_sql_insert(
     };
     let is_builtin_span =
         in_default_db && crate::query::executor::is_builtin_span_insert_table(&table);
+    let span_branch = if is_builtin_span { branch_target } else { None };
+    let url_branch_is_main = is_builtin_span
+        && span_branch.is_none()
+        && parse_query_param(&req.query, "branch")
+            .is_some_and(|b| b.trim() == crate::storage::branching::MAIN_BRANCH);
     let is_builtin_score =
         in_default_db && crate::query::executor::is_builtin_score_insert_table(&table);
     let bare_table = table.clone();
@@ -7216,6 +7222,35 @@ fn try_route_sql_insert(
                         }
                     }
                 }
+                let fallback_hdrs_owned: Option<Vec<(String, String)>> = if is_builtin_span {
+                    if let Some(br) = span_branch {
+                        // Read the client's own request headers (not `fwd_hdrs`) so an
+                        // explicit `X-TrajectDB-Branch` header naming this branch keeps its
+                        // existing path while body/`?branch=` non-constant writes on
+                        // Multi-Raft are refused before proposing to shards.
+                        let client_header_names_branch = req
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-branch"))
+                            .is_some_and(|(_, v)| v.trim() == br);
+                        if state.multi_raft_router.is_some() && !client_header_names_branch {
+                            return Some(HttpResponse::error_json(
+                                400,
+                                "SQL INSERT into spans with non-constant values on a branch is not supported on Multi-Raft shards; use constant values or POST /api/v1/branches/<name>/spans",
+                            ));
+                        }
+                        Some(with_optional_branch_header(fwd_hdrs, Some(br)))
+                    } else if url_branch_is_main {
+                        let mut stripped = fwd_hdrs.to_vec();
+                        stripped.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"));
+                        Some(stripped)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let fallback_fwd_hdrs = fallback_hdrs_owned.as_deref().unwrap_or(fwd_hdrs);
                 // Fallback: non-constant expression -> acquire write-epoch snapshot so
                 // `CoordQueryCache` is invalidated and rebalance cutover/dual-write is respected!
                 let (_write_guard, ring, dual) = match state.enter_write_snapshot() {
@@ -7260,7 +7295,7 @@ fn try_route_sql_insert(
                 }
                 let primary_sid = shards[0].0;
                 let primary_eps = &shards[0].1;
-                let sh_hdrs = derive_shard_headers(fwd_hdrs, primary_sid);
+                let sh_hdrs = derive_shard_headers(fallback_fwd_hdrs, primary_sid);
                 return Some(
                     match send_shard_write(
                         state,
@@ -7310,7 +7345,8 @@ fn try_route_sql_insert(
                                             })
                                         });
                                         if routes_to_new {
-                                            let dual_hdrs = derive_shard_headers(fwd_hdrs, new_sid);
+                                            let dual_hdrs =
+                                                derive_shard_headers(fallback_fwd_hdrs, new_sid);
                                             match send_shard_write(
                                                 state,
                                                 new_sid,
@@ -7372,12 +7408,16 @@ fn try_route_sql_insert(
         broadcast_write_all_shards(state, &dict_req, fwd_hdrs)
     } else {
         let header_part = format!("INSERT INTO {table} FORMAT JSONEachRow");
+        let mut insert_fwd_hdrs = with_optional_branch_header(fwd_hdrs, span_branch);
+        if url_branch_is_main {
+            insert_fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"));
+        }
         route_clickhouse_jsoneachrow_insert_inner(
             state,
             req,
             &header_part,
             &rows_ndjson,
-            fwd_hdrs,
+            &insert_fwd_hdrs,
             true,
         )
     };
@@ -17144,8 +17184,9 @@ impl CoordinatorClickHouseHandler {
                 }
             }
         }
-        if let Some(resp) = try_route_sql_insert(&self.state, &synthetic_req, sql, &fwd_hdrs)
-            .or_else(|| try_route_broadcast_dim_dml(&self.state, sql, &fwd_hdrs))
+        if let Some(resp) =
+            try_route_sql_insert(&self.state, &synthetic_req, sql, &fwd_hdrs, None)
+                .or_else(|| try_route_broadcast_dim_dml(&self.state, sql, &fwd_hdrs))
         {
             if resp.status == 200 {
                 return Ok(crate::query::executor::QueryResult {
@@ -21762,8 +21803,15 @@ fn scatter_gather_query(
             Err(resp) => resp,
         };
     }
-    if let Some(resp) = try_route_sql_insert(state, req, &sql_text, fwd_hdrs)
-        .or_else(|| try_route_broadcast_dim_dml(state, &sql_text, fwd_hdrs))
+    let span_branch_target = extract_span_branch_target(req, parsed_req_obj.as_ref());
+    if let Some(resp) = try_route_sql_insert(
+        state,
+        req,
+        &sql_text,
+        fwd_hdrs,
+        span_branch_target.as_deref(),
+    )
+    .or_else(|| try_route_broadcast_dim_dml(state, &sql_text, fwd_hdrs))
     {
         return resp;
     }
@@ -23255,8 +23303,10 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 );
             }
         };
-        let allow_direct_multiraft =
-            state.can_use_direct_multiraft_write(req, ch_span_role.as_deref());
+        let has_branch_target = extract_header_value(fwd_hdrs, "x-trajectdb-branch")
+            .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH);
+        let allow_direct_multiraft = !has_branch_target
+            && state.can_use_direct_multiraft_write(req, ch_span_role.as_deref());
         let outcomes: Vec<ChShardInsertOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
@@ -24085,7 +24135,7 @@ fn scatter_gather_clickhouse(
             Err(resp) => resp,
         };
     }
-    if let Some(resp) = try_route_sql_insert(state, req, &sql, fwd_hdrs)
+    if let Some(resp) = try_route_sql_insert(state, req, &sql, fwd_hdrs, None)
         .or_else(|| try_route_broadcast_dim_dml(state, &sql, fwd_hdrs))
     {
         return resp;
@@ -44283,7 +44333,7 @@ fn handle_coordinator_mcp(
                             ),
                         };
                     }
-                    if let Some(mut_resp) = try_route_sql_insert(state, req, sql, fwd_hdrs)
+                    if let Some(mut_resp) = try_route_sql_insert(state, req, sql, fwd_hdrs, None)
                         .or_else(|| try_route_broadcast_dim_dml(state, sql, fwd_hdrs))
                     {
                         let body_str = String::from_utf8_lossy(&mut_resp.body).into_owned();
