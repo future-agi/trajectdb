@@ -21655,15 +21655,29 @@ enum CompletedPrefixInMemoryAction {
 }
 
 /// Classify a statement in the already-finished prefix `0..k` from `migration_entry.state`:
-/// - `SYSTEM STOP/START MERGES` (including inside `EXPLAIN ANALYZE`) sets the in-memory pause
-///   flag directly without re-running SQL (a target table named in the command may have been
-///   dropped by a later finished statement).
-/// - `PREPARE` and `DEALLOCATE` (including inside `EXPLAIN ANALYZE`) re-run in-memory.
+/// - `SYSTEM STOP/START MERGES` (including inside `EXPLAIN ANALYZE` or `EXECUTE`) sets the
+///   in-memory pause flag directly without re-running SQL (a target table named in the command may
+///   have been dropped by a later finished statement).
+/// - `PREPARE` and `DEALLOCATE` (including inside `EXPLAIN ANALYZE` or `EXECUTE`) re-run in-memory.
 /// - Everything else (including `USE`, `SET ROLE`, and `LISTEN`) is skipped.
 fn completed_prefix_in_memory_action(
+    db: &TrajectDb,
     stmt: &crate::query::ast::Statement,
+    role: Option<&str>,
+) -> CompletedPrefixInMemoryAction {
+    completed_prefix_in_memory_action_depth(db, stmt, role, 0)
+}
+
+fn completed_prefix_in_memory_action_depth(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+    role: Option<&str>,
+    depth: usize,
 ) -> CompletedPrefixInMemoryAction {
     use crate::query::ast::{Statement, SystemCommand};
+    if depth >= 8 {
+        return CompletedPrefixInMemoryAction::None;
+    }
     match stmt {
         Statement::SystemCmd(SystemCommand::StopMerges { .. }) => {
             CompletedPrefixInMemoryAction::SetMergesPaused(true)
@@ -21674,7 +21688,27 @@ fn completed_prefix_in_memory_action(
         Statement::PrepareStmt { .. } | Statement::DeallocatePrepared { .. } => {
             CompletedPrefixInMemoryAction::RerunSql
         }
-        Statement::ExplainAnalyze(inner) => completed_prefix_in_memory_action(inner),
+        Statement::ExecutePrepared { name, params } => {
+            let Some((template, dialect)) = db
+                .get_prepared_statement_with_dialect(role, name)
+                .ok()
+                .flatten()
+            else {
+                return CompletedPrefixInMemoryAction::None;
+            };
+            let Ok(bound) = crate::security::bind_prepared_params(&template, params) else {
+                return CompletedPrefixInMemoryAction::None;
+            };
+            let Ok(inner) = crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
+                .or_else(|_| crate::query::parser::parse_query(bound.trim()))
+            else {
+                return CompletedPrefixInMemoryAction::None;
+            };
+            completed_prefix_in_memory_action_depth(db, &inner, role, depth + 1)
+        }
+        Statement::ExplainAnalyze(inner) => {
+            completed_prefix_in_memory_action_depth(db, inner, role, depth + 1)
+        }
         _ => CompletedPrefixInMemoryAction::None,
     }
 }
@@ -21979,7 +22013,7 @@ impl MigrationCheckpointSession {
         };
         let k = saved.done;
         for i in 0..k {
-            match completed_prefix_in_memory_action(&parsed_stmts[i]) {
+            match completed_prefix_in_memory_action(db, &parsed_stmts[i], role) {
                 CompletedPrefixInMemoryAction::None => {}
                 CompletedPrefixInMemoryAction::SetMergesPaused(paused) => {
                     db.set_merges_paused(paused);

@@ -35390,6 +35390,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&col.name)?;
         let kr = self.key_ring_clone();
         if self
@@ -35470,6 +35471,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -35595,6 +35597,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -35680,6 +35683,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(new_name)?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
@@ -35804,6 +35808,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -36468,6 +36473,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(old_name)?;
         validate_identifier(new_name)?;
         self.ensure_not_unavailable(old_name, "RENAME TABLE")?;
@@ -39089,6 +39095,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&index.name)?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
@@ -39124,6 +39131,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39179,6 +39187,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -39268,6 +39277,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&projection.name)?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
@@ -39308,6 +39318,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39346,6 +39357,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -39430,6 +39442,7 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
         clickhouse: bool,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let trimmed = ttl_expr.trim();
         if trimmed.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -39460,6 +39473,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39485,6 +39499,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let key_trimmed = key.trim();
         if key_trimmed.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -39522,6 +39537,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -41641,6 +41657,22 @@ impl CustomTableStore {
         res?;
         drop(lease);
         self.checkpoint_catalog_after_delta()
+    }
+
+    /// Fail closed before taking a table lease or mutating in-memory schema state when the
+    /// configured master KeyRing is locked so catalog-writing ALTER operations never leave an
+    /// unpersisted schema change in memory on retry.
+    fn ensure_master_unlocked_for_catalog_persist(&self) -> Result<()> {
+        if self
+            .key_ring_clone()
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn persist_entry_with_staging(

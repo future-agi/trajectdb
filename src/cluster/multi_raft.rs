@@ -72125,6 +72125,7 @@ mod tests {
                     mv_catalog_json: None,
                     dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let snap_req = InstallSnapshotReq {
                     term: 1,
@@ -74805,7 +74806,8 @@ mod tests {
             }
 
             // 8. `DROP MATERIALIZED VIEW <target_table>` drops an incremental MV by its `TO`
-            //    target table name; views hash covers all incremental MV names so replay sees it.
+            //    target table name; on replay the second DROP succeeds because it always returns Ok
+            //    when the view is already gone.
             {
                 let stmts = [
                     "CREATE TABLE pre_keep (id Int64) ENGINE = MergeTree ORDER BY id",
@@ -97057,6 +97059,178 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn replicated_custom_table_alter_refuses_under_locked_master_key_without_mutating_memory() {
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        let master = derive_key_from_secret("pr300-locked-master-alter-key");
+        let dir = temp_dir("pr300_locked_master_alter");
+        let db_dir = dir.join("db");
+        let raft_dir = dir.join("raft");
+
+        let make_db = |locked: bool| -> Arc<TrajectDb> {
+            let kr = KeyRing::new(1, master);
+            if locked {
+                kr.lock_and_zeroize().unwrap();
+            }
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.key_ring = Some(kr);
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+
+        {
+            let db = make_db(false);
+            db.query("CREATE TABLE ct_lock (id Int64, keep_col String, drop_a String, drop_b String, ren_a String, ren_b String) ENGINE = MergeTree ORDER BY id").unwrap();
+            db.query("INSERT INTO ct_lock VALUES (1, 'k', 'a', 'b', 'ra', 'rb')").unwrap();
+            db.flush().unwrap();
+        }
+
+        let cases = [
+            ("add_plain", "ALTER TABLE ct_lock ADD COLUMN add_a String", "add_a", true),
+            ("add_if_not_exists", "ALTER TABLE ct_lock ADD COLUMN IF NOT EXISTS add_b String", "add_b", true),
+            ("drop_plain", "ALTER TABLE ct_lock DROP COLUMN drop_a", "drop_a", false),
+            ("drop_if_exists", "ALTER TABLE ct_lock DROP COLUMN IF EXISTS drop_b", "drop_b", false),
+            ("rename_plain", "ALTER TABLE ct_lock RENAME COLUMN ren_a TO ren_a2", "ren_a2", true),
+            ("rename_if_exists", "ALTER TABLE ct_lock RENAME COLUMN IF EXISTS ren_b TO ren_b2", "ren_b2", true),
+        ];
+
+        for (offset, (label, sql, check_col, expect_present)) in cases.into_iter().enumerate() {
+            let next_idx = (offset as u64) + 1;
+            let kr = KeyRing::new(1, master);
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.key_ring = Some(kr.clone());
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19984".to_string())]),
+                &raft_dir,
+                Arc::clone(&db),
+            );
+            rcfg.snapshot_threshold = 0;
+            let g = ShardRaftGroup::open(rcfg).unwrap();
+            let prev_idx = g.last_applied_index();
+            let entry = RaftLogEntry {
+                index: next_idx,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, sql.to_string(), None)
+                    .to_log_bytes(crate::cluster::apply_level::APPLY_LEVEL_MAX),
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: prev_idx,
+                prev_log_term: if prev_idx == 0 { 0 } else { 1 },
+                entries: vec![entry],
+                leader_commit: next_idx,
+            };
+            let (resp, _) = g.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success, "{label}: append failed");
+
+            kr.lock_and_zeroize().unwrap();
+            for attempt in 1..=2 {
+                let err = g.apply_committed().expect_err("locked master must halt ALTER apply");
+                assert_eq!(
+                    g.last_applied_index(),
+                    prev_idx,
+                    "{label} attempt {attempt}: applied_index must not move while master key is locked (err={err})"
+                );
+            }
+
+            kr.restore_master_key(1, master).unwrap();
+            g.apply_committed().unwrap();
+            assert_eq!(g.last_applied_index(), next_idx, "{label}: applied_index must advance after unlock");
+            drop(g);
+            drop(db);
+
+            let reopened = make_db(false);
+            let cols: Vec<String> = reopened
+                .custom_tables()
+                .describe_table("ct_lock")
+                .unwrap()
+                .columns
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            assert_eq!(
+                cols.iter().any(|c| c == check_col),
+                expect_present,
+                "{label}: column {check_col} expected present={expect_present} after reopen, got {cols:?}"
+            );
+            drop(reopened);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_checkpoint_resume_replays_execute_wrapped_stop_merges_and_prepare() {
+        for level in [1u32, 2u32, 3u32] {
+            let stmts_stop = [
+                "PREPARE m_stop AS SYSTEM STOP MERGES",
+                "EXECUTE m_stop",
+                "CREATE TABLE t_after_exec_stop (id Int64) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO t_after_exec_stop VALUES (1)",
+            ];
+            let body_stop = migration_json_body("v_exec_stop_merges", "statements", &stmts_stop);
+            let (want_stop, got_stop) = run_migration_checkpoint_stop_case(
+                "mig_exec_stop_merges",
+                level,
+                LogEnvelopeFlags::default(),
+                |_| {},
+                "/api/v1/admin/migrations/record",
+                &body_stop,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 2,
+                    action_idx: None,
+                },
+                |db| {
+                    (
+                        db.merges_paused(),
+                        db.query("SELECT id FROM t_after_exec_stop ORDER BY id")
+                            .unwrap()
+                            .rows,
+                    )
+                },
+            );
+            assert_eq!(got_stop, want_stop, "exec_stop_merges level={level}");
+            assert_eq!(got_stop, (true, vec![vec![JsonValue::Int(1)]]));
+
+            let stmts_nested = [
+                "PREPARE outer_p AS PREPARE inner_p AS SYSTEM STOP MERGES",
+                "EXECUTE outer_p",
+                "CREATE TABLE t_nested_exec (id Int64) ENGINE = MergeTree ORDER BY id",
+                "EXECUTE inner_p",
+                "INSERT INTO t_nested_exec VALUES (2)",
+            ];
+            let body_nested =
+                migration_json_body("v_exec_nested_prepare", "statements", &stmts_nested);
+            let (want_nested, got_nested) = run_migration_checkpoint_stop_case(
+                "mig_exec_nested_prepare",
+                level,
+                LogEnvelopeFlags::default(),
+                |_| {},
+                "/api/v1/admin/migrations/record",
+                &body_nested,
+                MigrationTestHookPoint::AfterEffect {
+                    stmt_idx: 2,
+                    action_idx: None,
+                },
+                |db| {
+                    (
+                        db.merges_paused(),
+                        db.query("SELECT id FROM t_nested_exec ORDER BY id")
+                            .unwrap()
+                            .rows,
+                    )
+                },
+            );
+            assert_eq!(got_nested, want_nested, "exec_nested_prepare level={level}");
+            assert_eq!(got_nested, (true, vec![vec![JsonValue::Int(2)]]));
+        }
+    }
 
 }
 
