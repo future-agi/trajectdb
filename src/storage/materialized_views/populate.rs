@@ -479,7 +479,7 @@ impl<'a> Population<'a> {
                 HashMap::new()
             } else {
                 mv.seen_store
-                    .lookup_for_mv(chunk, mv.def.const_array_join_expansion_count())
+                    .lookup_for_mv(chunk, mv.def.seen_lookup_combinations())
                     .read(self.kr.as_ref())
                     .map_err(|(_, e)| e)?
             };
@@ -1868,5 +1868,72 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_value_array_join_newer_version_during_populate_counts_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "mv-aj1-pop-hook-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let make_span = |ver: i64, cost: f64| {
+            let mut sp = Span {
+                trace_id: TraceId([7; 16]),
+                span_id: SpanId([7; 8]),
+                model: "gpt-4o".into(),
+                start_ns: 1,
+                end_ns: 2,
+                cost_usd: cost,
+                ..Default::default()
+            };
+            sp.attributes.insert("_version".into(), JsonValue::Int(ver));
+            sp
+        };
+        db.ingest_spans(vec![make_span(1, 1.0)]).unwrap();
+        db.flush().unwrap();
+
+        let sql = "CREATE MATERIALIZED VIEW one TO one_t POPULATE AS SELECT k, countState() AS c FROM spans ARRAY JOIN ['x'] AS k GROUP BY k";
+        let (paused, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel::<()>();
+        let (done, finished) = mpsc::channel();
+        thread::scope(|scope| {
+            let db = &db;
+            let worker = scope.spawn(move || {
+                FOLD_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(move |_| {
+                        paused.send(()).unwrap();
+                        let _ = resume.recv_timeout(Duration::from_secs(10));
+                    })))
+                });
+                db.query(sql)
+            });
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(db.mv_catalog().get_mv("one").unwrap().is_none());
+            scope.spawn(move || {
+                db.ingest_spans(vec![make_span(2, 2.0)]).unwrap();
+                done.send(()).unwrap();
+            });
+            let completed = finished.recv_timeout(Duration::from_secs(5));
+            release.send(()).unwrap();
+            completed.unwrap();
+            worker.join().unwrap().unwrap();
+        });
+
+        let rows = db
+            .query("SELECT k, countMerge(c) FROM one_t GROUP BY k ORDER BY k")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows,
+            vec![vec![JsonValue::String("x".into()), JsonValue::Int(1)]],
+            "newer version arriving during POPULATE must retract v1 rather than double-count"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM spans").unwrap().rows[0][0].as_u64(),
+            Some(1)
+        );
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

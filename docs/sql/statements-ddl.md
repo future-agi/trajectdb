@@ -353,6 +353,8 @@ DROP [ MATERIALIZED ] VIEW [ IF EXISTS ] [ <db>. ]<mv_name> [ ON CLUSTER <cluste
 
 **Release note — incremental view bodies:** Earlier builds accepted some incremental view bodies that the view cannot compute, for example a `JOIN`, `HAVING` or `DISTINCT` clause, an unknown function, or a group key such as `isNull(model)`. Such a view stores different groups from its `SELECT`, often one `NULL` group. `CREATE` now rejects these bodies (see below). Existing views keep their stored definition and are not checked again. Drop each affected view with `DROP VIEW` and recreate it with a supported body and `POPULATE`. The backfill covers only rows still stored in the source table.
 
+**Release note — one-value `ARRAY JOIN` views over `spans`:** Earlier builds did not match spilled seen-span records for incremental views over `spans` with a one-value constant `ARRAY JOIN` (such as `ARRAY JOIN ['x'] AS k`), so updates, deletes, or recovery replay after a checkpoint could leave totals wrong. Totals that are already wrong stay wrong after upgrading. To rebuild an affected view, run `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE` after the upgrade (in a Multi-Raft cluster, after the shard reaches apply level 3). The rebuild counts only spans still stored in `spans`. `POPULATE` still counts a span whose delete is known only as a delete mark.
+
 ### Incremental view body
 
 `CREATE` rejects any part of the body that the view cannot compute for each inserted row, with an error that names the clause or expression:

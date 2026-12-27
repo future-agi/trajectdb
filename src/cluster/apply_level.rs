@@ -1027,6 +1027,13 @@ pub const LEVEL_MIGRATION_STATEMENT_ERRORS: u32 = APPLY_LEVEL_MIN;
 /// materialized-view evaluator behaviour.
 pub const LEVEL_MV_MAP_CUSTOM_ROW_ACCESS: u32 = 3;
 
+/// First level at which incremental materialized views over `spans` with a one-value constant
+/// `ARRAY JOIN` look up their suffixed seen keys (`0xFE` plus index `0`) in spilled seen-span
+/// files (matching direct statements and standalone opens). Below this level (levels 1 and 2,
+/// including open-time WAL replay on shards saved below level 3), lookup keeps the `v1.13.2`
+/// plain-key lookup so mixed-version rolling upgrades stay deterministic across replicas.
+pub const LEVEL_MV_ONE_VALUE_ARRAY_JOIN: u32 = 3;
+
 /// First level at which a Multi-Raft leader stamps referenced OIDC-scoped role and optional
 /// row-policy values into the log envelope and replicas ensure those pairs exist before applying
 /// the entry (skipping re-creation while resuming a checkpointed migration from
@@ -4715,6 +4722,27 @@ mod tests {
             });
         }
         assert!(helper_checked_mig.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn mv_one_value_array_join_gate_uses_level_3() {
+        assert_eq!(LEVEL_MV_ONE_VALUE_ARRAY_JOIN, 3);
+        assert!(apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+            assert!(!apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+            for lvl in [1u32, 2u32] {
+                let _scope = ApplyLevelScope::enter(lvl);
+                assert!(!apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+            }
+            {
+                let _scope = ApplyLevelScope::enter(LEVEL_MV_ONE_VALUE_ARRAY_JOIN);
+                assert!(apply_semantics_at_least(LEVEL_MV_ONE_VALUE_ARRAY_JOIN));
+            }
+        });
     }
 
     /// Names of the `LEVEL_*` constants with the value 3. Real constants start at column 0.
