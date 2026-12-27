@@ -4365,6 +4365,11 @@ pub struct TrajectDb {
     /// `self.inner` -> `span_memtable` (`flushing` -> `stripes[0..N]`) -> `bg_flush_state` /
     /// `auth_cache`. A writer waiting for a source gate behind a waiting cut must hold none of
     /// the locks after it.
+    /// In `backup_to`, `rollup_save_lock` comes after `mv_erasure_gate` (and `kms_vault_lock`)
+    /// and before `self.inner` and `mv_catalog` (`io_lock`): an erasure holds `mv_erasure_gate`
+    /// while waiting for a background flush that saves rollups, whereas a save can wait for the
+    /// rollup engine's `save_lock` while a stateless publish holds `save_lock` and waits for
+    /// `io_lock`.
     /// Known exception: the LWW tombstone phase takes the spans source gate and then this gate
     /// for writing, and only afterwards feeds rollup views through `rollup_ingest_guard`, a
     /// read of `tde_transition_lock`. `rotate_encryption_key` holds `tde_transition_lock` for
@@ -10777,7 +10782,7 @@ impl TrajectDb {
         Ok(())
     }
 
-    fn check_database_admin_rbac(&self, role: Option<&str>) -> Result<()> {
+    pub(crate) fn check_database_admin_rbac(&self, role: Option<&str>) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
         };
@@ -11637,7 +11642,21 @@ impl TrajectDb {
             .unwrap_or_default()
     }
 
-    fn check_builtin_schema_write_rbac(&self, table: &str, role: Option<&str>) -> Result<()> {
+    /// Return `true` when `col_name` is already a core column or registered extension column of
+    /// built-in table `table` (case-insensitive).
+    pub(crate) fn builtin_column_exists(&self, table: &str, col_name: &str) -> bool {
+        let Some(canonical) = normalize_builtin_ext_table(table) else {
+            return false;
+        };
+        let trimmed = col_name.trim();
+        is_core_builtin_column(canonical, trimmed)
+            || self
+                .builtin_table_extensions(canonical)
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(trimmed))
+    }
+
+    pub(crate) fn check_builtin_schema_write_rbac(&self, table: &str, role: Option<&str>) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
         };
@@ -15614,7 +15633,7 @@ impl TrajectDb {
                         rdef.role_name
                     )));
                 }
-                for p in inner.eval_lsm.all_policies()? {
+                for p in with_own_names(inner.eval_lsm.all_policies()?) {
                     if p.role_name.eq_ignore_ascii_case(rn)
                         && (p.table_name == "spans" || p.table_name == "*")
                     {
@@ -23778,8 +23797,14 @@ impl TrajectDb {
             self.validate_local_admin_path(&backup_dir.as_ref().to_string_lossy(), true)?;
         self.flush()?;
         self.mv_catalog.flush()?;
-        // Lock order: `span_view_snapshot_guard` -> `kms_vault_lock` -> `inner` -> `custom_tables`
-        // -> `mv_catalog` -> `media_acl` (matches erasure/DELETE paths, avoiding lock inversion).
+        #[cfg(test)]
+        rollup_backfill_tests::run_after_backup_flush();
+        // Lock order: `span_view_snapshot_guard` -> `kms_vault_lock` -> `rollup_save_lock` ->
+        // `inner` (read) -> `custom_tables` -> `mv_catalog` -> `media_acl` -> `audit_logger`.
+        // `rollup_save_lock` must come before the view catalog's `io_lock`, because a save can
+        // wait for the rollup engine's `save_lock` while a stateless publish holds that lock and
+        // waits for `io_lock`. It must come after the erasure gate, because an erasure holds the
+        // gate while it waits for a background flush that saves rollups.
         // Capture & pin the consistent snapshot under store locks, then stream & BLAKE3-hash the
         // pinned files completely off-lock so concurrent reads/writes are never stalled.
         let snapshot = {
@@ -23787,6 +23812,10 @@ impl TrajectDb {
             self.mv_catalog.ensure_span_views_ready()?;
             let _kms = self
                 .kms_vault_lock
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let _rollup_save = self
+                .rollup_save_lock
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let _db = self
@@ -30389,7 +30418,7 @@ impl TrajectDb {
                 info.can_admin,
                 caller_tenant,
                 info.grants,
-                info.rls_policies,
+                with_own_names(info.rls_policies),
                 Some(Arc::clone(&self.custom_tables)),
             ),
         )))
@@ -31076,20 +31105,22 @@ impl TrajectDb {
                     let Some(user_id) = db.wal_purged_identity(&sp, entry.lsn, &mut purges)? else {
                         return Err(err);
                     };
-                    let sanitized_partial_mask = sp.partial_mask().map(|mut mask| {
-                        mask.cleared_attrs.clear();
-                        mask
-                    });
-                    sp = Span {
-                        trace_id: sp.trace_id,
-                        span_id: sp.span_id,
-                        user_id,
-                        start_ns: sp.start_ns,
-                        end_ns: sp.end_ns,
-                        ..Span::default()
-                    };
-                    if let Some(mask) = sanitized_partial_mask {
-                        sp.set_partial_mask(Some(&mask));
+                    if span_is_deleted(&sp) {
+                        sp = crate::storage::stateless_ingest::erased_tombstone(&sp);
+                    } else {
+                        let partial_mask = sp.partial_mask().map(|mut mask| {
+                            mask.cleared_attrs.clear();
+                            mask
+                        });
+                        sp = Span {
+                            trace_id: sp.trace_id,
+                            span_id: sp.span_id,
+                            user_id,
+                            start_ns: sp.start_ns,
+                            end_ns: sp.end_ns,
+                            ..Span::default()
+                        };
+                        sp.set_partial_mask(partial_mask.as_ref());
                     }
                 }
                 let mut hydrated = sp.to_internal_json();
@@ -35058,7 +35089,7 @@ impl TrajectDb {
                             )));
                         }
                     }
-                    for p in db.eval_lsm.all_policies()? {
+                    for p in with_own_names(db.eval_lsm.all_policies()?) {
                         if p.role_name.eq_ignore_ascii_case(rn) {
                             if p.table_name == "spans" || p.table_name == "*" {
                                 span_pols.push(p.clone());
@@ -35511,7 +35542,7 @@ impl TrajectDb {
                             rdef.role_name
                         )));
                     }
-                    for p in db.eval_lsm.all_policies()? {
+                    for p in with_own_names(db.eval_lsm.all_policies()?) {
                         if p.role_name.eq_ignore_ascii_case(rn)
                             && (p.table_name == "spans" || p.table_name == "*")
                         {
@@ -67339,6 +67370,55 @@ fn select_uses_v111_external_or_rollup(
         }
     }
     false
+}
+
+/// Return the built-in table's own name when `low` (already lower-cased) is one of its second
+/// names accepted by the SQL parser. Returns `None` for own names and unknown names.
+pub(crate) fn own_table_name(low: &str) -> Option<&'static str> {
+    match low {
+        "observations" | "tracer_observation_span" | "tracer_observation_span_v2" => Some("spans"),
+        "tracer_trace" => Some("traces"),
+        "sessions" | "trace_sessions" => Some("conversations"),
+        "end_users" => Some("users"),
+        "eval_results"
+        | "annotations"
+        | "tracer_eval_logger"
+        | "tracer_eval_logger_v2"
+        | "model_hub_score" => Some("scores"),
+        "dataset" => Some("datasets"),
+        "dataset_runs" | "experiment" => Some("experiments"),
+        "observed_attribute_keys" | "property_definition_catalog" => Some("attribute_catalog"),
+        "media" => Some("media_assets"),
+        "computer_use" => Some("computer_actions"),
+        "calls" => Some("voice_sessions"),
+        "streams" => Some("media_tracks"),
+        "tiers" => Some("storage_tiers"),
+        "pg_stats" => Some("table_stats"),
+        "system.query_log" => Some("query_log"),
+        _ => None,
+    }
+}
+
+/// Expand any policy stored under a built-in table's second name with an in-memory copy under
+/// that table's own name, keeping the original policy intact so a custom table sharing that name
+/// remains covered as well. Returns the input unchanged below [`LEVEL_SECOND_NAME_POLICIES`].
+pub(crate) fn with_own_names(mut policies: Vec<RlsPolicy>) -> Vec<RlsPolicy> {
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES,
+    ) {
+        return policies;
+    }
+    let extra: Vec<RlsPolicy> = policies
+        .iter()
+        .filter_map(|p| {
+            let own = own_table_name(&p.table_name.to_ascii_lowercase())?;
+            let mut copy = p.clone();
+            copy.table_name = own.to_string();
+            Some(copy)
+        })
+        .collect();
+    policies.extend(extra);
+    policies
 }
 
 pub(crate) fn is_builtin_table_name(low: &str) -> bool {

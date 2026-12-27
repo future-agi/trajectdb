@@ -36,6 +36,7 @@
 //! - [`LEVEL_ANALYZE_TABLE_SCOPED_ROLE`]: caller-role scoped `ANALYZE TABLE` parsing, grants, scan execution, `table_stats` policy checks, and policy-bound `LISTEN` refusals.
 //! - [`LEVEL_AUDIO_CEIL_END_MS`]: ceiling audio chunk `end_ms` inference.
 //! - [`LEVEL_AUDIO_PCM_ALIASES`]: PCM16 audio codec alias ingestion.
+//! - [`LEVEL_BACKUP_STAGING_NAME`]: per-backup random staging filenames and 241-byte outside archived-tape name capping.
 //! - [`LEVEL_BOOL_IDENTITY_LITERAL_FOLD`]: preserving boolean evaluation on `true AND <literal>` / `false OR <literal>` folds.
 //! - [`LEVEL_COMPACTION_ID_CAP_512`]: enforcing the 512-byte compaction identifier cap during apply.
 //! - [`LEVEL_CUSTOM_TABLE_COLLISION_GUARD`]: enforcing the `default`-database custom-table `CREATE` collision guard against existing relational tables, regular views, snapshot materialized views, and incremental materialized views.
@@ -61,6 +62,7 @@
 //! - [`LEVEL_PRE_PROJECTION_LIMIT`]: pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards.
 //! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
 //! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
+//! - [`LEVEL_SECOND_NAME_POLICIES`]: matching row-level security policies stored under built-in table second names during reads, recording replicated row-policy read refusals on `datasets`, `generations`, `query_log`, `table_stats`, or materialized views (including for policies on a table's own name; `INSERT`/`UPDATE` row denials stay HTTP 403) as a fixed `InvalidArgument` (HTTP 400) message instead of `PermissionDenied` (HTTP 403), and propagating storage read errors during materialized-view policy resolution.
 //! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
 //! - [`LEVEL_SPAN_PATH_TOP_N`]: dotted-path span top-N ordering.
 //! - [`LEVEL_SPAN_POLICY_BEFORE_PREFILTER`]: evaluating span row policies before caller `WHERE` pre-filter conjuncts.
@@ -74,6 +76,7 @@
 //! - [`LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`]: all-match tenant scope checks on existing voice sessions.
 //! - [`LEVEL_VOICE_TELEMETRY_NULLS`]: nullable/unknown voice telemetry defaults.
 //! - [`LEVEL_WIDE_INT_TOPK`]: wide-integer (`UInt64`/`Int128`/`UInt128`) numeric Top-K ordering in custom-table queries.
+//! - [`LEVEL_WORKER_FULLTEXT_APPLY`]: aligning scoped worker-thread `MATCHES` operand validation and `BM25_SCORE` evaluation with the replicated apply thread.
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -747,8 +750,9 @@ pub const LEVEL_VOICE_SESSION_ALL_MATCH_AUTH: u32 = 3;
 /// folding.
 pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 
-/// First level at which Multi-Raft apply refuses non-UTC timezone arguments to temporal SQL
-/// functions (such as `formatDateTime`, `toDateTime`, `toHour`, and `date_trunc`). Below it
+/// First level at which Multi-Raft apply refuses non-UTC timezone arguments written as text to
+/// temporal SQL functions (such as `formatDateTime`, `toDateTime`, `toHour`, and `date_trunc`)
+/// and enables extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`. Below it
 /// (levels 1 and 2, including on scoped worker pool threads), replicated apply keeps `v1.13.2`
 /// behavior and ignores extra timezone arguments.
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
@@ -954,6 +958,20 @@ pub const LEVEL_EXPR_TO_SQL_LIKE_REGEX: u32 = 3;
 /// entries committed by a level-2 leader apply identically on every replica.
 pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
 
+/// First level at which Multi-Raft apply matches row-level security policies stored under a
+/// built-in table's second name (such as `observations` for `spans` or `annotations` for `scores`)
+/// when reading the built-in table or a linked table, records replicated row-policy read refusals
+/// (on `datasets`/`generations` without an explicit `SELECT` grant, on unfiltered `query_log`/
+/// `table_stats`, and on materialized views that omit a policy column, including for policies
+/// written on the table's own name; `INSERT`/`UPDATE` row denials remain HTTP 403) as a
+/// deterministic `InvalidArgument` (HTTP 400) with the fixed text `"a row policy does not allow
+/// this statement to read one of its tables"` instead of `PermissionDenied` (HTTP 403), and
+/// propagates storage read errors (mapping `Codec`/`NotFound` to `Corruption`) encountered while
+/// resolving nested views for snapshot materialized-view policy checks. Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 exact-name
+/// policy lookup and pre-level-3 refusal behavior so committed entries replay identically across
+/// rolling upgrades.
+pub const LEVEL_SECOND_NAME_POLICIES: u32 = 3;
+
 /// First level at which Multi-Raft apply skips `Float64` `NaN` values consistently across
 /// `MIN`/`MAX`/`argMin`/`argMax` (including `*If`, `*State`, `*Merge`, window, spill, and
 /// distributed coordinator accumulators), matching direct queries. Below this level (levels 1
@@ -999,6 +1017,21 @@ pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
 /// apply preserves the v1.13.2 hit-less DML evaluation so committed entries from older leaders
 /// apply identically across every replica.
 pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
+
+/// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging
+/// filename and caps copied outside archived-tape basenames at 241 bytes (falling back to
+/// `<index>_archive.ttape`), matching single-node backups and standalone migrations. Below this
+/// level (levels 1 and 2), replicated apply keeps the `v1.13.2` `<file>.restore.tmp` staging
+/// filename and uncapped outside archived-tape basename so a replicated migration containing
+/// `BACKUP TO` produces identical outcomes across mixed-version replicas.
+pub const LEVEL_BACKUP_STAGING_NAME: u32 = 3;
+
+/// First level at which scoped worker pool threads executing on behalf of a replicated Multi-Raft
+/// apply entry (`skip_eval_budget_active()`) match the main apply thread's lenient `MATCHES`
+/// operand parsing and `BM25_SCORE` evaluation rules. Below this level (levels 1 and 2), worker
+/// threads keep the `v1.13.2` uncapped fulltext operand check and `BM25_SCORE` behavior so
+/// committed entries apply identically across rolling upgrades.
+pub const LEVEL_WORKER_FULLTEXT_APPLY: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
@@ -1699,6 +1732,24 @@ pub(crate) fn legacy_merge_combinator_check_active() -> bool {
 pub(crate) fn legacy_pre_projection_limit_active() -> bool {
     !apply_semantics_at_least(LEVEL_PRE_PROJECTION_LIMIT)
         || WORKER_LEGACY_PRE_PROJECTION_LIMIT.with(Cell::get)
+}
+
+/// Run `f` with this thread's [`legacy_strict_temporal_timezone_arg_active`] flag set to
+/// `legacy`, restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_strict_temporal_timezone_arg<R>(
+    legacy: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(
+        WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG.with(|c| c.replace(legacy)),
+    );
+    f()
 }
 
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
