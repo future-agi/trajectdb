@@ -71521,6 +71521,26 @@ impl TrajectDb {
         rollup_backfill_tests::pause_next_plain_write_before_rollup_feed(self)
     }
 
+    /// Whether a rollup fill started now on local storage should keep newer live spans without
+    /// `_version` ahead of older stored rows read from the pinned snapshot
+    /// (`LEVEL_ROLLUP_FILL_KEEPS_LIVE`).
+    #[inline]
+    fn rollup_fill_keeps_live(&self) -> bool {
+        if self.stateless_s3().is_some() {
+            return false;
+        }
+        if let Some(level) = crate::cluster::apply_level::scoped_apply_level() {
+            level >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE
+        } else {
+            self.rollup_engine
+                .shard_apply_level()
+                .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE)
+                && !self.shard_apply_level_below(
+                    crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE,
+                )
+        }
+    }
+
     /// Create an O(1) incremental rollup materialized view and backfill it from stored spans.
     ///
     /// Direct calls run the backfill synchronously without holding engine locks so live span
@@ -71537,6 +71557,9 @@ impl TrajectDb {
         let fill = self.rollup_engine.begin_backfill(def)?;
         if replicated {
             self.rollup_engine.mark_fill_durable(&fill)?;
+        }
+        if self.rollup_fill_keeps_live() {
+            self.rollup_engine.mark_fill_keeps_live(&fill)?;
         }
         // Replicated apply also fills while cold segments are detached, and then misses their
         // spans. Only this node's reads of the view are refused, until a rebuild once the cold
@@ -71740,7 +71763,14 @@ impl TrajectDb {
         }
         let ctx = rollup_fill_cut_context();
         let cut = self.mv_catalog.source_cut(&MvSourceTable::Spans, &ctx)?;
-        let fills = self.rollup_engine.begin_rebuilds();
+        let fills = self.rollup_engine.begin_rebuilds().and_then(|fills| {
+            if self.rollup_fill_keeps_live() {
+                for fill in &fills {
+                    self.rollup_engine.mark_fill_keeps_live(fill)?;
+                }
+            }
+            Ok(fills)
+        });
         let pinned = self.pin_rollup_fill_source(None);
         drop(cut);
         let fills = fills?;

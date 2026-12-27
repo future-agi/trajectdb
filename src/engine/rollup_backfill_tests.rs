@@ -1853,3 +1853,142 @@ pub(crate) fn pause_next_plain_write_before_rollup_feed(
 ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     arm_pause_hook(&PLAIN_WRITE_FEED_PAUSES, db)
 }
+
+#[test]
+fn create_rollup_where_excludes_version_zero_span_updated_during_fill() {
+    let dir = Directory::new("open_calls_fill_keeps_live");
+    let parse_span = |raw: &str| {
+        Span::from_json(&crate::codec::json::parse(raw).unwrap()).expect("valid span json")
+    };
+    let s1_unset = parse_span(
+        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","start_ns":1760000000000000000,"status":"UNSET"}"#,
+    );
+    let s2_unset = parse_span(
+        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b8","name":"chat","start_ns":1760000000000000000,"status":"UNSET"}"#,
+    );
+    let s1_ok = parse_span(
+        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","start_ns":1760000000000000000,"end_ns":1760000002000000000,"status":"OK"}"#,
+    );
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.ingest_spans(vec![s1_unset, s2_unset]).unwrap();
+        let (cut_released, resume) = pause_next_create(&db);
+        std::thread::scope(|scope| {
+            let creator = scope.spawn(|| {
+                db.query(
+                    "CREATE ROLLUP VIEW open_calls BUCKET 60s WHERE status = 'UNSET' METRICS COUNT",
+                )
+            });
+            cut_released
+                .recv_timeout(Duration::from_secs(60))
+                .expect("open_calls fill paused after cut");
+            db.ingest_spans(vec![s1_ok]).unwrap();
+            resume.send(()).unwrap();
+            creator.join().unwrap().unwrap();
+        });
+        let qr = db.query("SELECT count FROM rollup('open_calls')").unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let qr = db.query("SELECT count FROM rollup('open_calls')").unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0][0].as_i64(), Some(1));
+}
+
+#[test]
+fn two_part_span_during_fill_keeps_first_part_model_across_modes() {
+    let parse_span = |raw: &str| {
+        Span::from_json(&crate::codec::json::parse(raw).unwrap()).expect("valid span json")
+    };
+    let make_part1 = |ver: Option<i64>| {
+        let mut sp = parse_span(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","model":"gpt-4o","start_ns":1760000000000000000}"#,
+        );
+        if let Some(v) = ver {
+            sp.attributes.insert("_version".into(), JsonValue::Int(v));
+        }
+        sp
+    };
+    let make_part2 = |ver: Option<i64>| {
+        let mut sp = parse_span(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","start_ns":1760000000000000000,"end_ns":1760000002000000000,"status":"OK"}"#,
+        );
+        if let Some(v) = ver {
+            sp.attributes.insert("_version".into(), JsonValue::Int(v));
+        }
+        sp
+    };
+
+    for (label, stateless, ver) in [
+        ("local_v0", false, None),
+        ("local_v1", false, Some(1)),
+        ("stateless_s3_v0", true, None),
+    ] {
+        for (view_kind, ddl) in [
+            (
+                "where_model",
+                "CREATE ROLLUP VIEW v_where BUCKET 60s WHERE model = 'gpt-4o' METRICS COUNT",
+            ),
+            (
+                "group_by_model",
+                "CREATE ROLLUP VIEW v_group BUCKET 60s GROUP BY model METRICS COUNT",
+            ),
+        ] {
+            let dir = Directory::new(&format!("two_part_model_{label}_{view_kind}"));
+            let db = if stateless {
+                let store: Arc<dyn ObjectStore> =
+                    Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+                TrajectDb::open_stateless_s3(
+                    store,
+                    crate::storage::stateless_ingest::StatelessS3Config::new(
+                        format!("two-part-{label}-{view_kind}"),
+                        &dir.0,
+                    )
+                    .with_manifest_poll_ttl_ms(0),
+                    None,
+                )
+                .unwrap()
+            } else {
+                TrajectDb::open(DbConfig::new(&dir.0)).unwrap()
+            };
+
+            db.ingest_spans(vec![make_part1(ver)]).unwrap();
+            let (cut_released, resume) = pause_next_create(&db);
+            std::thread::scope(|scope| {
+                let creator = scope.spawn(|| db.query(ddl));
+                cut_released
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("fill paused after cut");
+                db.ingest_spans(vec![make_part2(ver)]).unwrap();
+                resume.send(()).unwrap();
+                creator.join().unwrap().unwrap();
+            });
+
+            if view_kind == "where_model" {
+                let qr = db.query("SELECT count FROM rollup('v_where')").unwrap();
+                assert_eq!(qr.rows.len(), 1, "{label}/{view_kind}: expected 1 row");
+                assert_eq!(
+                    qr.rows[0][0].as_i64(),
+                    Some(1),
+                    "{label}/{view_kind}: expected count 1"
+                );
+            } else {
+                let qr = db.query("SELECT model, count FROM rollup('v_group')").unwrap();
+                assert_eq!(qr.rows.len(), 1, "{label}/{view_kind}: expected 1 group");
+                assert_eq!(
+                    qr.rows[0][0].as_str(),
+                    Some("gpt-4o"),
+                    "{label}/{view_kind}: expected model gpt-4o"
+                );
+                assert_eq!(
+                    qr.rows[0][1].as_i64(),
+                    Some(1),
+                    "{label}/{view_kind}: expected count 1"
+                );
+            }
+        }
+    }
+}

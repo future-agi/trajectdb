@@ -1977,6 +1977,11 @@ struct ViewMutableState {
     /// contributed to a non-retractable metric so `finish_backfill` can mark
     /// `stale_non_retractable` if the highest affected bucket is still retained.
     refuse_lost_fill_rows: bool,
+    /// Set on a filling or rebuilding view on local storage when the entry or shard apply level
+    /// is at least `LEVEL_ROLLUP_FILL_KEEPS_LIVE` (or standalone). Never persisted; gives stored
+    /// fill rows without `_version` rank 0 so newer live rows (including rejected live rows
+    /// recorded during the fill) stay ahead of the pinned snapshot.
+    fill_keeps_live: bool,
     /// Highest bucket start (`bucket_start_ns`) of a lost fill row that passed `WHERE` and gave a
     /// non-retractable metric a value (and, while `fill_misses_spans` is set, of a live retraction
     /// of a non-retractable metric). Never persisted; evaluated against the final retained buckets
@@ -2291,26 +2296,77 @@ impl CompiledRollupView {
         })
     }
 
-    fn loses_to_seen_record_locked(&self, st: &ViewMutableState, span: &Span) -> bool {
+    fn losing_seen_record_locked<'a>(
+        &self,
+        st: &'a ViewMutableState,
+        span: &Span,
+    ) -> Option<&'a RollupSeenRecord> {
         if span.is_lww_deleted() || !is_trackable(span) {
-            return false;
+            return None;
         }
         let lk = encode_rollup_lww_key(span);
-        let Some(prev) = st.seen.get(&lk) else {
-            return false;
-        };
+        let prev = st.seen.get(&lk)?;
         let in_ver = span.lww_version();
         let allow_equal_ver_replace =
             crate::cluster::apply_level::equal_version_span_replace_active();
-        let incoming_rank = usize::from(allow_equal_ver_replace);
-        !lww_winner_replaces(
+        let incoming_rank = if st.fill_keeps_live && in_ver == 0 {
+            0
+        } else {
+            usize::from(allow_equal_ver_replace)
+        };
+        (!lww_winner_replaces(
             prev.version,
             prev.is_deleted,
             0,
             in_ver,
             false,
             incoming_rank,
-        )
+        ))
+        .then_some(prev)
+    }
+
+    fn loses_to_seen_record_locked(&self, st: &ViewMutableState, span: &Span) -> bool {
+        self.losing_seen_record_locked(st, span).is_some()
+    }
+
+    fn incoming_cost_input_hash(
+        &self,
+        span: &Span,
+        bucket_start_ns: u64,
+        key_scratch: &mut Vec<u8>,
+    ) -> Option<u64> {
+        if matches!(
+            span.cost_provenance,
+            crate::model::span::CostProvenance::AutoEstimated
+                | crate::model::span::CostProvenance::OmittedLevel2
+        ) {
+            let where_reads_cost = self.where_reads_cost_usd();
+            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
+        } else {
+            None
+        }
+    }
+
+    fn is_unchanged_live_row(
+        &self,
+        st: &ViewMutableState,
+        span: &Span,
+        bucket_start_ns: u64,
+        prev: &RollupSeenRecord,
+        incoming_input_hash: Option<u64>,
+        key_scratch: &mut Vec<u8>,
+    ) -> bool {
+        span.lww_version() == prev.version
+            && !span.is_lww_deleted()
+            && !prev.is_deleted
+            && self.preview_matches_seen(st, span, bucket_start_ns, prev, key_scratch)
+            && (!self.reads_cost_usd()
+                || !crate::model::span::view_cost_provenance_needs_independence_check(
+                    prev.cost_provenance,
+                    prev.pricing_hash,
+                    span.cost_provenance,
+                    incoming_input_hash.unwrap_or(0),
+                ))
     }
 
     fn gives_non_retractable_value(
@@ -2335,15 +2391,16 @@ impl CompiledRollupView {
         })
     }
 
-    /// If a stored live fill row loses to the view's record, passes `WHERE`, and gives a
-    /// non-retractable metric a value (or depended on a missing attribute blob without another
-    /// `WHERE` filter rejecting the row), raise `max_lost_fill_bucket_ns` to its bucket start so
-    /// `finish_backfill` can decide against the final retained buckets.
+    /// If a stored live fill row loses to the view's record, changed from that record, passes
+    /// `WHERE`, and gives a non-retractable metric a value (or depended on a missing attribute
+    /// blob without another `WHERE` filter rejecting the row), raise `max_lost_fill_bucket_ns` to
+    /// its bucket start so `finish_backfill` can decide against the final retained buckets.
     fn note_lost_fill_row_locked(
         &self,
         st: &mut ViewMutableState,
         span: &Span,
         missing: Option<&std::collections::HashSet<String>>,
+        key_scratch: &mut Vec<u8>,
     ) {
         if !st.refuse_lost_fill_rows
             || (st.stale_non_retractable && !st.fill_misses_spans)
@@ -2351,8 +2408,27 @@ impl CompiledRollupView {
         {
             return;
         }
-        if !self.loses_to_seen_record_locked(st, span) {
+        let Some(prev) = self.losing_seen_record_locked(st, span) else {
             return;
+        };
+        let bucket_start_ns =
+            (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
+        if missing.is_none_or(|mk| mk.is_empty())
+            && span.lww_version() == prev.version
+            && !prev.is_deleted
+        {
+            let incoming_input_hash =
+                self.incoming_cost_input_hash(span, bucket_start_ns, key_scratch);
+            if self.is_unchanged_live_row(
+                st,
+                span,
+                bucket_start_ns,
+                prev,
+                incoming_input_hash,
+                key_scratch,
+            ) {
+                return;
+            }
         }
         for f in &self.filters {
             if missing.is_some_and(|mk| f.uses_missing_attr(mk)) {
@@ -2363,8 +2439,6 @@ impl CompiledRollupView {
             }
         }
         if self.gives_non_retractable_value(span, missing) {
-            let bucket_start_ns =
-                (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
             st.raise_max_lost_fill_bucket(bucket_start_ns);
         }
     }
@@ -2508,6 +2582,7 @@ impl CompiledRollupView {
         span: &Span,
         key_scratch: &mut Vec<u8>,
         budget_mode: RollupBudgetMode,
+        from_fill: bool,
     ) {
         let lww_key = is_trackable(span).then(|| encode_rollup_lww_key(span));
         let in_ver = span.lww_version();
@@ -2522,19 +2597,16 @@ impl CompiledRollupView {
         // contribution a second time.
         let mut replaced_bucket: Option<u64> = None;
         let where_reads_cost = self.where_reads_cost_usd();
-        let incoming_input_hash = if matches!(
-            span.cost_provenance,
-            crate::model::span::CostProvenance::AutoEstimated
-                | crate::model::span::CostProvenance::OmittedLevel2
-        ) {
-            Some(self.omitted_view_input_hash(span, bucket_start_ns, where_reads_cost, key_scratch))
-        } else {
-            None
-        };
+        let incoming_input_hash = self.incoming_cost_input_hash(span, bucket_start_ns, key_scratch);
         if let Some(ref lk) = lww_key
             && let Some(prev) = st.seen.get(lk).cloned()
         {
-            let incoming_rank = usize::from(allow_equal_ver_replace || in_del);
+            let fill_v0_loses = from_fill && st.fill_keeps_live && in_ver == 0;
+            let incoming_rank = if fill_v0_loses {
+                0
+            } else {
+                usize::from(allow_equal_ver_replace || in_del)
+            };
             if !lww_winner_replaces(
                 prev.version,
                 prev.is_deleted,
@@ -2543,23 +2615,37 @@ impl CompiledRollupView {
                 in_del,
                 incoming_rank,
             ) {
+                if fill_v0_loses
+                    && budget_mode == RollupBudgetMode::Replicated
+                    && (!st.stale_non_retractable || st.fill_misses_spans)
+                    && self.has_non_retractable_metric()
+                    && !in_del
+                    && !self.is_unchanged_live_row(
+                        st,
+                        span,
+                        bucket_start_ns,
+                        &prev,
+                        incoming_input_hash,
+                        key_scratch,
+                    )
+                    && self.filters.iter().all(|f| f.matches(span))
+                    && self.gives_non_retractable_value(span, None)
+                {
+                    st.raise_max_lost_fill_bucket(bucket_start_ns);
+                }
                 return;
             }
             if in_ver == prev.version && in_del && prev.is_deleted {
                 return;
             }
-            if in_ver == prev.version
-                && !in_del
-                && !prev.is_deleted
-                && self.preview_matches_seen(st, span, bucket_start_ns, &prev, key_scratch)
-                && (!self.reads_cost_usd()
-                    || !crate::model::span::view_cost_provenance_needs_independence_check(
-                        prev.cost_provenance,
-                        prev.pricing_hash,
-                        span.cost_provenance,
-                        incoming_input_hash.unwrap_or(0),
-                    ))
-            {
+            if self.is_unchanged_live_row(
+                st,
+                span,
+                bucket_start_ns,
+                &prev,
+                incoming_input_hash,
+                key_scratch,
+            ) {
                 return;
             }
             replaced_bucket = Some(prev.bucket_start_ns.max(prev.reclaim_bucket_ns));
@@ -2661,10 +2747,12 @@ impl CompiledRollupView {
         }
 
         let pricing_hash = incoming_input_hash;
+        let record_live_during_fill = !from_fill && st.fill_keeps_live && st.backfilling;
         for f in &self.filters {
             if !f.matches(span) {
                 let record_filtered = replaced_bucket.is_some()
                     || in_ver > 0
+                    || record_live_during_fill
                     || (where_reads_cost
                         && matches!(
                             span.cost_provenance,
@@ -2691,7 +2779,15 @@ impl CompiledRollupView {
         if let Some(rf) = st.retained_from_bucket_ns
             && bucket_start_ns < rf
         {
-            keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+            keep_replacement(
+                st,
+                &lww_key,
+                replaced_bucket,
+                in_ver,
+                marker_bucket,
+                record_live_during_fill,
+                (span.cost_provenance, pricing_hash),
+            );
             return;
         }
         self.encode_group_key(span, key_scratch);
@@ -2768,7 +2864,15 @@ impl CompiledRollupView {
                 }
                 // Late key older than all retained buckets -> drop without overflow drop.
                 st.dropped_old_bucket = true;
-                keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+                keep_replacement(
+                    st,
+                    &lww_key,
+                    replaced_bucket,
+                    in_ver,
+                    marker_bucket,
+                    record_live_during_fill,
+                    (span.cost_provenance, pricing_hash),
+                );
                 return;
             }
             if let Some((_, evicted_map)) = st.buckets.pop_first() {
@@ -2792,7 +2896,15 @@ impl CompiledRollupView {
                 }
                 // Late key targeted the oldest bucket while full with multiple buckets:
                 // oldest bucket was expired cleanly; drop the late key without overflow poison.
-                keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+                keep_replacement(
+                    st,
+                    &lww_key,
+                    replaced_bucket,
+                    in_ver,
+                    marker_bucket,
+                    record_live_during_fill,
+                    (span.cost_provenance, pricing_hash),
+                );
                 return;
             }
         }
@@ -2825,7 +2937,15 @@ impl CompiledRollupView {
         if exceeds_view || !tenant_reserved {
             // Group count, view byte budget, or per-tenant byte budget reached -> overflow drop.
             st.cardinality_overflow_drops = st.cardinality_overflow_drops.saturating_add(1);
-            keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
+            keep_replacement(
+                st,
+                &lww_key,
+                replaced_bucket,
+                in_ver,
+                marker_bucket,
+                record_live_during_fill,
+                (span.cost_provenance, pricing_hash),
+            );
             return;
         }
 
@@ -2984,9 +3104,9 @@ impl CompiledRollupView {
         let check_lost_fill = from_fill && st.refuse_lost_fill_rows;
         for &sp in spans {
             if check_lost_fill {
-                self.note_lost_fill_row_locked(&mut st, sp, None);
+                self.note_lost_fill_row_locked(&mut st, sp, None, &mut scratch);
             }
-            self.ingest_one_locked(&mut st, sp, &mut scratch, budget_mode);
+            self.ingest_one_locked(&mut st, sp, &mut scratch, budget_mode, from_fill);
         }
         if let Some(lsn) = fed_through
             && !spans.is_empty()
@@ -3007,24 +3127,37 @@ impl CompiledRollupView {
     }
 }
 
-/// Keep the version of a span on an exit that adds no contribution — both when it replaced
-/// a previous record (so a replay never retracts the replaced contribution a second time)
-/// and when an explicit LWW version (`version > 0`) arrives before an older version that
-/// would otherwise match the view.
+/// Keep the version of a span on an exit that adds no contribution — when it replaced
+/// a previous record (so a replay never retracts the replaced contribution a second time),
+/// when an explicit LWW version (`version > 0`) arrives before an older version that
+/// would otherwise match the view, or when a new live span arrives during a fill that
+/// keeps live writes ahead of the pinned snapshot.
 fn keep_replacement(
     st: &mut ViewMutableState,
     lww_key: &Option<Vec<u8>>,
     replaced_bucket: Option<u64>,
     version: u64,
     bucket_start_ns: u64,
+    record_live_during_fill: bool,
+    cost_meta: (crate::model::span::CostProvenance, Option<u64>),
 ) {
-    if (replaced_bucket.is_some() || version > 0)
+    let only_live_during_fill =
+        record_live_during_fill && replaced_bucket.is_none() && version == 0;
+    if (replaced_bucket.is_some() || version > 0 || only_live_during_fill)
         && let Some(lk) = lww_key
     {
-        st.insert_seen(
-            lk.clone(),
-            RollupSeenRecord::without_contribution(version, false, bucket_start_ns),
-        );
+        let rec = if only_live_during_fill {
+            RollupSeenRecord::without_contribution_with_cost_meta(
+                version,
+                false,
+                bucket_start_ns,
+                cost_meta.0,
+                cost_meta.1,
+            )
+        } else {
+            RollupSeenRecord::without_contribution(version, false, bucket_start_ns)
+        };
+        st.insert_seen(lk.clone(), rec);
     }
 }
 
@@ -3927,9 +4060,14 @@ impl IncrementalRollupEngine {
             indices.iter().map(|&i| &hidden[i]),
             kr.as_ref(),
         );
+        let mut scratch = Vec::with_capacity(64);
         for &i in indices {
-            fill.view
-                .note_lost_fill_row_locked(&mut st, &hidden[i], missing_by_row.get(&i));
+            fill.view.note_lost_fill_row_locked(
+                &mut st,
+                &hidden[i],
+                missing_by_row.get(&i),
+                &mut scratch,
+            );
         }
         Ok(())
     }
@@ -3983,6 +4121,7 @@ impl IncrementalRollupEngine {
             st.needs_rebuild = false;
             st.fill_durable = false;
             st.refuse_lost_fill_rows = false;
+            st.fill_keeps_live = false;
         }
         Ok(())
     }
@@ -3994,6 +4133,19 @@ impl IncrementalRollupEngine {
         self.registry
             .read()
             .is_ok_and(|reg| reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)))
+    }
+
+    /// Mark a filling or rebuilding view (local storage only, at apply level >=
+    /// `LEVEL_ROLLUP_FILL_KEEPS_LIVE` or standalone) so newer live spans without `_version`
+    /// keep precedence over older stored rows read from the pinned snapshot.
+    pub(crate) fn mark_fill_keeps_live(&self, fill: &RollupBackfill) -> Result<()> {
+        let mut st = fill
+            .view
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        st.fill_keeps_live = true;
+        Ok(())
     }
 
     /// Mark a `CREATE ROLLUP VIEW` fill whose DDL has already committed and runs in the
@@ -4063,6 +4215,7 @@ impl IncrementalRollupEngine {
                 st.needs_rebuild = true;
                 st.fill_durable = false;
                 st.refuse_lost_fill_rows = false;
+                st.fill_keeps_live = false;
             }
             same
         };
@@ -4112,6 +4265,7 @@ impl IncrementalRollupEngine {
             st.needs_rebuild = true;
             st.fill_durable = false;
             st.refuse_lost_fill_rows = false;
+            st.fill_keeps_live = false;
         }
         if let Ok(mut marks) = self.rebuild_marks.lock() {
             marks.insert(key);
@@ -4391,7 +4545,13 @@ impl IncrementalRollupEngine {
                                     && (key.0.is_empty()
                                         || key.0.as_str() == span.routing_tenant().as_ref())
                                 {
-                                    view.ingest_one_locked(&mut state, span, &mut scratch, budget_mode);
+                                    view.ingest_one_locked(
+                                        &mut state,
+                                        span,
+                                        &mut scratch,
+                                        budget_mode,
+                                        false,
+                                    );
                                 }
                             }
                             let hot_len = state.seen.hot_len();
@@ -8003,6 +8163,460 @@ mod record_store_tests {
                     "level 2 rebuild must still answer, got: {res:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fill_keeps_live_version_zero_rejected_where_and_rebuilds_and_runs() {
+        let open_calls_def = || RollupViewDef {
+            name: "open_calls".into(),
+            tenant_id: String::new(),
+            time_bucket_ns: 60 * SEC,
+            group_by_fields: Vec::new(),
+            where_filters: vec![RollupFilter::Eq {
+                field: "status".into(),
+                value: "UNSET".into(),
+            }],
+            metrics: vec![RollupMetricSpec::count()],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        };
+        let status_span = |id: u64, status: crate::model::span::SpanStatus| -> Span {
+            let mut sp = span(id, 5, "m1", 0.0, 0, false);
+            sp.attributes.remove("_version");
+            sp.status = status;
+            sp
+        };
+
+        // Direct begin_backfill + mark_fill_keeps_live: two UNSET stored, one sent live as OK -> 1.
+        for keeps_live in [true, false] {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(open_calls_def()).unwrap();
+            if keeps_live {
+                eng.mark_fill_keeps_live(&fill).unwrap();
+            }
+            feed(&eng, &[status_span(1, crate::model::span::SpanStatus::Ok)]);
+            eng.backfill_batch(
+                &fill,
+                &[
+                    status_span(1, crate::model::span::SpanStatus::Unset),
+                    status_span(2, crate::model::span::SpanStatus::Unset),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let expected = if keeps_live { 1 } else { 2 };
+            assert_eq!(
+                totals(&eng, "open_calls").0,
+                expected,
+                "begin_backfill keeps_live={keeps_live}"
+            );
+        }
+
+        // Through begin_rebuilds + mark_fill_keeps_live -> 1.
+        {
+            let eng = IncrementalRollupEngine::new();
+            let initial = eng.begin_backfill(open_calls_def()).unwrap();
+            eng.finish_backfill(&initial).unwrap();
+            assert!(eng.mark_needs_rebuild("", "open_calls"));
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            eng.mark_fill_keeps_live(&fills[0]).unwrap();
+            feed(&eng, &[status_span(1, crate::model::span::SpanStatus::Ok)]);
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    status_span(1, crate::model::span::SpanStatus::Unset),
+                    status_span(2, crate::model::span::SpanStatus::Unset),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            assert_eq!(totals(&eng, "open_calls").0, 1, "begin_rebuilds keeps live");
+        }
+
+        // With rejected live record spilled to on-disk .rrun run files before backfill_batch -> 1.
+        {
+            let dir = TempDir::new("fill_keeps_live_runs");
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(open_calls_def()).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            feed(&eng, &[status_span(1, crate::model::span::SpanStatus::Ok)]);
+            let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+            std::fs::create_dir_all(&runs_dir).unwrap();
+            let plan = {
+                let mut st = fill.view.state.write().unwrap();
+                st.seen.begin_spill(None, false).unwrap()
+            };
+            let done = plan.write(&runs_dir, "rv1", None, None).unwrap();
+            {
+                let mut st = fill.view.state.write().unwrap();
+                st.seen.finish_spill(done);
+                st.recompute_hot_seen_bytes();
+                assert!(st.seen.has_runs() && st.seen.hot_len() == 0);
+            }
+            eng.backfill_batch(
+                &fill,
+                &[
+                    status_span(1, crate::model::span::SpanStatus::Unset),
+                    status_span(2, crate::model::span::SpanStatus::Unset),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert_eq!(totals(&eng, "open_calls").0, 1, "run-file record keeps live");
+        }
+    }
+
+    #[test]
+    fn fill_keeps_live_version_zero_sum_and_non_retractable_rules() {
+        let v0_span = |id: u64, bucket: u64, cost: f64, status: crate::model::span::SpanStatus| {
+            let mut sp = span(id, bucket, "m1", cost, 0, false);
+            sp.attributes.remove("_version");
+            sp.status = status;
+            sp
+        };
+
+        // SUM(cost_usd) without WHERE: stored 0, sent 5 live -> 5 (with flag), 0 (without flag).
+        for keeps_live in [true, false] {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(view_def("v_sum", &[], Vec::new(), 100))
+                .unwrap();
+            if keeps_live {
+                eng.mark_fill_keeps_live(&fill).unwrap();
+            }
+            feed(
+                &eng,
+                &[v0_span(S, 5, 5.0, crate::model::span::SpanStatus::Ok)],
+            );
+            eng.backfill_batch(
+                &fill,
+                &[v0_span(S, 5, 0.0, crate::model::span::SpanStatus::Ok)],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            let expected_sum = if keeps_live { 5.0 } else { 0.0 };
+            let (cnt, sum) = totals(&eng, "v_sum");
+            assert_eq!(cnt, 1);
+            assert!(
+                (sum - expected_sum).abs() < 1e-9,
+                "keeps_live={keeps_live}: expected sum {expected_sum}, got {sum}"
+            );
+        }
+
+        // Level-3 cluster MAX(cost_usd): unchanged version-0 row during fill does NOT refuse;
+        // changed version-0 row raises max_lost_fill_bucket_ns and obeys MAX_GROUPS eviction.
+        let max_where_def = |name: &str, max_groups: usize| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: Vec::new(),
+            where_filters: vec![RollupFilter::Eq {
+                field: "status".into(),
+                value: "ERROR".into(),
+            }],
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: max_groups,
+            created_ns: 0,
+        };
+
+        // Unchanged row: answers at level 3.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE));
+            let fill = eng.begin_backfill(max_where_def("v_same", 100)).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            let sp = v0_span(S, 5, 5.0, crate::model::span::SpanStatus::Error);
+            feed(&eng, std::slice::from_ref(&sp));
+            eng.backfill_batch(&fill, std::slice::from_ref(&sp)).unwrap();
+            assert!(fill.view.state.read().unwrap().max_lost_fill_bucket_ns.is_none());
+            eng.finish_backfill(&fill).unwrap();
+            assert!(eng.query_rollup("v_same", "", None, &[]).is_ok());
+        }
+
+        // Changed row (status ERROR -> OK) in evicted bucket with MAX_GROUPS 2: waits for
+        // finish_backfill and still answers; in retained bucket: refuses.
+        for (evict, expect_refuse) in [(true, false), (false, true)] {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_KEEPS_LIVE));
+            let fill = eng.begin_backfill(max_where_def("v_max_evict", 2)).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            feed(
+                &eng,
+                &[v0_span(S, 1, 5.0, crate::model::span::SpanStatus::Ok)],
+            );
+            let mut batch = vec![v0_span(S, 1, 20.0, crate::model::span::SpanStatus::Error)];
+            if evict {
+                batch.push(v0_span(2, 2, 5.0, crate::model::span::SpanStatus::Error));
+                batch.push(v0_span(3, 3, 6.0, crate::model::span::SpanStatus::Error));
+                batch.push(v0_span(4, 4, 7.0, crate::model::span::SpanStatus::Error));
+            }
+            eng.backfill_batch(&fill, &batch).unwrap();
+            assert!(
+                !fill.view.state.read().unwrap().stale_non_retractable,
+                "evict={evict}: staleness must wait for finish_backfill"
+            );
+            eng.finish_backfill(&fill).unwrap();
+            let res = eng.query_rollup("v_max_evict", "", None, &[]);
+            if expect_refuse {
+                let err = res.expect_err("retained lost fill row must refuse");
+                assert!(err.to_string().contains("non-retractable"), "got: {err}");
+            } else {
+                assert!(res.is_ok(), "evicted lost fill row must answer: {res:?}");
+            }
+        }
+
+        // Standalone (Direct) with fill_keeps_live keeps live value and does not refuse MAX.
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(max_where_def("v_standalone", 100)).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            feed(
+                &eng,
+                &[v0_span(S, 5, 1.0, crate::model::span::SpanStatus::Error)],
+            );
+            eng.backfill_batch(
+                &fill,
+                &[v0_span(S, 5, 5.0, crate::model::span::SpanStatus::Error)],
+            )
+            .unwrap();
+            eng.finish_backfill(&fill).unwrap();
+            assert!(eng.query_rollup("v_standalone", "", None, &[]).is_ok());
+        }
+    }
+
+    #[test]
+    fn fill_keeps_live_dropped_span_preserves_cost_meta_across_all_four_exits() {
+        const MIN: u64 = 60 * SEC;
+        let bucket_of = |minute: u64| ((BASE_NS + minute * MIN) / MIN) * MIN;
+        let make_def = |name: &str, group_by: &[&str]| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: MIN,
+            group_by_fields: group_by.iter().map(|s| s.to_string()).collect(),
+            where_filters: vec![RollupFilter::Gt {
+                field: "cost_usd".into(),
+                value: 0.01,
+            }],
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 2,
+            created_ns: 0,
+        };
+        let explicit_v0 = |id: u64, minute: u64, model: &str, cost: f64| -> Span {
+            let mut sp = span(id, minute * 60, model, cost, 0, false);
+            sp.attributes.remove("_version");
+            sp.cost_provenance = crate::model::span::CostProvenance::ExplicitLevel2;
+            sp
+        };
+
+        // Exit 1: before retained_from (`bucket_start_ns < rf`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(make_def("v_before_rf", &[])).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 2, "m1", 0.50),
+                    explicit_v0(2, 3, "m1", 0.60),
+                    explicit_v0(3, 4, "m1", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(3)));
+                assert_eq!(st.buckets.len(), 2);
+            }
+            let live = explicit_v0(10, 1, "m1", 0.02);
+            let mut live_auto = explicit_v0(11, 1, "m1", 0.02);
+            live_auto.cost_provenance = crate::model::span::CostProvenance::AutoEstimated;
+            live_auto.input_tokens = 100;
+            live_auto.output_tokens = 50;
+            feed(&eng, &[live.clone(), live_auto.clone()]);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(!st.dropped_old_bucket);
+                assert_eq!(st.cardinality_overflow_drops, 0);
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("before retained_from live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+                assert!(rec.pricing_hash.is_none());
+                let rec_auto = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live_auto))
+                    .expect("before retained_from auto span recorded");
+                assert_eq!(
+                    rec_auto.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                );
+                assert!(rec_auto.pricing_hash.is_some());
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(10, 1, "m1", 0.03), live_auto]);
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            let qr = eng
+                .query_rollup("v_before_rf", "", None, &[])
+                .expect("before retained_from resend must still answer");
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.buckets_scanned, 2);
+            assert_eq!(qr.rows[0].max("max_cost_usd"), Some(0.70));
+        }
+
+        // Exit 2: older than kept buckets (`oldest_ts > bucket_start_ns`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(make_def("v_older_kept", &[])).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 1, "m1", 0.50),
+                    explicit_v0(2, 3, "m1", 0.60),
+                    explicit_v0(3, 4, "m1", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(2)));
+                assert!(!st.dropped_old_bucket);
+            }
+            let live = explicit_v0(20, 2, "m1", 0.02);
+            feed(&eng, std::slice::from_ref(&live));
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.dropped_old_bucket, "must take older-than-kept exit");
+                assert_eq!(st.cardinality_overflow_drops, 0);
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("older-than-kept live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(20, 2, "m1", 0.03)]);
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            let qr = eng
+                .query_rollup("v_older_kept", "", None, &[])
+                .expect("older-than-kept resend must still answer");
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.buckets_scanned, 2);
+            assert_eq!(qr.rows[0].max("max_cost_usd"), Some(0.70));
+        }
+
+        // Exit 3: evicted oldest bucket (`oldest_ts == bucket_start_ns`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(make_def("v_evicted_bucket", &["model"]))
+                .unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 1, "m0", 0.50),
+                    explicit_v0(2, 3, "m1", 0.60),
+                    explicit_v0(3, 4, "m1", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(2)));
+                assert_eq!(st.buckets.len(), 2);
+            }
+            let live = explicit_v0(30, 3, "m2", 0.02);
+            feed(&eng, std::slice::from_ref(&live));
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(
+                    st.retained_from_bucket_ns,
+                    Some(bucket_of(4)),
+                    "must take evicted-bucket exit"
+                );
+                assert_eq!(st.buckets.len(), 1);
+                assert!(!st.dropped_old_bucket);
+                assert_eq!(st.cardinality_overflow_drops, 0);
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("evicted-bucket live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(30, 3, "m2", 0.03)]);
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            let qr = eng
+                .query_rollup("v_evicted_bucket", "", None, &[])
+                .expect("evicted-bucket resend must still answer");
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.buckets_scanned, 1);
+            assert_eq!(qr.rows[0].max("max_cost_usd"), Some(0.70));
+        }
+
+        // Exit 4: view full / MAX_GROUPS overflow (`exceeds_view`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(make_def("v_full_overflow", &["model"]))
+                .unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 1, "m0", 0.50),
+                    explicit_v0(2, 4, "m1", 0.60),
+                    explicit_v0(3, 4, "m2", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(2)));
+                assert_eq!(st.buckets.len(), 1);
+                assert_eq!(st.cardinality_overflow_drops, 0);
+            }
+            let live = explicit_v0(40, 4, "m3", 0.02);
+            feed(&eng, std::slice::from_ref(&live));
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(
+                    st.cardinality_overflow_drops, 1,
+                    "must take MAX_GROUPS overflow exit"
+                );
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("overflow live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(40, 4, "m3", 0.03)]);
+            assert!(
+                !fill.view.state.read().unwrap().stale_non_retractable,
+                "overflow resend must not poison stale_non_retractable"
+            );
+            let err = eng
+                .query_rollup("v_full_overflow", "", None, &[])
+                .expect_err("overflow view reports incomplete");
+            assert!(err.to_string().contains("incomplete"), "got: {err}");
+            assert!(!err.to_string().contains("non-retractable"), "got: {err}");
         }
     }
 
