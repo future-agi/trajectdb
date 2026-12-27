@@ -1531,6 +1531,19 @@ messages = [
     {"role": "user", "content": "first"},
     {"role": "user", "parts": [{"type": "text", "content": "next"}]},
     {"role": "tool", "content": None, "parts": [{"type": "tool_call_response", "id": "c1", "response": "ok"}]},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}
+        ],
+    },
+    {
+        "role": "assistant",
+        "tool_calls": [
+            {"id": "call_2", "type": "function", "function": {"name": "lookup_time", "arguments": "{\"tz\":\"UTC\"}"}}
+        ],
+    },
 ]
 assert mig.map_clickhouse_span({"start_ns": exact_ns, "input": messages})["input_messages"] == messages
 

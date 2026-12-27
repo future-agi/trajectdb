@@ -6897,12 +6897,28 @@ impl ColumnarSegment {
     #[inline]
     fn visit_span_rows(
         raw: &[u8],
-        mut pos: usize,
+        pos: usize,
         count: usize,
         base_row: usize,
         dv: Option<&DeletionVector>,
         mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<()> {
+        let _ = Self::visit_span_rows_until(raw, pos, count, base_row, dv, |row_idx, row| {
+            visit(row_idx, row)?;
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        Ok(())
+    }
+
+    #[inline]
+    fn visit_span_rows_until(
+        raw: &[u8],
+        mut pos: usize,
+        count: usize,
+        base_row: usize,
+        dv: Option<&DeletionVector>,
+        mut visit: impl FnMut(usize, &[u8]) -> Result<std::ops::ControlFlow<()>>,
+    ) -> Result<std::ops::ControlFlow<()>> {
         for row_offset in 0..count {
             let slen = varint::decode_u64(raw, &mut pos)? as usize;
             let row_end = pos
@@ -6916,12 +6932,12 @@ impl ColumnarSegment {
                 (Some(d), Ok(r)) => d.contains(r),
                 _ => false,
             };
-            if !deleted {
-                visit(global_row, &raw[pos..row_end])?;
+            if !deleted && visit(global_row, &raw[pos..row_end])?.is_break() {
+                return Ok(std::ops::ControlFlow::Break(()));
             }
             pos = row_end;
         }
-        Ok(())
+        Ok(std::ops::ControlFlow::Continue(()))
     }
 
     /// DELETE needs both physical row numbers for the local deletion vector
@@ -6930,11 +6946,24 @@ impl ColumnarSegment {
         &self,
         mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let mut block = |section: &str, base| {
+        let _ = self.visit_live_span_bytes_until(|row_idx, row| {
+            visit(row_idx, row)?;
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        Ok(())
+    }
+
+    /// Like [`Self::visit_live_span_bytes`], stopping cleanly without reading further row groups
+    /// when `visit` returns `ControlFlow::Break(())`.
+    pub(crate) fn visit_live_span_bytes_until(
+        &self,
+        mut visit: impl FnMut(usize, &[u8]) -> Result<std::ops::ControlFlow<()>>,
+    ) -> Result<std::ops::ControlFlow<()>> {
+        let mut block = |section: &str, base| -> Result<std::ops::ControlFlow<()>> {
             let raw = decompress_section(&self.read_section_cow(section)?)?;
             let mut pos = 0;
             let count = varint::decode_u64(&raw, &mut pos)? as usize;
-            Self::visit_span_rows(
+            Self::visit_span_rows_until(
                 &raw,
                 pos,
                 count,
@@ -6947,9 +6976,11 @@ impl ColumnarSegment {
             return block("rows", 0);
         }
         for rg in self.read_row_group_dir()? {
-            block(&format!("rg_{}", rg.rg_idx), rg.start_row as usize)?;
+            if block(&format!("rg_{}", rg.rg_idx), rg.start_row as usize)?.is_break() {
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
         }
-        Ok(())
+        Ok(std::ops::ControlFlow::Continue(()))
     }
 
     /// Stateless query scan. Account the compressed section and declared raw

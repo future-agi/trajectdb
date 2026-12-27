@@ -748,22 +748,17 @@ def map_clickhouse_span(row: Dict[str, Any]) -> Dict[str, Any]:
                 isinstance(parsed_in, list)
                 and parsed_in
                 and all(
-                    isinstance(m, dict) and ("content" in m or isinstance(m.get("parts"), list))
+                    isinstance(m, dict)
+                    and (
+                        "role" in m
+                        or "content" in m
+                        or isinstance(m.get("parts"), list)
+                    )
                     for m in parsed_in
                 )
             ):
-                # Pass parts through intact for the server's shared message projection.
-                out["input_messages"] = [
-                    m if isinstance(m.get("parts"), list) else {
-                        "role": str(m.get("role") or "user"),
-                        "content": (
-                            m["content"]
-                            if isinstance(m["content"], str)
-                            else json.dumps(m["content"], sort_keys=True)
-                        ),
-                    }
-                    for m in parsed_in
-                ]
+                # Pass message dicts through intact for the server's shared message projection.
+                out["input_messages"] = parsed_in
                 out["input_text"] = (
                     raw_input
                     if isinstance(raw_input, str)
