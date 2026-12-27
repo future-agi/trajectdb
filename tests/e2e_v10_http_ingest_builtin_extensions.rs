@@ -692,11 +692,13 @@ fn test_delete_added_columns_http_ingest_matrix() {
         }
 
         // 4. tier String DEFAULT 'free': tier IS NULL -> 0, tier = 'free' -> 2,
-        //    tier = 'free' AND SEARCH_TEXT('free') -> 0
+        //    tier = 'free' AND whole-row text searches for 'free' -> 0
         for (pred, expected) in [
             ("tier IS NULL", 0i64),
             ("tier = 'free'", 2i64),
             ("tier = 'free' AND SEARCH_TEXT('free')", 0i64),
+            ("tier = 'free' AND PHRASE_SEARCH('free')", 0i64),
+            ("tier = 'free' AND FUZZY_SEARCH('free')", 0i64),
         ] {
             for sql in delete_forms(pred) {
                 let tdb = TempDb::open("del_tier_default");
@@ -799,6 +801,91 @@ fn test_delete_added_columns_http_ingest_matrix() {
                 vec!["only_region", "only_svc", "both"],
                 "flushed={flushed} sql={sql}: wrong surviving spans"
             );
+        }
+
+        // 8. Dotted JSON column name with nested path: `app.team` JSON,
+        //    WHERE app.team.region IS NULL removes the 2 spans without region and keeps the 1 with it.
+        for sql in delete_forms("app.team.region IS NULL") {
+            let tdb = TempDb::open("del_app_team_json_nested");
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN `app.team` JSON")
+                .expect("add app.team JSON");
+            let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+            let rows = [
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"s1\",\"app.team\":{{\"region\":\"eu\"}},\"start_ns\":{START_LLM_NS}}}"
+                ),
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_RERANK}\",\"name\":\"s2\",\"app.team\":{{\"owner\":\"ops\"}},\"start_ns\":{START_RERANK_NS}}}"
+                ),
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_GEN}\",\"name\":\"s3\",\"start_ns\":{START_GEN_NS}}}"
+                ),
+            ];
+            Route::Json.post(&http.addr, &rows);
+            http.stop();
+            if flushed {
+                flush_to_segments(&tdb, "del_app_team_json_nested");
+            }
+            let deleted = delete_count(&tdb.db, &sql);
+            assert_eq!(deleted, 2, "flushed={flushed} sql={sql}: deleted mismatch");
+            let remaining_names: Vec<String> = tdb
+                .db
+                .query("SELECT name FROM spans ORDER BY start_ns")
+                .expect("select remaining")
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                remaining_names,
+                vec!["s1"],
+                "flushed={flushed} sql={sql}: wrong surviving spans"
+            );
+        }
+
+        // 9. Added column sharing a built-in name (`input_text`): when a span keeps its built-in
+        //    value from `input_messages`, whole-row text search must still search `input_text`.
+        for pred in [
+            "input_text != '' AND NOT SEARCH_TEXT('keep')",
+            "input_text != '' AND NOT PHRASE_SEARCH('please keep')",
+            "input_text != '' AND NOT FUZZY_SEARCH('please')",
+        ] {
+            for sql in delete_forms(pred) {
+                let tdb = TempDb::open("del_builtin_input_text_search");
+                tdb.db
+                    .query("ALTER TABLE spans ADD COLUMN input_text String")
+                    .expect("add input_text");
+                let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                let rows = [
+                    format!(
+                        "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"keep_span\",\"input_messages\":[{{\"role\":\"user\",\"content\":\"please keep\"}}],\"start_ns\":{START_LLM_NS}}}"
+                    ),
+                    format!(
+                        "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_RERANK}\",\"name\":\"drop_span\",\"input_messages\":[{{\"role\":\"user\",\"content\":\"other message\"}}],\"start_ns\":{START_RERANK_NS}}}"
+                    ),
+                ];
+                Route::Json.post(&http.addr, &rows);
+                http.stop();
+                if flushed {
+                    flush_to_segments(&tdb, "del_builtin_input_text_search");
+                }
+                let deleted = delete_count(&tdb.db, &sql);
+                assert_eq!(deleted, 1, "flushed={flushed} sql={sql}: deleted mismatch");
+                let remaining_names: Vec<String> = tdb
+                    .db
+                    .query("SELECT name FROM spans ORDER BY start_ns")
+                    .expect("select remaining")
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    remaining_names,
+                    vec!["keep_span"],
+                    "flushed={flushed} sql={sql}: kept built-in input_text span must stay"
+                );
+            }
         }
     }
 }

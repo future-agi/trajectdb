@@ -14192,7 +14192,10 @@ impl ShardRaftGroup {
         may_have_run_before: bool,
         migration_entry_progress: Option<(u32, HashSet<String>)>,
     ) -> Result<ApplyEntryOutcome> {
-        let is_migration = migration_entry_progress.is_some();
+        let is_migration = matches!(
+            &cmd,
+            MultiRaftCmd::ApplyLocalHttpWrite { path, .. } if is_migration_path(path)
+        );
         let shared_store = self.db.is_shared_raft_store()?;
         let _raft_apply_scope =
             ScopedRaftApplyEntry::enter_with_key_tracking(self.shard_id, entry.index, shared_store);
