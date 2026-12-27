@@ -938,7 +938,8 @@ pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 /// to internal output names and restores the visible column names afterwards (except for queries
 /// with window functions, `WITH ROLLUP`, wildcards, or a lookup on the shadowed alias). Qualified
 /// `LIMIT BY` columns that do not equal a select item check the full written name in the source
-/// row first.
+/// row first. A statement that needed one of these rewrites reads the spans, not a materialized
+/// view.
 /// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 merge planner behaviour.
 pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 
