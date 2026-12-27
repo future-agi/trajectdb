@@ -1191,7 +1191,7 @@ fn is_virtual_catalog_table_lower(low: &str) -> bool {
     false
 }
 
-fn is_bare_virtual_pg_catalog_table_lower(low: &str) -> bool {
+pub(crate) fn is_bare_virtual_pg_catalog_table_lower(low: &str) -> bool {
     matches!(
         low,
         "pg_class"

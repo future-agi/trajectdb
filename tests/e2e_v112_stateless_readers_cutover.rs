@@ -1074,7 +1074,11 @@ fn test_02_coordinator_stateless_readers_hrw_failover_headers_drift_broadcast_me
         assert_eq!(cnt, 2, "{label} must receive broadcast-replicated end_users rows: {sb}");
     }
 
-    // Querying `end_users` through Coordinator MUST return 2 (single-shard read, NOT duplicated 4!)
+    // Querying `end_users` through Coordinator MUST return 2 (single-shard read, NOT duplicated 4!).
+    // Because a coordinator reads a table on `--broadcast-dimension-tables` from one shard only,
+    // an export of an already-listed table must NOT go through the coordinator (which would drop
+    // rows present only on other shards); take the rows from their source (such as phase 1 staging
+    // files) or from every shard directly before TRUNCATE.
     let (cc, cb) = http_req(
         &coord.addr,
         "POST",

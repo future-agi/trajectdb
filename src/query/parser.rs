@@ -23,6 +23,54 @@ const MAX_PARSE_DEPTH: usize = 64;
 const MAX_BINARY_CHAIN_DEPTH: usize = 128;
 const MAX_BOOLEAN_TERMS: usize = 128;
 
+/// Map a lowercase bare table identifier to its built-in `TableRef`, if it is a direct built-in
+/// table name or alias recognized by the SQL parser.
+pub(crate) fn builtin_table_ref_for_lower(low: &str) -> Option<TableRef> {
+    Some(match low {
+        "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2" => {
+            TableRef::Spans
+        }
+        "traces" | "tracer_trace" => TableRef::Traces,
+        "conversations" | "sessions" | "trace_sessions" => TableRef::Conversations,
+        "users" | "end_users" => TableRef::Users,
+        "scores"
+        | "eval_results"
+        | "annotations"
+        | "tracer_eval_logger"
+        | "tracer_eval_logger_v2"
+        | "model_hub_score" => TableRef::Scores,
+        "datasets" => TableRef::Datasets,
+        "experiments" | "dataset_runs" => TableRef::Experiments,
+        "checkpoints" => TableRef::Checkpoints,
+        "prompt_cache_stats" => TableRef::PromptCacheStats,
+        "memories" => TableRef::Memories,
+        "generations" => TableRef::Generations,
+        "rl_signals" => TableRef::RlSignals,
+        "sensor_frames" => TableRef::SensorFrames,
+        "plans" => TableRef::Plans,
+        "media_assets" | "media" => TableRef::MediaAssets,
+        "computer_actions" | "computer_use" => TableRef::ComputerActions,
+        "voice_sessions" | "calls" => TableRef::VoiceSessions,
+        "voice_turns" => TableRef::VoiceTurns,
+        "media_tracks" | "streams" => TableRef::MediaTracks,
+        "storage_tiers" | "tiers" => TableRef::StorageTiers,
+        "query_log" | "system.query_log" => TableRef::QueryLog,
+        "table_stats" | "pg_stats" => TableRef::TableStats,
+        "attribute_catalog" | "observed_attribute_keys" | "property_definition_catalog" => {
+            TableRef::AttributeCatalog
+        }
+        _ => return None,
+    })
+}
+
+/// Built-in table name and alias check shared by the parser and coordinator. Covers every bare
+/// lowercase table name that resolves to a built-in `TableRef` when no physical custom table of
+/// that name exists.
+pub(crate) fn is_builtin_table_name_lower(low: &str) -> bool {
+    builtin_table_ref_for_lower(low).is_some()
+        || matches!(low, "dataset" | "experiment" | "rollout_forest")
+}
+
 pub fn parse_query(sql: &str) -> Result<Statement> {
     parse_query_with_dialect(sql, SqlDialect::Standard)
 }
@@ -6463,20 +6511,8 @@ impl Parser<'_> {
         // Classify aliases by their bare name, but retain the full reference for binding
         // before the planner can choose a built-in, join or custom-table fast path.
         let raw_opt = Some(name);
-        let tref = match bare_name.to_ascii_lowercase().as_str() {
-            "spans" | "observations" | "tracer_observation_span" | "tracer_observation_span_v2" => {
-                TableRef::Spans
-            }
-            "traces" | "tracer_trace" => TableRef::Traces,
-            "conversations" | "sessions" | "trace_sessions" => TableRef::Conversations,
-            "users" | "end_users" => TableRef::Users,
-            "scores"
-            | "eval_results"
-            | "annotations"
-            | "tracer_eval_logger"
-            | "tracer_eval_logger_v2"
-            | "model_hub_score" => TableRef::Scores,
-            "datasets" => TableRef::Datasets,
+        let bare_lower = bare_name.to_ascii_lowercase();
+        let tref = match bare_lower.as_str() {
             "dataset" => {
                 if !matches!(self.peek(), Token::LParen) {
                     return Ok((TableRef::Datasets, raw_opt));
@@ -6503,7 +6539,6 @@ impl Parser<'_> {
                     None,
                 ));
             }
-            "experiments" | "dataset_runs" => TableRef::Experiments,
             "experiment" => {
                 if !matches!(self.peek(), Token::LParen) {
                     return Ok((TableRef::Experiments, raw_opt));
@@ -6515,8 +6550,6 @@ impl Parser<'_> {
                 }
                 return Ok((TableRef::ExperimentNamed { id }, None));
             }
-            "checkpoints" => TableRef::Checkpoints,
-            "prompt_cache_stats" => TableRef::PromptCacheStats,
             "rollout_forest" => {
                 let mut prompt_group = None;
                 let mut project_id = None;
@@ -6587,22 +6620,6 @@ impl Parser<'_> {
                     hydrate_top_k,
                 }
             }
-            "memories" => TableRef::Memories,
-            "generations" => TableRef::Generations,
-            "rl_signals" => TableRef::RlSignals,
-            "sensor_frames" => TableRef::SensorFrames,
-            "plans" => TableRef::Plans,
-            "media_assets" | "media" => TableRef::MediaAssets,
-            "computer_actions" | "computer_use" => TableRef::ComputerActions,
-            "voice_sessions" | "calls" => TableRef::VoiceSessions,
-            "voice_turns" => TableRef::VoiceTurns,
-            "media_tracks" | "streams" => TableRef::MediaTracks,
-            "storage_tiers" | "tiers" => TableRef::StorageTiers,
-            "query_log" | "system.query_log" => TableRef::QueryLog,
-            "table_stats" | "pg_stats" => TableRef::TableStats,
-            "attribute_catalog" | "observed_attribute_keys" | "property_definition_catalog" => {
-                TableRef::AttributeCatalog
-            }
             "parquet" if matches!(self.peek(), Token::LParen) => {
                 self.advance();
                 let uri = self.expect_str_or_ident()?;
@@ -6633,7 +6650,8 @@ impl Parser<'_> {
                 }
                 return Ok((TableRef::RollupView { name: view_name }, None));
             }
-            _ => TableRef::MaterializedView(bare_name),
+            other => builtin_table_ref_for_lower(other)
+                .unwrap_or(TableRef::MaterializedView(bare_name)),
         };
         Ok((tref, raw_opt))
     }
