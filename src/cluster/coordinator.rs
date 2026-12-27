@@ -10064,6 +10064,7 @@ fn try_route_dict_builtin_sql_insert(
         ctx.fwd_hdrs,
         true,
         Some(&sql_forward),
+        false,
     );
     if resp.status == 200 {
         let mut out = BTreeMap::new();
@@ -10153,8 +10154,10 @@ fn try_route_sql_insert_with_dict_leader_timeout(
     let span_branch = if is_builtin_span { branch_target } else { None };
     let url_branch_is_main = is_builtin_span
         && span_branch.is_none()
-        && parse_query_param(&req.query, "branch")
-            .is_some_and(|b| b.trim() == crate::storage::branching::MAIN_BRANCH);
+        && parse_query_param(&req.query, "branch").is_some_and(|b| {
+            let trimmed = b.trim();
+            trimmed.is_empty() || trimmed == crate::storage::branching::MAIN_BRANCH
+        });
     let is_builtin_score =
         in_default_db && crate::query::executor::is_builtin_score_insert_table(&table);
     let bare_table = table.clone();
@@ -10470,6 +10473,7 @@ fn try_route_sql_insert_with_dict_leader_timeout(
             &insert_fwd_hdrs,
             true,
             None,
+            span_branch.is_some(),
         )
     };
     if resp.status == 200 {
@@ -27976,9 +27980,11 @@ fn route_clickhouse_jsoneachrow_insert(
         fwd_hdrs,
         false,
         None,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_clickhouse_jsoneachrow_insert_inner(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -27987,6 +27993,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     fwd_hdrs: &[(String, String)],
     skip_dict_lookup: bool,
     sql_insert: Option<&SqlInsertShardForward>,
+    branch_given: bool,
 ) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return coord_clickhouse_error(
@@ -28869,9 +28876,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 );
             }
         };
-        let has_branch_target = extract_header_value(fwd_hdrs, "x-trajectdb-branch")
-            .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH);
-        let allow_direct_multiraft = !has_branch_target
+        let allow_direct_multiraft = !branch_given
             && state.can_use_direct_multiraft_write(req, ch_span_role.as_deref());
         let outcomes: Vec<ChShardInsertOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = jobs
@@ -67073,7 +67078,7 @@ None,
         );
         let req = credentialed_write("/api/v1/query", b"");
         let fwd_hdrs = vec![("Idempotency-Key".to_string(), "k-alt-1000".to_string())];
-        let resp = try_route_sql_insert(coord.state(), &req, &sql, &fwd_hdrs)
+        let resp = try_route_sql_insert(coord.state(), &req, &sql, &fwd_hdrs, None)
             .expect("dict insert must be handled");
         assert_eq!(
             resp.status,
@@ -67107,10 +67112,10 @@ None,
         let short_sql = format!(
             "INSERT INTO spans (trace_id, span_id, name, model) VALUES ('{t_s1}', '0000000000009999', dictGet('labels', 'value', 'a'))"
         );
-        let resp2 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs)
+        let resp2 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs, None)
             .expect("short dict insert must be handled");
         assert_eq!(resp2.status, 200);
-        let resp3 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs)
+        let resp3 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs, None)
             .expect("retry of short dict insert must be handled");
         assert_eq!(resp3.status, 200);
         let writes_after = s1_writes.lock().unwrap().clone();

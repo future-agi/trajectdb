@@ -10921,3 +10921,229 @@ fn test_multiraft_coordinator_edge_sync_keyed_blob_memory_without_id_idempotent(
     drop(dbs);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_multiraft_coordinator_sql_insert_ch_mcp_and_empty_url_branch_land_on_main() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::server::http::spawn_server;
+
+    let raw_http = |addr: &str,
+                    method: &str,
+                    path: &str,
+                    body: &[u8],
+                    extra_headers: &[(&str, &str)]|
+     -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect coordinator");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        let mut has_ct = false;
+        for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_ct {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("http header separator");
+        let header_str = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = header_str
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let resp_body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+        (status, resp_body)
+    };
+
+    let dir = make_temp_dir("mr_coord_sql_insert_ch_mcp_empty_branch");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg = MultiRaftNodeConfig::new(
+            node_id,
+            "127.0.0.1:0",
+            dir.join(format!("node_{node_id}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    let mut servers = Vec::new();
+    let mut http_eps = Vec::new();
+    let mut mr_reps = Vec::new();
+    for node in &nodes {
+        let nid = node.node_id();
+        let peers = peer_map_for(&nodes, nid);
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_n{nid}_s0")))).expect("open db"),
+        );
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 2).expect("spawn http");
+        let http_url = format!("http://{}", srv.addr);
+        http_eps.push(http_url.clone());
+        mr_reps.push(ShardReplicaEndpoint::new(
+            nid,
+            0,
+            http_url,
+            node.addr().to_string(),
+        ));
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            nid,
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{nid}/shard_0")),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+        servers.push(srv);
+    }
+
+    let _leader = wait_leader(&nodes, Duration::from_secs(10));
+    let mut ccfg = CoordinatorConfig::new("127.0.0.1:0", vec![(0, http_eps)]);
+    let router = Arc::new(MultiRaftRouter::with_replicas(mr_reps));
+    ccfg.multi_raft_router = Some(router.clone());
+    let coord = spawn_coordinator_with_config(ccfg).expect("spawn coordinator");
+    let caddr = coord.addr.to_string();
+
+    // Create branch `exp` on the cluster.
+    let (st, body) = raw_http(
+        &caddr,
+        "POST",
+        "/api/v1/branches",
+        br#"{"name":"exp"}"#,
+        &[],
+    );
+    assert!(
+        (200..300).contains(&st),
+        "create branch exp failed: {st} {body}"
+    );
+
+    let now_ns: u64 = 1_760_000_000_000_000_000;
+    let hdr_exp = &[("X-TrajectDB-Branch", "exp")];
+    let hdr_exp_text = &[
+        ("X-TrajectDB-Branch", "exp"),
+        ("Content-Type", "text/plain; charset=utf-8"),
+    ];
+
+    // 1. POST / with VALUES + X-TrajectDB-Branch: exp -> lands on main on all 3 servers.
+    let sql_vals = format!(
+        "INSERT INTO spans (trace_id, span_id, name, start_ns, end_ns) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '0000000000000001', 'ch_vals', {now_ns}, {})",
+        now_ns + 1_000
+    );
+    let (st, body) = raw_http(&caddr, "POST", "/", sql_vals.as_bytes(), hdr_exp_text);
+    assert_eq!(st, 200, "POST / VALUES failed: {st} {body}");
+
+    // 2. POST / with FORMAT JSONEachRow + X-TrajectDB-Branch: exp -> lands on main on all 3 servers.
+    let ch_ndjson = format!(
+        "INSERT INTO spans FORMAT JSONEachRow\n{{\"trace_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"span_id\":\"0000000000000002\",\"name\":\"ch_json\",\"start_ns\":{now_ns},\"end_ns\":{}}}\n",
+        now_ns + 1_000
+    );
+    let (st, body) = raw_http(&caddr, "POST", "/", ch_ndjson.as_bytes(), hdr_exp_text);
+    assert_eq!(st, 200, "POST / JSONEachRow failed: {st} {body}");
+
+    // 3. POST /mcp trajectdb_query_sql + X-TrajectDB-Branch: exp -> lands on main on all 3 servers.
+    let mcp_sql = format!(
+        "INSERT INTO spans (trace_id, span_id, name, start_ns, end_ns) VALUES ('cccccccccccccccccccccccccccccccc', '0000000000000003', 'mcp_vals', {now_ns}, {})",
+        now_ns + 1_000
+    );
+    let mcp_body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{}"}}}}}}"#,
+        mcp_sql
+    );
+    let (st, body) = raw_http(&caddr, "POST", "/mcp", mcp_body.as_bytes(), hdr_exp);
+    assert_eq!(st, 200, "POST /mcp failed: {st} {body}");
+    assert!(
+        !body.contains("\"isError\":true"),
+        "POST /mcp returned tool error: {body}"
+    );
+
+    // 4. POST /api/v1/query?branch= (empty) + X-TrajectDB-Branch: exp -> empty query param wins over header and lands on main.
+    let q_sql = format!(
+        "INSERT INTO spans (trace_id, span_id, name, start_ns, end_ns) VALUES ('dddddddddddddddddddddddddddddddd', '0000000000000004', 'empty_q_branch', {now_ns}, {})",
+        now_ns + 1_000
+    );
+    let q_body = format!(r#"{{"query":"{}"}}"#, q_sql);
+    let (st, body) = raw_http(
+        &caddr,
+        "POST",
+        "/api/v1/query?branch=",
+        q_body.as_bytes(),
+        hdr_exp,
+    );
+    assert_eq!(st, 200, "POST /api/v1/query?branch= failed: {st} {body}");
+
+    let max_commit = nodes
+        .iter()
+        .map(|n| n.shard_status(0).unwrap().commit_index)
+        .max()
+        .unwrap();
+    wait_all_replicas_applied(&nodes, max_commit, Duration::from_secs(10));
+
+    let expected = vec![
+        "ch_json".to_string(),
+        "ch_vals".to_string(),
+        "empty_q_branch".to_string(),
+        "mcp_vals".to_string(),
+    ];
+    for (idx, db) in dbs.iter().enumerate() {
+        let main_rows: Vec<String> = db
+            .query("SELECT name FROM spans ORDER BY name")
+            .unwrap()
+            .rows
+            .into_iter()
+            .filter_map(|r| r[0].as_str().map(ToString::to_string))
+            .collect();
+        assert_eq!(
+            main_rows, expected,
+            "replica {idx}: all 4 rows must land on main"
+        );
+        let exp_rows: Vec<String> = db
+            .query_on_branch("SELECT name FROM spans ORDER BY name", "exp")
+            .unwrap()
+            .rows
+            .into_iter()
+            .filter_map(|r| r[0].as_str().map(ToString::to_string))
+            .collect();
+        assert!(
+            exp_rows.is_empty(),
+            "replica {idx}: branch exp must receive no rows, got {exp_rows:?}"
+        );
+    }
+
+    drop(coord);
+    drop(servers);
+    for n in &nodes {
+        n.stop();
+    }
+    drop(nodes);
+    drop(router);
+    drop(dbs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
