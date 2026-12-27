@@ -332,13 +332,16 @@ class TestKeysetPaginationAndCutoffUtc(unittest.TestCase):
                         "seq": "UInt64",
                     },
                 )
-                self.assertEqual(len(captured), 1)
+                self.assertEqual(len(captured), 2)
                 expected_expr = f"toDateTime64('{expected_lit}', 9, 'UTC')"
-                self.assertIn(f"`event_time` > {expected_expr}", captured[0])
+                self.assertIn("SELECT count() AS cursor_key_rows", captured[0])
                 self.assertIn(f"`event_time` = {expected_expr}", captured[0])
                 self.assertNotIn(f"'{cursor_ts}'", captured[0])
-                self.assertIn("`tenant_id` = 'acme'", captured[0])
-                self.assertIn("`seq` >= 7", captured[0])
+                self.assertIn(f"`event_time` > {expected_expr}", captured[1])
+                self.assertIn(f"`event_time` = {expected_expr}", captured[1])
+                self.assertNotIn(f"'{cursor_ts}'", captured[1])
+                self.assertIn("`tenant_id` = 'acme'", captured[1])
+                self.assertIn("`seq` >= 7", captured[1])
 
     def test_pre_1970_span_and_custom_keyset_cursors_do_not_clamp_to_epoch(self):
         captured: List[str] = []
@@ -378,10 +381,13 @@ class TestKeysetPaginationAndCutoffUtc(unittest.TestCase):
                     custom_order_cols=("ts",),
                     custom_order_col_types={"ts": col_type},
                 )
-                self.assertEqual(len(captured), 1)
+                self.assertEqual(len(captured), 2)
                 expected_expr = f"toDateTime64('{expected_lit}', 9, 'UTC')"
-                self.assertIn(f"(`ts` >= {expected_expr} OR `ts` IS NULL)", captured[0])
+                self.assertIn("SELECT count() AS cursor_key_rows", captured[0])
+                self.assertIn(f"`ts` = {expected_expr}", captured[0])
                 self.assertNotIn("1970-01-01", captured[0])
+                self.assertIn(f"(`ts` >= {expected_expr} OR `ts` IS NULL)", captured[1])
+                self.assertNotIn("1970-01-01", captured[1])
 
         captured.clear()
         ch.fetch_batch_keyset(
@@ -469,6 +475,10 @@ class TestKeysetPaginationAndCutoffUtc(unittest.TestCase):
                 if "FROM system.parts" in sql:
                     cnt = self.conn.execute("SELECT COUNT(*) FROM `historical_events`").fetchone()[0]
                     return [{"partition_key": "all", "total_rows": cnt}]
+                if sql.strip().upper().startswith("SELECT COUNT()"):
+                    cnt_sql = re.sub(r"\bFINAL\b", "", sql).replace("count()", "COUNT(*)")
+                    cnt = self.conn.execute(cnt_sql).fetchone()[0]
+                    return [{"total_rows": cnt}]
                 sqlite_sql = re.sub(r"\bFINAL\b", "", sql)
                 out: List[Dict[str, Any]] = []
                 for row in self.conn.execute(sqlite_sql).fetchall():
@@ -1018,6 +1028,10 @@ class TestResumeUpgradeCursorGuardAndSpanTypeGating(unittest.TestCase):
                 if "FROM system.parts" in sql:
                     cnt = self.conn.execute("SELECT COUNT(*) FROM `zoned_events`").fetchone()[0]
                     return [{"partition_key": "all", "total_rows": cnt}]
+                if sql.strip().upper().startswith("SELECT COUNT()"):
+                    cnt_sql = re.sub(r"\bFINAL\b", "", sql).replace("count()", "COUNT(*)")
+                    cnt = self.conn.execute(cnt_sql).fetchone()[0]
+                    return [{"total_rows": cnt}]
                 sqlite_sql = re.sub(r"\bFINAL\b", "", sql)
                 out: List[Dict[str, Any]] = []
                 for row in self.conn.execute(sqlite_sql).fetchall():
@@ -1922,6 +1936,16 @@ class TestHumanScoreMigrationPreservation(unittest.TestCase):
                     rows = [r for r in rows if str(r.get("id") or "") > last_id]
                 return rows[:batch_size]
 
+            def count_partition_rows(
+                self,
+                table: str,
+                partition_mode: str,
+                partition_key: str,
+                effective_cutoff_ts: str = "",
+                cutoff_ts_col: str = "",
+            ) -> int:
+                return len(table_partitions.get(table, {}).get(partition_key, []))
+
         return FakeScoresCH()
 
     def test_resume_after_partial_human_batch(self):
@@ -2441,6 +2465,16 @@ class TestEmptyTraceScoreMigration(unittest.TestCase):
                 if last_id:
                     rows = [r for r in rows if str(r.get("id") or "") > last_id]
                 return rows[:batch_size]
+
+            def count_partition_rows(
+                self,
+                table: str,
+                partition_mode: str,
+                partition_key: str,
+                effective_cutoff_ts: str = "",
+                cutoff_ts_col: str = "",
+            ) -> int:
+                return len(table_partitions.get(table, {}).get(partition_key, []))
 
         return FakeScoresCH()
 

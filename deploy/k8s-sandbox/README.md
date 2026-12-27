@@ -8,11 +8,12 @@ This bundle provisions a **100% isolated, production-mirrored Kubernetes staging
 2. **Default-Deny Cross-Namespace NetworkPolicy (`sandbox-isolate-egress-block-prod`)**: Blocks pod-to-pod egress to every other namespace (including `production`, `trajectdb`, `clickhouse`, `default`) and blocks RFC1918 cluster-internal production CIDRs, permitting only:
    - Intra-namespace traffic inside `trajectdb-sandbox`
    - Cluster DNS (`kube-system:53`)
+   - Prometheus Pushgateway metrics egress to `monitoring:9091` (plus Prometheus scrape ingress from `monitoring` on `:8081`, `:9108`, and `:9091`)
    - External HTTPS (`:443`) for the dedicated sandbox S3 bucket and container registries
 3. **Namespace ResourceQuota**: Caps total sandbox CPU/memory/PVCs/pods so replay or soak jobs cannot starve a shared staging cluster.
 4. **Zero Kubernetes API Permissions on Jobs**: Both `trajectdb-sandbox-shadow-diff` and `trajectdb-sandbox-soak` set `automountServiceAccountToken: false` and require zero `Role`/`ClusterRole` bindings.
 5. **Hardened ClickHouse Sandbox Credentials**:
-   - The `sandbox` user (used by `shadow-diff-cronjob.yaml`) is strictly `<readonly>1</readonly>` with `<access_management>0</access_management>`.
+   - The `sandbox` user (used by `shadow-diff-cronjob.yaml`) uses `<readonly>2</readonly>` with `<constraints>` capping `max_memory_usage`, `max_bytes_to_read`, and `max_execution_time` and `<access_management>0</access_management>`.
    - A separate `sandbox_loader` user (`<access_management>0</access_management>`) is used strictly for importing anonymized snapshot data.
    - Both users are restricted to cluster-local private/loopback CIDRs (never `::/0`) and read passwords exclusively from Kubernetes Secret `clickhouse-sandbox-creds` via environment variables (never hardcoded or passed on CLI argv).
 
@@ -24,7 +25,7 @@ This bundle provisions a **100% isolated, production-mirrored Kubernetes staging
 | `clickhouse-sandbox.yaml` | Ephemeral ClickHouse `StatefulSet` + `Service` (`:8123` HTTP, `:9000` Native TCP) with read-only `sandbox` profile, private CIDR restriction, and Secret-backed credentials |
 | `trajectdb-values-sandbox.yaml` | Helm values overlay for `deploy/helm/trajectdb`: 3-replica Multi-Raft, TLS 1.3 mTLS, ClickHouse Native TCP `:9000`, KMS encryption, Prometheus `ServiceMonitor`, staging resource limits |
 | `shadow-diff-cronjob.yaml` | Scheduled `CronJob` (`python:3.12-slim`) running `deploy/migration/clickhouse_to_trajectdb.py --shadow-diff` using env-injected Secret credentials and emitting Prometheus pass/mismatch metrics |
-| `sandbox-soak-job.yaml` | Kubernetes `Job` (`python:3.12-slim` + `ghcr.io/future-agi/trajectdb:v1.12.0` initContainer staging the binary) running `deploy/sandbox/run_full_sandbox_validation.py` in `embedded` or `cluster` soak mode with zero K8s RBAC |
+| `sandbox-soak-job.yaml` | Kubernetes `Job` (`python:3.12-slim` + `ghcr.io/future-agi/trajectdb:v1.12.0` initContainer staging the binary) running `deploy/sandbox/run_full_sandbox_validation.py` in `embedded` or `cluster` soak mode with zero K8s RBAC (defaults `SOAK_SKIP_NATIVE_TCP="true"` to pass `--skip-native-tcp` on `python:3.12-slim`; set `"false"` when using an image with `clickhouse-driver[lz4]`) |
 | `kustomization.yaml` | Kustomize assembly for `namespace.yaml`, `clickhouse-sandbox.yaml`, `shadow-diff-cronjob.yaml`, and `sandbox-soak-job.yaml` |
 
 ---

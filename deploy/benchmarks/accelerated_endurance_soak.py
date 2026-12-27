@@ -394,19 +394,38 @@ def post_rebalance_schedule(duration: float, rebalance_done_at: float) -> dict:
     }
 
 
-def build_verdict(chaos_events: list, audit_checks: list, rss_bound: tuple, fd_bound: tuple,
-                  lsof_available: bool):
+def build_verdict(
+    chaos_events: list,
+    audit_checks: list,
+    rss_bound: tuple,
+    fd_bound: tuple,
+    lsof_available: bool,
+    *,
+    queries_ok: int | None = None,
+    query_errors_by_phase: dict | None = None,
+    write_errors_by_phase: dict | None = None,
+):
     """Build `checks_run` and the verdict from the steps and checks that actually ran.
 
     Returns (checks_run, verdict, exit_code). Raises SoakAuditError when a scheduled chaos step
-    did not run, when the RSS bound was not evaluated, or when the open-FD bound was not evaluated
-    although `lsof` is installed. Without `lsof` the FD bound cannot be measured: the verdict is
-    INCOMPLETE with exit code 2, never PASS.
+    did not run, when reader queries failed to make progress or errored outside chaos windows,
+    when writes errored outside chaos windows, when the RSS bound was not evaluated, or when
+    the open-FD bound was not evaluated although `lsof` is installed.
     """
     ran = [e["event"] for e in chaos_events if e.get("status") == "ok"]
     missing = [name for name in REQUIRED_CHAOS_EVENTS if name not in ran]
     if missing:
         raise SoakAuditError(f"chaos steps did not run: {missing} (ran: {ran})")
+    if queries_ok is not None and queries_ok <= 0:
+        raise SoakAuditError(f"reader queries made zero progress (queries_ok={queries_ok})")
+    if query_errors_by_phase and int(query_errors_by_phase.get("steady", 0)) > 0:
+        raise SoakAuditError(
+            f"steady-state query errors occurred outside chaos windows: {query_errors_by_phase}"
+        )
+    if write_errors_by_phase and int(write_errors_by_phase.get("steady", 0)) > 0:
+        raise SoakAuditError(
+            f"steady-state write errors occurred outside chaos windows: {write_errors_by_phase}"
+        )
     rss_status, rss_detail = rss_bound
     if rss_status != "checked":
         raise SoakAuditError(f"RSS bound was not checked: {rss_detail}")
@@ -416,11 +435,34 @@ def build_verdict(chaos_events: list, audit_checks: list, rss_bound: tuple, fd_b
             f"open-FD bound was not checked although lsof is installed: {fd_detail}"
         )
     checks_run = [f"chaos:{name}" for name in ran] + list(audit_checks)
+    if queries_ok is not None:
+        checks_run.append("reader_queries_succeeded")
+    if query_errors_by_phase is not None:
+        checks_run.append("zero_steady_state_query_errors")
+    if write_errors_by_phase is not None:
+        checks_run.append("zero_steady_state_write_errors")
     checks_run.append(f"rss_within_{RESOURCE_GROWTH_BOUND}x_post_rebalance_baseline")
     if fd_status != "checked":
         return checks_run, "INCOMPLETE — open-FD bound not checked (lsof unavailable)", 2
     checks_run.append(f"open_fds_within_{RESOURCE_GROWTH_BOUND}x_post_rebalance_baseline")
     return checks_run, f"PASS — all {len(checks_run)} checks in checks_run ran and passed", 0
+
+
+def classify_error_phase(
+    start_phase: str,
+    start_epoch: int,
+    end_phase: str,
+    end_epoch: int,
+    last_chaos_phase: str = "sigkill",
+) -> str:
+    """Count an error as 'steady' only when the cluster stayed in 'steady' from request start to end."""
+    if start_phase == "steady" and end_phase == "steady" and start_epoch == end_epoch:
+        return "steady"
+    if end_phase != "steady":
+        return end_phase
+    if start_phase != "steady":
+        return start_phase
+    return last_chaos_phase
 
 
 def main():
@@ -465,9 +507,19 @@ def main():
         lock = threading.Lock()
         acked_span_ids: set[str] = set()
         acked_batches = 0
-        transient_write_errs = 0
+        current_phase = ["steady"]
+        phase_epoch = [0]
+        last_chaos_phase = ["sigkill"]
+        write_errors_by_phase = {"steady": 0, "sigkill": 0, "rebalance": 0}
         query_ok = 0
-        query_transient_errs = 0
+        query_errors_by_phase = {"steady": 0, "sigkill": 0, "rebalance": 0}
+
+        def set_phase(new_phase: str) -> None:
+            with lock:
+                current_phase[0] = new_phase
+                phase_epoch[0] += 1
+                if new_phase != "steady":
+                    last_chaos_phase[0] = new_phase
         query_lats: list[float] = []
         seq_counter = [0]
         chaos_events: list[dict] = []
@@ -476,7 +528,7 @@ def main():
         tiers = ["free", "pro", "enterprise", "enterprise_vip"]
 
         def writer_thread(wid: int):
-            nonlocal acked_batches, transient_write_errs
+            nonlocal acked_batches
             base_ns = 1_765_000_000_000_000_000 + wid * 1_000_000_000_000
             while not stop_evt.is_set():
                 with lock:
@@ -518,6 +570,9 @@ def main():
                             },
                         },
                     })
+                with lock:
+                    req_start_phase = current_phase[0]
+                    req_start_epoch = phase_epoch[0]
                 try:
                     st, _ = http_req(coord_port, "POST", "/api/v1/spans", {"spans": spans}, timeout=10.0)
                     if st in (200, 201):
@@ -526,10 +581,24 @@ def main():
                             acked_span_ids.update(batch_sids)
                     else:
                         with lock:
-                            transient_write_errs += 1
+                            err_phase = classify_error_phase(
+                                req_start_phase,
+                                req_start_epoch,
+                                current_phase[0],
+                                phase_epoch[0],
+                                last_chaos_phase[0],
+                            )
+                            write_errors_by_phase[err_phase] += 1
                 except Exception:
                     with lock:
-                        transient_write_errs += 1
+                        err_phase = classify_error_phase(
+                            req_start_phase,
+                            req_start_epoch,
+                            current_phase[0],
+                            phase_epoch[0],
+                            last_chaos_phase[0],
+                        )
+                        write_errors_by_phase[err_phase] += 1
                 time.sleep(0.015)
 
         queries = [
@@ -540,12 +609,15 @@ def main():
         ]
 
         def reader_thread(rid: int):
-            nonlocal query_ok, query_transient_errs
+            nonlocal query_ok
             i = 0
             while not stop_evt.is_set():
                 sql = f"{queries[(rid + i) % len(queries)]} -- r{rid}_{i}"
                 i += 1
                 t0 = time.perf_counter()
+                with lock:
+                    req_start_phase = current_phase[0]
+                    req_start_epoch = phase_epoch[0]
                 try:
                     st, _ = http_req(coord_port, "POST", "/api/v1/query", {"sql": sql}, timeout=15.0)
                     dt = (time.perf_counter() - t0) * 1000.0
@@ -555,10 +627,24 @@ def main():
                             query_lats.append(dt)
                     else:
                         with lock:
-                            query_transient_errs += 1
+                            err_phase = classify_error_phase(
+                                req_start_phase,
+                                req_start_epoch,
+                                current_phase[0],
+                                phase_epoch[0],
+                                last_chaos_phase[0],
+                            )
+                            query_errors_by_phase[err_phase] += 1
                 except Exception:
                     with lock:
-                        query_transient_errs += 1
+                        err_phase = classify_error_phase(
+                            req_start_phase,
+                            req_start_epoch,
+                            current_phase[0],
+                            phase_epoch[0],
+                            last_chaos_phase[0],
+                        )
+                        query_errors_by_phase[err_phase] += 1
                 time.sleep(0.03)
 
         threads = []
@@ -621,10 +707,14 @@ def main():
             if not done_kill1 and elapsed >= duration * CHAOS2_AT:
                 done_kill1 = True
                 print(f"[T+{elapsed:5.1f}s] CHAOS 2: Injecting SIGKILL (kill -9) into shard-1 (:{shard_ports[1]})!")
-                shards[1].send_signal(signal.SIGKILL)
-                shards[1].wait()
-                time.sleep(2.5)
-                shards[1] = start_shard(shard_dirs[1], shard_ports[1])
+                set_phase("sigkill")
+                try:
+                    shards[1].send_signal(signal.SIGKILL)
+                    shards[1].wait()
+                    time.sleep(2.5)
+                    shards[1] = start_shard(shard_dirs[1], shard_ports[1])
+                finally:
+                    set_phase("steady")
                 print(f"[T+{elapsed:5.1f}s] CHAOS 2 RECOVERED: shard-1 restarted via WAL replay!")
                 chaos_events.append({"t": round(elapsed, 1), "event": "sigkill_shard_1_wal_recovery", "status": "ok"})
 
@@ -639,6 +729,7 @@ def main():
                     "prune_source": True,
                 }
                 t_rb0 = time.perf_counter()
+                set_phase("rebalance")
                 try:
                     st, raw = http_req(
                         coord_port, "POST", "/api/v1/cluster/rebalance", rebal_body,
@@ -649,6 +740,8 @@ def main():
                         f"live rebalance gave no response within {rebalance_timeout:.0f}s "
                         f"({e!r}); Chaos 4, Chaos 5 and the post-rebalance RSS/FD bound cannot run"
                     ) from e
+                finally:
+                    set_phase("steady")
                 rebalance_secs = time.perf_counter() - t_rb0
                 if st != 200:
                     raise RuntimeError(f"Live rebalance failed HTTP {st}: {raw.decode('utf-8', 'replace')}")
@@ -676,10 +769,14 @@ def main():
             if plan is not None and not done_kill2 and elapsed >= plan["chaos4_at"]:
                 done_kill2 = True
                 print(f"[T+{elapsed:5.1f}s] CHAOS 4: Injecting SIGKILL (kill -9) into shard-0 (:{shard_ports[0]}) post-rebalance!")
-                shards[0].send_signal(signal.SIGKILL)
-                shards[0].wait()
-                time.sleep(2.5)
-                shards[0] = start_shard(shard_dirs[0], shard_ports[0])
+                set_phase("sigkill")
+                try:
+                    shards[0].send_signal(signal.SIGKILL)
+                    shards[0].wait()
+                    time.sleep(2.5)
+                    shards[0] = start_shard(shard_dirs[0], shard_ports[0])
+                finally:
+                    set_phase("steady")
                 print(f"[T+{elapsed:5.1f}s] CHAOS 4 RECOVERED: shard-0 restarted cleanly post-rebalance!")
                 chaos_events.append({"t": round(elapsed, 1), "event": "sigkill_shard_0_post_rebalance", "status": "ok"})
 
@@ -803,8 +900,14 @@ def main():
         end_fds = fd_samples[-1][1] if fd_samples else 0
 
         checks_run, verdict, exit_code = build_verdict(
-            chaos_events, audit_checks, (rss_status, rss_detail), (fd_status, fd_detail),
+            chaos_events,
+            audit_checks,
+            (rss_status, rss_detail),
+            (fd_status, fd_detail),
             lsof_available,
+            queries_ok=query_ok,
+            query_errors_by_phase=query_errors_by_phase,
+            write_errors_by_phase=write_errors_by_phase,
         )
 
         report = {
@@ -828,7 +931,10 @@ def main():
             "sampler_errors": sampler.errors,
             "rebalance_secs": None if rebalance_secs is None else round(rebalance_secs, 1),
             "post_rebalance_schedule": {k: round(v, 1) for k, v in plan.items()},
-            "transient_write_errors_during_sigkill": transient_write_errs,
+            "transient_write_errors_during_sigkill": write_errors_by_phase["sigkill"],
+            "write_errors_by_phase": dict(write_errors_by_phase),
+            "query_errors_by_phase": dict(query_errors_by_phase),
+            "query_errors_total": sum(query_errors_by_phase.values()),
             "queries_ok": query_ok,
             "query_p50_ms": round(pct(query_lats, 0.50), 2),
             "query_p95_ms": round(pct(query_lats, 0.95), 2),

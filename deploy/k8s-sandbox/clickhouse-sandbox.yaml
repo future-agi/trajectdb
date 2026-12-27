@@ -6,8 +6,10 @@
 # production ClickHouse.
 #
 # Security hardening:
-#   - `sandbox` user (used by `shadow-diff-cronjob.yaml`) is strictly `<readonly>1</readonly>`
-#     with `<access_management>0</access_management>`.
+#   - `sandbox` user (used by `shadow-diff-cronjob.yaml`) uses `<readonly>2</readonly>`
+#     with `<constraints>` capping `max_memory_usage`, `max_bytes_to_read`, and
+#     `max_execution_time`, and `<access_management>0</access_management>` so read-only
+#     query SETTINGS are permitted without raising resource limits or allowing writes.
 #   - Both users are restricted to cluster-local private/loopback CIDRs (never `::/0`).
 #   - Passwords are injected exclusively from Kubernetes Secret `clickhouse-sandbox-creds`
 #     via ClickHouse `from_env` (never hardcoded in ConfigMaps or manifests).
@@ -37,10 +39,24 @@ data:
     <clickhouse>
       <profiles>
         <sandbox_ro>
-          <readonly>1</readonly>
+          <readonly>2</readonly>
           <max_memory_usage>2147483648</max_memory_usage>
           <max_bytes_to_read>1000000000</max_bytes_to_read>
           <max_execution_time>60</max_execution_time>
+          <constraints>
+            <max_memory_usage>
+              <min>1</min>
+              <max>2147483648</max>
+            </max_memory_usage>
+            <max_bytes_to_read>
+              <min>1</min>
+              <max>1000000000</max>
+            </max_bytes_to_read>
+            <max_execution_time>
+              <min>1</min>
+              <max>60</max>
+            </max_execution_time>
+          </constraints>
         </sandbox_ro>
         <sandbox_loader>
           <readonly>0</readonly>

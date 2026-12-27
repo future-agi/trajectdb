@@ -16,8 +16,10 @@
 #      CLI ops (Gate A), Multi-Raft + Coordinator + process `SIGKILL` failover (Gate C),
 #      2-pod Stateless S3 (Gate D), atomic BLAKE3 backup/verify/restore (Gate E),
 #      and the sustained concurrent HTTP/SQL/SEARCH_TEXT/`OPTIMIZE TABLE`/`CHECK TABLE`/RSS
-#      stability soak (Gate F). Pass `GATES="A,B,C,D,E,F"` with `clickhouse-driver` pre-bundled
-#      in a custom runner image to also run Gate B Native TCP driver checks.
+#      stability soak (Gate F). The default `python:3.12-slim` image omits `clickhouse-driver`
+#      and `uv`, so `SOAK_SKIP_NATIVE_TCP: "true"` passes `--skip-native-tcp` for embedded mode.
+#      Set `SOAK_GATES="A,B,C,D,E,F"` and `SOAK_SKIP_NATIVE_TCP="false"` with `clickhouse-driver`
+#      pre-bundled in a custom runner image to also run Native TCP driver checks.
 #   2. `cluster`: drives Gate F sustained concurrent HTTP writes + SQL/`SEARCH_TEXT` reads +
 #      periodic `OPTIMIZE TABLE` + `CHECK TABLE` directly against the live Helm-deployed
 #      `trajectdb-sandbox` Coordinator service (no Kubernetes pod deletion is performed).
@@ -38,6 +40,7 @@ metadata:
 data:
   SOAK_MODE: "embedded"
   SOAK_GATES: "A,C,D,E,F"
+  SOAK_SKIP_NATIVE_TCP: "true"
   SOAK_DURATION_SECS: "60"
   SOAK_WRITERS: "4"
   SOAK_READERS: "4"
@@ -130,6 +133,10 @@ spec:
           args:
             - |
               mkdir -p /work/reports
+              SKIP_TCP_ARG=""
+              if [ "${SOAK_SKIP_NATIVE_TCP:-true}" = "true" ]; then
+                SKIP_TCP_ARG="--skip-native-tcp"
+              fi
               if [ "${SOAK_MODE}" = "embedded" ]; then
                 python3 /opt/trajectdb/sandbox/run_full_sandbox_validation.py \
                   --bin /opt/trajectdb/bin/trajectdb \
@@ -138,6 +145,7 @@ spec:
                   --soak-writers "${SOAK_WRITERS}" \
                   --soak-readers "${SOAK_READERS}" \
                   --max-rss-growth-mb "${SOAK_MAX_RSS_GROWTH_MB}" \
+                  ${SKIP_TCP_ARG} \
                   --report /work/reports/sandbox-validation-report
               else
                 python3 /opt/trajectdb/sandbox/run_full_sandbox_validation.py \

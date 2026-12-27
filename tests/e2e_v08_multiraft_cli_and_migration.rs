@@ -725,7 +725,7 @@ fn handle_mock_clickhouse_query(
     sql: &str,
 ) -> (u16, String) {
     // Enforce mandatory ClickHouse read-only, UTC ISO timestamp, & resource safety caps!
-    if !query_string.contains("readonly=1")
+    if !query_string.contains("readonly=2")
         || !query_string.contains("date_time_output_format=iso")
         || !sql.contains("max_execution_time=")
         || !sql.contains("max_bytes_to_read=")
@@ -1423,7 +1423,7 @@ fn test_03_live_resumable_clickhouse_migration_crash_resume_and_shadow_diff() {
     assert_eq!(
         ch_state.safety_settings_violations.load(Ordering::SeqCst),
         0,
-        "Every ClickHouse query must enforce FINAL (on data tables), keyset pagination (no OFFSET), readonly=1, date_time_output_format=iso, max_execution_time, max_bytes_to_read, JSONEachRow"
+        "Every ClickHouse query must enforce FINAL (on data tables), keyset pagination (no OFFSET), readonly=2, date_time_output_format=iso, max_execution_time, max_bytes_to_read, JSONEachRow"
     );
 
     // ── RUN 4: Negative `--shadow-diff` Verification (inject 1 extra span -> MUST detect drift!) ─
@@ -2904,6 +2904,8 @@ fn spawn_raw_score_mock_ch(
                         format!("{{\"partition_key\":\"20260301\",\"total_rows\":{}}}\n", rows.len())
                     } else if sql.contains("FROM system.columns") {
                         String::new()
+                    } else if sql.starts_with("SELECT count()") {
+                        format!("{{\"total_rows\":{}}}\n", rows.len())
                     } else if sql.starts_with("SELECT * FROM ") {
                         let cursor_id = extract_quoted_after(sql, "id > '");
                         let mut sorted = rows.clone();

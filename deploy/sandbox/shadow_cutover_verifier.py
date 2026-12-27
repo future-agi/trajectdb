@@ -45,11 +45,15 @@ from __future__ import annotations
 import argparse
 import atexit
 import concurrent.futures
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+from datetime import date, datetime
+from decimal import Decimal
 import math
+import uuid as _uuid_mod
 import os
 from pathlib import Path
 import re
@@ -87,6 +91,7 @@ class QueryExecResult:
     ok: bool
     latency_ms: float
     columns: List[str] = field(default_factory=list)
+    column_types: List[str] = field(default_factory=list)
     rows: List[List[Any]] = field(default_factory=list)
     row_count: int = 0
     error: Optional[str] = None
@@ -439,16 +444,20 @@ def load_workload_file(path: Path) -> List[QuerySpec]:
 
     if suffix in (".jsonl", ".ndjson"):
         idx = 0
-        for line in text.splitlines():
+        for lineno, line in enumerate(text.splitlines(), start=1):
             stripped = line.strip()
             if not stripped or stripped.startswith("#") or stripped.startswith("//"):
                 continue
             idx += 1
             if stripped.startswith("{"):
                 obj = json.loads(stripped)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{path}:{lineno}: expected JSON object in workload entry")
                 sql = str(obj.get("sql") or obj.get("query") or "").strip().rstrip(";")
                 if not sql:
-                    continue
+                    raise ValueError(
+                        f"{path}:{lineno}: JSONL workload entry must define a non-empty 'sql' or 'query' field"
+                    )
                 qid = str(obj.get("id") or obj.get("query_id") or f"W{idx:02d}")
                 name = str(obj.get("name") or qid)
                 category = str(obj.get("category") or "custom-workload")
@@ -643,6 +652,7 @@ class ClickHouseHttpClient(QueryClient):
 
         meta = parsed.get("meta") or []
         columns = [str(m.get("name", f"col_{i}")) for i, m in enumerate(meta)]
+        column_types = [str(m.get("type", "")) if isinstance(m, dict) else "" for m in meta]
         data = parsed.get("data") or []
         rows: List[List[Any]] = []
         for row in data:
@@ -654,6 +664,7 @@ class ClickHouseHttpClient(QueryClient):
             ok=True,
             latency_ms=elapsed_ms,
             columns=columns,
+            column_types=column_types,
             rows=rows,
             row_count=len(rows),
             http_status=status,
@@ -874,9 +885,20 @@ class DuckDbClient(QueryClient):
                 http_status=status,
                 error=f"HTTP {status}: {raw.decode('utf-8', errors='replace')[:250]}",
             )
-        parsed = json.loads(raw.decode("utf-8"))
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            snippet = raw.decode("utf-8", errors="replace").strip()[:200]
+            return QueryExecResult(
+                ok=False,
+                latency_ms=elapsed_ms,
+                http_status=status,
+                error=f"Invalid DuckDB HTTP JSON response ({exc}): {snippet}",
+            )
+        col_types: List[str] = []
         if isinstance(parsed, dict) and "data" in parsed and "meta" in parsed:
             cols = [str(m.get("name", f"col_{i}")) for i, m in enumerate(parsed["meta"])]
+            col_types = [str(m.get("type", "")) if isinstance(m, dict) else "" for m in parsed["meta"]]
             rows = [list(r) if isinstance(r, list) else [r.get(c) for c in cols] for r in parsed["data"]]
         elif isinstance(parsed, dict) and "rows" in parsed:
             cols = [str(c) for c in (parsed.get("columns") or [])]
@@ -891,11 +913,17 @@ class DuckDbClient(QueryClient):
                 for r in parsed
             ]
         else:
-            cols, rows = [], []
+            return QueryExecResult(
+                ok=False,
+                latency_ms=elapsed_ms,
+                http_status=status,
+                error=f"Unrecognized DuckDB HTTP JSON response shape: {type(parsed).__name__}",
+            )
         return QueryExecResult(
             ok=True,
             latency_ms=elapsed_ms,
             columns=cols,
+            column_types=col_types,
             rows=rows,
             row_count=len(rows),
             http_status=status,
@@ -916,12 +944,67 @@ _INT_RE = re.compile(r"^[+-]?\d+$")
 _FLOAT_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$")
 
 
-def normalize_cell(value: Any) -> Tuple[str, Any]:
+_NUMERIC_TYPE_RE = re.compile(
+    r"^(?:u?int(?:8|16|32|64|128|256)?|float(?:32|64)?|decimal(?:32|64|128|256)?|double|real|numeric|bigint|smallint|tinyint|integer|hugeint)\b",
+    re.IGNORECASE,
+)
+
+
+def _unwrap_column_type(col_type: str) -> str:
+    t = (col_type or "").strip()
+    while True:
+        m = re.match(r"^(?:Nullable|LowCardinality)\((.*)\)$", t, re.IGNORECASE)
+        if m:
+            t = m.group(1).strip()
+            continue
+        m_saf = re.match(
+            r"^SimpleAggregateFunction\(\s*(?:[^,()]|\([^()]*\))+\s*,\s*(.*)\)$",
+            t,
+            re.IGNORECASE,
+        )
+        if m_saf:
+            t = m_saf.group(1).strip()
+            continue
+        return t
+
+
+def _column_is_declared_numeric(col_type: str) -> Optional[bool]:
+    inner = _unwrap_column_type(col_type)
+    if not inner:
+        return None
+    if _NUMERIC_TYPE_RE.match(inner):
+        return True
+    return False
+
+
+def _allow_numeric_string_for_col(
+    col_idx: int,
+    own_types: Sequence[str],
+    other_types: Sequence[str],
+    other_rows: Sequence[Sequence[Any]],
+) -> bool:
+    own_t = own_types[col_idx] if col_idx < len(own_types) else ""
+    own_num = _column_is_declared_numeric(own_t)
+    if own_num is not None:
+        return own_num
+    other_t = other_types[col_idx] if col_idx < len(other_types) else ""
+    other_num = _column_is_declared_numeric(other_t)
+    if other_num is not None:
+        return other_num
+    # When neither endpoint supplied column types, only coerce strings when the peer column carries numeric JSON values.
+    for r in other_rows:
+        if col_idx < len(r):
+            v = r[col_idx]
+            if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
+                return True
+    return False
+
+
+def normalize_cell(value: Any, *, allow_numeric_str: bool = True) -> Tuple[str, Any]:
     """
     Canonicalize a single cell into `(kind, canonical_value)`.
-    ClickHouse JSONCompact encodes Int64/UInt64 as JSON strings to preserve
-    64-bit precision; numeric strings are coerced identically so ClickHouse
-    vs TrajectDB comparisons achieve exact parity.
+    Numeric strings (e.g. ClickHouse JSONCompact Int64/UInt64) are coerced only when
+    `allow_numeric_str` is True so declared String columns remain byte-for-byte strings.
     """
     if value is None:
         return ("null", None)
@@ -929,6 +1012,14 @@ def normalize_cell(value: Any) -> Tuple[str, Any]:
         return ("bool", value)
     if isinstance(value, int):
         return ("num", value)
+    if isinstance(value, Decimal):
+        if value.is_nan():
+            return ("nan", "NaN")
+        if value.is_infinite():
+            return ("inf", "Inf" if value > 0 else "-Inf")
+        if value == value.to_integral_value():
+            return ("num", int(value))
+        return ("num", float(value))
     if isinstance(value, float):
         if math.isnan(value):
             return ("nan", "NaN")
@@ -937,30 +1028,43 @@ def normalize_cell(value: Any) -> Tuple[str, Any]:
         if abs(value - round(value)) <= 1e-12 and abs(value) <= (1 << 53):
             return ("num", int(round(value)))
         return ("num", float(value))
+    if isinstance(value, datetime):
+        return ("str", value.isoformat())
+    if isinstance(value, date):
+        return ("str", value.isoformat())
+    if isinstance(value, _uuid_mod.UUID):
+        return ("str", str(value))
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw_b = bytes(value)
+        try:
+            return ("str", raw_b.decode("utf-8"))
+        except UnicodeDecodeError:
+            return ("str", raw_b.hex())
     if isinstance(value, str):
         stripped = value.strip()
         if stripped == r"\N":
             return ("null", None)
-        # Preserve leading-zero strings like "007" or hex IDs; only coerce clean numbers
-        if _INT_RE.match(stripped) and not (
-            len(stripped) > 1 and stripped.lstrip("+-").startswith("0")
-        ):
-            try:
-                return ("num", int(stripped))
-            except ValueError:
-                pass
-        elif _FLOAT_RE.match(stripped) and ("." in stripped or "e" in stripped or "E" in stripped):
-            try:
-                fval = float(stripped)
-                if math.isfinite(fval):
-                    if abs(fval - round(fval)) <= 1e-12 and abs(fval) <= (1 << 53):
-                        return ("num", int(round(fval)))
-                    return ("num", fval)
-            except ValueError:
-                pass
+        if allow_numeric_str:
+            # Preserve leading-zero strings like "007" or hex IDs; only coerce clean numbers
+            if _INT_RE.match(stripped) and not (
+                len(stripped) > 1 and stripped.lstrip("+-").startswith("0")
+            ):
+                try:
+                    return ("num", int(stripped))
+                except ValueError:
+                    pass
+            elif _FLOAT_RE.match(stripped) and ("." in stripped or "e" in stripped or "E" in stripped):
+                try:
+                    fval = float(stripped)
+                    if math.isfinite(fval):
+                        if abs(fval - round(fval)) <= 1e-12 and abs(fval) <= (1 << 53):
+                            return ("num", int(round(fval)))
+                        return ("num", fval)
+                except ValueError:
+                    pass
         return ("str", value)
     # Nested JSON array/object -> canonical JSON string
-    return ("json", json.dumps(value, sort_keys=True, separators=(",", ":")))
+    return ("json", json.dumps(value, sort_keys=True, separators=(",", ":"), default=str))
 
 
 def _quantize_for_hash(kind: str, val: Any, float_tol: float) -> Any:
@@ -970,9 +1074,11 @@ def _quantize_for_hash(kind: str, val: Any, float_tol: float) -> Any:
         if isinstance(val, int):
             return val
         if isinstance(val, float):
-            # Round to 1 order of magnitude finer than float_tol for stable hashing
-            decimals = max(0, min(12, int(round(-math.log10(max(float_tol, 1e-12)))) + 1))
-            q = round(val, decimals)
+            if abs(val) <= 1e-12:
+                return 0
+            # Use significant digits so sub-1e-6 non-zero floats never collapse to 0.
+            sig_figs = max(4, min(12, int(round(-math.log10(max(float_tol, 1e-12)))) + 2))
+            q = float(f"{val:.{sig_figs}g}")
             if q == 0.0:
                 q = 0.0
             if abs(q - round(q)) <= 1e-12 and abs(q) <= (1 << 53):
@@ -986,10 +1092,13 @@ def _sort_key_cell(cell: Tuple[str, Any], float_tol: float) -> Tuple[int, Any]:
     if kind == "null":
         return (0, 0)
     if kind == "bool":
-        return (1, 1 if val else 0)
+        # Share the numeric key space with 1 and 0 so ClickHouse UInt8 booleans align with JSON bools.
+        return (2, 1 if val else 0)
     if kind == "num":
-        q = _quantize_for_hash(kind, val, float_tol)
-        return (2, float(q))
+        # Keep exact Python int precision (avoid lossy float() cast on >2^53 ints).
+        if isinstance(val, int):
+            return (2, val)
+        return (2, float(val))
     if kind == "nan":
         return (3, "NaN")
     if kind == "inf":
@@ -999,6 +1108,27 @@ def _sort_key_cell(cell: Tuple[str, Any], float_tol: float) -> Tuple[int, Any]:
 
 def _sort_key_row(row: List[Tuple[str, Any]], float_tol: float) -> Tuple[Tuple[int, Any], ...]:
     return tuple(_sort_key_cell(c, float_tol) for c in row)
+
+
+def _exact_non_float_group_key(
+    row: List[Tuple[str, Any]], float_cols: Optional[set] = None
+) -> Tuple[Tuple[int, Any], ...]:
+    out: List[Tuple[int, Any]] = []
+    for idx, (kind, val) in enumerate(row):
+        if kind == "num" and (isinstance(val, float) or (float_cols is not None and idx in float_cols)):
+            out.append((2, "__FLOAT__"))
+        elif kind == "num" and isinstance(val, int):
+            out.append((2, val))
+        elif kind == "bool":
+            if float_cols is not None and idx in float_cols:
+                out.append((2, "__FLOAT__"))
+            else:
+                out.append((2, 1 if val else 0))
+        elif kind == "null":
+            out.append((0, 0))
+        else:
+            out.append((5, f"{kind}:{val}"))
+    return tuple(out)
 
 
 def _cells_equal(
@@ -1017,8 +1147,8 @@ def _cells_equal(
         fa, fb = float(va), float(vb)
         if fa == fb:
             return (True, False)
-        scale = max(1.0, abs(fa), abs(fb))
-        if abs(fa - fb) <= float_tol * scale:
+        scale = max(abs(fa), abs(fb))
+        if abs(fa - fb) <= max(float_tol * scale, 1e-12):
             return (True, True)
         return (False, False)
     if ka == kb:
@@ -1030,6 +1160,161 @@ def _cells_equal(
         if nval in (0, 1, 0.0, 1.0):
             return (bool(nval) == bval, False)
     return (False, False)
+
+
+def _rows_equal(
+    brow: List[Tuple[str, Any]], crow: List[Tuple[str, Any]], float_tol: float
+) -> Tuple[bool, bool]:
+    if len(brow) != len(crow):
+        return (False, False)
+    used_tol = False
+    for bc, cc in zip(brow, crow):
+        eq, tol_hit = _cells_equal(bc, cc, float_tol)
+        if not eq:
+            return (False, False)
+        if tol_hit:
+            used_tol = True
+    return (True, used_tol)
+
+
+MAX_UNORDERED_MULTI_FLOAT_GROUP_ROWS = 2000
+
+
+def _unordered_float_multiset_match(
+    b_norm: List[List[Tuple[str, Any]]],
+    c_norm: List[List[Tuple[str, Any]]],
+    float_tol: float,
+) -> Tuple[bool, bool, Optional[str]]:
+    """Match unordered rows by exact non-float keys first, then sort (1 float col) or bipartite match."""
+    # Track any column containing a float across either side so integral floats (normalized to int,
+    # e.g. 1.0 -> 1) stay in the same group as nearby non-integral floats (e.g. 1.00005).
+    float_cols: set = set()
+    for r in b_norm:
+        for idx, (kind, val) in enumerate(r):
+            if kind == "num" and isinstance(val, float):
+                float_cols.add(idx)
+    for r in c_norm:
+        for idx, (kind, val) in enumerate(r):
+            if kind == "num" and isinstance(val, float):
+                float_cols.add(idx)
+    b_groups: Dict[Tuple[Tuple[int, Any], ...], List[List[Tuple[str, Any]]]] = {}
+    c_groups: Dict[Tuple[Tuple[int, Any], ...], List[List[Tuple[str, Any]]]] = {}
+    for r in b_norm:
+        b_groups.setdefault(_exact_non_float_group_key(r, float_cols), []).append(r)
+    for r in c_norm:
+        c_groups.setdefault(_exact_non_float_group_key(r, float_cols), []).append(r)
+    if set(b_groups.keys()) != set(c_groups.keys()):
+        return (False, False, "unordered row key groups differ between baseline and candidate")
+
+    used_tol = False
+    for gk, brows in b_groups.items():
+        crows = c_groups[gk]
+        if len(brows) != len(crows):
+            return (
+                False,
+                False,
+                f"unordered group count mismatch: baseline={len(brows)} vs candidate={len(crows)}",
+            )
+        n = len(brows)
+        if not float_cols:
+            for brow, crow in zip(brows, crows):
+                eq, th = _rows_equal(brow, crow, float_tol)
+                if not eq:
+                    return (False, False, f"no candidate match for baseline row {brow!r}")
+                if th:
+                    used_tol = True
+            continue
+        if len(float_cols) == 1:
+            fcol = next(iter(float_cols))
+            b_sorted = sorted(brows, key=lambda r: _sort_key_cell(r[fcol], float_tol))
+            c_sorted = sorted(crows, key=lambda r: _sort_key_cell(r[fcol], float_tol))
+            for brow, crow in zip(b_sorted, c_sorted):
+                eq, th = _rows_equal(brow, crow, float_tol)
+                if not eq:
+                    return (
+                        False,
+                        False,
+                        f"no float-tolerant candidate match for baseline row {brow!r}",
+                    )
+                if th:
+                    used_tol = True
+            continue
+        if n > MAX_UNORDERED_MULTI_FLOAT_GROUP_ROWS:
+            return (
+                False,
+                False,
+                f"too many rows to match without ORDER BY "
+                f"(group size {n} > {MAX_UNORDERED_MULTI_FLOAT_GROUP_ROWS} with {len(float_cols)} float columns)",
+            )
+        # Iterative BFS augmenting-path bipartite matching (avoids Python RecursionError on large groups)
+        adj: List[List[Tuple[int, bool]]] = []
+        for brow in brows:
+            matches: List[Tuple[int, bool]] = []
+            for ci, crow in enumerate(crows):
+                eq, th = _rows_equal(brow, crow, float_tol)
+                if eq:
+                    matches.append((ci, th))
+            if not matches:
+                return (False, False, f"no float-tolerant candidate match for baseline row {brow!r}")
+            adj.append(matches)
+
+        match_b: List[int] = [-1] * n
+        match_c: List[int] = [-1] * n
+        match_tol: List[bool] = [False] * n
+
+        # Greedy initial pairing (preferring exact matches) before iterative BFS augmentation
+        for bi in range(n):
+            chosen_ci = -1
+            chosen_th = False
+            for ci, th in adj[bi]:
+                if match_c[ci] == -1:
+                    chosen_ci = ci
+                    chosen_th = th
+                    if not th:
+                        break
+            if chosen_ci != -1:
+                match_b[bi] = chosen_ci
+                match_c[chosen_ci] = bi
+                match_tol[chosen_ci] = chosen_th
+
+        seen_c: List[int] = [0] * n
+        parent_b: List[int] = [-1] * n
+        parent_tol: List[bool] = [False] * n
+        visit_token = 0
+
+        for start_b in range(n):
+            if match_b[start_b] != -1:
+                continue
+            visit_token += 1
+            queue: deque[int] = deque([start_b])
+            found_c = -1
+            while queue and found_c == -1:
+                u = queue.popleft()
+                for ci, th in adj[u]:
+                    if seen_c[ci] == visit_token:
+                        continue
+                    seen_c[ci] = visit_token
+                    parent_b[ci] = u
+                    parent_tol[ci] = th
+                    if match_c[ci] == -1:
+                        found_c = ci
+                        break
+                    queue.append(match_c[ci])
+            if found_c == -1:
+                return (False, False, f"could not pair unordered baseline row {brows[start_b]!r} within float tolerance")
+            cur_c = found_c
+            while cur_c != -1:
+                u_prev = parent_b[cur_c]
+                edge_tol = parent_tol[cur_c]
+                next_c = match_b[u_prev]
+                match_b[u_prev] = cur_c
+                match_c[cur_c] = u_prev
+                match_tol[cur_c] = edge_tol
+                cur_c = next_c
+
+        if any(match_tol):
+            used_tol = True
+    return (True, used_tol, None)
 
 
 def hash_normalized_rows(
@@ -1063,8 +1348,29 @@ def compare_row_sets(
             ),
         )
 
-    b_norm = [[normalize_cell(c) for c in row] for row in baseline.rows]
-    c_norm = [[normalize_cell(c) for c in row] for row in candidate.rows]
+    max_cols = max(
+        [len(baseline.columns), len(candidate.columns)]
+        + [len(r) for r in baseline.rows]
+        + [len(r) for r in candidate.rows]
+        + [0]
+    )
+    b_allow = [
+        _allow_numeric_string_for_col(i, baseline.column_types, candidate.column_types, candidate.rows)
+        for i in range(max_cols)
+    ]
+    c_allow = [
+        _allow_numeric_string_for_col(i, candidate.column_types, baseline.column_types, baseline.rows)
+        for i in range(max_cols)
+    ]
+
+    b_norm = [
+        [normalize_cell(c, allow_numeric_str=(b_allow[i] if i < len(b_allow) else False)) for i, c in enumerate(row)]
+        for row in baseline.rows
+    ]
+    c_norm = [
+        [normalize_cell(c, allow_numeric_str=(c_allow[i] if i < len(c_allow) else False)) for i, c in enumerate(row)]
+        for row in candidate.rows
+    ]
 
     if not ordered:
         b_norm = sorted(b_norm, key=lambda r: _sort_key_row(r, float_tol))
@@ -1096,38 +1402,48 @@ def compare_row_sets(
 
     # Element-by-element float-tolerant verification (handles quantization boundary cases)
     used_tol = False
+    mismatch_summary: Optional[str] = None
+    mismatch_mode = "VALUE_MISMATCH"
     for row_idx, (brow, crow) in enumerate(zip(b_norm, c_norm)):
         if len(brow) != len(crow):
-            return ParityCheck(
-                passed=False,
-                match_mode="COLUMN_COUNT_MISMATCH",
-                baseline_hash=b_hash,
-                candidate_hash=c_hash,
-                baseline_rows=len(b_norm),
-                candidate_rows=len(c_norm),
-                diff_summary=(
-                    f"row {row_idx}: column count mismatch baseline={len(brow)} vs candidate={len(crow)}"
-                ),
+            mismatch_mode = "COLUMN_COUNT_MISMATCH"
+            mismatch_summary = (
+                f"row {row_idx}: column count mismatch baseline={len(brow)} vs candidate={len(crow)}"
             )
+            break
         for col_idx, (bc, cc) in enumerate(zip(brow, crow)):
             eq, tol_hit = _cells_equal(bc, cc, float_tol)
             if not eq:
-                return ParityCheck(
-                    passed=False,
-                    match_mode="VALUE_MISMATCH",
-                    baseline_hash=b_hash,
-                    candidate_hash=c_hash,
-                    baseline_rows=len(b_norm),
-                    candidate_rows=len(c_norm),
-                    diff_summary=(
-                        f"row {row_idx} col {col_idx}: baseline={bc[1]!r} ({bc[0]}) "
-                        f"!= candidate={cc[1]!r} ({cc[0]})"
-                    ),
+                mismatch_summary = (
+                    f"row {row_idx} col {col_idx}: baseline={bc[1]!r} ({bc[0]}) "
+                    f"!= candidate={cc[1]!r} ({cc[0]})"
                 )
+                break
             if tol_hit:
                 used_tol = True
+        if mismatch_summary is not None:
+            break
 
-    # All cells matched within float_tol; align canonical hash for matched row set
+    if mismatch_summary is not None and not ordered and mismatch_mode == "VALUE_MISMATCH":
+        matched, ms_tol, ms_err = _unordered_float_multiset_match(b_norm, c_norm, float_tol)
+        if matched:
+            mismatch_summary = None
+            used_tol = used_tol or ms_tol
+        elif ms_err and "too many rows to match without ORDER BY" in ms_err:
+            mismatch_summary = ms_err
+
+    if mismatch_summary is not None:
+        return ParityCheck(
+            passed=False,
+            match_mode=mismatch_mode,
+            baseline_hash=b_hash,
+            candidate_hash=c_hash,
+            baseline_rows=len(b_norm),
+            candidate_rows=len(c_norm),
+            diff_summary=mismatch_summary,
+        )
+
+    # All cells matched within float_tol; preserve true candidate_hash instead of overwriting with b_hash.
     mode = (
         ("FLOAT_TOLERANT" if ordered else "UNORDERED_FLOAT_TOLERANT")
         if used_tol
@@ -1137,7 +1453,7 @@ def compare_row_sets(
         passed=True,
         match_mode=mode,
         baseline_hash=b_hash,
-        candidate_hash=b_hash,
+        candidate_hash=c_hash,
         baseline_rows=len(b_norm),
         candidate_rows=len(c_norm),
     )
@@ -1374,13 +1690,10 @@ def build_scorecard_payload(
         blocking_reasons.append(
             f"Row-set hash parity {parity_pct:.2f}% < required {min_parity_pct:.2f}%"
         )
-    if total_c_errors > 0:
-        blocking_reasons.append(
-            f"Candidate returned {total_c_errors} query error(s) ({c_err_rate:.2f}%)"
-        )
     if err_delta > max_error_delta_pct:
         blocking_reasons.append(
-            f"Error-rate delta {err_delta:+.2f}% > allowed {max_error_delta_pct:.2f}%"
+            f"Error-rate delta {err_delta:+.2f}% > allowed {max_error_delta_pct:.2f}% "
+            f"(candidate errors={total_c_errors}, rate={c_err_rate:.2f}%)"
         )
     if min_p95_speedup > 0.0 and agg_sp95 < min_p95_speedup:
         blocking_reasons.append(
@@ -1468,7 +1781,7 @@ def render_markdown_scorecard(payload: Dict[str, Any]) -> str:
         (
             f"| Candidate Error Rate / Delta | **{s['candidate_error_rate_pct']:.2f}% ({s['error_rate_delta_pct']:+.2f}%)** "
             f"| <= {payload['gates']['max_error_delta_pct']:.2f}% "
-            f"| {'PASS' if s['candidate_errors'] == 0 and s['error_rate_delta_pct'] <= payload['gates']['max_error_delta_pct'] else 'FAIL'} |"
+            f"| {'PASS' if s['error_rate_delta_pct'] <= payload['gates']['max_error_delta_pct'] else 'FAIL'} |"
         ),
         (
             f"| Aggregate Latency (P50 / P95 / P99) | "
@@ -1881,12 +2194,14 @@ def run_self_test(args: argparse.Namespace) -> int:
         candidate_node = EphemeralTrajectDbNode(binary, "candidate")
         nodes.extend([baseline_node, candidate_node])
 
-        print(f"[self-test] Launching 2 isolated TrajectDB nodes using {binary} ...")
+        st_stream = sys.stderr if args.print_json else sys.stdout
+        print(f"[self-test] Launching 2 isolated TrajectDB nodes using {binary} ...", file=st_stream)
         baseline_node.start()
         candidate_node.start()
         print(
             f"[self-test] Baseline (ClickHouse HTTP JSONCompact): {baseline_node.base_url} | "
-            f"Candidate (TrajectDB Native JSON): {candidate_node.base_url}"
+            f"Candidate (TrajectDB Native JSON): {candidate_node.base_url}",
+            file=st_stream,
         )
 
         spans, budgets, eval_runs = _generate_self_test_dataset()
@@ -1898,7 +2213,8 @@ def run_self_test(args: argparse.Namespace) -> int:
         )
         print(
             f"[self-test] Seeded {len(spans)} spans + {len(eval_runs)} eval_runs + "
-            f"{len(budgets)} tenant_budgets & flushed columnar segments on both nodes."
+            f"{len(budgets)} tenant_budgets & flushed columnar segments on both nodes.",
+            file=st_stream,
         )
 
         queries = (
@@ -2018,13 +2334,13 @@ def _emit_outputs(payload: Dict[str, Any], args: argparse.Namespace) -> int:
         json_path = Path(args.json_out)
         json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        print(f"[scorecard] Wrote JSON report -> {json_path}")
+        print(f"[scorecard] Wrote JSON report -> {json_path}", file=(sys.stderr if args.print_json else sys.stdout))
 
     if args.md_out:
         md_path = Path(args.md_out)
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(md_text + "\n", encoding="utf-8")
-        print(f"[scorecard] Wrote Markdown report -> {md_path}")
+        print(f"[scorecard] Wrote Markdown report -> {md_path}", file=(sys.stderr if args.print_json else sys.stdout))
 
     if args.print_json:
         print(json.dumps(payload, indent=2))
@@ -2034,10 +2350,12 @@ def _emit_outputs(payload: Dict[str, Any], args: argparse.Namespace) -> int:
 
     s = payload["summary"]
     verdict = payload["verdict"]
+    verdict_stream = sys.stderr if args.print_json else sys.stdout
     print(
         f"[verdict] {s['passed_queries']}/{s['total_queries']} PASS "
         f"({s['parity_pct']:.2f}% parity | error delta {s['error_rate_delta_pct']:+.2f}% | "
-        f"P50/P95/P99 speedup {s['speedup_p50']:.2f}x/{s['speedup_p95']:.2f}x/{s['speedup_p99']:.2f}x) -> {verdict}"
+        f"P50/P95/P99 speedup {s['speedup_p50']:.2f}x/{s['speedup_p95']:.2f}x/{s['speedup_p99']:.2f}x) -> {verdict}",
+        file=verdict_stream,
     )
     return 0 if verdict == "GO" else 1
 

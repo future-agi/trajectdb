@@ -1,10 +1,10 @@
 # Isolated Staging Sandbox Namespace & Egress Guardrails
 #
 # Guarantees that workloads running inside `trajectdb-sandbox` can communicate ONLY
-# with pods inside `trajectdb-sandbox`, cluster DNS (`kube-system`), and explicitly
-# configured sandbox object storage (HTTPS :443 / MinIO :9000) — and are BLOCKED
-# from accidentally reaching production namespaces (`trajectdb`, `production`,
-# `clickhouse`, `clickhouse-prod`, `default`).
+# with pods inside `trajectdb-sandbox`, cluster DNS (`kube-system`), Prometheus
+# Pushgateway (`monitoring:9091`), and explicitly configured sandbox object storage
+# (HTTPS :443 / MinIO :9000) — and are BLOCKED from accidentally reaching production
+# namespaces (`trajectdb`, `production`, `clickhouse`, `clickhouse-prod`, `default`).
 ---
 apiVersion: v1
 kind: Namespace
@@ -19,8 +19,8 @@ metadata:
     pod-security.kubernetes.io/warn: restricted
 ---
 # Default-deny cross-namespace egress for every pod in `trajectdb-sandbox`.
-# Only intra-namespace traffic, cluster DNS, and S3/MinIO object storage egress
-# (explicitly excluding production namespaces!) are permitted.
+# Only intra-namespace traffic, cluster DNS, Pushgateway (:9091), and S3/MinIO object
+# storage egress (explicitly excluding production namespaces!) are permitted.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -42,7 +42,7 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: trajectdb-sandbox
-    # Allow Prometheus scraping of /metrics on :8081 and :9108 from monitoring namespace.
+    # Allow Prometheus scraping of /metrics on :8081, :9108, and an in-sandbox Pushgateway (:9091) from monitoring namespace.
     - from:
         - namespaceSelector:
             matchLabels:
@@ -52,13 +52,23 @@ spec:
           port: 8081
         - protocol: TCP
           port: 9108
+        - protocol: TCP
+          port: 9091
   egress:
-    # 1. Intra-namespace communication ONLY (clickhouse-sandbox <-> trajectdb-sandbox <-> jobs).
+    # 1. Intra-namespace communication (clickhouse-sandbox <-> trajectdb-sandbox <-> jobs).
     - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: trajectdb-sandbox
-    # 2. Cluster DNS resolution (CoreDNS / kube-dns in kube-system).
+    # 2. Optional Prometheus Pushgateway metrics delivery to the monitoring namespace (:9091).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9091
+    # 3. Cluster DNS resolution (CoreDNS / kube-dns in kube-system).
     - to:
         - namespaceSelector:
             matchLabels:
@@ -68,7 +78,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # 3. External HTTPS (:443) for sandbox S3 bucket / image registries ONLY —
+    # 4. External HTTPS (:443) for sandbox S3 bucket / image registries ONLY —
     #    explicitly blocking RFC1918 cluster-internal production CIDRs by denying
     #    pod-to-pod egress to any namespace outside `trajectdb-sandbox`.
     - to:
