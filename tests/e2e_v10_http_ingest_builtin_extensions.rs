@@ -1450,6 +1450,187 @@ fn test_select_added_column_default_filter_cases_1_to_3() {
             );
         }
     }
+
+    // Fast-path promoted columns (`environment` and `service_name`): unlike `prompt_version`
+    // (which falls back to the row path), these exercise `Ranking::try_columnar` (`SIMILAR_TO`),
+    // the `*_IF` rewrite + vectorized span agg (`countIf`), and `try_lww_fast_agg` (LWW).
+    for (col, def_val, other_val) in [
+        ("environment", "prod", "staging"),
+        ("service_name", "api", "worker"),
+    ] {
+        use trajectdb::query::executor::execute_statement_with_ctx;
+        use trajectdb::query::parser::parse_query;
+
+        let tdb = open_no_cache_db(&format!("case3_fast_{col}"), |_| {});
+        tdb.db
+            .query(&format!(
+                "ALTER TABLE spans ADD COLUMN {col} String DEFAULT '{def_val}'"
+            ))
+            .unwrap();
+        let tid = TraceId([0x34; 16]);
+        tdb.db
+            .ingest_spans(vec![
+                make_default_filter_span(
+                    tid,
+                    300,
+                    None,
+                    "root",
+                    "m_root",
+                    START_LLM_NS - 1_000_000_000,
+                    "unrelated root payload",
+                    &[(col, JsonValue::String("root".into()))],
+                ),
+                make_default_filter_span(
+                    tid,
+                    301,
+                    None,
+                    "s_none",
+                    "m_alpha",
+                    START_LLM_NS,
+                    "needle alpha document",
+                    &[],
+                ),
+                make_default_filter_span(
+                    tid,
+                    302,
+                    None,
+                    "s_def",
+                    "m_beta",
+                    START_RERANK_NS,
+                    "needle alpha beta document",
+                    &[(col, JsonValue::String(def_val.into()))],
+                ),
+                make_default_filter_span(
+                    tid,
+                    303,
+                    None,
+                    "s_other",
+                    "m_gamma",
+                    START_GEN_NS,
+                    "needle alpha gamma document",
+                    &[(col, JsonValue::String(other_val.into()))],
+                ),
+            ])
+            .unwrap();
+
+        for flushed in [false, true] {
+            if flushed {
+                flush_to_segments(&tdb, &format!("case3_fast_{col}"));
+            }
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    &format!(
+                        "SELECT count() FROM spans WHERE SIMILAR_TO 'needle alpha' TOP 10 AND {col} = '{def_val}'"
+                    ),
+                ),
+                Some(2),
+                "Case 3 fast {col} SIMILAR_TO = '{def_val}' flushed={flushed}"
+            );
+            assert_eq!(
+                first_column_strings(
+                    &tdb.db,
+                    &format!(
+                        "SELECT name FROM spans WHERE SIMILAR_TO 'needle alpha document' TOP 1 AND {col} = '{def_val}'"
+                    ),
+                ),
+                vec!["s_none"],
+                "Case 3 fast {col} SIMILAR_TO TOP 1 must rank defaulted span flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    &format!(
+                        "SELECT count() FROM spans WHERE SIMILAR_TO 'needle alpha' TOP 10 AND {col} IS NULL"
+                    ),
+                ),
+                Some(0),
+                "Case 3 fast {col} SIMILAR_TO IS NULL flushed={flushed}"
+            );
+            for (cond, expected) in [
+                (format!("{col} = '{def_val}'"), 2i64),
+                (format!("{col} IS NULL"), 0i64),
+                (format!("{col} != '{other_val}'"), 3i64),
+            ] {
+                let sql = format!("SELECT countIf({cond}) FROM spans");
+                let qctx = tdb.db.default_query_ctx(None);
+                let before = qctx.exec_stats.vectorized_span_aggs();
+                let res = execute_statement_with_ctx(
+                    &tdb.db,
+                    parse_query(&sql).unwrap(),
+                    None,
+                    "",
+                    &qctx,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("Case 3 fast {col} {sql} flushed={flushed} failed: {e}")
+                });
+                assert_eq!(
+                    res.rows[0][0].as_i64(),
+                    Some(expected),
+                    "Case 3 fast {col} {sql} flushed={flushed}"
+                );
+                assert_eq!(
+                    qctx.exec_stats.vectorized_span_aggs(),
+                    before + 1,
+                    "Case 3 fast {col} {sql} must hit vectorized span agg flushed={flushed}"
+                );
+            }
+        }
+
+        // Add one `_version` span so read-time LWW is active (`try_lww_fast_agg` + row fallback).
+        tdb.db
+            .ingest_spans(vec![make_default_filter_span(
+                tid,
+                304,
+                None,
+                "s_lww_none",
+                "m_lww",
+                START_GEN_NS + 1_000_000_000,
+                "lww payload",
+                &[("_version", JsonValue::Int(1))],
+            )])
+            .unwrap();
+        for flushed in [false, true] {
+            if flushed {
+                flush_to_segments(&tdb, &format!("case3_fast_lww_{col}"));
+            }
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    &format!("SELECT count() FROM spans WHERE {col} = '{def_val}'"),
+                ),
+                Some(3),
+                "Case 3 fast {col} LWW fast agg = '{def_val}' flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    &format!("SELECT count() FROM spans WHERE {col} IS NULL"),
+                ),
+                Some(0),
+                "Case 3 fast {col} LWW fast agg IS NULL flushed={flushed}"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    &format!("SELECT count() FROM spans WHERE {col} != '{other_val}'"),
+                ),
+                Some(4),
+                "Case 3 fast {col} LWW fast agg != '{other_val}' flushed={flushed}"
+            );
+            assert_eq!(
+                first_column_strings(
+                    &tdb.db,
+                    &format!(
+                        "SELECT name FROM spans WHERE {col} = '{def_val}' ORDER BY start_ns ASC"
+                    ),
+                ),
+                vec!["s_none", "s_def", "s_lww_none"],
+                "Case 3 fast {col} LWW row fallback flushed={flushed}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1887,6 +2068,226 @@ fn test_select_added_column_default_case_12_select_matches_delete() {
                 "Case 12 flushed={flushed} pred={pred}: remaining rows mismatch"
             );
         }
+    }
+}
+
+#[test]
+fn test_select_added_column_default_multi_col_numeric_and_bool_guards() {
+    use trajectdb::TraceId;
+
+    // 1. Multi-column predicates mixing a defaulted promoted text column (`project_id`) with
+    //    numeric bounds (`BETWEEN 1 AND step_index`, `if(project_id > 100, model, 'z') = 'gpt-4'`)
+    //    must preserve `outside_attribute_range` protection identically on fast and row paths
+    //    (unflushed, flushed, and with a `_version` span).
+    {
+        let tdb = open_no_cache_db("multi_col_numeric_guards", |_| {});
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+            .unwrap();
+        let tid = TraceId([0xD1; 16]);
+        let mut s_none =
+            make_default_filter_span(tid, 1, None, "s_none", "gpt-4", START_LLM_NS, "", &[]);
+        s_none.step_index = 5;
+        let mut s_abc = make_default_filter_span(
+            tid,
+            2,
+            None,
+            "s_abc",
+            "gpt-4",
+            START_RERANK_NS,
+            "",
+            &[("project_id", JsonValue::String("abc".into()))],
+        );
+        s_abc.step_index = 5;
+        let mut s_three = make_default_filter_span(
+            tid,
+            3,
+            None,
+            "s_three",
+            "gpt-4",
+            START_GEN_NS,
+            "",
+            &[("project_id", JsonValue::String("3".into()))],
+        );
+        s_three.step_index = 5;
+        tdb.db.ingest_spans(vec![s_none, s_abc, s_three]).unwrap();
+
+        let assert_queries = |phase: &str| {
+            let between_cnt = tdb
+                .db
+                .query("SELECT count() FROM spans WHERE project_id BETWEEN 1 AND step_index")
+                .unwrap_or_else(|e| panic!("{phase}: BETWEEN count failed: {e}"));
+            assert_eq!(
+                between_cnt.rows[0][0].as_i64(),
+                Some(1),
+                "{phase}: BETWEEN count mismatch"
+            );
+            let between_names: Vec<String> = tdb
+                .db
+                .query(
+                    "SELECT name FROM spans WHERE project_id BETWEEN 1 AND step_index ORDER BY name ASC",
+                )
+                .unwrap_or_else(|e| panic!("{phase}: BETWEEN row path failed: {e}"))
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(between_names, vec!["s_three"], "{phase}: BETWEEN row path names");
+
+            let if_cnt = tdb
+                .db
+                .query("SELECT count() FROM spans WHERE if(project_id > 100, model, 'z') = 'gpt-4'")
+                .unwrap_or_else(|e| panic!("{phase}: if(...) count failed: {e}"));
+            assert_eq!(
+                if_cnt.rows[0][0].as_i64(),
+                Some(0),
+                "{phase}: if(...) count mismatch"
+            );
+            let if_names = tdb
+                .db
+                .query("SELECT name FROM spans WHERE if(project_id > 100, model, 'z') = 'gpt-4'")
+                .unwrap_or_else(|e| panic!("{phase}: if(...) row path failed: {e}"));
+            assert!(
+                if_names.rows.is_empty(),
+                "{phase}: if(...) row path must match fast path"
+            );
+
+            // `*_IF` aggregate conditions and grouped evaluation (`HAVING`) agree as well.
+            let count_if_between = tdb
+                .db
+                .query("SELECT countIf(project_id BETWEEN 1 AND step_index) FROM spans")
+                .unwrap_or_else(|e| panic!("{phase}: countIf BETWEEN failed: {e}"));
+            assert_eq!(
+                count_if_between.rows[0][0].as_i64(),
+                Some(1),
+                "{phase}: countIf BETWEEN mismatch"
+            );
+            let count_if_expr = tdb
+                .db
+                .query(
+                    "SELECT countIf(if(project_id > 100, model, 'z') = 'gpt-4') FROM spans",
+                )
+                .unwrap_or_else(|e| panic!("{phase}: countIf if(...) failed: {e}"));
+            assert_eq!(
+                count_if_expr.rows[0][0].as_i64(),
+                Some(0),
+                "{phase}: countIf if(...) mismatch"
+            );
+
+            // User-written COALESCE with a different fallback is NOT unwrapped.
+            assert!(
+                tdb.db
+                    .query(
+                        "SELECT count() FROM spans WHERE COALESCE(attributes->'project_id', 'other') > 100"
+                    )
+                    .is_err(),
+                "{phase}: unrelated COALESCE must keep its numeric-comparison error"
+            );
+        };
+
+        assert_queries("unflushed");
+        flush_to_segments(&tdb, "multi_col_numeric_guards_1");
+        assert_queries("flushed");
+
+        // Add a `_version` span and re-check both unflushed and flushed.
+        let mut s_ver = make_default_filter_span(
+            tid,
+            4,
+            None,
+            "s_ver",
+            "gpt-4",
+            START_GEN_NS + 1_000_000_000,
+            "",
+            &[("_version", JsonValue::Int(1))],
+        );
+        s_ver.step_index = 5;
+        tdb.db.ingest_spans(vec![s_ver]).unwrap();
+        assert_queries("versioned_unflushed");
+        flush_to_segments(&tdb, "multi_col_numeric_guards_2");
+        assert_queries("versioned_flushed");
+    }
+
+    // 2. Text-vs-Bool comparison on a defaulted promoted column inside a multi-column part
+    //    must agree across fast path and row path (unflushed, flushed, and with `_version`).
+    {
+        let tdb = open_no_cache_db("multi_col_bool_guards", |_| {});
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'true'")
+            .unwrap();
+        let tid = TraceId([0xD2; 16]);
+        tdb.db
+            .ingest_spans(vec![
+                make_default_filter_span(tid, 1, None, "s_def", "gpt-4", START_LLM_NS, "", &[]),
+                make_default_filter_span(
+                    tid,
+                    2,
+                    None,
+                    "s_false",
+                    "gpt-4",
+                    START_RERANK_NS,
+                    "",
+                    &[("project_id", JsonValue::String("false".into()))],
+                ),
+            ])
+            .unwrap();
+
+        let assert_bool_queries = |phase: &str| {
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans WHERE if(project_id = true, model, 'z') = 'gpt-4'",
+                ),
+                Some(1),
+                "{phase}: if(project_id = true, ...) count mismatch"
+            );
+            assert_eq!(
+                first_column_strings(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE if(project_id = true, model, 'z') = 'gpt-4'",
+                ),
+                vec!["s_def"],
+                "{phase}: if(project_id = true, ...) row path mismatch"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans WHERE (project_id, model) = (true, 'gpt-4')",
+                ),
+                Some(1),
+                "{phase}: tuple (project_id, model) = (true, 'gpt-4') count mismatch"
+            );
+            assert_eq!(
+                first_column_strings(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE (project_id, model) = (true, 'gpt-4')",
+                ),
+                vec!["s_def"],
+                "{phase}: tuple (project_id, model) = (true, 'gpt-4') row path mismatch"
+            );
+        };
+
+        assert_bool_queries("unflushed");
+        flush_to_segments(&tdb, "multi_col_bool_guards_1");
+        assert_bool_queries("flushed");
+
+        tdb.db
+            .ingest_spans(vec![make_default_filter_span(
+                tid,
+                3,
+                None,
+                "s_ver_false",
+                "gpt-4",
+                START_GEN_NS,
+                "",
+                &[
+                    ("_version", JsonValue::Int(1)),
+                    ("project_id", JsonValue::String("false".into())),
+                ],
+            )])
+            .unwrap();
+        assert_bool_queries("versioned_unflushed");
+        flush_to_segments(&tdb, "multi_col_bool_guards_2");
+        assert_bool_queries("versioned_flushed");
     }
 }
 
