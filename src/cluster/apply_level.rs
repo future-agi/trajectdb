@@ -883,6 +883,16 @@ pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
 /// scope always use level-3 semantics.
 pub const LEVEL_PRE_PROJECTION_LIMIT: u32 = 3;
 
+/// First level at which Multi-Raft apply parses OpenAI nested `function` / `custom` tool calls in
+/// `ToolCall::from_json`, deduplicates `parts` tool calls against `tool_calls`, retains raw
+/// `attributes["input"]` for large (>= 2 KiB) chat inputs unless represented losslessly in
+/// `input_messages` (treating `"attributes": {"input": null}` like missing), and treats JSON
+/// escape sequences (`\n`, `\r`, `\t`, `\b`, `\f`, `\uXXXX`) as word boundaries in PII
+/// redaction (and skips re-redacting already-stored rows imported from level-3+ snapshots). Below
+/// it (levels 1 and 2, matching `v1.13.2`), replicated apply keeps the prior semantics so
+/// mixed-version replicas never diverge.
+pub const LEVEL_OPENAI_CHAT_INPUT: u32 = 3;
+
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
 /// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
 ///   (unknown dictionary, unknown attribute, unparseable `FLAT` UInt64 key, or wrong key arity)
@@ -1268,6 +1278,10 @@ std::thread_local! {
     static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_DOTTED_ATTR_ROW_PATH: Cell<bool> = const { Cell::new(false) };
+    /// Thread-local override / worker-forwarded flag for [`legacy_chat_input_active`]: used by
+    /// scoped worker pools, the level-1 equal-version gate, and leader-side rewrites below
+    /// [`LEVEL_OPENAI_CHAT_INPUT`] without mutating `CURRENT_APPLY_LEVEL`.
+    static LEGACY_CHAT_INPUT: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1381,6 +1395,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_iceberg_monotonic_timestamps: bool,
     legacy_sql_ordinal_and_alias_rules: bool,
     legacy_dotted_attr_row_path: bool,
+    legacy_chat_input: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1432,6 +1447,7 @@ impl ApplyContextSnapshot {
             || self.legacy_iceberg_monotonic_timestamps
             || self.legacy_sql_ordinal_and_alias_rules
             || self.legacy_dotted_attr_row_path
+            || self.legacy_chat_input
     }
 }
 
@@ -1896,6 +1912,35 @@ pub(crate) fn legacy_sql_ordinal_and_alias_rules_active() -> bool {
         || WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES.with(Cell::get)
 }
 
+/// Returns `true` when chat-input parsing (`ToolCall::from_json`, `ChatMessage` part-call
+/// deduplication, `Span::from_json_inner` large-input raw retention / null attribute replacement)
+/// and JSON-escape PII redaction boundaries must keep v1.13.2 (level 1/2) behaviour: inside a
+/// Multi-Raft entry below [`LEVEL_OPENAI_CHAT_INPUT`], on a scoped worker running on behalf of
+/// such a caller, or inside an explicit [`with_legacy_chat_input`] scope (used by the level-1
+/// equal-version gate and leader-side rewrites below level 3).
+///
+/// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
+/// and Multi-Raft entries at or above [`LEVEL_OPENAI_CHAT_INPUT`].
+#[inline]
+pub(crate) fn legacy_chat_input_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_OPENAI_CHAT_INPUT)
+        || LEGACY_CHAT_INPUT.with(Cell::get)
+}
+
+/// Run `f` with this thread's [`legacy_chat_input_active`] override flag set to `legacy`,
+/// restoring the previous value afterwards (also on unwind). Does not change `CURRENT_APPLY_LEVEL`
+/// or any unrelated apply-level gate.
+pub(crate) fn with_legacy_chat_input<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEGACY_CHAT_INPUT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(LEGACY_CHAT_INPUT.with(|c| c.replace(legacy)));
+    f()
+}
+
 /// Run `f` with this thread's [`legacy_relational_type_coercion_active`] worker flag set to
 /// `legacy`, restoring the previous value afterwards (also on unwind).
 pub(crate) fn with_worker_legacy_relational_type_coercion<R>(
@@ -2003,6 +2048,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
         legacy_sql_ordinal_and_alias_rules: legacy_sql_ordinal_and_alias_rules_active(),
         legacy_dotted_attr_row_path: legacy_dotted_attr_row_path_active(),
+        legacy_chat_input: legacy_chat_input_active(),
     }
 }
 
@@ -2056,6 +2102,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_iceberg_ts: bool,
         prev_sql_ordinal_alias: bool,
         prev_dotted_attr_row_path: bool,
+        prev_chat_input: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -2120,6 +2167,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES
                 .with(|c| c.set(self.prev_sql_ordinal_alias));
             WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.set(self.prev_dotted_attr_row_path));
+            LEGACY_CHAT_INPUT.with(|c| c.set(self.prev_chat_input));
         }
     }
     let _restore = Restore {
@@ -2212,6 +2260,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_sql_ordinal_and_alias_rules)),
         prev_dotted_attr_row_path: WORKER_LEGACY_DOTTED_ATTR_ROW_PATH
             .with(|c| c.replace(ctx.legacy_dotted_attr_row_path)),
+        prev_chat_input: LEGACY_CHAT_INPUT.with(|c| c.replace(ctx.legacy_chat_input)),
     };
     f()
 }
@@ -4790,5 +4839,106 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_ROLE_STATEMENT_RULES);
             assert!(role_statement_rules_active());
         }
+    }
+
+    #[test]
+    fn worker_pool_and_override_gate_legacy_chat_input_at_level_3() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_OPENAI_CHAT_INPUT, 3);
+        assert!(!legacy_chat_input_active());
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+
+        // Explicit `with_legacy_chat_input(true, ..)` toggles ONLY the chat-input gate without
+        // setting `CURRENT_APPLY_LEVEL` or relaxing timestamp bounds, and forwards to workers.
+        let helper_checked_override = AtomicBool::new(false);
+        with_legacy_chat_input(true, || {
+            assert!(legacy_chat_input_active());
+            assert_eq!(scoped_apply_level(), None);
+            assert!(!replicated_apply_below(LEVEL_STRICT_SPAN_UINT64_TIMESTAMP));
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(legacy_chat_input_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_override.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(!legacy_chat_input_active());
+        assert!(helper_checked_override.load(Ordering::SeqCst));
+
+        // Levels 1 and 2 inside Multi-Raft apply keep v1.13.2 chat-input semantics on caller and
+        // worker threads; level 3 enables the new semantics.
+        for level in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 40 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                assert!(legacy_chat_input_active());
+                let worker_ctx = capture_worker_apply_context();
+                let apply_ctx = capture_apply_context();
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    assert!(legacy_chat_input_active());
+                    if std::thread::current().id() != caller_tid {
+                        helper_checked.store(true, Ordering::SeqCst);
+                    }
+                });
+                let worker_saw_legacy = std::thread::spawn(move || {
+                    with_worker_apply_context(worker_ctx, || {
+                        with_apply_context(apply_ctx, legacy_chat_input_active)
+                    })
+                })
+                .join()
+                .unwrap();
+                assert!(worker_saw_legacy, "level {level} must stay legacy on parallel workers");
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 43, || {
+            let _level = ApplyLevelScope::enter(LEVEL_OPENAI_CHAT_INPUT);
+            assert!(!legacy_chat_input_active());
+            let worker_ctx = capture_worker_apply_context();
+            let apply_ctx = capture_apply_context();
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_chat_input_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+            let worker_saw_legacy = std::thread::spawn(move || {
+                with_worker_apply_context(worker_ctx, || {
+                    with_apply_context(apply_ctx, legacy_chat_input_active)
+                })
+            })
+            .join()
+            .unwrap();
+            assert!(!worker_saw_legacy, "level 3 must clear legacy flag on parallel workers");
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
+
+        // Standalone single-node migrations outside Multi-Raft get level-3 semantics.
+        let helper_checked_mig = AtomicBool::new(false);
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!legacy_chat_input_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_chat_input_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_mig.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_mig.load(Ordering::SeqCst));
     }
 }
