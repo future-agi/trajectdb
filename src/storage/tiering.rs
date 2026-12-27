@@ -1966,13 +1966,13 @@ fn scan_and_verify_tape_entries<V: TapeEntryVisitor>(
             reader.read_exact_tracked(&mut comp_buf, "truncated .ttape payload")?;
             reader.verify_entry_crc(&rel_path)?;
 
+            let max_raw = usize::try_from(raw_len).unwrap_or(usize::MAX);
             let raw = if legacy_max_entry_256mib || !allow_legacy_v1_over_256mib {
-                let max_raw = usize::try_from(raw_len).unwrap_or(usize::MAX);
                 lz4::decompress_bounded(&comp_buf, max_raw)?
             } else {
                 // Full-tape CRC32C and per-entry CRC32C have both passed; allow legacy v1 entries
-                // up to u32::MAX (4 GiB) to be read back.
-                lz4::decompress_tape_v1_legacy(&comp_buf)?
+                // up to the header's declared `raw_len` (at most u32::MAX / 4 GiB) to be read back.
+                lz4::decompress_tape_v1_legacy(&comp_buf, max_raw)?
             };
             if comp_buf.capacity() > TTAPE_V2_CHUNK_BYTES * 2 {
                 comp_buf = Vec::new();
@@ -2179,10 +2179,10 @@ fn stream_entry_payload(
         })?;
         comp_buf.resize(comp_len, 0);
         read_exact_bounded(&mut reader, &mut pos, payload_end, &mut comp_buf)?;
+        let max_raw = usize::try_from(meta.raw_len).unwrap_or(usize::MAX);
         let raw = if allow_legacy_v1_over_256mib {
-            lz4::decompress_tape_v1_legacy(&comp_buf)?
+            lz4::decompress_tape_v1_legacy(&comp_buf, max_raw)?
         } else {
-            let max_raw = usize::try_from(meta.raw_len).unwrap_or(usize::MAX);
             lz4::decompress_bounded(&comp_buf, max_raw)?
         };
         drop(comp_buf);
@@ -3817,6 +3817,107 @@ pub(crate) mod tests {
                 "expected truncated payload error for v{ver}, got: {err}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tape_v1_legacy_rejects_lz4_frame_exceeding_header_raw_len_before_unpack() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_v1_raw_len_cap_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let entry_name = "segments/seg_00000001.tseg";
+        let header_raw = vec![0xABu8; 100];
+
+        // Case 1: LZ4 frame header declares u32::MAX (~4 GiB) while entry header says raw_len = 100.
+        let mut frame_4gib = Vec::with_capacity(6);
+        frame_4gib.push(1u8);
+        frame_4gib.extend_from_slice(&u32::MAX.to_le_bytes());
+        frame_4gib.push(0u8);
+
+        // Case 2: Valid compressed 4 MiB LZ4 frame while entry header says raw_len = 100.
+        let four_mib_zeros = vec![0u8; 4 * 1024 * 1024];
+        let valid_4mib_frame = lz4::compress(&four_mib_zeros);
+
+        let cases: &[(&str, &[u8], usize)] = &[
+            ("v1_4gib_declared.ttape", &frame_4gib, u32::MAX as usize),
+            ("v1_4mib_valid.ttape", &valid_4mib_frame, 4 * 1024 * 1024),
+        ];
+
+        for (file_name, frame, declared_len) in cases {
+            let tape_path = dir.join(file_name);
+            build_handcrafted_v1_tape_for_test(&tape_path, entry_name, &header_raw, frame);
+
+            let expected_msg = format!(
+                "LZ4 declared output size {declared_len} exceeds safety limit {}",
+                header_raw.len()
+            );
+
+            let verify_err = verify_tape_archive(&tape_path)
+                .expect_err("verify_tape_archive must reject v1 LZ4 frame exceeding header raw_len");
+            assert!(
+                matches!(verify_err, DbError::Codec(_))
+                    && verify_err.to_string().contains(&expected_msg),
+                "unexpected verify error for {file_name}: {verify_err}"
+            );
+
+            let read_err = read_and_verify_tape_archive(&tape_path).expect_err(
+                "read_and_verify_tape_archive must reject v1 LZ4 frame exceeding header raw_len",
+            );
+            assert!(
+                matches!(read_err, DbError::Codec(_))
+                    && read_err.to_string().contains(&expected_msg),
+                "unexpected read-back verify error for {file_name}: {read_err}"
+            );
+
+            let dst = dir.join(format!("restore_{file_name}"));
+            let restore_err = restore_tape_archive(&tape_path, &dst)
+                .expect_err("restore_tape_archive must reject v1 LZ4 frame exceeding header raw_len");
+            assert!(
+                matches!(restore_err, DbError::Codec(_))
+                    && restore_err.to_string().contains(&expected_msg),
+                "unexpected restore error for {file_name}: {restore_err}"
+            );
+            assert!(
+                !dst.join(entry_name).exists(),
+                "rejected v1 restore must not create target file for {file_name}"
+            );
+
+            // Also verify the Pass-2 stream_entry_payload call site directly.
+            let mut f = File::open(&tape_path).unwrap();
+            let (header, _) = open_and_verify_tape_header(&mut f, true).unwrap();
+            let mut plen_buf = Vec::new();
+            varint::encode_u64(entry_name.len() as u64, &mut plen_buf);
+            let payload_offset = 16 + plen_buf.len() as u64 + entry_name.len() as u64 + 32 + 8;
+            let meta = VerifiedTapeEntryMeta {
+                rel_path: entry_name.to_string(),
+                raw_len: header_raw.len() as u64,
+                expected_hash: blake3::hash(&header_raw),
+                payload_offset,
+            };
+            let mut unpacked_any = false;
+            let stream_err = stream_entry_payload(
+                &mut f,
+                header.version,
+                header.payload_end,
+                &meta,
+                true,
+                |_| {
+                    unpacked_any = true;
+                    Ok(())
+                },
+            )
+            .expect_err("stream_entry_payload must reject v1 LZ4 frame exceeding header raw_len");
+            assert!(!unpacked_any);
+            assert!(
+                matches!(stream_err, DbError::Codec(_))
+                    && stream_err.to_string().contains(&expected_msg),
+                "unexpected stream_entry_payload error for {file_name}: {stream_err}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

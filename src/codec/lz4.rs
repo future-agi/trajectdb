@@ -104,13 +104,14 @@ pub(crate) fn decompress_vector_graph_legacy(input: &[u8]) -> Result<Vec<u8>> {
     decompress_with_cap(input, u32::MAX as usize)
 }
 
-/// Decompress a single-block `.ttape` version 1 entry payload up to the 32-bit
-/// frame length field limit (`u32::MAX`). Callers must verify both the full-tape
-/// CRC32C and the per-entry CRC32C before invoking this helper so all other callers
-/// stay bounded by `MAX_DECOMPRESSED_SIZE`.
+/// Decompress a single-block `.ttape` version 1 entry payload, enforcing the
+/// caller-supplied `max_raw_len` (capped at the 32-bit frame length field limit
+/// `u32::MAX`) before allocating output memory. Callers must verify both the
+/// full-tape CRC32C and the per-entry CRC32C and pass the entry header's
+/// `raw_len` so all other callers stay bounded by `MAX_DECOMPRESSED_SIZE`.
 #[cfg(feature = "full")]
-pub(crate) fn decompress_tape_v1_legacy(input: &[u8]) -> Result<Vec<u8>> {
-    decompress_with_cap(input, u32::MAX as usize)
+pub(crate) fn decompress_tape_v1_legacy(input: &[u8], max_raw_len: usize) -> Result<Vec<u8>> {
+    decompress_with_cap(input, max_raw_len.min(u32::MAX as usize))
 }
 
 /// Decompress framed LZ4 block back to original bytes.
@@ -435,7 +436,18 @@ mod tests {
         assert!(decompress(&frame).is_err());
         assert!(decompress_bounded(&frame, usize::MAX).is_err());
 
-        let decoded = decompress_tape_v1_legacy(&frame).unwrap();
+        let mut oversized = Vec::with_capacity(6);
+        oversized.push(1u8);
+        oversized.extend_from_slice(&u32::MAX.to_le_bytes());
+        oversized.push(0u8);
+        let cap_err = decompress_tape_v1_legacy(&oversized, 100).unwrap_err();
+        assert!(
+            cap_err.to_string().contains("exceeds safety limit 100"),
+            "unexpected cap error: {cap_err}"
+        );
+        assert!(decompress_tape_v1_legacy(&frame, orig_len - 1).is_err());
+
+        let decoded = decompress_tape_v1_legacy(&frame, orig_len).unwrap();
         assert_eq!(decoded.len(), orig_len);
         assert_eq!(decoded[0], 0x27);
         assert_eq!(decoded[orig_len / 2], 0x27);
