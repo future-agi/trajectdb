@@ -901,8 +901,10 @@ pub const LEVEL_MV_FILTER_OPERAND_CHECKS: u32 = 3;
 /// during rolling upgrades.
 pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 
-/// First level at which Multi-Raft apply refuses to merge derived subqueries when an outer clause
-/// contains an unrewritable JSON path or dotted column reference rooted at a derived projection.
+/// First level at which Multi-Raft apply uses the level-3 derived-subquery merge rules:
+/// A derived subquery is not merged when an outer clause has a JSON path or dotted reference that
+/// cannot be rewritten. Lookups and dotted names on a plain column of the derived subquery are
+/// rewritten to that column.
 /// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 merge planner behaviour.
 pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 
