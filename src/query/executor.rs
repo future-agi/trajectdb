@@ -32207,7 +32207,7 @@ fn precompute_dml_subqueries_with_retry_cache(
         if db.has_pending_cold_segments()? {
             None
         } else {
-            crate::cluster::multi_raft::begin_span_delete_subquery_call()
+            crate::cluster::multi_raft::begin_span_delete_subquery_call()?
         }
     } else {
         None
@@ -32235,6 +32235,9 @@ fn precompute_dml_subqueries_with_retry_cache(
             "correlated subqueries are not supported in DELETE/UPDATE/ALTER TABLE DML predicates or assignments"
                 .into(),
         ));
+    }
+    if let Some(call) = retry_cache {
+        call.commit_and_persist()?;
     }
     if !ctx.tuple_in_subqueries.is_empty()
         && !crate::engine::in_replicated_apply()
@@ -32532,7 +32535,7 @@ fn eval_or_load_precomputed_subquery(
     qctx: &QueryExecutionContext,
     depth: usize,
     retry_cache: Option<&mut crate::cluster::multi_raft::SpanDeleteSubqueryCall>,
-) -> Result<(usize, Vec<Vec<JsonValue>>)> {
+) -> Result<(usize, Arc<Vec<Vec<JsonValue>>>)> {
     if let Some(call) = retry_cache {
         let sql_text_hash = crate::crypto::blake3::sha256(subquery_key.as_bytes());
         let cache_key = call.next_key(sql_text_hash);
@@ -32550,14 +32553,15 @@ fn eval_or_load_precomputed_subquery(
             depth + 1,
         )?;
         let columns_len = res.columns.len();
-        call.insert(
+        let rows = Arc::new(res.rows);
+        call.stage(
             cache_key,
             crate::cluster::multi_raft::CachedSpanDeleteSubquery {
                 columns_len,
-                rows: res.rows.clone(),
+                rows: Arc::clone(&rows),
             },
         );
-        return Ok((columns_len, res.rows));
+        return Ok((columns_len, rows));
     }
     let res = execute_select_with_ctes_depth(
         db,
@@ -32569,7 +32573,7 @@ fn eval_or_load_precomputed_subquery(
         qctx,
         depth + 1,
     )?;
-    Ok((res.columns.len(), res.rows))
+    Ok((res.columns.len(), Arc::new(res.rows)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -32664,21 +32668,23 @@ fn precompute_subqueries_with_retry_cache(
                         || is_tuple_expr(lhs));
                 if is_multi_col {
                     let tid_pos = tuple_trace_id_positions(lhs, ctx);
+                    let owned_rows =
+                        Arc::try_unwrap(rows).unwrap_or_else(|arc| (*arc).clone());
                     ctx.tuple_in_subqueries.insert(
                         key.clone(),
                         Arc::new(TupleSubquerySet::from_rows_with_arity(
-                            rows,
+                            owned_rows,
                             tuple_expr_arity(lhs),
                             tid_pos,
                         )),
                     );
                 } else {
                     let mut set = HashSet::new();
-                    for r in rows {
+                    for r in rows.iter() {
                         if r.len() == 1 {
                             set.insert(to_group_key(&r[0]));
                         } else if r.len() > 1 {
-                            set.insert(to_group_key(&JsonValue::Array(r)));
+                            set.insert(to_group_key(&JsonValue::Array(r.clone())));
                         }
                     }
                     ctx.in_subqueries.insert(key.clone(), set);
