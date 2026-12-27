@@ -870,6 +870,15 @@ pub const LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE: u32 = 3;
 /// keeps `v1.13.2` pre-filter evaluation order so rolling upgrades never diverge.
 pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
 
+/// First level at which `SELECT` filters over `spans` honor non-`NULL`, non-volatile `DEFAULT`
+/// values on promoted added `spans` columns (and `is_deleted`) across vectorized, row-prefilter,
+/// join, last-write-wins aggregate, and `SIMILAR_TO` paths when no active row policy names the
+/// column and no persisted built-in `ALTER TABLE` step already covers the current log-entry step.
+/// Below it (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps the
+/// `v1.13.2` filter semantics so rolling upgrades never diverge. Direct queries and standalone
+/// single-node migrations always use level-3 behaviour.
+pub const LEVEL_SPAN_SELECT_ADDED_COLUMNS: u32 = 3;
+
 /// First level at which Multi-Raft apply slices matching source rows by `LIMIT`/`OFFSET` before
 /// select-list projection in `finish_select_with_scratch`, resolves schema-qualified
 /// `db.table.col` / `public.table.col` column prefixes (and strips `<db>.<table>.` / `<table>.`

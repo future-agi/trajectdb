@@ -568,10 +568,13 @@ impl Ranking {
         };
         let mut attrs = Vec::new();
         let pred = match &p.filter {
-            Some(filter) => match compile_vec_pred(filter, &mut attrs, Some(&*ctx)) {
-                Some(pred) => pred,
-                None => return Ok(false),
-            },
+            Some(filter) => {
+                let rewritten = super::where_with_defaults(filter, ctx);
+                match compile_vec_pred(&rewritten, &mut attrs, Some(&*ctx)) {
+                    Some(pred) => pred,
+                    None => return Ok(false),
+                }
+            }
             None => VecPred::AlwaysTrue,
         };
         if segments
