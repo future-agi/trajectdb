@@ -134,7 +134,15 @@ impl TrajectDb {
             }
             propagate_ivf_coverage_across_compaction(&db, &retired_ids, &new_ids);
             for seg in &output.inputs {
-                db.tier_manager.records.remove(&seg.zonemap.segment_id);
+                let seg_id = seg.zonemap.segment_id;
+                if !db
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.zonemap.segment_id == seg_id)
+                {
+                    db.tier_manager.records.remove(&seg_id);
+                }
             }
             for (id, name, min, max, bytes, rows, tier) in tier_updates {
                 db.tier_manager

@@ -648,9 +648,16 @@ impl SpanLwwMerger {
 
     /// Finalize into `(winning_version, winning_deleted, winning_rank, merged_span)` with
     /// strictly version-DESC partial-field resolution independent of input scan order.
-    pub fn finalize(mut self) -> (u64, bool, u128, Span) {
+    pub fn finalize(self) -> (u64, bool, u128, Span) {
+        let (ver, del, rank, sp, _) = self.finalize_with_barrier_delete();
+        (ver, del, rank, sp)
+    }
+
+    /// Like [`Self::finalize`], also returning the highest in-batch delete tombstone that acted as
+    /// a barrier below an open partial winner (if any).
+    pub fn finalize_with_barrier_delete(mut self) -> (u64, bool, u128, Span, Option<Span>) {
         if self.best.1 || self.older.is_empty() || !self.best.4.has_incomplete_partial_mask() {
-            return (self.best.0, self.best.1, self.best.2, self.best.4);
+            return (self.best.0, self.best.1, self.best.2, self.best.4, None);
         }
         self.older.sort_by(|a, b| {
             b.0.cmp(&a.0)
@@ -658,17 +665,25 @@ impl SpanLwwMerger {
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
         });
-        for (_, del, _, _, older_sp) in &self.older {
-            if *del {
+        let mut barrier_delete = None;
+        for (_, del, _, _, older_sp) in self.older {
+            if del {
                 // Tombstone barrier: never resurrect fields from versions at or before a delete.
+                barrier_delete = Some(older_sp);
                 break;
             }
-            self.best.4.merge_partial_from(older_sp);
+            self.best.4.merge_partial_from(&older_sp);
             if !self.best.4.has_incomplete_partial_mask() {
                 break;
             }
         }
-        (self.best.0, self.best.1, self.best.2, self.best.4)
+        (
+            self.best.0,
+            self.best.1,
+            self.best.2,
+            self.best.4,
+            barrier_delete,
+        )
     }
 
     /// Like [`Self::finalize`], also returning all Merkle-DAG hashes referenced by any input row
@@ -2695,6 +2710,57 @@ impl Span {
         }
     }
 
+    /// Mark any held text field on `self` in [`ATTR_PARTIAL_MASK`] when this span carries a
+    /// partial mask.
+    ///
+    /// For each of the four blob-backed text fields (`input`, `output`, `tool_args`, `tool_result`),
+    /// sets its presence bit when its storage pointer, its inline text, or the matching attribute
+    /// (`input`, `output_text`, `tool_args`, `tool_result`) holds a non-empty text, and sets
+    /// `status_message` when non-empty. Existing bits are never removed, and spans without a
+    /// partial mask are left untouched.
+    pub fn mark_held_texts(&mut self) {
+        let Some(mut mask) = self.partial_mask() else {
+            return;
+        };
+        let has_non_empty_attr_text = |key: &str| {
+            self.attributes
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| !s.is_empty())
+        };
+        let orig_present = mask.present;
+        if self.context_dag_head.is_some()
+            || !self.input_messages.is_empty()
+            || has_non_empty_attr_text("input")
+        {
+            mask.present |= PartialSpanMask::BIT_INPUT;
+        }
+        if self.output_blob_ref.is_some()
+            || !self.output_text.is_empty()
+            || has_non_empty_attr_text("output_text")
+        {
+            mask.present |= PartialSpanMask::BIT_OUTPUT_TEXT;
+        }
+        if self.tool_args_ref.is_some()
+            || !self.tool_args.is_empty()
+            || has_non_empty_attr_text("tool_args")
+        {
+            mask.present |= PartialSpanMask::BIT_TOOL_ARGS;
+        }
+        if self.tool_result_ref.is_some()
+            || !self.tool_result.is_empty()
+            || has_non_empty_attr_text("tool_result")
+        {
+            mask.present |= PartialSpanMask::BIT_TOOL_RESULT;
+        }
+        if !self.status_message.is_empty() {
+            mask.present |= PartialSpanMask::BIT_STATUS_MESSAGE;
+        }
+        if mask.present != orig_present {
+            self.set_partial_mask(Some(&mask));
+        }
+    }
+
     /// Clear local storage pointers for any text field whose inline text is loaded.
     ///
     /// A caller that reads a hydrated [`Span`] (with both inline text and storage pointers set),
@@ -4331,6 +4397,201 @@ mod cost_auto_tests {
             assert_eq!(Span::from_internal_json(&int_json)?.cost_provenance, prov);
         }
         Ok(())
+    }
+
+    #[test]
+    fn mark_held_texts_marks_pointers_texts_and_non_empty_status_without_clearing_bits() {
+        let h = Hash256([0x22; 32]);
+
+        // 1. Maskless span is left untouched.
+        let mut maskless = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            status_message: "err".into(),
+            ..Span::default()
+        };
+        maskless.mark_held_texts();
+        assert!(maskless.partial_mask().is_none());
+
+        // 2. Partial span with pointers + non-empty status_message marks all five bits and
+        //    preserves existing bits, clear_all_attrs, and cleared_attrs.
+        let mut by_ptrs = Span {
+            context_dag_head: Some(h),
+            output_blob_ref: Some(h),
+            tool_args_ref: Some(h),
+            tool_result_ref: Some(h),
+            status_message: "err".into(),
+            ..Span::default()
+        };
+        let init_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_NAME | PartialSpanMask::BIT_START_NS,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::from(["old_key".to_string()]),
+        };
+        by_ptrs.set_partial_mask(Some(&init_mask));
+        by_ptrs.mark_held_texts();
+        let got_ptrs = by_ptrs.partial_mask().expect("still partial");
+        assert_eq!(
+            got_ptrs.present,
+            init_mask.present
+                | PartialSpanMask::BIT_INPUT
+                | PartialSpanMask::BIT_OUTPUT_TEXT
+                | PartialSpanMask::BIT_TOOL_ARGS
+                | PartialSpanMask::BIT_TOOL_RESULT
+                | PartialSpanMask::BIT_STATUS_MESSAGE
+        );
+        assert!(!got_ptrs.clear_all_attrs);
+        assert_eq!(got_ptrs.cleared_attrs, init_mask.cleared_attrs);
+
+        // 3. Partial span with inline texts and empty status_message marks only the four texts.
+        let mut by_texts = Span {
+            input_messages: vec![ChatMessage::new("user", "hi")],
+            output_text: "hello".into(),
+            tool_args: "{}".into(),
+            tool_result: "ok".into(),
+            status_message: String::new(),
+            ..Span::default()
+        };
+        by_texts.set_partial_mask(Some(&init_mask));
+        by_texts.mark_held_texts();
+        let got_texts = by_texts.partial_mask().expect("still partial");
+        assert!(got_texts.has(PartialSpanMask::BIT_INPUT));
+        assert!(got_texts.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(got_texts.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(got_texts.has(PartialSpanMask::BIT_TOOL_RESULT));
+        assert!(!got_texts.has(PartialSpanMask::BIT_STATUS_MESSAGE));
+
+        // 4. Existing marks on empty fields are never removed.
+        let mut keep_existing = Span {
+            tool_args_ref: Some(h),
+            output_text: String::new(),
+            status_message: String::new(),
+            ..Span::default()
+        };
+        let existing_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_OUTPUT_TEXT | PartialSpanMask::BIT_STATUS_MESSAGE,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::new(),
+        };
+        keep_existing.set_partial_mask(Some(&existing_mask));
+        keep_existing.mark_held_texts();
+        let got_keep = keep_existing.partial_mask().expect("still partial");
+        assert!(got_keep.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(got_keep.has(PartialSpanMask::BIT_STATUS_MESSAGE));
+        assert!(got_keep.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(!got_keep.has(PartialSpanMask::BIT_INPUT));
+        assert!(!got_keep.has(PartialSpanMask::BIT_TOOL_RESULT));
+    }
+
+    #[test]
+    fn mark_held_texts_marks_non_empty_text_attributes_and_survives_partial_merge() {
+        let init_mask = PartialSpanMask {
+            present: PartialSpanMask::BIT_NAME | PartialSpanMask::BIT_START_NS,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::new(),
+        };
+
+        // 1. Non-empty string attributes under input/output_text/tool_args/tool_result mark their
+        //    corresponding text bits even when pointers and inline struct fields are empty.
+        let mut from_attrs = Span {
+            name: "chat".into(),
+            start_ns: 1_760_000_000_000_000_000,
+            ..Span::default()
+        };
+        from_attrs.attributes.insert(
+            "input".into(),
+            JsonValue::String("prompt from attrs".into()),
+        );
+        from_attrs.attributes.insert(
+            "output_text".into(),
+            JsonValue::String("out from attrs".into()),
+        );
+        from_attrs
+            .attributes
+            .insert("tool_args".into(), JsonValue::String(r#"{"q":1}"#.into()));
+        from_attrs.attributes.insert(
+            "tool_result".into(),
+            JsonValue::String("res from attrs".into()),
+        );
+        from_attrs
+            .attributes
+            .insert("env".into(), JsonValue::String("prod".into()));
+        from_attrs.set_partial_mask(Some(&init_mask));
+        from_attrs.mark_held_texts();
+
+        let got = from_attrs.partial_mask().expect("still partial");
+        assert!(got.has(PartialSpanMask::BIT_INPUT));
+        assert!(got.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+        assert!(got.has(PartialSpanMask::BIT_TOOL_ARGS));
+        assert!(got.has(PartialSpanMask::BIT_TOOL_RESULT));
+        assert!(!got.has(PartialSpanMask::BIT_STATUS_MESSAGE));
+
+        // 2. A later partial write inherits all four text attributes and preserves input_text().
+        let mut later_part = Span {
+            cost_usd: 0.1,
+            ..Span::default()
+        };
+        later_part.set_partial_mask(Some(&PartialSpanMask {
+            present: PartialSpanMask::BIT_COST_USD,
+            clear_all_attrs: false,
+            cleared_attrs: BTreeSet::new(),
+        }));
+        later_part.merge_partial_from(&from_attrs);
+        assert_eq!(later_part.input_text(), "prompt from attrs");
+        assert_eq!(
+            later_part
+                .attributes
+                .get("input")
+                .and_then(JsonValue::as_str),
+            Some("prompt from attrs")
+        );
+        assert_eq!(
+            later_part
+                .attributes
+                .get("output_text")
+                .and_then(JsonValue::as_str),
+            Some("out from attrs")
+        );
+        assert_eq!(
+            later_part
+                .attributes
+                .get("tool_args")
+                .and_then(JsonValue::as_str),
+            Some(r#"{"q":1}"#)
+        );
+        assert_eq!(
+            later_part
+                .attributes
+                .get("tool_result")
+                .and_then(JsonValue::as_str),
+            Some("res from attrs")
+        );
+        assert_eq!(
+            later_part.attributes.get("env").and_then(JsonValue::as_str),
+            Some("prod")
+        );
+
+        // 3. Empty string and non-string attributes do not set text bits.
+        let mut empty_or_non_str = Span::default();
+        empty_or_non_str
+            .attributes
+            .insert("input".into(), JsonValue::String(String::new()));
+        empty_or_non_str
+            .attributes
+            .insert("output_text".into(), JsonValue::Null);
+        empty_or_non_str
+            .attributes
+            .insert("tool_args".into(), JsonValue::Int(42));
+        empty_or_non_str
+            .attributes
+            .insert("tool_result".into(), JsonValue::Bool(true));
+        empty_or_non_str.set_partial_mask(Some(&init_mask));
+        empty_or_non_str.mark_held_texts();
+
+        let got_empty = empty_or_non_str.partial_mask().expect("still partial");
+        assert_eq!(got_empty.present, init_mask.present);
     }
 
     #[test]

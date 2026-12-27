@@ -2120,6 +2120,70 @@ fn test_wan_erasure_replicates_and_scrubs_offline_queue() {
 }
 
 #[test]
+fn test_wan_delete_user_and_part_in_one_sync_keeps_deleted_fields_empty() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_del_user_and_part");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh: _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let sid = "00f067aa0ba902b7";
+    let q = format!("SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'");
+
+    let v = Span::from_json(
+        &trajectdb::codec::json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","attributes":{{"tenant_id":"global-saas"}},"_version":1}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    us_db.ingest_spans_lww(vec![v]).unwrap();
+    us_mesh.sync_peer(&eu).expect("sync V to region B");
+
+    let before_b = eu_db.query(&q).unwrap();
+    assert_eq!(before_b.rows.len(), 1, "V must be visible in region B");
+    assert_eq!(before_b.rows[0][0].as_str(), Some("chat"));
+    assert_eq!(before_b.rows[0][1].as_str(), Some("alice"));
+
+    us_db.query("DELETE USER 'alice'").unwrap();
+    let p = Span::from_json(
+        &trajectdb::codec::json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","attributes":{{"tenant_id":"global-saas"}},"_version":3,"is_deleted":false}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    us_db.ingest_spans_lww(vec![p]).unwrap();
+
+    us_mesh
+        .sync_peer(&eu)
+        .expect("sync DELETE USER and part in one pass");
+
+    for (region, db) in [("us-east-1", &us_db), ("eu-west-1", &eu_db)] {
+        let res = db.query(&q).unwrap();
+        assert_eq!(res.rows.len(), 1, "{region}: expected 1 row, got {:?}", res.rows);
+        assert_eq!(res.rows[0][0].as_str(), Some(""), "{region}: name");
+        assert_eq!(res.rows[0][1].as_str(), Some(""), "{region}: user_id");
+        assert_eq!(res.rows[0][2].as_str(), Some("4"), "{region}: output_text");
+    }
+
+    drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_wan_partial_span_merge_long_values_complete_in_both_regions() {
     use std::sync::Arc;
     use trajectdb::cluster::geo_replication::RegionId;
@@ -2969,4 +3033,1388 @@ fn test_wan_hydrated_span_new_span_id_replicates_all_four_texts() {
     drop(eu_db);
     drop(us_db);
     let _ = fs::remove_dir_all(&dir);
+}
+
+
+fn http_req_timeout(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> std::io::Result<(u16, Vec<u8>)> {
+    let mut s = TcpStream::connect(addr)?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    let payload = body.unwrap_or(&[]);
+    let mut raw = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if !payload.is_empty() {
+        raw.push_str("Content-Type: application/json\r\n");
+    }
+    raw.push_str("\r\n");
+    s.write_all(raw.as_bytes())?;
+    if !payload.is_empty() {
+        s.write_all(payload)?;
+    }
+    s.flush()?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf)?;
+    let hdr_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad http"))?;
+    let hdr = std::str::from_utf8(&buf[..hdr_end]).unwrap_or("");
+    let status = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, buf[hdr_end + 4..].to_vec()))
+}
+
+fn edge_delta_push_json(delta: &trajectdb::edge::EdgeSyncDelta) -> JsonValue {
+    let mut val = delta.to_json();
+    if let JsonValue::Object(ref mut m) = val {
+        m.insert("mode".into(), JsonValue::String("push".into()));
+    }
+    val
+}
+
+fn build_repeated_chunk_recipe(
+    chunk_byte: u8,
+    chunk_len: usize,
+    repeat_count: usize,
+) -> (String, String, String, Vec<JsonValue>) {
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::crypto::blake3::{Blake3Hasher, hash as blake3_hash};
+    use trajectdb::model::ids::Hash256;
+
+    let chunk = vec![chunk_byte; chunk_len];
+    let chunk_hash = Hash256(blake3_hash(&chunk)).to_hex();
+    let chunk_b64 = base64_encode(&chunk);
+    let mut hasher = Blake3Hasher::new();
+    let mut part_hashes = Vec::with_capacity(repeat_count);
+    for _ in 0..repeat_count {
+        hasher.update(&chunk);
+        part_hashes.push(JsonValue::String(chunk_hash.clone()));
+    }
+    let blob_hash = Hash256(hasher.finalize()).to_hex();
+    (chunk_hash, chunk_b64, blob_hash, part_hashes)
+}
+
+fn build_edge_db_with_all_four_texts_and_large_output(
+    trace_id: &str,
+    span_id_all4: &str,
+    span_id_big: &str,
+) -> (trajectdb::edge::TrajectEdgeDb, String) {
+    use std::collections::BTreeMap;
+    use trajectdb::edge::{EdgeSpan, EdgeSpanMeta, TrajectEdgeDb};
+
+    let mut edge = TrajectEdgeDb::new();
+    let mut tenant_attrs = BTreeMap::new();
+    tenant_attrs.insert("tenant_id".into(), JsonValue::String("global-saas".into()));
+
+    edge.ingest_messages(
+        trace_id,
+        &[
+            ("system".into(), "You are a helpful verifier.".into()),
+            ("user".into(), "What is 2+2?".into()),
+        ],
+        EdgeSpanMeta {
+            span_id: Some(span_id_all4.into()),
+            name: Some("edge_all_four".into()),
+            kind: Some("llm".into()),
+            model: Some("gpt-5-mini".into()),
+            tool_name: Some("calculator".into()),
+            tool_args: Some(r#"{"expr":"2+2"}"#.into()),
+            tool_result: Some("4".into()),
+            status: Some("ok".into()),
+            timestamp_ms: 1_765_000_000_000,
+            latency_ms: 25.0,
+            input_tokens: 20,
+            output_tokens: 5,
+            cost_usd: 0.002,
+            output_text: Some("The answer is 4.".into()),
+            attrs: tenant_attrs.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let big_output = (0..3_200)
+        .map(|i| format!("edge-wan-large-output-line-{i:04}-payload;"))
+        .collect::<String>();
+    assert!(
+        big_output.len() > 100 * 1024,
+        "large output must exceed 100 KB"
+    );
+    edge.ingest_span(EdgeSpan {
+        span_id: span_id_big.into(),
+        trace_id: trace_id.into(),
+        name: "edge_large_output".into(),
+        kind: "llm".into(),
+        model: Some("gpt-5-mini".into()),
+        status: "ok".into(),
+        timestamp_ms: 1_765_000_001_000,
+        latency_ms: 40.0,
+        output_text: Some(big_output.clone()),
+        attrs: tenant_attrs,
+        ..Default::default()
+    })
+    .unwrap();
+
+    (edge, big_output)
+}
+
+#[test]
+fn test_wan_edge_sync_delta_all_four_texts_and_preuploaded_chunks() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_edge_sync_all4");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let http = spawn_server(us_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+
+    // Case 1a: Single push page from build_sync_delta with all four texts + >100 KB output.
+    let tid1_str = "8bf92f3577b34da6a3ce929d0e0e4701";
+    let (edge1, big1) = build_edge_db_with_all_four_texts_and_large_output(
+        tid1_str,
+        "44f067aa0ba90201",
+        "44f067aa0ba90202",
+    );
+    let delta1 = edge1.build_sync_delta(&HashSet::new(), 0);
+    assert!(
+        !delta1.blobs.is_empty(),
+        "delta must exercise multi-chunk FastCDC blob recipes"
+    );
+    let body1 = edge_delta_push_json(&delta1).to_canonical_string();
+    let (st1, resp1) =
+        http_req_timeout(&http.addr, "POST", "/api/v1/edge/sync", Some(body1.as_bytes()), Duration::from_secs(30))
+            .unwrap();
+    assert_eq!(st1, 200, "edge sync push 1 failed: {}", String::from_utf8_lossy(&resp1));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let tid1 = TraceId::parse_flexible(tid1_str).unwrap();
+    let mut us_spans1 = us_db.get_trace_spans_hydrated(&tid1).unwrap();
+    let mut eu_spans1 = eu_db.get_trace_spans_hydrated(&tid1).unwrap();
+    us_spans1.sort_by_key(|s| s.span_id.to_hex());
+    eu_spans1.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(us_spans1.len(), 2);
+    assert_eq!(eu_spans1.len(), 2);
+    for (u, e) in us_spans1.iter().zip(eu_spans1.iter()) {
+        assert_eq!(u.input_messages, e.input_messages, "case 1a input_messages");
+        assert_eq!(u.output_text, e.output_text, "case 1a output_text");
+        assert_eq!(u.tool_args, e.tool_args, "case 1a tool_args");
+        assert_eq!(u.tool_result, e.tool_result, "case 1a tool_result");
+    }
+    assert_eq!(eu_spans1[0].input_messages.len(), 2);
+    assert_eq!(eu_spans1[0].input_messages[1].content, "What is 2+2?");
+    assert_eq!(eu_spans1[0].output_text, "The answer is 4.");
+    assert_eq!(eu_spans1[0].tool_args, r#"{"expr":"2+2"}"#);
+    assert_eq!(eu_spans1[0].tool_result, "4");
+    assert_eq!(eu_spans1[1].output_text, big1);
+
+    // Case 1b: Chunks pushed first in an earlier push, then spans + recipes + merkle_nodes.
+    let tid2_str = "8bf92f3577b34da6a3ce929d0e0e4702";
+    let (edge2, big2) = build_edge_db_with_all_four_texts_and_large_output(
+        tid2_str,
+        "44f067aa0ba90211",
+        "44f067aa0ba90212",
+    );
+    let delta2 = edge2.build_sync_delta(&HashSet::new(), 0);
+    let full2 = edge_delta_push_json(&delta2);
+    let mut chunks_only = std::collections::BTreeMap::new();
+    chunks_only.insert("mode".into(), JsonValue::String("push".into()));
+    chunks_only.insert("chunks".into(), full2.get("chunks").unwrap().clone());
+    let chunks_body = JsonValue::Object(chunks_only).to_canonical_string();
+    let (st_c, resp_c) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(chunks_body.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st_c, 200, "chunks-only push failed: {}", String::from_utf8_lossy(&resp_c));
+
+    let mut spans_only = full2;
+    if let JsonValue::Object(ref mut m) = spans_only {
+        m.insert("chunks".into(), JsonValue::Array(Vec::new()));
+    }
+    let spans_body = spans_only.to_canonical_string();
+    let (st_s, resp_s) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(spans_body.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st_s, 200, "spans-only push failed: {}", String::from_utf8_lossy(&resp_s));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let tid2 = TraceId::parse_flexible(tid2_str).unwrap();
+    let mut us_spans2 = us_db.get_trace_spans_hydrated(&tid2).unwrap();
+    let mut eu_spans2 = eu_db.get_trace_spans_hydrated(&tid2).unwrap();
+    us_spans2.sort_by_key(|s| s.span_id.to_hex());
+    eu_spans2.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(us_spans2.len(), 2);
+    assert_eq!(eu_spans2.len(), 2);
+    for (u, e) in us_spans2.iter().zip(eu_spans2.iter()) {
+        assert_eq!(u.input_messages, e.input_messages, "case 1b input_messages");
+        assert_eq!(u.output_text, e.output_text, "case 1b output_text");
+        assert_eq!(u.tool_args, e.tool_args, "case 1b tool_args");
+        assert_eq!(u.tool_result, e.tool_result, "case 1b tool_result");
+    }
+    assert_eq!(eu_spans2[0].input_messages.len(), 2);
+    assert_eq!(eu_spans2[0].output_text, "The answer is 4.");
+    assert_eq!(eu_spans2[0].tool_args, r#"{"expr":"2+2"}"#);
+    assert_eq!(eu_spans2[0].tool_result, "4");
+    assert_eq!(eu_spans2[1].output_text, big2);
+
+    http.stop();
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_edge_sync_output_blob_replaces_prior_empty_output() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::crypto::blake3::hash as blake3_hash;
+    use trajectdb::model::ids::{Hash256, TraceId};
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_edge_sync_empty_then_blob");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let http = spawn_server(us_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+
+    let tid_str = "8bf92f3577b34da6a3ce929d0e0e4703";
+    let sid_str = "44f067aa0ba90221";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    // First send `"output":""` so Region B holds an explicit empty output with BIT_OUTPUT_TEXT set.
+    let p1 = format!(
+        r#"{{"spans":[{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"attributes":{{"tenant_id":"global-saas"}},"output":""}}]}}"#
+    );
+    let (st1, r1) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/spans?dedup_span_id=1",
+        Some(p1.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st1, 201, "part 1 failed: {}", String::from_utf8_lossy(&r1));
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(eu_db.get_trace_spans_hydrated(&tid).unwrap()[0].output_text, "");
+
+    // Then push with `output_blob`.
+    let out_bytes = b"filled-from-edge-output-blob";
+    let h_hex = Hash256(blake3_hash(out_bytes)).to_hex();
+    let b64 = base64_encode(out_bytes);
+    let push = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{h_hex}","data_b64":"{b64}"}}],"spans":[{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"attributes":{{"tenant_id":"global-saas"}},"output_blob":"{h_hex}"}}]}}"#
+    );
+    let (st2, r2) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(push.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st2, 200, "edge push failed: {}", String::from_utf8_lossy(&r2));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "empty then output_blob");
+    assert_eq!(us_sp.output_text, "filled-from-edge-output-blob");
+    assert_eq!(eu_sp.output_text, "filled-from-edge-output-blob");
+
+    http.stop();
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_edge_sync_output_blob_after_long_attribute_and_higher_version() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::crypto::blake3::hash as blake3_hash;
+    use trajectdb::model::ids::{Hash256, TraceId};
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_edge_sync_long_attr_ver");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let http = spawn_server(us_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+
+    let tid_str = "8bf92f3577b34da6a3ce929d0e0e4704";
+    let sid_str = "44f067aa0ba90231";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+    let long_attr = "L".repeat(3_000);
+
+    // Part 1: 3,000-byte attribute (plus an earlier prompt) with no output field.
+    let p1 = format!(
+        r#"{{"spans":[{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"input_messages":[{{"role":"user","content":"keep me"}}],"attributes":{{"tenant_id":"global-saas","long_attr":"{long_attr}"}}}}]}}"#
+    );
+    let (st1, r1) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/spans?dedup_span_id=1",
+        Some(p1.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st1, 201, "part 1 failed: {}", String::from_utf8_lossy(&r1));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    // Part 2: edge push with `output_blob` and a higher `_version`.
+    let out_bytes = b"output-after-long-attr";
+    let h_hex = Hash256(blake3_hash(out_bytes)).to_hex();
+    let b64 = base64_encode(out_bytes);
+    let hi_ver = now_unix_nanos_i64().max(1_000_000);
+    let push = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{h_hex}","data_b64":"{b64}"}}],"spans":[{{"trace_id":"{tid_str}","span_id":"{sid_str}","attributes":{{"tenant_id":"global-saas","_version":{hi_ver}}},"output_blob":"{h_hex}"}}]}}"#
+    );
+    let (st2, r2) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(push.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st2, 200, "edge push failed: {}", String::from_utf8_lossy(&r2));
+    // Inspect Part 2's outbound WAN batch before syncing to verify BIT_OUTPUT_TEXT is set with the
+    // pushed output and Part 1's earlier prompt is omitted (BIT_INPUT cleared, input_messages empty).
+    {
+        use trajectdb::cluster::geo_replication::{WanRecordOp, WanWalRecord, decode_wan_frame};
+        use trajectdb::model::span::PartialSpanMask;
+
+        us_mesh.stream().enqueue_batches_for_peer(&eu, false).unwrap();
+        let pending = us_mesh
+            .stream()
+            .peek_pending_batch(&eu)
+            .unwrap()
+            .expect("Part 2 pending WAN batch");
+        let (_hdr, raw_payload) = decode_wan_frame(&pending.wire_frame, None, false).unwrap();
+        let batch_json = json::parse(&String::from_utf8(raw_payload).unwrap()).unwrap();
+        let recs = batch_json
+            .get("records")
+            .and_then(|v| v.as_array())
+            .expect("pending WAN batch records");
+        let p2_span = recs
+            .iter()
+            .filter_map(|item| WanWalRecord::from_json(item).ok())
+            .find_map(|rec| match rec.op {
+                WanRecordOp::SpanUpsert { span } if span.span_id.to_hex() == sid_str => Some(span),
+                _ => None,
+            })
+            .expect("Part 2 SpanUpsert in pending WAN batch");
+        assert_eq!(p2_span.output_text, "output-after-long-attr");
+        assert!(
+            p2_span.input_messages.is_empty(),
+            "Part 1's earlier prompt must not be re-sent when only output_blob was pushed"
+        );
+        let mask = p2_span
+            .partial_mask()
+            .expect("Part 2 outbound span must carry partial mask");
+        assert!(
+            mask.has(PartialSpanMask::BIT_OUTPUT_TEXT),
+            "Part 2 outbound span must mark BIT_OUTPUT_TEXT"
+        );
+        assert!(
+            !mask.has(PartialSpanMask::BIT_INPUT),
+            "Part 2 outbound span must leave BIT_INPUT cleared"
+        );
+    }
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "long attr then output_blob");
+    assert_eq!(us_sp.output_text, "output-after-long-attr");
+    assert_eq!(eu_sp.output_text, "output-after-long-attr");
+    assert_eq!(eu_sp.attributes.get("long_attr").and_then(|v| v.as_str()), Some(long_attr.as_str()));
+    assert_eq!(eu_sp.input_messages.len(), 1);
+    assert_eq!(eu_sp.input_messages[0].content, "keep me");
+    // Also verify a subsequent partial update in us-east-1 preserves both output_text and the
+    // earlier prompt in eu-west-1.
+    let p3_ver = hi_ver + 1;
+    let p3 = format!(
+        r#"{{"spans":[{{"trace_id":"{tid_str}","span_id":"{sid_str}","attributes":{{"tenant_id":"global-saas","_version":{p3_ver}}},"cost_usd":0.25}}]}}"#
+    );
+    let (st3, r3) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/spans?dedup_span_id=1",
+        Some(p3.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st3, 201, "part 3 failed: {}", String::from_utf8_lossy(&r3));
+    us_mesh.sync_peer(&eu).unwrap();
+    let eu_after_p3 = eu_db.get_trace_spans_hydrated(&tid).unwrap().pop().unwrap();
+    assert!(
+        (eu_after_p3.cost_usd - 0.25).abs() < 1e-12,
+        "eu-west-1 cost_usd after part 3"
+    );
+    assert_eq!(
+        eu_after_p3.output_text, "output-after-long-attr",
+        "eu-west-1 must keep output_text after follow-up partial update (requires BIT_OUTPUT_TEXT set)"
+    );
+    assert_eq!(eu_after_p3.input_messages.len(), 1);
+    assert_eq!(eu_after_p3.input_messages[0].content, "keep me");
+
+    http.stop();
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_edge_sync_subsequent_partial_cost_keeps_all_four_texts_in_second_region() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_edge_sync_cost_followup");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let http = spawn_server(us_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+
+    let tid_str = "8bf92f3577b34da6a3ce929d0e0e4705";
+    let sid_str = "44f067aa0ba90241";
+    let (edge, _) = build_edge_db_with_all_four_texts_and_large_output(
+        tid_str,
+        sid_str,
+        "44f067aa0ba90242",
+    );
+    let delta = edge.build_sync_delta(&HashSet::new(), 0);
+    let body = edge_delta_push_json(&delta).to_canonical_string();
+    let (st1, r1) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(body.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st1, 200, "edge sync push failed: {}", String::from_utf8_lossy(&r1));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    // Send a subsequent partial cost update with `?dedup_span_id=1`.
+    let p_cost = format!(
+        r#"{{"spans":[{{"trace_id":"{tid_str}","span_id":"{sid_str}","attributes":{{"tenant_id":"global-saas"}},"cost_usd":0.1}}]}}"#
+    );
+    let (st2, r2) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/spans?dedup_span_id=1",
+        Some(p_cost.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st2, 201, "cost update failed: {}", String::from_utf8_lossy(&r2));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+    let eu_spans = eu_db.get_trace_spans_hydrated(&tid).unwrap();
+    let eu_sp = eu_spans
+        .iter()
+        .find(|s| s.span_id.to_hex() == sid_str)
+        .expect("target span in eu-west-1");
+    assert!(
+        (eu_sp.cost_usd - 0.1).abs() < 1e-12,
+        "eu-west-1 cost_usd expected 0.1, got {}",
+        eu_sp.cost_usd
+    );
+    assert_eq!(eu_sp.input_messages.len(), 2, "eu-west-1 keeps prompt");
+    assert_eq!(eu_sp.input_messages[1].content, "What is 2+2?");
+    assert_eq!(eu_sp.output_text, "The answer is 4.", "eu-west-1 keeps output");
+    assert_eq!(eu_sp.tool_args, r#"{"expr":"2+2"}"#, "eu-west-1 keeps tool_args");
+    assert_eq!(eu_sp.tool_result, "4", "eu-west-1 keeps tool_result");
+
+    http.stop();
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_edge_sync_pii_redacted_output_equal_in_both_regions() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::crypto::blake3::hash as blake3_hash;
+    use trajectdb::model::ids::{Hash256, TraceId};
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_edge_sync_pii");
+    let mut us_cfg = DbConfig::new(dir.join("us_db"));
+    us_cfg.enable_pii_redaction = true;
+    let us_db = Arc::new(TrajectDb::open(us_cfg).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let http = spawn_server(us_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+
+    let tid_str = "8bf92f3577b34da6a3ce929d0e0e4706";
+    let sid_str = "44f067aa0ba90251";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+    let raw_output = b"Reply sent to alice.smith@example.com about order 42.";
+    let h_hex = Hash256(blake3_hash(raw_output)).to_hex();
+    let b64 = base64_encode(raw_output);
+    let push = format!(
+        r#"{{"mode":"push","chunks":[{{"hash":"{h_hex}","data_b64":"{b64}"}}],"spans":[{{"trace_id":"{tid_str}","span_id":"{sid_str}","name":"chat","start_ns":1760000000000000000,"attributes":{{"tenant_id":"global-saas"}},"output_blob":"{h_hex}"}}]}}"#
+    );
+    let (st, resp) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(push.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st, 200, "edge push failed: {}", String::from_utf8_lossy(&resp));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let (us_sp, eu_sp) = assert_hydrated_spans_equal(&us_db, &eu_db, &tid, "pii redacted output");
+    assert!(
+        !us_sp.output_text.contains("alice.smith@example.com"),
+        "us-east-1 output must redact email: {:?}",
+        us_sp.output_text
+    );
+    assert!(
+        !eu_sp.output_text.contains("alice.smith@example.com"),
+        "eu-west-1 output must redact email: {:?}",
+        eu_sp.output_text
+    );
+    assert!(
+        !eu_sp.output_text.is_empty(),
+        "eu-west-1 redacted output must not be empty"
+    );
+    assert_eq!(us_sp.output_text, eu_sp.output_text);
+
+    http.stop();
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_edge_sync_oversized_16mib_output_skipped_and_small_span_replicates() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::{
+        GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh, WanStreamConfig,
+    };
+    use trajectdb::codec::base64::base64_encode;
+    use trajectdb::crypto::blake3::hash as blake3_hash;
+    use trajectdb::model::ids::{Hash256, TraceId};
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_edge_sync_16mib");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let http = spawn_server(us_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+
+    // 16 MiB blob via 256 x 64 KiB identical chunks + small blob.
+    let (chunk_h, chunk_b64, big_blob_h, big_parts) = build_repeated_chunk_recipe(b'A', 64 * 1024, 256);
+    let small_bytes = b"small-output-after-16mib";
+    let small_h = Hash256(blake3_hash(small_bytes)).to_hex();
+    let small_b64 = base64_encode(small_bytes);
+
+    let tid_str = "8bf92f3577b34da6a3ce929d0e0e4707";
+    let sid_big = "44f067aa0ba90261";
+    let sid_small = "44f067aa0ba90262";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    let mut req_obj = BTreeMap::new();
+    req_obj.insert("mode".into(), JsonValue::String("push".into()));
+    req_obj.insert(
+        "chunks".into(),
+        JsonValue::Array(vec![
+            JsonValue::Object(BTreeMap::from([
+                ("hash".into(), JsonValue::String(chunk_h)),
+                ("data_b64".into(), JsonValue::String(chunk_b64)),
+            ])),
+            JsonValue::Object(BTreeMap::from([
+                ("hash".into(), JsonValue::String(small_h.clone())),
+                ("data_b64".into(), JsonValue::String(small_b64)),
+            ])),
+        ]),
+    );
+    req_obj.insert(
+        "blobs".into(),
+        JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+            ("hash".into(), JsonValue::String(big_blob_h.clone())),
+            ("chunk_hashes".into(), JsonValue::Array(big_parts)),
+        ]))]),
+    );
+    req_obj.insert(
+        "spans".into(),
+        JsonValue::Array(vec![
+            JsonValue::Object(BTreeMap::from([
+                ("trace_id".into(), JsonValue::String(tid_str.into())),
+                ("span_id".into(), JsonValue::String(sid_big.into())),
+                ("name".into(), JsonValue::String("big_span".into())),
+                ("start_ns".into(), JsonValue::Int(1_760_000_000_000_000_000)),
+                (
+                    "attributes".into(),
+                    JsonValue::Object(BTreeMap::from([(
+                        "tenant_id".into(),
+                        JsonValue::String("global-saas".into()),
+                    )])),
+                ),
+                ("output_blob".into(), JsonValue::String(big_blob_h)),
+            ])),
+            JsonValue::Object(BTreeMap::from([
+                ("trace_id".into(), JsonValue::String(tid_str.into())),
+                ("span_id".into(), JsonValue::String(sid_small.into())),
+                ("name".into(), JsonValue::String("small_span".into())),
+                ("start_ns".into(), JsonValue::Int(1_760_000_001_000_000_000)),
+                (
+                    "attributes".into(),
+                    JsonValue::Object(BTreeMap::from([(
+                        "tenant_id".into(),
+                        JsonValue::String("global-saas".into()),
+                    )])),
+                ),
+                ("output_blob".into(), JsonValue::String(small_h)),
+            ])),
+        ]),
+    );
+    let body = JsonValue::Object(req_obj).to_canonical_string();
+    let (st, resp) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(body.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(st, 200, "16 MiB push must succeed locally: {}", String::from_utf8_lossy(&resp));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let mut us_spans = us_db.get_trace_spans_hydrated(&tid).unwrap();
+    let mut eu_spans = eu_db.get_trace_spans_hydrated(&tid).unwrap();
+    us_spans.sort_by_key(|s| s.span_id.to_hex());
+    eu_spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(us_spans.len(), 2);
+    assert_eq!(eu_spans.len(), 2, "both spans must arrive in eu-west-1");
+    assert_eq!(us_spans[0].output_text.len(), 16 * 1024 * 1024);
+    assert_eq!(eu_spans[0].output_text, "", "oversized 16 MiB output must stay out of WAN");
+    assert_eq!(eu_spans[1].output_text, "small-output-after-16mib", "second small span must arrive complete");
+
+    let (gst, gbody) = http_req_timeout(&http.addr, "GET", "/api/v1/cluster/geo/status", None, Duration::from_secs(10)).unwrap();
+    assert_eq!(gst, 200);
+    let gjson = json::parse(&String::from_utf8_lossy(&gbody)).unwrap();
+    assert_eq!(
+        gjson.get("texts_not_sent").and_then(|v| v.as_i64()),
+        Some(1),
+        "texts_not_sent must be 1 with a peer: {gjson:?}"
+    );
+
+    // Without any registered peer (`--wan-bind` alone attaches the mesh): texts_not_sent stays 0.
+    let solo_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("solo_db"))).unwrap());
+    let solo_reg = Arc::new(GeoResidencyRegistry::new());
+    let solo_region = RegionId::new("us-east-1").unwrap();
+    let solo_mesh = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&solo_db),
+            solo_reg,
+            WanStreamConfig::new(solo_region),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    solo_db.attach_wan_mesh(Arc::clone(&solo_mesh)).unwrap();
+    let solo_http = spawn_server(solo_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+    let (sst, sresp) = http_req_timeout(
+        &solo_http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(body.as_bytes()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(sst, 200, "solo push failed: {}", String::from_utf8_lossy(&sresp));
+    let (sgst, sgbody) = http_req_timeout(
+        &solo_http.addr,
+        "GET",
+        "/api/v1/cluster/geo/status",
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(sgst, 200);
+    let sgjson = json::parse(&String::from_utf8_lossy(&sgbody)).unwrap();
+    assert_eq!(
+        sgjson.get("texts_not_sent").and_then(|v| v.as_i64()),
+        Some(0),
+        "texts_not_sent must stay 0 without a registered peer: {sgjson:?}"
+    );
+
+    solo_http.stop();
+    solo_mesh.shutdown();
+    let _ = solo_db.detach_wan_mesh();
+    drop(solo_mesh);
+    drop(solo_db);
+
+    http.stop();
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_wan_edge_sync_seven_spans_sharing_14mib_output_hits_96mib_budget() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_edge_sync_7x14mib");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let http = spawn_server(us_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+
+    // 14 MiB blob via 224 x 64 KiB identical chunks, shared by 7 spans in one push.
+    let (chunk_h, chunk_b64, blob_h, parts) = build_repeated_chunk_recipe(b'B', 64 * 1024, 224);
+    let tid_str = "8bf92f3577b34da6a3ce929d0e0e4708";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    let mut span_vals = Vec::with_capacity(7);
+    for i in 0..7u64 {
+        span_vals.push(JsonValue::Object(BTreeMap::from([
+            ("trace_id".into(), JsonValue::String(tid_str.into())),
+            ("span_id".into(), JsonValue::String(format!("44f067aa0ba9027{i}"))),
+            ("name".into(), JsonValue::String(format!("shared_14m_{i}"))),
+            ("start_ns".into(), JsonValue::Int((1_760_000_000_000_000_000u64 + i) as i64)),
+            (
+                "attributes".into(),
+                JsonValue::Object(BTreeMap::from([(
+                    "tenant_id".into(),
+                    JsonValue::String("global-saas".into()),
+                )])),
+            ),
+            ("output_blob".into(), JsonValue::String(blob_h.clone())),
+        ])));
+    }
+
+    let req_obj = BTreeMap::from([
+        ("mode".into(), JsonValue::String("push".into())),
+        (
+            "chunks".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("hash".into(), JsonValue::String(chunk_h)),
+                ("data_b64".into(), JsonValue::String(chunk_b64)),
+            ]))]),
+        ),
+        (
+            "blobs".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("hash".into(), JsonValue::String(blob_h)),
+                ("chunk_hashes".into(), JsonValue::Array(parts)),
+            ]))]),
+        ),
+        ("spans".into(), JsonValue::Array(span_vals)),
+    ]);
+    let body = JsonValue::Object(req_obj).to_canonical_string();
+    let (st, resp) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(body.as_bytes()),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(st, 200, "7x14 MiB push failed: {}", String::from_utf8_lossy(&resp));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let eu_spans = eu_db.get_trace_spans_hydrated(&tid).unwrap();
+    assert_eq!(eu_spans.len(), 7, "all 7 spans must arrive in eu-west-1");
+    let with_output = eu_spans
+        .iter()
+        .filter(|s| s.output_text.len() == 14 * 1024 * 1024)
+        .count();
+    let without_output = eu_spans.iter().filter(|s| s.output_text.is_empty()).count();
+    assert_eq!(with_output, 6, "6 of 7 spans must arrive with the 14 MiB output");
+    assert_eq!(without_output, 1, "1 of 7 spans must omit the 14 MiB output after 96 MiB budget");
+
+    let (gst, gbody) = http_req_timeout(
+        &http.addr,
+        "GET",
+        "/api/v1/cluster/geo/status",
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(gst, 200);
+    let gjson = json::parse(&String::from_utf8_lossy(&gbody)).unwrap();
+    assert_eq!(
+        gjson.get("texts_not_sent").and_then(|v| v.as_i64()),
+        Some(1),
+        "texts_not_sent must be 1 for the 7th 14 MiB output: {gjson:?}"
+    );
+
+    http.stop();
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_wan_edge_sync_seven_tenantless_14mib_spans_first_push_all_arrive() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::{
+        GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh, WanStreamConfig,
+    };
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::server::http::spawn_server;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_edge_sync_7x14mib_tenantless_first");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    // Empty residency registry (no region rules) and no prior peer sync after startup.
+    let us_reg = Arc::new(GeoResidencyRegistry::new());
+    let eu_reg = Arc::new(GeoResidencyRegistry::new());
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let eu_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("eu_db"))).unwrap());
+    let us_mesh = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&us_db),
+            us_reg,
+            WanStreamConfig::new(us.clone()),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let eu_mesh = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&eu_db),
+            eu_reg,
+            WanStreamConfig::new(eu.clone()),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    us_mesh
+        .add_peer(
+            eu.clone(),
+            eu_mesh.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    eu_mesh
+        .add_peer(
+            us,
+            us_mesh.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    us_db.attach_wan_mesh(Arc::clone(&us_mesh)).unwrap();
+    eu_db.attach_wan_mesh(Arc::clone(&eu_mesh)).unwrap();
+
+    let http = spawn_server(us_db.as_ref().clone(), "127.0.0.1:0", 2).unwrap();
+
+    // 14 MiB blob via 224 x 64 KiB identical chunks, shared by 7 tenantless spans in one push.
+    let (chunk_h, chunk_b64, blob_h, parts) = build_repeated_chunk_recipe(b'C', 64 * 1024, 224);
+    let tid_str = "8bf92f3577b34da6a3ce929d0e0e4709";
+    let tid = TraceId::parse_flexible(tid_str).unwrap();
+
+    let mut span_vals = Vec::with_capacity(7);
+    for i in 0..7u64 {
+        span_vals.push(JsonValue::Object(BTreeMap::from([
+            ("trace_id".into(), JsonValue::String(tid_str.into())),
+            ("span_id".into(), JsonValue::String(format!("44f067aa0ba9028{i}"))),
+            ("name".into(), JsonValue::String(format!("tenantless_14m_{i}"))),
+            ("model".into(), JsonValue::String("gpt-5-mini".into())),
+            ("input_tokens".into(), JsonValue::Int((100 + i) as i64)),
+            ("output_tokens".into(), JsonValue::Int((50 + i) as i64)),
+            (
+                "start_ns".into(),
+                JsonValue::Int((1_760_000_000_000_000_000u64 + i) as i64),
+            ),
+            ("output_blob".into(), JsonValue::String(blob_h.clone())),
+        ])));
+    }
+
+    let req_obj = BTreeMap::from([
+        ("mode".into(), JsonValue::String("push".into())),
+        (
+            "chunks".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("hash".into(), JsonValue::String(chunk_h)),
+                ("data_b64".into(), JsonValue::String(chunk_b64)),
+            ]))]),
+        ),
+        (
+            "blobs".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("hash".into(), JsonValue::String(blob_h)),
+                ("chunk_hashes".into(), JsonValue::Array(parts)),
+            ]))]),
+        ),
+        ("spans".into(), JsonValue::Array(span_vals)),
+    ]);
+    let body = JsonValue::Object(req_obj).to_canonical_string();
+    let (st, resp) = http_req_timeout(
+        &http.addr,
+        "POST",
+        "/api/v1/edge/sync",
+        Some(body.as_bytes()),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(st, 200, "tenantless 7x14 MiB push failed: {}", String::from_utf8_lossy(&resp));
+    us_mesh.sync_peer(&eu).unwrap();
+
+    let mut eu_spans = eu_db.get_trace_spans_hydrated(&tid).unwrap();
+    eu_spans.sort_by_key(|s| s.span_id.to_hex());
+    assert_eq!(
+        eu_spans.len(),
+        7,
+        "all 7 tenantless spans must arrive in eu-west-1 on the first push after startup"
+    );
+    for (i, sp) in eu_spans.iter().enumerate() {
+        assert_eq!(sp.name, format!("tenantless_14m_{i}"));
+        assert_eq!(sp.model, "gpt-5-mini");
+        assert_eq!(sp.input_tokens, 100 + i as u64);
+        assert_eq!(sp.output_tokens, 50 + i as u64);
+    }
+    let with_output = eu_spans
+        .iter()
+        .filter(|s| s.output_text.len() == 14 * 1024 * 1024)
+        .count();
+    let without_output = eu_spans.iter().filter(|s| s.output_text.is_empty()).count();
+    assert_eq!(with_output, 1, "first 14 MiB span fits in the 16 MiB holding store");
+    assert_eq!(without_output, 6, "5 held spans lose their texts + 1 hits the 96 MiB budget");
+
+    let (_retained, overflow_dropped, _disk_reads) =
+        us_mesh.stream().held_store_stats(&eu).unwrap().unwrap();
+    assert_eq!(overflow_dropped, 0, "no span should be dropped by holding store overflow");
+
+    let (gst, gbody) = http_req_timeout(
+        &http.addr,
+        "GET",
+        "/api/v1/cluster/geo/status",
+        None,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(gst, 200);
+    let gjson = json::parse(&String::from_utf8_lossy(&gbody)).unwrap();
+    assert_eq!(
+        gjson.get("texts_not_sent").and_then(|v| v.as_i64()),
+        Some(6),
+        "texts_not_sent must count 1 push-budget omission + 5 holding-store strips: {gjson:?}"
+    );
+
+    http.stop();
+    eu_mesh.shutdown();
+    us_mesh.shutdown();
+    let _ = eu_db.detach_wan_mesh();
+    let _ = us_db.detach_wan_mesh();
+    drop(eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn count_query(db: &trajectdb::TrajectDb, sql: &str) -> i64 {
+    let v = db.query(sql).unwrap().rows[0][0].clone();
+    v.as_i64()
+        .or_else(|| v.as_u64().map(|u| u as i64))
+        .expect("count query should return an integer")
+}
+
+/// Erasures for a tenant whose spelling has uppercase letters preserve that spelling in the WAN
+/// tombstone across DELETE USER, PURGE TRACE, and DELETE FROM spans (including non-hex span IDs).
+#[test]
+fn test_wan_erasure_preserves_mixed_case_tenant_scope() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::{ATTR_RAW_SPAN_ID, SpanId, TraceId};
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_erasure_tenant_case");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh: _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    // 1a. tenant_id = Global-SaaS with DELETE USER.
+    let mut attrs_user = BTreeMap::new();
+    attrs_user.insert(
+        "tenant_id".to_string(),
+        JsonValue::String("Global-SaaS".into()),
+    );
+    let sp_user = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "chat_user".into(),
+        user_id: "alice".into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes: attrs_user,
+        ..Span::default()
+    };
+    us_db.ingest_spans(vec![sp_user]).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'"),
+        1
+    );
+    us_db.query("DELETE USER 'alice'").unwrap();
+    assert_eq!(
+        count_query(&us_db, "SELECT count() FROM spans WHERE user_id = 'alice'"),
+        0
+    );
+    us_mesh.sync_peer(&eu).unwrap();
+    let after_delete_user =
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'");
+
+    // 1b. org_id = Global-SaaS with PURGE TRACE.
+    let tid_org = TraceId::new_random();
+    let mut attrs_org = BTreeMap::new();
+    attrs_org.insert(
+        "org_id".to_string(),
+        JsonValue::String("Global-SaaS".into()),
+    );
+    let sp_org = Span {
+        trace_id: tid_org,
+        span_id: SpanId::new_random(),
+        name: "chat_org".into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes: attrs_org,
+        ..Span::default()
+    };
+    us_db.ingest_spans(vec![sp_org]).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE name = 'chat_org'"),
+        1
+    );
+    us_db
+        .query(&format!("PURGE TRACE '{}'", tid_org.to_hex()))
+        .unwrap();
+    assert_eq!(
+        count_query(&us_db, "SELECT count() FROM spans WHERE name = 'chat_org'"),
+        0
+    );
+    us_mesh.sync_peer(&eu).unwrap();
+    let after_purge_trace =
+        count_query(&eu_db, "SELECT count() FROM spans WHERE name = 'chat_org'");
+
+    // 1c. project_id = Global-SaaS and non-hex span ID 'call-1' with DELETE FROM spans.
+    let (sid_call, raw_sid) = SpanId::parse_lossless("call-1");
+    assert_eq!(raw_sid.as_deref(), Some("call-1"));
+    let mut attrs_proj = BTreeMap::new();
+    attrs_proj.insert(
+        "project_id".to_string(),
+        JsonValue::String("Global-SaaS".into()),
+    );
+    attrs_proj.insert(
+        ATTR_RAW_SPAN_ID.to_string(),
+        JsonValue::String("call-1".into()),
+    );
+    let sp_proj = Span {
+        trace_id: TraceId::new_random(),
+        span_id: sid_call,
+        name: "chat".into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes: attrs_proj,
+        ..Span::default()
+    };
+    us_db.ingest_spans(vec![sp_proj]).unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE name = 'chat'"),
+        1
+    );
+    us_db
+        .query("DELETE FROM spans WHERE name = 'chat'")
+        .unwrap();
+    assert_eq!(
+        count_query(&us_db, "SELECT count() FROM spans WHERE name = 'chat'"),
+        0
+    );
+    us_mesh.sync_peer(&eu).unwrap();
+    let after_delete_spans = count_query(&eu_db, "SELECT count() FROM spans WHERE name = 'chat'");
+
+    us_db.detach_wan_mesh();
+    eu_db.detach_wan_mesh();
+    drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        (after_delete_user, after_purge_trace, after_delete_spans),
+        (0, 0, 0),
+        "region B must have 0 rows after erasing Global-SaaS via DELETE USER, PURGE TRACE, and DELETE FROM spans"
+    );
+}
+
+/// With the same trace_id and span_id stored under Global-SaaS (alice) and global-saas (bob),
+/// erasing alice in region A removes only alice in region B and keeps bob intact.
+#[test]
+fn test_wan_erasure_mixed_case_vs_lowercase_tenant_isolation() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_erasure_case_isolation");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh: _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let make = |tenant: &str, user: &str, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("tenant_id".to_string(), JsonValue::String(tenant.into()));
+        Span {
+            trace_id: tid,
+            span_id: sid,
+            name: name.into(),
+            user_id: user.into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    us_db
+        .ingest_spans(vec![
+            make("Global-SaaS", "alice", "chat_alice"),
+            make("global-saas", "bob", "chat_bob"),
+        ])
+        .unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'"),
+        1
+    );
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'bob'"),
+        1
+    );
+
+    us_db.query("DELETE USER 'alice'").unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    let alice_in_b = count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'");
+    let bob_in_b = count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'bob'");
+
+    us_db.detach_wan_mesh();
+    eu_db.detach_wan_mesh();
+    drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        (alice_in_b, bob_in_b),
+        (0, 1),
+        "in region B only bob's global-saas row must remain after DELETE USER 'alice'"
+    );
+}
+
+/// Control: erasing a lowercase global-saas span in region A (before it syncs) must not delete an
+/// already-replicated Global-SaaS span sharing the same trace_id and span_id in region B.
+#[test]
+fn test_wan_erasure_lowercase_span_delete_does_not_match_mixed_case() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    let dir = make_temp_dir("wan_erasure_case_control");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        eu_mesh: _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let make = |tenant: &str, user: &str, name: &str| {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("tenant_id".to_string(), JsonValue::String(tenant.into()));
+        Span {
+            trace_id: tid,
+            span_id: sid,
+            name: name.into(),
+            user_id: user.into(),
+            start_ns: 1_760_000_000_000_000_000,
+            end_ns: 1_760_000_000_001_000_000,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    us_db
+        .ingest_spans(vec![make("Global-SaaS", "alice", "chat_alice")])
+        .unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    assert_eq!(
+        count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'"),
+        1
+    );
+
+    us_db
+        .ingest_spans(vec![make("global-saas", "bob", "chat_bob")])
+        .unwrap();
+    us_db.query("DELETE USER 'bob'").unwrap();
+    us_mesh.sync_peer(&eu).unwrap();
+    let alice_in_b = count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'alice'");
+    let bob_in_b = count_query(&eu_db, "SELECT count() FROM spans WHERE user_id = 'bob'");
+
+    us_db.detach_wan_mesh();
+    eu_db.detach_wan_mesh();
+    drop(_eu_mesh);
+    drop(us_mesh);
+    drop(eu_db);
+    drop(us_db);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        (alice_in_b, bob_in_b),
+        (1, 0),
+        "alice's Global-SaaS row must stay in region B when global-saas bob is erased"
+    );
 }
