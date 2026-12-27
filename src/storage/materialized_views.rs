@@ -65,6 +65,39 @@ pub const DEFAULT_MV_CHECKPOINT_EVERY: usize = 64;
 /// CRC32C-verified on-disk SST (`<mv_name>.seen.<seq>.sst`). Entries are NEVER silently evicted:
 /// complete LWW tracking state is preserved unboundedly across RAM and disk.
 pub const SEEN_MEM_SPILL_THRESHOLD: usize = 65_536;
+
+#[cfg(test)]
+thread_local! {
+    static REBUILD_SEEN_SPILL_THRESHOLD_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct RebuildSeenSpillThresholdGuard {
+    prev: Option<usize>,
+}
+
+#[cfg(test)]
+impl Drop for RebuildSeenSpillThresholdGuard {
+    fn drop(&mut self) {
+        REBUILD_SEEN_SPILL_THRESHOLD_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_rebuild_seen_spill_threshold(limit: usize) -> RebuildSeenSpillThresholdGuard {
+    let prev = REBUILD_SEEN_SPILL_THRESHOLD_OVERRIDE.with(|c| c.replace(Some(limit)));
+    RebuildSeenSpillThresholdGuard { prev }
+}
+
+#[inline]
+fn rebuild_seen_spill_threshold() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = REBUILD_SEEN_SPILL_THRESHOLD_OVERRIDE.with(|c| c.get()) {
+        return limit;
+    }
+    SEEN_MEM_SPILL_THRESHOLD
+}
 const SEEN_SST_MAGIC: &[u8; 4] = b"TSST";
 const SEEN_SST_FOOTER_MAGIC: &[u8; 4] = b"TEND";
 const SEEN_SST_VERSION: u32 = 1;
@@ -3309,8 +3342,7 @@ impl SeenSpanRecord {
     }
 }
 
-pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
-    let lk = span.lww_key();
+pub(crate) fn encode_span_lww_key_parts(lk: &crate::model::span::SpanLwwKey) -> Vec<u8> {
     let t = lk.tenant_scope.as_bytes();
     let r = lk.raw_span_id.as_deref().unwrap_or("").as_bytes();
     let mut out = Vec::with_capacity(4 + t.len() + 16 + 8 + 4 + r.len());
@@ -3321,6 +3353,10 @@ pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
     out.extend_from_slice(&(r.len() as u32).to_le_bytes());
     out.extend_from_slice(r);
     out
+}
+
+pub(crate) fn encode_span_lww_key(span: &Span) -> Vec<u8> {
+    encode_span_lww_key_parts(&span.lww_key())
 }
 
 fn decode_legacy_seen_key_str(key_str: &str) -> Vec<u8> {
@@ -6782,7 +6818,10 @@ impl MaterializedViewCatalog {
     pub(crate) fn rebuild_span_views(
         &self,
         kr: Option<&KeyRing>,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
+        scan: impl FnOnce(
+            &mut dyn FnMut(crate::engine::lww_tombstones::SpanRebuildInput<'_>) -> Result<()>,
+            &dyn Fn(&str) -> bool,
+        ) -> Result<()>,
     ) -> Result<()> {
         let _io_guard = self
             .io_lock
@@ -6824,26 +6863,137 @@ impl MaterializedViewCatalog {
             }
             Ok(())
         };
+        let spill_threshold = rebuild_seen_spill_threshold().max(1);
+        let array_join_counts: Vec<Option<usize>> = replacements
+            .iter()
+            .map(|fresh| {
+                (!fresh.def.const_array_joins.is_empty())
+                    .then(|| fresh.def.const_array_join_combinations().len())
+            })
+            .collect();
+        let any_plain = array_join_counts.iter().any(Option::is_none);
+        let max_aj_combos = array_join_counts.iter().flatten().copied().max().unwrap_or(0);
         let empty = HashMap::new();
+        let mut prior_seen: HashMap<Vec<u8>, SeenSpanRecord> = HashMap::new();
         let mut groups = HashSet::new();
         let mut seen = Vec::new();
         let canonical_mode = self.canonical_non_finite_mode();
-        scan(&mut |batch| {
-            for fresh in &mut replacements {
-                // The scan emits each LWW winner once, including tombstone
-                // watermarks. No lookups against earlier spills are necessary.
-                for span in batch {
-                    fresh.ingest_span_tracked(
-                        span,
-                        &empty,
-                        &mut groups,
-                        &mut seen,
-                        canonical_mode,
-                    );
-                    groups.clear();
-                    seen.clear();
-                    if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
-                        spill(fresh)?;
+        scan(&mut |input| {
+            if replacements.is_empty() {
+                return Ok(());
+            }
+            match input {
+                crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                    spans: batch,
+                    prior_marks,
+                } => {
+                    let prefetched = if let Some(marks) = prior_marks
+                        && !marks.is_empty()
+                    {
+                        prior_seen.clear();
+                        for (key, &version) in marks {
+                            if !crate::engine::lww_tombstones::view_uses_mark(key)
+                                || (key.trace_id == TraceId::ZERO && key.span_id == SpanId::ZERO)
+                            {
+                                continue;
+                            }
+                            let base_key = encode_span_lww_key_parts(key);
+                            let rec = SeenSpanRecord {
+                                version,
+                                is_deleted: true,
+                                has_full_contribs: true,
+                                cost_provenance: crate::model::span::CostProvenance::Legacy,
+                                pricing_hash: None,
+                                group_key: String::new(),
+                                contribs: Vec::new(),
+                            };
+                            if any_plain {
+                                prior_seen.insert(base_key.clone(), rec.clone());
+                            }
+                            for idx in 0..max_aj_combos {
+                                let mut k = Vec::with_capacity(base_key.len() + 5);
+                                k.extend_from_slice(&base_key);
+                                k.push(0xFE);
+                                k.extend_from_slice(&(idx as u32).to_le_bytes());
+                                prior_seen.insert(k, rec.clone());
+                            }
+                        }
+                        if prior_seen.is_empty() {
+                            &empty
+                        } else {
+                            &prior_seen
+                        }
+                    } else {
+                        &empty
+                    };
+                    for fresh in &mut replacements {
+                        // Delete marks arrive before the scan, and the scan emits each surviving
+                        // LWW winner once. Any active eligible delete mark for a span in this
+                        // batch is supplied in `prior_marks` (with any constant `ARRAY JOIN`
+                        // expansion suffix) so `ingest_span_tracked` sees the prior delete record
+                        // even when earlier marks already spilled out of `seen_store.mem`.
+                        for span in batch {
+                            fresh.ingest_span_tracked(
+                                span,
+                                prefetched,
+                                &mut groups,
+                                &mut seen,
+                                canonical_mode,
+                            );
+                            groups.clear();
+                            seen.clear();
+                            if fresh.seen_store.mem_len() >= spill_threshold {
+                                spill(fresh)?;
+                            }
+                        }
+                    }
+                }
+                crate::engine::lww_tombstones::SpanRebuildInput::DeleteMarks(marks) => {
+                    let encoded_marks: Vec<(Vec<u8>, u64)> = marks
+                        .iter()
+                        .filter(|(key, _)| {
+                            crate::engine::lww_tombstones::view_uses_mark(key)
+                                && (key.trace_id != TraceId::ZERO || key.span_id != SpanId::ZERO)
+                        })
+                        .map(|(key, version)| (encode_span_lww_key_parts(key), *version))
+                        .collect();
+                    if encoded_marks.is_empty() {
+                        return Ok(());
+                    }
+                    for (fresh, &aj_count) in
+                        replacements.iter_mut().zip(array_join_counts.iter())
+                    {
+                        for (base_key, version) in &encoded_marks {
+                            let rec = SeenSpanRecord {
+                                version: *version,
+                                is_deleted: true,
+                                has_full_contribs: true,
+                                cost_provenance: crate::model::span::CostProvenance::Legacy,
+                                pricing_hash: None,
+                                group_key: String::new(),
+                                contribs: Vec::new(),
+                            };
+                            match aj_count {
+                                None => {
+                                    fresh.seen_store.insert_mem(base_key.clone(), rec);
+                                    if fresh.seen_store.mem_len() >= spill_threshold {
+                                        spill(fresh)?;
+                                    }
+                                }
+                                Some(combos) => {
+                                    for idx in 0..combos {
+                                        let mut k = Vec::with_capacity(base_key.len() + 5);
+                                        k.extend_from_slice(base_key);
+                                        k.push(0xFE);
+                                        k.extend_from_slice(&(idx as u32).to_le_bytes());
+                                        fresh.seen_store.insert_mem(k, rec.clone());
+                                        if fresh.seen_store.mem_len() >= spill_threshold {
+                                            spill(fresh)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -12567,7 +12717,10 @@ mod tests {
                     done.send((fenced, rows, scored)).unwrap();
                 });
                 during = Some(result.recv_timeout(Duration::from_secs(5)));
-                update(&[kept])
+                update(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                    spans: &[kept],
+                    prior_marks: None,
+                })
             }).unwrap();
             assert_eq!(during.unwrap().unwrap(), (true, 0, 1));
         });
@@ -13528,6 +13681,201 @@ mod tests {
             assert_eq!(one_list.seen_lookup_combinations(), Some(1));
             assert_eq!(two_single_lists.seen_lookup_combinations(), Some(1));
             assert_eq!(two_values.seen_lookup_combinations(), Some(2));
+        }
+    }
+
+    #[test]
+    fn rebuild_span_views_partial_where_miss_matches_before_and_after_mark_spill() {
+        use crate::engine::{DbConfig, TrajectDb};
+
+        let make_span = |tid: TraceId, sid: SpanId, model: &str, ver: i64, del: bool| {
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "req".into(),
+                model: model.into(),
+                cost_usd: 1.0,
+                start_ns: 1_760_000_040_000_000_000,
+                end_ns: 1_760_000_040_001_000_000,
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("_version".into(), JsonValue::Int(ver));
+            sp.attributes
+                .insert("is_deleted".into(), JsonValue::Bool(del));
+            sp
+        };
+
+        let count_seen_ssts = |states_dir: &Path, view_name: &str| -> usize {
+            let prefix = format!("{view_name}.seen.");
+            fs::read_dir(states_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name().to_str().is_some_and(|n| {
+                        n.starts_with(&prefix) && n.ends_with(".sst")
+                    })
+                })
+                .count()
+        };
+
+        for (label, spill_limit, extra_marks, expect_multi_runs) in [
+            ("before_first_spill", 64usize, 0usize, false),
+            ("after_first_spill", 2usize, 5usize, true),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "trajectdb_mv_rebuild_mark_spill_{}_{}_{}",
+                label,
+                std::process::id(),
+                TraceId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let mut cfg = DbConfig::new(&root);
+            cfg.auto_cost_estimation = false;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+
+            let db = TrajectDb::open(cfg.clone()).unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW v ENGINE = AggregatingMergeTree ORDER BY model                  AS SELECT model, count() AS n FROM spans WHERE model = 'a' GROUP BY model",
+            )
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW v_aj ENGINE = AggregatingMergeTree ORDER BY (model, k)                  AS SELECT model, k, count() AS n FROM spans ARRAY JOIN ['x', 'y'] AS k                  WHERE model = 'a' GROUP BY model, k",
+            )
+            .unwrap();
+            db.query(
+                "CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model WHERE model = 'a' METRICS COUNT",
+            )
+            .unwrap();
+
+            let t1 = TraceId::new_random();
+            let t2 = TraceId::new_random();
+            let s_id = SpanId::new_random();
+            let b_id = SpanId::new_random();
+
+            let mut seed = vec![
+                make_span(t1, s_id, "a", 1, false),
+                make_span(t2, b_id, "b", 1, false),
+            ];
+            let mut extra_ids = Vec::with_capacity(extra_marks);
+            for _ in 0..extra_marks {
+                let ft = TraceId::new_random();
+                let fs_id = SpanId::new_random();
+                extra_ids.push((ft, fs_id));
+                seed.push(make_span(ft, fs_id, "a", 1, false));
+            }
+            db.ingest_spans(seed).unwrap();
+            db.query("FLUSH").unwrap();
+
+            // Delete S (and filler spans in the spilled case) at version 2 via LWW dedup path so
+            // active delete marks live in lww_tombstones.
+            let mut dels = vec![make_span(t1, s_id, "a", 2, true)];
+            for &(ft, fs_id) in &extra_ids {
+                dels.push(make_span(ft, fs_id, "a", 2, true));
+            }
+            db.ingest_spans_lww(dels).unwrap();
+
+            // Send S at version 4 as a partial row (omitted fields, model = 'b') so the version 2
+            // delete mark remains active while S v4 fails the view's `WHERE model = 'a'`.
+            let s_v4_json = crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"req","model":"b","start_ns":1760000040000000000,"_version":4,"is_deleted":false}}"#,
+                t1.to_hex(),
+                s_id.to_hex()
+            ))
+            .unwrap();
+            let s_v4_partial = Span::from_json(&s_v4_json).unwrap();
+            assert!(
+                s_v4_partial.has_incomplete_partial_mask(),
+                "{label}: partial v4 span must keep an incomplete PartialSpanMask"
+            );
+            db.ingest_spans(vec![s_v4_partial]).unwrap();
+
+            {
+                let _spill_guard = with_rebuild_seen_spill_threshold(spill_limit);
+                db.query(&format!("PURGE TRACE '{}'", t2.to_hex())).unwrap();
+            }
+
+            let v_ssts = count_seen_ssts(&root.join("mv_states"), "v");
+            let aj_ssts = count_seen_ssts(&root.join("mv_states"), "v_aj");
+            if expect_multi_runs {
+                assert!(
+                    v_ssts >= 2,
+                    "{label}: expected delete marks to spill before scan (found {v_ssts} .sst runs for v)"
+                );
+                assert!(
+                    aj_ssts >= 2,
+                    "{label}: expected delete marks to spill before scan (found {aj_ssts} .sst runs for v_aj)"
+                );
+            } else {
+                assert_eq!(
+                    v_ssts, 1,
+                    "{label}: expected delete mark to stay in memory before final spill for v"
+                );
+                assert_eq!(
+                    aj_ssts, 1,
+                    "{label}: expected delete mark to stay in memory before final spill for v_aj"
+                );
+            }
+
+            // Late S at version 3 with model = 'a' must be ignored because version 4 replaced the
+            // version 2 delete mark regardless of whether the mark stayed in memory or spilled.
+            let late_s_v3 = make_span(t1, s_id, "a", 3, false);
+            db.ingest_spans(vec![late_s_v3.clone()]).unwrap();
+
+            assert!(
+                db.query("SELECT model, n FROM v ORDER BY model")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: v must have total 0 for model 'a' after late v3"
+            );
+            assert!(
+                db.query("SELECT model, k, n FROM v_aj ORDER BY model, k")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: v_aj must have total 0 for model 'a' after late v3"
+            );
+            assert!(
+                db.query_rollup_view("r", "", None, None)
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: rollup r must have total 0 for model 'a' after late v3"
+            );
+
+            drop(db);
+
+            let reopened = TrajectDb::open(cfg).unwrap();
+            reopened.ingest_spans(vec![late_s_v3]).unwrap();
+            assert!(
+                reopened
+                    .query("SELECT model, n FROM v ORDER BY model")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: reopened v must stay 0 for model 'a'"
+            );
+            assert!(
+                reopened
+                    .query("SELECT model, k, n FROM v_aj ORDER BY model, k")
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: reopened v_aj must stay 0 for model 'a'"
+            );
+            assert!(
+                reopened
+                    .query_rollup_view("r", "", None, None)
+                    .unwrap()
+                    .rows
+                    .is_empty(),
+                "{label}: reopened rollup r must stay 0 for model 'a'"
+            );
+            drop(reopened);
+            let _ = fs::remove_dir_all(&root);
         }
     }
 }

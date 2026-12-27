@@ -170612,4 +170612,205 @@ mod shared_refusal_tests {
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn multiraft_shard_view_rebuild_keeps_v1132_across_levels() -> Result<()> {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+
+        let root = temp_dir("mr_shard_view_rebuild_v1132_levels");
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+
+        let mv_rows = |db: &TrajectDb| -> Result<Vec<(String, i64)>> {
+            let mut out: Vec<(String, i64)> = db
+                .query("SELECT model, n FROM v ORDER BY model")?
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[0].as_str().unwrap_or_default().to_string(),
+                        r[1].as_i64().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            out.sort();
+            Ok(out)
+        };
+
+        let rollup_rows = |db: &TrajectDb| -> Result<Vec<(String, i64)>> {
+            let qr = db.query_rollup_view("r", "", None, None)?;
+            let model_col = qr
+                .columns
+                .iter()
+                .position(|c| c == "model")
+                .expect("model col");
+            let count_col = qr
+                .columns
+                .iter()
+                .position(|c| c == "count" || c == "span_count")
+                .expect("count col");
+            let mut out: Vec<(String, i64)> = qr
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r[model_col].as_str().unwrap_or_default().to_string(),
+                        r[count_col].as_i64().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            out.sort();
+            Ok(out)
+        };
+
+        for apply_level in [1u32, 2u32, 3u32] {
+            let base = root.join(format!("level_{apply_level}"));
+            let persist = base.join("raft").join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist)?;
+            fs::write(
+                persist.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(apply_level),
+            )?;
+            let mut db_cfg = DbConfig::new(base.join("db"));
+            db_cfg.auto_cost_estimation = false;
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            db_cfg.enable_query_cache = false;
+            let db = Arc::new(TrajectDb::open(db_cfg)?);
+            let mut raft_cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                base.join("raft"),
+                Arc::clone(&db),
+            );
+            raft_cfg.apply_level_max_override = Some(apply_level);
+            let grp = ShardRaftGroup::open(raft_cfg)?;
+            assert_eq!(grp.apply_level(), apply_level);
+
+            // Step 1: create materialized view v and rollup view r.
+            db.query(
+                "CREATE MATERIALIZED VIEW v ENGINE = AggregatingMergeTree ORDER BY model                  AS SELECT model, count() AS n FROM spans GROUP BY model",
+            )?;
+            db.query("CREATE ROLLUP VIEW r BUCKET 60s GROUP BY model METRICS COUNT")?;
+
+            let t1 = TraceId::new_random().to_hex();
+            let t2 = TraceId::new_random().to_hex();
+            let s_id = SpanId::new_random().to_hex();
+            let b_id = SpanId::new_random().to_hex();
+
+            let post_batch = |idx: u64, query: &str, body: &str| -> Result<()> {
+                let o = grp.apply_single_entry(
+                    &RaftLogEntry {
+                        index: idx,
+                        term: 1,
+                        command: MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/spans/batch".into(),
+                            query: query.into(),
+                            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                            headers: BTreeMap::new(),
+                            auth_token: None,
+                            principal: Some(admin.clone()),
+                        }
+                        .to_log_bytes(apply_level),
+                    },
+                    false,
+                )?;
+                assert!(
+                    o.apply_error.is_none(),
+                    "level {apply_level} idx {idx}: {:?}",
+                    o.apply_error
+                );
+                assert!(
+                    o.http_response
+                        .as_ref()
+                        .is_some_and(|(c, _)| (200..300).contains(c)),
+                    "level {apply_level} idx {idx}: {:?}",
+                    o.http_response
+                );
+                Ok(())
+            };
+
+            // Step 2: single-row spans S and B both at _version 1, then FLUSH.
+            let step2_body = format!(
+                r#"[{{"trace_id":"{t1}","span_id":"{s_id}","name":"s","model":"a","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":1,"is_deleted":false}},{{"trace_id":"{t2}","span_id":"{b_id}","name":"b","model":"b","user_id":"bob","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":1,"is_deleted":false}}]"#
+            );
+            post_batch(1, "", &step2_body)?;
+            db.flush()?;
+
+            // Step 3: delete S with ?dedup_span_id=1 at _version 2.
+            let step3_body = format!(
+                r#"[{{"trace_id":"{t1}","span_id":"{s_id}","name":"s","model":"a","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":2,"is_deleted":true}}]"#
+            );
+            post_batch(2, "dedup_span_id=1", &step3_body)?;
+
+            // Step 4: late single-row retry of S at _version 1 without dedup_span_id.
+            let step4_body = format!(
+                r#"[{{"trace_id":"{t1}","span_id":"{s_id}","name":"s","model":"a","start_ns":1760000040000000000,"end_ns":1760000040001000000,"_version":1,"is_deleted":false}}]"#
+            );
+            post_batch(3, "", &step4_body)?;
+            assert_eq!(
+                db.stats()?.memtable_spans,
+                1,
+                "level {apply_level}: late retry row must be stored before step 5"
+            );
+
+            // Step 5: PURGE TRACE T2 triggers span view rebuild inside a shard.
+            let o5 = grp.apply_single_entry(
+                &RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: format!("PURGE TRACE '{t2}'"),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(apply_level),
+                },
+                false,
+            )?;
+            assert!(
+                o5.apply_error.is_none(),
+                "level {apply_level} step 5: {:?}",
+                o5.apply_error
+            );
+
+            if apply_level >= crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES {
+                assert_eq!(
+                    db.query("SELECT count() FROM spans")?.rows[0][0].as_i64(),
+                    Some(0),
+                    "level {apply_level}: spans table must be empty"
+                );
+            }
+            // Inside a shard, both materialized views and rollup views keep v1.13.2 behavior
+            // at every apply level (1, 2, and 3).
+            assert_eq!(
+                mv_rows(&db)?,
+                vec![("a".to_string(), 1)],
+                "level {apply_level}: shard v must keep v1.13.2 result (a, 1)"
+            );
+            assert_eq!(
+                rollup_rows(&db)?,
+                vec![("a".to_string(), 1)],
+                "level {apply_level}: shard r must keep v1.13.2 result (a, 1)"
+            );
+
+            drop(grp);
+            drop(db);
+        }
+
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
 }
