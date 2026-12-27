@@ -5202,7 +5202,7 @@ fn test_coordinator_probe_v1132_next_to_busy_new_server_and_v1132_reader() {
 
 /// Immediate error handling and cancellation on `/api/v1/internal/resolve-tables`:
 /// - An expired/invalid key is asked ONCE (returns 401 without hitting shard 1).
-/// - A 429 response comes back as 429 immediately (1 hit total).
+/// - A 429 response asks the next server (or takes empty sets when all shards return 429) so the data request returns 200 with the rows.
 /// - A cancelled query stops asking busy servers and returns `QueryCancelled`.
 #[test]
 fn test_coordinator_probe_expired_key_429_and_cancelled_query() {
@@ -5308,6 +5308,15 @@ fn test_coordinator_probe_expired_key_429_and_cancelled_query() {
         let mut cfg = DbConfig::new(base_dir.join(format!("shard_{sid}")));
         cfg.auth_required = true;
         let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE orders (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let base = (sid as i64) * 2;
+        db.query(&format!(
+            "INSERT INTO orders (id) VALUES ({}), ({})",
+            base + 1,
+            base + 2
+        ))
+        .unwrap();
         db.create_role(RoleDef {
             role_name: "valid_user".into(),
             is_superuser: false,
@@ -5355,11 +5364,19 @@ fn test_coordinator_probe_expired_key_429_and_cancelled_query() {
         "POST",
         "/api/v1/query",
         &[("X-API-Key", "key_valid_only")],
-        br#"{"query":"SELECT count(*) FROM orders"}"#,
+        br#"{"query":"SELECT count(*) AS c FROM orders"}"#,
     );
     assert_eq!(rh0.load(Ordering::SeqCst), 1, "shard 0 must be asked once");
     assert_eq!(rh1.load(Ordering::SeqCst), 1, "429 on shard 0 must ask shard 1 next");
-    assert_ne!(st_429, 429, "probe 429 must not fail query when shard 1 answers: {body_429}");
+    assert_eq!(
+        st_429, 200,
+        "probe 429 on shard 0 must return HTTP 200 when shard 1 answers: {body_429}"
+    );
+    assert_eq!(
+        first_int_val(&json::parse(&body_429).unwrap()),
+        4,
+        "probe 429 on shard 0 must return all 4 rows: {body_429}"
+    );
     coord_429.stop();
 
     // When ALL shards return 429 on probe, coordinator takes empty sets and lets the data request decide.
@@ -5376,13 +5393,18 @@ fn test_coordinator_probe_expired_key_429_and_cancelled_query() {
         "POST",
         "/api/v1/query",
         &[("X-API-Key", "key_valid_only")],
-        br#"{"query":"SELECT count(*) FROM orders"}"#,
+        br#"{"query":"SELECT count(*) AS c FROM orders"}"#,
     );
     assert_eq!(rh0_all.load(Ordering::SeqCst), 1);
     assert_eq!(rh1_all.load(Ordering::SeqCst), 1);
-    assert_ne!(
-        st_429_all, 429,
-        "probe 429 on all shards must take empty sets and let data request decide: {body_429_all}"
+    assert_eq!(
+        st_429_all, 200,
+        "probe 429 on all shards must take empty sets and return HTTP 200: {body_429_all}"
+    );
+    assert_eq!(
+        first_int_val(&json::parse(&body_429_all).unwrap()),
+        4,
+        "probe 429 on all shards must return all 4 rows: {body_429_all}"
     );
     coord_429_all.stop();
 
@@ -6529,5 +6551,999 @@ fn test_coordinator_probe_rate_limit_rps_60_percent_load_zero_failures() {
     for h in shard_handles {
         h.stop();
     }
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+
+/// Rules A & B end-to-end for customer table `orders`:
+/// 1. `WritersOnly`: both leaders occupied, followers idle -> right count within a few seconds.
+/// 2. `PreferReaders`: all writers occupied, one idle reader -> right count quickly (and a usable
+///    `single_shard` answer from the first healthy reader ends the search even while writers are busy).
+/// 3. `ReadersOnly`: first reader occupied, second reader idle -> right count quickly.
+#[test]
+fn test_coordinator_probe_busy_leaders_idle_followers_and_readers_customer_orders() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Instant;
+    use trajectdb::cluster::coordinator::{
+        spawn_coordinator_with_config, CoordinatorConfig, ReadRoutingPolicy,
+    };
+    use trajectdb::model::eval::Experiment;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "tdb_cluster_busy_leaders_orders_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).unwrap();
+
+    let open_orders_db = |name: &str, sid: usize| -> TrajectDb {
+        let db = TrajectDb::open(DbConfig::new(base_dir.join(name))).unwrap();
+        db.query("CREATE TABLE orders (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let base = (sid as i64) * 2;
+        db.query(&format!(
+            "INSERT INTO orders (id) VALUES ({}), ({})",
+            base + 1,
+            base + 2
+        ))
+        .unwrap();
+        for (eid, dv, ts) in [("exp_1", 1u32, 1_000u64), ("exp_2", 2u32, 2_500u64)] {
+            db.put_experiment(Experiment {
+                experiment_id: eid.into(),
+                name: format!("run_{eid}"),
+                dataset_name: "ds".into(),
+                dataset_version: dv,
+                agent_name: "ag".into(),
+                agent_version: "1.0".into(),
+                model: "gpt-4".into(),
+                prompt_hash: String::new(),
+                config: std::collections::BTreeMap::new(),
+                created_ns: ts,
+            })
+            .unwrap();
+        }
+        db
+    };
+
+    let spawn_reader_proxy = |backends: Vec<String>| -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut client in l.incoming().flatten() {
+                let bes = backends.clone();
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    let mut target_shard = 0usize;
+                    loop {
+                        match client.read(&mut tmp) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none()
+                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    header_end = Some(pos + 4);
+                                    let head = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in head.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            } else if k
+                                                .trim()
+                                                .eq_ignore_ascii_case("x-trajectdb-target-shard")
+                                            {
+                                                target_shard = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(he) = header_end && buf.len() >= he + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let he = header_end.unwrap();
+                    let head_str = String::from_utf8_lossy(&buf[..he]);
+                    let mut fwd_head = head_str
+                        .replace("Connection: keep-alive", "Connection: close")
+                        .replace("connection: keep-alive", "Connection: close");
+                    if !fwd_head.to_ascii_lowercase().contains("connection:") {
+                        fwd_head = fwd_head.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n");
+                    }
+                    let be = &bes[target_shard.min(bes.len() - 1)];
+                    if let Ok(mut up) = TcpStream::connect(be) {
+                        let _ = up.write_all(fwd_head.as_bytes());
+                        let _ = up.write_all(&buf[he..he + content_len]);
+                        let mut resp = Vec::new();
+                        let _ = up.read_to_end(&mut resp);
+                        if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let injected =
+                                format!("\r\nX-TrajectDB-Served-Shard: {target_shard}\r\n\r\n");
+                            let _ = client.write_all(&resp[..pos]);
+                            let _ = client.write_all(injected.as_bytes());
+                            let _ = client.write_all(&resp[pos + 4..]);
+                        } else {
+                            let _ = client.write_all(&resp);
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    };
+
+    let occupy_servers = |dbs: &[TrajectDb], addrs: &[String], hold: Duration| {
+        let bar = Arc::new(Barrier::new(dbs.len() + 1));
+        let mut lock_ts = Vec::new();
+        for db in dbs {
+            let db_c = db.clone();
+            let b = Arc::clone(&bar);
+            lock_ts.push(std::thread::spawn(move || {
+                db_c.hold_write_lock_for_test(hold, || {
+                    b.wait();
+                })
+                .unwrap();
+            }));
+        }
+        bar.wait();
+        let mut hog_ts = Vec::new();
+        for addr in addrs {
+            for _ in 0..2 {
+                let a = addr.clone();
+                hog_ts.push(std::thread::spawn(move || {
+                    let _ = http_req_headers_timeout(
+                        &a,
+                        "POST",
+                        "/api/v1/query",
+                        &[],
+                        br#"{"query":"SELECT count(*) FROM spans"}"#,
+                        hold + Duration::from_secs(10),
+                    );
+                }));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        (lock_ts, hog_ts)
+    };
+
+    let mut leader_dbs = Vec::new();
+    let mut leader_handles = Vec::new();
+    let mut leader_addrs = Vec::new();
+    let mut follower_handles = Vec::new();
+    let mut follower_addrs = Vec::new();
+    for sid in 0..2usize {
+        let ldb = open_orders_db(&format!("leader_{sid}"), sid);
+        let lh = spawn_server(ldb.clone(), "127.0.0.1:0", 2).unwrap();
+        leader_addrs.push(lh.addr.clone());
+        leader_handles.push(lh);
+        leader_dbs.push(ldb);
+
+        let fdb = open_orders_db(&format!("follower_{sid}"), sid);
+        let fh = spawn_server(fdb, "127.0.0.1:0", 4).unwrap();
+        follower_addrs.push(fh.addr.clone());
+        follower_handles.push(fh);
+    }
+
+    // 1. WritersOnly: both leaders occupied for 14 s, followers idle -> right count quickly.
+    {
+        let mut ring = ConsistentHashRing::new(128);
+        for sid in 0..2usize {
+            ring.add_shard(
+                sid as u32,
+                vec![
+                    format!("http://{}", leader_addrs[sid]),
+                    format!("http://{}", follower_addrs[sid]),
+                ],
+            );
+        }
+        let mut ccfg = CoordinatorConfig::new("127.0.0.1:0");
+        ccfg.health_probe_interval_ms = 60_000;
+        let coord = spawn_coordinator_with_config(ring, ccfg).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let (locks, hogs) = occupy_servers(&leader_dbs, &leader_addrs, Duration::from_secs(14));
+        let t0 = Instant::now();
+        let (st, body) = http_req_headers_timeout(
+            &coord.addr,
+            "POST",
+            "/api/v1/query",
+            &[],
+            br#"{"query":"SELECT count(*) AS c FROM orders"}"#,
+            Duration::from_secs(20),
+        );
+        let dt = t0.elapsed();
+        assert_eq!(st, 200, "WritersOnly busy leaders + idle followers failed ({st}): {body}");
+        assert_eq!(first_int_val(&json::parse(&body).unwrap()), 4, "{body}");
+        assert!(
+            dt < Duration::from_secs(11),
+            "WritersOnly busy leaders + idle followers must answer within a few seconds, took {dt:?}"
+        );
+        coord.stop();
+        for t in locks {
+            t.join().unwrap();
+        }
+        for t in hogs {
+            t.join().unwrap();
+        }
+    }
+
+    // 2. PreferReaders: all writers occupied for 14 s, one idle reader -> right count quickly
+    //    (for both customer table `orders` and single-shard `experiments`).
+    {
+        let reader_proxy = spawn_reader_proxy(follower_addrs.clone());
+        let mut ring = ConsistentHashRing::new(128);
+        for (sid, addr) in leader_addrs.iter().enumerate() {
+            ring.add_shard(sid as u32, vec![format!("http://{addr}")]);
+        }
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(ReadRoutingPolicy::PreferReaders)
+            .with_reader_pool(vec![format!("http://{reader_proxy}")]);
+        cfg.health_probe_interval_ms = 60_000;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let (locks, hogs) = occupy_servers(&leader_dbs, &leader_addrs, Duration::from_secs(14));
+        let t0 = Instant::now();
+        let (st_o, body_o) = http_req_headers_timeout(
+            &coord.addr,
+            "POST",
+            "/api/v1/query",
+            &[],
+            br#"{"query":"SELECT count(*) AS c FROM orders"}"#,
+            Duration::from_secs(20),
+        );
+        let dt_o = t0.elapsed();
+        assert_eq!(st_o, 200, "PreferReaders orders failed ({st_o}): {body_o}");
+        assert_eq!(first_int_val(&json::parse(&body_o).unwrap()), 4, "{body_o}");
+        assert!(
+            dt_o < Duration::from_secs(11),
+            "PreferReaders orders with occupied writers must answer quickly, took {dt_o:?}"
+        );
+
+        let t1 = Instant::now();
+        let (st_e, body_e) = http_req_headers_timeout(
+            &coord.addr,
+            "POST",
+            "/api/v1/query",
+            &[],
+            br#"{"query":"SELECT count(*) AS c FROM experiments"}"#,
+            Duration::from_secs(20),
+        );
+        let dt_e = t1.elapsed();
+        assert_eq!(st_e, 200, "PreferReaders experiments failed ({st_e}): {body_e}");
+        assert_eq!(first_int_val(&json::parse(&body_e).unwrap()), 2, "{body_e}");
+        assert!(
+            dt_e < Duration::from_secs(11),
+            "PreferReaders first healthy reader must end search even while writers are busy, took {dt_e:?}"
+        );
+        coord.stop();
+        for t in locks {
+            t.join().unwrap();
+        }
+        for t in hogs {
+            t.join().unwrap();
+        }
+    }
+
+    // 3. ReadersOnly: first reader occupied for 14 s, second reader idle -> right count quickly.
+    {
+        let mut r2_dbs = Vec::new();
+        let mut r2_handles = Vec::new();
+        let mut r2_addrs = Vec::new();
+        for sid in 0..2usize {
+            let db = open_orders_db(&format!("reader2_{sid}"), sid);
+            let h = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+            r2_addrs.push(h.addr.clone());
+            r2_handles.push(h);
+            r2_dbs.push(db);
+        }
+        let r1_proxy = spawn_reader_proxy(leader_addrs.clone());
+        let r2_proxy = spawn_reader_proxy(r2_addrs.clone());
+        let ep_r1 = format!("http://{r1_proxy}");
+        let ep_r2 = format!("http://{r2_proxy}");
+        let mut ring = ConsistentHashRing::new(128);
+        ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        ring.add_shard(1, vec!["http://127.0.0.1:1".into()]);
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(ReadRoutingPolicy::ReadersOnly)
+            .with_reader_pool(vec![ep_r1.clone(), ep_r2]);
+        cfg.health_probe_interval_ms = 60_000;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let first_reader = coord.state().resolve_reader_candidates(0, "shard:0:all")[0].clone();
+        let (occ_dbs, occ_addrs) = if first_reader == ep_r1 {
+            (&leader_dbs, &leader_addrs)
+        } else {
+            (&r2_dbs, &r2_addrs)
+        };
+        let (locks, hogs) = occupy_servers(occ_dbs, occ_addrs, Duration::from_secs(14));
+        let t0 = Instant::now();
+        let (st, body) = http_req_headers_timeout(
+            &coord.addr,
+            "POST",
+            "/api/v1/query",
+            &[],
+            br#"{"query":"SELECT count(*) AS c FROM orders"}"#,
+            Duration::from_secs(20),
+        );
+        let dt = t0.elapsed();
+        assert_eq!(st, 200, "ReadersOnly first occupied + second idle failed ({st}): {body}");
+        assert_eq!(first_int_val(&json::parse(&body).unwrap()), 4, "{body}");
+        assert!(
+            dt < Duration::from_secs(11),
+            "ReadersOnly first occupied + second idle must answer quickly, took {dt:?}"
+        );
+        coord.stop();
+        for t in locks {
+            t.join().unwrap();
+        }
+        for t in hogs {
+            t.join().unwrap();
+        }
+        for h in r2_handles {
+            h.stop();
+        }
+        drop(r2_dbs);
+    }
+
+    for h in follower_handles {
+        h.stop();
+    }
+    for h in leader_handles {
+        h.stop();
+    }
+    drop(leader_dbs);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+/// Rule C end-to-end with only v1.13.2 leaders:
+/// 1. One leader answers overload 503 then 404 -> returns the right count.
+/// 2. One leader stays overloaded 503 while its v1.13.2 follower is idle -> asks once more then
+///    takes empty sets and returns the right count without waiting 60 s.
+#[test]
+fn test_coordinator_probe_v1132_leaders_overload_503_then_404_and_persistent_503() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    enum LegacyMode {
+        Always404,
+        Once503Then404,
+        Always503AllRoutes,
+    }
+
+    fn spawn_legacy_mode_proxy(
+        backend: Option<String>,
+        mode: LegacyMode,
+    ) -> (String, Arc<AtomicUsize>) {
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&probe_hits);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for mut client in l.incoming().flatten() {
+                let be = backend.clone();
+                let hits = Arc::clone(&hits_bg);
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        match client.read(&mut tmp) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if header_end.is_none()
+                                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    header_end = Some(pos + 4);
+                                    let head = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in head.lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.trim().eq_ignore_ascii_case("content-length")
+                                        {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                                if let Some(he) = header_end && buf.len() >= he + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let he = header_end.unwrap();
+                    let head_str = String::from_utf8_lossy(&buf[..he]);
+                    let send_503 = |c: &mut TcpStream| {
+                        let b = br#"{"error":"overloaded","retryable":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nX-TrajectDB-Overloaded: admission\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            b.len()
+                        );
+                        let _ = c.write_all(resp.as_bytes());
+                        let _ = c.write_all(b);
+                    };
+                    let send_404 = |c: &mut TcpStream| {
+                        let b = br#"{"error":"route not found: POST /api/v1/internal/resolve-tables"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            b.len()
+                        );
+                        let _ = c.write_all(resp.as_bytes());
+                        let _ = c.write_all(b);
+                    };
+                    if head_str.starts_with("POST /api/v1/internal/resolve-tables ") {
+                        let seq = hits.fetch_add(1, Ordering::SeqCst);
+                        match mode {
+                            LegacyMode::Always404 => send_404(&mut client),
+                            LegacyMode::Once503Then404 => {
+                                if seq == 0 {
+                                    send_503(&mut client);
+                                } else {
+                                    send_404(&mut client);
+                                }
+                            }
+                            LegacyMode::Always503AllRoutes => send_503(&mut client),
+                        }
+                        return;
+                    }
+                    if matches!(mode, LegacyMode::Always503AllRoutes) {
+                        send_503(&mut client);
+                        return;
+                    }
+                    if let Some(target) = be {
+                        let mut fwd_head = head_str
+                            .replace("Connection: keep-alive", "Connection: close")
+                            .replace("connection: keep-alive", "Connection: close");
+                        if !fwd_head.to_ascii_lowercase().contains("connection:") {
+                            fwd_head = fwd_head.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n");
+                        }
+                        if let Ok(mut up) = TcpStream::connect(&target) {
+                            let _ = up.write_all(fwd_head.as_bytes());
+                            let _ = up.write_all(&buf[he..he + content_len]);
+                            let mut resp = Vec::new();
+                            let _ = up.read_to_end(&mut resp);
+                            let _ = client.write_all(&resp);
+                        }
+                    }
+                });
+            }
+        });
+        (addr, probe_hits)
+    }
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "tdb_cluster_v1132_503_404_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).unwrap();
+
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..2usize {
+        let db = TrajectDb::open(DbConfig::new(base_dir.join(format!("shard_{sid}")))).unwrap();
+        db.query("CREATE TABLE orders (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let base = (sid as i64) * 2;
+        db.query(&format!(
+            "INSERT INTO orders (id) VALUES ({}), ({})",
+            base + 1,
+            base + 2
+        ))
+        .unwrap();
+        let h = spawn_server(db, "127.0.0.1:0", 4).unwrap();
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+    }
+
+    // 1. Only v1.13.2 leaders: Shard 0 returns overload 503 then 404 -> right count (4).
+    let (p0_flaky, hits_flaky) =
+        spawn_legacy_mode_proxy(Some(shard_addrs[0].clone()), LegacyMode::Once503Then404);
+    let (p1_old, _) =
+        spawn_legacy_mode_proxy(Some(shard_addrs[1].clone()), LegacyMode::Always404);
+    let mut ring1 = ConsistentHashRing::new(128);
+    ring1.add_shard(0, vec![format!("http://{p0_flaky}")]);
+    ring1.add_shard(1, vec![format!("http://{p1_old}")]);
+    let coord1 = spawn_coordinator(ring1, "127.0.0.1:0").unwrap();
+    let t0 = Instant::now();
+    let (st1, body1) = http_req(
+        &coord1.addr,
+        "POST",
+        "/api/v1/query",
+        br#"{"query":"SELECT count(*) AS c FROM orders"}"#,
+    );
+    assert_eq!(st1, 200, "v1.13.2 503->404 failed ({st1}): {body1}");
+    assert_eq!(first_int_val(&json::parse(&body1).unwrap()), 4, "{body1}");
+    assert_eq!(hits_flaky.load(Ordering::SeqCst), 2);
+    assert!(
+        t0.elapsed() < Duration::from_secs(6),
+        "v1.13.2 503->404 must finish quickly, took {:?}",
+        t0.elapsed()
+    );
+    coord1.stop();
+
+    // 2. Only v1.13.2 leaders: Shard 0 leader stays overloaded 503, its follower is idle ->
+    //    asks leader once more (2 probes total), takes empty sets without waiting 60 s, and
+    //    returns right count (4) via the idle follower.
+    let (p0_stuck, hits_stuck) =
+        spawn_legacy_mode_proxy(None, LegacyMode::Always503AllRoutes);
+    let (p0_foll_old, _) =
+        spawn_legacy_mode_proxy(Some(shard_addrs[0].clone()), LegacyMode::Always404);
+    let mut ring2 = ConsistentHashRing::new(128);
+    ring2.add_shard(
+        0,
+        vec![format!("http://{p0_stuck}"), format!("http://{p0_foll_old}")],
+    );
+    ring2.add_shard(1, vec![format!("http://{p1_old}")]);
+    let coord2 = spawn_coordinator(ring2, "127.0.0.1:0").unwrap();
+    let t1 = Instant::now();
+    let (st2, body2) = http_req(
+        &coord2.addr,
+        "POST",
+        "/api/v1/query",
+        br#"{"query":"SELECT count(*) AS c FROM orders"}"#,
+    );
+    let dt2 = t1.elapsed();
+    assert_eq!(st2, 200, "v1.13.2 persistent 503 + idle follower failed ({st2}): {body2}");
+    assert_eq!(first_int_val(&json::parse(&body2).unwrap()), 4, "{body2}");
+    assert_eq!(
+        hits_stuck.load(Ordering::SeqCst),
+        2,
+        "must ask unknown busy server once more (2 total probes) and then take empty sets"
+    );
+    assert!(
+        dt2 < Duration::from_secs(8),
+        "must NOT wait 60 s when all other v1.13.2 servers are old, took {dt2:?}"
+    );
+    coord2.stop();
+
+    for h in shard_handles {
+        h.stop();
+    }
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+/// Customer table `generations` with 12 rows across 3 shards, all leaders busy, one follower on
+/// Shard 0 without `CREATE TABLE generations` (answers `"single_shard"`): must return 12 or 503,
+/// NEVER 4 or 8.
+#[test]
+fn test_coordinator_probe_generations_12_rows_busy_leaders_stale_follower() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "tdb_cluster_gen12_busy_stale_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&base_dir).unwrap();
+
+    let mut leader_dbs = Vec::new();
+    let mut leader_handles = Vec::new();
+    let mut leader_addrs = Vec::new();
+    for sid in 0..3usize {
+        let db = TrajectDb::open(DbConfig::new(base_dir.join(format!("leader_{sid}")))).unwrap();
+        db.query("CREATE TABLE generations (id Int64, tag String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let base = (sid as i64) * 4;
+        db.query(&format!(
+            "INSERT INTO generations (id, tag) VALUES ({}, 'a'), ({}, 'b'), ({}, 'c'), ({}, 'd')",
+            base + 1,
+            base + 2,
+            base + 3,
+            base + 4
+        ))
+        .unwrap();
+        let h = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+        leader_addrs.push(h.addr.clone());
+        leader_handles.push(h);
+        leader_dbs.push(db);
+    }
+
+    // Idle follower on Shard 0 that has NOT applied `CREATE TABLE generations` yet (answers
+    // `"single_shard"` on `/api/v1/internal/resolve-tables`). Wrap in a counting forwarder to
+    // prove Rule B actually probes it while leaders are busy and Rule A refuses its `"single_shard"`.
+    let stale_db = TrajectDb::open(DbConfig::new(base_dir.join("stale_follower"))).unwrap();
+    let stale_srv = spawn_server(stale_db, "127.0.0.1:0", 4).unwrap();
+    let stale_probe_hits = Arc::new(AtomicUsize::new(0));
+    let stale_hits_bg = Arc::clone(&stale_probe_hits);
+    let stale_be = stale_srv.addr.clone();
+    let stale_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stale_proxy_addr = stale_l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for mut client in stale_l.incoming().flatten() {
+            let hits = Arc::clone(&stale_hits_bg);
+            let be = stale_be.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    match client.read(&mut tmp) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let head = String::from_utf8_lossy(&buf[..pos]);
+                                for line in head.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(he) = header_end && buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let he = header_end.unwrap();
+                let head_str = String::from_utf8_lossy(&buf[..he]);
+                if head_str.starts_with("POST /api/v1/internal/resolve-tables ") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut fwd_head = head_str
+                    .replace("Connection: keep-alive", "Connection: close")
+                    .replace("connection: keep-alive", "Connection: close");
+                if !fwd_head.to_ascii_lowercase().contains("connection:") {
+                    fwd_head = fwd_head.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n");
+                }
+                if let Ok(mut up) = TcpStream::connect(&be) {
+                    let _ = up.write_all(fwd_head.as_bytes());
+                    let _ = up.write_all(&buf[he..he + content_len]);
+                    let mut resp = Vec::new();
+                    let _ = up.read_to_end(&mut resp);
+                    let _ = client.write_all(&resp);
+                }
+            });
+        }
+    });
+
+    let mut ring = ConsistentHashRing::new(128);
+    ring.add_shard(
+        0,
+        vec![
+            format!("http://{}", leader_addrs[0]),
+            format!("http://{stale_proxy_addr}"),
+        ],
+    );
+    ring.add_shard(1, vec![format!("http://{}", leader_addrs[1])]);
+    ring.add_shard(2, vec![format!("http://{}", leader_addrs[2])]);
+    let mut ccfg = CoordinatorConfig::new("127.0.0.1:0");
+    ccfg.health_probe_interval_ms = 60_000;
+    let coord = spawn_coordinator_with_config(ring, ccfg).unwrap();
+    // Let the initial t=0 background `/readyz` sweep finish while all shards are idle.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Occupy all 2 workers on all 3 leaders for 7 s so all 3 leaders return 503 in Round 0,
+    // Rule B probes the stale follower (which returns `"single_shard"`), Rule A refuses it,
+    // and Round 1 retries leader 0 once the 7 s occupation lifts -> 12 rows (never 4 or 8).
+    let bar = Arc::new(Barrier::new(4));
+    let mut lock_ts = Vec::new();
+    for db in &leader_dbs {
+        let db_c = db.clone();
+        let b = Arc::clone(&bar);
+        lock_ts.push(std::thread::spawn(move || {
+            db_c.hold_write_lock_for_test(Duration::from_secs(7), || {
+                b.wait();
+            })
+            .unwrap();
+        }));
+    }
+    bar.wait();
+    let mut hog_ts = Vec::new();
+    for addr in &leader_addrs {
+        for _ in 0..2 {
+            let a = addr.clone();
+            hog_ts.push(std::thread::spawn(move || {
+                let _ = http_req_headers_timeout(
+                    &a,
+                    "POST",
+                    "/api/v1/query",
+                    &[],
+                    br#"{"query":"SELECT count(*) FROM spans"}"#,
+                    Duration::from_secs(20),
+                );
+            }));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(250));
+
+    let (st, body) = http_req_headers_timeout(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[],
+        br#"{"query":"SELECT count(*) AS c FROM generations"}"#,
+        Duration::from_secs(25),
+    );
+    assert!(
+        stale_probe_hits.load(Ordering::SeqCst) >= 1,
+        "stale follower must have been probed while all 3 leaders were busy"
+    );
+    if st == 200 {
+        assert_eq!(
+            first_int_val(&json::parse(&body).unwrap()),
+            12,
+            "generations with busy leaders + stale follower must return 12, never 4 or 8: {body}"
+        );
+    } else {
+        assert_eq!(
+            st, 503,
+            "generations with busy leaders + stale follower must return 200(12) or 503, got {st}: {body}"
+        );
+    }
+
+    for t in lock_ts {
+        t.join().unwrap();
+    }
+    for t in hog_ts {
+        t.join().unwrap();
+    }
+
+    let (st_after, body_after) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        br#"{"query":"SELECT count(*) AS c FROM generations"}"#,
+    );
+    assert_eq!(st_after, 200, "generations after occupation failed ({st_after}): {body_after}");
+    assert_eq!(first_int_val(&json::parse(&body_after).unwrap()), 12, "{body_after}");
+
+    coord.stop();
+    stale_srv.stop();
+    for h in leader_handles {
+        h.stop();
+    }
+    drop(leader_dbs);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+/// Rule D end-to-end over HTTPS with a brand-new coordinator:
+/// Three real HTTPS servers whose HTTP workers are ALL occupied for 7 seconds (so TCP connects
+/// immediately while TLS handshakes wait for workers): a 2-row lake table count during that time
+/// and one directly afterwards must BOTH return 2 (or 503), NEVER 4 or 6, and zero shards may be
+/// marked failed.
+#[test]
+fn test_coordinator_probe_all_workers_occupied_7s_over_https_new_coordinator() {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{Arc, Barrier};
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::codec::arrow_parquet::write_zstd_parquet_file;
+    use trajectdb::crypto::tls::{TlsClientConfig, TlsServerConfig};
+    use trajectdb::server::http::{spawn_server_with_config, HttpServerConfig};
+
+    fn https_req_timeout(
+        addr: &str,
+        tls: &TlsClientConfig,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> (u16, String) {
+        let mut stream = tls
+            .connect_addr(addr, "localhost", timeout)
+            .expect("connect https");
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        if !body.is_empty() {
+            stream.write_all(body).unwrap();
+        }
+        stream.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, String::from_utf8_lossy(&raw[split + 4..]).to_string())
+    }
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Test Probe CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let mut s_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    s_params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let s_key = KeyPair::generate().unwrap();
+    let s_cert = s_params.signed_by(&s_key, &ca_cert, &ca_key).unwrap();
+
+    let ca_pem = ca_cert.pem().into_bytes();
+    let shard_tls = TlsServerConfig::from_pem_bytes(
+        s_cert.pem().as_bytes(),
+        s_key.serialize_pem().as_bytes(),
+        None,
+    )
+    .unwrap();
+    let client_tls = TlsClientConfig::from_pem_bytes(&ca_pem, None).unwrap();
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "tdb_cluster_workers_7s_https_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+    let lake_root = base_dir.join("lake");
+    fs::create_dir_all(&lake_root).unwrap();
+
+    let pq_path = lake_root.join("two_rows_7s_https.parquet");
+    write_zstd_parquet_file(
+        &pq_path,
+        &["id".to_string(), "label".to_string()],
+        &[
+            vec![JsonValue::Int(1), JsonValue::String("a".into())],
+            vec![JsonValue::Int(2), JsonValue::String("b".into())],
+        ],
+    )
+    .unwrap();
+    let pq_uri = trajectdb::storage::iceberg::local_file_uri(&pq_path);
+    let reg = format!(
+        r#"{{"name":"lake_busy7_tls","format":"parquet","location":"{pq_uri}","tenant_id":"default"}}"#
+    );
+
+    let mut shard_dbs = Vec::new();
+    let mut shard_handles = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for sid in 0..3usize {
+        let cfg = DbConfig::new(base_dir.join(format!("shard_{sid}"))).with_external_access_policy(
+            trajectdb::storage::external_lake::ExternalAccessPolicy::with_local_root(&lake_root),
+        );
+        let db = TrajectDb::open(cfg).expect("open shard db");
+        let mut hcfg = HttpServerConfig::new("127.0.0.1:0");
+        hcfg.workers = 2;
+        hcfg.tls = Some(shard_tls.clone());
+        let h = spawn_server_with_config(db.clone(), hcfg).expect("spawn https shard");
+        let (st, b) = https_req_timeout(
+            &h.addr,
+            &client_tls,
+            "POST",
+            "/api/v1/lake/external-tables",
+            reg.as_bytes(),
+            Duration::from_secs(10),
+        );
+        assert!((200..300).contains(&st), "https lake register failed ({st}): {b}");
+        shard_addrs.push(h.addr.clone());
+        shard_handles.push(h);
+        shard_dbs.push(db);
+    }
+
+    // Brand-new coordinator talking HTTPS to all 3 shards (zero prior connections or memos).
+    let mut ring = ConsistentHashRing::new(128);
+    let mut live_eps = Vec::new();
+    for (sid, addr) in shard_addrs.iter().enumerate() {
+        let ep = format!("https://{addr}");
+        ring.add_shard(sid as u32, vec![ep.clone()]);
+        live_eps.push(ep);
+    }
+    let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0").with_mtls_client(client_tls.clone());
+    coord_cfg.health_probe_interval_ms = 60_000;
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).expect("spawn https coordinator");
+    // Let the initial t=0 background `/readyz` sweep finish while all shards are idle.
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Occupy ALL 2 workers on ALL 3 HTTPS servers for 7 seconds.
+    let lock_bar = Arc::new(Barrier::new(4));
+    let mut lock_threads = Vec::new();
+    for db in &shard_dbs {
+        let db_c = db.clone();
+        let bar = Arc::clone(&lock_bar);
+        lock_threads.push(std::thread::spawn(move || {
+            db_c.hold_write_lock_for_test(Duration::from_secs(7), || {
+                bar.wait();
+            })
+            .unwrap();
+        }));
+    }
+    lock_bar.wait();
+
+    let mut hog_threads = Vec::new();
+    for addr in &shard_addrs {
+        for _ in 0..2 {
+            let a = addr.clone();
+            let tls_c = client_tls.clone();
+            hog_threads.push(std::thread::spawn(move || {
+                let _ = https_req_timeout(
+                    &a,
+                    &tls_c,
+                    "POST",
+                    "/api/v1/query",
+                    br#"{"query":"SELECT count(*) FROM spans"}"#,
+                    Duration::from_secs(20),
+                );
+            }));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Query A: DURING 7 s HTTPS worker occupation -> 2 or 503, NEVER 4 or 6.
+    let (st_during, body_during) = http_req_headers_timeout(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[],
+        br#"{"query":"SELECT count(*) AS c FROM lake_busy7_tls"}"#,
+        Duration::from_secs(25),
+    );
+    if st_during == 200 {
+        assert_eq!(
+            first_int_val(&json::parse(&body_during).unwrap()),
+            2,
+            "HTTPS lake count during 7 s worker occupation must be 2, never 4 or 6: {body_during}"
+        );
+    } else {
+        assert_eq!(
+            st_during, 503,
+            "HTTPS lake count during 7 s worker occupation must be 200(2) or 503, got {st_during}: {body_during}"
+        );
+    }
+
+    for t in lock_threads {
+        t.join().unwrap();
+    }
+    for t in hog_threads {
+        t.join().unwrap();
+    }
+
+    // Query B: DIRECTLY AFTERWARDS -> 200 with count = 2, NEVER 4 or 6.
+    let (st_after, body_after) = http_req_headers_timeout(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[],
+        br#"{"query":"SELECT count(*) AS c FROM lake_busy7_tls"}"#,
+        Duration::from_secs(15),
+    );
+    assert_eq!(
+        st_after, 200,
+        "HTTPS lake count directly after 7 s occupation failed ({st_after}): {body_after}"
+    );
+    assert_eq!(
+        first_int_val(&json::parse(&body_after).unwrap()),
+        2,
+        "HTTPS lake count directly after 7 s occupation must be 2, never 4 or 6: {body_after}"
+    );
+    for ep in &live_eps {
+        assert_eq!(
+            coord.state().endpoint_health_status(ep),
+            (0, false),
+            "overloaded HTTPS probe must not mark {ep} failed"
+        );
+    }
+
+    coord.stop();
+    for h in shard_handles {
+        h.stop();
+    }
+    drop(shard_dbs);
     let _ = fs::remove_dir_all(&base_dir);
 }

@@ -1106,6 +1106,85 @@ impl ShardConnPool {
         };
         Ok((stream, host_port))
     }
+
+    /// Connect for a `/api/v1/internal/resolve-tables` probe, splitting TCP connect from the
+    /// TLS handshake: TCP refusal or connect timeout returns `ConnectFailed` (`away`), while a
+    /// TLS handshake failure or timeout after TCP connected returns `InFlightFailed` (`busy`),
+    /// giving the TLS handshake the full `tls_handshake_timeout` (3 s) budget.
+    fn connect_fresh_for_probe(
+        &self,
+        endpoint: &str,
+        client_tls: Option<&TlsClientConfig>,
+        tcp_connect_timeout: Duration,
+        tls_handshake_timeout: Duration,
+        tls_sni_override: Option<&str>,
+        cancelled: Option<&AtomicBool>,
+    ) -> std::result::Result<(MaybeTlsStream, String, Duration), ShardCallError> {
+        let (use_tls, host_port, sni_host) = parse_endpoint_url(endpoint).ok_or_else(|| {
+            ShardCallError::ConnectFailed(DbError::InvalidArgument(format!(
+                "invalid shard/raft endpoint URL: '{endpoint}'"
+            )))
+        })?;
+        let cfg_opt = if use_tls {
+            let cfg = client_tls.ok_or_else(|| {
+                ShardCallError::ConnectFailed(DbError::InvalidArgument(
+                    "https:// shard endpoint requires coordinator client_tls/mtls_client config"
+                        .into(),
+                ))
+            })?;
+            Some(cfg)
+        } else {
+            None
+        };
+        let addrs: Vec<_> = host_port
+            .to_socket_addrs()
+            .map_err(|e| ShardCallError::ConnectFailed(DbError::Io(e)))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(ShardCallError::ConnectFailed(DbError::Http(format!(
+                "DNS resolution returned no addresses for {host_port}"
+            ))));
+        }
+        let mut last_err = None;
+        let mut tcp_opt = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, tcp_connect_timeout) {
+                Ok(s) => {
+                    tcp_opt = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = tcp_opt.ok_or_else(|| {
+            ShardCallError::ConnectFailed(DbError::Io(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "connect_timeout failed")
+            })))
+        })?;
+        crate::storage::kernel_io::tune_tcp_stream(&tcp);
+        if let Some(cfg) = cfg_opt {
+            let effective_sni = tls_sni_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&sni_host);
+            let hs_start = Instant::now();
+            let deadline = hs_start + tls_handshake_timeout;
+            let tls_stream = cfg
+                .connect_with_deadline_cancel(effective_sni, tcp, deadline, cancelled)
+                .map_err(|e| match e {
+                    DbError::InvalidArgument(_) => ShardCallError::ConnectFailed(e),
+                    other => ShardCallError::InFlightFailed(other),
+                })?;
+            let hs_elapsed = hs_start.elapsed();
+            let _ = tls_stream.set_read_timeout(Some(SHARD_RPC_TIMEOUT));
+            let _ = tls_stream.set_write_timeout(Some(SHARD_RPC_TIMEOUT));
+            Ok((tls_stream, host_port, hs_elapsed))
+        } else {
+            let _ = tcp.set_read_timeout(Some(SHARD_RPC_TIMEOUT));
+            let _ = tcp.set_write_timeout(Some(SHARD_RPC_TIMEOUT));
+            Ok((MaybeTlsStream::Plain(tcp), host_port, Duration::ZERO))
+        }
+    }
 }
 
 /// Per-endpoint outlier-ejection circuit breaker fed by both live traffic AND background `/health` probes.
@@ -1388,9 +1467,11 @@ pub struct CoordinatorState {
     /// Bounded in-memory ClickHouse HTTP session `readonly` state (`?session_id=...`).
     ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore,
     /// Per-endpoint memory for `/api/v1/internal/resolve-tables` probes (`old` 60 s skip,
-    /// `missed_answer` 3 s busy cooldown, `connect_timeout` 5 s skip).
+    /// `missed_answer` 3 s busy cooldown, `connect_timeout` 5 s skip, `known` 600 s).
     resolve_tables_endpoints: Mutex<HashMap<String, ResolveTablesEndpointState>>,
     resolve_tables_endpoints_count: AtomicUsize,
+    /// Short (5 s) negative cache for shards where `discover_leader(shard)` found no leader.
+    resolve_tables_no_leader_until: Mutex<HashMap<u32, Instant>>,
 }
 
 const COORD_QUERY_CACHE_MAX_ENTRIES: usize = 256;
@@ -1769,6 +1850,21 @@ impl CoordinatorState {
         }
     }
 
+    fn resolve_tables_endpoint_is_known(&self, ep: &str) -> bool {
+        if self.resolve_tables_endpoints_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let Ok(mut map) = self.resolve_tables_endpoints.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        map.retain(|_, st| st.prune(now));
+        self.resolve_tables_endpoints_count
+            .store(map.len(), Ordering::Release);
+        map.get(ep)
+            .is_some_and(|st| st.known_until.is_some_and(|u| u > now))
+    }
+
     fn update_resolve_tables_endpoint(
         &self,
         ep: &str,
@@ -1789,11 +1885,21 @@ impl CoordinatorState {
         }
     }
 
+    fn mark_resolve_tables_known(&self, ep: &str) {
+        self.update_resolve_tables_endpoint(ep, |st, now| {
+            st.old_until = None;
+            st.missed_answer_until = None;
+            st.connect_timeout_until = None;
+            st.known_until = Some(now + RESOLVE_TABLES_KNOWN_TTL);
+        });
+    }
+
     fn mark_resolve_tables_old(&self, ep: &str) {
         self.update_resolve_tables_endpoint(ep, |st, now| {
             st.old_until = Some(now + RESOLVE_TABLES_OLD_TTL);
             st.missed_answer_until = None;
             st.connect_timeout_until = None;
+            st.known_until = None;
         });
     }
 
@@ -1812,15 +1918,39 @@ impl CoordinatorState {
         });
     }
 
-    fn clear_resolve_tables_endpoint(&self, ep: &str) {
+    fn clear_resolve_tables_transient(&self, ep: &str) {
         if self.resolve_tables_endpoints_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        if let Ok(mut map) = self.resolve_tables_endpoints.lock()
-            && map.remove(ep).is_some()
-        {
-            self.resolve_tables_endpoints_count
-                .store(map.len(), Ordering::Release);
+        self.update_resolve_tables_endpoint(ep, |st, _now| {
+            st.old_until = None;
+            st.missed_answer_until = None;
+            st.connect_timeout_until = None;
+        });
+    }
+
+    fn resolve_tables_shard_has_no_leader(&self, shard_id: u32) -> bool {
+        let Ok(mut map) = self.resolve_tables_no_leader_until.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        map.retain(|_, until| *until > now);
+        map.get(&shard_id).is_some_and(|u| *u > now)
+    }
+
+    fn mark_resolve_tables_shard_no_leader(&self, shard_id: u32) {
+        if let Ok(mut map) = self.resolve_tables_no_leader_until.lock() {
+            let now = Instant::now();
+            if map.len() >= 64 {
+                map.retain(|_, until| *until > now);
+            }
+            map.insert(shard_id, now + RESOLVE_TABLES_NO_LEADER_TTL);
+        }
+    }
+
+    fn clear_resolve_tables_shard_no_leader(&self, shard_id: u32) {
+        if let Ok(mut map) = self.resolve_tables_no_leader_until.lock() {
+            map.remove(&shard_id);
         }
     }
 
@@ -3930,6 +4060,7 @@ pub fn spawn_coordinator_with_config(
         ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore::default(),
         resolve_tables_endpoints: Mutex::new(HashMap::new()),
         resolve_tables_endpoints_count: AtomicUsize::new(0),
+        resolve_tables_no_leader_until: Mutex::new(HashMap::new()),
     });
     if state.readers_headless_dns.is_some() {
         let _ = state.refresh_readers_from_dns();
@@ -5365,11 +5496,20 @@ const RESOLVE_TABLES_OLD_TTL: Duration = Duration::from_secs(60);
 /// How long a connect timeout (`away`) is remembered and skipped on subsequent probes.
 const RESOLVE_TABLES_CONNECT_TIMEOUT_TTL: Duration = Duration::from_secs(5);
 
+/// How long an endpoint that answered `/api/v1/internal/resolve-tables` with a valid HTTP 200
+/// response is remembered as knowing the route.
+const RESOLVE_TABLES_KNOWN_TTL: Duration = Duration::from_secs(600);
+
+/// How long an empty `discover_leader(shard)` result is cached so repeated queries do not re-poll
+/// every replica of a leaderless shard.
+const RESOLVE_TABLES_NO_LEADER_TTL: Duration = Duration::from_secs(5);
+
 #[derive(Default, Clone, Copy)]
 struct ResolveTablesEndpointState {
     old_until: Option<Instant>,
     missed_answer_until: Option<Instant>,
     connect_timeout_until: Option<Instant>,
+    known_until: Option<Instant>,
 }
 
 impl ResolveTablesEndpointState {
@@ -5383,9 +5523,13 @@ impl ResolveTablesEndpointState {
         if self.connect_timeout_until.is_some_and(|u| u <= now) {
             self.connect_timeout_until = None;
         }
+        if self.known_until.is_some_and(|u| u <= now) {
+            self.known_until = None;
+        }
         self.old_until.is_some()
             || self.missed_answer_until.is_some()
             || self.connect_timeout_until.is_some()
+            || self.known_until.is_some()
     }
 }
 
@@ -5448,7 +5592,9 @@ fn is_probe_timeout_error(err: &DbError) -> bool {
         ),
         DbError::Http(msg) => {
             let low = msg.to_ascii_lowercase();
-            low.contains("timed out") || low.contains("timeout")
+            low.contains("timed out")
+                || low.contains("timeout")
+                || low.contains("deadline exceeded")
         }
         _ => false,
     }
@@ -5483,6 +5629,8 @@ fn scatter_sql_error_json(code: u16, msg: &str) -> HttpResponse {
 #[derive(Clone)]
 enum ProbeTarget {
     Writer {
+        shard_id: u32,
+        is_leader: bool,
         endpoint: String,
         trust_single_shard: bool,
     },
@@ -5500,18 +5648,19 @@ impl ProbeTarget {
         }
     }
 
-    fn trust_single_shard(&self) -> bool {
+    fn set_trust_single_shard(&mut self, trust: bool) {
         match self {
             ProbeTarget::Writer {
                 trust_single_shard, ..
             }
             | ProbeTarget::Reader {
                 trust_single_shard, ..
-            } => *trust_single_shard,
+            } => *trust_single_shard = trust,
         }
     }
 }
 
+#[derive(Clone, Copy)]
 struct TableRoutingProbeCtx<'a> {
     hrw_affinity_scope: &'a str,
     route_policy: ShardReadRoutePolicy,
@@ -5520,8 +5669,15 @@ struct TableRoutingProbeCtx<'a> {
 }
 
 enum SingleProbeOutcome {
-    Answer(HashSet<String>, HashSet<String>),
-    Busy,
+    Answer {
+        single_shard: HashSet<String>,
+        customer_tables: HashSet<String>,
+        all_customer_or_denied: bool,
+        has_not_found: bool,
+    },
+    Busy {
+        explicit_table_busy: bool,
+    },
     Old,
     Away,
     RateLimited,
@@ -5540,6 +5696,7 @@ fn classify_resolve_tables_json(
         let mut single_shard = HashSet::new();
         let mut customer_tables = HashSet::new();
         let mut saw_busy = false;
+        let mut has_not_found = false;
         let mut all_valid = true;
         for name in sorted_names {
             match tbl_obj.get(name).and_then(|k| k.as_str()) {
@@ -5549,7 +5706,9 @@ fn classify_resolve_tables_json(
                 Some("customer") | Some("denied") => {
                     customer_tables.insert(name.clone());
                 }
-                Some("not_found") => {}
+                Some("not_found") => {
+                    has_not_found = true;
+                }
                 Some("busy") => {
                     saw_busy = true;
                 }
@@ -5561,16 +5720,48 @@ fn classify_resolve_tables_json(
         }
         if all_valid {
             if saw_busy {
-                return SingleProbeOutcome::Busy;
+                return SingleProbeOutcome::Busy {
+                    explicit_table_busy: true,
+                };
             }
-            return SingleProbeOutcome::Answer(single_shard, customer_tables);
+            let all_customer_or_denied = customer_tables.len() == sorted_names.len();
+            return SingleProbeOutcome::Answer {
+                single_shard,
+                customer_tables,
+                all_customer_or_denied,
+                has_not_found,
+            };
         }
     }
     SingleProbeOutcome::Ignored
 }
 
-/// Probe ONE server endpoint directly via `http_call_pooled_with_headers_timeout` (never the
-/// failover helper, never mutating `state.health`, always using the full 3 s timeout).
+/// Evaluate whether a valid HTTP 200 answer is usable under Rule A:
+/// - Every asked name is `"customer"` or `"denied"`: usable from any server (leader, follower,
+///   any reader, even while another server is busy).
+/// - Any `"not_found"`: proves nothing while any server is still busy.
+/// - `"single_shard"` (and authoritative `"not_found"` when nobody is busy): usable only when
+///   `trust_single_shard` holds (leader, follower whose leader is `away`, or first non-failed
+///   reader).
+#[inline]
+fn answer_is_usable(
+    all_customer_or_denied: bool,
+    has_not_found: bool,
+    trust_single_shard: bool,
+    anyone_busy: bool,
+) -> bool {
+    if all_customer_or_denied {
+        return true;
+    }
+    if has_not_found && anyone_busy {
+        return false;
+    }
+    trust_single_shard
+}
+
+/// Probe ONE server endpoint directly via `http_call_pooled_for_table_probe` (never the failover
+/// helper, never mutating `state.health`, splitting TCP connect from the 3 s TLS handshake on
+/// `https://`, and always using the full 3 s timeout).
 /// Returns `(outcome, sent_network_probe)`.
 #[allow(clippy::too_many_arguments)]
 fn probe_one_table_routing_target(
@@ -5580,12 +5771,18 @@ fn probe_one_table_routing_target(
     base_hdrs: &[(String, String)],
     reader_staleness_bound_ms: u64,
     sorted_names: &[String],
+    cancelled: Option<&AtomicBool>,
 ) -> (SingleProbeOutcome, bool) {
     let endpoint = target.endpoint();
     match state.resolve_tables_endpoint_memo(endpoint) {
         ResolveTablesEndpointMemo::Old => return (SingleProbeOutcome::Old, false),
         ResolveTablesEndpointMemo::MissedAnswer { .. } => {
-            return (SingleProbeOutcome::Busy, false);
+            return (
+                SingleProbeOutcome::Busy {
+                    explicit_table_busy: false,
+                },
+                false,
+            );
         }
         ResolveTablesEndpointMemo::ConnectTimeout => return (SingleProbeOutcome::Away, false),
         ResolveTablesEndpointMemo::None => {}
@@ -5600,7 +5797,7 @@ fn probe_one_table_routing_target(
             &reader_hdrs_owned
         }
     };
-    let res = http_call_pooled_with_headers_timeout(
+    let res = http_call_pooled_for_table_probe(
         state,
         endpoint,
         "POST",
@@ -5608,15 +5805,13 @@ fn probe_one_table_routing_target(
         body,
         hdrs,
         256 * 1024,
-        None,
-        true,
         state.effective_client_tls(),
         RESOLVE_TABLES_PROBE_TIMEOUT,
+        cancelled,
     );
     let outcome = match res {
         Ok((status, resp_hdrs, resp_bytes)) => match status {
             200 => {
-                state.clear_resolve_tables_endpoint(endpoint);
                 if let ProbeTarget::Reader { shard_id, .. } = target
                     && validate_reader_reply_headers(
                         state,
@@ -5627,13 +5822,26 @@ fn probe_one_table_routing_target(
                     )
                     .is_err()
                 {
+                    state.clear_resolve_tables_transient(endpoint);
                     SingleProbeOutcome::Ignored
                 } else {
-                    classify_resolve_tables_json(sorted_names, &resp_bytes)
+                    let parsed = classify_resolve_tables_json(sorted_names, &resp_bytes);
+                    if matches!(
+                        parsed,
+                        SingleProbeOutcome::Answer { .. }
+                            | SingleProbeOutcome::Busy {
+                                explicit_table_busy: true
+                            }
+                    ) {
+                        state.mark_resolve_tables_known(endpoint);
+                    } else {
+                        state.clear_resolve_tables_transient(endpoint);
+                    }
+                    parsed
                 }
             }
             401 => {
-                state.clear_resolve_tables_endpoint(endpoint);
+                state.clear_resolve_tables_transient(endpoint);
                 SingleProbeOutcome::ImmediateErr(
                     401,
                     String::from_utf8_lossy(&resp_bytes).into_owned(),
@@ -5645,7 +5853,7 @@ fn probe_one_table_routing_target(
                     state.mark_resolve_tables_old(endpoint);
                     SingleProbeOutcome::Old
                 } else {
-                    state.clear_resolve_tables_endpoint(endpoint);
+                    state.clear_resolve_tables_transient(endpoint);
                     SingleProbeOutcome::ImmediateErr(403, msg)
                 }
             }
@@ -5655,7 +5863,7 @@ fn probe_one_table_routing_target(
                     && is_reader_shard_routing_error(404, &resp_bytes)
                     && !msg.to_ascii_lowercase().contains("route not found")
                 {
-                    state.clear_resolve_tables_endpoint(endpoint);
+                    state.clear_resolve_tables_transient(endpoint);
                     SingleProbeOutcome::Ignored
                 } else {
                     state.mark_resolve_tables_old(endpoint);
@@ -5663,23 +5871,30 @@ fn probe_one_table_routing_target(
                 }
             }
             429 => {
-                state.clear_resolve_tables_endpoint(endpoint);
+                state.clear_resolve_tables_transient(endpoint);
                 SingleProbeOutcome::RateLimited
             }
             500..=599 => {
-                state.clear_resolve_tables_endpoint(endpoint);
-                SingleProbeOutcome::Busy
+                state.clear_resolve_tables_transient(endpoint);
+                SingleProbeOutcome::Busy {
+                    explicit_table_busy: false,
+                }
             }
             _ => {
-                state.clear_resolve_tables_endpoint(endpoint);
+                state.clear_resolve_tables_transient(endpoint);
                 SingleProbeOutcome::Ignored
             }
         },
+        Err(ShardCallError::InFlightFailed(DbError::QueryCancelled(_))) => {
+            SingleProbeOutcome::ImmediateErr(499, "Query was cancelled".into())
+        }
         Err(ShardCallError::InFlightFailed(e)) => {
             if is_probe_timeout_error(&e) {
                 state.mark_resolve_tables_missed_answer(endpoint);
             }
-            SingleProbeOutcome::Busy
+            SingleProbeOutcome::Busy {
+                explicit_table_busy: false,
+            }
         }
         Err(ShardCallError::ConnectFailed(e)) => {
             if is_probe_timeout_error(&e) {
@@ -5700,36 +5915,257 @@ struct ShardWriterPlan {
     needs_discover: bool,
 }
 
-fn push_busy_target_unique(busy_targets: &mut Vec<ProbeTarget>, target: ProbeTarget) {
-    let ep = target.endpoint();
-    if !busy_targets.iter().any(|t| t.endpoint() == ep) {
-        busy_targets.push(target);
+#[derive(Clone)]
+struct BusyEntry {
+    target: ProbeTarget,
+    knows_question: bool,
+    extra_try_done: bool,
+}
+
+struct ProbeSearchState {
+    busy_targets: Vec<BusyEntry>,
+    saw_any_busy_ever: bool,
+    saw_explicit_table_busy: bool,
+    saw_any_old: bool,
+    saw_non_old_other: bool,
+    saw_any_busy_went_away: bool,
+    probes_sent_this_call: usize,
+    leader_away: HashSet<u32>,
+}
+
+impl ProbeSearchState {
+    fn new() -> Self {
+        Self {
+            busy_targets: Vec::new(),
+            saw_any_busy_ever: false,
+            saw_explicit_table_busy: false,
+            saw_any_old: false,
+            saw_non_old_other: false,
+            saw_any_busy_went_away: false,
+            probes_sent_this_call: 0,
+            leader_away: HashSet::new(),
+        }
     }
+
+    fn all_others_old_and_busy_unknown(&self, state: &CoordinatorState) -> bool {
+        self.saw_any_old
+            && !self.saw_non_old_other
+            && !self.saw_explicit_table_busy
+            && !self.saw_any_busy_went_away
+            && !self.busy_targets.is_empty()
+            && self.busy_targets.iter().all(|b| {
+                !b.knows_question && !state.resolve_tables_endpoint_is_known(b.target.endpoint())
+            })
+    }
+
+    fn push_busy_unique(&mut self, entry: BusyEntry) {
+        let ep = entry.target.endpoint();
+        if let Some(existing) = self
+            .busy_targets
+            .iter_mut()
+            .find(|b| b.target.endpoint() == ep)
+        {
+            existing.knows_question |= entry.knows_question;
+            let new_trust = match &entry.target {
+                ProbeTarget::Writer {
+                    trust_single_shard, ..
+                }
+                | ProbeTarget::Reader {
+                    trust_single_shard, ..
+                } => *trust_single_shard,
+            };
+            if new_trust {
+                existing.target.set_trust_single_shard(true);
+            }
+        } else {
+            self.busy_targets.push(entry);
+        }
+    }
+}
+
+fn discover_shard_leader_cached(
+    state: &CoordinatorState,
+    router: &crate::cluster::multi_raft::ShardLeaderRouter,
+    shard_id: u32,
+) -> Option<String> {
+    if let Some((leader, _)) = router.tracker().cached_leader(shard_id) {
+        state.clear_resolve_tables_shard_no_leader(shard_id);
+        return Some(
+            normalize_valid_endpoint(&leader.http_addr, false).unwrap_or(leader.http_addr),
+        );
+    }
+    if state.resolve_tables_shard_has_no_leader(shard_id) {
+        return None;
+    }
+    if let Some((leader, _)) = router.discover_leader(shard_id) {
+        state.clear_resolve_tables_shard_no_leader(shard_id);
+        Some(normalize_valid_endpoint(&leader.http_addr, false).unwrap_or(leader.http_addr))
+    } else {
+        state.mark_resolve_tables_shard_no_leader(shard_id);
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_once_with_budget(
+    state: &CoordinatorState,
+    target: &ProbeTarget,
+    body: &[u8],
+    probe_hdrs: &[(String, String)],
+    sorted_names: &[String],
+    ctx: TableRoutingProbeCtx<'_>,
+    st: &mut ProbeSearchState,
+) -> std::result::Result<SingleProbeOutcome, (u16, String)> {
+    if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err((499, "Query was cancelled".into()));
+    }
+    if st.probes_sent_this_call > 0
+        && st.saw_any_busy_ever
+        && ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT
+    {
+        return Err(probe_busy_503_error());
+    }
+    let call_t0 = Instant::now();
+    let (outcome, sent_net) = probe_one_table_routing_target(
+        state,
+        target,
+        body,
+        probe_hdrs,
+        ctx.route_policy.reader_staleness_bound_ms,
+        sorted_names,
+        ctx.cancelled,
+    );
+    if sent_net || matches!(outcome, SingleProbeOutcome::Busy { .. }) {
+        st.probes_sent_this_call = st.probes_sent_this_call.saturating_add(1);
+    }
+    if let SingleProbeOutcome::Busy {
+        explicit_table_busy,
+    } = outcome
+    {
+        ctx.busy_budget.charge(call_t0.elapsed());
+        st.saw_any_busy_ever = true;
+        if explicit_table_busy {
+            st.saw_explicit_table_busy = true;
+        }
+        let knows_question =
+            explicit_table_busy || state.resolve_tables_endpoint_is_known(target.endpoint());
+        st.push_busy_unique(BusyEntry {
+            target: target.clone(),
+            knows_question,
+            extra_try_done: false,
+        });
+    }
+    Ok(outcome)
+}
+
+type TableRoutingProbeSets = (HashSet<String>, HashSet<String>);
+
+#[allow(clippy::too_many_arguments)]
+fn run_reader_probe_pass(
+    state: &CoordinatorState,
+    shard_id: u32,
+    reader_cands: &[String],
+    initial_trust_single_shard: bool,
+    body: &[u8],
+    probe_hdrs: &[(String, String)],
+    sorted_names: &[String],
+    ctx: TableRoutingProbeCtx<'_>,
+    st: &mut ProbeSearchState,
+) -> std::result::Result<Option<TableRoutingProbeSets>, (u16, String)> {
+    let mut reader_trust_single_shard = initial_trust_single_shard;
+    for rep in reader_cands {
+        if state.health.is_ejected(rep) {
+            continue;
+        }
+        let target = ProbeTarget::Reader {
+            shard_id,
+            endpoint: rep.clone(),
+            trust_single_shard: reader_trust_single_shard,
+        };
+        match probe_once_with_budget(state, &target, body, probe_hdrs, sorted_names, ctx, st)? {
+            SingleProbeOutcome::Answer {
+                single_shard,
+                customer_tables,
+                all_customer_or_denied,
+                has_not_found,
+            } => {
+                if answer_is_usable(
+                    all_customer_or_denied,
+                    has_not_found,
+                    reader_trust_single_shard,
+                    !st.busy_targets.is_empty(),
+                ) {
+                    return Ok(Some((single_shard, customer_tables)));
+                }
+                st.saw_non_old_other = true;
+                reader_trust_single_shard = false;
+            }
+            SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+            SingleProbeOutcome::Away => {
+                // Connection failed: advance to the next non-failed reader keeping authority.
+                st.saw_non_old_other = true;
+            }
+            SingleProbeOutcome::Busy { .. } => {
+                // Busy reader is handled like 429: do not transfer `single_shard` authority,
+                // keep going to the next reader in case it answers all-customer/denied.
+                reader_trust_single_shard = false;
+            }
+            SingleProbeOutcome::Old => {
+                st.saw_any_old = true;
+                if st.busy_targets.is_empty() {
+                    break;
+                }
+                reader_trust_single_shard = false;
+            }
+            SingleProbeOutcome::RateLimited => {
+                st.saw_non_old_other = true;
+                reader_trust_single_shard = false;
+            }
+            SingleProbeOutcome::Ignored => {
+                st.saw_non_old_other = true;
+                if st.busy_targets.is_empty() {
+                    break;
+                }
+                reader_trust_single_shard = false;
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Ask servers at `POST /api/v1/internal/resolve-tables` (with the caller's exact auth headers,
 /// zero row loading, and zero mutations to `state.health`) how each exact-cased `default`-database
 /// table spelling resolves:
 ///
-/// 1. Four outcomes: `answer`, `busy` (`"busy"`, overload 503, any 5xx, or connected-but-no-answer
-///    within 3 s with a 3 s cooldown during which the server counts as busy), `old` (404 or known
-///    v1.13.2 403, remembered for 60 s and skipped), and `away` (connection failed, remembering a
-///    connect timeout for 5 s). Each question waits 3 s; never start a question with less than 3 s
-///    of busy budget remaining (except the first question of each statement / UNION part).
-/// 2. `"single_shard"` is believed ONLY from a shard's leader, or from another replica ONLY when
-///    connection to that shard's leader failed (`away`). When no leader is cached on a multi-replica
-///    Multi-Raft shard, calls `discover_leader(shard)` first; if none is found, no replica is
-///    believed.
-/// 3. Under `PreferReaders`, writers marked as failed are skipped before readers and asked only if
-///    no reader answers; under `ReadersOnly`, writers are skipped completely. `"single_shard"` from
-///    readers is believed only from the first non-failed reader, advancing only on connection
-///    failure (`away`).
+/// 1. Four outcomes: `answer`, `busy` (`"busy"`, overload 503, any 5xx, TLS handshake failure or
+///    timeout after TCP connected, or connected-but-no-answer within 3 s with a 3 s cooldown
+///    during which the server counts as busy), `old` (404 or known legacy 403, remembered for
+///    60 s and skipped), and `away` (TCP connection failed or timed out, remembering a connect
+///    timeout for 5 s). Each question waits 3 s (including the TLS handshake on `https://`);
+///    never start a question with less than 3 s of busy budget remaining (except the first
+///    question of each statement / UNION part).
+/// 2. Usability depends on the answer words: when every asked name is `"customer"` or `"denied"`,
+///    any server's answer is used immediately (follower, any reader, even while leaders are busy).
+///    `"single_shard"` is believed ONLY from a shard leader, from a follower ONLY when its shard's
+///    leader is `away`, or with readers in use from the first reader not marked failed.
+///    `"not_found"` proves nothing as long as any server is busy.
+/// 3. A busy server does not end the search: each round asks leaders, then followers of all
+///    shards, and with `PreferReaders` or `ReadersOnly` asks readers one after another (continuing
+///    past a busy reader just like 429). Under `PreferReaders`, writers marked failed are skipped
+///    before readers and asked only when no reader gave a usable answer; a usable answer from the
+///    first healthy reader ends the search even while writers are busy. Every retry round
+///    re-checks `state.health` so a newly failed reader yields first place to the next healthy
+///    reader.
 /// 4. `429` asks the next server (falling back to empty sets if nobody else answers so the data
-///    request decides); `401` and real `403` return immediately.
-/// 5. A server that was busy once leaves the retry list only when it becomes `old` or `away`.
-///    After any `busy`, the query NEVER falls back to empty sets (all shards): at the end of the
-///    statement-wide busy-wait budget (60 s counting ONLY busy wait, not data read time), it
-///    returns HTTP 503 with a retry hint.
+///    request decides); `401` and non-legacy `403` return immediately.
+/// 5. End of search: when the last busy server turns out to be `old` and no server explicitly said
+///    `"busy"` for a table, returns the two empty sets (all-shard scatter). When all other servers
+///    are `old` and the remaining busy server(s) have never answered this question, asks once more
+///    and then takes the two empty sets instead of waiting 60 s. When a busy leader goes `away`,
+///    asks the followers of its shard (now trusting `"single_shard"` from them) before returning
+///    503. Returns HTTP 503 with a retry hint at the end of the statement-wide 60 s busy-wait
+///    budget (counting only busy wait, never data read time) only when a server not ruled out as
+///    `old` is still busy (or after the last busy server went `away` with no usable follower).
 fn probe_shard_table_routing_with_ctx(
     state: &CoordinatorState,
     shards: &[(u32, Vec<String>)],
@@ -5737,7 +6173,10 @@ fn probe_shard_table_routing_with_ctx(
     fwd_hdrs: &[(String, String)],
     ctx: TableRoutingProbeCtx<'_>,
 ) -> std::result::Result<(HashSet<String>, HashSet<String>), (u16, String)> {
-    if candidate_names.is_empty() || shards.is_empty() {
+    let Some(first_shard_id) = shards.first().map(|(id, _)| *id) else {
+        return Ok((HashSet::new(), HashSet::new()));
+    };
+    if candidate_names.is_empty() {
         return Ok((HashSet::new(), HashSet::new()));
     }
     if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -5774,56 +6213,19 @@ fn probe_shard_table_routing_with_ctx(
 
     let ask_writers = !ctx.route_policy.use_readers || ctx.route_policy.allow_writer_fallback;
     let prefer_readers = ctx.route_policy.use_readers && ctx.route_policy.allow_writer_fallback;
+    let hrw_key = format!("shard:{first_shard_id}:{}", ctx.hrw_affinity_scope);
 
-    let mut busy_targets: Vec<ProbeTarget> = Vec::new();
-    let mut saw_any_busy = false;
-    let mut probes_sent_this_call = 0usize;
+    let mut st = ProbeSearchState::new();
     let mut seen_eps: HashSet<String> = HashSet::new();
-    let mut leader_away: HashSet<u32> = HashSet::new();
 
-    // Helper: check cancellation + busy-budget floor before sending one initial-pass probe.
-    let probe_once = |target: &ProbeTarget,
-                      probes_sent: &mut usize,
-                      saw_busy: &mut bool,
-                      busy_list: &mut Vec<ProbeTarget>|
-     -> std::result::Result<SingleProbeOutcome, (u16, String)> {
-        if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err((499, "Query was cancelled".into()));
-        }
-        if *probes_sent > 0
-            && *saw_busy
-            && ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT
-        {
-            return Err(probe_busy_503_error());
-        }
-        let call_t0 = Instant::now();
-        let (outcome, sent_net) = probe_one_table_routing_target(
-            state,
-            target,
-            body.as_bytes(),
-            &probe_hdrs,
-            ctx.route_policy.reader_staleness_bound_ms,
-            &sorted_names,
-        );
-        if sent_net || matches!(outcome, SingleProbeOutcome::Busy) {
-            *probes_sent = probes_sent.saturating_add(1);
-        }
-        if matches!(outcome, SingleProbeOutcome::Busy) {
-            ctx.busy_budget.charge(call_t0.elapsed());
-            *saw_busy = true;
-            push_busy_target_unique(busy_list, target.clone());
-        }
-        Ok(outcome)
-    };
-
-    // Build per-shard writer plans (without calling `discover_leader` yet so cached healthy
-    // leaders answer in 1 RTT without extra discovery traffic).
+    // Build per-shard writer plans without triggering `discover_leader` until needed.
     let mut plans: Vec<ShardWriterPlan> = Vec::new();
     if ask_writers {
         for (shard_id, shard_eps) in shards {
             let writer_eps = leader_first_read_endpoints(state, *shard_id, shard_eps);
             let (leader_ep, needs_discover) = if let Some(ref router) = state.multi_raft_router {
                 if let Some((leader, _)) = router.tracker().cached_leader(*shard_id) {
+                    state.clear_resolve_tables_shard_no_leader(*shard_id);
                     (
                         Some(
                             normalize_valid_endpoint(&leader.http_addr, false)
@@ -5848,7 +6250,7 @@ fn probe_shard_table_routing_with_ctx(
             });
         }
 
-        // Pass 1a: non-ejected cached/known leaders first.
+        // Round 0 Step 1a: non-ejected cached/known leaders first.
         for plan in &plans {
             let Some(ref lep) = plan.leader_ep else {
                 continue;
@@ -5857,29 +6259,52 @@ fn probe_shard_table_routing_with_ctx(
                 continue;
             }
             let target = ProbeTarget::Writer {
+                shard_id: plan.shard_id,
+                is_leader: true,
                 endpoint: lep.clone(),
                 trust_single_shard: true,
             };
-            match probe_once(
+            match probe_once_with_budget(
+                state,
                 &target,
-                &mut probes_sent_this_call,
-                &mut saw_any_busy,
-                &mut busy_targets,
+                body.as_bytes(),
+                &probe_hdrs,
+                &sorted_names,
+                ctx,
+                &mut st,
             )? {
-                SingleProbeOutcome::Answer(ss, cust) => return Ok((ss, cust)),
+                SingleProbeOutcome::Answer {
+                    single_shard,
+                    customer_tables,
+                    all_customer_or_denied,
+                    has_not_found,
+                } => {
+                    if answer_is_usable(
+                        all_customer_or_denied,
+                        has_not_found,
+                        true,
+                        !st.busy_targets.is_empty(),
+                    ) {
+                        return Ok((single_shard, customer_tables));
+                    }
+                    st.saw_non_old_other = true;
+                }
                 SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
                 SingleProbeOutcome::Away => {
-                    leader_away.insert(plan.shard_id);
+                    st.leader_away.insert(plan.shard_id);
+                    st.saw_non_old_other = true;
                 }
-                SingleProbeOutcome::Busy
-                | SingleProbeOutcome::Old
-                | SingleProbeOutcome::RateLimited
-                | SingleProbeOutcome::Ignored => {}
+                SingleProbeOutcome::Old => {
+                    st.saw_any_old = true;
+                }
+                SingleProbeOutcome::Busy { .. } => {}
+                SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
+                    st.saw_non_old_other = true;
+                }
             }
         }
 
-        // Pass 1b: Multi-Raft shards with >1 replicas and empty leader cache — call
-        // `discover_leader(shard)` first; if none is found, no replica of that shard is believed.
+        // Round 0 Step 1b: Multi-Raft shards with >1 replicas and empty leader cache.
         if let Some(ref router) = state.multi_raft_router {
             for plan in &mut plans {
                 if !plan.needs_discover {
@@ -5894,24 +6319,21 @@ fn probe_shard_table_routing_with_ctx(
                             )
                     })
                 {
-                    // Under `PreferReaders`, defer discovery if all known replicas are failed.
                     continue;
                 }
                 if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
                     return Err((499, "Query was cancelled".into()));
                 }
-                if probes_sent_this_call > 0
-                    && saw_any_busy
+                if st.probes_sent_this_call > 0
+                    && st.saw_any_busy_ever
                     && ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT
                 {
                     return Err(probe_busy_503_error());
                 }
                 plan.needs_discover = false;
-                if let Some((leader, _)) = router.discover_leader(plan.shard_id) {
+                if let Some(lep) = discover_shard_leader_cached(state, router, plan.shard_id) {
                     plan.writer_eps =
                         leader_first_read_endpoints(state, plan.shard_id, &plan.configured_eps);
-                    let lep = normalize_valid_endpoint(&leader.http_addr, false)
-                        .unwrap_or(leader.http_addr);
                     plan.leader_ep = Some(lep.clone());
                     if prefer_readers && state.health.is_ejected(&lep) {
                         continue;
@@ -5920,31 +6342,54 @@ fn probe_shard_table_routing_with_ctx(
                         continue;
                     }
                     let target = ProbeTarget::Writer {
+                        shard_id: plan.shard_id,
+                        is_leader: true,
                         endpoint: lep,
                         trust_single_shard: true,
                     };
-                    match probe_once(
+                    match probe_once_with_budget(
+                        state,
                         &target,
-                        &mut probes_sent_this_call,
-                        &mut saw_any_busy,
-                        &mut busy_targets,
+                        body.as_bytes(),
+                        &probe_hdrs,
+                        &sorted_names,
+                        ctx,
+                        &mut st,
                     )? {
-                        SingleProbeOutcome::Answer(ss, cust) => return Ok((ss, cust)),
+                        SingleProbeOutcome::Answer {
+                            single_shard,
+                            customer_tables,
+                            all_customer_or_denied,
+                            has_not_found,
+                        } => {
+                            if answer_is_usable(
+                                all_customer_or_denied,
+                                has_not_found,
+                                true,
+                                !st.busy_targets.is_empty(),
+                            ) {
+                                return Ok((single_shard, customer_tables));
+                            }
+                            st.saw_non_old_other = true;
+                        }
                         SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
                         SingleProbeOutcome::Away => {
-                            leader_away.insert(plan.shard_id);
+                            st.leader_away.insert(plan.shard_id);
+                            st.saw_non_old_other = true;
                         }
-                        SingleProbeOutcome::Busy
-                        | SingleProbeOutcome::Old
-                        | SingleProbeOutcome::RateLimited
-                        | SingleProbeOutcome::Ignored => {}
+                        SingleProbeOutcome::Old => {
+                            st.saw_any_old = true;
+                        }
+                        SingleProbeOutcome::Busy { .. } => {}
+                        SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
+                            st.saw_non_old_other = true;
+                        }
                     }
                 }
             }
         }
 
-        // Pass 1c (WritersOnly only): probe ejected leaders before considering followers so we
-        // know whether connection to each shard's leader actually failed (`away`).
+        // Round 0 Step 1c (WritersOnly only): ejected leaders so we learn whether they are `away`.
         if !prefer_readers {
             for plan in &plans {
                 let Some(ref lep) = plan.leader_ep else {
@@ -5954,135 +6399,158 @@ fn probe_shard_table_routing_with_ctx(
                     continue;
                 }
                 let target = ProbeTarget::Writer {
+                    shard_id: plan.shard_id,
+                    is_leader: true,
                     endpoint: lep.clone(),
                     trust_single_shard: true,
                 };
-                match probe_once(
+                match probe_once_with_budget(
+                    state,
                     &target,
-                    &mut probes_sent_this_call,
-                    &mut saw_any_busy,
-                    &mut busy_targets,
+                    body.as_bytes(),
+                    &probe_hdrs,
+                    &sorted_names,
+                    ctx,
+                    &mut st,
                 )? {
-                    SingleProbeOutcome::Answer(ss, cust) => return Ok((ss, cust)),
+                    SingleProbeOutcome::Answer {
+                        single_shard,
+                        customer_tables,
+                        all_customer_or_denied,
+                        has_not_found,
+                    } => {
+                        if answer_is_usable(
+                            all_customer_or_denied,
+                            has_not_found,
+                            true,
+                            !st.busy_targets.is_empty(),
+                        ) {
+                            return Ok((single_shard, customer_tables));
+                        }
+                        st.saw_non_old_other = true;
+                    }
                     SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
                     SingleProbeOutcome::Away => {
-                        leader_away.insert(plan.shard_id);
+                        st.leader_away.insert(plan.shard_id);
+                        st.saw_non_old_other = true;
                     }
-                    SingleProbeOutcome::Busy
-                    | SingleProbeOutcome::Old
-                    | SingleProbeOutcome::RateLimited
-                    | SingleProbeOutcome::Ignored => {}
+                    SingleProbeOutcome::Old => {
+                        st.saw_any_old = true;
+                    }
+                    SingleProbeOutcome::Busy { .. } => {}
+                    SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
+                        st.saw_non_old_other = true;
+                    }
                 }
             }
         }
 
-        // Pass 1d: followers ONLY for shards whose leader connection failed (`away`).
-        // Under `PreferReaders`, ask only non-failed followers before readers.
-        let mut healthy_followers: Vec<String> = Vec::new();
-        let mut ejected_followers: Vec<String> = Vec::new();
+        // Round 0 Step 2 (Rule B): followers of ALL shards (not only leader-away shards).
+        // `single_shard` is trusted only when that shard's leader was `away`, while an answer
+        // where every asked name is `customer` or `denied` is usable from any follower.
+        let mut healthy_followers: Vec<(u32, String)> = Vec::new();
+        let mut ejected_followers: Vec<(u32, String)> = Vec::new();
         for plan in &plans {
-            if !leader_away.contains(&plan.shard_id) {
-                continue;
-            }
             for ep in &plan.writer_eps {
                 if plan.leader_ep.as_deref() == Some(ep.as_str()) {
                     continue;
                 }
                 if state.health.is_ejected(ep) {
                     if !prefer_readers {
-                        ejected_followers.push(ep.clone());
+                        ejected_followers.push((plan.shard_id, ep.clone()));
                     }
                 } else {
-                    healthy_followers.push(ep.clone());
+                    healthy_followers.push((plan.shard_id, ep.clone()));
                 }
             }
         }
-        for ep in healthy_followers.into_iter().chain(ejected_followers) {
+        for (shard_id, ep) in healthy_followers.into_iter().chain(ejected_followers) {
             if !seen_eps.insert(ep.clone()) {
                 continue;
             }
+            let trust_ss = st.leader_away.contains(&shard_id);
             let target = ProbeTarget::Writer {
-                endpoint: ep,
-                trust_single_shard: true,
-            };
-            match probe_once(
-                &target,
-                &mut probes_sent_this_call,
-                &mut saw_any_busy,
-                &mut busy_targets,
-            )? {
-                SingleProbeOutcome::Answer(ss, cust) => return Ok((ss, cust)),
-                SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
-                SingleProbeOutcome::Busy
-                | SingleProbeOutcome::Old
-                | SingleProbeOutcome::Away
-                | SingleProbeOutcome::RateLimited
-                | SingleProbeOutcome::Ignored => {}
-            }
-        }
-    }
-
-    // Pass 2: readers (under `ReadersOnly`, or under `PreferReaders` when no writer answered and
-    // no writer was busy). Believe `"single_shard"` ONLY from the first non-failed reader, moving
-    // to the next reader ONLY on connection failure (`away`).
-    if ctx.route_policy.use_readers && (!ctx.route_policy.allow_writer_fallback || !saw_any_busy) {
-        let shard_id = shards[0].0;
-        let hrw_key = format!("shard:{shard_id}:{}", ctx.hrw_affinity_scope);
-        let reader_cands = state.resolve_reader_candidates(shard_id, &hrw_key);
-        let mut reader_trust_single_shard = true;
-        for rep in reader_cands {
-            if state.health.is_ejected(&rep) {
-                continue;
-            }
-            let target = ProbeTarget::Reader {
                 shard_id,
-                endpoint: rep,
-                trust_single_shard: reader_trust_single_shard,
+                is_leader: false,
+                endpoint: ep,
+                trust_single_shard: trust_ss,
             };
-            match probe_once(
+            match probe_once_with_budget(
+                state,
                 &target,
-                &mut probes_sent_this_call,
-                &mut saw_any_busy,
-                &mut busy_targets,
+                body.as_bytes(),
+                &probe_hdrs,
+                &sorted_names,
+                ctx,
+                &mut st,
             )? {
-                SingleProbeOutcome::Answer(ss, cust) => {
-                    if reader_trust_single_shard || ss.is_empty() {
-                        return Ok((ss, cust));
+                SingleProbeOutcome::Answer {
+                    single_shard,
+                    customer_tables,
+                    all_customer_or_denied,
+                    has_not_found,
+                } => {
+                    if answer_is_usable(
+                        all_customer_or_denied,
+                        has_not_found,
+                        trust_ss,
+                        !st.busy_targets.is_empty(),
+                    ) {
+                        return Ok((single_shard, customer_tables));
                     }
-                    break;
+                    st.saw_non_old_other = true;
                 }
                 SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
-                SingleProbeOutcome::Away => {
-                    // Connection failed: advance to the next non-failed reader.
+                SingleProbeOutcome::Old => {
+                    st.saw_any_old = true;
                 }
-                SingleProbeOutcome::Busy | SingleProbeOutcome::Old | SingleProbeOutcome::Ignored => {
-                    break;
-                }
-                SingleProbeOutcome::RateLimited => {
-                    // 429: ask next server for non-single-shard answers, but do not transfer
-                    // `"single_shard"` authority since the connection did not fail.
-                    reader_trust_single_shard = false;
+                SingleProbeOutcome::Busy { .. } => {}
+                SingleProbeOutcome::Away
+                | SingleProbeOutcome::RateLimited
+                | SingleProbeOutcome::Ignored => {
+                    st.saw_non_old_other = true;
                 }
             }
         }
     }
 
-    // Pass 3 (`PreferReaders` only): writers marked as failed are asked ONLY when no reader
-    // answered and nothing was busy.
-    if prefer_readers && !saw_any_busy {
+    // Round 0 Step 3 (Rule B): readers one after another under `ReadersOnly` and `PreferReaders`,
+    // even when writers were busy. A usable answer from the first healthy reader ends the search.
+    let mut prev_first_healthy_reader: Option<String> = None;
+    if ctx.route_policy.use_readers {
+        let reader_cands = state.resolve_reader_candidates(first_shard_id, &hrw_key);
+        prev_first_healthy_reader = reader_cands
+            .iter()
+            .find(|r| !state.health.is_ejected(r))
+            .cloned();
+        if let Some(ans) = run_reader_probe_pass(
+            state,
+            first_shard_id,
+            &reader_cands,
+            true,
+            body.as_bytes(),
+            &probe_hdrs,
+            &sorted_names,
+            ctx,
+            &mut st,
+        )? {
+            return Ok(ans);
+        }
+    }
+
+    // Round 0 Step 4 (`PreferReaders` only): deferred ejected writers when no reader gave a
+    // usable answer (not gated on `!saw_any_busy`).
+    if prefer_readers {
         if let Some(ref router) = state.multi_raft_router {
             for plan in &mut plans {
                 if !plan.needs_discover {
                     continue;
                 }
                 plan.needs_discover = false;
-                if let Some((leader, _)) = router.discover_leader(plan.shard_id) {
+                if let Some(lep) = discover_shard_leader_cached(state, router, plan.shard_id) {
                     plan.writer_eps =
                         leader_first_read_endpoints(state, plan.shard_id, &plan.configured_eps);
-                    plan.leader_ep = Some(
-                        normalize_valid_endpoint(&leader.http_addr, false)
-                            .unwrap_or(leader.http_addr),
-                    );
+                    plan.leader_ep = Some(lep);
                 }
             }
         }
@@ -6094,79 +6562,133 @@ fn probe_shard_table_routing_with_ctx(
                 continue;
             }
             let target = ProbeTarget::Writer {
+                shard_id: plan.shard_id,
+                is_leader: true,
                 endpoint: lep.clone(),
                 trust_single_shard: true,
             };
-            match probe_once(
+            match probe_once_with_budget(
+                state,
                 &target,
-                &mut probes_sent_this_call,
-                &mut saw_any_busy,
-                &mut busy_targets,
+                body.as_bytes(),
+                &probe_hdrs,
+                &sorted_names,
+                ctx,
+                &mut st,
             )? {
-                SingleProbeOutcome::Answer(ss, cust) => return Ok((ss, cust)),
+                SingleProbeOutcome::Answer {
+                    single_shard,
+                    customer_tables,
+                    all_customer_or_denied,
+                    has_not_found,
+                } => {
+                    if answer_is_usable(
+                        all_customer_or_denied,
+                        has_not_found,
+                        true,
+                        !st.busy_targets.is_empty(),
+                    ) {
+                        return Ok((single_shard, customer_tables));
+                    }
+                    st.saw_non_old_other = true;
+                }
                 SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
                 SingleProbeOutcome::Away => {
-                    leader_away.insert(plan.shard_id);
+                    st.leader_away.insert(plan.shard_id);
+                    st.saw_non_old_other = true;
                 }
-                SingleProbeOutcome::Busy
-                | SingleProbeOutcome::Old
-                | SingleProbeOutcome::RateLimited
-                | SingleProbeOutcome::Ignored => {}
+                SingleProbeOutcome::Old => {
+                    st.saw_any_old = true;
+                }
+                SingleProbeOutcome::Busy { .. } => {}
+                SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
+                    st.saw_non_old_other = true;
+                }
             }
         }
         for plan in &plans {
-            if !leader_away.contains(&plan.shard_id) {
-                continue;
-            }
             for ep in &plan.writer_eps {
                 if plan.leader_ep.as_deref() == Some(ep.as_str()) || !seen_eps.insert(ep.clone()) {
                     continue;
                 }
+                let trust_ss = st.leader_away.contains(&plan.shard_id);
                 let target = ProbeTarget::Writer {
+                    shard_id: plan.shard_id,
+                    is_leader: false,
                     endpoint: ep.clone(),
-                    trust_single_shard: true,
+                    trust_single_shard: trust_ss,
                 };
-                match probe_once(
+                match probe_once_with_budget(
+                    state,
                     &target,
-                    &mut probes_sent_this_call,
-                    &mut saw_any_busy,
-                    &mut busy_targets,
+                    body.as_bytes(),
+                    &probe_hdrs,
+                    &sorted_names,
+                    ctx,
+                    &mut st,
                 )? {
-                    SingleProbeOutcome::Answer(ss, cust) => return Ok((ss, cust)),
+                    SingleProbeOutcome::Answer {
+                        single_shard,
+                        customer_tables,
+                        all_customer_or_denied,
+                        has_not_found,
+                    } => {
+                        if answer_is_usable(
+                            all_customer_or_denied,
+                            has_not_found,
+                            trust_ss,
+                            !st.busy_targets.is_empty(),
+                        ) {
+                            return Ok((single_shard, customer_tables));
+                        }
+                        st.saw_non_old_other = true;
+                    }
                     SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
-                    SingleProbeOutcome::Busy
-                    | SingleProbeOutcome::Old
-                    | SingleProbeOutcome::Away
+                    SingleProbeOutcome::Old => {
+                        st.saw_any_old = true;
+                    }
+                    SingleProbeOutcome::Busy { .. } => {}
+                    SingleProbeOutcome::Away
                     | SingleProbeOutcome::RateLimited
-                    | SingleProbeOutcome::Ignored => {}
+                    | SingleProbeOutcome::Ignored => {
+                        st.saw_non_old_other = true;
+                    }
                 }
             }
         }
     }
 
-    // Nobody answered and nobody was busy: take the two empty sets (v1.13.2 scatter semantics).
-    if !saw_any_busy {
+    // Nobody is busy: take the two empty sets (all-shard scatter).
+    if st.busy_targets.is_empty() {
         return Ok((HashSet::new(), HashSet::new()));
     }
 
-    // After any `busy`, NEVER fall back to all shards: retry one busy server per round (1 s
-    // between rounds, honoring 3 s missed-answer cooldowns) until answered or budget exhausted
-    // (returning 503 with retry hint). A server leaves `busy_targets` ONLY on `old` or `away`.
+    // Retry rounds (Rules B & C): wait 1 s (or missed-answer cooldown), refresh reader health in
+    // every round, ask one busy server per round, handle `old` / `away` transitions cleanly, and
+    // return 503 at budget expiration only when a server not ruled out as `old` is still busy.
     let mut next_idx = 0usize;
     loop {
         if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err((499, "Query was cancelled".into()));
         }
-        if busy_targets.is_empty() {
+        if st.busy_targets.is_empty() {
+            if !st.saw_explicit_table_busy && !st.saw_any_busy_went_away {
+                return Ok((HashSet::new(), HashSet::new()));
+            }
             return Err(probe_busy_503_error());
         }
+        let all_others_old_unknown = st.all_others_old_and_busy_unknown(state);
+        if all_others_old_unknown && st.busy_targets.iter().all(|b| b.extra_try_done) {
+            return Ok((HashSet::new(), HashSet::new()));
+        }
+
         let now = Instant::now();
-        let len = busy_targets.len();
+        let len = st.busy_targets.len();
         let mut chosen: Option<(usize, Instant)> = None;
         let mut earliest: Option<(usize, Instant)> = None;
         for step in 0..len {
             let idx = (next_idx + step) % len;
-            let ep = busy_targets[idx].endpoint();
+            let ep = st.busy_targets[idx].target.endpoint();
             let ready_at = state
                 .resolve_tables_missed_answer_until(ep)
                 .map_or(now + RESOLVE_TABLES_BUSY_RETRY_INTERVAL, |until| {
@@ -6180,17 +6702,37 @@ fn probe_shard_table_routing_with_ctx(
                 earliest = Some((idx, ready_at));
             }
         }
-        let (idx, wake_at) = chosen.or(earliest).unwrap();
+        let Some((idx, wake_at)) = chosen.or(earliest) else {
+            if !st.saw_explicit_table_busy && !st.saw_any_busy_went_away {
+                return Ok((HashSet::new(), HashSet::new()));
+            }
+            return Err(probe_busy_503_error());
+        };
         let wait_dur = wake_at.saturating_duration_since(now);
         // Never start a question with less than 3 s remaining in the busy-wait budget.
         if ctx.busy_budget.remaining() < wait_dur + RESOLVE_TABLES_PROBE_TIMEOUT {
+            if all_others_old_unknown {
+                return Ok((HashSet::new(), HashSet::new()));
+            }
             return Err(probe_busy_503_error());
         }
+
         let sleep_start = Instant::now();
+        let min_round_wake = now + RESOLVE_TABLES_BUSY_RETRY_INTERVAL;
+        let mut reader_health_woke_early = false;
         while Instant::now() < wake_at {
             if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
                 ctx.busy_budget.charge(sleep_start.elapsed());
                 return Err((499, "Query was cancelled".into()));
+            }
+            if ctx.route_policy.use_readers
+                && Instant::now() >= min_round_wake
+                && prev_first_healthy_reader
+                    .as_deref()
+                    .is_some_and(|ep| state.health.is_ejected(ep))
+            {
+                reader_health_woke_early = true;
+                break;
             }
             let rem_sleep = wake_at.saturating_duration_since(Instant::now());
             if rem_sleep.is_zero() {
@@ -6198,18 +6740,19 @@ fn probe_shard_table_routing_with_ctx(
             }
             thread::sleep(rem_sleep.min(Duration::from_millis(50)));
         }
-        // Ensure a missed-answer cooldown instant has strictly elapsed before re-probing.
-        let target_ep = busy_targets[idx].endpoint().to_string();
-        while let Some(until) = state.resolve_tables_missed_answer_until(&target_ep) {
-            let rem_cd = until.saturating_duration_since(Instant::now());
-            if rem_cd.is_zero() {
-                break;
+        if !reader_health_woke_early {
+            let target_ep = st.busy_targets[idx].target.endpoint().to_string();
+            while let Some(until) = state.resolve_tables_missed_answer_until(&target_ep) {
+                let rem_cd = until.saturating_duration_since(Instant::now());
+                if rem_cd.is_zero() {
+                    break;
+                }
+                if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    ctx.busy_budget.charge(sleep_start.elapsed());
+                    return Err((499, "Query was cancelled".into()));
+                }
+                thread::sleep(rem_cd.min(Duration::from_millis(10)));
             }
-            if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-                ctx.busy_budget.charge(sleep_start.elapsed());
-                return Err((499, "Query was cancelled".into()));
-            }
-            thread::sleep(rem_cd.min(Duration::from_millis(10)));
         }
         ctx.busy_budget.charge(sleep_start.elapsed());
 
@@ -6217,11 +6760,80 @@ fn probe_shard_table_routing_with_ctx(
             return Err((499, "Query was cancelled".into()));
         }
         if ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT {
+            if st.all_others_old_and_busy_unknown(state) {
+                return Ok((HashSet::new(), HashSet::new()));
+            }
             return Err(probe_busy_503_error());
         }
 
-        let target = busy_targets[idx].clone();
-        next_idx = (idx + 1) % busy_targets.len();
+        // Rule B: re-check `state.health` every round so a reader newly marked as failed gives
+        // first place (`single_shard` authority) to the next healthy reader.
+        if ctx.route_policy.use_readers {
+            let reader_cands = state.resolve_reader_candidates(first_shard_id, &hrw_key);
+            let cur_first_healthy = reader_cands
+                .iter()
+                .find(|r| !state.health.is_ejected(r))
+                .cloned();
+            let had_ejected_busy_reader = st.busy_targets.iter().any(|b| {
+                matches!(
+                    &b.target,
+                    ProbeTarget::Reader { endpoint, .. } if state.health.is_ejected(endpoint)
+                )
+            });
+            if had_ejected_busy_reader {
+                st.busy_targets.retain(|b| {
+                    !matches!(
+                        &b.target,
+                        ProbeTarget::Reader { endpoint, .. } if state.health.is_ejected(endpoint)
+                    )
+                });
+                st.saw_any_busy_went_away = true;
+            }
+            if cur_first_healthy != prev_first_healthy_reader {
+                prev_first_healthy_reader = cur_first_healthy;
+                if let Some(ans) = run_reader_probe_pass(
+                    state,
+                    first_shard_id,
+                    &reader_cands,
+                    true,
+                    body.as_bytes(),
+                    &probe_hdrs,
+                    &sorted_names,
+                    ctx,
+                    &mut st,
+                )? {
+                    return Ok(ans);
+                }
+                if !st.busy_targets.is_empty() {
+                    next_idx %= st.busy_targets.len();
+                }
+                continue;
+            }
+            if had_ejected_busy_reader {
+                if !st.busy_targets.is_empty() {
+                    next_idx %= st.busy_targets.len();
+                }
+                continue;
+            }
+        }
+
+        let target = st.busy_targets[idx].target.clone();
+        let effective_trust_ss = match &target {
+            ProbeTarget::Writer {
+                shard_id,
+                is_leader,
+                ..
+            } => *is_leader || st.leader_away.contains(shard_id),
+            ProbeTarget::Reader {
+                endpoint,
+                trust_single_shard,
+                ..
+            } => {
+                *trust_single_shard
+                    || prev_first_healthy_reader.as_deref() == Some(endpoint.as_str())
+            }
+        };
+        next_idx = (idx + 1) % st.busy_targets.len();
         let call_t0 = Instant::now();
         let (outcome, _) = probe_one_table_routing_target(
             state,
@@ -6230,30 +6842,215 @@ fn probe_shard_table_routing_with_ctx(
             &probe_hdrs,
             ctx.route_policy.reader_staleness_bound_ms,
             &sorted_names,
+            ctx.cancelled,
         );
         match outcome {
-            SingleProbeOutcome::Answer(single_shard, customer_tables) => {
-                if single_shard.is_empty() || target.trust_single_shard() {
+            SingleProbeOutcome::Answer {
+                single_shard,
+                customer_tables,
+                all_customer_or_denied,
+                has_not_found,
+            } => {
+                // Server is no longer busy; remove before checking whether anyone else is busy.
+                st.busy_targets.remove(idx);
+                if answer_is_usable(
+                    all_customer_or_denied,
+                    has_not_found,
+                    effective_trust_ss,
+                    !st.busy_targets.is_empty(),
+                ) {
                     return Ok((single_shard, customer_tables));
                 }
+                st.saw_non_old_other = true;
                 ctx.busy_budget.charge(call_t0.elapsed());
-            }
-            SingleProbeOutcome::Busy
-            | SingleProbeOutcome::RateLimited
-            | SingleProbeOutcome::Ignored => {
-                ctx.busy_budget.charge(call_t0.elapsed());
-            }
-            SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
-            SingleProbeOutcome::Old | SingleProbeOutcome::Away => {
-                ctx.busy_budget.charge(call_t0.elapsed());
-                busy_targets.remove(idx);
-                if busy_targets.is_empty() {
+                if st.busy_targets.is_empty() {
+                    if !st.saw_any_busy_went_away {
+                        return Ok((HashSet::new(), HashSet::new()));
+                    }
                     return Err(probe_busy_503_error());
                 }
                 if idx < next_idx {
                     next_idx -= 1;
                 }
-                next_idx %= busy_targets.len();
+                next_idx %= st.busy_targets.len();
+            }
+            SingleProbeOutcome::Busy {
+                explicit_table_busy,
+            } => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+                if explicit_table_busy {
+                    st.saw_explicit_table_busy = true;
+                    st.busy_targets[idx].knows_question = true;
+                } else if all_others_old_unknown {
+                    st.busy_targets[idx].extra_try_done = true;
+                }
+            }
+            SingleProbeOutcome::RateLimited | SingleProbeOutcome::Ignored => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+            }
+            SingleProbeOutcome::ImmediateErr(code, msg) => return Err((code, msg)),
+            SingleProbeOutcome::Old => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+                st.saw_any_old = true;
+                st.busy_targets.remove(idx);
+                if st.busy_targets.is_empty() {
+                    if !st.saw_explicit_table_busy && !st.saw_any_busy_went_away {
+                        return Ok((HashSet::new(), HashSet::new()));
+                    }
+                    return Err(probe_busy_503_error());
+                }
+                if idx < next_idx {
+                    next_idx -= 1;
+                }
+                next_idx %= st.busy_targets.len();
+            }
+            SingleProbeOutcome::Away => {
+                ctx.busy_budget.charge(call_t0.elapsed());
+                st.busy_targets.remove(idx);
+                st.saw_any_busy_went_away = true;
+                match &target {
+                    ProbeTarget::Writer {
+                        shard_id,
+                        is_leader: true,
+                        endpoint: dead_leader_ep,
+                        ..
+                    } => {
+                        // Rule C.3: a busy leader went `away` -> ask its shard's followers with
+                        // `single_shard` authority before returning 503.
+                        st.leader_away.insert(*shard_id);
+                        for entry in &mut st.busy_targets {
+                            if let ProbeTarget::Writer {
+                                shard_id: s,
+                                trust_single_shard,
+                                ..
+                            } = &mut entry.target
+                                && *s == *shard_id
+                            {
+                                *trust_single_shard = true;
+                            }
+                        }
+                        if let Some(plan) = plans.iter().find(|p| p.shard_id == *shard_id) {
+                            let mut healthy_f = Vec::new();
+                            let mut ejected_f = Vec::new();
+                            for ep in &plan.writer_eps {
+                                if ep == dead_leader_ep
+                                    || st.busy_targets.iter().any(|b| b.target.endpoint() == ep)
+                                {
+                                    continue;
+                                }
+                                if state.health.is_ejected(ep) {
+                                    ejected_f.push(ep.clone());
+                                } else {
+                                    healthy_f.push(ep.clone());
+                                }
+                            }
+                            for fep in healthy_f.into_iter().chain(ejected_f) {
+                                if ctx.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                                    return Err((499, "Query was cancelled".into()));
+                                }
+                                if ctx.busy_budget.remaining() < RESOLVE_TABLES_PROBE_TIMEOUT {
+                                    return Err(probe_busy_503_error());
+                                }
+                                let ft = ProbeTarget::Writer {
+                                    shard_id: *shard_id,
+                                    is_leader: false,
+                                    endpoint: fep,
+                                    trust_single_shard: true,
+                                };
+                                let ft0 = Instant::now();
+                                let (fo, _) = probe_one_table_routing_target(
+                                    state,
+                                    &ft,
+                                    body.as_bytes(),
+                                    &probe_hdrs,
+                                    ctx.route_policy.reader_staleness_bound_ms,
+                                    &sorted_names,
+                                    ctx.cancelled,
+                                );
+                                match fo {
+                                    SingleProbeOutcome::Answer {
+                                        single_shard,
+                                        customer_tables,
+                                        all_customer_or_denied,
+                                        has_not_found,
+                                    } => {
+                                        if answer_is_usable(
+                                            all_customer_or_denied,
+                                            has_not_found,
+                                            true,
+                                            !st.busy_targets.is_empty(),
+                                        ) {
+                                            return Ok((single_shard, customer_tables));
+                                        }
+                                        st.saw_non_old_other = true;
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                    }
+                                    SingleProbeOutcome::ImmediateErr(c, m) => return Err((c, m)),
+                                    SingleProbeOutcome::Busy {
+                                        explicit_table_busy,
+                                    } => {
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                        if explicit_table_busy {
+                                            st.saw_explicit_table_busy = true;
+                                        }
+                                        let knows = explicit_table_busy
+                                            || state
+                                                .resolve_tables_endpoint_is_known(ft.endpoint());
+                                        st.push_busy_unique(BusyEntry {
+                                            target: ft,
+                                            knows_question: knows,
+                                            extra_try_done: false,
+                                        });
+                                    }
+                                    SingleProbeOutcome::Old => {
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                        st.saw_any_old = true;
+                                    }
+                                    SingleProbeOutcome::Away
+                                    | SingleProbeOutcome::RateLimited
+                                    | SingleProbeOutcome::Ignored => {
+                                        ctx.busy_budget.charge(ft0.elapsed());
+                                        st.saw_non_old_other = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ProbeTarget::Reader {
+                        endpoint: dead_reader_ep,
+                        ..
+                    } if effective_trust_ss && ctx.route_policy.use_readers => {
+                        let reader_cands =
+                            state.resolve_reader_candidates(first_shard_id, &hrw_key);
+                        let after: Vec<String> = reader_cands
+                            .iter()
+                            .skip_while(|r| r.as_str() != dead_reader_ep.as_str())
+                            .skip(1)
+                            .cloned()
+                            .collect();
+                        if let Some(ans) = run_reader_probe_pass(
+                            state,
+                            first_shard_id,
+                            &after,
+                            true,
+                            body.as_bytes(),
+                            &probe_hdrs,
+                            &sorted_names,
+                            ctx,
+                            &mut st,
+                        )? {
+                            return Ok(ans);
+                        }
+                    }
+                    _ => {}
+                }
+                if st.busy_targets.is_empty() {
+                    return Err(probe_busy_503_error());
+                }
+                if idx < next_idx {
+                    next_idx -= 1;
+                }
+                next_idx %= st.busy_targets.len();
             }
         }
     }
@@ -28425,6 +29222,36 @@ fn http_call_pooled_with_headers(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn http_call_pooled_for_table_probe(
+    state: &CoordinatorState,
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    max_resp_bytes: usize,
+    tls_override: Option<&TlsClientConfig>,
+    timeout: Duration,
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<ShardHttpResponse, ShardCallError> {
+    http_call_pooled_with_headers_timeout_inner(
+        state,
+        endpoint,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        max_resp_bytes,
+        None,
+        true,
+        tls_override,
+        timeout,
+        true,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn http_call_pooled_with_headers_timeout(
     state: &CoordinatorState,
     endpoint: &str,
@@ -28437,6 +29264,39 @@ fn http_call_pooled_with_headers_timeout(
     allow_stale_read_retry: bool,
     tls_override: Option<&TlsClientConfig>,
     timeout: Duration,
+) -> std::result::Result<ShardHttpResponse, ShardCallError> {
+    http_call_pooled_with_headers_timeout_inner(
+        state,
+        endpoint,
+        method,
+        path,
+        body,
+        fwd_hdrs,
+        max_resp_bytes,
+        shared_fanin,
+        allow_stale_read_retry,
+        tls_override,
+        timeout,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_call_pooled_with_headers_timeout_inner(
+    state: &CoordinatorState,
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    max_resp_bytes: usize,
+    shared_fanin: Option<(&AtomicU64, u64)>,
+    allow_stale_read_retry: bool,
+    tls_override: Option<&TlsClientConfig>,
+    timeout: Duration,
+    split_tls_handshake: bool,
+    cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<ShardHttpResponse, ShardCallError> {
     if path.bytes().any(|b| b == b'\r' || b == b'\n') {
         return Err(ShardCallError::ConnectFailed(DbError::InvalidArgument(
@@ -28514,20 +29374,37 @@ fn http_call_pooled_with_headers_timeout(
     }
 
     // Attempt 2: fresh TCP (+ TLS with preserved headless DNS SNI!) connection with strict connect_timeout!
-    let connect_override = if timeout != SHARD_RPC_TIMEOUT {
-        Some(timeout.min(state.pool.connect_timeout))
+    let (mut stream, io_timeout) = if split_tls_handshake {
+        let tcp_timeout = timeout.min(state.pool.connect_timeout);
+        let (s, _, hs_elapsed) = state.pool.connect_fresh_for_probe(
+            endpoint,
+            tls_override,
+            tcp_timeout,
+            timeout,
+            sni_override.as_deref(),
+            cancelled,
+        )?;
+        let rem = timeout
+            .saturating_sub(hs_elapsed)
+            .max(Duration::from_millis(250));
+        (s, rem)
     } else {
-        None
+        let connect_override = if timeout != SHARD_RPC_TIMEOUT {
+            Some(timeout.min(state.pool.connect_timeout))
+        } else {
+            None
+        };
+        let (s, _) = state.pool.connect_fresh(
+            endpoint,
+            tls_override,
+            connect_override,
+            sni_override.as_deref(),
+        )?;
+        (s, timeout)
     };
-    let (mut stream, _) = state.pool.connect_fresh(
-        endpoint,
-        tls_override,
-        connect_override,
-        sni_override.as_deref(),
-    )?;
-    if timeout != SHARD_RPC_TIMEOUT {
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+    if io_timeout != SHARD_RPC_TIMEOUT {
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
     }
     match send_and_read_on_stream_with_timeout(
         &mut stream,
@@ -28536,11 +29413,11 @@ fn http_call_pooled_with_headers_timeout(
         max_resp_bytes,
         shared_fanin,
         false,
-        timeout,
+        io_timeout,
     ) {
         Ok((status, resp_hdrs, resp_body, can_reuse)) => {
             if can_reuse {
-                if timeout != SHARD_RPC_TIMEOUT {
+                if io_timeout != SHARD_RPC_TIMEOUT {
                     let _ = stream.set_read_timeout(Some(SHARD_RPC_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(SHARD_RPC_TIMEOUT));
                 }
@@ -61740,7 +62617,11 @@ Connection: close
         assert!(ss.is_empty(), "must not trust stale follower single_shard: {ss:?}");
         assert!(cust.contains("generations"), "{cust:?}");
         assert_eq!(hits_leader_busy.load(Ordering::SeqCst), 2);
-        assert_eq!(hits_stale_follower.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            hits_stale_follower.load(Ordering::SeqCst),
+            1,
+            "Rule B asks follower in round 0, while Rule A refuses its single_shard answer"
+        );
         assert!(!coord.state.health.is_ejected(&ep_leader_busy));
 
         // 3b. Leader returning 500 counts as busy (not away), so stale follower is NOT trusted,
@@ -61763,7 +62644,7 @@ Connection: close
         .expect("500 must be treated as busy and retried");
         assert!(ss_500.is_empty() && cust_500.contains("generations"));
         assert_eq!(hits_500.load(Ordering::SeqCst), 2);
-        assert_eq!(hits_stale_follower.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_stale_follower.load(Ordering::SeqCst), 2);
 
         // 4. When leader CANNOT be reached (`away`, closed port), follower's "single_shard" IS trusted.
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -62204,6 +63085,404 @@ Connection: close
         pr_coord.stop();
 
         union_coord.stop();
+        coord.stop();
+    }
+
+    #[test]
+    fn coordinator_resolve_tables_rules_a_b_c_d_and_no_leader_cache() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{IpAddr, Ipv4Addr, TcpListener};
+
+        fn spawn_mock(
+            handler: impl Fn(usize, &str) -> String + Send + Sync + 'static,
+        ) -> (String, Arc<AtomicUsize>) {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let hits_bg = Arc::clone(&hits);
+            let handler = Arc::new(handler);
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let h = Arc::clone(&hits_bg);
+                    let f = Arc::clone(&handler);
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if req.starts_with("GET /readyz ") {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"ready\":true}",
+                            );
+                            return;
+                        }
+                        let idx = h.fetch_add(1, Ordering::SeqCst);
+                        let resp = f(idx, &req);
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
+                }
+            });
+            (format!("http://{addr}"), hits)
+        }
+
+        let json_200 = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let resp_404 = || {
+            let b = r#"{"error":"route not found: POST /api/v1/internal/resolve-tables"}"#;
+            format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            )
+        };
+        let resp_503 = || {
+            let b = r#"{"error":"overloaded"}"#;
+            format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nX-TrajectDB-Overloaded: admission\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            )
+        };
+
+        let mut ring = ConsistentHashRing::new(16);
+        ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        // 1. Rule A + B: Every asked name is `customer` or `denied` -> used immediately from a
+        //    follower even while both leaders are busy.
+        let (ep_busy_l0, hits_busy_l0) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"orders":"busy","generations":"busy"}}"#));
+        let (ep_busy_l1, hits_busy_l1) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"orders":"busy","generations":"busy"}}"#));
+        let (ep_idle_f0, hits_idle_f0) = spawn_mock(move |_, _| {
+            json_200(r#"{"tables":{"orders":"customer","generations":"denied"}}"#)
+        });
+        let names_cd = HashSet::from(["orders".to_string(), "generations".to_string()]);
+        let (ss_cd, cust_cd) = probe_shard_table_routing(
+            &coord.state,
+            &[
+                (0, vec![ep_busy_l0, ep_idle_f0]),
+                (1, vec![ep_busy_l1]),
+            ],
+            &names_cd,
+            &[],
+        )
+        .expect("customer/denied from follower while leaders busy must succeed");
+        assert!(ss_cd.is_empty());
+        assert!(cust_cd.contains("orders") && cust_cd.contains("generations"));
+        assert_eq!(hits_busy_l0.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_busy_l1.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_idle_f0.load(Ordering::SeqCst), 1);
+
+        // 2. Rule A (`not_found`): proves nothing while another server is busy; once the busy
+        //    leader frees up and answers `single_shard`, `single_shard` wins (never scattered).
+        let (ep_nf_busy, _) = spawn_mock(move |idx, _| {
+            if idx == 0 {
+                json_200(r#"{"tables":{"lake_nf":"busy"}}"#)
+            } else {
+                json_200(r#"{"tables":{"lake_nf":"single_shard"}}"#)
+            }
+        });
+        let (ep_nf_other, _) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_nf":"not_found"}}"#));
+        let names_nf = HashSet::from(["lake_nf".to_string()]);
+        let (ss_nf, cust_nf) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_nf_busy]), (1, vec![ep_nf_other])],
+            &names_nf,
+            &[],
+        )
+        .expect("not_found from shard 1 while shard 0 busy must wait for shard 0");
+        assert!(ss_nf.contains("lake_nf"), "must wait for busy shard 0's single_shard: {ss_nf:?}");
+        assert!(cust_nf.is_empty());
+
+        // 3. Rule B (reader health refresh between rounds): Reader 1 is busy in Round 0 and
+        //    Reader 2 returns `single_shard` (not usable while Reader 1 is healthy). When
+        //    Reader 1 is marked failed in `state.health` before Round 1, Reader 2 takes first
+        //    place and its `single_shard` answer ends the search immediately.
+        let (ep_r1_busy, hits_r1) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_rh":"busy"}}"#));
+        let (ep_r2_ss, hits_r2) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_rh":"single_shard"}}"#));
+        let mut r_ring = ConsistentHashRing::new(16);
+        r_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        let mut r_cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(ReadRoutingPolicy::ReadersOnly)
+            .with_reader_pool(vec![ep_r1_busy.clone(), ep_r2_ss.clone()]);
+        r_cfg.health_probe_interval_ms = 60_000;
+        let r_coord_state = spawn_coordinator_with_config(r_ring, r_cfg).unwrap();
+        let hrw_scope = (0..1000)
+            .map(|i| format!("scope_{i}"))
+            .find(|sc| {
+                let key = format!("shard:0:{sc}");
+                r_coord_state.state.resolve_reader_candidates(0, &key)[0] == ep_r1_busy
+            })
+            .expect("find HRW scope placing ep_r1_busy first");
+        let st_bg = Arc::clone(&r_coord_state.state);
+        let r1_bg = ep_r1_busy.clone();
+        let eject_t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            st_bg.health.record_failure(&r1_bg, true);
+        });
+        let rh_budget = TableRoutingBusyBudget::new(Duration::from_secs(15));
+        let (ss_rh, cust_rh) = probe_shard_table_routing_with_ctx(
+            &r_coord_state.state,
+            &[(0, vec!["http://127.0.0.1:1".into()])],
+            &HashSet::from(["lake_rh".to_string()]),
+            &[],
+            TableRoutingProbeCtx {
+                hrw_affinity_scope: &hrw_scope,
+                route_policy: ShardReadRoutePolicy {
+                    use_readers: true,
+                    allow_writer_fallback: false,
+                    reader_staleness_bound_ms: 0,
+                },
+                cancelled: None,
+                busy_budget: &rh_budget,
+            },
+        )
+        .expect("newly failed reader 1 must yield first place to reader 2");
+        eject_t.join().unwrap();
+        assert!(ss_rh.contains("lake_rh"), "{ss_rh:?}");
+        assert!(cust_rh.is_empty());
+        assert_eq!(hits_r1.load(Ordering::SeqCst), 1, "ejected reader 1 must not be re-asked");
+        assert!(hits_r2.load(Ordering::SeqCst) >= 2, "reader 2 must be asked again with authority");
+        r_coord_state.stop();
+
+        // 4. Rule C.1 & C.2:
+        //    (a) Last busy server turns `old` (never said `"busy"`) -> two empty sets.
+        let (ep_503_then_404, hits_503_404) =
+            spawn_mock(move |idx, _| if idx == 0 { resp_503() } else { resp_404() });
+        let (ep_old_1, _) = spawn_mock(move |_, _| resp_404());
+        let (ss_c1, cust_c1) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_503_then_404]), (1, vec![ep_old_1.clone()])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("last busy server turning old without explicit busy must return empty sets");
+        assert!(ss_c1.is_empty() && cust_c1.is_empty());
+        assert_eq!(hits_503_404.load(Ordering::SeqCst), 2);
+
+        //    (b) All others are `old` and the busy one has never answered -> asked once more
+        //        (2 hits total), then returns two empty sets without waiting 60 s.
+        let (ep_stay_503, hits_stay_503) = spawn_mock(move |_, _| resp_503());
+        let t_c2 = Instant::now();
+        let (ss_c2, cust_c2) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![ep_stay_503]), (1, vec![ep_old_1])],
+            &HashSet::from(["orders".to_string()]),
+            &[],
+        )
+        .expect("all others old + unknown busy server must return empty sets after 1 extra try");
+        assert!(ss_c2.is_empty() && cust_c2.is_empty());
+        assert_eq!(hits_stay_503.load(Ordering::SeqCst), 2);
+        assert!(
+            t_c2.elapsed() < Duration::from_secs(5),
+            "must not wait 60 s when all others are old, took {:?}",
+            t_c2.elapsed()
+        );
+
+        // 5. Rule C.3: Last busy leader goes `away` -> asks its shard's follower with
+        //    `single_shard` authority, and returns 503 if no follower can answer.
+        let away_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let away_addr = away_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            // Accept ONE connection, return `"busy"`, then drop the listener so retry is `away`!
+            if let Ok((mut s, _)) = away_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(json_200(r#"{"tables":{"lake_c3":"busy"}}"#).as_bytes());
+            }
+        });
+        let (ep_c3_follower, hits_c3_f) =
+            spawn_mock(move |_, _| json_200(r#"{"tables":{"lake_c3":"single_shard"}}"#));
+        let (ss_c3, cust_c3) = probe_shard_table_routing(
+            &coord.state,
+            &[(0, vec![format!("http://{away_addr}"), ep_c3_follower])],
+            &HashSet::from(["lake_c3".to_string()]),
+            &[],
+        )
+        .expect("when last busy leader goes away, follower's single_shard must now count");
+        assert!(ss_c3.contains("lake_c3"), "{ss_c3:?}");
+        assert!(cust_c3.is_empty());
+        assert_eq!(
+            hits_c3_f.load(Ordering::SeqCst),
+            2,
+            "follower asked in round 0 (not trusted) and again when leader went away (trusted)"
+        );
+
+        // 6. Rule D (HTTPS): TCP connected + stalled TLS handshake (> 3 s) is `busy`, NOT `away`,
+        //    so a stale follower's `single_shard` is NOT believed!
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let mut s_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        s_params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let s_key = rcgen::KeyPair::generate().unwrap();
+        let s_cert = s_params.signed_by(&s_key, &ca_cert, &ca_key).unwrap();
+        let tls_client = TlsClientConfig::from_pem_bytes(ca_cert.pem().as_bytes(), None).unwrap();
+        let tls_server = TlsServerConfig::from_pem_bytes(
+            s_cert.pem().as_bytes(),
+            s_key.serialize_pem().as_bytes(),
+            None,
+        )
+        .unwrap();
+
+        // HTTPS leader that accepts TCP immediately, stalls TLS handshake on attempt 0 (> 3 s),
+        // and answers `"customer"` over TLS on attempt 1.
+        let tls_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_l_addr = tls_l.local_addr().unwrap().to_string();
+        let tls_l_hits = Arc::new(AtomicUsize::new(0));
+        let tls_l_hits_bg = Arc::clone(&tls_l_hits);
+        let tls_srv_l = tls_server.clone();
+        thread::spawn(move || {
+            for tcp in tls_l.incoming().flatten() {
+                let seq = tls_l_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let srv = tls_srv_l.clone();
+                thread::spawn(move || {
+                    if seq == 0 {
+                        let _hold = tcp;
+                        thread::sleep(Duration::from_secs(5));
+                        return;
+                    }
+                    if let Ok(mut s) =
+                        srv.accept_with_deadline(tcp, Instant::now() + Duration::from_secs(5))
+                    {
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            json_200(r#"{"tables":{"generations":"customer"}}"#).as_bytes(),
+                        );
+                    }
+                });
+            }
+        });
+        // HTTPS stale follower returning `"single_shard"`.
+        let tls_f = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_f_addr = tls_f.local_addr().unwrap().to_string();
+        let tls_srv_f = tls_server;
+        thread::spawn(move || {
+            for tcp in tls_f.incoming().flatten() {
+                let srv = tls_srv_f.clone();
+                thread::spawn(move || {
+                    if let Ok(mut s) =
+                        srv.accept_with_deadline(tcp, Instant::now() + Duration::from_secs(5))
+                    {
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            json_200(r#"{"tables":{"generations":"single_shard"}}"#).as_bytes(),
+                        );
+                    }
+                });
+            }
+        });
+        let mut tls_ring = ConsistentHashRing::new(16);
+        tls_ring.add_shard(0, vec!["http://127.0.0.1:1".into()]);
+        let mut tls_cfg = CoordinatorConfig::new("127.0.0.1:0").with_mtls_client(tls_client);
+        tls_cfg.health_probe_interval_ms = 60_000;
+        let tls_coord = spawn_coordinator_with_config(tls_ring, tls_cfg).unwrap();
+        let (ss_tls, cust_tls) = probe_shard_table_routing(
+            &tls_coord.state,
+            &[(
+                0,
+                vec![
+                    format!("https://{tls_l_addr}"),
+                    format!("https://{tls_f_addr}"),
+                ],
+            )],
+            &HashSet::from(["generations".to_string()]),
+            &[],
+        )
+        .expect("HTTPS handshake timeout must count as busy (not away) and retry leader");
+        assert!(
+            ss_tls.is_empty(),
+            "stale HTTPS follower single_shard must not be trusted when leader TLS handshake stalled: {ss_tls:?}"
+        );
+        assert!(cust_tls.contains("generations"), "{cust_tls:?}");
+        assert_eq!(tls_l_hits.load(Ordering::SeqCst), 2);
+        tls_coord.stop();
+
+        // 7. Optional 5 s negative cache for `discover_leader`: a second probe within 5 s does not
+        //    re-poll the leaderless shard's raft status endpoints.
+        let raft_hits = Arc::new(AtomicUsize::new(0));
+        let raft_hits_bg = Arc::clone(&raft_hits);
+        let raft_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let raft_addr = raft_l.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for mut s in raft_l.incoming().flatten() {
+                raft_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let b = r#"{"shard_id":0,"node_id":1,"role":"FOLLOWER","current_term":1,"commit_index":1}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let (ep_nl_old_0, _) = spawn_mock(move |_, _| resp_404());
+        let (ep_nl_old_1, _) = spawn_mock(move |_, _| resp_404());
+        let mut topo = HashMap::new();
+        topo.insert(
+            0u32,
+            vec![
+                crate::cluster::multi_raft::ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    ep_nl_old_0.clone(),
+                    raft_addr.clone(),
+                ),
+                crate::cluster::multi_raft::ShardReplicaEndpoint::new(
+                    2,
+                    0,
+                    ep_nl_old_1.clone(),
+                    raft_addr,
+                ),
+            ],
+        );
+        let nl_router = Arc::new(crate::cluster::multi_raft::ShardLeaderRouter::with_replicas(
+            topo,
+            None,
+            "localhost",
+        ));
+        let mut nl_ring = ConsistentHashRing::new(16);
+        nl_ring.add_shard(0, vec![ep_nl_old_0.clone(), ep_nl_old_1.clone()]);
+        let nl_coord = spawn_coordinator_with_config(
+            nl_ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(nl_router),
+        )
+        .unwrap();
+        let _ = probe_shard_table_routing(
+            &nl_coord.state,
+            &[(0, vec![ep_nl_old_0.clone(), ep_nl_old_1.clone()])],
+            &HashSet::from(["generations".to_string()]),
+            &[],
+        )
+        .unwrap();
+        let after_first = raft_hits.load(Ordering::SeqCst);
+        assert!(after_first >= 1, "first query must run discover_leader");
+        let _ = probe_shard_table_routing(
+            &nl_coord.state,
+            &[(0, vec![ep_nl_old_0, ep_nl_old_1])],
+            &HashSet::from(["generations".to_string()]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            raft_hits.load(Ordering::SeqCst),
+            after_first,
+            "second query within 5 s must reuse no-leader cache"
+        );
+        nl_coord.stop();
         coord.stop();
     }
 
