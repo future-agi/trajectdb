@@ -584,10 +584,14 @@ impl HotMergePlan {
                 continue;
             }
             let mut entries: Vec<(Span, (u64, u32))> = Vec::with_capacity(merged.len());
-            if !retain_tombstones
-                && let Some((ref tombs, ref tomb_kr, policy)) = self.lww_tombstones
+            if let Some((ref tombs, ref tomb_kr, policy)) = self.lww_tombstones
                 && !tombs.is_empty()
             {
+                let effective_policy = if retain_tombstones {
+                    LwwTombstoneMergePolicy::PartialBackfillBarrierOnly
+                } else {
+                    policy
+                };
                 let mut rows: Vec<(SpanLwwKey, MergedRow)> = merged.into_iter().collect();
                 reconcile_lww_tombstone_marks(
                     &mut rows,
@@ -596,17 +600,31 @@ impl HotMergePlan {
                     |r| &mut r.merger,
                     tombs,
                     tomb_kr.as_ref(),
-                    policy,
+                    effective_policy,
                     &mut output.superseded_refs,
                     &mut lww_tomb_state,
                     check_shutdown,
                 )?;
+                if lww_tomb_state.lookup_failed {
+                    for seg in output.segments.drain(..) {
+                        seg.mark_unlink_on_drop();
+                    }
+                    output.row_sources.clear();
+                    output.reclaimed_from.clear();
+                    output.superseded_refs.clear();
+                    output.dropped_tombstones = 0;
+                    break;
+                }
                 for (_, row) in rows {
                     let (_, del, _, sp) = row
                         .merger
                         .finalize_with_superseded_refs(&mut output.superseded_refs);
                     if del {
-                        output.dropped_tombstones += 1;
+                        if retain_tombstones {
+                            entries.push((sp.compact_tombstone_copy(), row.source));
+                        } else {
+                            output.dropped_tombstones += 1;
+                        }
                     } else {
                         entries.push((sp, row.source));
                     }

@@ -39,6 +39,7 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut allow_reconcile = true;
+        let mut last_failure_was_tombstone_lookup = false;
         for _ in 0..MAX_ATTEMPTS {
             if self.is_shutting_down() {
                 return Err(DbError::unavailable(
@@ -65,10 +66,12 @@ impl TrajectDb {
                     |id| pins.contains_key(&id),
                     &barriers,
                 )?;
-                if plan.report.fully_reconciled
-                    && let Some((snap, kr, policy)) =
-                        self.full_merge_lww_tombstones(&db, lww_dedup_needed)
-                {
+                let lww_tombstones = if plan.report.fully_reconciled {
+                    self.full_merge_lww_tombstones(&db, lww_dedup_needed)
+                } else {
+                    self.partial_merge_lww_tombstones(&db, lww_dedup_needed)
+                };
+                if let Some((snap, kr, policy)) = lww_tombstones {
                     plan.set_lww_tombstones(snap, kr, policy);
                 }
                 (plan, db.data_generation.load(Ordering::Acquire))
@@ -80,6 +83,14 @@ impl TrajectDb {
             #[cfg(test)]
             self.pause_maintenance("merge");
             let mut output = plan.build_cancellable(Some(&self.shutdown_cancel))?;
+            if output.lww_tombstone_lookup_failed {
+                // Retry with a fresh mark snapshot without clearing `allow_reconcile` so a full
+                // merge still receives marks on the next attempt; if every attempt fails, publish
+                // nothing and return `Ok(0)` below.
+                last_failure_was_tombstone_lookup = true;
+                continue;
+            }
+            last_failure_was_tombstone_lookup = false;
             if output.inputs.is_empty() {
                 return Ok(0);
             }
@@ -216,6 +227,9 @@ impl TrajectDb {
                 self.mv_catalog.invalidate_span_coverage();
             }
             return Ok(compacted);
+        }
+        if last_failure_was_tombstone_lookup {
+            return Ok(0);
         }
         Err(DbError::Storage(
             "compaction inputs kept changing; retry maintenance".into(),
@@ -545,7 +559,7 @@ impl TrajectDb {
                 false,
             );
             super::ivf_delta::prune_tenants(&mut ivf_delta_tenants, &ivf_delta);
-            let ivf_delta_overflowed =
+            let mut ivf_delta_overflowed =
                 carried_overflowed && (next_ivf.is_some() || remote_dim.is_some());
             restore_marked_ivf_delta(
                 &db,
@@ -558,7 +572,7 @@ impl TrajectDb {
                 db.config.compression_profile,
                 &mut ivf_delta,
                 &mut ivf_delta_tenants,
-                ivf_delta_overflowed,
+                &mut ivf_delta_overflowed,
             );
             let linked_vector_ids = std::mem::take(&mut indexes.linked_vector_ids);
             let mut multimodal_vector_tenants = HashMap::new();

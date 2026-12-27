@@ -3849,6 +3849,7 @@ where
         is_pinned,
         &[],
         true,
+        None,
     )?
     .0)
 }
@@ -3860,6 +3861,11 @@ pub(crate) fn compact_local_tenant_partitioned_unpinned_with_reclaim_and_barrier
     is_pinned: F,
     watermark_barriers: &[u64],
     lww_read_dedup_needed: bool,
+    lww_tombstones: Option<(
+        &crate::engine::LwwTombstoneSnapshot,
+        Option<&KeyRing>,
+        crate::storage::columnar_seg::LwwTombstoneMergePolicy,
+    )>,
 ) -> Result<(usize, Vec<crate::model::ids::Hash256>)>
 where
     F: Fn(u64) -> bool,
@@ -3937,6 +3943,8 @@ where
     } else {
         total_segs
     };
+    let mut built_plans: Vec<PlannedTenantRepack> = Vec::with_capacity(runs.len());
+    let mut lookup_failed = false;
     for unpinned in runs {
         if unpinned.is_empty() {
             continue;
@@ -3948,7 +3956,7 @@ where
         let out_dir = columnar.dir().to_path_buf();
         let key_ring = columnar.key_ring_clone();
         let compression_profile = columnar.compression_profile();
-        let Some(mut plan) = build_tenant_repack_offlock_with_order(
+        let built = build_tenant_repack_offlock_with_order(
             &unpinned,
             total_arg,
             &out_dir,
@@ -3957,14 +3965,31 @@ where
             merkle_handle,
             compression_profile,
             write_order,
+            lww_tombstones,
+            Some(&mut lookup_failed),
             || Ok(columnar.reserve_offlock_flush_slot()),
-        )?
-        else {
-            continue;
-        };
+        );
+        drop(unpinned);
+        match built {
+            Ok(Some(plan)) => built_plans.push(plan),
+            Ok(None) if lookup_failed => {
+                for plan in built_plans {
+                    plan.cleanup_files();
+                }
+                return Ok((0, Vec::new()));
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                for plan in built_plans {
+                    plan.cleanup_files();
+                }
+                return Err(e);
+            }
+        }
+    }
+    for mut plan in built_plans {
         let in_cnt = plan.replaced_segments.len();
         let superseded_refs = std::mem::take(&mut plan.superseded_refs);
-        drop(unpinned);
         if plan.commit_to_columnar_store_with_pin_check(columnar, &is_pinned)? {
             total_repacked = total_repacked.saturating_add(in_cnt);
             all_superseded.extend(superseded_refs);
@@ -4234,6 +4259,8 @@ where
         merkle_handle,
         compression_profile,
         true,
+        None,
+        None,
         reserve_slot,
     )
 }
@@ -4248,6 +4275,12 @@ pub(crate) fn build_tenant_repack_offlock_with_order<F>(
     merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
     compression_profile: crate::codec::compress::CompressionProfile,
     write_order: bool,
+    lww_tombstones: Option<(
+        &crate::engine::LwwTombstoneSnapshot,
+        Option<&KeyRing>,
+        crate::storage::columnar_seg::LwwTombstoneMergePolicy,
+    )>,
+    lookup_failed_out: Option<&mut bool>,
     mut reserve_slot: F,
 ) -> Result<Option<PlannedTenantRepack>>
 where
@@ -4328,6 +4361,7 @@ where
     let mut tenant_pure_segments_created = 0usize;
 
     let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
+    let mut lww_tombstone_lookup_failed = false;
     let build_res: Result<()> = (|| {
         // P1-4: Global cross-group LWW reconciliation across ALL selected segments BEFORE
         // partitioning into tenant groups, so a tombstone in group `""` (or a migrated tenant)
@@ -4419,11 +4453,43 @@ where
                     }
                 }
             }
-            for (k, m) in partial_mergers {
-                let (_, del, _, merged_sp) =
-                    m.finalize_with_superseded_refs(&mut superseded_refs);
-                if !del {
-                    resolved_repack_partials.insert(k, merged_sp);
+            if let Some((tombs, tomb_kr, _policy)) = lww_tombstones
+                && !tombs.is_empty()
+            {
+                let mut rows: Vec<(SpanLwwKey, SpanLwwMerger)> =
+                    partial_mergers.into_iter().collect();
+                let mut lww_tomb_state =
+                    crate::storage::columnar_seg::LwwTombstonePassState::default();
+                crate::storage::columnar_seg::reconcile_lww_tombstone_marks(
+                    &mut rows,
+                    "tenant_repack",
+                    |m| m,
+                    |m| m,
+                    tombs,
+                    tomb_kr,
+                    crate::storage::columnar_seg::LwwTombstoneMergePolicy::PartialBackfillBarrierOnly,
+                    &mut superseded_refs,
+                    &mut lww_tomb_state,
+                    || Ok(()),
+                )?;
+                if lww_tomb_state.lookup_failed {
+                    lww_tombstone_lookup_failed = true;
+                    return Ok(());
+                }
+                for (k, m) in rows {
+                    let (_, del, _, merged_sp) =
+                        m.finalize_with_superseded_refs(&mut superseded_refs);
+                    if !del {
+                        resolved_repack_partials.insert(k, merged_sp);
+                    }
+                }
+            } else {
+                for (k, m) in partial_mergers {
+                    let (_, del, _, merged_sp) =
+                        m.finalize_with_superseded_refs(&mut superseded_refs);
+                    if !del {
+                        resolved_repack_partials.insert(k, merged_sp);
+                    }
                 }
             }
         }
@@ -4652,6 +4718,19 @@ where
         }
         return Err(e);
     }
+    if lww_tombstone_lookup_failed {
+        for seg in new_segments {
+            drop(seg);
+        }
+        for p in created_paths {
+            let _ = fs::remove_file(&p);
+            let _ = fs::remove_file(crate::storage::fst_index::tidx_path_for_segment(&p));
+        }
+        if let Some(flag) = lookup_failed_out {
+            *flag = true;
+        }
+        return Ok(None);
+    }
 
     Ok(Some(PlannedTenantRepack {
         replaced_segments,
@@ -4717,6 +4796,8 @@ pub fn run_auto_compaction_pass_on_stores(
             None,
             compression_profile,
             write_order,
+            None,
+            None,
             || Ok(columnar.reserve_offlock_flush_slot()),
         )? {
             let in_cnt = plan.replaced_segments.len();

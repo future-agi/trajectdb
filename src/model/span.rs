@@ -586,6 +586,13 @@ impl SpanLwwMerger {
         !self.best.1 && self.best.4.has_incomplete_partial_mask()
     }
 
+    /// Returns `true` when at least one lower-precedence row is buffered for potential partial
+    /// field backfill.
+    #[inline]
+    pub fn has_older(&self) -> bool {
+        !self.older.is_empty()
+    }
+
     /// Push another candidate row for the same [`SpanLwwKey`] in arbitrary scan order.
     /// Returns `true` if this row became the new highest-precedence winner.
     pub fn push(&mut self, ver: u64, deleted: bool, rank: u128, span: Span) -> bool {

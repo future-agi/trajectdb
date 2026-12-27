@@ -9410,6 +9410,11 @@ impl ShardRaftGroup {
         cfg.db
             .register_raft_shard_keys(cfg.shard_id, &owned_keys, effective_shared_db)?;
         set_db_shard_active_apply_level(&cfg.db, cfg.shard_id, Some(active_apply_level));
+        if active_apply_level
+            >= crate::cluster::apply_level::LEVEL_LWW_TOMBSTONE_FULL_MERGE_DEDUP
+        {
+            cfg.db.ensure_lww_dedup_enabled_if_active_tombstones()?;
+        }
         // Never auto-refresh dictionaries outside Raft on a Multi-Raft replica.
         cfg.db.dictionaries().set_multi_raft_member(true);
         if install_pending {
@@ -110060,6 +110065,483 @@ mod routed_replication_tests {
         assert!(dir.join("lww_reconciled").exists());
         assert!(!dir.join("lww_unreconciled").exists());
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_level_3_lww_delete_mark_under_newer_part_partial_merges() {
+        let tid = "77777777777777777777777777777701";
+        let sid = "7777777777777701";
+        let other_span = r#"[{"trace_id":"77777777777777777777777777777702","span_id":"7777777777777702","name":"anchor","status":"OK","start_ns":1700000010000000000,"end_ns":1700000010100000000}]"#;
+        let s_v1 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output_text":"old","status":"OK","start_ns":1700000011000000000,"end_ns":1700000011100000000,"_version":1}}]"#
+        );
+        let s_del_v2 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}]"#
+        );
+        let s_v3_part = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}]"#
+        );
+        let mix_file2 = r#"[{"trace_id":"77777777777777777777777777777703","span_id":"7777777777777703","name":"m_a1","status":"OK","attributes":{"project_id":"proj_alpha"},"start_ns":1700000012000000000,"end_ns":1700000012100000000},{"trace_id":"77777777777777777777777777777704","span_id":"7777777777777704","name":"m_b1","status":"OK","attributes":{"project_id":"proj_beta"},"start_ns":1700000012200000000,"end_ns":1700000012300000000}]"#;
+        let mix_file3 = r#"[{"trace_id":"77777777777777777777777777777705","span_id":"7777777777777705","name":"m_a2","status":"OK","attributes":{"project_id":"proj_alpha"},"start_ns":1700000013000000000,"end_ns":1700000013100000000},{"trace_id":"77777777777777777777777777777706","span_id":"7777777777777706","name":"m_b2","status":"OK","attributes":{"project_id":"proj_beta"},"start_ns":1700000013200000000,"end_ns":1700000013300000000}]"#;
+
+        let query_fields = |db: &TrajectDb| -> Vec<(String, String, String)> {
+            db.query(&format!(
+                "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+            ))
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap_or("").to_string(),
+                    r[1].as_str().unwrap_or("").to_string(),
+                    r[2].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+        };
+
+        let apply_both =
+            |ga: &ShardRaftGroup, gb: &ShardRaftGroup, entry: &RaftLogEntry, ctx: &str| {
+                let oa = ga.apply_single_entry(entry, true).unwrap();
+                assert!(oa.apply_error.is_none(), "{ctx} A err: {:?}", oa.apply_error);
+                if let Some((status, ref body)) = oa.http_response {
+                    assert!(
+                        (200..300).contains(&status),
+                        "{ctx} A HTTP {status}: {}",
+                        String::from_utf8_lossy(body)
+                    );
+                }
+                let ob = gb.apply_single_entry(entry, false).unwrap();
+                assert!(ob.apply_error.is_none(), "{ctx} B err: {:?}", ob.apply_error);
+                if let Some((status, ref body)) = ob.http_response {
+                    assert!(
+                        (200..300).contains(&status),
+                        "{ctx} B HTTP {status}: {}",
+                        String::from_utf8_lossy(body)
+                    );
+                }
+            };
+
+        for level in [1u32, 2, 3] {
+            for mode in ["compact", "compact_tenant_partitioned", "auto_compactor"] {
+                let dir = temp_dir(&format!("lww_part_merge_l{level}_{mode}"));
+                let dir_a = dir.join("db_a");
+                let dir_b = dir.join("db_b");
+                let mut cfg_a = DbConfig::new(&dir_a);
+                cfg_a.auto_sketch_embeddings = false;
+                if mode == "auto_compactor" {
+                    cfg_a = cfg_a.with_auto_tenant_compaction(
+                        crate::storage::compactor::AutoTenantCompactorConfig::default()
+                            .with_enabled(true)
+                            .with_check_interval(Duration::from_secs(3600))
+                            .with_min_mixed_segments(2),
+                    );
+                }
+                let mut cfg_b = DbConfig::new(&dir_b);
+                cfg_b.auto_sketch_embeddings = false;
+                let db_a = Arc::new(TrajectDb::open(cfg_a.clone()).unwrap());
+                let db_b = Arc::new(TrajectDb::open(cfg_b.clone()).unwrap());
+                let ga = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft_a"),
+                    Arc::clone(&db_a),
+                ))
+                .unwrap();
+                let gb = ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft_b"),
+                    Arc::clone(&db_b),
+                ))
+                .unwrap();
+                if level > 1 {
+                    ga.record_active_apply_level(level).unwrap();
+                    gb.record_active_apply_level(level).unwrap();
+                }
+
+                let mut idx = 1u64;
+                let mut next_idx = || {
+                    let i = idx;
+                    idx += 1;
+                    i
+                };
+
+                apply_both(
+                    &ga,
+                    &gb,
+                    &lww_spans_batch_entry(next_idx(), level, false, other_span),
+                    "anchor",
+                );
+                db_a.flush().unwrap();
+                db_b.flush().unwrap();
+                apply_both(
+                    &ga,
+                    &gb,
+                    &lww_ddl_entry(next_idx(), level, "CREATE BRANCH b"),
+                    "create branch",
+                );
+
+                apply_both(
+                    &ga,
+                    &gb,
+                    &lww_spans_batch_entry(next_idx(), level, false, &s_v1),
+                    "v1",
+                );
+                apply_both(
+                    &ga,
+                    &gb,
+                    &lww_spans_batch_entry(next_idx(), level, true, &s_del_v2),
+                    "del_v2",
+                );
+                apply_both(
+                    &ga,
+                    &gb,
+                    &lww_spans_batch_entry(next_idx(), level, false, &s_v1),
+                    "late_v1",
+                );
+                if mode == "auto_compactor" {
+                    apply_both(
+                        &ga,
+                        &gb,
+                        &lww_spans_batch_entry(next_idx(), level, false, mix_file2),
+                        "mix_file2",
+                    );
+                }
+                db_a.flush().unwrap();
+
+                apply_both(
+                    &ga,
+                    &gb,
+                    &lww_spans_batch_entry(next_idx(), level, false, &s_v3_part),
+                    "v3_part",
+                );
+                if mode == "auto_compactor" {
+                    apply_both(
+                        &ga,
+                        &gb,
+                        &lww_spans_batch_entry(next_idx(), level, false, mix_file3),
+                        "mix_file3",
+                    );
+                }
+                db_a.flush().unwrap();
+
+                assert_eq!(
+                    db_a.inner.read().unwrap().columnar.segments.len(),
+                    3,
+                    "l{level}/{mode}: replica A must have 3 segments (1 pinned + 2 unpinned)"
+                );
+                let seg_ids_before: Vec<u64> = db_a
+                    .inner
+                    .read()
+                    .unwrap()
+                    .columnar
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+
+                match mode {
+                    "compact" => {
+                        let (merged, _) = db_a.compact().unwrap();
+                        assert!(merged >= 2);
+                    }
+                    "compact_tenant_partitioned" => {
+                        let (merged, _) = db_a.compact_tenant_partitioned(16_384).unwrap();
+                        assert!(merged >= 2);
+                    }
+                    "auto_compactor" => {
+                        assert!(
+                            db_a.trigger_auto_tenant_compaction_and_wait(Duration::from_secs(15))
+                        );
+                        assert!(
+                            db_a.auto_tenant_compactor_stats()
+                                .unwrap()
+                                .segments_repacked
+                                >= 2
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+
+                let seg_ids_after: Vec<u64> = db_a
+                    .inner
+                    .read()
+                    .unwrap()
+                    .columnar
+                    .segments
+                    .iter()
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                assert_ne!(seg_ids_before, seg_ids_after);
+
+                if level >= 3 {
+                    let expected = vec![(String::new(), String::new(), "OK".to_string())];
+                    assert_eq!(query_fields(&db_a), expected);
+                    assert_eq!(query_fields(&db_b), expected);
+                    drop(ga);
+                    drop(gb);
+                    drop(db_a);
+                    drop(db_b);
+
+                    let reopened_a = TrajectDb::open(cfg_a).unwrap();
+                    let reopened_b = TrajectDb::open(cfg_b).unwrap();
+                    assert_eq!(query_fields(&reopened_a), expected);
+                    assert_eq!(query_fields(&reopened_b), expected);
+                    drop(reopened_a);
+                    drop(reopened_b);
+                } else {
+                    assert_eq!(
+                        query_fields(&db_a),
+                        vec![("chat".to_string(), "old".to_string(), "OK".to_string())],
+                        "level {level}/{mode}: levels 1 and 2 must keep v1.13.2 partial-merge behaviour"
+                    );
+                    drop(ga);
+                    drop(gb);
+                    drop(db_a);
+                    drop(db_b);
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_level_3_lww_unreadable_mark_file_compact_and_optimize_entry() {
+        let tid = "88888888888888888888888888888801";
+        let sid = "8888888888888801";
+        let other_span = r#"[{"trace_id":"88888888888888888888888888888802","span_id":"8888888888888802","name":"anchor","status":"OK","start_ns":1700000020000000000,"end_ns":1700000020100000000}]"#;
+        let s_v1 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output_text":"old","status":"OK","start_ns":1700000021000000000,"end_ns":1700000021100000000,"_version":1}}]"#
+        );
+        let s_del_v2 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}]"#
+        );
+        let s_v3_part = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}]"#
+        );
+
+        let corrupt_runs = |db_dir: &Path| {
+            let tomb_dir = db_dir.join("lww_tombstones");
+            let mut n = 0usize;
+            for entry in fs::read_dir(&tomb_dir).expect("lww_tombstones dir must exist") {
+                let p = entry.unwrap().path();
+                if p.extension().and_then(|e| e.to_str()) == Some("rrun") {
+                    fs::write(&p, b"unreadable-mark-file").unwrap();
+                    n += 1;
+                }
+            }
+            assert!(n >= 1, "expected at least one .rrun file");
+        };
+
+        for pinned_partial in [false, true] {
+            let (dir, dir_a, db_a, ga, db_b, gb) =
+                open_lww_two_replicas(&format!("lww_unreadable_pin_{pinned_partial}"), 3);
+            let mut idx = 1u64;
+            let mut next_idx = || {
+                let i = idx;
+                idx += 1;
+                i
+            };
+            let apply_both = |entry: &RaftLogEntry, ctx: &str| {
+                let oa = ga.apply_single_entry(entry, true).unwrap();
+                assert!(oa.apply_error.is_none(), "{ctx} A err: {:?}", oa.apply_error);
+                let ob = gb.apply_single_entry(entry, false).unwrap();
+                assert!(ob.apply_error.is_none(), "{ctx} B err: {:?}", ob.apply_error);
+            };
+
+            apply_both(
+                &lww_spans_batch_entry(next_idx(), 3, false, other_span),
+                "anchor",
+            );
+            db_a.flush().unwrap();
+            if pinned_partial {
+                apply_both(&lww_ddl_entry(next_idx(), 3, "CREATE BRANCH b"), "branch");
+            }
+            apply_both(&lww_spans_batch_entry(next_idx(), 3, false, &s_v1), "v1");
+            apply_both(&lww_spans_batch_entry(next_idx(), 3, true, &s_del_v2), "del");
+            apply_both(&lww_spans_batch_entry(next_idx(), 3, false, &s_v1), "late_v1");
+            db_a.flush().unwrap();
+            apply_both(
+                &lww_spans_batch_entry(next_idx(), 3, false, &s_v3_part),
+                "v3_part",
+            );
+            db_a.flush().unwrap();
+
+            let seg_ids_before: Vec<u64> = db_a
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            let rows_before = stored_span_row_count(&db_a);
+            assert!(seg_ids_before.len() >= 2);
+
+            corrupt_runs(&dir_a);
+
+            let (compacted, _) = db_a.compact().unwrap();
+            assert_eq!(compacted, 0);
+            let seg_ids_after_compact: Vec<u64> = db_a
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            assert_eq!(seg_ids_before, seg_ids_after_compact);
+            assert_eq!(stored_span_row_count(&db_a), rows_before);
+            assert!(dir_a.join("lww_unreconciled").exists());
+            assert!(
+                db_a.inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire)
+            );
+
+            let opt_out = ga
+                .apply_single_entry(&lww_ddl_entry(next_idx(), 3, "OPTIMIZE TABLE spans"), true)
+                .unwrap();
+            assert!(
+                opt_out.apply_error.is_none(),
+                "OPTIMIZE TABLE spans Raft entry must not error on unreadable mark file: {:?}",
+                opt_out.apply_error
+            );
+            let seg_ids_after_opt: Vec<u64> = db_a
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            assert_eq!(seg_ids_before, seg_ids_after_opt);
+            assert_eq!(stored_span_row_count(&db_a), rows_before);
+            assert!(dir_a.join("lww_unreconciled").exists());
+            assert!(
+                db_a.inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire)
+            );
+
+            drop(ga);
+            drop(gb);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn apply_level_3_shard_group_open_restores_lww_dedup_when_active_tombstones_exist() {
+        let dir = temp_dir("lww_open_l3_restores_dedup");
+        let db_dir = dir.join("db");
+        let raft_dir = dir.join("raft");
+        let tid = "99999999999999999999999999999901";
+        let sid = "9999999999999901";
+        let s_v1 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"deleted_span","status":"OK","start_ns":1700000031000000000,"end_ns":1700000031100000000,"_version":1}}]"#
+        );
+        let s_del_v2 = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}]"#
+        );
+
+        let mut cfg = DbConfig::new(&db_dir);
+        cfg.auto_sketch_embeddings = false;
+        {
+            let db = Arc::new(TrajectDb::open(cfg.clone()).unwrap());
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir.clone(),
+                Arc::clone(&db),
+            ))
+            .unwrap();
+            group.record_active_apply_level(3).unwrap();
+            assert!(
+                group
+                    .apply_single_entry(&lww_spans_batch_entry(1, 3, false, &s_v1), true)
+                    .unwrap()
+                    .apply_error
+                    .is_none()
+            );
+            assert!(
+                group
+                    .apply_single_entry(&lww_spans_batch_entry(2, 3, true, &s_del_v2), true)
+                    .unwrap()
+                    .apply_error
+                    .is_none()
+            );
+            assert!(
+                group
+                    .apply_single_entry(&lww_spans_batch_entry(3, 3, false, &s_v1), true)
+                    .unwrap()
+                    .apply_error
+                    .is_none()
+            );
+            db.flush().unwrap();
+            drop(group);
+            drop(db);
+        }
+
+        let _ = fs::remove_file(db_dir.join("lww_unreconciled"));
+        fs::write(db_dir.join("lww_reconciled"), b"1
+").unwrap();
+
+        let reopened_db = Arc::new(TrajectDb::open(cfg).unwrap());
+        assert!(
+            !reopened_db
+                .inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire),
+            "before opening the level-3 shard group, TrajectDb::open trusts lww_reconciled alone"
+        );
+
+        let reopened_group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            raft_dir,
+            Arc::clone(&reopened_db),
+        ))
+        .unwrap();
+        assert!(
+            reopened_db
+                .inner
+                .read()
+                .unwrap()
+                .lww_read_dedup_needed
+                .load(Ordering::Acquire),
+            "opening a shard group at level 3 must re-enable lww_read_dedup_needed when active tombstones exist"
+        );
+        assert!(db_dir.join("lww_unreconciled").exists());
+        assert!(!db_dir.join("lww_reconciled").exists());
+        let count_sql = format!(
+            "SELECT count() FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+        assert_eq!(query_i64_values(&reopened_db, &count_sql), vec![0]);
+
+        drop(reopened_group);
+        drop(reopened_db);
         let _ = fs::remove_dir_all(&dir);
     }
 
