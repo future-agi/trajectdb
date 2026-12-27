@@ -1985,8 +1985,8 @@ struct ViewMutableState {
     /// Highest bucket start (`bucket_start_ns`) of a lost fill row that passed `WHERE` and gave a
     /// non-retractable metric a value (and, while `fill_misses_spans` is set, of a live retraction
     /// of a non-retractable metric). Never persisted; evaluated against the final retained buckets
-    /// and cleared in `finish_backfill`, and retained across `finish_backfill_needing_rebuild` and
-    /// `fail_rebuild`.
+    /// and cleared in `finish_backfill`, and retained across `finish_backfill_needing_rebuild`,
+    /// `fail_rebuild`, and cluster-shard `begin_rebuilds`.
     max_lost_fill_bucket_ns: Option<u64>,
     /// Set when a new `(time_bucket, group_key)` older than all currently kept buckets is dropped
     /// without calling oldest-bucket eviction. Never persisted; evaluated with
@@ -3863,6 +3863,12 @@ impl IncrementalRollupEngine {
     /// Replace every view whose totals need a rebuild with an empty view in the filling
     /// state, keeping its definition. The caller holds the same exclusion and snapshot as for
     /// [`Self::begin_backfill`].
+    ///
+    /// On a cluster shard (`shard_apply_level()` is set), a rebuild keeps `stale_non_retractable`
+    /// from views whose fill did not miss spans (`!fill_misses_spans`), and carries
+    /// `max_lost_fill_bucket_ns` forward so `finish_backfill` decides against the complete
+    /// rebuild's final retained buckets. On a standalone server (`shard_apply_level()` is `None`),
+    /// rebuilding clears both so the view answers again.
     pub(crate) fn begin_rebuilds(&self) -> Result<Vec<RollupBackfill>> {
         let mut reg = self
             .registry
@@ -3874,11 +3880,25 @@ impl IncrementalRollupEngine {
             .filter(|(_, v)| v.state.read().is_ok_and(|st| st.needs_rebuild))
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
+        let keep_refusal = self.shard_apply_level().is_some();
         let refuse_lost = self.refuse_lost_fill_rows_active();
         let mut out = Vec::with_capacity(stale.len());
         for (key, old) in stale {
             let budget = reg.tenant_budget(&key.0);
             let old_view_limit = old.max_group_bytes.load(Ordering::Acquire);
+            let (old_stale, old_fill_misses_spans, old_max_lost) = if keep_refusal {
+                let st = old
+                    .state
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                (
+                    st.stale_non_retractable,
+                    st.fill_misses_spans,
+                    st.max_lost_fill_bucket_ns,
+                )
+            } else {
+                (false, false, None)
+            };
             old.clear_buckets_and_release_budget();
             let fresh = Arc::new(CompiledRollupView::new_with_budget(old.def.clone(), budget));
             fresh
@@ -3892,6 +3912,12 @@ impl IncrementalRollupEngine {
                 st.backfilling = true;
                 st.needs_rebuild = true;
                 st.refuse_lost_fill_rows = refuse_lost;
+                if keep_refusal {
+                    if !old_fill_misses_spans {
+                        st.stale_non_retractable = old_stale;
+                    }
+                    st.max_lost_fill_bucket_ns = old_max_lost;
+                }
             }
             if let Some(list) = reg.by_tenant.get_mut(&key.0) {
                 for v in list.iter_mut() {
@@ -8617,6 +8643,351 @@ mod record_store_tests {
                 .expect_err("overflow view reports incomplete");
             assert!(err.to_string().contains("incomplete"), "got: {err}");
             assert!(!err.to_string().contains("non-retractable"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn begin_rebuilds_preserves_non_retractable_refusal_on_cluster_shards_only() {
+        let dir = TempDir::new("rebuild_preserves_refusal");
+        let make_def = |name: &str, metric: RollupMetricSpec| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![metric],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        };
+
+        let eng = IncrementalRollupEngine::new();
+        eng.create_view(make_def("v_max", RollupMetricSpec::max("cost_usd")))
+            .unwrap();
+        eng.create_view(make_def("v_count", RollupMetricSpec::count()))
+            .unwrap();
+        eng.create_view(make_def("v_sum", RollupMetricSpec::sum("cost_usd")))
+            .unwrap();
+
+        let sp_deleted = span(1, 1, "m1", 10.0, 1, false);
+        let sp_kept = span(2, 1, "m1", 5.0, 1, false);
+        feed(&eng, &[sp_deleted, sp_kept.clone()]);
+        feed(&eng, &[span(1, 1, "m1", 0.0, 2, true)]);
+
+        let err = eng
+            .query_rollup("v_max", "", None, &[])
+            .expect_err("deleted span must mark MAX view non-retractable");
+        assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        assert!(eng.query_rollup("v_count", "", None, &[]).is_ok());
+        assert!(eng.query_rollup("v_sum", "", None, &[]).is_ok());
+
+        for name in ["v_max", "v_count", "v_sum"] {
+            assert!(eng.mark_needs_rebuild("", name));
+        }
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+
+        for shard_level in [Some(1u32), Some(2), Some(3), None] {
+            let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            loaded.set_shard_apply_level(shard_level);
+            let fills = loaded.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 3);
+            for fill in &fills {
+                loaded
+                    .backfill_batch(fill, std::slice::from_ref(&sp_kept))
+                    .unwrap();
+                loaded.finish_backfill(fill).unwrap();
+            }
+
+            assert!(
+                loaded.query_rollup("v_count", "", None, &[]).is_ok(),
+                "shard_level={shard_level:?}: COUNT view must answer after rebuild"
+            );
+            assert!(
+                loaded.query_rollup("v_sum", "", None, &[]).is_ok(),
+                "shard_level={shard_level:?}: SUM view must answer after rebuild"
+            );
+            let max_res = loaded.query_rollup("v_max", "", None, &[]);
+            if shard_level.is_some() {
+                let err = max_res.expect_err("cluster shard rebuild must keep MAX refusal");
+                assert!(
+                    err.to_string().contains("non-retractable"),
+                    "shard_level={shard_level:?}: unexpected error: {err}"
+                );
+            } else {
+                assert!(
+                    max_res.is_ok(),
+                    "standalone rebuild must heal MAX view, got: {max_res:?}"
+                );
+            }
+        }
+
+        // Full rebuild from spans (erasure path) must still clear the mark even on a cluster shard.
+        for shard_level in [Some(2u32), Some(3)] {
+            let erasure_dir = TempDir::new("erasure_clears_refusal");
+            let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+            loaded.set_shard_apply_level(shard_level);
+            loaded
+                .rebuild_from_spans(&erasure_dir.snapshot(), None, |emit, _| {
+                    emit(std::slice::from_ref(&sp_kept))
+                })
+                .unwrap();
+            assert!(
+                loaded.query_rollup("v_max", "", None, &[]).is_ok(),
+                "shard_level={shard_level:?}: rebuild_from_spans must clear non-retractable mark"
+            );
+        }
+    }
+
+    #[test]
+    fn begin_rebuilds_defers_refusal_for_fill_misses_spans_and_failed_rebuilds() {
+        let max_evict_def = |name: &str| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 2,
+            created_ns: 0,
+        };
+
+        // Cases 1 & 2: fill_misses_spans == true with a live retraction that set both
+        // stale_non_retractable and max_lost_fill_bucket_ns (at shard levels 2 and 3).
+        // begin_rebuilds must NOT copy stale_non_retractable; it copies max_lost_fill_bucket_ns
+        // so finish_backfill of the complete rebuild decides against the final retained buckets.
+        for level in [2u32, crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL] {
+            // Case 1: complete rebuild brings newer buckets (3 & 4) that evict bucket 1 -> answers.
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(level));
+            let fill = eng.begin_backfill(max_evict_def("v_evicted")).unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(S, 1, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.fill_misses_spans);
+                assert!(st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            {
+                let st = fills[0].view.state.read().unwrap();
+                assert!(!st.fill_misses_spans);
+                assert!(
+                    !st.stale_non_retractable,
+                    "level={level}: begin_rebuilds must not copy stale_non_retractable from fill_misses_spans view"
+                );
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            assert!(
+                eng.query_rollup("v_evicted", "", None, &[]).is_ok(),
+                "level={level}: complete rebuild that evicts bucket 1 must answer"
+            );
+
+            // Case 2: complete rebuild keeps bucket 1 retained -> refuses.
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(level));
+            let fill = eng.begin_backfill(max_evict_def("v_retained")).unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(S, 1, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            {
+                let st = fills[0].view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    span(2, 1, "m1", 5.0, 1, false),
+                    span(3, 2, "m1", 6.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            let err = eng
+                .query_rollup("v_retained", "", None, &[])
+                .expect_err("complete rebuild retaining bucket 1 must refuse");
+            assert!(
+                err.to_string().contains("non-retractable"),
+                "level={level}: unexpected error: {err}"
+            );
+        }
+
+        // Case 3: fill_misses_spans == true with a lost fill row only (stale_non_retractable == false)
+        // at level 3: begin_rebuilds copies max_lost_fill_bucket_ns and finish_backfill decides.
+        {
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng.begin_backfill(max_evict_def("v_lost_only")).unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 4, "m1", 25.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.fill_misses_spans);
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            }
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            assert_eq!(
+                fills[0].view.state.read().unwrap().max_lost_fill_bucket_ns,
+                Some(BASE_NS + 4 * SEC)
+            );
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            let err = eng
+                .query_rollup("v_lost_only", "", None, &[])
+                .expect_err("retained lost-fill bucket 4 must refuse after complete rebuild");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        }
+
+        // Case 4: fail_rebuild after a normal or cold-retry fill leaves fill_misses_spans == false
+        // with max_lost_fill_bucket_ns still set; a subsequent begin_rebuilds carries it forward.
+        {
+            // Subcase 4a: normal fill fails -> retry rebuild retains bucket 4 -> refuses.
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_fail_retry_refuse"))
+                .unwrap();
+            feed(&eng, &[span(S, 4, "m1", 0.0, 2, true)]);
+            eng.backfill_batch(&fill, &[span(S, 4, "m1", 25.0, 1, false)])
+                .unwrap();
+            eng.fail_rebuild(&fill);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(!st.fill_misses_spans);
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + 4 * SEC));
+            }
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            assert_eq!(
+                fills[0].view.state.read().unwrap().max_lost_fill_bucket_ns,
+                Some(BASE_NS + 4 * SEC)
+            );
+            eng.backfill_batch(
+                &fills[0],
+                &[
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            let err = eng
+                .query_rollup("v_fail_retry_refuse", "", None, &[])
+                .expect_err("retry rebuild retaining lost bucket 4 must refuse");
+            assert!(err.to_string().contains("non-retractable"), "got: {err}");
+
+            // Subcase 4b: fill_misses_spans -> first begin_rebuilds fails -> second begin_rebuilds
+            // evicts bucket 1 -> answers.
+            let eng = IncrementalRollupEngine::new();
+            eng.set_shard_apply_level(Some(2));
+            let fill = eng
+                .begin_backfill(max_evict_def("v_cold_retry_evict"))
+                .unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(S, 1, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            let first = eng.begin_rebuilds().unwrap();
+            assert_eq!(first.len(), 1);
+            eng.fail_rebuild(&first[0]);
+            let second = eng.begin_rebuilds().unwrap();
+            assert_eq!(second.len(), 1);
+            {
+                let st = second[0].view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert_eq!(st.max_lost_fill_bucket_ns, Some(BASE_NS + SEC));
+            }
+            eng.backfill_batch(
+                &second[0],
+                &[
+                    span(2, 2, "m1", 5.0, 1, false),
+                    span(3, 3, "m1", 6.0, 1, false),
+                    span(4, 4, "m1", 7.0, 1, false),
+                ],
+            )
+            .unwrap();
+            eng.finish_backfill(&second[0]).unwrap();
+            assert!(
+                eng.query_rollup("v_cold_retry_evict", "", None, &[]).is_ok(),
+                "second retry rebuild that evicts bucket 1 must answer"
+            );
+        }
+
+        // Case 5: standalone server (shard_apply_level == None) with fill_misses_spans == true
+        // copies neither stale_non_retractable nor max_lost_fill_bucket_ns, so rebuild heals.
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(max_evict_def("v_standalone_cold"))
+                .unwrap();
+            eng.mark_fill_needing_rebuild(&fill).unwrap();
+            feed(
+                &eng,
+                &[
+                    span(S, 1, "m1", 20.0, 1, false),
+                    span(S, 1, "m1", 0.0, 2, true),
+                ],
+            );
+            eng.finish_backfill_needing_rebuild(&fill).unwrap();
+            let fills = eng.begin_rebuilds().unwrap();
+            assert_eq!(fills.len(), 1);
+            {
+                let st = fills[0].view.state.read().unwrap();
+                assert!(!st.stale_non_retractable);
+                assert!(st.max_lost_fill_bucket_ns.is_none());
+            }
+            eng.backfill_batch(&fills[0], &[span(2, 1, "m1", 5.0, 1, false)])
+                .unwrap();
+            eng.finish_backfill(&fills[0]).unwrap();
+            assert!(
+                eng.query_rollup("v_standalone_cold", "", None, &[]).is_ok(),
+                "standalone rebuild must heal even when fill_misses_spans recorded a lost bucket"
+            );
         }
     }
 
