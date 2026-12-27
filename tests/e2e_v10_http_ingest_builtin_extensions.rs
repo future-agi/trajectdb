@@ -1889,3 +1889,515 @@ fn test_select_added_column_default_case_12_select_matches_delete() {
         }
     }
 }
+
+#[test]
+fn test_select_added_column_default_case_7_plan_hints() {
+    use trajectdb::{EvalScore, ScoreSource, SpanId, TraceId};
+
+    let explain_text = |db: &TrajectDb, sql: &str| -> String {
+        db.query(&format!("EXPLAIN {sql}"))
+            .unwrap_or_else(|e| panic!("EXPLAIN {sql} failed: {e}"))
+            .rows[0][0]
+            .as_str()
+            .expect("explain string")
+            .to_string()
+    };
+
+    let names = |db: &TrajectDb, sql: &str| -> Vec<String> {
+        db.query(sql)
+            .unwrap_or_else(|e| panic!("{sql} failed: {e}"))
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().expect("name str").to_string())
+            .collect()
+    };
+
+    let put_score = |db: &TrajectDb, idx: usize, tid: TraceId, sid: SpanId| {
+        db.put_score(EvalScore {
+            score_id: format!("sc-c7-{idx}"),
+            trace_id: tid,
+            span_id: Some(sid),
+            name: "quality".into(),
+            value_num: Some(0.9),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: START_LLM_NS + idx as u64,
+            version_ns: START_LLM_NS + idx as u64,
+        })
+        .unwrap();
+    };
+
+    // 7a. `billed_cost` renamed to `cost`, filter `cost > 10`: 1 (not 0), before and after FLUSH,
+    // including vector ORDER BY, hybrid RRF, BM25 top-K, JOIN, and EXPLAIN.
+    for flush_before_rename in [false, true] {
+        let tdb = open_no_cache_db("case7_rename_cost", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+        });
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN billed_cost Float64")
+            .unwrap();
+        let tid = TraceId([0x71; 16]);
+        let mut s_hi = make_default_filter_span(
+            tid,
+            1,
+            None,
+            "s_hi",
+            "m_match",
+            START_LLM_NS,
+            "alpha needle match",
+            &[("billed_cost", JsonValue::Float(25.0))],
+        );
+        s_hi.cost_usd = 0.0;
+        s_hi.embedding = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        let mut s_lo = make_default_filter_span(
+            tid,
+            2,
+            None,
+            "s_lo",
+            "m_other",
+            START_RERANK_NS,
+            "beta needle other",
+            &[("billed_cost", JsonValue::Float(2.0))],
+        );
+        s_lo.cost_usd = 0.0;
+        s_lo.embedding = Some(vec![0.0, 1.0, 0.0, 0.0]);
+        tdb.db.ingest_spans(vec![s_hi, s_lo]).unwrap();
+        put_score(&tdb.db, 1, tid, SpanId(1u64.to_be_bytes()));
+        put_score(&tdb.db, 2, tid, SpanId(2u64.to_be_bytes()));
+
+        if flush_before_rename {
+            flush_to_segments(&tdb, "case7_rename_cost_pre");
+        }
+        tdb.db
+            .query("ALTER TABLE spans RENAME COLUMN billed_cost TO cost")
+            .unwrap();
+
+        let stages: &[bool] = if flush_before_rename {
+            &[true]
+        } else {
+            &[false, true]
+        };
+        for &flushed in stages {
+            if flushed && !flush_before_rename {
+                flush_to_segments(&tdb, "case7_rename_cost_post");
+            }
+            assert_eq!(
+                count(&tdb.db, "SELECT count() FROM spans WHERE cost > 10").unwrap(),
+                1,
+                "7a (flush_before_rename={flush_before_rename}, flushed={flushed}): count"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE cost > 10 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5",
+                ),
+                vec!["s_hi"],
+                "7a (flush_before_rename={flush_before_rename}, flushed={flushed}): vector top-k"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE cost > 10 ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 5",
+                ),
+                vec!["s_hi"],
+                "7a (flush_before_rename={flush_before_rename}, flushed={flushed}): hybrid RRF"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE cost > 10 ORDER BY BM25('needle') DESC LIMIT 5",
+                ),
+                vec!["s_hi"],
+                "7a (flush_before_rename={flush_before_rename}, flushed={flushed}): BM25 top-k"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.cost > 10 AND s.output_text != ''",
+                )
+                .unwrap(),
+                1,
+                "7a (flush_before_rename={flush_before_rename}, flushed={flushed}): join"
+            );
+            if flushed {
+                let ex = explain_text(&tdb.db, "SELECT name FROM spans WHERE cost > 10");
+                assert!(
+                    ex.contains("pruned_by_zonemap_or_bloom=0, scanned=1"),
+                    "7a EXPLAIN must not prune segment for renamed cost: {ex}"
+                );
+                let ex_model = explain_text(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE cost > 10 AND model = 'm_match'",
+                );
+                assert!(
+                    ex_model.contains("Filter.model = 'm_match'")
+                        && ex_model.contains("zonemap=true")
+                        && ex_model.contains("pruned_by_zonemap_or_bloom=0, scanned=1"),
+                    "7a EXPLAIN must keep sibling model hint: {ex_model}"
+                );
+                let ex_model_miss = explain_text(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE cost > 10 AND model = 'no_such_model'",
+                );
+                assert!(
+                    ex_model_miss.contains("pruned_by_zonemap_or_bloom=1, scanned=0"),
+                    "7a EXPLAIN must still prune on non-matching sibling model hint: {ex_model_miss}"
+                );
+                let ex_hyb = explain_text(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE cost > 10 ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 5",
+                );
+                assert!(
+                    ex_hyb.contains("HybridOrder(")
+                        && ex_hyb.contains("HybridSearchPlan(")
+                        && ex_hyb.contains("pruned_by_zonemap_or_bloom=0, scanned=1"),
+                    "7a hybrid EXPLAIN must keep hybrid plan and recount segments: {ex_hyb}"
+                );
+            }
+        }
+    }
+
+    // 7b. `cost Float64 DEFAULT 0` cleared, filter `cost < 1`: 1 (not 0), before and after FLUSH.
+    for flush_before_clear in [false, true] {
+        let tdb = open_no_cache_db("case7_clear_cost", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+        });
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN cost Float64 DEFAULT 0")
+            .unwrap();
+        let tid = TraceId([0x72; 16]);
+        let mut sp = make_default_filter_span(
+            tid,
+            1,
+            None,
+            "s_cleared",
+            "m_clear",
+            START_LLM_NS,
+            "clear needle",
+            &[("cost", JsonValue::Float(50.0))],
+        );
+        sp.cost_usd = 50.0;
+        sp.embedding = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        tdb.db.ingest_spans(vec![sp]).unwrap();
+        if flush_before_clear {
+            flush_to_segments(&tdb, "case7_clear_cost_pre");
+        }
+        tdb.db.query("ALTER TABLE spans CLEAR COLUMN cost").unwrap();
+
+        let stages: &[bool] = if flush_before_clear {
+            &[true]
+        } else {
+            &[false, true]
+        };
+        for &flushed in stages {
+            if flushed && !flush_before_clear {
+                flush_to_segments(&tdb, "case7_clear_cost_post");
+            }
+            assert_eq!(
+                count(&tdb.db, "SELECT count() FROM spans WHERE cost < 1").unwrap(),
+                1,
+                "7b (flush_before_clear={flush_before_clear}, flushed={flushed}): count"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE cost < 1 ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5",
+                ),
+                vec!["s_cleared"],
+                "7b (flush_before_clear={flush_before_clear}, flushed={flushed}): vector top-k"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE cost < 1 ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 5",
+                ),
+                vec!["s_cleared"],
+                "7b (flush_before_clear={flush_before_clear}, flushed={flushed}): hybrid RRF"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE cost < 1 ORDER BY BM25('needle') DESC LIMIT 5",
+                ),
+                vec!["s_cleared"],
+                "7b (flush_before_clear={flush_before_clear}, flushed={flushed}): BM25 top-k"
+            );
+            if flushed {
+                let ex = explain_text(&tdb.db, "SELECT name FROM spans WHERE cost < 1");
+                assert!(
+                    ex.contains("pruned_by_zonemap_or_bloom=0, scanned=1"),
+                    "7b EXPLAIN must not prune segment for cleared cost: {ex}"
+                );
+            }
+        }
+    }
+
+    // 7c. `ext_user` renamed to `end_user_id`, filter `end_user_id = 'alice'`: 1 (not 0), before
+    // and after FLUSH.
+    for flush_before_rename in [false, true] {
+        let tdb = open_no_cache_db("case7_rename_user", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+        });
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN ext_user String")
+            .unwrap();
+        let tid = TraceId([0x73; 16]);
+        let mut s_alice = make_default_filter_span(
+            tid,
+            1,
+            None,
+            "s_alice",
+            "m_user",
+            START_LLM_NS,
+            "alice needle",
+            &[("ext_user", JsonValue::String("alice".into()))],
+        );
+        s_alice.user_id = String::new();
+        s_alice.embedding = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        let mut s_bob = make_default_filter_span(
+            tid,
+            2,
+            None,
+            "s_bob",
+            "m_user",
+            START_RERANK_NS,
+            "bob needle",
+            &[("ext_user", JsonValue::String("bob".into()))],
+        );
+        s_bob.user_id = String::new();
+        s_bob.embedding = Some(vec![0.0, 1.0, 0.0, 0.0]);
+        tdb.db.ingest_spans(vec![s_alice, s_bob]).unwrap();
+        if flush_before_rename {
+            flush_to_segments(&tdb, "case7_rename_user_pre");
+        }
+        tdb.db
+            .query("ALTER TABLE spans RENAME COLUMN ext_user TO end_user_id")
+            .unwrap();
+
+        let stages: &[bool] = if flush_before_rename {
+            &[true]
+        } else {
+            &[false, true]
+        };
+        for &flushed in stages {
+            if flushed && !flush_before_rename {
+                flush_to_segments(&tdb, "case7_rename_user_post");
+            }
+            assert_eq!(
+                count(&tdb.db, "SELECT count() FROM spans WHERE end_user_id = 'alice'").unwrap(),
+                1,
+                "7c (flush_before_rename={flush_before_rename}, flushed={flushed}): count"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE end_user_id = 'alice' ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5",
+                ),
+                vec!["s_alice"],
+                "7c (flush_before_rename={flush_before_rename}, flushed={flushed}): vector top-k"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE end_user_id = 'alice' ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 5",
+                ),
+                vec!["s_alice"],
+                "7c (flush_before_rename={flush_before_rename}, flushed={flushed}): hybrid RRF"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE end_user_id = 'alice' ORDER BY BM25('needle') DESC LIMIT 5",
+                ),
+                vec!["s_alice"],
+                "7c (flush_before_rename={flush_before_rename}, flushed={flushed}): BM25 top-k"
+            );
+            if flushed {
+                let ex = explain_text(&tdb.db, "SELECT name FROM spans WHERE end_user_id = 'alice'");
+                assert!(
+                    ex.contains("pruned_by_zonemap_or_bloom=0, scanned=1")
+                        && ex.contains("bloom=false")
+                        && !ex.contains("Filter.user_id"),
+                    "7c EXPLAIN must drop renamed user_id bloom hint: {ex}"
+                );
+            }
+        }
+    }
+
+    // 7d. `project_id String DEFAULT 'p1'`, spans none and `p2`, `FROM spans s WHERE s.project_id = 'p1'`: 1
+    // (plus non-aliased, vector ORDER BY, hybrid RRF, BM25 top-K, JOIN, and EXPLAIN).
+    {
+        let tdb = open_no_cache_db("case7_default_project", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+        });
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+            .unwrap();
+        let tid = TraceId([0x74; 16]);
+        let mut s_none = make_default_filter_span(
+            tid,
+            1,
+            None,
+            "s_none",
+            "m_proj",
+            START_LLM_NS,
+            "proj needle default",
+            &[],
+        );
+        s_none.embedding = Some(vec![1.0, 0.0, 0.0, 0.0]);
+        let mut s_p2 = make_default_filter_span(
+            tid,
+            2,
+            None,
+            "s_p2",
+            "m_proj",
+            START_RERANK_NS,
+            "proj needle other",
+            &[("project_id", JsonValue::String("p2".into()))],
+        );
+        s_p2.embedding = Some(vec![0.0, 1.0, 0.0, 0.0]);
+        tdb.db.ingest_spans(vec![s_none, s_p2]).unwrap();
+        put_score(&tdb.db, 1, tid, SpanId(1u64.to_be_bytes()));
+        put_score(&tdb.db, 2, tid, SpanId(2u64.to_be_bytes()));
+
+        for flushed in [false, true] {
+            if flushed {
+                flush_to_segments(&tdb, "case7_default_project");
+            }
+            assert_eq!(
+                count(&tdb.db, "SELECT count() FROM spans s WHERE s.project_id = 'p1'").unwrap(),
+                1,
+                "7d (flushed={flushed}): aliased default project_id"
+            );
+            assert_eq!(
+                count(&tdb.db, "SELECT count() FROM spans WHERE project_id = 'p1'").unwrap(),
+                1,
+                "7d (flushed={flushed}): bare default project_id"
+            );
+            assert_eq!(
+                count(&tdb.db, "SELECT count() FROM spans s WHERE s.project_id = 'p2'").unwrap(),
+                1,
+                "7d (flushed={flushed}): explicit non-default project_id"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT s.name FROM spans s WHERE s.project_id = 'p1' ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5",
+                ),
+                vec!["s_none"],
+                "7d (flushed={flushed}): aliased vector top-k"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE project_id = 'p1' ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 5",
+                ),
+                vec!["s_none"],
+                "7d (flushed={flushed}): hybrid RRF"
+            );
+            assert_eq!(
+                names(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE project_id = 'p1' ORDER BY BM25('needle') DESC LIMIT 5",
+                ),
+                vec!["s_none"],
+                "7d (flushed={flushed}): BM25 top-k"
+            );
+            assert_eq!(
+                count(
+                    &tdb.db,
+                    "SELECT count() FROM spans s INNER JOIN scores sc ON s.span_id = sc.span_id WHERE s.project_id = 'p1'",
+                )
+                .unwrap(),
+                1,
+                "7d (flushed={flushed}): join"
+            );
+            if flushed {
+                let ex_p1 = explain_text(
+                    &tdb.db,
+                    "SELECT s.name FROM spans s WHERE s.project_id = 'p1'",
+                );
+                assert!(
+                    ex_p1.contains("pruned_by_zonemap_or_bloom=0, scanned=1")
+                        && ex_p1.contains("bloom=false"),
+                    "7d EXPLAIN for default p1 must drop project_id bloom hint: {ex_p1}"
+                );
+                let ex_hyb = explain_text(
+                    &tdb.db,
+                    "SELECT name FROM spans WHERE project_id = 'p1' ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 5",
+                );
+                assert!(
+                    ex_hyb.contains("HybridOrder(")
+                        && ex_hyb.contains("HybridSearchPlan(")
+                        && ex_hyb.contains("pruned_by_zonemap_or_bloom=0, scanned=1"),
+                    "7d hybrid EXPLAIN must keep hybrid plan and recount segments: {ex_hyb}"
+                );
+            }
+        }
+    }
+
+    // 7e. Non-default `project_id = 'p2'` keeps its bloom hint and prunes segments that only
+    // store other projects (`p3` + missing), while default `project_id = 'p1'` scans the segment.
+    {
+        let tdb = open_no_cache_db("case7_non_default_prunes", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+        });
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+            .unwrap();
+        let tid = TraceId([0x75; 16]);
+        let s_none = make_default_filter_span(
+            tid,
+            1,
+            None,
+            "s_none_only",
+            "m_proj",
+            START_LLM_NS,
+            "only default",
+            &[],
+        );
+        let s_p3 = make_default_filter_span(
+            tid,
+            2,
+            None,
+            "s_p3",
+            "m_proj",
+            START_RERANK_NS,
+            "other project",
+            &[("project_id", JsonValue::String("p3".into()))],
+        );
+        tdb.db.ingest_spans(vec![s_none, s_p3]).unwrap();
+        flush_to_segments(&tdb, "case7_non_default_prunes");
+        let ex_p2 = explain_text(
+            &tdb.db,
+            "SELECT s.name FROM spans s WHERE s.project_id = 'p2'",
+        );
+        assert!(
+            ex_p2.contains("pruned_by_zonemap_or_bloom=1, scanned=0")
+                && ex_p2.contains("bloom=true"),
+            "7e EXPLAIN for non-default p2 must keep bloom pruning: {ex_p2}"
+        );
+        assert_eq!(
+            count(&tdb.db, "SELECT count() FROM spans s WHERE s.project_id = 'p2'").unwrap(),
+            0
+        );
+        let ex_p1 = explain_text(
+            &tdb.db,
+            "SELECT s.name FROM spans s WHERE s.project_id = 'p1'",
+        );
+        assert!(
+            ex_p1.contains("pruned_by_zonemap_or_bloom=0, scanned=1")
+                && ex_p1.contains("bloom=false"),
+            "7e EXPLAIN for default p1 must drop bloom pruning: {ex_p1}"
+        );
+        assert_eq!(
+            count(&tdb.db, "SELECT count() FROM spans s WHERE s.project_id = 'p1'").unwrap(),
+            1
+        );
+    }
+}
