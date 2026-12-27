@@ -43212,9 +43212,10 @@ impl TrajectDb {
             spans,
             &[],
             SpanWriteSource::Versioned,
-            None,
-            None,
-            if_erase_seq,
+            LwwIngestOptions {
+                if_erase_seq,
+                ..Default::default()
+            },
         )?;
         Ok(live_ids)
     }
@@ -43272,12 +43273,11 @@ impl TrajectDb {
             spans,
             &[],
             SpanWriteSource::StoredRow,
-            None,
             LwwIngestOptions {
+                if_erase_seq,
                 keep_newer: !replicated,
                 ..Default::default()
             },
-            if_erase_seq,
         )?;
         Ok(live_ids)
     }
@@ -43445,12 +43445,10 @@ impl TrajectDb {
             spans,
             &write_policies,
             SpanWriteSource::Versioned,
-            None,
             LwwIngestOptions {
                 allow_equal_version_replace: Some(repair_keys),
                 ..Default::default()
             },
-            None,
         );
         self.flush_wan_lww_feed();
         let (live_ids, _) = res?;
@@ -44476,10 +44474,11 @@ impl TrajectDb {
             spans,
             &[],
             SpanWriteSource::Versioned,
-            Some(proven_winners),
-            Some(wan_tenants),
-            LwwIngestOptions::default(),
-            None,
+            LwwIngestOptions {
+                wan_proven_winners: Some(proven_winners),
+                wan_tenants: Some(wan_tenants),
+                ..Default::default()
+            },
         )
     }
 
@@ -44494,9 +44493,10 @@ impl TrajectDb {
             spans,
             write_rls_policies,
             source,
-            wan_tenants,
-            LwwIngestOptions::default(),
-            None,
+            LwwIngestOptions {
+                wan_tenants,
+                ..Default::default()
+            },
         )
     }
 
@@ -44505,9 +44505,7 @@ impl TrajectDb {
         spans: Vec<Span>,
         write_rls_policies: &[RlsPolicy],
         source: SpanWriteSource,
-        wan_tenants: Option<&[String]>,
         options: LwwIngestOptions<'_>,
-        if_erase_seq: Option<u64>,
     ) -> Result<(Vec<(TraceId, SpanId)>, usize)> {
         let guard = self.lock_dedup_import()?;
         let out = self.ingest_spans_lww_with_guard(
@@ -44515,28 +44513,23 @@ impl TrajectDb {
             spans,
             write_rls_policies,
             source,
-            None,
-            wan_tenants,
             options,
-            if_erase_seq,
         )?;
         drop(guard);
         out.finish_stateless_rollup_publish(self);
         Ok((out.live_ids, out.applied_tombstones))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn ingest_spans_lww_with_guard(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
         mut spans: Vec<Span>,
         write_rls_policies: &[RlsPolicy],
         source: SpanWriteSource,
-        wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
-        wan_tenants: Option<&[String]>,
         options: LwwIngestOptions<'_>,
-        if_erase_seq: Option<u64>,
     ) -> Result<LwwIngestOutcome> {
+        let wan_tenants = options.wan_tenants;
+        let if_erase_seq = options.if_erase_seq;
         self.ensure_writable()?;
         if spans.is_empty() {
             if if_erase_seq.is_some() {
@@ -44595,9 +44588,7 @@ impl TrajectDb {
             write_rls_policies,
             &writer_rls_scope,
             source,
-            wan_proven_winners,
             options,
-            if_erase_seq,
             true,
         )?;
         let mut outcome = first.outcome;
@@ -44617,9 +44608,7 @@ impl TrajectDb {
                         write_rls_policies,
                         &writer_rls_scope,
                         source,
-                        wan_proven_winners,
                         options,
-                        if_erase_seq,
                         false,
                     )?;
                     outcome.extend(part_res.outcome);
@@ -44636,9 +44625,7 @@ impl TrajectDb {
                     write_rls_policies,
                     &writer_rls_scope,
                     source,
-                    wan_proven_winners,
                     options,
-                    if_erase_seq,
                     false,
                 )?;
                 outcome.extend(part_res.outcome);
@@ -44652,9 +44639,7 @@ impl TrajectDb {
                 write_rls_policies,
                 &writer_rls_scope,
                 source,
-                wan_proven_winners,
                 options,
-                if_erase_seq,
                 false,
             )?;
             outcome.extend(del_res.outcome);
@@ -44670,12 +44655,12 @@ impl TrajectDb {
         write_rls_policies: &[RlsPolicy],
         writer_rls_scope: &str,
         source: SpanWriteSource,
-        wan_proven_winners: Option<&HashSet<SpanLwwKey>>,
         options: LwwIngestOptions<'_>,
-        if_erase_seq: Option<u64>,
         split_hydrated: bool,
     ) -> Result<LwwIngestPartResult> {
         use crate::storage::columnar_seg::ColMask;
+        let wan_proven_winners = options.wan_proven_winners;
+        let if_erase_seq = options.if_erase_seq;
 
         // Phase 1: Collapse duplicate `SpanLwwKey` (tenant_scope + trace_id + span_id + raw_span_id)
         // within the incoming batch in O(|batch|) using the canonical version-ordered partial merger.
@@ -44790,9 +44775,7 @@ impl TrajectDb {
                         write_rls_policies,
                         writer_rls_scope,
                         source,
-                        wan_proven_winners,
                         options,
-                        if_erase_seq,
                         false,
                     )?;
                     Some(pre_res.outcome)
@@ -45978,9 +45961,7 @@ impl TrajectDb {
                 write_rls_policies,
                 writer_rls_scope,
                 source,
-                wan_proven_winners,
                 options,
-                if_erase_seq,
                 false,
             )?;
             Some(pre_res.outcome)
@@ -72306,7 +72287,10 @@ impl LwwIngestPartResult {
 /// Options controlling LWW span ingest behavior across callers.
 #[derive(Default, Clone, Copy)]
 struct LwwIngestOptions<'a> {
+    wan_proven_winners: Option<&'a HashSet<SpanLwwKey>>,
+    wan_tenants: Option<&'a [String]>,
     allow_equal_version_replace: Option<&'a HashSet<SpanLwwKey>>,
+    if_erase_seq: Option<u64>,
     keep_newer: bool,
 }
 
