@@ -1802,3 +1802,54 @@ fn rollup_two_part_span_with_records_in_run_files_survives_reopen() {
     assert_eq!(qr.rows[0][0].as_i64(), Some(1));
     assert_eq!(qr.rows[0][1].as_i64(), Some(1));
 }
+
+
+static LWW_DELETE_FEED_PAUSES: Mutex<Vec<(u64, Pause)>> = Mutex::new(Vec::new());
+static PLAIN_WRITE_FEED_PAUSES: Mutex<Vec<(u64, Pause)>> = Mutex::new(Vec::new());
+
+fn pause_on_hook(table: &Mutex<Vec<(u64, Pause)>>, instance_id: u64) {
+    let pause = {
+        let mut pauses = table.lock().unwrap_or_else(|p| p.into_inner());
+        pauses
+            .iter()
+            .position(|(id, _)| *id == instance_id)
+            .map(|i| pauses.swap_remove(i).1)
+    };
+    if let Some((reached, resume)) = pause {
+        let _ = reached.send(());
+        let _ = resume.recv_timeout(Duration::from_secs(120));
+    }
+}
+
+fn arm_pause_hook(
+    table: &Mutex<Vec<(u64, Pause)>>,
+    db: &TrajectDb,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    table
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((db.instance_id, (reached_tx, resume_rx)));
+    (reached_rx, resume_tx)
+}
+
+pub(super) fn pause_lww_delete_before_rollup_feed(instance_id: u64) {
+    pause_on_hook(&LWW_DELETE_FEED_PAUSES, instance_id);
+}
+
+pub(super) fn pause_plain_write_before_rollup_feed(instance_id: u64) {
+    pause_on_hook(&PLAIN_WRITE_FEED_PAUSES, instance_id);
+}
+
+pub(crate) fn pause_next_lww_delete_before_rollup_feed(
+    db: &TrajectDb,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    arm_pause_hook(&LWW_DELETE_FEED_PAUSES, db)
+}
+
+pub(crate) fn pause_next_plain_write_before_rollup_feed(
+    db: &TrajectDb,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    arm_pause_hook(&PLAIN_WRITE_FEED_PAUSES, db)
+}

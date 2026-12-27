@@ -845,6 +845,15 @@ pub const LEVEL_VOICE_TELEMETRY_NULLS: u32 = 3;
 /// `v1.13.2` rollup registration and group-count-only eviction semantics.
 pub const LEVEL_ROLLUP_BUDGET_AND_VALIDATION: u32 = 3;
 
+/// First level at which a filling or rebuilding rollup view with a non-retractable metric
+/// (`MIN`, `MAX`, `DDSKETCH`, or `HLL`) marks itself stale (`stale_non_retractable`) when a
+/// stored live row from the pinned snapshot loses to a newer view record (including a live row
+/// hidden by an LWW delete mark whose delete reached the view) and would have matched `WHERE`,
+/// fallen in a retained bucket, and contributed a value to a non-retractable metric. Below this
+/// level (levels 1 and 2) and on standalone servers without a shard apply level, filling views
+/// preserve the earlier behavior.
+pub const LEVEL_ROLLUP_FILL_REFUSAL: u32 = 3;
+
 /// First level at which Multi-Raft apply treats PCM16 codec aliases (`pcm_s16le`, `s16le`, `l16`,
 /// `pcm`) as PCM16 audio during media chunk append. Below it, replicated apply matches only exact
 /// `"pcm16"` at append (storing aliases as `RawLz4`, identical to `v1.13.2`), while read-only WAV
