@@ -1,5 +1,10 @@
 //! Two-pass, bounded-memory visible-span selection for general `DELETE FROM spans WHERE` and
-//! `ALTER TABLE spans DELETE WHERE` outside replicated Multi-Raft entries.
+//! `ALTER TABLE spans DELETE WHERE` on standalone stores and inside replicated Multi-Raft entries
+//! at apply level 3 and above.
+//!
+//! When Pass 1 finds no repeated tracked IDs and the store has no active LWW tombstones or LWW
+//! attributes in mounted segments or the memtable, selection stops after Pass 1 (`Ok(None)`) so
+//! the caller uses the single-pass per-row delete loop.
 //!
 //! When a store may hold multiple physical copies of a span:
 //! - Pass 1 scans tracked 24-byte `(trace_id, span_id)` identities across mounted segments and
@@ -363,7 +368,7 @@ impl MultiRowPartitions {
         resolved: &HashMap<SpanLwwKey, u64>,
         surviving_visible: &HashSet<SpanLwwKey>,
         qctx: Option<&QueryExecutionContext>,
-        eval_visible: &mut impl FnMut(&mut Span) -> Result<bool>,
+        eval_visible: &mut impl FnMut(&mut Span, bool) -> Result<bool>,
         out: &mut MultiFinishOut<'_>,
     ) -> Result<()> {
         Self::visit_frame_records(bytes, qctx, |source_order, _row_ordinal, row_bytes| {
@@ -377,7 +382,7 @@ impl MultiRowPartitions {
             }
             if let Some(&tv) = resolved.get(&key)
                 && span_lww_version(&sp) <= tv
-                && eval_visible(&mut sp)?
+                && eval_visible(&mut sp, true)?
             {
                 let id = pack_ivf_id(sp.trace_id, sp.span_id);
                 let visible_survives = surviving_visible.contains(&key);
@@ -395,7 +400,7 @@ impl MultiRowPartitions {
         mut self,
         tomb_snap: Option<(&LwwTombstoneSnapshot, Option<&KeyRing>)>,
         qctx: Option<&QueryExecutionContext>,
-        eval_visible: &mut impl FnMut(&mut Span) -> Result<bool>,
+        eval_visible: &mut impl FnMut(&mut Span, bool) -> Result<bool>,
         out: &mut MultiFinishOut<'_>,
     ) -> Result<(u64, usize)> {
         let rows_added = self.rows_added;
@@ -449,7 +454,7 @@ impl MultiRowPartitions {
                 if del {
                     continue;
                 }
-                if eval_visible(&mut merged_sp)? {
+                if eval_visible(&mut merged_sp, false)? {
                     out.multi_id_filter
                         .insert(pack_ivf_id(key.trace_id, key.span_id));
                     if out.multi_keys.insert(key) {
@@ -519,7 +524,7 @@ fn flush_unique_tomb_batch(
     tombs: &LwwTombstoneSnapshot,
     tomb_kr: Option<&KeyRing>,
     qctx: Option<&QueryExecutionContext>,
-    eval_visible: &mut impl FnMut(&mut Span) -> Result<bool>,
+    eval_visible: &mut impl FnMut(&mut Span, bool) -> Result<bool>,
     out: &mut UniqueBatchOut<'_>,
 ) -> Result<()> {
     if batch.is_empty() {
@@ -534,7 +539,7 @@ fn flush_unique_tomb_batch(
         let shadowed = resolved
             .get(&key)
             .is_some_and(|&tv| span_lww_version(&sp) <= tv);
-        if eval_visible(&mut sp)? {
+        if eval_visible(&mut sp, shadowed)? {
             if shadowed {
                 out.hidden_unique_ids.insert(id);
             } else {
@@ -549,15 +554,19 @@ fn flush_unique_tomb_batch(
     Ok(())
 }
 
-/// Select all visible tracked span keys matching `eval_visible` across segments (ordered via
-/// `in_write_order_or_id()`, matching `SELECT`) and the memtable, honoring inline delete markers
-/// and active LWW tombstones.
+/// Select all visible tracked span keys matching `eval_visible(span, under_delete_mark)` across
+/// segments (ordered via `in_write_order_or_id()`, matching `SELECT`) and the memtable, honoring
+/// inline delete markers and active LWW tombstones.
+///
+/// Returns `Ok(None)` right after Pass 1 when no tracked ID repeats and there are no active LWW
+/// tombstones or LWW attributes in mounted segments or the memtable, signalling the caller to run
+/// the single-pass per-row delete loop instead of decoding every row twice.
 pub(super) fn select_visible(
     storage_root: &Path,
     db: &DbInner,
     qctx: Option<&QueryExecutionContext>,
-    eval_visible: impl FnMut(&mut Span) -> Result<bool>,
-) -> Result<VisibleDeleteSelection> {
+    eval_visible: impl FnMut(&mut Span, bool) -> Result<bool>,
+) -> Result<Option<VisibleDeleteSelection>> {
     select_visible_with_options(storage_root, db, qctx, SpillOptions::default(), eval_visible)
 }
 
@@ -566,8 +575,8 @@ pub(super) fn select_visible_with_options(
     db: &DbInner,
     qctx: Option<&QueryExecutionContext>,
     spill_opts: SpillOptions,
-    mut eval_visible: impl FnMut(&mut Span) -> Result<bool>,
-) -> Result<VisibleDeleteSelection> {
+    mut eval_visible: impl FnMut(&mut Span, bool) -> Result<bool>,
+) -> Result<Option<VisibleDeleteSelection>> {
     let mem_snap = db.snapshot_all_memtable();
     let ordered_segs = db.columnar.in_write_order_or_id();
 
@@ -577,7 +586,7 @@ pub(super) fn select_visible_with_options(
             acc.saturating_add(seg.live_row_count())
         });
     if total_rows == 0 {
-        return Ok(VisibleDeleteSelection {
+        return Ok(Some(VisibleDeleteSelection {
             unique_ids: HashSet::new(),
             hidden_unique_ids: HashSet::new(),
             multi_keys: HashSet::new(),
@@ -589,7 +598,7 @@ pub(super) fn select_visible_with_options(
             buffered_multi_rows: 0,
             #[cfg(test)]
             spilled_frames: 0,
-        });
+        }));
     }
 
     // Pass 1: mark every tracked 24-byte `(trace_id, span_id)` in `seen` and `again`.
@@ -641,6 +650,17 @@ pub(super) fn select_visible_with_options(
         }
     }
     let repeat_filter = bit_tables.finish_marking();
+
+    // When no tracked ID repeats and the store has no active LWW tombstones or LWW attributes in
+    // segments or the memtable, every live row is its own unique visible span: stop after Pass 1
+    // and let the caller run the single-pass per-row loop without decoding every row twice.
+    if repeat_filter.dup_hits == 0
+        && !db.has_active_lww_tombstones()
+        && !super::store_may_hold_lww_rows(&db.columnar)
+        && !db.memtable_has_lww_attrs()
+    {
+        return Ok(None);
+    }
 
     // Pass 2: test unique-ID rows immediately (keeping only their 24-byte ID on a match),
     // and route multi-occurrence rows into hash-partitioned spill buffers.
@@ -709,7 +729,7 @@ pub(super) fn select_visible_with_options(
                 }
                 return Ok(());
             }
-            if eval_visible(&mut sp)? {
+            if eval_visible(&mut sp, false)? {
                 unique_ids.insert(*id);
                 visible_count = visible_count.saturating_add(1);
             }
@@ -723,7 +743,7 @@ pub(super) fn select_visible_with_options(
         }
         if sp.trace_id.is_zero() && sp.span_id.is_zero() {
             let mut tmp = (**sp).clone();
-            if eval_visible(&mut tmp)? {
+            if eval_visible(&mut tmp, false)? {
                 mem_has_match = true;
                 has_untracked_segment_rows = true;
             }
@@ -762,7 +782,7 @@ pub(super) fn select_visible_with_options(
             }
             continue;
         }
-        if eval_visible(&mut tmp)? {
+        if eval_visible(&mut tmp, false)? {
             unique_ids.insert(id);
             visible_count = visible_count.saturating_add(1);
             mem_has_match = true;
@@ -827,7 +847,7 @@ pub(super) fn select_visible_with_options(
         });
     }
 
-    Ok(VisibleDeleteSelection {
+    Ok(Some(VisibleDeleteSelection {
         unique_ids,
         hidden_unique_ids,
         multi_keys,
@@ -839,7 +859,7 @@ pub(super) fn select_visible_with_options(
         buffered_multi_rows,
         #[cfg(test)]
         spilled_frames: _spilled_frames,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -991,7 +1011,9 @@ mod tests {
             db.ingest_spans(vec![sp1_v2, sp2_v3])?;
 
             let inner = db.inner.read().unwrap();
-            let pred = |sp: &mut Span| Ok(sp.name == "alpha" && sp.status.as_str() == "ERROR");
+            let pred = |sp: &mut Span, _under_mark: bool| {
+                Ok(sp.name == "alpha" && sp.status.as_str() == "ERROR")
+            };
 
             let in_mem = select_visible_with_options(
                 &db.storage_root,
@@ -1002,7 +1024,8 @@ mod tests {
                     force_frame_bytes: Some(SINGLE_PART_SPILL_BYTES),
                 },
                 pred,
-            )?;
+            )?
+            .expect("multi-version store must run Pass 2");
             assert_eq!(in_mem.spilled_frames, 0, "in-memory baseline must not spill");
 
             let spilled = select_visible_with_options(
@@ -1014,7 +1037,8 @@ mod tests {
                     force_frame_bytes: Some(1),
                 },
                 pred,
-            )?;
+            )?
+            .expect("multi-version store must run Pass 2");
             assert!(
                 spilled.spilled_frames >= 4,
                 "forced-spill run must spill every multi-row record, got {}",
@@ -1061,15 +1085,16 @@ mod tests {
         // Already-expired wall-clock deadline must NOT abort Pass 1/Pass 2 scan.
         let mut expired_ctx = QueryExecutionContext::new(Some(1), 64 * 1024 * 1024, None);
         expired_ctx.deadline = Some(Instant::now() - Duration::from_secs(10));
-        let sel = select_visible(&db.storage_root, &inner, Some(&expired_ctx), |sp| {
+        let sel = select_visible(&db.storage_root, &inner, Some(&expired_ctx), |sp, _| {
             Ok(sp.status.as_str() == "ERROR")
-        })?;
+        })?
+        .expect("repeated-ID store must run Pass 2");
         assert_eq!(sel.visible_count, 1);
 
         // Explicit KILL / cancel flag MUST abort Pass 1 cleanly before mutation.
         let cancelled_ctx = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
         cancelled_ctx.cancel.store(true, Ordering::Release);
-        let err = select_visible(&db.storage_root, &inner, Some(&cancelled_ctx), |sp| {
+        let err = select_visible(&db.storage_root, &inner, Some(&cancelled_ctx), |sp, _| {
             Ok(sp.status.as_str() == "ERROR")
         })
         .err()
@@ -1135,9 +1160,10 @@ mod tests {
         // Verify select_visible flags `has_untracked_segment_rows = true`.
         {
             let inner = db.inner.read().unwrap();
-            let sel = select_visible(&db.storage_root, &inner, None, |sp| {
+            let sel = select_visible(&db.storage_root, &inner, None, |sp, _| {
                 Ok(sp.name == "zero_drop")
-            })?;
+            })?
+            .expect("store with repeated tracked ID must run Pass 2");
             assert!(sel.has_untracked_segment_rows);
             assert!(sel.unique_ids.is_empty());
             assert!(sel.multi_keys.is_empty());
@@ -1267,6 +1293,211 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn select_visible_stops_after_pass1_when_no_repeats_or_lww() -> Result<()> {
+        // 1. Unique IDs in segments + memtable, no tombstones, no LWW attrs -> Ok(None), 0 eval calls.
+        let dir = temp_dir("pass1_bailout");
+        let db = TrajectDb::open(test_cfg(&dir, None))?;
+        db.ingest_spans(vec![parse_span(
+            r#"{"trace_id":"91919191919191919191919191919191","span_id":"9191919191919191","name":"u1","status":"OK","start_ns":1700000001000000000}"#,
+        )])?;
+        db.flush()?;
+        db.ingest_spans(vec![parse_span(
+            r#"{"trace_id":"92929292929292929292929292929292","span_id":"9292929292929292","name":"u2","status":"ERROR","start_ns":1700000001100000000}"#,
+        )])?;
+        {
+            let inner = db.inner.read().unwrap();
+            let mut calls = 0usize;
+            let sel = select_visible(&db.storage_root, &inner, None, |_sp, _| {
+                calls += 1;
+                Ok(true)
+            })?;
+            assert!(sel.is_none(), "unique store without LWW state must stop after Pass 1");
+            assert_eq!(calls, 0, "Pass 2 predicate must not run when stopping after Pass 1");
+        }
+
+        // 2. Replicated level-3 DELETE on that store takes the old single-pass loop and deletes accurately.
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DELETE_BY_VISIBLE_SPAN,
+            );
+            let del = db.query("DELETE FROM spans WHERE status = 'ERROR'")?;
+            assert_eq!(del.rows[0][1].as_i64(), Some(1));
+        }
+        assert_eq!(db.visible_delete_old_loop_fallbacks(), 1);
+        assert_eq!(db.visible_delete_pass2_runs(), 0);
+        assert_eq!(db.query("SELECT name FROM spans")?.rows.len(), 1);
+
+        // 3. Adding a second part of an existing ID (no `_version`) forces Pass 2.
+        db.ingest_spans(vec![parse_span(
+            r#"{"trace_id":"91919191919191919191919191919191","span_id":"9191919191919191","output":"p2","status":"ERROR"}"#,
+        )])?;
+        {
+            let inner = db.inner.read().unwrap();
+            let sel = select_visible(&db.storage_root, &inner, None, |sp, _| {
+                Ok(sp.status.as_str() == "ERROR")
+            })?;
+            assert!(sel.is_some(), "repeated ID must proceed to Pass 2");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 4. Unique span with `_version` in memtable (`memtable_has_lww_attrs`), then flushed (`store_may_hold_lww_rows`).
+        let dir2 = temp_dir("pass1_lww_attrs");
+        let db2 = TrajectDb::open(test_cfg(&dir2, None))?;
+        db2.ingest_spans(vec![parse_span(
+            r#"{"trace_id":"93939393939393939393939393939393","span_id":"9393939393939393","name":"v1","status":"OK","start_ns":1700000001000000000,"_version":1}"#,
+        )])?;
+        {
+            let inner = db2.inner.read().unwrap();
+            assert!(inner.memtable_has_lww_attrs());
+            let sel = select_visible(&db2.storage_root, &inner, None, |_, _| Ok(false))?;
+            assert!(sel.is_some(), "memtable_has_lww_attrs must proceed to Pass 2");
+        }
+        db2.flush()?;
+        {
+            let inner = db2.inner.read().unwrap();
+            assert!(!inner.memtable_has_lww_attrs());
+            assert!(super::super::store_may_hold_lww_rows(&inner.columnar));
+            let sel = select_visible(&db2.storage_root, &inner, None, |_, _| Ok(false))?;
+            assert!(sel.is_some(), "store_may_hold_lww_rows must proceed to Pass 2");
+        }
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 5. Unique non-LWW span alongside an active durable tombstone (`has_active_lww_tombstones`).
+        let dir3 = temp_dir("pass1_tomb");
+        let db3 = TrajectDb::open(test_cfg(&dir3, None))?;
+        db3.ingest_spans(vec![parse_span(
+            r#"{"trace_id":"94949494949494949494949494949494","span_id":"9494949494949494","name":"gone","status":"OK","start_ns":1700000001000000000,"_version":1}"#,
+        )])?;
+        db3.flush()?;
+        db3.ingest_spans(vec![parse_span(
+            r#"{"trace_id":"94949494949494949494949494949494","span_id":"9494949494949494","start_ns":1700000001100000000,"_version":2,"is_deleted":true}"#,
+        )])?;
+        db3.flush()?;
+        db3.query("VACUUM")?;
+        db3.ingest_spans(vec![parse_span(
+            r#"{"trace_id":"95959595959595959595959595959595","span_id":"9595959595959595","name":"plain","status":"OK","start_ns":1700000001200000000}"#,
+        )])?;
+        db3.flush()?;
+        {
+            let inner = db3.inner.read().unwrap();
+            assert!(inner.has_active_lww_tombstones());
+            assert!(!super::super::store_may_hold_lww_rows(&inner.columnar));
+            let sel = select_visible(&db3.storage_root, &inner, None, |_, _| Ok(false))?;
+            assert!(sel.is_some(), "has_active_lww_tombstones must proceed to Pass 2");
+        }
+        drop(db3);
+        let _ = std::fs::remove_dir_all(&dir3);
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_row_client_error_ignored_inside_replicated_entry_for_unique_and_multi() -> Result<()> {
+        let level3 = crate::cluster::apply_level::LEVEL_DELETE_BY_VISIBLE_SPAN;
+
+        // Case A: unique-ID stored row shadowed by an active durable tombstone (`flush_unique_tomb_batch`).
+        {
+            let dir = temp_dir("hidden_err_unique");
+            let db = TrajectDb::open(test_cfg(&dir, None))?;
+            let tid_bad = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+            let sid_bad = "a1a1a1a1a1a1a1a1";
+            let tid_ok = "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2";
+            let sid_ok = "a2a2a2a2a2a2a2a2";
+
+            // Establish durable tombstone tv=2 for (tid_bad, sid_bad) and vacuum away stored rows.
+            db.ingest_spans(vec![parse_span(&format!(
+                r#"{{"trace_id":"{tid_bad}","span_id":"{sid_bad}","name":"seed","status":"OK","start_ns":1700000001000000000,"_version":1}}"#
+            ))])?;
+            db.flush()?;
+            db.ingest_spans(vec![parse_span(&format!(
+                r#"{{"trace_id":"{tid_bad}","span_id":"{sid_bad}","start_ns":1700000001100000000,"_version":2,"is_deleted":true}}"#
+            ))])?;
+            db.flush()?;
+            db.query("VACUUM")?;
+
+            // Re-introduce a single shadowed row (v=1 <= tv=2) with non-numeric output alongside a visible match.
+            db.ingest_spans(vec![
+                parse_span(&format!(
+                    r#"{{"trace_id":"{tid_bad}","span_id":"{sid_bad}","name":"shadowed","output":"not_a_number","status":"UNSET","start_ns":1700000001200000000,"_version":1}}"#
+                )),
+                parse_span(&format!(
+                    r#"{{"trace_id":"{tid_ok}","span_id":"{sid_ok}","name":"visible_ok","output":"42","status":"OK","start_ns":1700000001300000000}}"#
+                )),
+            ])?;
+            db.flush()?;
+
+            // Inside level-3 replicated apply: hidden unique row's client error means "no match".
+            let deleted = {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level3);
+                db.query("DELETE FROM spans WHERE output_text = 42")?
+            };
+            assert_eq!(deleted.rows[0][1].as_i64(), Some(1));
+            assert_eq!(db.query("SELECT name FROM spans")?.rows.len(), 0);
+
+            // Guard: a client error on a VISIBLE row still returns Err inside level-3 replicated apply.
+            db.ingest_spans(vec![parse_span(
+                r#"{"trace_id":"a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3","span_id":"a3a3a3a3a3a3a3a3","name":"vis_bad","output":"not_a_number","status":"OK","start_ns":1700000001400000000}"#,
+            )])?;
+            db.flush()?;
+            let err = {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level3);
+                db.query("DELETE FROM spans WHERE output_text = 42")
+            }
+            .expect_err("visible row client error must still fail inside replicated apply");
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument, got {err:?}"
+            );
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Case B: multi-row shadowed under delete mark (`scan_hidden_rows_in_frame`), including standalone contrast.
+        {
+            let dir = temp_dir("hidden_err_multi");
+            let db = TrajectDb::open(test_cfg(&dir, None))?;
+            let tid_bad = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+            let sid_bad = "b1b1b1b1b1b1b1b1";
+            let tid_ok = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+            let sid_ok = "b2b2b2b2b2b2b2b2";
+            db.ingest_spans(vec![parse_span(&format!(
+                r#"{{"trace_id":"{tid_bad}","span_id":"{sid_bad}","name":"shadowed","output":"not_a_number","status":"UNSET","start_ns":1700000001000000000,"_version":1}}"#
+            ))])?;
+            db.flush()?;
+            db.ingest_spans(vec![
+                parse_span(&format!(
+                    r#"{{"trace_id":"{tid_bad}","span_id":"{sid_bad}","start_ns":1700000001100000000,"_version":2,"is_deleted":true}}"#
+                )),
+                parse_span(&format!(
+                    r#"{{"trace_id":"{tid_ok}","span_id":"{sid_ok}","name":"visible_ok","output":"42","status":"OK","start_ns":1700000001200000000}}"#
+                )),
+            ])?;
+            db.flush()?;
+
+            // Outside ApplyLevelScope (standalone): client error still surfaces.
+            let standalone_err = db
+                .query("DELETE FROM spans WHERE output_text = 42")
+                .expect_err("standalone DELETE keeps error on shadowed row");
+            assert!(matches!(standalone_err, DbError::InvalidArgument(_)));
+
+            // Inside level-3 replicated apply: hidden multi-row client error means "no match".
+            let deleted = {
+                let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level3);
+                db.query("DELETE FROM spans WHERE output_text = 42")?
+            };
+            assert_eq!(deleted.rows[0][1].as_i64(), Some(1));
+            assert_eq!(db.query("SELECT name FROM spans")?.rows.len(), 0);
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         Ok(())
     }
 }

@@ -4387,6 +4387,13 @@ pub struct TrajectDb {
     open_dup_scan_rows: u64,
     /// Number of multi-occurrence span rows routed to partitions by the last visible-span DELETE.
     visible_delete_buffered_rows: Arc<AtomicU64>,
+    /// Test-only counter: number of visible-span DELETE calls that stopped after Pass 1 and fell
+    /// back to the single-pass per-row loop.
+    #[cfg(test)]
+    visible_delete_old_loop_fallbacks: Arc<AtomicU64>,
+    /// Test-only counter: number of visible-span DELETE calls that executed Pass 2.
+    #[cfg(test)]
+    visible_delete_pass2_runs: Arc<AtomicU64>,
     /// Local scrubs reopen pack files by path. Their shared guard keeps one
     /// Merkle generation in place until every verification read finishes,
     /// including the encrypted index checks. Tape restore takes it exclusively;
@@ -9953,6 +9960,10 @@ impl TrajectDb {
             readyz_row_groups_decoded: Arc::new(AtomicU64::new(0)),
             open_dup_scan_rows,
             visible_delete_buffered_rows: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            visible_delete_old_loop_fallbacks: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            visible_delete_pass2_runs: Arc::new(AtomicU64::new(0)),
             merkle_generation: Arc::new(RwLock::new(())),
             indexer,
             idempotency: Arc::new(Mutex::new(IdempotencyStore::new())),
@@ -11405,6 +11416,17 @@ impl TrajectDb {
     #[doc(hidden)]
     pub fn last_visible_delete_buffered_rows_for_test(&self) -> u64 {
         self.visible_delete_buffered_rows.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_delete_old_loop_fallbacks(&self) -> u64 {
+        self.visible_delete_old_loop_fallbacks
+            .load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_delete_pass2_runs(&self) -> u64 {
+        self.visible_delete_pass2_runs.load(Ordering::Relaxed)
     }
 
     /// Generate a comprehensive diagnostic health & maintenance report (powers `trajectdb doctor`
@@ -25155,18 +25177,27 @@ impl TrajectDb {
                             .is_some_and(|s| TraceId::parse_flexible(&s).is_ok())
                 }
             };
+        let in_replicated_level = crate::cluster::apply_level::in_scoped_apply_level();
         let by_visible = !is_plain_form
-            && !crate::cluster::apply_level::in_scoped_apply_level()
-            && db.lww_read_dedup_needed.load(Ordering::Acquire);
+            && if in_replicated_level {
+                // Inside a Multi-Raft entry, visible-span selection activates strictly by apply
+                // level without reading each replica's local `lww_read_dedup_needed` flag.
+                crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_DELETE_BY_VISIBLE_SPAN,
+                )
+            } else {
+                db.lww_read_dedup_needed.load(Ordering::Acquire)
+            };
 
         let visible_selection = if by_visible {
             // Resolve visible merged spans BEFORE flushing the memtable so equal-version tie
             // ordering matches SELECT (flushing sorts rows by start_ns within a segment).
-            let selection = visible_delete::select_visible(
+            let mut hidden_eval_ctx: Option<crate::query::executor::EvalContext> = None;
+            let maybe_selection = visible_delete::select_visible(
                 &self.storage_root,
                 &db,
                 qctx,
-                |sp| {
+                |sp, under_delete_mark| {
                     if !rls_policies.is_empty() && !span_matches_rls_policies(sp, rls_policies) {
                         return Ok(false);
                     }
@@ -25177,20 +25208,50 @@ impl TrajectDb {
                                 let _ = hydrate_span_with_handle(sp, &merkle_handle)
                                     .map_err(map_del_hydration_err)?;
                             }
-                            crate::query::executor::eval_where_on_span_with_ctx_checked(
-                                wc, sp, eval_ctx,
-                            )
+                            if under_delete_mark && in_replicated_level {
+                                let probe = hidden_eval_ctx
+                                    .get_or_insert_with(|| eval_ctx.with_fresh_error_slots());
+                                let res =
+                                    crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                        wc, sp, probe,
+                                    );
+                                probe.clear_fresh_error_slots();
+                                match res {
+                                    Ok(matched) => Ok(matched),
+                                    Err(err) if is_hidden_row_client_error(&err) => Ok(false),
+                                    Err(err) => Err(err),
+                                }
+                            } else {
+                                crate::query::executor::eval_where_on_span_with_ctx_checked(
+                                    wc, sp, eval_ctx,
+                                )
+                            }
                         }
                     }
                 },
             )?;
-            self.visible_delete_buffered_rows
-                .store(selection.buffered_multi_rows, Ordering::Relaxed);
-            if selection.mem_has_match {
-                flush_local_data_inner(&mut db, false)?;
+            if let Some(selection) = maybe_selection {
+                #[cfg(test)]
+                self.visible_delete_pass2_runs
+                    .fetch_add(1, Ordering::Relaxed);
+                self.visible_delete_buffered_rows
+                    .store(selection.buffered_multi_rows, Ordering::Relaxed);
+                if selection.mem_has_match {
+                    flush_local_data_inner(&mut db, false)?;
+                }
+                Some(selection)
+            } else {
+                #[cfg(test)]
+                self.visible_delete_old_loop_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                self.visible_delete_buffered_rows
+                    .store(0, Ordering::Relaxed);
+                None
             }
-            Some(selection)
         } else {
+            None
+        };
+        if visible_selection.is_none() {
             let mut mem_has_match = false;
             for sp in db.snapshot_all_memtable() {
                 if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
@@ -25224,8 +25285,7 @@ impl TrajectDb {
             if mem_has_match {
                 flush_local_data_inner(&mut db, false)?;
             }
-            None
-        };
+        }
 
         // Fast-path: simple `user_id = '...'` or `trace_id = '...'` without RLS skips full span decode!
         let mut ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
@@ -61733,6 +61793,33 @@ pub(crate) const REPLICATED_SCORE_SCOPE_STORAGE_MSG: &str =
 /// chunk, a failed read, a poisoned lock, a stored-data corruption, an object store fault).
 /// Errors that follow from the replicated content alone (an oversized blob, undecodable text,
 /// an invalid hash) are reached alike on every replica and are not node-local.
+/// Returns `true` when an error raised while evaluating a `DELETE ... WHERE` predicate on a
+/// stored row shadowed by an active delete mark inside a replicated Multi-Raft entry is a client
+/// evaluation error rather than a node-local storage, I/O, cancellation, or locked-state fault.
+/// Another replica may have already compacted that shadowed row away, so treating such client
+/// errors as "no match" keeps replicas consistent while preserving halts on node-local faults.
+fn is_hidden_row_client_error(err: &DbError) -> bool {
+    match err {
+        DbError::InvalidArgument(_)
+        | DbError::QueryParse(_)
+        | DbError::QueryExec(_)
+        | DbError::Json(_)
+        | DbError::Protobuf(_)
+        | DbError::Codec(_)
+        | DbError::PayloadTooLarge(_)
+        | DbError::Conflict(_)
+        | DbError::NotFound(_)
+        | DbError::PermissionDenied(_) => {
+            let low = err.to_string().to_ascii_lowercase();
+            !(low.contains("key ring is locked")
+                || low.contains("keyring is locked")
+                || low.contains("master key is locked")
+                || low.contains("read-only"))
+        }
+        _ => false,
+    }
+}
+
 fn is_node_local_hydration_error(err: &DbError) -> bool {
     matches!(
         err,

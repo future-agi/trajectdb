@@ -7800,6 +7800,7 @@ fn statement_keeps_catalog(stmt: &crate::query::ast::Statement) -> bool {
 fn statement_deletes_spans(stmt: &crate::query::ast::Statement) -> bool {
     use crate::query::ast::{AlterTableAction, Statement};
     match stmt {
+        Statement::ExplainAnalyze(inner) => statement_deletes_spans(inner),
         Statement::DeleteFrom { table, .. } => table.eq_ignore_ascii_case("spans"),
         Statement::AlterTable { table, actions, .. } => {
             crate::query::executor::normalize_builtin_extensible_table(table) == Some("spans")
@@ -13198,11 +13199,11 @@ impl ShardRaftGroup {
     }
 
     /// Return `true` when `raw_command` may change the catalog ([`CatalogEffect::Changes`]),
-    /// deletes rows from `spans` (`DELETE FROM spans` or `ALTER TABLE <spans-alias> DELETE WHERE`),
-    /// or cannot be decoded cleanly. Inspects the top-level `"op"` via [`log_command_head`] first
-    /// so non-DDL commands (such as span/score/custom-row ingest batches) never decode their
-    /// payloads twice; only `ExecuteDdl`, `ApplyLocalHttpWrite`, unknown ops, or unparseable heads
-    /// invoke [`MultiRaftCmd::decode_log_entry`].
+    /// deletes rows from `spans` (`DELETE FROM spans`, `ALTER TABLE <spans-alias> DELETE WHERE`,
+    /// or a user-scoped `DeleteByFilter` with `user_id`), or cannot be decoded cleanly. Inspects
+    /// the top-level `"op"` via [`log_command_head`] first so bulk ingest batches never decode
+    /// their payloads twice; only `ExecuteDdl`, `DeleteByFilter`, `ApplyLocalHttpWrite`, unknown
+    /// ops, or unparseable heads invoke [`MultiRaftCmd::decode_log_entry`].
     ///
     /// Ending an apply pass both before and immediately after such an entry persists
     /// `applied_index.state` before it runs and before any subsequent log entry runs so a crash
@@ -13215,7 +13216,6 @@ impl ShardRaftGroup {
                 | "ingest_score_batch"
                 | INGEST_SCORE_BATCH_EXT_OP
                 | "insert_custom_rows"
-                | "delete_by_filter"
                 | "epoch_fence"
                 | "noop"
                 | "activate_feature"
@@ -13224,6 +13224,7 @@ impl ShardRaftGroup {
                 "execute_ddl"
                 | EXECUTE_DDL_AT_OP
                 | EXECUTE_DDL_EXT_SCORES_OP
+                | "delete_by_filter"
                 | "apply_local_http_write"
                 | APPLY_LOCAL_HTTP_WRITE_AT_OP
                 | APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP => {}
@@ -13238,6 +13239,7 @@ impl ShardRaftGroup {
                 MultiRaftCmd::ExecuteDdl { sql, .. } => {
                     sql_ends_apply_pass(sql, crate::query::lexer::SqlDialect::Standard)
                 }
+                MultiRaftCmd::DeleteByFilter { user_id, .. } => user_id.is_some(),
                 MultiRaftCmd::ApplyLocalHttpWrite {
                     method,
                     path,
@@ -69527,6 +69529,73 @@ mod tests {
             );
         }
 
+        // Verify DeleteByFilter isolation: user_id isolates the pass while catalog_effect stays None;
+        // trace_id-only stays unisolated.
+        let dbf_user_only = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: None,
+            user_id: Some("u-erased".into()),
+        };
+        let dbf_user_and_trace = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+            user_id: Some("u-erased".into()),
+        };
+        let dbf_trace_only = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+            user_id: None,
+        };
+        for (label, cmd) in [
+            ("delete_by_filter user_id only", &dbf_user_only),
+            ("delete_by_filter user_id + trace_id", &dbf_user_and_trace),
+        ] {
+            assert_eq!(
+                catalog_effect(cmd),
+                CatalogEffect::None,
+                "{label}: catalog_effect must remain None"
+            );
+            for level in [1u32, 2, 3] {
+                let raw = cmd.to_log_bytes(level);
+                assert!(
+                    group.entry_may_change_catalog(&raw),
+                    "{label} (level {level}): entry_may_change_catalog must return true"
+                );
+            }
+        }
+        assert_eq!(
+            catalog_effect(&dbf_trace_only),
+            CatalogEffect::None,
+            "delete_by_filter trace_id only: catalog_effect must remain None"
+        );
+        for level in [1u32, 2, 3] {
+            let raw = dbf_trace_only.to_log_bytes(level);
+            assert!(
+                !group.entry_may_change_catalog(&raw),
+                "delete_by_filter trace_id only (level {level}): entry_may_change_catalog must return false"
+            );
+        }
+
+        // Defense-in-depth: EXPLAIN ANALYZE wrapping spans DELETE / ALTER TABLE DELETE WHERE.
+        for (label, sql) in [
+            ("explain analyze delete spans", "EXPLAIN ANALYZE DELETE FROM spans WHERE status = 'OK'"),
+            ("explain analyze alter observations delete", "EXPLAIN ANALYZE ALTER TABLE observations DELETE WHERE status = 'OK'"),
+        ] {
+            let parsed = crate::query::parser::parse_query(sql).unwrap();
+            assert!(
+                statement_deletes_spans(&parsed),
+                "{label}: statement_deletes_spans must return true"
+            );
+            let cmd = ddl(sql);
+            for level in [1u32, 2, 3] {
+                let raw = cmd.to_log_bytes(level);
+                assert!(
+                    group.entry_may_change_catalog(&raw),
+                    "{label} (level {level}): entry_may_change_catalog must return true"
+                );
+            }
+        }
+
         // Verify pass slicing isolates spans DELETE before and after, while non-spans DELETE stays batched.
         let part1 = RaftLogEntry {
             index: 1,
@@ -69554,8 +69623,25 @@ mod tests {
         assert_eq!(group.next_apply_pass_slice(&spans_batch[1..]), (1, false));
         assert_eq!(group.next_apply_pass_slice(&spans_batch[2..]), (1, false));
 
-        let custom_batch = vec![part1, del_custom, part2];
+        let custom_batch = vec![part1.clone(), del_custom, part2.clone()];
         assert_eq!(group.next_apply_pass_slice(&custom_batch), (3, false));
+
+        let dbf_user_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: dbf_user_only.to_log_bytes(3),
+        };
+        let dbf_trace_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: dbf_trace_only.to_log_bytes(3),
+        };
+        let dbf_user_batch = vec![part1.clone(), dbf_user_entry, part2.clone()];
+        assert_eq!(group.next_apply_pass_slice(&dbf_user_batch), (1, false));
+        assert_eq!(group.next_apply_pass_slice(&dbf_user_batch[1..]), (1, false));
+        assert_eq!(group.next_apply_pass_slice(&dbf_user_batch[2..]), (1, false));
+        let dbf_trace_batch = vec![part1, dbf_trace_entry, part2];
+        assert_eq!(group.next_apply_pass_slice(&dbf_trace_batch), (3, false));
 
         drop(group);
         drop(db);
@@ -100986,11 +101072,23 @@ mod routed_replication_tests {
                     &part2_cmd,
                     &del_cmd,
                 );
-                if dedup {
+                if dedup || apply_level >= crate::cluster::apply_level::LEVEL_DELETE_BY_VISIBLE_SPAN {
                     assert!(
                         rows.is_empty(),
                         "{mode_tag} ({variant}): deleted span must not reappear, got {rows:?}"
                     );
+                } else {
+                    // Below apply level 3, plain `/api/v1/spans` tests each stored part alone,
+                    // so part two (no `name`, `output = '4'`) survives `DELETE WHERE name = 'chat'`;
+                    // apply level 3 (visible-span delete) removes both parts above.
+                    assert_eq!(
+                        rows.len(),
+                        1,
+                        "{mode_tag} ({variant}): expected 1 surviving part below level 3, got {rows:?}"
+                    );
+                    assert_eq!(rows[0][0].as_str(), Some(""), "{mode_tag} ({variant}): name");
+                    assert_eq!(rows[0][1].as_str(), Some("4"), "{mode_tag} ({variant}): output");
+                    assert_eq!(rows[0][2].as_str(), Some("OK"), "{mode_tag} ({variant}): status");
                 }
                 assert!(
                     String::from_utf8_lossy(&before_delete).contains("applied_index=2"),
@@ -100998,6 +101096,610 @@ mod routed_replication_tests {
                     String::from_utf8_lossy(&before_delete)
                 );
             }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_by_filter_user_checkpoints_applied_index_before_and_after_entry() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_dbf_user_checkpoint_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let q = format!(
+            "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+        let part1_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"u-erased","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2_no_user_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"output":"4","status":"OK"}}"#
+        );
+        let part2_with_user_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"u-erased","start_ns":1760000000000000000,"output":"4","status":"OK"}}"#
+        );
+        let erase_cmd = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: None,
+            user_id: Some("u-erased".into()),
+        };
+
+        let make_span_cmd = |body: &str, dedup: bool| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: if dedup { "dedup_span_id=1".into() } else { String::new() },
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+
+        let run_crash_replay = |tag: &str,
+                                apply_level: u32,
+                                dedup: bool,
+                                entry2: &MultiRaftCmd,
+                                entry3: &MultiRaftCmd|
+         -> (Vec<Vec<JsonValue>>, Vec<u8>) {
+            let db_dir = root.join(format!("{tag}_db"));
+            let raft_dir = root.join(format!("{tag}_raft"));
+            fs::create_dir_all(&db_dir).unwrap();
+            fs::create_dir_all(&raft_dir).unwrap();
+            fs::write(
+                raft_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                crate::cluster::apply_level::encode_apply_level_state(apply_level),
+            )
+            .unwrap();
+
+            let make_db_cfg = || {
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                cfg
+            };
+            let open_group = |db: Arc<TrajectDb>| {
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                    &raft_dir,
+                    db,
+                );
+                cfg.apply_level_max_override = Some(apply_level);
+                ShardRaftGroup::open(cfg).unwrap()
+            };
+
+            let part1_cmd = make_span_cmd(&part1_body, dedup);
+            let watermark;
+            let before_e3: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(None));
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                watermark = group.persist_dir.join("applied_index.state");
+                let ae1 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: part1_cmd.to_log_bytes(apply_level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae1).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 1);
+                db.flush().unwrap();
+
+                let ae23 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: vec![
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: entry2.to_log_bytes(apply_level),
+                        },
+                        RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: entry3.to_log_bytes(apply_level),
+                        },
+                    ],
+                    leader_commit: 3,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae23).unwrap();
+                assert!(resp.success && should_apply);
+
+                let cap = Arc::clone(&before_e3);
+                with_before_apply_entry_hook(
+                    move |idx, persist_dir| {
+                        if idx == 3 {
+                            let bytes = fs::read(persist_dir.join("applied_index.state")).unwrap();
+                            *cap.lock().unwrap() = Some(bytes);
+                        }
+                    },
+                    || group.apply_committed().unwrap(),
+                );
+                assert_eq!(group.last_applied_index(), 3);
+                db.flush().unwrap();
+            }
+
+            let saved = before_e3
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("before-entry-3 hook must capture applied_index.state");
+            fs::write(&watermark, &saved).unwrap();
+
+            let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+            let group = open_group(db.clone());
+            let hb = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 3,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: 3,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&hb).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+            assert_eq!(group.last_applied_index(), 3);
+            (db.query(&q).unwrap().rows, saved)
+        };
+
+        let modes: &[(u32, bool, &str)] = &[
+            (1, false, "l1_parts"),
+            (2, false, "l2_parts"),
+            (3, false, "l3_parts"),
+            (2, true, "l2_dedup"),
+            (3, true, "l3_dedup"),
+        ];
+
+        for &(apply_level, dedup, mode_tag) in modes {
+            let part2_no_user = make_span_cmd(&part2_no_user_body, dedup);
+            let part2_with_user = make_span_cmd(&part2_with_user_body, dedup);
+
+            // Order 1: [part two (without user_id), erase(user_id)].
+            let (rows, before_erase) = run_crash_replay(
+                &format!("part2_then_erase_{mode_tag}"),
+                apply_level,
+                dedup,
+                &part2_no_user,
+                &erase_cmd,
+            );
+            assert!(
+                String::from_utf8_lossy(&before_erase).contains("applied_index=2"),
+                "{mode_tag}: applied_index.state before delete_by_filter(user_id) must be 2, got {}",
+                String::from_utf8_lossy(&before_erase)
+            );
+            if dedup {
+                assert!(
+                    rows.is_empty(),
+                    "{mode_tag}: erased user's joined part two must not survive crash replay, got {rows:?}"
+                );
+            } else {
+                // Plain `/api/v1/spans` stores part two without `user_id` separately from part one,
+                // so user-scoped `DeleteByFilter` erases part one while leaving unjoined part two.
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "{mode_tag}: expected unjoined part two to remain in plain mode, got {rows:?}"
+                );
+                assert_eq!(rows[0][0].as_str(), Some(""), "{mode_tag}: name");
+                assert_eq!(rows[0][1].as_str(), Some("4"), "{mode_tag}: output");
+                assert_eq!(rows[0][2].as_str(), Some("OK"), "{mode_tag}: status");
+            }
+
+            // Order 2: [erase(user_id), part two (arriving after erasure with user_id)].
+            let (rows, before_part2) = run_crash_replay(
+                &format!("erase_then_part2_{mode_tag}"),
+                apply_level,
+                dedup,
+                &erase_cmd,
+                &part2_with_user,
+            );
+            assert!(
+                String::from_utf8_lossy(&before_part2).contains("applied_index=2"),
+                "{mode_tag}: applied_index.state after delete_by_filter(user_id) must be 2, got {}",
+                String::from_utf8_lossy(&before_part2)
+            );
+            assert_eq!(
+                rows.len(),
+                1,
+                "{mode_tag}: post-erasure part two must survive crash replay, got {rows:?}"
+            );
+            assert_eq!(rows[0][1].as_str(), Some("4"), "{mode_tag}: output");
+            assert_eq!(rows[0][2].as_str(), Some("OK"), "{mode_tag}: status");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replicated_delete_two_part_span_matches_across_compacted_and_uncompacted_replicas() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_replicated_delete_2part_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let q = format!(
+            "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+
+        let make_span_cmd = |body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: String::new(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+
+        let setup_pair = |tag: &str, apply_level: u32, part1_body: &str, part2_body: &str| {
+            let mut pair = Vec::with_capacity(2);
+            for (replica, do_vacuum) in [("a", false), ("b", true)] {
+                let db_dir = root.join(format!("{tag}_{replica}_db"));
+                let raft_dir = root.join(format!("{tag}_{replica}_raft"));
+                fs::create_dir_all(&db_dir).unwrap();
+                fs::create_dir_all(&raft_dir).unwrap();
+                fs::write(
+                    raft_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                    crate::cluster::apply_level::encode_apply_level_state(apply_level),
+                )
+                .unwrap();
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                let db = Arc::new(TrajectDb::open(cfg).unwrap());
+                let mut rcfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                    &raft_dir,
+                    db.clone(),
+                );
+                rcfg.apply_level_max_override = Some(apply_level);
+                let group = ShardRaftGroup::open(rcfg).unwrap();
+
+                for (idx, body) in [(1u64, part1_body), (2u64, part2_body)] {
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: idx - 1,
+                        prev_log_term: if idx == 1 { 0 } else { 1 },
+                        entries: vec![RaftLogEntry {
+                            index: idx,
+                            term: 1,
+                            command: make_span_cmd(body).to_log_bytes(apply_level),
+                        }],
+                        leader_commit: idx,
+                    };
+                    let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+                    assert!(resp.success && should_apply);
+                    group.apply_committed().unwrap();
+                    db.flush().unwrap();
+                }
+                if do_vacuum {
+                    db.query("VACUUM").unwrap();
+                }
+                pair.push((db, group));
+            }
+            let mut it = pair.into_iter();
+            let a = it.next().unwrap();
+            let b = it.next().unwrap();
+            (a, b)
+        };
+
+        let apply_idx = |group: &ShardRaftGroup, idx: u64, apply_level: u32, cmd: &MultiRaftCmd| {
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: idx - 1,
+                prev_log_term: 1,
+                entries: vec![RaftLogEntry {
+                    index: idx,
+                    term: 1,
+                    command: cmd.to_log_bytes(apply_level),
+                }],
+                leader_commit: idx,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+            assert_eq!(group.last_applied_index(), idx);
+        };
+
+        let part1_unset = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2_ok = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"output":"4","status":"OK"}}"#
+        );
+
+        // 1. Level 3: status = 'OK', name = 'chat', both with AND, also through ALTER TABLE -> no row on A and B.
+        let delete_cases: Vec<(&str, MultiRaftCmd)> = vec![
+            ("del_status", MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE status = 'OK'".into(), None)),
+            ("del_name", MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE name = 'chat'".into(), None)),
+            (
+                "del_and",
+                MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE status = 'OK' AND name = 'chat'".into(), None),
+            ),
+            (
+                "alter_status",
+                MultiRaftCmd::execute_ddl(1, "ALTER TABLE spans DELETE WHERE status = 'OK'".into(), None),
+            ),
+            (
+                "alter_name",
+                MultiRaftCmd::execute_ddl(1, "ALTER TABLE spans DELETE WHERE name = 'chat'".into(), None),
+            ),
+            (
+                "alter_obs_and",
+                MultiRaftCmd::execute_ddl(
+                    1,
+                    "ALTER TABLE observations DELETE WHERE status = 'OK' AND name = 'chat'".into(),
+                    None,
+                ),
+            ),
+            (
+                "http_query_status",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(br#"{"query":"DELETE FROM spans WHERE status = 'OK'"}"#),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+        ];
+
+        for (tag, del_cmd) in &delete_cases {
+            let ((db_a, grp_a), (db_b, grp_b)) = setup_pair(tag, 3, &part1_unset, &part2_ok);
+            apply_idx(&grp_a, 3, 3, del_cmd);
+            apply_idx(&grp_b, 3, 3, del_cmd);
+            assert!(
+                db_a.query(&q).unwrap().rows.is_empty(),
+                "{tag}: replica A must have 0 rows at level 3"
+            );
+            assert!(
+                db_b.query(&q).unwrap().rows.is_empty(),
+                "{tag}: replica B must have 0 rows at level 3"
+            );
+        }
+
+        // 2. Level 3: Part one with status=ERROR, part two with output='4', status=OK;
+        //    DELETE WHERE status = 'ERROR' (and ALTER TABLE) leaves ("chat", "4", "OK") on both A and B.
+        let part1_err = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","status":"ERROR","start_ns":1760000000000000000}}"#
+        );
+        for (tag, sql) in [
+            ("keep_err_del", "DELETE FROM spans WHERE status = 'ERROR'"),
+            ("keep_err_alter", "ALTER TABLE spans DELETE WHERE status = 'ERROR'"),
+        ] {
+            let ((db_a, grp_a), (db_b, grp_b)) = setup_pair(tag, 3, &part1_err, &part2_ok);
+            let cmd = MultiRaftCmd::execute_ddl(1, sql.into(), None);
+            apply_idx(&grp_a, 3, 3, &cmd);
+            apply_idx(&grp_b, 3, 3, &cmd);
+            for (label, db) in [("A", &db_a), ("B", &db_b)] {
+                let rows = db.query(&q).unwrap().rows;
+                assert_eq!(rows.len(), 1, "{tag} replica {label}: expected 1 surviving span, got {rows:?}");
+                assert_eq!(rows[0][0].as_str(), Some("chat"), "{tag} replica {label}: name");
+                assert_eq!(rows[0][1].as_str(), Some("4"), "{tag} replica {label}: output");
+                assert_eq!(rows[0][2].as_str(), Some("OK"), "{tag} replica {label}: status");
+            }
+        }
+
+        // 4. Level 3: predicate fails with a client error ONLY on a row under a delete mark -> no error on A or B.
+        {
+            let bad_v1 = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"bad_hidden","output":"not_a_number","status":"UNSET","start_ns":1760000000000000000,"_version":1}}"#
+            );
+            let del_v2 = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"_version":2,"is_deleted":true}}"#
+            );
+            let tid2 = "5bf92f3577b34da6a3ce929d0e0e4736";
+            let sid2 = "10f067aa0ba902b7";
+            let good_visible = format!(
+                r#"{{"trace_id":"{tid2}","span_id":"{sid2}","name":"good_vis","output":"42","status":"OK","start_ns":1760000000000000001}}"#
+            );
+            let ((db_a, grp_a), (db_b, grp_b)) = setup_pair("hidden_err", 3, &bad_v1, &del_v2);
+            // Append the good visible span at index 3, flush, vacuum B again.
+            let good_cmd = make_span_cmd(&good_visible);
+            apply_idx(&grp_a, 3, 3, &good_cmd);
+            db_a.flush().unwrap();
+            apply_idx(&grp_b, 3, 3, &good_cmd);
+            db_b.flush().unwrap();
+            db_b.query("VACUUM").unwrap();
+
+            // `output_text = 42` raises InvalidArgument on "not_a_number" (under delete mark on A)
+            // and matches "42" (visible on both A and B). Must record NO apply error on either replica.
+            let del_cmd = MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE output_text = 42".into(), None);
+            apply_idx(&grp_a, 4, 3, &del_cmd);
+            apply_idx(&grp_b, 4, 3, &del_cmd);
+            let a_err = grp_a.runtime.lock().unwrap().applied_errors.get(&4).cloned();
+            let b_err = grp_b.runtime.lock().unwrap().applied_errors.get(&4).cloned();
+            assert!(
+                a_err.is_none(),
+                "replica A must not error when condition fails only under a delete mark: {a_err:?}"
+            );
+            assert!(
+                b_err.is_none(),
+                "replica B must not error: {b_err:?}"
+            );
+            assert!(
+                db_a.query("SELECT span_id FROM spans").unwrap().rows.is_empty(),
+                "replica A must delete visible matching span after ignoring hidden client error"
+            );
+            assert!(
+                db_b.query("SELECT span_id FROM spans").unwrap().rows.is_empty(),
+                "replica B must delete visible matching span"
+            );
+
+            // Contrast guard: a client error on a visible row still records InvalidArgument on both A and B.
+            let vis_bad = r#"{"trace_id":"6bf92f3577b34da6a3ce929d0e0e4736","span_id":"20f067aa0ba902b7","name":"vis_bad","output":"not_a_number","status":"OK","start_ns":1760000000000000002}"#;
+            let vis_bad_cmd = make_span_cmd(vis_bad);
+            apply_idx(&grp_a, 5, 3, &vis_bad_cmd);
+            db_a.flush().unwrap();
+            apply_idx(&grp_b, 5, 3, &vis_bad_cmd);
+            db_b.flush().unwrap();
+            apply_idx(&grp_a, 6, 3, &del_cmd);
+            apply_idx(&grp_b, 6, 3, &del_cmd);
+            assert!(
+                matches!(
+                    grp_a.runtime.lock().unwrap().applied_errors.get(&6),
+                    Some(AppliedEntryError::InvalidArgument(_))
+                ),
+                "replica A must still record InvalidArgument when visible row fails predicate"
+            );
+            assert!(
+                matches!(
+                    grp_b.runtime.lock().unwrap().applied_errors.get(&6),
+                    Some(AppliedEntryError::InvalidArgument(_))
+                ),
+                "replica B must still record InvalidArgument when visible row fails predicate"
+            );
+        }
+
+        // Guard: a store without repeated IDs (or LWW state) stops after Pass 1 and uses the old loop at level 3.
+        {
+            let db_dir = root.join("guard_unique_old_loop_db");
+            let raft_dir = root.join("guard_unique_old_loop_raft");
+            fs::create_dir_all(&db_dir).unwrap();
+            fs::create_dir_all(&raft_dir).unwrap();
+            fs::write(
+                raft_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                crate::cluster::apply_level::encode_apply_level_state(3),
+            )
+            .unwrap();
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+            cfg.span_memtable_flush_rows = 10_000_000;
+            cfg.span_memtable_flush_bytes = usize::MAX;
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                &raft_dir,
+                db.clone(),
+            );
+            rcfg.apply_level_max_override = Some(3);
+            let grp = ShardRaftGroup::open(rcfg).unwrap();
+
+            let s1 = make_span_cmd(
+                r#"{"trace_id":"7bf92f3577b34da6a3ce929d0e0e4736","span_id":"30f067aa0ba902b7","name":"u1","status":"OK","start_ns":1760000000000000000}"#,
+            );
+            let s2 = make_span_cmd(
+                r#"{"trace_id":"8bf92f3577b34da6a3ce929d0e0e4736","span_id":"40f067aa0ba902b7","name":"u2","status":"UNSET","start_ns":1760000000000000001}"#,
+            );
+            let ae1 = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry { index: 1, term: 1, command: s1.to_log_bytes(3) },
+                    RaftLogEntry { index: 2, term: 1, command: s2.to_log_bytes(3) },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = grp.handle_append_entries_deferred(&ae1).unwrap();
+            assert!(resp.success && should_apply);
+            grp.apply_committed().unwrap();
+            db.flush().unwrap();
+
+            let del_cmd = MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE status = 'OK'".into(), None);
+            apply_idx(&grp, 3, 3, &del_cmd);
+            assert_eq!(
+                db.visible_delete_old_loop_fallbacks(),
+                1,
+                "store without repeated IDs must stop after Pass 1 and use the old single-pass loop"
+            );
+            assert_eq!(
+                db.visible_delete_pass2_runs(),
+                0,
+                "store without repeated IDs must not run Pass 2"
+            );
+            let remaining = db.query("SELECT name FROM spans").unwrap().rows;
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0][0].as_str(), Some("u2"));
+        }
+
+        // Guard: Levels 1 and 2 keep `chat` on A when `DELETE FROM spans WHERE status = 'OK'` runs.
+        for level in [1u32, 2u32] {
+            let ((db_a, grp_a), (db_b, grp_b)) =
+                setup_pair(&format!("guard_l{level}"), level, &part1_unset, &part2_ok);
+            let cmd = MultiRaftCmd::execute_ddl(1, "DELETE FROM spans WHERE status = 'OK'".into(), None);
+            apply_idx(&grp_a, 3, level, &cmd);
+            apply_idx(&grp_b, 3, level, &cmd);
+            let rows_a = db_a.query(&q).unwrap().rows;
+            assert_eq!(
+                rows_a.len(),
+                1,
+                "level {level}: replica A must keep part 1 ('chat') below level 3, got {rows_a:?}"
+            );
+            assert_eq!(rows_a[0][0].as_str(), Some("chat"));
+            assert_eq!(rows_a[0][1].as_str(), Some(""));
+            assert_eq!(rows_a[0][2].as_str(), Some("UNSET"));
+            assert!(
+                db_b.query(&q).unwrap().rows.is_empty(),
+                "level {level}: compacted replica B removes its single merged row"
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
