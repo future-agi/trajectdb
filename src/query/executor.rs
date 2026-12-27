@@ -63560,8 +63560,7 @@ fn resolve_json_nested_path(base: &JsonValue, path: &str) -> Option<JsonValue> {
         _ => None,
     };
     let root = parsed_owned.as_ref().unwrap_or(base);
-    let trimmed = path.trim().strip_prefix('$').unwrap_or(path.trim());
-    let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    let trimmed = crate::codec::json::strip_json_path_root(path);
     if trimmed.is_empty() {
         return Some(root.clone());
     }
@@ -133900,8 +133899,7 @@ fn eval_span_top_key_path(
         };
         if head == "attributes" {
             if let JsonValue::Object(attr_map) = base {
-                let trimmed = tail.trim().strip_prefix('$').unwrap_or(tail.trim());
-                let trimmed = trimmed.strip_prefix('.').unwrap_or(trimmed);
+                let trimmed = crate::codec::json::strip_json_path_root(tail);
                 if trimmed.is_empty() {
                     return Ok(JsonValue::Null);
                 }
@@ -156501,6 +156499,319 @@ mod tests {
             );
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn dollar_key_delete_follows_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let make_data_d = || {
+            let mut a = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "span_a".into(),
+                start_ns: 1_790_000_000_000_000_000,
+                end_ns: 1_790_000_000_001_000_000,
+                ..Default::default()
+            };
+            a.attributes.insert("$ai_model".into(), JsonValue::String("gpt-4o".into()));
+            a.attributes.insert("region".into(), JsonValue::String("eu".into()));
+
+            let mut b = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "span_b".into(),
+                start_ns: 1_790_000_001_000_000_000,
+                end_ns: 1_790_000_001_001_000_000,
+                ..Default::default()
+            };
+            b.attributes.insert("region".into(), JsonValue::String("eu".into()));
+
+            vec![a, b]
+        };
+
+        let run_case = |label: &str, flushed: bool, sql: &str, expected: i64, exec: &dyn Fn(&TrajectDb, &str) -> i64| {
+            let dir = test_temp_dir("dollar_key_del_lvl");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.ingest_spans(make_data_d()).unwrap();
+            if flushed {
+                db.flush().unwrap();
+            }
+            let deleted = exec(&db, sql);
+            assert_eq!(
+                deleted, expected,
+                "{label} (flushed={flushed}, sql={sql}): deleted count mismatch"
+            );
+            let remaining = db
+                .query("SELECT count() FROM spans")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                remaining,
+                2 - expected,
+                "{label} (flushed={flushed}, sql={sql}): remaining count mismatch"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        // (sql, legacy_expected_for_unstamped_l1_l2, new_expected_for_direct_migration_l3)
+        let cases: &[(&str, i64, i64)] = &[
+            ("DELETE FROM spans WHERE attributes['$ai_model'] IS NULL", 2, 1),
+            ("DELETE FROM spans WHERE attributes['$ai_model'] IS NOT NULL", 0, 1),
+            ("DELETE FROM spans WHERE attributes['$region'] = 'eu'", 2, 0),
+            ("DELETE FROM spans WHERE JSONExtractString(attributes, '$region') = 'eu'", 2, 0),
+            ("DELETE FROM spans WHERE attributes['$.region'] = 'eu'", 2, 2),
+            ("DELETE FROM spans WHERE attrs_string['$ai_model'] IS NULL", 2, 1),
+            ("DELETE FROM spans WHERE attributes->'$ai_model' IS NULL", 2, 1),
+            (r#"DELETE FROM spans WHERE attributes."$ai_model" IS NULL"#, 2, 1),
+            ("DELETE FROM spans WHERE attributes.$ai_model IS NULL", 2, 1),
+            ("DELETE FROM spans WHERE NOT mapContains(attributes, '$ai_model')", 2, 1),
+            ("ALTER TABLE spans DELETE WHERE attributes['$ai_model'] IS NULL", 2, 1),
+        ];
+
+        for flushed in [false, true] {
+            for &(sql, legacy_expected, new_expected) in cases {
+                run_case("direct", flushed, sql, new_expected, &|db, q| {
+                    db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                });
+                run_case("unstamped_raft", flushed, sql, legacy_expected, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 950, || {
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("level_1", flushed, sql, legacy_expected, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 951, || {
+                        let _lvl = ApplyLevelScope::enter(1);
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("level_2", flushed, sql, legacy_expected, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 952, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("level_3", flushed, sql, new_expected, &|db, q| {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 953, || {
+                        let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                        db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                    })
+                });
+                run_case("standalone_migration", flushed, sql, new_expected, &|db, q| {
+                    let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                    db.query(q).unwrap().rows[0][1].as_i64().unwrap()
+                });
+            }
+        }
+
+        // Verify apply-level forwarding when DELETE executes on a scoped pool worker thread.
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+        for flushed in [false, true] {
+            for (level, expected) in [
+                (LEVEL_DOTTED_ATTR_ROW_PATH - 1, 2i64),
+                (LEVEL_DOTTED_ATTR_ROW_PATH, 1i64),
+            ] {
+                let helper_ran = std::sync::atomic::AtomicBool::new(false);
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    960 + u64::from(level) + u64::from(flushed) * 10,
+                    || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        let barrier = std::sync::Barrier::new(2);
+                        pool.run_scoped_limited(2, 2, |_| {
+                            barrier.wait();
+                            if std::thread::current().id() != caller_tid {
+                                helper_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let dir = test_temp_dir("dollar_key_del_worker");
+                            let mut cfg = DbConfig::new(&dir);
+                            cfg.enable_query_cache = false;
+                            let db = TrajectDb::open(cfg).unwrap();
+                            db.ingest_spans(make_data_d()).unwrap();
+                            if flushed {
+                                db.flush().unwrap();
+                            }
+                            let deleted = db
+                                .query("DELETE FROM spans WHERE attributes['$ai_model'] IS NULL")
+                                .unwrap()
+                                .rows[0][1]
+                                .as_i64()
+                                .unwrap();
+                            assert_eq!(
+                                deleted, expected,
+                                "worker level={level} flushed={flushed} deleted count mismatch"
+                            );
+                            drop(db);
+                            let _ = std::fs::remove_dir_all(&dir);
+                        });
+                    },
+                );
+                assert!(
+                    helper_ran.load(std::sync::atomic::Ordering::SeqCst),
+                    "worker level={level} flushed={flushed}: expected a distinct pool worker thread to execute DELETE"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dollar_key_order_by_limit() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let dir = test_temp_dir("dollar_key_order_by_limit");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let mut s1 = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s1".into(),
+            start_ns: 1_790_000_000_000_000_000,
+            end_ns: 1_790_000_000_001_000_000,
+            tool_args: r#"{"$rank":1,"rank":9}"#.into(),
+            ..Default::default()
+        };
+        s1.attributes.insert("$rank".into(), JsonValue::Int(1));
+        s1.attributes.insert("rank".into(), JsonValue::Int(9));
+
+        let mut s2 = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s2".into(),
+            start_ns: 1_790_000_001_000_000_000,
+            end_ns: 1_790_000_001_001_000_000,
+            tool_args: r#"{"$rank":2,"rank":1}"#.into(),
+            ..Default::default()
+        };
+        s2.attributes.insert("$rank".into(), JsonValue::Int(2));
+        s2.attributes.insert("rank".into(), JsonValue::Int(1));
+
+        db.ingest_spans(vec![s1, s2]).unwrap();
+        db.flush().unwrap();
+
+        let queries = [
+            ("SELECT name FROM spans ORDER BY attributes.$rank DESC LIMIT 1", false),
+            ("SELECT name, output_text FROM spans ORDER BY attributes.$rank DESC LIMIT 1", true),
+            ("SELECT name FROM spans ORDER BY tool_args.$rank DESC LIMIT 1", true),
+        ];
+
+        for (sql, check_legacy_s1) in queries {
+            let direct = db
+                .query(sql)
+                .unwrap()
+                .rows[0][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(direct, "s2", "direct ({sql}): expected s2");
+
+            if check_legacy_s1 {
+                for level in [1u32, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+                    let legacy = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        970 + u64::from(level),
+                        || {
+                            let _lvl = ApplyLevelScope::enter(level);
+                            db.query(sql)
+                                .unwrap()
+                                .rows[0][0]
+                                .as_str()
+                                .unwrap()
+                                .to_string()
+                        },
+                    );
+                    assert_eq!(legacy, "s1", "level {level} ({sql}): expected s1");
+                }
+            }
+
+            let l3 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 973, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                db.query(sql)
+                    .unwrap()
+                    .rows[0][0]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            });
+            assert_eq!(l3, "s2", "level 3 ({sql}): expected s2");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dollar_key_custom_json_delete() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let run_custom_case = |label: &str, flushed: bool, expected_deleted: i64, expected_ids: &[i64], exec: &dyn Fn(&TrajectDb) -> i64| {
+            let dir = test_temp_dir("dollar_key_custom_json_del");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE TABLE ev (id Int64, data JSON) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(r#"INSERT INTO ev VALUES (1, '{"$keep":"1"}'), (2, '{}')"#)
+                .unwrap();
+            if flushed {
+                db.custom_tables().flush_table("ev").unwrap();
+            }
+            let deleted = exec(&db);
+            assert_eq!(
+                deleted, expected_deleted,
+                "{label} (flushed={flushed}): deleted count mismatch"
+            );
+            let remaining: Vec<i64> = db
+                .query("SELECT id FROM ev ORDER BY id")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                remaining, expected_ids,
+                "{label} (flushed={flushed}): remaining IDs mismatch"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        let sql = "DELETE FROM ev WHERE data->'$keep' IS NULL";
+        for flushed in [false, true] {
+            run_custom_case("direct", flushed, 1, &[1], &|db| {
+                db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+            });
+            run_custom_case("unstamped", flushed, 2, &[], &|db| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 980, || {
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                })
+            });
+            run_custom_case("level_1", flushed, 2, &[], &|db| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 981, || {
+                    let _lvl = ApplyLevelScope::enter(1);
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                })
+            });
+            run_custom_case("level_2", flushed, 2, &[], &|db| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 982, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                })
+            });
+            run_custom_case("level_3", flushed, 1, &[1], &|db| {
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 983, || {
+                    let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                })
+            });
         }
     }
 

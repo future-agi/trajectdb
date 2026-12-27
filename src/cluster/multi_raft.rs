@@ -22914,6 +22914,8 @@ impl ShardRaftGroup {
                                     < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
                                 let legacy_tz = effective_level
                                     < crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG;
+                                let legacy_dotted = mat_level
+                                    < crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH;
                                 if let Some(mat) =
                                     crate::cluster::apply_level::with_worker_legacy_strict_temporal_timezone_arg(
                                         legacy_tz,
@@ -22921,12 +22923,17 @@ impl ShardRaftGroup {
                                             crate::cluster::apply_level::with_legacy_chat_input(
                                                 legacy_chat,
                                                 || {
-                                                    crate::query::executor::materialize_builtin_insert_for_replication(
-                                                        &self.db,
-                                                        &stmt,
-                                                        &active_db,
-                                                        verified.resolved_role.as_deref(),
-                                                        &qctx,
+                                                    crate::cluster::apply_level::with_worker_legacy_dotted_attr_row_path(
+                                                        legacy_dotted,
+                                                        || {
+                                                            crate::query::executor::materialize_builtin_insert_for_replication(
+                                                                &self.db,
+                                                                &stmt,
+                                                                &active_db,
+                                                                verified.resolved_role.as_deref(),
+                                                                &qctx,
+                                                            )
+                                                        },
                                                     )
                                                 },
                                             )
@@ -60423,6 +60430,84 @@ mod tests {
         assert!(
             !lit_logged.contains("_tdb_raft_materialized_spans"),
             "legacy follower must receive plain SQL, never a materialized envelope: {lit_logged}"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_insert_dollar_path_follows_level() {
+        use crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH;
+        use crate::codec::base64::base64_decode;
+
+        let admin_token = "mat-dollar-admin";
+        let (dir, db, group) = elected_leader_with_admin_key("mat_dollar_path_level", admin_token);
+        let tid = "55555555555555555555555555555555";
+        let logged_span_name = |idx: u64| -> String {
+            let rt = group.runtime.lock().unwrap();
+            let entry = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == idx)
+                .expect("entry in leader log");
+            let MultiRaftCmd::ApplyLocalHttpWrite { body_b64, .. } =
+                MultiRaftCmd::from_bytes(&entry.command).unwrap()
+            else {
+                panic!("expected ApplyLocalHttpWrite");
+            };
+            let body = String::from_utf8(base64_decode(&body_b64).unwrap()).unwrap();
+            let parsed = json::parse_internal(&body).unwrap();
+            parsed
+                .get("_tdb_raft_materialized_spans")
+                .and_then(|v| v.get_index(0))
+                .and_then(|s| s.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or_else(|| panic!("expected materialized span name in logged body: {body}"))
+                .to_string()
+        };
+
+        let make_insert_body = |span_id: &str| {
+            let sql = format!(
+                r#"INSERT INTO spans (trace_id, span_id, name, start_ns) VALUES ('{tid}', '{span_id}', ifNull(JSONExtractString('{{"region":"eu"}}', '$region'), 'none'), 1700000001000000000)"#
+            );
+            let mut body = BTreeMap::new();
+            body.insert("query".into(), JsonValue::String(sql));
+            JsonValue::Object(body).to_canonical_string()
+        };
+
+        // Shard at level 2: leader materializes `$region` with pre-level-3 `$` stripping (`eu`).
+        group.runtime.lock().unwrap().active_apply_level = LEVEL_DOTTED_ATTR_ROW_PATH - 1;
+        assert_eq!(group.effective_apply_level_snapshot(), 2);
+        let (idx_l2, _, _) = group
+            .propose_cmd_local(
+                admin_http_post(admin_token, "/api/v1/query", &make_insert_body("6666666666666666")),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            logged_span_name(idx_l2),
+            "eu",
+            "level-2 leader-materialized INSERT must keep legacy `$region` -> `region` reading"
+        );
+
+        // Shard at level 3: leader materializes `$region` as literal key `$region` (`none`).
+        group.runtime.lock().unwrap().active_apply_level = LEVEL_DOTTED_ATTR_ROW_PATH;
+        assert_eq!(group.effective_apply_level_snapshot(), 3);
+        let (idx_l3, _, _) = group
+            .propose_cmd_local(
+                admin_http_post(admin_token, "/api/v1/query", &make_insert_body("7777777777777777")),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            logged_span_name(idx_l3),
+            "none",
+            "level-3 leader-materialized INSERT must treat `$region` as literal key `$region`"
         );
 
         drop(group);
