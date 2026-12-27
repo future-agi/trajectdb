@@ -96,7 +96,7 @@ fn policy(i: usize) -> RlsPolicy {
 
 #[test]
 fn indexed_build_visits_each_policy_once() {
-    let roles: Vec<GrantedRole> = (0..2000).map(|i| GrantedRole::from(role(i))).collect();
+    let roles: Vec<(GrantedRole, RoleOrigin)> = (0..2000).map(|i| (GrantedRole::from(role(i)), RoleOrigin::OidcScoped)).collect();
     let policies: Vec<_> = (0..2000).map(policy).collect();
     reset_counts();
     let cache = AuthLookupCache::build(&[], &roles, &policies, true, false);
@@ -3873,4 +3873,95 @@ fn reader_effective_role_checks_external_tables_annotations_and_revocation() {
             "{label}: revoked role must fail closed with PermissionDenied(unknown role), got {err:?}"
         );
     }
+}
+
+
+#[test]
+fn replicated_oidc_apply_replaces_superuser_and_admin_roles() {
+    let dir = Directory::new();
+    let db = dir.open();
+
+    // 1. Existing SUPERUSER role with the OIDC role name is replaced on replicated apply, matching
+    //    sign-in on the leader.
+    let su_role = "oidc_writer_aabbccddeeff";
+    db.query(&format!("CREATE ROLE {su_role} SUPERUSER")).unwrap();
+    assert!(
+        db.oidc_role_values_if_oidc_scoped(su_role).unwrap().is_none(),
+        "superuser role must never be stamped into an OIDC log envelope"
+    );
+    let su_vals = OidcRoleValues {
+        role_name: su_role.into(),
+        can_write: true,
+        policy: Some(OidcPolicyValues {
+            policy_name: "oidc_rls_aabbccddeeff".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "acme".into(),
+        }),
+    };
+    db.store_oidc_pair_for_apply(&su_vals).unwrap();
+    let after_su = db
+        .list_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role_name == su_role)
+        .expect("replaced superuser role must exist");
+    assert!(!after_su.is_superuser, "replicated apply must replace SUPERUSER role");
+    assert!(!after_su.can_admin, "replaced role must not be admin");
+    assert!(after_su.can_write);
+    assert!(
+        db.list_policies()
+            .unwrap()
+            .iter()
+            .any(|p| p.role_name == su_role && p.filter_value == "acme")
+    );
+
+    // 2. Existing ADMIN (can_admin) role is also replaced on replicated apply.
+    let admin_role = "oidc_writer_112233445566";
+    db.create_role(RoleDef {
+        role_name: admin_role.into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".to_string()]),
+        api_key: None,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    assert!(
+        db.oidc_role_values_if_oidc_scoped(admin_role).unwrap().is_none(),
+        "admin role must never be stamped into an OIDC log envelope"
+    );
+    let admin_vals = OidcRoleValues {
+        role_name: admin_role.into(),
+        can_write: false,
+        policy: Some(OidcPolicyValues {
+            policy_name: "oidc_rls_112233445566".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "beta".into(),
+        }),
+    };
+    db.store_oidc_pair_for_apply(&admin_vals).unwrap();
+    let after_admin = db
+        .list_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role_name == admin_role)
+        .expect("replaced admin role must exist");
+    assert!(!after_admin.is_superuser);
+    assert!(!after_admin.can_admin, "replicated apply must replace ADMIN role");
+    assert!(!after_admin.can_write);
+
+    // 3. An existing non-superuser, non-admin OIDC role with revoked grants is still preserved.
+    db.query(&format!("REVOKE ALL ON * FROM {su_role}")).unwrap();
+    db.store_oidc_pair_for_apply(&su_vals).unwrap();
+    let preserved = db
+        .list_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role_name == su_role)
+        .unwrap();
+    assert!(
+        !preserved.can_write && preserved.allowed_tables.is_empty(),
+        "existing non-admin, non-superuser role must keep its revoked grants on replicated apply"
+    );
 }

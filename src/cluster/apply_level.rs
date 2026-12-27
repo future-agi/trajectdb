@@ -896,6 +896,13 @@ pub const LEVEL_MIGRATION_STATEMENT_ERRORS: u32 = APPLY_LEVEL_MIN;
 /// materialized-view evaluator behaviour.
 pub const LEVEL_MV_MAP_CUSTOM_ROW_ACCESS: u32 = 3;
 
+/// First level at which a Multi-Raft leader stamps referenced OIDC-scoped role and optional
+/// row-policy values into the log envelope and replicas ensure those pairs exist before applying
+/// the entry (skipping re-creation while resuming a checkpointed migration from
+/// `migration_entry.state`). Below this level (levels 1 and 2), no envelope key is written and
+/// apply keeps `v1.13.2` behavior.
+pub const LEVEL_OIDC_ROLE_IN_ENTRY: u32 = 3;
+
 /// First level at which Multi-Raft apply runs incremental materialized view `WHERE` and aggregate
 /// `-If` filter operand evaluation checks during apply (leaders validate pre-proposal at every
 /// level). Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 filter parsing
