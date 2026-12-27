@@ -4048,7 +4048,7 @@ fn multiraft_level2_reopen_replays_uncheckpointed_tombstones_and_empty_wal_adopt
     node2.stop();
 }
 
-/// Regression: `/api/v1/internal/shard/import` (`import_stored_spans`) must (a) consult existing
+/// Regression: `/api/v1/internal/shard/import` (`import_rebalanced_spans_if_erase_seq`) must (a) consult existing
 /// durable LWW tombstones so a stale imported row cannot resurrect a deleted key after compaction,
 /// and (b) persist imported delete tombstones into the durable store so they survive compaction
 /// and restart on a standalone durable store.

@@ -759,10 +759,45 @@ fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth
     }
 }
 
+pub(crate) const UNWRITTEN_VALUE_FN: &str = "UNWRITTEN_VALUE";
+
+#[inline]
+pub(crate) fn is_unwritten_mark(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Function { name, args }
+            if args.len() == 1 && name.eq_ignore_ascii_case(UNWRITTEN_VALUE_FN)
+    )
+}
+
+#[inline]
+pub(crate) fn mark(expr: Expr) -> Expr {
+    if is_unwritten_mark(&expr) {
+        expr
+    } else {
+        Expr::Function {
+            name: UNWRITTEN_VALUE_FN.to_string(),
+            args: vec![expr],
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn without_mark(mut expr: &Expr) -> &Expr {
+    while let Expr::Function { name, args } = expr {
+        if args.len() == 1 && name.eq_ignore_ascii_case(UNWRITTEN_VALUE_FN) {
+            expr = &args[0];
+        } else {
+            break;
+        }
+    }
+    expr
+}
+
 /// Unwrap literal wrappers (`parseDateTime64BestEffort('...')`, `toDateTime64('...', 6)`,
 /// `toDateTime('...')`, `toUUID('...')`, `CAST('...' AS ...)`) for zonemap/bloom pushdown hints.
 fn extract_hint_lit(expr: &Expr) -> Option<&Literal> {
-    match expr {
+    match without_mark(expr) {
         Expr::Literal(l) => Some(l),
         Expr::Cast { expr: inner, .. } => extract_hint_lit(inner),
         Expr::Function { name, args }
@@ -1391,10 +1426,19 @@ pub fn fold_constant_expr(expr: Expr) -> Expr {
                 else_expr: folded_else,
             }
         }
-        Expr::Function { name, args } => Expr::Function {
-            name,
-            args: args.into_iter().map(fold_constant_expr).collect(),
-        },
+        Expr::Function { name, args } => {
+            let args: Vec<Expr> = args.into_iter().map(fold_constant_expr).collect();
+            if name.eq_ignore_ascii_case(UNWRITTEN_VALUE_FN)
+                && args.len() == 1
+                && matches!(
+                    args[0],
+                    Expr::Literal(Literal::Str(_) | Literal::Bool(_) | Literal::Null)
+                )
+            {
+                return args.into_iter().next().unwrap();
+            }
+            Expr::Function { name, args }
+        }
         Expr::Cast { expr: inner, target_type } => Expr::Cast {
             expr: Box::new(fold_constant_expr(*inner)),
             target_type,

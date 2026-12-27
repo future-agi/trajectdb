@@ -3507,6 +3507,384 @@ fn test_multiraft_media_and_robotics_refusals_do_not_halt_followers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn run_shard_import_geo_residency_precheck_at_level(target_level: u32) {
+    use std::collections::HashSet;
+    use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+    use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
+    use trajectdb::security::RoleDef;
+
+    let dir = make_temp_dir(&format!("shard_import_geo_precheck_l{target_level}"));
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let configure_db = |db: &TrajectDb| {
+        db.create_role(RoleDef {
+            role_name: "admin_super".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some("key_admin_super".into()),
+            created_ns: now_unix_nanos(),
+        })
+        .expect("create admin_super");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-central-1").unwrap();
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("tenant_a", us.clone(), vec![us]).unwrap(),
+        )
+        .expect("set tenant_a geo policy");
+        db.set_geo_residency_policy(
+            GeoResidencyPolicy::strict_pinned("tenant_eu_only", eu.clone(), vec![eu]).unwrap(),
+        )
+        .expect("set tenant_eu_only geo policy");
+    };
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db_cfg = DbConfig::new(dir.join(format!("db_n{}_s0", node.node_id())))
+            .with_region_id("us-east-1");
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open db"));
+        configure_db(&db);
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            node.node_id(),
+            node.addr().to_string(),
+            peers,
+            dir.join(format!("node_{}", node.node_id())),
+            db.clone(),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 260;
+        scfg.auto_snapshot_repair_delay_ms = 60_000;
+        scfg.apply_level_max_override = Some(target_level);
+        node.add_shard_with_config(scfg).expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let single_db = Arc::new(
+        TrajectDb::open(DbConfig::new(dir.join("single_server_db")).with_region_id("us-east-1"))
+            .expect("open single db"),
+    );
+    configure_db(&single_db);
+
+    let (_leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let level_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if nodes.iter().all(|n| {
+            n.shard_status(0).is_ok_and(|s| {
+                s.apply_level == target_level
+                    && s.last_applied >= s.commit_index
+                    && s.commit_index >= 1
+            })
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < level_deadline,
+            "level {target_level}: replicas did not converge to apply_level={target_level}: {:?}",
+            nodes.iter().map(|n| n.shard_status(0)).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut replicas = HashMap::new();
+    replicas.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", n.addr()),
+                    n.addr().to_string(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+
+    let super_json_headers = || {
+        let mut h = BTreeMap::new();
+        h.insert("x-api-key".into(), "key_admin_super".into());
+        h.insert("content-type".into(), "application/json".into());
+        h
+    };
+    let span_json = |name: &str, tenant: Option<&str>| {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        match tenant {
+            Some(t) => format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"{name}","start_ns":1700000000000000001,"end_ns":1700000000000001001,"attributes":{{"tenant_id":"{t}"}}}}"#
+            ),
+            None => format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"{name}","start_ns":1700000000000000001,"end_ns":1700000000000001001}}"#
+            ),
+        }
+    };
+    let assert_all_healthy = |ctx: &str| {
+        for (i, n) in nodes.iter().enumerate() {
+            let st = n.shard_status(0).expect("shard status");
+            let halted_idx = n.shard_group(0).and_then(|g| g.apply_halted_index());
+            assert!(
+                halted_idx.is_none() && !dbs[i].is_multi_raft_apply_halted(),
+                "level {target_level} ({ctx}): replica {i} halted (halted_idx={halted_idx:?}, last_apply_error={:?})",
+                st.last_apply_error
+            );
+            assert_eq!(
+                st.apply_error_count, 0,
+                "level {target_level} ({ctx}): replica {i} recorded apply error: {:?}",
+                st.last_apply_error
+            );
+        }
+    };
+    let assert_span_count_on_all = |expected: u64, ctx: &str| {
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(db, "SELECT count() FROM spans"),
+                expected,
+                "level {target_level} ({ctx}): unexpected span count on replica {i}"
+            );
+        }
+    };
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+    let initial_status = nodes[leader_idx].shard_status(0).expect("leader status");
+    let initial_log_len = initial_status.log_len;
+    let initial_commit = initial_status.commit_index;
+
+    // 1. Forbidden shard imports (tenant_eu_only, missing tenant, and mixed allowed + forbidden)
+    //    both plain and with `?new_span_batch=1` must return 403 before entering the Raft log,
+    //    matching single-server error text with zero stored rows and zero halted followers.
+    let forbidden_cases: Vec<(&str, String)> = vec![
+        (
+            "tenant_eu_only",
+            format!("[{}]", span_json("imp_eu_only", Some("tenant_eu_only"))),
+        ),
+        (
+            "no_tenant",
+            format!("[{}]", span_json("imp_no_tenant", None)),
+        ),
+        (
+            "mixed_tenant_a_and_eu_only",
+            format!(
+                "[{},{}]",
+                span_json("imp_mixed_ok_1", Some("tenant_a")),
+                span_json("imp_mixed_eu", Some("tenant_eu_only"))
+            ),
+        ),
+        (
+            "mixed_tenant_a_and_no_tenant",
+            format!(
+                "[{},{}]",
+                span_json("imp_mixed_ok_2", Some("tenant_a")),
+                span_json("imp_mixed_none", None)
+            ),
+        ),
+    ];
+
+    for (label, body) in &forbidden_cases {
+        for query in ["", "new_span_batch=1"] {
+            let (l_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
+            let leader_addr = nodes[l_idx].addr().to_string();
+            let headers = super_json_headers();
+            let (propose_status, propose_body) = post_raw_propose_local_http_write(
+                &leader_addr,
+                "POST",
+                "/api/v1/internal/shard/import",
+                query,
+                body.as_bytes(),
+                &headers,
+            );
+            let (single_status, single_body) = single_server_http_request(
+                &single_db,
+                "POST",
+                "/api/v1/internal/shard/import",
+                query,
+                body.as_bytes(),
+                &headers,
+            );
+            assert_eq!(
+                single_status, 403,
+                "level {target_level} [{label} query={query}]: single-server expected 403, got {single_status} ({single_body})"
+            );
+            assert_eq!(
+                propose_status, 403,
+                "level {target_level} [{label} query={query}]: /propose expected 403, got {propose_status} ({propose_body})"
+            );
+            assert_eq!(
+                propose_body, single_body,
+                "level {target_level} [{label} query={query}]: /propose 403 body diverged from single-server handler"
+            );
+            assert!(
+                propose_body.contains("geo_residency_violation:"),
+                "level {target_level} [{label} query={query}]: expected geo_residency_violation in {propose_body}"
+            );
+            let after_st = nodes[l_idx].shard_status(0).expect("leader status");
+            assert_eq!(
+                after_st.log_len, initial_log_len,
+                "level {target_level} [{label} query={query}]: refused import must not append to leader log"
+            );
+            assert_eq!(
+                after_st.commit_index, initial_commit,
+                "level {target_level} [{label} query={query}]: refused import must not advance commit_index"
+            );
+            assert_span_count_on_all(0, &format!("{label} query={query}"));
+            assert_all_healthy(&format!("{label} query={query}"));
+        }
+    }
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert_all_healthy("after_forbidden_settle");
+    assert_span_count_on_all(0, "after_forbidden_settle");
+
+    // 2. Pass-through edge cases: `[]` -> 201, broken JSON -> 400, 10,001 spans -> 413.
+    for query in ["", "new_span_batch=1"] {
+        let r_empty = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/internal/shard/import".into(),
+                query.into(),
+                b"[]",
+                super_json_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("level {target_level}: empty batch (query={query}) failed: {e}"));
+        assert_eq!(
+            r_empty.http_status,
+            Some(201),
+            "level {target_level}: empty shard import (query={query}) expected 201"
+        );
+        wait_all_replicas_applied(&nodes, r_empty.index, Duration::from_secs(5));
+        assert_span_count_on_all(0, &format!("empty_batch query={query}"));
+        assert_all_healthy(&format!("empty_batch query={query}"));
+    }
+
+    let r_bad_json = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/internal/shard/import".into(),
+            String::new(),
+            b"{not valid json",
+            super_json_headers(),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|e| panic!("level {target_level}: broken JSON propose failed: {e}"));
+    assert_eq!(
+        r_bad_json.http_status,
+        Some(400),
+        "level {target_level}: broken JSON shard import expected 400"
+    );
+    wait_all_replicas_applied(&nodes, r_bad_json.index, Duration::from_secs(5));
+    assert_span_count_on_all(0, "broken_json");
+    assert_all_healthy("broken_json");
+
+    let mut oversized_body = String::with_capacity(10_001 * 14 + 2);
+    oversized_body.push('[');
+    for i in 0..10_001usize {
+        if i > 0 {
+            oversized_body.push(',');
+        }
+        oversized_body.push_str(r#"{"name":"s"}"#);
+    }
+    oversized_body.push(']');
+    let r_oversized = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/internal/shard/import".into(),
+            String::new(),
+            oversized_body.as_bytes(),
+            super_json_headers(),
+            None,
+            Duration::from_secs(10),
+        )
+        .unwrap_or_else(|e| panic!("level {target_level}: 10,001-span batch propose failed: {e}"));
+    assert_eq!(
+        r_oversized.http_status,
+        Some(413),
+        "level {target_level}: 10,001-span shard import expected 413"
+    );
+    wait_all_replicas_applied(&nodes, r_oversized.index, Duration::from_secs(5));
+    assert_span_count_on_all(0, "oversized_10001");
+    assert_all_healthy("oversized_10001");
+
+    // 3. Positive control: an allowed `tenant_a` span reaches all three servers (plain & `?new_span_batch=1`).
+    for (idx, (query, span_name)) in [
+        ("", "imp_allowed_plain"),
+        ("new_span_batch=1", "imp_allowed_new_batch"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ok_body = format!("[{}]", span_json(span_name, Some("tenant_a")));
+        let r_ok = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/internal/shard/import".into(),
+                query.into(),
+                ok_body.as_bytes(),
+                super_json_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("level {target_level}: allowed import ({span_name}) failed: {e}"));
+        assert_eq!(
+            r_ok.http_status,
+            Some(201),
+            "level {target_level}: allowed shard import ({span_name}) expected 201"
+        );
+        wait_all_replicas_applied(&nodes, r_ok.index, Duration::from_secs(5));
+        for (i, db) in dbs.iter().enumerate() {
+            assert_eq!(
+                query_count_where(
+                    db,
+                    &format!("SELECT count() FROM spans WHERE name = '{span_name}'")
+                ),
+                1,
+                "level {target_level}: allowed span {span_name} missing on replica {i}"
+            );
+        }
+        assert_span_count_on_all((idx + 1) as u64, span_name);
+        assert_all_healthy(span_name);
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(single_db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multiraft_shard_import_geo_residency_precheck_level_1() {
+    run_shard_import_geo_residency_precheck_at_level(1);
+}
+
+#[test]
+fn test_multiraft_shard_import_geo_residency_precheck_level_2() {
+    run_shard_import_geo_residency_precheck_at_level(2);
+}
+
+#[test]
+fn test_multiraft_shard_import_geo_residency_precheck_level_3() {
+    run_shard_import_geo_residency_precheck_at_level(3);
+}
+
 
 /// Replica restored from a Multi-Raft snapshot (which does not carry `branches/catalog.json`)
 /// before a scoped `PURGE TRACE` / `DELETE /api/v1/traces/{id}` must make the EXACT same `main`

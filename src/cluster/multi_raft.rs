@@ -147,6 +147,9 @@ pub const PROPOSE_OUTCOME_UNKNOWN_MSG: &str = "propose outcome unknown";
 const MIXED_VERSION_GATE_MSG: &str = "mixed-version gate";
 /// `reason` of a mixed-version gate refusal, in [`DbError::Unavailable`] and on the wire.
 const MIXED_VERSION_GATE_REASON: &str = "mixed_version_gate";
+/// `reason` of a leader refusal when a flagged span batch's `expected_chat_input_level`
+/// disagrees with the shard's active apply level across the `LEVEL_OPENAI_CHAT_INPUT` boundary.
+pub const CHAT_INPUT_LEVEL_MISMATCH_REASON: &str = "chat_input_level_mismatch";
 /// Retry hint, in milliseconds, sent with a mixed-version gate refusal.
 const MIXED_VERSION_GATE_RETRY_AFTER_MS: u64 = 5_000;
 /// `reason` of a propose the router refuses because the leader stayed overloaded.
@@ -390,6 +393,8 @@ std::thread_local! {
     static CURRENT_RAFT_APPLY_RESOLVED_TRACE_TENANTS: std::cell::RefCell<
         Option<BTreeMap<TraceId, StampedTraceTenant>>,
     > = const { std::cell::RefCell::new(None) };
+    static CURRENT_RAFT_APPLY_CARRIED_OIDC_ROLES: std::cell::RefCell<Option<HashSet<String>>> =
+        const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_STRICT_WRITE_VALUES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     /// Cached `(max_saved_step, existing_relational_tables)` loaded at the start of replaying a
@@ -408,6 +413,11 @@ std::thread_local! {
     /// built-in `ALTER TABLE` loops. Reset and restored by [`ScopedRaftApplyEntry`].
     static CURRENT_RAFT_APPLY_MIGRATION_ALTER_CTX: std::cell::RefCell<
         Option<ActiveMigrationAlterCtx>,
+    > = const { std::cell::RefCell::new(None) };
+    /// Active shard group's in-memory subquery cache handle for retrying replicated span `DELETE`
+    /// entries until `applied_index` advances. Reset and restored by [`ScopedRaftApplyEntry`].
+    static CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX: std::cell::RefCell<
+        Option<RaftApplyDeleteSubqueryCtx>,
     > = const { std::cell::RefCell::new(None) };
     static CURRENT_RAFT_APPLY_ICEBERG_TABLE_UUID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
@@ -496,6 +506,45 @@ impl Drop for ScopedRaftApplyResolvedTraceTenants {
     fn drop(&mut self) {
         let prev = self.prev.take();
         CURRENT_RAFT_APPLY_RESOLVED_TRACE_TENANTS.with(|c| c.replace(prev));
+    }
+}
+
+/// Return `true` while this thread applies a Multi-Raft log entry at or above
+/// [`crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY`] whose envelope carries `role_name`
+/// (case-insensitive) in its `oidc_roles` list (indicating the shard leader held that role as
+/// [`crate::security::RoleOrigin::OidcScoped`]). Returns `false` outside a Multi-Raft apply entry
+/// or when the entry does not carry that role.
+pub(crate) fn current_raft_apply_carries_oidc_role(role_name: &str) -> bool {
+    if current_raft_apply_entry().is_none() {
+        return false;
+    }
+    let low = role_name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    CURRENT_RAFT_APPLY_CARRIED_OIDC_ROLES.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|set| set.contains(&low))
+    })
+}
+
+/// Restores the enclosing carried-OIDC-roles set on drop, including on early return or unwind.
+struct ScopedRaftApplyCarriedOidcRoles {
+    prev: Option<HashSet<String>>,
+}
+
+impl ScopedRaftApplyCarriedOidcRoles {
+    fn enter(roles: Option<HashSet<String>>) -> Self {
+        let prev = CURRENT_RAFT_APPLY_CARRIED_OIDC_ROLES.with(|c| c.replace(roles));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedRaftApplyCarriedOidcRoles {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CURRENT_RAFT_APPLY_CARRIED_OIDC_ROLES.with(|c| c.replace(prev));
     }
 }
 
@@ -1908,6 +1957,595 @@ pub(crate) fn fire_migration_test_hook(point: MigrationTestHookPoint) -> Result<
     Ok(())
 }
 
+pub(crate) const DELETE_SUBQUERY_CACHE_FILE: &str = "delete_subquery_cache.state";
+const DELETE_SUBQUERY_CACHE_MAGIC: &[u8; 4] = b"DSQC";
+const DELETE_SUBQUERY_CACHE_FORMAT: u32 = 1;
+const DELETE_SUBQUERY_CACHE_RECOVERY_HINT: &str = "When no healthy leader can send a snapshot copy, stop the server, move this file aside, and start again; the statement will then evaluate its subquery again and can select different spans than on other servers.";
+
+fn delete_subquery_cache_aad(shard_id: u32) -> [u8; 31] {
+    let mut aad = [0u8; 31];
+    aad[0..27].copy_from_slice(b"raft:delete_subquery_cache:");
+    aad[27..31].copy_from_slice(&shard_id.to_le_bytes());
+    aad
+}
+
+enum DeleteSubqueryCacheKeyMode<'a> {
+    Unencrypted,
+    Sealed(&'a KeyRing),
+}
+
+fn resolve_delete_subquery_cache_key_mode<'a>(
+    persist_dir: &Path,
+    path: &Path,
+    group_kr: Option<&'a KeyRing>,
+    db_kr: Option<&'a KeyRing>,
+    skip_tde_for_preserve_downgrade: bool,
+) -> Result<DeleteSubqueryCacheKeyMode<'a>> {
+    if group_kr.is_some_and(KeyRing::is_master_locked)
+        || db_kr.is_some_and(KeyRing::is_master_locked)
+    {
+        return Err(DbError::Storage(format!(
+            "span DELETE subquery cache '{}' cannot be accessed while master key is locked",
+            path.display()
+        )));
+    }
+    if skip_tde_for_preserve_downgrade {
+        return Ok(DeleteSubqueryCacheKeyMode::Unencrypted);
+    }
+    if let Some(kr) = group_kr
+        .filter(|k| k.has_master_key())
+        .or_else(|| db_kr.filter(|k| k.has_master_key()))
+    {
+        return Ok(DeleteSubqueryCacheKeyMode::Sealed(kr));
+    }
+    if persist_dir.join(RAFT_TDE_MARKER_FILE).exists() {
+        return Err(DbError::Storage(format!(
+            "span DELETE subquery cache '{}' requires an unlocked master key in TDE-enabled shard directory",
+            path.display()
+        )));
+    }
+    Ok(DeleteSubqueryCacheKeyMode::Unencrypted)
+}
+
+/// Key identifying one precomputed subquery answer kept on a [`ShardRaftGroup`]
+/// across retries and restarts for the same replicated span `DELETE` entry until
+/// `applied_index` advances.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct SpanDeleteSubqueryCacheKey {
+    pub index: u64,
+    pub term: u64,
+    pub step: u32,
+    pub call_within_step: u32,
+    pub subquery_order: u32,
+    pub sql_text_hash: [u8; 32],
+}
+
+/// Cached subquery rows and projected column count kept while applying a replicated
+/// span `DELETE` entry.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSpanDeleteSubquery {
+    pub columns_len: usize,
+    pub rows: Arc<Vec<Vec<JsonValue>>>,
+}
+
+#[derive(Default)]
+struct SpanDeleteSubqueryCacheState {
+    entries: HashMap<SpanDeleteSubqueryCacheKey, CachedSpanDeleteSubquery>,
+    /// `true` once on-disk state for this shard group has been loaded/verified or written.
+    /// Kept `false` when no file existed yet or when an existing file could not be read/decoded,
+    /// so the next replicated span `DELETE` subquery call reloads from disk and fails closed with
+    /// `DbError::Storage` before deleting any spans.
+    disk_synced: bool,
+    /// `true` when `delete_subquery_cache.state` is known to exist on disk.
+    has_file_on_disk: bool,
+}
+
+type SpanDeleteSubqueryCacheHandle = Arc<Mutex<SpanDeleteSubqueryCacheState>>;
+
+fn encode_delete_subquery_cache(
+    entries: &HashMap<SpanDeleteSubqueryCacheKey, CachedSpanDeleteSubquery>,
+) -> Result<Vec<u8>> {
+    let mut ordered: Vec<(&SpanDeleteSubqueryCacheKey, &CachedSpanDeleteSubquery)> =
+        entries.iter().collect();
+    ordered.sort_by_key(|(a, _)| *a);
+    let count = u32::try_from(ordered.len()).map_err(|_| {
+        DbError::Storage("span DELETE subquery cache entry count exceeds u32".into())
+    })?;
+    let mut out = Vec::with_capacity(16 + ordered.len() * 96);
+    out.extend_from_slice(DELETE_SUBQUERY_CACHE_MAGIC);
+    out.extend_from_slice(&DELETE_SUBQUERY_CACHE_FORMAT.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for (key, val) in ordered {
+        out.extend_from_slice(&key.index.to_le_bytes());
+        out.extend_from_slice(&key.term.to_le_bytes());
+        out.extend_from_slice(&key.step.to_le_bytes());
+        out.extend_from_slice(&key.call_within_step.to_le_bytes());
+        out.extend_from_slice(&key.subquery_order.to_le_bytes());
+        out.extend_from_slice(&key.sql_text_hash);
+        out.extend_from_slice(&(val.columns_len as u64).to_le_bytes());
+        out.extend_from_slice(&(val.rows.len() as u64).to_le_bytes());
+        for row in val.rows.iter() {
+            out.extend_from_slice(&(row.len() as u64).to_le_bytes());
+            for cell in row {
+                crate::query::spill::encode_json_val(cell, &mut out);
+            }
+        }
+    }
+    let crc = crate::crypto::crc32c::crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+fn decode_delete_subquery_cache(
+    path: &Path,
+    buf: &[u8],
+) -> Result<HashMap<SpanDeleteSubqueryCacheKey, CachedSpanDeleteSubquery>> {
+    let bad = |reason: &str| {
+        DbError::Storage(format!(
+            "damaged span DELETE subquery cache '{}': {reason}. {DELETE_SUBQUERY_CACHE_RECOVERY_HINT}",
+            path.display()
+        ))
+    };
+    if buf.len() < 16 {
+        return Err(bad("truncated header or checksum"));
+    }
+    if &buf[0..4] != DELETE_SUBQUERY_CACHE_MAGIC {
+        return Err(bad("invalid magic header"));
+    }
+    let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    if version != DELETE_SUBQUERY_CACHE_FORMAT {
+        return Err(bad(&format!("unsupported format version {version}")));
+    }
+    let payload_len = buf.len() - 4;
+    let stored_crc = u32::from_le_bytes(buf[payload_len..].try_into().unwrap());
+    let actual_crc = crate::crypto::crc32c::crc32c(&buf[..payload_len]);
+    if stored_crc != actual_crc {
+        return Err(bad("CRC32C checksum mismatch"));
+    }
+    let payload = &buf[..payload_len];
+    let entry_count = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+    let mut pos = 12usize;
+    // Fixed per-entry header is 8+8+4+4+4+32+8+8 = 76 bytes.
+    if entry_count > (payload.len() - pos) / 76 {
+        return Err(bad("entry count exceeds payload length"));
+    }
+    let mut map = HashMap::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        if pos + 76 > payload.len() {
+            return Err(bad("truncated cache entry header"));
+        }
+        let index = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let term = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let step = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        let call_within_step = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        let subquery_order = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        let mut sql_text_hash = [0u8; 32];
+        sql_text_hash.copy_from_slice(&payload[pos..pos + 32]);
+        pos += 32;
+        let columns_len_u64 = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let row_count_u64 = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let columns_len = usize::try_from(columns_len_u64)
+            .map_err(|_| bad("columns_len overflows usize"))?;
+        let row_count =
+            usize::try_from(row_count_u64).map_err(|_| bad("row_count overflows usize"))?;
+        if row_count > (payload.len() - pos) / 8 {
+            return Err(bad("row count exceeds payload length"));
+        }
+        let mut rows = Vec::with_capacity(row_count);
+        for _ in 0..row_count {
+            if pos + 8 > payload.len() {
+                return Err(bad("truncated row header"));
+            }
+            let cell_count_u64 = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let cell_count =
+                usize::try_from(cell_count_u64).map_err(|_| bad("cell_count overflows usize"))?;
+            if cell_count > payload.len() - pos {
+                return Err(bad("cell count exceeds payload length"));
+            }
+            let mut row = Vec::with_capacity(cell_count);
+            for _ in 0..cell_count {
+                let cell = crate::query::spill::decode_json_val(payload, &mut pos)
+                    .map_err(|e| bad(&format!("corrupt row value: {e}")))?;
+                row.push(cell);
+            }
+            rows.push(row);
+        }
+        let key = SpanDeleteSubqueryCacheKey {
+            index,
+            term,
+            step,
+            call_within_step,
+            subquery_order,
+            sql_text_hash,
+        };
+        if map
+            .insert(
+                key,
+                CachedSpanDeleteSubquery {
+                    columns_len,
+                    rows: Arc::new(rows),
+                },
+            )
+            .is_some()
+        {
+            return Err(bad("duplicate cache key"));
+        }
+    }
+    if pos != payload.len() {
+        return Err(bad("trailing unparsed bytes"));
+    }
+    Ok(map)
+}
+
+fn persist_delete_subquery_cache_file(
+    persist_dir: &Path,
+    path: &Path,
+    shard_id: u32,
+    entries: &HashMap<SpanDeleteSubqueryCacheKey, CachedSpanDeleteSubquery>,
+    group_kr: Option<&KeyRing>,
+    db_kr: Option<&KeyRing>,
+    skip_tde_for_preserve_downgrade: bool,
+) -> Result<()> {
+    let key_mode = resolve_delete_subquery_cache_key_mode(
+        persist_dir,
+        path,
+        group_kr,
+        db_kr,
+        skip_tde_for_preserve_downgrade,
+    )?;
+    let mut plain = encode_delete_subquery_cache(entries)?;
+    let disk_bytes = match key_mode {
+        DeleteSubqueryCacheKeyMode::Sealed(kr) => {
+            let aad = delete_subquery_cache_aad(shard_id);
+            let sealed_res = kr.encrypt(&aad, &plain);
+            crate::crypto::aead::zeroize_bytes(&mut plain);
+            sealed_res.map_err(|e| {
+                DbError::Storage(format!(
+                    "failed to seal span DELETE subquery cache '{}': {e}",
+                    path.display()
+                ))
+            })?
+        }
+        DeleteSubqueryCacheKeyMode::Unencrypted => plain,
+    };
+    atomic_write_file(path, &disk_bytes).map_err(|e| {
+        DbError::Storage(format!(
+            "failed to write span DELETE subquery cache '{}': {e}",
+            path.display()
+        ))
+    })
+}
+
+fn load_delete_subquery_cache_file(
+    persist_dir: &Path,
+    path: &Path,
+    shard_id: u32,
+    group_kr: Option<&KeyRing>,
+    db_kr: Option<&KeyRing>,
+    skip_tde_for_preserve_downgrade: bool,
+) -> Result<Option<HashMap<SpanDeleteSubqueryCacheKey, CachedSpanDeleteSubquery>>> {
+    let key_mode = resolve_delete_subquery_cache_key_mode(
+        persist_dir,
+        path,
+        group_kr,
+        db_kr,
+        skip_tde_for_preserve_downgrade,
+    )?;
+    let raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(DbError::Storage(format!(
+                "failed to read span DELETE subquery cache '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+    let allow_mixed_tde_migration = persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists()
+        && !persist_dir.join(RAFT_TDE_MARKER_FILE).exists();
+    if is_aead_envelope(&raw) {
+        let kr = match key_mode {
+            DeleteSubqueryCacheKeyMode::Sealed(kr) => kr,
+            DeleteSubqueryCacheKeyMode::Unencrypted => {
+                return Err(DbError::Storage(format!(
+                    "span DELETE subquery cache '{}' is encrypted but no active master key is available. {DELETE_SUBQUERY_CACHE_RECOVERY_HINT}",
+                    path.display()
+                )));
+            }
+        };
+        let aad = delete_subquery_cache_aad(shard_id);
+        let mut plain = kr.decrypt(&aad, &raw).map_err(|e| {
+            DbError::Storage(format!(
+                "failed to decrypt span DELETE subquery cache '{}': {e}. {DELETE_SUBQUERY_CACHE_RECOVERY_HINT}",
+                path.display()
+            ))
+        })?;
+        let res = decode_delete_subquery_cache(path, &plain);
+        crate::crypto::aead::zeroize_bytes(&mut plain);
+        res.map(Some)
+    } else if matches!(key_mode, DeleteSubqueryCacheKeyMode::Sealed(_))
+        && !allow_mixed_tde_migration
+    {
+        Err(DbError::Storage(format!(
+            "plaintext span DELETE subquery cache '{}' rejected while encryption is enabled. {DELETE_SUBQUERY_CACHE_RECOVERY_HINT}",
+            path.display()
+        )))
+    } else {
+        decode_delete_subquery_cache(path, &raw).map(Some)
+    }
+}
+
+/// Remove a leftover plaintext `delete_subquery_cache.state` in an encryption-enabled shard
+/// directory during open when its CRC32C checksum and format are valid and every entry has
+/// `index <= persisted_applied`. Damaged or still-pending plaintext files remain refused.
+fn try_clear_applied_plaintext_delete_subquery_cache(
+    persist_dir: &Path,
+    path: &Path,
+    persisted_applied: u64,
+    group_kr: Option<&KeyRing>,
+    db_kr: Option<&KeyRing>,
+    skip_tde_for_preserve_downgrade: bool,
+) -> Result<bool> {
+    if !matches!(
+        resolve_delete_subquery_cache_key_mode(
+            persist_dir,
+            path,
+            group_kr,
+            db_kr,
+            skip_tde_for_preserve_downgrade,
+        ),
+        Ok(DeleteSubqueryCacheKeyMode::Sealed(_))
+    ) {
+        return Ok(false);
+    }
+    let mut raw = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(false),
+    };
+    if is_aead_envelope(&raw) {
+        return Ok(false);
+    }
+    let decoded = decode_delete_subquery_cache(path, &raw);
+    crate::crypto::aead::zeroize_bytes(&mut raw);
+    if let Ok(entries) = decoded
+        && entries.keys().all(|k| k.index <= persisted_applied)
+    {
+        clear_delete_subquery_cache_file(path)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn clear_delete_subquery_cache_file(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                crate::storage::kernel_io::sync_dir(parent).map_err(|e| {
+                    DbError::Storage(format!(
+                        "failed to sync directory after removing span DELETE subquery cache '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(DbError::Storage(format!(
+            "failed to remove span DELETE subquery cache '{}': {e}",
+            path.display()
+        ))),
+    }
+}
+
+struct RaftApplyDeleteSubqueryCtx {
+    cache: SpanDeleteSubqueryCacheHandle,
+    persist_dir: PathBuf,
+    shard_id: u32,
+    group_key_ring: Option<KeyRing>,
+    db: Arc<TrajectDb>,
+    skip_tde_for_preserve_downgrade: bool,
+    index: u64,
+    term: u64,
+    step_calls: HashMap<u32, u32>,
+}
+
+/// Per-call scope handed to DML subquery precomputation for a single replicated span `DELETE` or
+/// `ALTER TABLE <spans> DELETE WHERE` action.
+pub(crate) struct SpanDeleteSubqueryCall {
+    cache: SpanDeleteSubqueryCacheHandle,
+    persist_dir: PathBuf,
+    shard_id: u32,
+    group_key_ring: Option<KeyRing>,
+    db: Arc<TrajectDb>,
+    skip_tde_for_preserve_downgrade: bool,
+    index: u64,
+    term: u64,
+    step: u32,
+    call_within_step: u32,
+    next_subquery_order: u32,
+    pending: Vec<(SpanDeleteSubqueryCacheKey, CachedSpanDeleteSubquery)>,
+}
+
+impl SpanDeleteSubqueryCall {
+    pub(crate) fn next_key(&mut self, sql_text_hash: [u8; 32]) -> SpanDeleteSubqueryCacheKey {
+        let subquery_order = self.next_subquery_order;
+        self.next_subquery_order = self.next_subquery_order.saturating_add(1);
+        SpanDeleteSubqueryCacheKey {
+            index: self.index,
+            term: self.term,
+            step: self.step,
+            call_within_step: self.call_within_step,
+            subquery_order,
+            sql_text_hash,
+        }
+    }
+
+    pub(crate) fn get(&self, key: &SpanDeleteSubqueryCacheKey) -> Option<CachedSpanDeleteSubquery> {
+        if let Some((_, val)) = self.pending.iter().rev().find(|(k, _)| k == key) {
+            return Some(val.clone());
+        }
+        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.get(key).cloned()
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        key: SpanDeleteSubqueryCacheKey,
+        value: CachedSpanDeleteSubquery,
+    ) {
+        self.pending.push((key, value));
+    }
+
+    /// Persist any newly computed subquery answers beside `applied_index.state` before any span
+    /// deletion mutates storage, then publish them into the in-memory shard cache.
+    pub(crate) fn commit_and_persist(self) -> Result<()> {
+        let cache_path = self.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+        let db_kr = self.db.resolved_key_ring().map_err(|e| {
+            DbError::Storage(format!(
+                "failed to read database key ring for '{}': {e}",
+                cache_path.display()
+            ))
+        })?;
+        // Always check locked-key state before allowing any span deletion to proceed.
+        resolve_delete_subquery_cache_key_mode(
+            &self.persist_dir,
+            &cache_path,
+            self.group_key_ring.as_ref(),
+            db_kr.as_ref(),
+            self.skip_tde_for_preserve_downgrade,
+        )?;
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next_entries = state.entries.clone();
+        next_entries.retain(|k, _| !(k.index == self.index && k.term != self.term));
+        for (k, v) in self.pending {
+            next_entries.insert(k, v);
+        }
+        persist_delete_subquery_cache_file(
+            &self.persist_dir,
+            &cache_path,
+            self.shard_id,
+            &next_entries,
+            self.group_key_ring.as_ref(),
+            db_kr.as_ref(),
+            self.skip_tde_for_preserve_downgrade,
+        )?;
+        state.entries = next_entries;
+        state.disk_synced = true;
+        state.has_file_on_disk = true;
+        Ok(())
+    }
+}
+
+/// Return `true` when this thread is currently applying a `ShardRaftGroup` log entry with an
+/// attached span-`DELETE` subquery retry cache.
+pub(crate) fn raft_apply_delete_subquery_cache_active() -> bool {
+    CURRENT_RAFT_APPLY_ENTRY.with(|c| c.get().is_some())
+        && CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX.with(|c| c.borrow().is_some())
+}
+
+/// Begin one span-`DELETE` subquery precomputation call inside the active Multi-Raft apply entry.
+/// Validates key-ring availability and loads any persisted cache file on disk before any subquery
+/// executes or any span is deleted, failing closed with `DbError::Storage` if the master key is
+/// locked or an existing cache file is damaged.
+pub(crate) fn begin_span_delete_subquery_call() -> Result<Option<SpanDeleteSubqueryCall>> {
+    let Some((_, _, step)) = peek_raft_apply_step() else {
+        return Ok(None);
+    };
+    let setup = CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let ctx = borrow.as_mut()?;
+        let counter = ctx.step_calls.entry(step).or_insert(0);
+        let call_within_step = *counter;
+        *counter = counter.saturating_add(1);
+        Some((
+            Arc::clone(&ctx.cache),
+            ctx.persist_dir.clone(),
+            ctx.shard_id,
+            ctx.group_key_ring.clone(),
+            Arc::clone(&ctx.db),
+            ctx.skip_tde_for_preserve_downgrade,
+            ctx.index,
+            ctx.term,
+            call_within_step,
+        ))
+    });
+    let Some((
+        cache,
+        persist_dir,
+        shard_id,
+        group_key_ring,
+        db,
+        skip_tde_for_preserve_downgrade,
+        index,
+        term,
+        call_within_step,
+    )) = setup
+    else {
+        return Ok(None);
+    };
+    let cache_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+    let db_kr = db.resolved_key_ring().map_err(|e| {
+        DbError::Storage(format!(
+            "failed to read database key ring for '{}': {e}",
+            cache_path.display()
+        ))
+    })?;
+    resolve_delete_subquery_cache_key_mode(
+        &persist_dir,
+        &cache_path,
+        group_key_ring.as_ref(),
+        db_kr.as_ref(),
+        skip_tde_for_preserve_downgrade,
+    )?;
+    {
+        let mut state = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.disk_synced {
+            match load_delete_subquery_cache_file(
+                &persist_dir,
+                &cache_path,
+                shard_id,
+                group_key_ring.as_ref(),
+                db_kr.as_ref(),
+                skip_tde_for_preserve_downgrade,
+            )? {
+                Some(loaded) => {
+                    state.entries = loaded;
+                    state.disk_synced = true;
+                    state.has_file_on_disk = true;
+                }
+                None => {
+                    state.has_file_on_disk = false;
+                }
+            }
+        }
+    }
+    Ok(Some(SpanDeleteSubqueryCall {
+        cache,
+        persist_dir,
+        shard_id,
+        group_key_ring,
+        db,
+        skip_tde_for_preserve_downgrade,
+        index,
+        term,
+        step,
+        call_within_step,
+        next_subquery_order: 0,
+        pending: Vec::new(),
+    }))
+}
+
 struct ScopedRaftApplyEntry {
     prev_entry: Option<(u32, u64)>,
     prev_step: u32,
@@ -1922,6 +2560,7 @@ struct ScopedRaftApplyEntry {
     prev_drop_choice: Option<(PathBuf, u64, u64)>,
     prev_migration_handle: Option<MigrationApplyHandle>,
     prev_migration_alter_ctx: Option<ActiveMigrationAlterCtx>,
+    prev_delete_subquery_ctx: Option<RaftApplyDeleteSubqueryCtx>,
 }
 
 impl ScopedRaftApplyEntry {
@@ -1949,6 +2588,8 @@ impl ScopedRaftApplyEntry {
             CURRENT_RAFT_APPLY_MIGRATION_HANDLE.with(|c| c.replace(None));
         let prev_migration_alter_ctx =
             CURRENT_RAFT_APPLY_MIGRATION_ALTER_CTX.with(|c| c.replace(None));
+        let prev_delete_subquery_ctx =
+            CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX.with(|c| c.replace(None));
         Self {
             prev_entry,
             prev_step,
@@ -1963,6 +2604,7 @@ impl ScopedRaftApplyEntry {
             prev_drop_choice,
             prev_migration_handle,
             prev_migration_alter_ctx,
+            prev_delete_subquery_ctx,
         }
     }
 
@@ -1993,6 +2635,35 @@ impl ScopedRaftApplyEntry {
     /// Store `drop_choice.state` path, log index, and term for a non-migration entry. Restored on drop.
     fn set_drop_choice(&self, ctx: Option<(PathBuf, u64, u64)>) {
         CURRENT_RAFT_APPLY_DROP_CHOICE.with(|c| c.replace(ctx));
+    }
+
+    /// Attach the shard group's span-`DELETE` subquery retry cache for `(index, term)`.
+    /// Restored on drop.
+    #[allow(clippy::too_many_arguments)]
+    fn set_delete_subquery_cache(
+        &self,
+        cache: SpanDeleteSubqueryCacheHandle,
+        persist_dir: PathBuf,
+        shard_id: u32,
+        group_key_ring: Option<KeyRing>,
+        db: Arc<TrajectDb>,
+        skip_tde_for_preserve_downgrade: bool,
+        index: u64,
+        term: u64,
+    ) {
+        CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX.with(|c| {
+            c.replace(Some(RaftApplyDeleteSubqueryCtx {
+                cache,
+                persist_dir,
+                shard_id,
+                group_key_ring,
+                db,
+                skip_tde_for_preserve_downgrade,
+                index,
+                term,
+                step_calls: HashMap::new(),
+            }))
+        });
     }
 
     fn take_touched_keyed(&self) -> (Vec<String>, Vec<String>) {
@@ -2030,6 +2701,8 @@ impl Drop for ScopedRaftApplyEntry {
         CURRENT_RAFT_APPLY_MIGRATION_HANDLE.with(|c| c.replace(self.prev_migration_handle.take()));
         CURRENT_RAFT_APPLY_MIGRATION_ALTER_CTX
             .with(|c| c.replace(self.prev_migration_alter_ctx.take()));
+        CURRENT_RAFT_APPLY_DELETE_SUBQUERY_CTX
+            .with(|c| c.replace(self.prev_delete_subquery_ctx.take()));
     }
 }
 
@@ -2344,6 +3017,9 @@ struct ClassifiedProposal {
     /// The error, if any, was raised before the command was handed to the Raft log, so nothing
     /// was appended. Only such a refusal may carry a [`ProposeRefusalClass`].
     refused_before_log: bool,
+    /// Active apply level observed under the leader's runtime lock when refusing a proposal with
+    /// [`CHAT_INPUT_LEVEL_MISMATCH_REASON`].
+    chat_input_mismatch_apply_level: Option<u32>,
 }
 
 /// Text of the refusal a leader returns while it has not applied a schema change it appended
@@ -2400,6 +3076,22 @@ impl Drop for LeaderLocalReadSlotGuard {
         ACTIVE_LEADER_LOCAL_READS.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
+/// Text of the refusal a leader returns when a dataset promotion pre-check must be retried
+/// (for example because dataset state, policies, grants, leadership, or pending dataset writes
+/// changed before the proposal could be appended).
+const PROMOTE_PRECHECK_RETRY_MSG: &str =
+    "dataset promotion pre-check invalidated before append; retry promote";
+/// Text of the refusal a leader returns when its concurrent large-dataset ownership scan cap
+/// (at most 2 active scans > 64 distinct traces per shard group, and at most 1 per role) is full.
+const PROMOTE_SCAN_BUSY_MSG: &str =
+    "dataset ownership scan concurrency limit reached; retry promote";
+/// Maximum concurrent >64-trace dataset ownership scans per `ShardRaftGroup`.
+const MAX_CONCURRENT_PROMOTE_SCANS: usize = 2;
+/// Maximum incremental counter-moved re-checks in `propose_cmd_local_within_with_hints`.
+const MAX_PROMOTE_RECHECK_ATTEMPTS: usize = 16;
+/// Maximum brief retries when an unapplied dataset write is sitting in the leader's Raft log.
+const MAX_PROMOTE_PENDING_WRITE_ATTEMPTS: usize = 8;
 /// Text of the refusal a leader returns, without a class, while its apply is halted before a
 /// schema change it appended (`ShardRaftGroup::leader_apply_halted_refusal`).
 const LEADER_APPLY_HALTED_MSG: &str = "apply on the leader is halted";
@@ -2465,6 +3157,8 @@ impl ProposeRefusalClass {
             || msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
             || msg.contains(LEADER_LOCAL_READ_SATURATED_MSG)
             || msg.contains(OP_SUPPORT_UNCONFIRMED_MSG)
+            || msg.contains(PROMOTE_PRECHECK_RETRY_MSG)
+            || msg.contains(PROMOTE_SCAN_BUSY_MSG)
         {
             Some(Self::Unavailable)
         } else {
@@ -4490,6 +5184,31 @@ pub fn check_uniform_binary_versions(
 /// Checked atomically under the leader's runtime lock against `rt.effective_apply_level()` before
 /// appending to Raft so an `adopt_apply_level` between probe and propose fails closed with HTTP 503.
 pub const EXPECTED_SPANS_CLEAR_APPLY_LEVEL_KEY: &str = "expected_spans_clear_apply_level";
+/// Non-persisted propose request field carrying the chat-input apply level (2 or 3) the
+/// coordinator used to parse a flagged span batch. Ignored by `v1.13.2` leaders.
+pub const EXPECTED_CHAT_INPUT_LEVEL_KEY: &str = "expected_chat_input_level";
+
+/// Optional top-level boolean key on `/raft/group/<sid>/propose` asking the shard leader to run a
+/// read-only trial of the query part of a replicated DELETE, UPDATE, ALTER TABLE, view, REFRESH,
+/// PROMOTE, EXECUTE, migration, or rollback before appending it to the Raft log. Older leaders
+/// ignore the key; without it (older coordinator) the leader skips the trial.
+pub const LEADER_TRIAL_KEY: &str = "leader_trial";
+
+/// Exact message prefix returned inside [`DbError::ResourceExhausted`] when a shard leader refuses
+/// a write during its pre-append query trial (nothing was appended to the Raft log on this shard).
+pub(crate) const LEADER_TRIAL_REFUSAL_PREFIX: &str =
+    "refused before the log, this attempt wrote nothing on this shard: ";
+
+/// `true` when `msg` is a shard leader's pre-append query trial refusal text.
+pub(crate) fn is_leader_trial_refusal_msg(msg: &str) -> bool {
+    msg.starts_with(LEADER_TRIAL_REFUSAL_PREFIX)
+}
+
+/// `true` when `err` is a shard leader's pre-append query trial refusal ([`DbError::ResourceExhausted`]
+/// carrying [`LEADER_TRIAL_REFUSAL_PREFIX`]).
+pub(crate) fn is_leader_trial_refusal_error(err: &DbError) -> bool {
+    matches!(err, DbError::ResourceExhausted(msg) if is_leader_trial_refusal_msg(msg))
+}
 
 /// Check that every shard participating in `ALTER TABLE spans CLEAR COLUMN` uses the same
 /// clear-column apply semantics (all below `LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`, or all at or
@@ -7780,9 +8499,11 @@ impl AppliedEntryError {
     /// roles or grants) so a follower with diverged RBAC state NEVER silently skips a committed write.
     /// Two exceptions follow from the replicated catalog and table state rather than a transient
     /// replica fault: the exact level-3 `CreateCustomTable` existing-table collision refusal
-    /// (`"permission denied: table '<name>' already exists"`), and row-policy write refusals
-    /// (`is_row_policy_refusal`). A replica whose row policies or rows have already diverged
-    /// records the refusal and advances, so only a comparison of results reports that drift.
+    /// (`"permission denied: table '<name>' already exists"`), and—only below
+    /// `LEVEL_REFUSALS_SHARED` or on a shared store—row-policy write refusals
+    /// (`is_row_policy_refusal`). Below `LEVEL_REFUSALS_SHARED` or on a shared store, a replica
+    /// whose row policies or rows have already diverged records that refusal and advances, so only
+    /// a comparison of results reports that drift.
     fn is_deterministic_ownership_or_privilege_conflict(
         err: &DbError,
         shared_store: bool,
@@ -8347,6 +9068,11 @@ struct ShardRaftRuntime {
     /// earlier terms, since any of those entries may change the catalog. A pre-check waits until
     /// the leader has applied this index.
     last_catalog_change_index: u64,
+    /// Log index of the last entry that may change region residency rules (geo residency policies
+    /// or the OIDC tenant column read by region checks). Starts at `0`, is recomputed from
+    /// unapplied log entries on election, and advances when this leader appends an entry for which
+    /// [`may_change_region_rules`] returns `true`.
+    last_region_rule_index: u64,
     /// Timestamp of the most recently accepted Raft §3.10 `TimeoutNow` trigger (rate-limit guard).
     last_timeout_now_accepted: Option<Instant>,
     became_leader_at: Instant,
@@ -8696,7 +9422,6 @@ impl ShardRaftRuntime {
         self.peer_snapshot_repair_at.clear();
         self.peer_snapshot_repair_wait_logged.clear();
         let became_leader_at = self.became_leader_at;
-        self.snapshot_sending.clear();
         self.snapshot_copies.retain(|_, slot| {
             slot.is_none_or(|at| {
                 became_leader_at.saturating_duration_since(at)
@@ -8713,6 +9438,7 @@ impl ShardRaftRuntime {
         self.held_since = None;
         // Entries of earlier terms may change the catalog; pre-checks wait until they apply.
         self.last_catalog_change_index = self.node.last_log_index();
+        self.last_region_rule_index = 0;
         // A `span_parts_v1` activation that an earlier leader appended and this node has not
         // applied yet stays in this leader's log and commits before anything it appends, so
         // span batches keep their `parts` without waiting for the activation to apply.
@@ -8724,11 +9450,31 @@ impl ShardRaftRuntime {
         self.routed_barrier_term = None;
         let applied = self.persisted_applied_index;
         // Recover any unapplied `adopt_apply_level` entry from an earlier leader so this leader
-        // neither appends a duplicate adoption entry nor regresses the stamp of later entries.
-        // Pre-filter with `log_command_head` so large span/row entries are never JSON-parsed
-        // while holding the runtime lock.
+        // neither appends a duplicate adoption entry nor regresses the stamp of later entries, and
+        // record the newest unapplied entry that is not a pure data/control op as a potential
+        // region-rule change without decoding entries. Pre-filter with `log_command_head` so large
+        // span/row entries are never JSON-parsed while holding the runtime lock.
         for e in self.node.log.iter().rev().take_while(|e| e.index > applied) {
-            if let Some(head) = log_command_head(&e.command)
+            let head = log_command_head(&e.command);
+            if self.last_region_rule_index == 0
+                && !head.as_ref().is_some_and(|h| {
+                    matches!(
+                        h.op,
+                        "ingest_span_batch"
+                            | "ingest_score_batch"
+                            | INGEST_SCORE_BATCH_EXT_OP
+                            | "insert_custom_rows"
+                            | "epoch_fence"
+                            | "noop"
+                            | "activate_feature"
+                            | ADOPT_APPLY_LEVEL_OP
+                            | ROUTED_REPLICATION_BARRIER_OP
+                    )
+                })
+            {
+                self.last_region_rule_index = e.index;
+            }
+            if let Some(head) = head
                 && head.op == ADOPT_APPLY_LEVEL_OP
                 && let Ok(v) = parse_json_bytes(&e.command)
                 && let Some(level) = v
@@ -8953,6 +9699,13 @@ fn catalog_change_wait_within(timeout: Duration) -> Duration {
     (timeout / 2).min(CATALOG_CHANGE_APPLY_WAIT)
 }
 
+/// Budget for a pre-log dataset-ownership scan within a propose request of `timeout`:
+/// leaves `min(timeout / 2, CATALOG_CHANGE_APPLY_WAIT)` in reserve for the Raft append and commit.
+fn promote_pre_scan_budget(timeout: Duration) -> Duration {
+    let reserve = (timeout / 2).min(CATALOG_CHANGE_APPLY_WAIT);
+    timeout.saturating_sub(reserve)
+}
+
 /// How a proposal relates to the catalog (tables, views, dictionaries, databases, roles and
 /// grants) that the leader's pre-checks read before it proposes a write.
 ///
@@ -9151,6 +9904,9 @@ fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
             }
             let method = method.to_ascii_uppercase();
             let path = path.trim_end_matches('/');
+            if method == "POST" && path == "/api/v1/datasets/promote" {
+                return CatalogEffect::Reads;
+            }
             let data_only = matches!(
                 path,
                 "/api/v1/robotics/video/ingest"
@@ -9158,7 +9914,6 @@ fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
                     | "/api/v1/training/per/priorities"
                     | "/api/v1/compaction/record"
                     | "/api/v1/datasets"
-                    | "/api/v1/datasets/promote"
                     | "/api/v1/experiments"
                     | "/api/v1/rl/generations"
                     | "/api/v1/internal/shard/import"
@@ -9191,6 +9946,52 @@ fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
         | MultiRaftCmd::ActivateFeature { .. }
         | MultiRaftCmd::AdoptApplyLevel { .. }
         | MultiRaftCmd::RoutedReplicationBarrier => CatalogEffect::None,
+    }
+}
+
+fn text_may_change_region_rules(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("geo")
+        || lower.contains("execute")
+        || lower.contains("oidc")
+        || lower.contains("param_")
+        || lower.contains("\\u")
+}
+
+/// Whether `cmd` may change region residency rules or the OIDC tenant column read by region
+/// residency checks. Only commands with [`CatalogEffect::Changes`] can do so: rules change via SQL
+/// containing `GEO` or `EXECUTE` of a stored statement, routes or MCP tools mentioning `geo`, or
+/// OIDC tenant-column updates. A false positive only costs a short wait for the entry to apply.
+fn may_change_region_rules(cmd: &MultiRaftCmd) -> bool {
+    if catalog_effect(cmd) != CatalogEffect::Changes {
+        return false;
+    }
+    match cmd {
+        MultiRaftCmd::ExecuteDdl { sql, .. } => text_may_change_region_rules(sql),
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            method,
+            path,
+            query,
+            body_b64,
+            headers,
+            ..
+        } => {
+            if text_may_change_region_rules(path) || text_may_change_region_rules(query) {
+                return true;
+            }
+            let Ok(body_bytes) = crate::codec::base64::base64_decode(body_b64) else {
+                return true;
+            };
+            let Ok(body_text) = std::str::from_utf8(&body_bytes) else {
+                return true;
+            };
+            if text_may_change_region_rules(body_text) {
+                return true;
+            }
+            http_write_sql_and_dialect(method, path, query, body_b64, headers)
+                .is_some_and(|(sql, _)| text_may_change_region_rules(&sql))
+        }
+        _ => true,
     }
 }
 
@@ -9898,9 +10699,11 @@ fn classify_local_http_write_response_with_shared(
             // follower's RBAC catalog diverged and apply MUST halt rather than silently skipping
             // committed writes. Two exceptions follow from the replicated catalog and table
             // state: the exact level-3 `CreateCustomTable` existing-table collision refusal
-            // (`is_exact_http_existing_table_create_denial`), and row-policy write refusals
-            // (`is_row_policy_403`). A replica whose row policies or rows have already diverged
-            // records the refusal and advances, so only a comparison of results reports that drift.
+            // (`is_exact_http_existing_table_create_denial`), and—only below
+            // `LEVEL_REFUSALS_SHARED` or on a shared store—row-policy write refusals
+            // (`is_row_policy_403`). Below `LEVEL_REFUSALS_SHARED` or on a shared store, a replica
+            // whose row policies or rows have already diverged records that refusal and advances,
+            // so only a comparison of results reports that drift.
             // Trade-off at apply level 3+: when a role with active span row policies reads
             // `datasets` or `generations` without an explicit `SELECT` grant, `policy_refusal`
             // maps that refusal to HTTP 400 (`deterministic_client`). A replica that has lost its
@@ -10654,6 +11457,49 @@ impl Drop for ProposerHttpIdempGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct LeaderTrialPlan {
+    apply_level: u32,
+    sql_texts: Vec<(String, crate::query::lexer::SqlDialect)>,
+    role: Option<String>,
+    active_database: Option<String>,
+    branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaderTrialMode {
+    /// Caller did not request a leader trial.
+    Disabled,
+    /// First pass: run all pre-checks, then return `TrialNeeded` if the statement has a reading
+    /// part to try before appending.
+    CheckAndRequest,
+    /// Second pass after the trial completed without refusal: skip requesting another trial and
+    /// compare the tried level against the entry's stamped apply level before appending.
+    AlreadyTried(u32),
+}
+
+enum LocalProposeStep {
+    Done(LocalProposeResult),
+    TrialNeeded(LeaderTrialPlan),
+    NeedsPromoteScan(Box<PromoteScanNeeded>),
+}
+
+struct LeaderTrialSlotGuard<'a> {
+    group: &'a ShardRaftGroup,
+}
+
+impl Drop for LeaderTrialSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .group
+            .leader_trial_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = None;
+        self.group.leader_trial_cv.notify_one();
+    }
+}
+
 #[derive(Debug)]
 enum LocalProposeResult {
     Appended {
@@ -10701,17 +11547,30 @@ pub struct ShardRaftGroup {
     pending_stream_snapshot: Mutex<Option<PendingStreamInstall>>,
     /// Term-scoped proposer-side HTTP `Idempotency-Key` receipt cache (never touched by apply).
     proposer_http_idemp: Mutex<ProposerHttpIdempCache>,
+    /// Durable + in-memory cache of precomputed subquery answers for replicated span `DELETE`
+    /// entries, kept across retries and restarts until `applied_index` advances or a snapshot
+    /// installs.
+    delete_subquery_cache: SpanDeleteSubqueryCacheHandle,
     commit_cv: Arc<Condvar>,
     shutdown: Arc<AtomicBool>,
     election_timeout_ms: u64,
     snapshot_threshold: usize,
     key_ring: Option<KeyRing>,
+    /// True when `preserve_downgrade` deferred Raft-directory KMS encryption for this group.
+    skip_tde_for_preserve_downgrade: bool,
     /// Orders proposals by their effect on the catalog the leader's pre-checks read
     /// ([`CatalogEffect`]). A proposal that may change the catalog holds it exclusively from its
     /// pre-checks until it is appended; a proposal checked against the catalog holds it shared.
     /// No schema change is then appended between another write's pre-check and that write's
     /// append. Acquire it before `runtime`.
     catalog_order: RwLock<()>,
+    /// Serializes pre-append leader query trials on this shard (one trial per shard at a time;
+    /// others wait in line up to half of their proposal's time) and holds the active trial's own
+    /// cancel flag so group shutdown can stop it immediately without sharing `self.shutdown`.
+    /// Never acquired while holding `catalog_order`, `apply_lock`, or `runtime`, and never held
+    /// across shard-lock acquisition.
+    leader_trial_lock: Mutex<Option<Arc<AtomicBool>>>,
+    leader_trial_cv: Condvar,
     /// `ShardRaftConfig::apply_level_max_override`, entered as a
     /// `crate::cluster::apply_level::SupportedApplyLevelScope` wherever this group checks or
     /// advertises apply levels.
@@ -10728,6 +11587,9 @@ pub struct ShardRaftGroup {
     /// consumed by the applier thread right behind `group.apply_committed()` to wake peer workers.
     apply_published_wake: AtomicBool,
     test_leader_local_read_hook: Mutex<Option<LeaderLocalReadTestHook>>,
+    /// Lowercased role names currently running a >64-trace dataset ownership scan on this shard
+    /// group. Capped at `MAX_CONCURRENT_PROMOTE_SCANS` total and at most one active scan per role.
+    active_promote_scans: Mutex<Vec<String>>,
     #[cfg(test)]
     test_after_span_export_page_hook: SpanExportPageHook,
     #[cfg(test)]
@@ -10744,7 +11606,48 @@ pub struct ShardRaftGroup {
     test_cap_sent_results_through: Arc<AtomicU64>,
     #[cfg(test)]
     test_fail_next_persist_applied_index: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_promote_prescan_hook: PromotePreScanHook,
+    #[cfg(test)]
+    test_after_promote_prescan_hook: AfterPromotePreScanHook,
+    #[cfg(test)]
+    test_promote_large_scan_hook: PromoteLargeScanHook,
+    #[cfg(test)]
+    test_after_append_before_apply_hook: AfterPromotePreScanHook,
 }
+
+struct PromoteScanSlotGuard<'a> {
+    active: &'a Mutex<Vec<String>>,
+    role_key: String,
+}
+
+impl Drop for PromoteScanSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|r| r == &self.role_key) {
+            guard.swap_remove(pos);
+        }
+    }
+}
+
+#[cfg(test)]
+type PromotePreScanCallback =
+    Box<dyn FnOnce(&crate::query::executor::QueryExecutionContext) -> Result<()> + Send + 'static>;
+
+#[cfg(test)]
+type PromotePreScanHook = Arc<Mutex<Option<PromotePreScanCallback>>>;
+
+#[cfg(test)]
+type AfterPromotePreScanHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>;
+
+#[cfg(test)]
+type PromoteLargeScanCallback = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+
+#[cfg(test)]
+type PromoteLargeScanHook = Arc<Mutex<Option<PromoteLargeScanCallback>>>;
 
 #[cfg(test)]
 type SpanExportPageHook = Arc<Mutex<Option<Box<dyn FnMut(usize) + Send + 'static>>>>;
@@ -11058,6 +11961,57 @@ impl ShardRaftGroup {
                 crate::storage::kernel_io::sync_dir(&persist_dir)?;
             }
         }
+        // Reload or prune any persisted span-DELETE subquery cache beside `applied_index.state`.
+        // Valid entries with `index <= persisted_applied` are stale and removed immediately on
+        // open (including a valid plaintext file left behind before Raft encryption was enabled on
+        // an older release when all of its entries are already applied); an unreadable, damaged,
+        // or still-pending plaintext file under encryption is left untouched so a subsequent span
+        // DELETE with a subquery fails closed with `DbError::Storage` before deleting any spans,
+        // while snapshot install can still clear it and heal the shard.
+        let delete_subquery_cache_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+        let db_kr_for_cache = cfg.db.resolved_key_ring()?;
+        let initial_delete_subquery_cache = match load_delete_subquery_cache_file(
+            &persist_dir,
+            &delete_subquery_cache_path,
+            cfg.shard_id,
+            group_key_ring.as_ref(),
+            db_kr_for_cache.as_ref(),
+            skip_tde_for_preserve_downgrade,
+        ) {
+            Ok(Some(mut loaded)) => {
+                loaded.retain(|k, _| k.index > persisted_applied);
+                if loaded.is_empty() {
+                    clear_delete_subquery_cache_file(&delete_subquery_cache_path)?;
+                    SpanDeleteSubqueryCacheState::default()
+                } else {
+                    SpanDeleteSubqueryCacheState {
+                        entries: loaded,
+                        disk_synced: true,
+                        has_file_on_disk: true,
+                    }
+                }
+            }
+            Ok(None) => SpanDeleteSubqueryCacheState::default(),
+            Err(_) => {
+                if try_clear_applied_plaintext_delete_subquery_cache(
+                    &persist_dir,
+                    &delete_subquery_cache_path,
+                    persisted_applied,
+                    group_key_ring.as_ref(),
+                    db_kr_for_cache.as_ref(),
+                    skip_tde_for_preserve_downgrade,
+                )? {
+                    SpanDeleteSubqueryCacheState::default()
+                } else {
+                    SpanDeleteSubqueryCacheState {
+                        entries: HashMap::new(),
+                        disk_synced: false,
+                        has_file_on_disk: delete_subquery_cache_path.exists(),
+                    }
+                }
+            }
+        };
+
         // Only track and persist per-shard `owned_keys` in shared-DB mode so single-group
         // deployments incur zero ownership tracking overhead and never over-claim pre-upgrade
         // unfiltered snapshot rows before a second shard attaches.
@@ -11212,6 +12166,7 @@ impl ShardRaftGroup {
             compaction_grace_until: None,
             leader_noop_index: 0,
             last_catalog_change_index: 0,
+            last_region_rule_index: 0,
             last_timeout_now_accepted: None,
             became_leader_at: now,
             last_leader_contact: now,
@@ -11268,18 +12223,23 @@ impl ShardRaftGroup {
             pending_snapshot: Mutex::new(None),
             pending_stream_snapshot: Mutex::new(None),
             proposer_http_idemp: Mutex::new(ProposerHttpIdempCache::default()),
+            delete_subquery_cache: Arc::new(Mutex::new(initial_delete_subquery_cache)),
             commit_cv: Arc::new(Condvar::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
             election_timeout_ms: cfg.election_timeout_ms,
             snapshot_threshold: cfg.snapshot_threshold,
             key_ring: group_key_ring,
+            skip_tde_for_preserve_downgrade,
             catalog_order: RwLock::new(()),
+            leader_trial_lock: Mutex::new(None),
+            leader_trial_cv: Condvar::new(),
             apply_level_max_override: cfg.apply_level_max_override,
             auto_snapshot_repair_delay_ms: cfg.auto_snapshot_repair_delay_ms,
             preserve_downgrade: cfg.preserve_downgrade,
             noted_db_apply_level: std::sync::atomic::AtomicU32::new(active_apply_level),
             apply_published_wake: AtomicBool::new(false),
             test_leader_local_read_hook: Mutex::new(None),
+            active_promote_scans: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_after_span_export_page_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -11298,11 +12258,80 @@ impl ShardRaftGroup {
             test_cap_sent_results_through: Arc::new(AtomicU64::new(u64::MAX)),
             #[cfg(test)]
             test_fail_next_persist_applied_index: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_promote_prescan_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_after_promote_prescan_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_promote_large_scan_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_after_append_before_apply_hook: Arc::new(Mutex::new(None)),
         }))
     }
 
     pub fn key_ring(&self) -> Option<&KeyRing> {
         self.key_ring.as_ref()
+    }
+
+    fn clear_delete_subquery_cache(&self) -> Result<()> {
+        let mut state = self
+            .delete_subquery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.entries.clear();
+        clear_delete_subquery_cache_file(&self.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE))?;
+        state.disk_synced = false;
+        state.has_file_on_disk = false;
+        Ok(())
+    }
+
+    fn prune_delete_subquery_cache_through(&self, applied_index: u64) {
+        let mut state = self
+            .delete_subquery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = state.entries.len();
+        state.entries.retain(|k, _| k.index > applied_index);
+        if state.entries.is_empty() && state.disk_synced && state.has_file_on_disk {
+            let path = self.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+            match clear_delete_subquery_cache_file(&path) {
+                Ok(_) => {
+                    state.disk_synced = false;
+                    state.has_file_on_disk = false;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[trajectdb][multi-raft][shard={}][node={}] failed to remove stale {} after applied_index={applied_index}: {err}",
+                        self.shard_id, self.node_id, DELETE_SUBQUERY_CACHE_FILE
+                    );
+                }
+            }
+        } else if !state.entries.is_empty()
+            && state.entries.len() < before
+            && state.has_file_on_disk
+        {
+            let path = self.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+            if let Ok(db_kr) = self.db.resolved_key_ring() {
+                let _ = persist_delete_subquery_cache_file(
+                    &self.persist_dir,
+                    &path,
+                    self.shard_id,
+                    &state.entries,
+                    self.key_ring.as_ref(),
+                    db_kr.as_ref(),
+                    self.skip_tde_for_preserve_downgrade,
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn delete_subquery_cache_len(&self) -> usize {
+        self.delete_subquery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 
     pub fn shard_id(&self) -> u32 {
@@ -13283,6 +14312,7 @@ impl ShardRaftGroup {
 
                 let apply_result = (|| -> Result<_> {
                     clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
+                    self.clear_delete_subquery_cache()?;
                     // Pre-persist incoming trace IDs from this snapshot BEFORE writing spans or
                     // scores so traces imported by an interrupted attempt are reconciled on the
                     // next snapshot without ever touching unowned local traces.
@@ -13376,6 +14406,7 @@ impl ShardRaftGroup {
                             &self.persist_dir.join("applied_index.state"),
                             req.last_included_index,
                         )?;
+                        self.clear_delete_subquery_cache()?;
                         clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
                         rt.active_apply_level = next_level;
                         self.db.custom_tables().set_shard_compact_v2_level1_blocked(
@@ -13782,6 +14813,7 @@ impl ShardRaftGroup {
 
             let replay_result = (|| -> Result<_> {
                 clear_migration_entry_state(&self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE))?;
+                self.clear_delete_subquery_cache()?;
                 // Every chunk is now staged and the term has been rechecked, so the payload is
                 // applied only from here on, from disk, one chunk at a time and in chunk order. A
                 // stream that stopped early or was restarted at chunk 0 left local reads untouched.
@@ -13982,8 +15014,11 @@ impl ShardRaftGroup {
                             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
                             );
-                            self.db
-                                .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                            self.db.import_stored_spans_for_snapshot(
+                                part.spans,
+                                bulk_span_replay,
+                                session.apply_level,
+                            )?;
                         }
                         if !part.scores.is_empty() {
                             self.db.put_scores(part.scores)?;
@@ -14086,8 +15121,11 @@ impl ShardRaftGroup {
                             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
                             );
-                            self.db
-                                .import_stored_spans_for_snapshot(part.spans, bulk_span_replay)?;
+                            self.db.import_stored_spans_for_snapshot(
+                                part.spans,
+                                bulk_span_replay,
+                                session.apply_level,
+                            )?;
                         }
                         if !part.scores.is_empty() {
                             self.db.put_scores(part.scores)?;
@@ -14275,6 +15313,7 @@ impl ShardRaftGroup {
                         &self.persist_dir.join("applied_index.state"),
                         req.last_included_index,
                     )?;
+                    self.clear_delete_subquery_cache()?;
                     clear_install_pending(&self.persist_dir.join(INSTALL_PENDING_STATE_FILE))?;
                     rt.active_apply_level = next_level;
                     self.db.custom_tables().set_shard_compact_v2_level1_blocked(
@@ -14725,7 +15764,7 @@ impl ShardRaftGroup {
         }
 
         // Install built-in schema extensions (including `span_clear_epoch`) before importing
-        // spans so `import_stored_spans` sees the snapshot's exact clear epoch.
+        // spans so `import_stored_spans_for_snapshot` sees the snapshot's exact clear epoch.
         if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
             self.db
                 .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
@@ -14754,10 +15793,11 @@ impl ShardRaftGroup {
             let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
                 crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
             );
-            self.db.import_stored_spans(to_insert)?;
+            self.db
+                .import_stored_spans_for_snapshot(to_insert, false, snap_apply_level)?;
         }
 
-        // Reconcile and checkpoint durable LWW tombstones AFTER `import_stored_spans` completes
+        // Reconcile and checkpoint durable LWW tombstones AFTER `import_stored_spans_for_snapshot` completes
         // and BEFORE Raft persists snapshot metadata so the checkpointed floor LSN covers all
         // imported span WAL frames and `manifest.tlwt` is durable before the legacy marker is
         // removed.
@@ -15577,6 +16617,7 @@ impl ShardRaftGroup {
             if last_applied_was_migration {
                 let _ = fs::remove_file(self.persist_dir.join(MIGRATION_ENTRY_STATE_FILE));
             }
+            self.prune_delete_subquery_cache_through(last_idx);
             record_applied(last_idx);
             self.record_observed_term(max_effective_term, leader_id, last_idx);
             {
@@ -15864,6 +16905,25 @@ impl ShardRaftGroup {
                 .flatten(),
             entry_caller_role,
         );
+        // Expose the entry's carried OIDC role names on every run of the entry (including when a
+        // checkpointed migration resumes from `migration_entry.state`, where only
+        // `store_oidc_pair_for_apply` stays skipped).
+        let carried_oidc_roles = if envelope.apply_level
+            >= crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY
+            && !envelope.oidc_roles.is_empty()
+        {
+            Some(
+                envelope
+                    .oidc_roles
+                    .iter()
+                    .map(|r| r.role_name.trim().to_ascii_lowercase())
+                    .filter(|n| !n.is_empty())
+                    .collect::<HashSet<String>>(),
+            )
+        } else {
+            None
+        };
+        let _carried_oidc_roles = ScopedRaftApplyCarriedOidcRoles::enter(carried_oidc_roles);
         if envelope.apply_level > self.noted_db_apply_level.load(Ordering::Acquire) {
             self.db
                 .note_raft_apply_level(self.shard_id, envelope.apply_level)?;
@@ -16078,6 +17138,16 @@ impl ShardRaftGroup {
         );
         let _raft_apply_scope =
             ScopedRaftApplyEntry::enter_with_key_tracking(self.shard_id, entry.index, shared_store);
+        _raft_apply_scope.set_delete_subquery_cache(
+            Arc::clone(&self.delete_subquery_cache),
+            self.persist_dir.clone(),
+            self.shard_id,
+            self.key_ring.clone(),
+            Arc::clone(&self.db),
+            self.skip_tde_for_preserve_downgrade,
+            entry.index,
+            entry.term,
+        );
         if let Some(progress) = migration_entry_progress {
             _raft_apply_scope.set_entry_progress(Some(progress));
         }
@@ -16818,6 +17888,32 @@ impl ShardRaftGroup {
         *self.test_after_span_export_page_hook.lock().unwrap() = hook;
     }
 
+    #[cfg(test)]
+    fn set_test_promote_prescan_hook(&self, hook: Option<PromotePreScanCallback>) {
+        *self.test_promote_prescan_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    fn set_test_after_promote_prescan_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) {
+        *self.test_after_promote_prescan_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    fn set_test_promote_large_scan_hook(&self, hook: Option<PromoteLargeScanCallback>) {
+        *self.test_promote_large_scan_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    fn set_test_after_append_before_apply_hook(
+        &self,
+        hook: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) {
+        *self.test_after_append_before_apply_hook.lock().unwrap() = hook;
+    }
+
     /// Force an immediate point-in-time snapshot compaction at `last_applied_index` (tests & ops).
     pub fn force_compact_snapshot(&self) -> Result<u64> {
         // First drain any pending committed entries so snapshot captures latest committed state
@@ -16847,6 +17943,380 @@ impl ShardRaftGroup {
             *guard = None;
         }
         res
+    }
+
+    /// Check whether any unapplied Raft log entry may write or promote dataset `target_name`.
+    fn has_pending_dataset_write(&self, rt: &ShardRaftRuntime, target_name: &str) -> bool {
+        let _supported_levels = self.supported_apply_level_scope();
+        for entry in rt
+            .node
+            .log
+            .iter()
+            .filter(|e| e.index > rt.node.last_applied)
+        {
+            if !log_entry_may_touch_datasets(&entry.command) {
+                continue;
+            }
+            let Ok((cmd, env)) = MultiRaftCmd::decode_log_entry(&entry.command) else {
+                continue;
+            };
+            let entry_level = env.apply_level;
+            match cmd {
+                MultiRaftCmd::ExecuteDdl {
+                    sql, caller_role, ..
+                } => {
+                    if !contains_ascii_ci(sql.as_bytes(), b"promote")
+                        && !contains_ascii_ci(sql.as_bytes(), b"execute")
+                    {
+                        continue;
+                    }
+                    if count_sql_promotes_for_dataset(&sql, target_name) > 0 {
+                        return true;
+                    }
+                    let parsed = {
+                        let _level =
+                            crate::cluster::apply_level::ApplyLevelScope::enter(entry_level);
+                        crate::query::parser::parse_query(&sql)
+                    };
+                    if let Ok(stmt) = parsed {
+                        match extract_stmt_promote_target(
+                            &self.db,
+                            &stmt,
+                            caller_role.as_deref(),
+                            entry_level,
+                        ) {
+                            PromoteTargetResolution::Target { name, .. } if name == target_name => {
+                                return true;
+                            }
+                            PromoteTargetResolution::Unresolvable(_) => return true,
+                            _ => {}
+                        }
+                    }
+                }
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    method,
+                    path: pending_path,
+                    query: pending_query,
+                    body_b64: pending_body_b64,
+                    headers: pending_headers,
+                    principal: pending_principal,
+                    ..
+                } => {
+                    if !method.eq_ignore_ascii_case("POST") {
+                        continue;
+                    }
+                    let norm_path = if pending_path == "/" {
+                        "/"
+                    } else {
+                        pending_path.trim_end_matches('/')
+                    };
+                    if norm_path == "/api/v1/datasets" && !pending_body_b64.is_empty() {
+                        if let Ok(raw) = crate::codec::base64::base64_decode(&pending_body_b64)
+                            && let Ok(text) = std::str::from_utf8(&raw)
+                            && let Ok(val) = json::parse(text)
+                            && (crate::DatasetSnapshot::from_json_raft_replay(&val)
+                                .is_ok_and(|s| s.name == target_name)
+                                || val.get("name").and_then(|v| v.as_str()) == Some(target_name))
+                        {
+                            return true;
+                        }
+                    } else if norm_path == "/api/v1/admin/migrations/record"
+                        && !pending_body_b64.is_empty()
+                    {
+                        if let Ok(raw) = crate::codec::base64::base64_decode(&pending_body_b64)
+                            && (contains_ascii_ci(&raw, b"promote")
+                                || contains_ascii_ci(&raw, b"execute")
+                                || contains_bytes(&raw, b"\\u"))
+                            && let Ok(text) = std::str::from_utf8(&raw)
+                            && let Ok(val) = json::parse(text)
+                        {
+                            if let Some(stmts) = val.get("statements").and_then(|x| x.as_array())
+                                && stmts.iter().filter_map(|s| s.as_str()).any(|sql| {
+                                    count_sql_promotes_for_dataset(sql, target_name) > 0
+                                        || contains_ascii_ci(sql.as_bytes(), b"execute")
+                                })
+                            {
+                                return true;
+                            }
+                            if let Some(sql) = val.get("sql").and_then(|x| x.as_str())
+                                && (count_sql_promotes_for_dataset(sql, target_name) > 0
+                                    || contains_ascii_ci(sql.as_bytes(), b"execute"))
+                            {
+                                return true;
+                            }
+                        }
+                    } else if matches!(
+                        norm_path,
+                        "/api/v1/datasets/promote" | "/api/v1/query" | "/" | "/mcp"
+                    ) {
+                        let body = if pending_body_b64.is_empty() {
+                            Vec::new()
+                        } else {
+                            crate::codec::base64::base64_decode(&pending_body_b64)
+                                .unwrap_or_default()
+                        };
+                        if norm_path != "/api/v1/datasets/promote"
+                            && !http_payload_may_contain_promote_or_execute(
+                                &body,
+                                &pending_query,
+                                &pending_headers,
+                            )
+                        {
+                            continue;
+                        }
+                        // Leader-materialized built-in INSERT envelopes never run SQL.
+                        if matches!(norm_path, "/api/v1/query" | "/")
+                            && let Ok(text) = std::str::from_utf8(&body)
+                            && let Ok(val) = json::parse(text)
+                            && crate::server::routes::find_raft_materialized_body_key(&val)
+                                .is_some()
+                        {
+                            continue;
+                        }
+                        let pending_req = HttpRequest {
+                            method,
+                            path: pending_path,
+                            query: pending_query,
+                            headers: pending_headers.into_iter().collect(),
+                            body,
+                        };
+                        let pending_role = pending_principal
+                            .as_ref()
+                            .and_then(|p| p.resolved_role.as_deref());
+                        match extract_http_promote_target(
+                            &self.db,
+                            &pending_req,
+                            pending_role,
+                            entry_level,
+                        ) {
+                            PromoteTargetResolution::Target { name, .. } if name == target_name => {
+                                return true;
+                            }
+                            PromoteTargetResolution::Unresolvable(_) => return true,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Reserve a concurrency slot for a >64-trace dataset ownership scan on this shard group.
+    /// Allows at most `MAX_CONCURRENT_PROMOTE_SCANS` active scans across the group and never two
+    /// concurrent scans for the same role; returns a retryable refusal before scanning when full.
+    fn acquire_promote_scan_slot(&self, role_name: &str) -> Result<PromoteScanSlotGuard<'_>> {
+        let role_key = role_name.to_ascii_lowercase();
+        {
+            let mut active = self
+                .active_promote_scans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if active.len() >= MAX_CONCURRENT_PROMOTE_SCANS
+                || active.iter().any(|r| r == &role_key)
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {}: {PROMOTE_SCAN_BUSY_MSG}",
+                    self.shard_id
+                )));
+            }
+            active.push(role_key.clone());
+        }
+        let guard = PromoteScanSlotGuard {
+            active: &self.active_promote_scans,
+            role_key,
+        };
+        #[cfg(test)]
+        {
+            let hook = self.test_promote_large_scan_hook.lock().unwrap().clone();
+            if let Some(h) = hook {
+                h(role_name);
+            }
+        }
+        Ok(guard)
+    }
+
+    /// Run dataset-promotion ownership verification outside `catalog_order` and `runtime` locks,
+    /// bounded by `scan_deadline`, reusing `checker` so concurrent dataset appends scan only new
+    /// items.
+    fn run_promote_scan(
+        &self,
+        checker: &mut crate::query::executor::PromoteOwnershipState,
+        req: &PromoteScanNeeded,
+        scan_deadline: Instant,
+    ) -> Result<Option<PromoteCheckedSnapshot>> {
+        let mut qctx = self.db.default_query_ctx(None);
+        qctx.deadline = Some(match qctx.deadline {
+            Some(d) => d.min(scan_deadline),
+            None => scan_deadline,
+        });
+        let map_pre_log_timeout = |err: DbError| match err {
+            DbError::Timeout(msg) => DbError::Timeout(format!(
+                "dataset ownership pre-check timed out before the Raft log (nothing was written): {msg}"
+            )),
+            other => other,
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.test_promote_prescan_hook.lock().unwrap().take() {
+            hook(&qctx).map_err(map_pre_log_timeout)?;
+        }
+        let grant_ok =
+            req.effective_level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY;
+        let chk = checker
+            .check_target_with_gate(
+                &self.db,
+                &req.dataset_name,
+                Some(&req.role_name),
+                grant_ok,
+                &qctx,
+                || self.acquire_promote_scan_slot(&req.role_name),
+            )
+            .map_err(map_pre_log_timeout)?;
+        if !req.explicit_trace_ids.is_empty() && !chk.policies.is_empty() {
+            crate::query::executor::check_explicit_promote_trace_ids_with_gate(
+                &self.db,
+                &req.explicit_trace_ids,
+                &chk.policies,
+                &qctx,
+                || self.acquire_promote_scan_slot(&req.role_name),
+            )
+            .map_err(map_pre_log_timeout)?;
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.test_after_promote_prescan_hook.lock().unwrap().take() {
+            hook();
+        }
+        if chk.policies.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PromoteCheckedSnapshot {
+            dataset_name: req.dataset_name.clone(),
+            role_name: req.role_name.clone(),
+            policies: chk.policies,
+            has_explicit_datasets_write: chk.has_explicit_datasets_write,
+            dataset_mutation_gen: chk.dataset_mutation_gen,
+            used_grant: chk.used_grant,
+            was_scanned: chk.was_scanned || !req.explicit_trace_ids.is_empty(),
+            checked_explicit_trace_ids: true,
+            used_prepared: req.used_prepared,
+            checked_level: req.effective_level,
+        }))
+    }
+
+    fn current_not_leader(&self) -> Result<NotLeader> {
+        let rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(NotLeader {
+            shard_id: self.shard_id,
+            leader_id: rt.node.leader_id,
+            leader_hint: self.leader_addr_hint(rt.node.leader_id),
+            current_term: rt.node.current_term,
+        })
+    }
+
+    /// Compare the off-lock promote pre-scan against current sorted policies, grant, target, and
+    /// the per-dataset hashed generation counter after `catalog_order` has been acquired —
+    /// performing ZERO span scans and ZERO SST reads while holding `catalog_order`.
+    fn verify_promote_under_catalog_order(
+        &self,
+        pre_scanned: Option<&PromoteCheckedSnapshot>,
+        role_name: &str,
+        scope: &crate::query::executor::PromoteRoleScope,
+        resolution: PromoteTargetResolution,
+        effective_level: u32,
+        pre_check_apply_level: &mut Option<u32>,
+    ) -> Result<PromoteCatalogVerify> {
+        match resolution {
+            PromoteTargetResolution::NotPromote => Ok(PromoteCatalogVerify::NotPromote),
+            PromoteTargetResolution::LookupError(err) => {
+                if !self.leader_ready_for_catalog_check()? {
+                    return Ok(PromoteCatalogVerify::NotLeader(self.current_not_leader()?));
+                }
+                Err(err)
+            }
+            PromoteTargetResolution::Unresolvable(reason) => {
+                if !self.leader_ready_for_catalog_check()? {
+                    return Ok(PromoteCatalogVerify::NotLeader(self.current_not_leader()?));
+                }
+                Err(DbError::PermissionDenied(format!(
+                    "cannot verify dataset ownership: {reason}"
+                )))
+            }
+            PromoteTargetResolution::Target {
+                name,
+                used_prepared,
+                explicit_trace_ids,
+            } => {
+                if !self.leader_ready_for_catalog_check()? {
+                    return Ok(PromoteCatalogVerify::NotLeader(self.current_not_leader()?));
+                }
+                let need_explicit_check = !explicit_trace_ids.is_empty()
+                    && pre_scanned.is_none_or(|s| !s.checked_explicit_trace_ids);
+                if effective_level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY
+                    && scope.has_explicit_datasets_write
+                    && !need_explicit_check
+                {
+                    let dataset_mutation_gen = self.db.dataset_mutation_gen(&name)?;
+                    *pre_check_apply_level = Some(effective_level);
+                    return Ok(PromoteCatalogVerify::Ready(PromoteCheckedSnapshot {
+                        dataset_name: name,
+                        role_name: role_name.to_string(),
+                        policies: scope.policies.clone(),
+                        has_explicit_datasets_write: true,
+                        dataset_mutation_gen,
+                        used_grant: true,
+                        was_scanned: pre_scanned.is_some_and(|s| s.was_scanned),
+                        checked_explicit_trace_ids: true,
+                        used_prepared,
+                        checked_level: effective_level,
+                    }));
+                }
+                let Some(snap) = pre_scanned else {
+                    return Ok(PromoteCatalogVerify::NeedsScan {
+                        dataset_name: name,
+                        used_prepared,
+                        explicit_trace_ids,
+                    });
+                };
+                if need_explicit_check {
+                    return Ok(PromoteCatalogVerify::NeedsScan {
+                        dataset_name: name,
+                        used_prepared,
+                        explicit_trace_ids,
+                    });
+                }
+                let level_ok = (!snap.used_grant
+                    || effective_level >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY)
+                    && (!(snap.used_prepared || used_prepared)
+                        || snap.checked_level == effective_level);
+                if snap.dataset_name != name
+                    || snap.role_name != role_name
+                    || snap.policies != scope.policies
+                    || snap.has_explicit_datasets_write != scope.has_explicit_datasets_write
+                    || !level_ok
+                {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                        self.shard_id
+                    )));
+                }
+                let cur_gen = self.db.dataset_mutation_gen(&name)?;
+                if cur_gen != snap.dataset_mutation_gen {
+                    return Ok(PromoteCatalogVerify::NeedsScan {
+                        dataset_name: name,
+                        used_prepared,
+                        explicit_trace_ids: Vec::new(),
+                    });
+                }
+                if snap.used_grant || snap.used_prepared || used_prepared {
+                    *pre_check_apply_level = Some(effective_level);
+                }
+                Ok(PromoteCatalogVerify::Ready(snap.clone()))
+            }
+        }
     }
 
     /// Resolve an omitted dataset version and enforce strict dataset name / duplicate-version
@@ -18091,6 +19561,44 @@ impl ShardRaftGroup {
         }
     }
 
+    /// Wait until this leader has applied every entry in its log that may change region rules
+    /// (`last_region_rule_index`), returning `(term, last_region_rule_index)` from the same
+    /// runtime lock hold so the caller can confirm before append that neither leadership nor
+    /// `last_region_rule_index` moved. Returns `Ok(None)` immediately when this node is not the
+    /// leader. At the deadline, or immediately while apply is halted below the index, returns
+    /// `ResourceExhausted` carrying [`CATALOG_CHANGE_NOT_APPLIED_MSG`] (retryable
+    /// [`ProposeRefusalClass::Unavailable`]).
+    fn wait_region_rules_applied(&self, timeout: Duration) -> Result<Option<(u64, u64)>> {
+        let deadline = Instant::now() + timeout;
+        let mut rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        loop {
+            if rt.node.role != RaftRole::Leader {
+                return Ok(None);
+            }
+            let target = rt.last_region_rule_index;
+            if rt.persisted_applied_index >= target {
+                return Ok(Some((rt.node.current_term, target)));
+            }
+            let now = Instant::now();
+            if rt.apply_halted || now >= deadline {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {target}); retry the write",
+                    self.shard_id
+                )));
+            }
+            // Wake at least every 50 ms: a halt is recorded without a notification on
+            // `commit_cv`.
+            rt = self
+                .commit_cv
+                .wait_timeout(rt, (deadline - now).min(Duration::from_millis(50)))
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .0;
+        }
+    }
+
     /// Wait until this node is the current leader with current catalog reads (applied no-op,
     /// applied catalog changes, active catalog read lease) and valid fencing term, at most
     /// until `deadline`. Called after the proposal has released its `catalog_order` guards so
@@ -19113,6 +20621,7 @@ impl ShardRaftGroup {
             None,
             issuer,
             CATALOG_CHANGE_APPLY_WAIT,
+            Duration::from_secs(30),
             &mut false,
             false,
         )? {
@@ -19127,6 +20636,167 @@ impl ShardRaftGroup {
                 Ok(Ok((receipt.index, receipt.term, receipt.applied_spans)))
             }
         }
+    }
+
+    /// Retryable refusal returned when a proposal's time runs out after a leader trial and
+    /// before anything is appended to the Raft log. Uses the schema-wait refusal text so
+    /// [`ProposeRefusalClass::of_refusal`] marks it `unavailable` rather than reporting an
+    /// unknown outcome via `Timeout`.
+    fn leader_trial_no_time_left_refusal(&self) -> DbError {
+        let last_cat_idx = self
+            .runtime
+            .lock()
+            .map(|rt| rt.last_catalog_change_index)
+            .unwrap_or(0);
+        DbError::ResourceExhausted(format!(
+            "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {}); retry the write",
+            self.shard_id, last_cat_idx
+        ))
+    }
+
+    /// Run a read-only leader trial for `plan` with NO shard lock held, serialized per shard.
+    ///
+    /// Waiting in line and running the trial share at most half of the proposal's time
+    /// (`half_deadline`). Refuses with [`DbError::ResourceExhausted`] prefixed by
+    /// [`LEADER_TRIAL_REFUSAL_PREFIX`] when the trial meets the memory limit `T`, runs longer
+    /// than `max_query_ms`, or is ended by shutdown or cancel. In every other case (finished,
+    /// deterministic apply-recordable error, or only the half-time budget elapsed while
+    /// `max_query_ms` allowed more), returns `Ok(())` so the caller proceeds to append — unless
+    /// `proposal_deadline` has already expired, in which case it returns the retryable
+    /// schema-wait refusal.
+    fn run_leader_trial(
+        &self,
+        plan: &LeaderTrialPlan,
+        half_deadline: Instant,
+        proposal_deadline: Instant,
+    ) -> Result<()> {
+        let mut active = self
+            .leader_trial_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while active.is_some() {
+            if self.shutdown.load(Ordering::Acquire)
+                || self.db.shutdown_cancel_flag().load(Ordering::Acquire)
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "{LEADER_TRIAL_REFUSAL_PREFIX}server is shutting down"
+                )));
+            }
+            let now = Instant::now();
+            if now >= half_deadline {
+                drop(active);
+                if Instant::now() >= proposal_deadline {
+                    return Err(self.leader_trial_no_time_left_refusal());
+                }
+                return Ok(());
+            }
+            let wait_step = (half_deadline - now).min(Duration::from_millis(25));
+            active = self
+                .leader_trial_cv
+                .wait_timeout(active, wait_step)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        if self.shutdown.load(Ordering::Acquire)
+            || self.db.shutdown_cancel_flag().load(Ordering::Acquire)
+        {
+            return Err(DbError::ResourceExhausted(format!(
+                "{LEADER_TRIAL_REFUSAL_PREFIX}server is shutting down"
+            )));
+        }
+        let trial_start = Instant::now();
+        if trial_start >= half_deadline {
+            drop(active);
+            if trial_start >= proposal_deadline {
+                return Err(self.leader_trial_no_time_left_refusal());
+            }
+            return Ok(());
+        }
+        let trial_cancel = Arc::new(AtomicBool::new(false));
+        *active = Some(Arc::clone(&trial_cancel));
+        drop(active);
+        let _slot_guard = LeaderTrialSlotGuard { group: self };
+
+        let max_query_ms = self.db.configured_max_query_ms();
+        let query_deadline = max_query_ms.map(|ms| trial_start + Duration::from_millis(ms));
+        let trial_end_time = match query_deadline {
+            Some(qd) => qd.min(half_deadline),
+            None => half_deadline,
+        };
+        let t_bytes = self.db.effective_entry_memory_limit_bytes(plan.apply_level);
+
+        let (trial_res, recorded_by_apply) = {
+            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(plan.apply_level);
+            let _replicated = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _trial = crate::engine::LeaderTrialGuard::enter(crate::engine::LeaderTrial {
+                memory_limit_bytes: t_bytes,
+                deadline: Some(trial_end_time),
+                cancel: Some(Arc::clone(&trial_cancel)),
+                shutdown: Some(Arc::clone(&self.shutdown)),
+            });
+            let res = crate::query::executor::try_statement_batch_queries(
+                &self.db,
+                &plan.sql_texts,
+                plan.role.as_deref(),
+                plan.active_database.as_deref(),
+                plan.branch.as_deref(),
+            );
+            let recorded = res
+                .as_ref()
+                .err()
+                .is_some_and(|e| AppliedEntryError::from_apply_error(e, true).is_some());
+            (res, recorded)
+        };
+
+        let now = Instant::now();
+        let shutting_down = self.shutdown.load(Ordering::Acquire)
+            || self.db.shutdown_cancel_flag().load(Ordering::Acquire);
+        if shutting_down {
+            return Err(DbError::ResourceExhausted(format!(
+                "{LEADER_TRIAL_REFUSAL_PREFIX}server is shutting down"
+            )));
+        }
+        if let Err(ref err) = trial_res {
+            match err {
+                DbError::QueryCancelled(m) => {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "{LEADER_TRIAL_REFUSAL_PREFIX}{m}"
+                    )));
+                }
+                DbError::Unavailable {
+                    reason: "server_shutdown",
+                    msg,
+                    ..
+                } => {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "{LEADER_TRIAL_REFUSAL_PREFIX}{msg}"
+                    )));
+                }
+                DbError::ResourceExhausted(m) if !recorded_by_apply => {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "{LEADER_TRIAL_REFUSAL_PREFIX}{m}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if trial_cancel.load(Ordering::Acquire) {
+            return Err(DbError::ResourceExhausted(format!(
+                "{LEADER_TRIAL_REFUSAL_PREFIX}query cancelled by client request"
+            )));
+        }
+        if let Some(qd) = query_deadline
+            && now >= qd
+        {
+            let ms = max_query_ms.unwrap_or(0);
+            return Err(DbError::ResourceExhausted(format!(
+                "{LEADER_TRIAL_REFUSAL_PREFIX}query exceeded max_query_ms ({ms} ms)"
+            )));
+        }
+        if now >= proposal_deadline {
+            return Err(self.leader_trial_no_time_left_refusal());
+        }
+        Ok(())
     }
 
     /// [`Self::propose_cmd_local_issued`], with the wait for earlier schema changes to apply
@@ -19150,20 +20820,25 @@ impl ShardRaftGroup {
         expected_spans_clear_apply_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         catalog_wait: Duration,
+        propose_timeout: Duration,
         reached_log: &mut bool,
         enable_http_idemp: bool,
     ) -> Result<LocalProposeResult> {
-        let propose_deadline = Instant::now() + catalog_wait.max(Duration::from_secs(30));
+        let mut ignored_mismatch = None;
         self.propose_cmd_local_within_with_hints(
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            None,
             issuer,
             &[],
             catalog_wait,
-            propose_deadline,
+            Instant::now() + propose_timeout,
+            None,
+            false,
             reached_log,
             enable_http_idemp,
+            &mut ignored_mismatch,
         )
     }
 
@@ -19173,51 +20848,172 @@ impl ShardRaftGroup {
         cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
         propose_deadline: Instant,
+        proposal_budget: Option<(Instant, Duration)>,
+        leader_trial: bool,
         reached_log: &mut bool,
         enable_http_idemp: bool,
+        chat_input_mismatch_apply_level: &mut Option<u32>,
     ) -> Result<LocalProposeResult> {
-        let catalog_deadline = (Instant::now() + catalog_wait).min(propose_deadline);
-        // Only clone `cmd` while the shard is still below `APPLY_LEVEL_MAX`, so steady-state
-        // proposals avoid extra allocation while a proposal whose apply level advances between
-        // pre-check and append repeats its pre-checks once at the adopted level before refusing.
-        let retry_cmd = (self.apply_level() < crate::cluster::apply_level::APPLY_LEVEL_MAX)
+        // Compute ONE end time and ONE scan budget for the whole request so neither a level
+        // change nor a promote scan re-check can grant a fresh budget.
+        let started = Instant::now();
+        let propose_timeout = propose_deadline.saturating_duration_since(started);
+        let catalog_deadline = (started + catalog_wait).min(propose_deadline);
+        let scan_deadline = started + promote_pre_scan_budget(propose_timeout);
+        let (proposal_deadline, half_deadline) = match proposal_budget {
+            Some((start, total)) => (start + total, start + (total / 2)),
+            None => (
+                started + catalog_wait.saturating_mul(2),
+                started + catalog_wait,
+            ),
+        };
+        let mut saved_cmd = (leader_trial
+            || self.apply_level() < crate::cluster::apply_level::APPLY_LEVEL_MAX)
             .then(|| cmd.clone());
-        let mut level_changed = false;
-        let first = self.propose_cmd_local_within_with_hints_once(
-            cmd,
-            expected_fencing_term,
-            expected_spans_clear_apply_level,
-            issuer,
-            rpc_omitted_start_hints,
-            catalog_wait,
-            propose_deadline,
-            reached_log,
-            enable_http_idemp,
-            &mut level_changed,
-        );
-        if level_changed
-            && !*reached_log
-            && let Some(orig_cmd) = retry_cmd
-        {
-            let mut ignored = false;
-            return self.propose_cmd_local_within_with_hints_once(
-                orig_cmd,
+        let mut cur_cmd = cmd;
+        let mut cur_catalog_deadline = catalog_deadline;
+        let mut trial_mode = if leader_trial {
+            LeaderTrialMode::CheckAndRequest
+        } else {
+            LeaderTrialMode::Disabled
+        };
+        let mut saved_promote_cmd: Option<MultiRaftCmd> = None;
+        let mut promote_checker = crate::query::executor::PromoteOwnershipState::default();
+        let mut pre_scanned_promote: Option<PromoteCheckedSnapshot> = None;
+        let mut record_success_audit = true;
+        let mut level_retried = false;
+        let mut promote_scans = 0usize;
+        let mut pending_write_retries = 0usize;
+
+        loop {
+            let mut level_changed = false;
+            let res = self.propose_cmd_local_within_with_hints_once(
+                cur_cmd,
                 expected_fencing_term,
                 expected_spans_clear_apply_level,
+                expected_chat_input_level,
                 issuer,
                 rpc_omitted_start_hints,
-                catalog_deadline.saturating_duration_since(Instant::now()),
+                cur_catalog_deadline,
                 propose_deadline,
+                trial_mode,
                 reached_log,
                 enable_http_idemp,
-                &mut ignored,
+                record_success_audit,
+                pre_scanned_promote.as_ref(),
+                &mut level_changed,
+                chat_input_mismatch_apply_level,
             );
+            if level_changed
+                && !*reached_log
+                && !level_retried
+                && let Some(orig_cmd) = saved_promote_cmd
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| saved_cmd.take())
+            {
+                level_retried = true;
+                record_success_audit = false;
+                pre_scanned_promote = None;
+                let rem = if leader_trial {
+                    let r = proposal_deadline.saturating_duration_since(Instant::now());
+                    if r.is_zero() {
+                        return Err(self.leader_trial_no_time_left_refusal());
+                    }
+                    catalog_change_wait_within(r)
+                } else {
+                    catalog_deadline.saturating_duration_since(Instant::now())
+                };
+                if leader_trial {
+                    saved_cmd = Some(orig_cmd.clone());
+                }
+                cur_cmd = orig_cmd;
+                cur_catalog_deadline = (Instant::now() + rem).min(propose_deadline);
+                trial_mode = if leader_trial {
+                    LeaderTrialMode::CheckAndRequest
+                } else {
+                    LeaderTrialMode::Disabled
+                };
+                continue;
+            }
+            match res? {
+                LocalProposeStep::Done(done) => return Ok(done),
+                LocalProposeStep::TrialNeeded(plan) => {
+                    record_success_audit = false;
+                    self.run_leader_trial(&plan, half_deadline, proposal_deadline)?;
+                    let remaining = proposal_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(self.leader_trial_no_time_left_refusal());
+                    }
+                    let Some(orig_cmd) = saved_cmd.clone() else {
+                        return Err(DbError::Storage(
+                            "leader trial missing saved command for re-entry".into(),
+                        ));
+                    };
+                    cur_cmd = orig_cmd;
+                    cur_catalog_deadline =
+                        (Instant::now() + catalog_change_wait_within(remaining)).min(propose_deadline);
+                    trial_mode = LeaderTrialMode::AlreadyTried(plan.apply_level);
+                }
+                LocalProposeStep::NeedsPromoteScan(mut req) => {
+                    record_success_audit = false;
+                    if saved_promote_cmd.is_none()
+                        && let Some(orig) = req.cmd.take()
+                    {
+                        saved_promote_cmd = Some(orig);
+                    }
+                    let Some(next_cmd) = saved_promote_cmd.as_ref().cloned() else {
+                        return Err(DbError::ResourceExhausted(format!(
+                            "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                            self.shard_id
+                        )));
+                    };
+                    if req.had_pending_dataset_write {
+                        pending_write_retries += 1;
+                        if pending_write_retries > MAX_PROMOTE_PENDING_WRITE_ATTEMPTS {
+                            return Err(DbError::ResourceExhausted(format!(
+                                "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                                self.shard_id
+                            )));
+                        }
+                        let rem = propose_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Err(DbError::Timeout(
+                                "dataset ownership pre-check timed out before the Raft log (nothing was written)"
+                                    .into(),
+                            ));
+                        }
+                        let delay = Duration::from_millis(
+                            1u64 << (pending_write_retries - 1).min(3),
+                        )
+                        .min(rem);
+                        std::thread::sleep(delay);
+                    } else {
+                        promote_scans += 1;
+                        if promote_scans > MAX_PROMOTE_RECHECK_ATTEMPTS {
+                            return Err(DbError::ResourceExhausted(format!(
+                                "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                                self.shard_id
+                            )));
+                        }
+                    }
+                    // Scan without holding `catalog_order` or `runtime`, bounded by the single
+                    // request scan deadline. When the dataset counter moved, `promote_checker`
+                    // scans only newly added items.
+                    pre_scanned_promote =
+                        self.run_promote_scan(&mut promote_checker, &req, scan_deadline)?;
+                    cur_catalog_deadline = catalog_deadline
+                        .max(Instant::now() + Duration::from_millis(250))
+                        .min(propose_deadline);
+                    cur_cmd = next_cmd;
+                }
+            }
         }
-        first
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -19226,16 +21022,19 @@ impl ShardRaftGroup {
         mut cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
-        catalog_wait: Duration,
+        catalog_deadline: Instant,
         propose_deadline: Instant,
+        leader_trial_mode: LeaderTrialMode,
         reached_log: &mut bool,
         enable_http_idemp: bool,
+        record_success_audit: bool,
+        pre_scanned_promote: Option<&PromoteCheckedSnapshot>,
         apply_level_changed: &mut bool,
-    ) -> Result<LocalProposeResult> {
-        // The wait for `catalog_order` below counts against `catalog_wait` as well.
-        let catalog_deadline = (Instant::now() + catalog_wait).min(propose_deadline);
+        chat_input_mismatch_apply_level: &mut Option<u32>,
+    ) -> Result<LocalProposeStep> {
         // Hard-reject stale explicit fencing token EVEN on followers!
         if let Some(ft) = expected_fencing_term {
             self.check_proposal_fence(ft)?;
@@ -19290,7 +21089,7 @@ impl ShardRaftGroup {
                     leader_hint: self.leader_addr_hint(rt.node.leader_id),
                     current_term: rt.node.current_term,
                 };
-                return Ok(LocalProposeResult::NotLeader(nl));
+                return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(nl)));
             }
         }
         // Order this proposal against schema changes (`CatalogEffect`): hold `catalog_order` from
@@ -19299,6 +21098,11 @@ impl ShardRaftGroup {
         // meet at apply on every replica. The lock guards no data, so a panic while it was held
         // leaves nothing inconsistent.
         let effect = catalog_effect(&cmd);
+        let has_region = self.db.local_region().is_some();
+        let changes_region_rules = has_region && may_change_region_rules(&cmd);
+        let mut region_rules_read: Option<(u64, u64)> = None;
+        let mut span_batch_non_empty = false;
+        let mut roleless_score_batch_non_empty = false;
         let _catalog_shared = match effect {
             CatalogEffect::Reads => Some(
                 self.catalog_order
@@ -19394,12 +21198,15 @@ impl ShardRaftGroup {
         // `rt.effective_apply_level()` before appending so an adoption or truncation between
         // pre-check and stamp fails retryably instead of mis-stamping the entry.
         let mut pre_check_apply_level: Option<u32> = None;
+        let mut trial_candidate: Option<LeaderTrialPlan> = None;
         // Deferred refusal from leader pre-checks for edge-sync/dictionary object writes, plain
         // span write scope, and branch/rollup/training-priority REST writes. Returned only after
         // the proposer `Idempotency-Key` lookup so repeated writes still replay their cached receipt.
         let mut deferred_http_write_precheck_err: Option<DbError> = None;
         let mut caller_oidc_role: Option<crate::engine::OidcRoleValues> = None;
         let mut sql_oidc_roles: Vec<crate::engine::OidcRoleValues> = Vec::new();
+        let mut promote_target_check: Option<PromoteCheckedSnapshot> = None;
+        let mut needs_promote_scan: Option<(String, String, u32, bool, Vec<TraceId>)> = None;
         match &mut cmd {
             MultiRaftCmd::ExecuteDdl {
                 sql, caller_role, ..
@@ -19473,19 +21280,24 @@ impl ShardRaftGroup {
                         None,
                     )?
                 };
-                if matches!(
-                    ddl_outcome,
-                    crate::query::executor::DdlPreCheckOutcome::ExistingRelationNoOp { .. }
-                ) {
-                    return self.existing_relation_noop_receipt(None);
+                match ddl_outcome {
+                    crate::query::executor::DdlPreCheckOutcome::Proceed => {}
+                    crate::query::executor::DdlPreCheckOutcome::ProceedPinned => {
+                        pre_check_apply_level = Some(kms_level);
+                    }
+                    crate::query::executor::DdlPreCheckOutcome::ExistingRelationNoOp { .. } => {
+                        return self
+                            .existing_relation_noop_receipt(None)
+                            .map(LocalProposeStep::Done);
+                    }
                 }
                 if let Some(role) = caller_role.as_deref()
                     && let Some(vals) = self.db.oidc_role_values_if_oidc_scoped(role)?
                 {
                     caller_oidc_role = Some(vals);
                 }
-                if self.leader_ready_for_catalog_check()? {
-                    collect_sql_oidc_roles_and_precheck_grants(
+                if self.leader_ready_for_catalog_check()?
+                    && collect_sql_oidc_roles_and_precheck_grants(
                         &self.db,
                         &[(sql.clone(), crate::query::lexer::SqlDialect::Standard)],
                         caller_role.as_deref(),
@@ -19493,8 +21305,49 @@ impl ShardRaftGroup {
                         kms_level,
                         false,
                         &mut sql_oidc_roles,
-                    )?;
+                    )?
+                {
+                    pre_check_apply_level = Some(kms_level);
                 }
+                if let Some(scope) =
+                    crate::query::executor::role_promote_scope(&self.db, caller_role.as_deref())?
+                {
+                    let role_name = caller_role.as_deref().unwrap_or_default();
+                    let res =
+                        extract_stmt_promote_target(&self.db, &stmt, Some(role_name), kms_level);
+                    match self.verify_promote_under_catalog_order(
+                        pre_scanned_promote,
+                        role_name,
+                        &scope,
+                        res,
+                        kms_level,
+                        &mut pre_check_apply_level,
+                    )? {
+                        PromoteCatalogVerify::NotPromote => {}
+                        PromoteCatalogVerify::NotLeader(nl) => {
+                            return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(
+                                nl,
+                            )));
+                        }
+                        PromoteCatalogVerify::Ready(snap) => {
+                            promote_target_check = Some(snap);
+                        }
+                        PromoteCatalogVerify::NeedsScan {
+                            dataset_name,
+                            used_prepared,
+                            explicit_trace_ids,
+                        } => {
+                            needs_promote_scan = Some((
+                                dataset_name,
+                                role_name.to_string(),
+                                kms_level,
+                                used_prepared,
+                                explicit_trace_ids,
+                            ));
+                        }
+                    }
+                }
+                if needs_promote_scan.is_none() {
                 crate::query::executor::pre_check_optimize_cleanup(&self.db, &stmt)?;
                 // Every replica runs this SQL itself at apply, so a volatile call that the rewrite
                 // below does not materialize (e.g. in `DELETE ... WHERE`, or `today()`) would give
@@ -19647,6 +21500,28 @@ impl ShardRaftGroup {
                 if materialized != *sql {
                     *sql = materialized;
                 }
+                if matches!(leader_trial_mode, LeaderTrialMode::CheckAndRequest) {
+                    let sql_texts =
+                        vec![(sql.clone(), crate::query::lexer::SqlDialect::Standard)];
+                    let has_work = {
+                        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
+                        crate::query::executor::sql_batch_has_leader_trial_work(
+                            &self.db,
+                            &sql_texts,
+                            caller_role.as_deref(),
+                        )
+                    };
+                    if has_work {
+                        trial_candidate = Some(LeaderTrialPlan {
+                            apply_level: kms_level,
+                            sql_texts,
+                            role: caller_role.clone(),
+                            active_database: None,
+                            branch: None,
+                        });
+                    }
+                }
+                }
             }
             MultiRaftCmd::IngestSpanBatch {
                 spans_json,
@@ -19674,9 +21549,21 @@ impl ShardRaftGroup {
                         }
                     }
                 }
-                let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
+                let propose_level = self.effective_apply_level_snapshot();
+                let legacy_chat =
+                    propose_level < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                let mut spans =
+                    crate::cluster::apply_level::with_legacy_chat_input(legacy_chat, || {
+                        MultiRaftCmd::parse_spans_json(spans_json)
+                    })?;
                 writes_spans = !spans.is_empty();
+                span_batch_non_empty = !spans.is_empty();
                 if !spans.is_empty() {
+                    if has_region {
+                        region_rules_read = self.wait_region_rules_applied(
+                            catalog_deadline.saturating_duration_since(Instant::now()),
+                        )?;
+                    }
                     let propose_level = {
                         let rt = self
                             .runtime
@@ -19689,22 +21576,27 @@ impl ShardRaftGroup {
                                 leader_hint: self.leader_addr_hint(rt.node.leader_id),
                                 current_term: rt.node.current_term,
                             };
-                            return Ok(LocalProposeResult::NotLeader(nl));
+                            return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(nl)));
                         }
                         rt.effective_apply_level()
                     };
+                    let legacy_chat =
+                        propose_level < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
                     geo_pre_checked_level = Some(propose_level);
                     let _level =
                         crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
                     self.db.enforce_geo_residency_for_spans(&spans)?;
                     if self.db.is_pii_redaction_enabled() {
                         let mut redacted_any = false;
+                        crate::cluster::apply_level::with_legacy_chat_input(legacy_chat, || {
                         for sp in &mut spans {
                             if crate::model::pii::redact_span_pii(sp) > 0 {
                                 redacted_any = true;
                             }
                         }
+                        });
                         if redacted_any {
+                            pre_check_apply_level = Some(propose_level);
                             self.db.enforce_geo_residency_for_spans(&spans)?;
                             let arr = JsonValue::Array(
                                 spans.iter().map(|s| s.to_internal_json()).collect(),
@@ -19733,14 +21625,20 @@ impl ShardRaftGroup {
                     }
                 }
                 if check_eqver_below_level && !spans.is_empty() {
-                    if let Some(ref legacy_json) = span_parts_legacy {
-                        legacy_lww_spans = Some(parse_spans_for_lww_gate(
-                            legacy_json,
-                            &effective_omitted_hints,
-                        )?);
-                    }
-                    let gate_spans =
-                        parse_spans_for_lww_gate(spans_json, &effective_omitted_hints)?;
+                    let (legacy_spans, gate_spans) =
+                        crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                            let legacy = match span_parts_legacy.as_deref() {
+                                Some(legacy_json) => Some(parse_spans_for_lww_gate(
+                                    legacy_json,
+                                    &effective_omitted_hints,
+                                )?),
+                                None => None,
+                            };
+                            let gate =
+                                parse_spans_for_lww_gate(spans_json, &effective_omitted_hints)?;
+                            Ok::<_, DbError>((legacy, gate))
+                        })?;
+                    legacy_lww_spans = legacy_spans;
                     pending_lww_spans = Some(crate::server::routes::ExtractedHttpLwwSpans {
                         spans: gate_spans,
                         write_policies: Vec::new(),
@@ -19788,6 +21686,21 @@ impl ShardRaftGroup {
                     pre_check_apply_level = Some(score_level);
                     if let Some(vals) = self.db.oidc_role_values_if_oidc_scoped(role_name)? {
                         caller_oidc_role = Some(vals);
+                    }
+                }
+                roleless_score_batch_non_empty = caller_role.is_none() && !scores.is_empty();
+                if has_region && roleless_score_batch_non_empty {
+                    let effective_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    if effective_level
+                        >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
+                    {
+                        region_rules_read = self.wait_region_rules_applied(
+                            catalog_deadline.saturating_duration_since(Instant::now()),
+                        )?;
                     }
                 }
                 for sc in &scores {
@@ -19870,7 +21783,7 @@ impl ShardRaftGroup {
                                 leader_hint: self.leader_addr_hint(rt.node.leader_id),
                                 current_term: rt.node.current_term,
                             };
-                            return Ok(LocalProposeResult::NotLeader(nl));
+                            return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(nl)));
                         }
                         rt.effective_apply_level()
                     };
@@ -19921,11 +21834,8 @@ impl ShardRaftGroup {
                 // SQL (decoded name, exact case, first pair, value decoded once), here without
                 // the handler's ClickHouse-SQL-only check, and drop every credential-named pair,
                 // in any spelling, from the query that enters the log.
-                let query_creds =
-                    crate::server::routes::split_query_string_credentials(query.as_str());
-                if auth_token.is_none() {
-                    *auth_token = query_creds.password;
-                }
+                let query_creds = crate::server::routes::split_query_string_credentials(query);
+                let effective_auth_token = auth_token.clone().or(query_creds.password);
                 let query_user = query_creds.user;
                 let clean_query = query_creds.clean_query;
                 if let Some(ref qu) = query_user
@@ -19937,7 +21847,9 @@ impl ShardRaftGroup {
                     .get("x-clickhouse-user")
                     .map(|u| u.trim())
                     .is_some_and(|u| !u.is_empty() && !u.eq_ignore_ascii_case("default"));
-                let has_caller_token = auth_token.as_deref().is_some_and(|t| !t.is_empty())
+                let has_caller_token = effective_auth_token
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty())
                     || auth_headers.contains_key("authorization")
                     || auth_headers.contains_key("x-api-key")
                     || auth_headers.contains_key("x-clickhouse-key")
@@ -19947,7 +21859,7 @@ impl ShardRaftGroup {
                         "forbidden: Multi-Raft shard has no RBAC/OIDC configured to verify non-admin forwarded caller credentials".into(),
                     ));
                 }
-                if let Some(tok) = auth_token.as_deref()
+                if let Some(tok) = effective_auth_token.as_deref()
                     && !tok.is_empty()
                 {
                     auth_headers.insert("authorization".into(), format!("Bearer {tok}"));
@@ -19959,9 +21871,10 @@ impl ShardRaftGroup {
                     headers: auth_headers,
                     body,
                 };
-                let (verified, http_caller_oidc) = match crate::server::routes::authenticate_http_request_with_oidc(
+                let (verified, http_caller_oidc) = match crate::server::routes::authenticate_http_request_with_oidc_and_audit(
                     &self.db,
                     &auth_req,
+                    record_success_audit,
                 ) {
                     Ok(pair) => pair,
                     Err(err_resp) => {
@@ -20043,7 +21956,7 @@ impl ShardRaftGroup {
                                 _ => format!("CREATE TABLE {table_name}\t0\n").into_bytes(),
                             }
                         };
-                        return self.existing_relation_noop_receipt(Some((200, resp_body)));
+                        return self.existing_relation_noop_receipt(Some((200, resp_body))).map(LocalProposeStep::Done);
                     }
                 }
                 // Execute non-mutating SQL statements, RL mining endpoints, and safe HTTP
@@ -20080,7 +21993,7 @@ impl ShardRaftGroup {
                         catalog_deadline,
                     )? {
                         Ok(term) => term,
-                        Err(nl) => return Ok(LocalProposeResult::NotLeader(nl)),
+                        Err(nl) => return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(nl))),
                     };
                     // (c) Bound concurrent leader-local reads to half the propose worker pool.
                     let Some(_local_read_slot) = LeaderLocalReadSlotGuard::try_acquire() else {
@@ -20157,17 +22070,17 @@ impl ShardRaftGroup {
                                 .validate_fencing_term(rt.node.current_term, Some(self.node_id))
                                 .is_err()
                         {
-                            return Ok(LocalProposeResult::NotLeader(NotLeader {
+                            return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(NotLeader {
                                 shard_id: self.shard_id,
                                 leader_id: rt.node.leader_id,
                                 leader_hint: self.leader_addr_hint(rt.node.leader_id),
                                 current_term: rt.node.current_term,
-                            }));
+                            })));
                         }
                         (rt.persisted_applied_index, rt.node.current_term)
                     };
                     // (g) Return the handler status and body as a leader-local replay receipt.
-                    return Ok(LocalProposeResult::Replayed(ProposeReceipt {
+                    return Ok(LocalProposeStep::Done(LocalProposeResult::Replayed(ProposeReceipt {
                         shard_id: self.shard_id,
                         index: applied_index,
                         term: cur_term,
@@ -20181,7 +22094,7 @@ impl ShardRaftGroup {
                         http_status: Some(resp_status),
                         http_body_b64: Some(crate::codec::base64::base64_encode(&resp_body)),
                         idempotency_replayed: false,
-                    }));
+                    })));
                 }
                 if verified.auth_method == "oidc_jwt" {
                     caller_oidc_role = http_caller_oidc;
@@ -20191,8 +22104,9 @@ impl ShardRaftGroup {
                     &auth_req,
                     effective_level,
                 )?;
-                if !texts.is_empty() && self.leader_ready_for_catalog_check()? {
-                    collect_sql_oidc_roles_and_precheck_grants(
+                if !texts.is_empty()
+                    && self.leader_ready_for_catalog_check()?
+                    && collect_sql_oidc_roles_and_precheck_grants(
                         &self.db,
                         &texts,
                         verified.resolved_role.as_deref(),
@@ -20200,7 +22114,9 @@ impl ShardRaftGroup {
                         effective_level,
                         is_migration_path(&auth_req.path),
                         &mut sql_oidc_roles,
-                    )?;
+                    )?
+                {
+                    pre_check_apply_level = Some(effective_level);
                 }
                 if enable_http_idemp {
                     http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
@@ -20249,7 +22165,7 @@ impl ShardRaftGroup {
                         && let Some(replayed) =
                             self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
                     {
-                        return Ok(replayed);
+                        return Ok(LocalProposeStep::Done(replayed));
                     }
                     let _level =
                         crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
@@ -20386,6 +22302,11 @@ impl ShardRaftGroup {
                         &auth_req.body,
                         &verified,
                     )?;
+                    crate::server::routes::pre_check_shard_import_geo_residency(
+                        &self.db,
+                        &auth_req,
+                        &verified,
+                    )?;
                 }
                 let kms_check_wrapped = !self.is_already_applied_migration_record(&auth_req)?;
                 if pre_check_http_write_kms_ddl(&auth_req, effective_level, kms_check_wrapped)? {
@@ -20435,7 +22356,7 @@ impl ShardRaftGroup {
                         && let Some(replayed) =
                             self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
                     {
-                        return Ok(replayed);
+                        return Ok(LocalProposeStep::Done(replayed));
                     }
                     let run_check = effective_level
                         < crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2
@@ -20451,6 +22372,60 @@ impl ShardRaftGroup {
                         pre_check_apply_level = Some(effective_level);
                     }
                 }
+
+                let promote_role = (!verified.is_superuser)
+                    .then_some(verified.resolved_role.as_deref())
+                    .flatten();
+                if let Some(scope) =
+                    crate::query::executor::role_promote_scope(&self.db, promote_role)?
+                {
+                    let role_name = promote_role.unwrap_or_default();
+                    let res = extract_http_promote_target(
+                        &self.db,
+                        &auth_req,
+                        Some(role_name),
+                        effective_level,
+                    );
+                    if !matches!(res, PromoteTargetResolution::NotPromote)
+                        && let Some(ref ck) = http_idemp_key
+                        && let Some(replayed) =
+                            self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
+                    {
+                        return Ok(LocalProposeStep::Done(replayed));
+                    }
+                    match self.verify_promote_under_catalog_order(
+                        pre_scanned_promote,
+                        role_name,
+                        &scope,
+                        res,
+                        effective_level,
+                        &mut pre_check_apply_level,
+                    )? {
+                        PromoteCatalogVerify::NotPromote => {}
+                        PromoteCatalogVerify::NotLeader(nl) => {
+                            return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(
+                                nl,
+                            )));
+                        }
+                        PromoteCatalogVerify::Ready(snap) => {
+                            promote_target_check = Some(snap);
+                        }
+                        PromoteCatalogVerify::NeedsScan {
+                            dataset_name,
+                            used_prepared,
+                            explicit_trace_ids,
+                        } => {
+                            needs_promote_scan = Some((
+                                dataset_name,
+                                role_name.to_string(),
+                                effective_level,
+                                used_prepared,
+                                explicit_trace_ids,
+                            ));
+                        }
+                    }
+                }
+                if needs_promote_scan.is_none() {
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
@@ -20589,19 +22564,25 @@ impl ShardRaftGroup {
                                 ) {
                                     qctx.branch = Some(br);
                                 }
-                                let mat_level = self.effective_apply_level_snapshot();
-                                let legacy_tz = mat_level
+                                let legacy_tz = effective_level
                                     < crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG;
+                                let legacy_chat = effective_level
+                                    < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
                                 if let Some(mat) =
                                     crate::cluster::apply_level::with_worker_legacy_strict_temporal_timezone_arg(
                                         legacy_tz,
                                         || {
-                                            crate::query::executor::materialize_builtin_insert_for_replication(
-                                                &self.db,
-                                                &stmt,
-                                                &active_db,
-                                                verified.resolved_role.as_deref(),
-                                                &qctx,
+                                            crate::cluster::apply_level::with_legacy_chat_input(
+                                                legacy_chat,
+                                                || {
+                                                    crate::query::executor::materialize_builtin_insert_for_replication(
+                                                        &self.db,
+                                                        &stmt,
+                                                        &active_db,
+                                                        verified.resolved_role.as_deref(),
+                                                        &qctx,
+                                                    )
+                                                },
                                             )
                                         },
                                     )?
@@ -20618,25 +22599,28 @@ impl ShardRaftGroup {
                                             effective_tenant,
                                         } => {
                                             // Enforce deterministic geo-residency AND leader-once PII
-                                            // redaction on materialized spans (this path checks geo-residency
-                                            // before redaction only).
-                                            let propose_level = self
-                                                .runtime
-                                                .lock()
-                                                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                                                .effective_apply_level();
-                                            geo_pre_checked_level = Some(propose_level);
+                                            // redaction on materialized spans (matching `IngestSpanBatch`).
+                                            pre_check_apply_level = Some(effective_level);
+                                            geo_pre_checked_level = Some(effective_level);
                                             {
                                                 let _level =
                                                     crate::cluster::apply_level::ApplyLevelScope::enter(
-                                                        propose_level,
+                                                        effective_level,
                                                     );
                                                 self.db.enforce_geo_residency_for_spans(&spans)?;
                                             }
                                             if self.db.is_pii_redaction_enabled() {
-                                                for sp in &mut spans {
-                                                    let _ = crate::model::pii::redact_span_pii(sp);
-                                                }
+                                                crate::cluster::apply_level::with_legacy_chat_input(
+                                                    legacy_chat,
+                                                    || {
+                                                        for sp in &mut spans {
+                                                            let _ =
+                                                                crate::model::pii::redact_span_pii(
+                                                                    sp,
+                                                                );
+                                                        }
+                                                    },
+                                                );
                                             }
                                             if branch.is_some() {
                                                 crate::engine::reject_reserved_cdc_attr_prefix(
@@ -20960,11 +22944,13 @@ impl ShardRaftGroup {
                 if deferred_http_write_precheck_err.is_none()
                     && check_eqver_below_level
                     && let Some(mut extracted) =
-                        crate::server::routes::extract_http_lww_spans_for_raft_propose(
-                            &self.db,
-                            &auth_req,
-                            &verified,
-                        )?
+                        crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                            crate::server::routes::extract_http_lww_spans_for_raft_propose(
+                                &self.db,
+                                &auth_req,
+                                &verified,
+                            )
+                        })?
                 {
                     if !rpc_omitted_start_hints.is_empty() {
                         apply_omitted_start_hints_for_lww_gate(
@@ -20973,6 +22959,56 @@ impl ShardRaftGroup {
                         );
                     }
                     pending_lww_spans = Some(extracted);
+                }
+                if matches!(leader_trial_mode, LeaderTrialMode::CheckAndRequest)
+                    && deferred_http_write_precheck_err.is_none()
+                    && auth_req.path.trim_end_matches('/') != "/mcp"
+                {
+                    let mut trial_req = auth_req.clone();
+                    if let Ok(final_body) = crate::codec::base64::base64_decode(body_b64) {
+                        trial_req.body = final_body;
+                    }
+                    let sql_texts = replicated_http_write_sql_texts_with_dialect(
+                        &self.db,
+                        &trial_req,
+                        effective_level,
+                    )?;
+                    if !sql_texts.is_empty() {
+                        let has_work = {
+                            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                effective_level,
+                            );
+                            crate::query::executor::sql_batch_has_leader_trial_work(
+                                &self.db,
+                                &sql_texts,
+                                verified.resolved_role.as_deref(),
+                            )
+                        };
+                        if has_work {
+                            let active_database =
+                                crate::server::routes::resolve_clickhouse_http_database(&trial_req)
+                                    .ok()
+                                    .and_then(|(db_name, has_explicit)| {
+                                        (has_explicit && !db_name.eq_ignore_ascii_case("default"))
+                                            .then_some(db_name)
+                                    });
+                            let body_json = std::str::from_utf8(&trial_req.body)
+                                .ok()
+                                .and_then(|txt| json::parse(txt).ok());
+                            let branch = crate::server::routes::resolve_request_branch_opt(
+                                &trial_req,
+                                body_json.as_ref(),
+                            );
+                            trial_candidate = Some(LeaderTrialPlan {
+                                apply_level: effective_level,
+                                sql_texts,
+                                role: verified.resolved_role.clone(),
+                                active_database,
+                                branch,
+                            });
+                        }
+                    }
+                }
                 }
             }
             MultiRaftCmd::EpochFence { .. } | MultiRaftCmd::Noop => {}
@@ -20996,6 +23032,29 @@ impl ShardRaftGroup {
                         .into(),
                 ));
             }
+        }
+        if let Some((dataset_name, role_name, effective_level, used_prepared, explicit_trace_ids)) =
+            needs_promote_scan
+        {
+            return Ok(LocalProposeStep::NeedsPromoteScan(Box::new(PromoteScanNeeded {
+                cmd: Some(cmd),
+                dataset_name,
+                role_name,
+                effective_level,
+                used_prepared,
+                explicit_trace_ids,
+                had_pending_dataset_write: false,
+            })));
+        }
+
+        if let Some(plan) = trial_candidate {
+            if let Some(ref ck) = http_idemp_key
+                && let Some(replayed) =
+                    self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
+            {
+                return Ok(LocalProposeStep::Done(replayed));
+            }
+            return Ok(LocalProposeStep::TrialNeeded(plan));
         }
 
         // Resolve trace tenants authoritatively on the leader BEFORE acquiring `runtime` so lock
@@ -21138,10 +23197,13 @@ impl ShardRaftGroup {
                         } else {
                             &pending.spans
                         };
-                        let stored_conflicts = self.db.find_equal_version_live_span_replacements(
-                            probe_spans,
-                            &pending.write_policies,
-                        )?;
+                        let stored_conflicts =
+                            crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                                self.db.find_equal_version_live_span_replacements(
+                                    probe_spans,
+                                    &pending.write_policies,
+                                )
+                            })?;
                         let rt = self
                             .runtime
                             .lock()
@@ -21201,7 +23263,7 @@ impl ShardRaftGroup {
                     leader_hint: self.leader_addr_hint(rt.node.leader_id),
                     current_term: rt.node.current_term,
                 };
-                return Ok(LocalProposeResult::NotLeader(nl));
+                return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(nl)));
             }
             // Stamp the shard's effective apply level (its recorded level, or an already-appended
             // `adopt_apply_level` entry ahead of this entry in the log), read once under the
@@ -21218,6 +23280,9 @@ impl ShardRaftGroup {
                 let is_admin = *mig_is_admin;
                 drop(rt);
                 drop(_apply_guard);
+                self.wait_catalog_changes_applied(
+                    catalog_deadline.saturating_duration_since(Instant::now()),
+                )?;
                 let kms_check_wrapped = !self.is_already_applied_migration_record(&req_copy)?;
                 if pre_check_http_write_kms_ddl(&req_copy, stamp_level, kms_check_wrapped)? {
                     pre_check_apply_level = Some(stamp_level);
@@ -21245,8 +23310,9 @@ impl ShardRaftGroup {
                     &req_copy,
                     stamp_level,
                 )?;
-                if !texts.is_empty() && self.leader_ready_for_catalog_check()? {
-                    collect_sql_oidc_roles_and_precheck_grants(
+                if !texts.is_empty()
+                    && self.leader_ready_for_catalog_check()?
+                    && collect_sql_oidc_roles_and_precheck_grants(
                         &self.db,
                         &texts,
                         role_copy.as_deref(),
@@ -21254,7 +23320,9 @@ impl ShardRaftGroup {
                         stamp_level,
                         is_migration_path(&req_copy.path),
                         &mut sql_oidc_roles,
-                    )?;
+                    )?
+                {
+                    pre_check_apply_level = Some(stamp_level);
                 }
                 merged_oidc_roles =
                     merge_oidc_role_values(caller_oidc_role.as_ref(), &sql_oidc_roles);
@@ -21466,12 +23534,12 @@ impl ShardRaftGroup {
                     .or_else(|| self.fencing_guard.highest_observed(self.shard_id))
                     .map(|t| t.leader_id)
                     .filter(|&lid| lid != 0 && lid != self.node_id);
-                return Ok(LocalProposeResult::NotLeader(NotLeader {
+                return Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(NotLeader {
                     shard_id: self.shard_id,
                     leader_id: hint_lid,
                     leader_hint: self.leader_addr_hint(hint_lid),
                     current_term: rt.node.current_term.max(highest),
-                }));
+                })));
             }
             let custom_op_id = match &cmd {
                 MultiRaftCmd::InsertCustomRows { op_id: Some(oid), .. } => Some(oid.clone()),
@@ -21482,19 +23550,19 @@ impl ShardRaftGroup {
             {
                 if existing_term == cur_term && rt.node.term_at(existing_idx) == existing_term {
                     let span_count = cmd.span_count_hint();
-                    return Ok(LocalProposeResult::Appended {
+                    return Ok(LocalProposeStep::Done(LocalProposeResult::Appended {
                         index: existing_idx,
                         term: existing_term,
                         span_count,
                         http_idemp: None,
-                    });
+                    }));
                 }
                 rt.in_flight_custom_ops.remove(oid);
             }
             if let Some(ref ck) = http_idemp_key {
                 match self.begin_proposer_http_idemp(ck, cur_term) {
                     ProposerHttpIdempCheck::Replay(cached) => {
-                        return Ok(LocalProposeResult::Replayed(cached));
+                        return Ok(LocalProposeStep::Done(LocalProposeResult::Replayed(cached)));
                     }
                     ProposerHttpIdempCheck::InFlight => {
                         return Err(DbError::Conflict(
@@ -21519,7 +23587,58 @@ impl ShardRaftGroup {
                 }
                 return Err(err);
             }
+            let needs_region_rules_check = has_region
+                && (span_batch_non_empty
+                    || (roleless_score_batch_non_empty
+                        && stamp_level
+                            >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP));
+            if needs_region_rules_check
+                && region_rules_read != Some((cur_term, rt.last_region_rule_index))
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {}); retry the write",
+                    self.shard_id, rt.last_region_rule_index
+                )));
+            }
             self.normalize_dataset_http_command(&mut cmd, &rt)?;
+            if let Some(ref chk) = promote_target_check {
+                let scope_ok =
+                    crate::query::executor::role_promote_scope(&self.db, Some(&chk.role_name))?
+                        .is_some_and(|scope| {
+                            scope.policies == chk.policies
+                                && scope.has_explicit_datasets_write
+                                    == chk.has_explicit_datasets_write
+                        });
+                if !scope_ok {
+                    return Err(DbError::ResourceExhausted(format!(
+                        "shard {}: {PROMOTE_PRECHECK_RETRY_MSG}",
+                        self.shard_id
+                    )));
+                }
+                if !chk.used_grant {
+                    let cur_gen = self.db.dataset_mutation_gen(&chk.dataset_name)?;
+                    let has_pending = self.has_pending_dataset_write(&rt, &chk.dataset_name);
+                    if cur_gen != chk.dataset_mutation_gen || has_pending {
+                        return Ok(LocalProposeStep::NeedsPromoteScan(Box::new(PromoteScanNeeded {
+                            cmd: None,
+                            dataset_name: chk.dataset_name.clone(),
+                            role_name: chk.role_name.clone(),
+                            effective_level: chk.checked_level,
+                            used_prepared: chk.used_prepared,
+                            explicit_trace_ids: Vec::new(),
+                            had_pending_dataset_write: has_pending,
+                        })));
+                    }
+                }
+                // Re-check deadline under the runtime lock before the first `rt.node.propose`,
+                // ONLY when this request was actually scanned (never penalizing unscanned DDL).
+                if chk.was_scanned && Instant::now() >= propose_deadline {
+                    return Err(DbError::Timeout(
+                        "dataset ownership pre-check timed out before the Raft log (nothing was written)"
+                            .into(),
+                    ));
+                }
+            }
             // Span batches with `parts`: keep them once `span_parts_v1` is active, or activate it
             // now if every other replica has advertised it; otherwise append the legacy encoding,
             // which every replica, whatever its build, applies to the same messages and head.
@@ -21607,6 +23726,24 @@ impl ShardRaftGroup {
                     "FILE dictionary source is not supported in replicated Multi-Raft mode; use INLINE or a replicated table source".into(),
                 ));
             }
+            if let Some(expected_lvl) = expected_chat_input_level {
+                let expected_is_l3 =
+                    expected_lvl >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                let actual_is_l3 =
+                    stamp_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                if expected_is_l3 != actual_is_l3 {
+                    *chat_input_mismatch_apply_level = Some(stamp_level);
+                    return Err(DbError::unavailable(
+                        CHAT_INPUT_LEVEL_MISMATCH_REASON,
+                        0,
+                        false,
+                        format!(
+                            "shard {} chat input apply level mismatch (expected level {expected_lvl}, active level {stamp_level})",
+                            self.shard_id
+                        ),
+                    ));
+                }
+            }
             if let Some(checked_level) = geo_pre_checked_level
                 && checked_level < stamp_level
             {
@@ -21622,6 +23759,15 @@ impl ShardRaftGroup {
                 *apply_level_changed = true;
                 return Err(DbError::ResourceExhausted(format!(
                     "shard {} apply level changed from {checked_level} to {stamp_level} during proposal; retry write",
+                    self.shard_id
+                )));
+            }
+            if let LeaderTrialMode::AlreadyTried(tried_level) = leader_trial_mode
+                && tried_level != stamp_level
+            {
+                *apply_level_changed = true;
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {} apply level changed from {tried_level} to {stamp_level} during leader trial; retry write",
                     self.shard_id
                 )));
             }
@@ -21779,6 +23925,9 @@ impl ShardRaftGroup {
             if effect == CatalogEffect::Changes {
                 rt.last_catalog_change_index = idx;
             }
+            if changes_region_rules {
+                rt.last_region_rule_index = idx;
+            }
             if span_parts_downgraded {
                 MULTI_RAFT_SPAN_PARTS_LEGACY_BATCHES_TOTAL.fetch_add(1, Ordering::Relaxed);
             }
@@ -21804,18 +23953,22 @@ impl ShardRaftGroup {
             break (idx, cur_term, rt.node.quorum() == 1, span_count);
         };
 
+        #[cfg(test)]
+        if let Some(hook) = self.test_after_append_before_apply_hook.lock().unwrap().take() {
+            hook();
+        }
         if is_single_node {
             let _ = self.apply_committed()?;
         }
         let http_idemp = idemp_guard
             .as_mut()
             .and_then(ProposerHttpIdempGuard::disarm);
-        Ok(LocalProposeResult::Appended {
+        Ok(LocalProposeStep::Done(LocalProposeResult::Appended {
             index: idx,
             term,
             span_count,
             http_idemp,
-        })
+        }))
     }
 
     /// `true` when `req` is a `POST /api/v1/admin/migrations/record` for a version already
@@ -22153,7 +24306,9 @@ impl ShardRaftGroup {
             };
             let prior_spans = match cmd {
                 MultiRaftCmd::IngestSpanBatch { spans_json, .. } => {
-                    let Ok(spans) = parse_spans_for_lww_gate(&spans_json, &[]) else {
+                    let Ok(spans) = crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                        parse_spans_for_lww_gate(&spans_json, &[])
+                    }) else {
                         continue;
                     };
                     spans
@@ -22197,9 +24352,11 @@ impl ShardRaftGroup {
                             auth_method: "raft",
                             forwarding_credential: None,
                         });
-                    match crate::server::routes::extract_http_lww_spans_for_raft_propose(
-                        &self.db, &req, &auth_p,
-                    ) {
+                    match crate::cluster::apply_level::with_legacy_chat_input(true, || {
+                        crate::server::routes::extract_http_lww_spans_for_raft_propose(
+                            &self.db, &req, &auth_p,
+                        )
+                    }) {
                         Ok(Some(extracted)) => extracted.spans,
                         Ok(None) => continue,
                         // Fail closed if an unapplied HTTP span entry cannot be re-parsed.
@@ -23220,7 +25377,13 @@ impl ShardRaftGroup {
 
     fn mark_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(active) = self.leader_trial_lock.lock()
+            && let Some(ref cancel) = *active
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
         self.commit_cv.notify_all();
+        self.leader_trial_cv.notify_all();
     }
 }
 
@@ -23464,8 +25627,10 @@ impl MultiRaftManager {
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            None,
             issuer,
             &[],
+            false,
             timeout,
         )
     }
@@ -23477,22 +25642,30 @@ impl MultiRaftManager {
         cmd: MultiRaftCmd,
         expected_fencing_term: Option<u64>,
         expected_spans_clear_apply_level: Option<u32>,
+        expected_chat_input_level: Option<u32>,
         issuer: Option<&ProposalIssuer>,
         omitted_start_hints: &[(usize, bool)],
+        leader_trial: bool,
         timeout: Duration,
     ) -> ClassifiedProposal {
-        let deadline = Instant::now() + timeout;
+        let proposal_start = Instant::now();
+        let deadline = proposal_start + timeout;
         let mut reached_log = false;
+        let mut chat_input_mismatch_apply_level = None;
         match group.propose_cmd_local_within_with_hints(
             cmd,
             expected_fencing_term,
             expected_spans_clear_apply_level,
+            expected_chat_input_level,
             issuer,
             omitted_start_hints,
             catalog_change_wait_within(timeout),
             deadline,
+            Some((proposal_start, timeout)),
+            leader_trial,
             &mut reached_log,
             true,
+            &mut chat_input_mismatch_apply_level,
         ) {
             Err(e) => {
                 // Sampled only for a refusal before the log, and only after the pre-checks read
@@ -23510,17 +25683,20 @@ impl MultiRaftManager {
                     result: Err(e),
                     not_found_class,
                     refused_before_log: !reached_log,
+                    chat_input_mismatch_apply_level,
                 }
             }
             Ok(LocalProposeResult::NotLeader(not_leader)) => ClassifiedProposal {
                 result: Ok(ProposeOutcome::NotLeader(not_leader)),
                 not_found_class: None,
                 refused_before_log: false,
+                chat_input_mismatch_apply_level: None,
             },
             Ok(LocalProposeResult::Replayed(receipt)) => ClassifiedProposal {
                 result: Ok(ProposeOutcome::Committed(receipt)),
                 not_found_class: None,
                 refused_before_log: false,
+                chat_input_mismatch_apply_level: None,
             },
             Ok(LocalProposeResult::Appended {
                 index: target_idx,
@@ -23554,6 +25730,7 @@ impl MultiRaftManager {
                             result: Ok(ProposeOutcome::Committed(receipt)),
                             not_found_class: None,
                             refused_before_log: false,
+                            chat_input_mismatch_apply_level: None,
                         }
                     }
                     Err(e) => {
@@ -23571,6 +25748,7 @@ impl MultiRaftManager {
                             result: Err(e),
                             not_found_class,
                             refused_before_log: false,
+                            chat_input_mismatch_apply_level: None,
                         }
                     }
                 }
@@ -23710,6 +25888,9 @@ enum ProposeRejection {
     Unavailable,
     /// The mixed-version gate refused the op: another replica would refuse it as well.
     MixedVersionGate,
+    /// The leader refused before append because `expected_chat_input_level` disagreed with its
+    /// active apply level across the `LEVEL_OPENAI_CHAT_INPUT` boundary.
+    ChatInputLevelMismatch { active_level: u32 },
 }
 
 /// The router's reading of one propose RPC.
@@ -23725,6 +25906,9 @@ enum ProposeAttempt {
     /// An HTTP 503 with no reason tag, no known class and no message that released builds write
     /// only before the append. The command may have been processed.
     Unclassified503(String),
+    /// An HTTP 504 with `processed: false`: the leader timed out in a pre-log check and confirmed
+    /// nothing was appended. The leader stays healthy and cached.
+    PreLogTimeout(String),
 }
 
 /// How the router reads an HTTP 503 from `POST /raft/group/{shard_id}/propose` that is not a
@@ -23772,6 +25956,15 @@ fn classify_propose_503(v: &JsonValue, err_msg: &str) -> Propose503 {
                 ),
             },
             "mixed_version_gate" => ProposeRejection::MixedVersionGate,
+            CHAT_INPUT_LEVEL_MISMATCH_REASON => match v
+                .get("apply_level")
+                .and_then(|x| x.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n >= 1)
+            {
+                Some(active_level) => ProposeRejection::ChatInputLevelMismatch { active_level },
+                None => ProposeRejection::Unavailable,
+            },
             // `unavailable`, `draining` and reasons added later: this replica did not process
             // the command, so another replica may take it.
             _ => ProposeRejection::Unavailable,
@@ -23851,6 +26044,29 @@ fn propose_not_processed_response_classed(
             JsonValue::String(class.as_str().into()),
         );
     }
+    HttpResponse::json(503, JsonValue::Object(m).to_canonical_string())
+}
+
+/// Unprocessed HTTP 503 reply when `expected_chat_input_level` disagrees with the shard leader's
+/// active apply level across `LEVEL_OPENAI_CHAT_INPUT`, carrying the leader's `apply_level` so
+/// the coordinator updates its cached level, reparses that shard's batch, and retries.
+fn propose_chat_input_level_mismatch_response(
+    msg: &str,
+    retry_after_ms: u64,
+    active_apply_level: u32,
+) -> HttpResponse {
+    let mut m = BTreeMap::new();
+    m.insert("error".into(), JsonValue::String(msg.to_string()));
+    m.insert(
+        "reason".into(),
+        JsonValue::String(CHAT_INPUT_LEVEL_MISMATCH_REASON.to_string()),
+    );
+    m.insert("processed".into(), JsonValue::Bool(false));
+    m.insert(
+        "retry_after_ms".into(),
+        JsonValue::Int(retry_after_ms.min(MAX_RAFT_WIRE_U64) as i64),
+    );
+    m.insert("apply_level".into(), JsonValue::Int(i64::from(active_apply_level)));
     HttpResponse::json(503, JsonValue::Object(m).to_canonical_string())
 }
 
@@ -24504,6 +26720,7 @@ impl MultiRaftTransport {
             ProposeAttempt::Rejected(_, msg)
             | ProposeAttempt::Refused(_, msg)
             | ProposeAttempt::Unclassified503(msg) => Err(DbError::ResourceExhausted(msg)),
+            ProposeAttempt::PreLogTimeout(msg) => Err(DbError::Timeout(msg)),
         }
     }
 
@@ -24594,6 +26811,9 @@ impl MultiRaftTransport {
                     Propose503::Unclassified => Ok(ProposeAttempt::Unclassified503(err_msg)),
                 };
             }
+            504 if v.get("processed").and_then(|x| x.as_bool()) == Some(false) => {
+                return Ok(ProposeAttempt::PreLogTimeout(err_msg));
+            }
             _ => {}
         }
         Err(DbError::Http(format!(
@@ -24615,9 +26835,35 @@ impl MultiRaftTransport {
         shard_id: u32,
         timeout: Duration,
     ) -> Result<ShardGroupStatus> {
+        self.send_status_inner(raft_addr, shard_id, timeout, None)
+    }
+
+    pub(crate) fn send_status_with_deadline(
+        &self,
+        raft_addr: &str,
+        shard_id: u32,
+        timeout: Duration,
+        overall_deadline: Instant,
+    ) -> Result<ShardGroupStatus> {
+        self.send_status_inner(raft_addr, shard_id, timeout, Some(overall_deadline))
+    }
+
+    fn send_status_inner(
+        &self,
+        raft_addr: &str,
+        shard_id: u32,
+        timeout: Duration,
+        overall_deadline: Option<Instant>,
+    ) -> Result<ShardGroupStatus> {
         let path = format!("/raft/group/{shard_id}/status");
-        let (status, resp_bytes) =
-            self.send_http_request(raft_addr, "GET", &path, &[], timeout)?;
+        let (status, resp_bytes) = self.send_http_request_inner(
+            raft_addr,
+            "GET",
+            &path,
+            &[],
+            timeout,
+            overall_deadline,
+        )?;
         if status != 200 {
             return Err(DbError::Http(format!(
                 "status to {raft_addr}{path} returned HTTP {status}"
@@ -24684,6 +26930,15 @@ impl MultiRaftTransport {
     }
 
     fn dial(&self, raft_addr: &str, io_timeout: Duration) -> Result<(MaybeTlsStream, String)> {
+        self.dial_with_deadline(raft_addr, io_timeout, None)
+    }
+
+    fn dial_with_deadline(
+        &self,
+        raft_addr: &str,
+        io_timeout: Duration,
+        overall_deadline: Option<Instant>,
+    ) -> Result<(MaybeTlsStream, String)> {
         let host_port = strip_addr_scheme(raft_addr);
         let addrs: Vec<SocketAddr> = host_port
             .to_socket_addrs()
@@ -24699,7 +26954,21 @@ impl MultiRaftTransport {
         let mut tcp_opt = None;
         let mut last_err = None;
         for sa in addrs {
-            match TcpStream::connect_timeout(&sa, self.connect_timeout) {
+            let connect_timeout = match overall_deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        last_err = Some(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "raft connect timed out",
+                        ));
+                        break;
+                    }
+                    self.connect_timeout.min(rem)
+                }
+                None => self.connect_timeout,
+            };
+            match TcpStream::connect_timeout(&sa, connect_timeout) {
                 Ok(s) => {
                     tcp_opt = Some(s);
                     break;
@@ -24712,9 +26981,22 @@ impl MultiRaftTransport {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "raft connect timed out")
             }))
         })?;
+        let eff_io_timeout = match overall_deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(DbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "raft RPC timed out",
+                    )));
+                }
+                io_timeout.min(rem)
+            }
+            None => io_timeout,
+        };
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(io_timeout));
-        let _ = tcp.set_write_timeout(Some(io_timeout));
+        let _ = tcp.set_read_timeout(Some(eff_io_timeout));
+        let _ = tcp.set_write_timeout(Some(eff_io_timeout));
         let stream = if let Some(ref cfg) = self.tls_client {
             let peer_host = host_port
                 .rsplit_once(':')
@@ -24725,8 +27007,11 @@ impl MultiRaftTransport {
             } else {
                 peer_host
             };
-            let tls_budget = raft_tls_handshake_budget(io_timeout, self.connect_timeout);
-            let deadline = Instant::now() + tls_budget;
+            let tls_budget = raft_tls_handshake_budget(eff_io_timeout, self.connect_timeout);
+            let mut deadline = Instant::now() + tls_budget;
+            if let Some(dl) = overall_deadline {
+                deadline = deadline.min(dl);
+            }
             cfg.connect_with_deadline(sni, tcp, deadline)?
         } else {
             MaybeTlsStream::Plain(tcp)
@@ -24761,17 +27046,42 @@ impl MultiRaftTransport {
         body: &[u8],
         io_timeout: Duration,
     ) -> Result<(u16, Vec<u8>)> {
+        self.send_http_request_inner(raft_addr, method, path, body, io_timeout, None)
+    }
+
+    fn send_http_request_inner(
+        &self,
+        raft_addr: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        io_timeout: Duration,
+        overall_deadline: Option<Instant>,
+    ) -> Result<(u16, Vec<u8>)> {
         let allow_keep_alive = !path.ends_with("/propose");
         for attempt in 0..2 {
+            let attempt_timeout = match overall_deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(DbError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "raft RPC timed out",
+                        )));
+                    }
+                    io_timeout.min(rem)
+                }
+                None => io_timeout,
+            };
             let (from_pool, mut stream, host_port) = if attempt == 0
                 && allow_keep_alive
                 && let Some((s, hp)) = self.checkout_pooled_stream(raft_addr)
             {
-                let _ = s.set_read_timeout(Some(io_timeout));
-                let _ = s.set_write_timeout(Some(io_timeout));
+                let _ = s.set_read_timeout(Some(attempt_timeout));
+                let _ = s.set_write_timeout(Some(attempt_timeout));
                 (true, s, hp)
             } else {
-                let (s, hp) = self.dial(raft_addr, io_timeout)?;
+                let (s, hp) = self.dial_with_deadline(raft_addr, attempt_timeout, overall_deadline)?;
                 (false, s, hp)
             };
 
@@ -24807,7 +27117,10 @@ impl MultiRaftTransport {
                 return Err(DbError::Io(e));
             }
 
-            let deadline = Instant::now() + io_timeout;
+            let deadline = match overall_deadline {
+                Some(dl) => dl.min(Instant::now() + attempt_timeout),
+                None => Instant::now() + io_timeout,
+            };
             let mut reader = BufReader::new(stream);
             let status_line = match read_bounded_line(&mut reader, 4096, deadline) {
                 Ok(line) if !line.is_empty() => line,
@@ -25101,6 +27414,18 @@ impl MultiRaftTransport {
                         }
                     },
                 };
+                let expected_chat_input_level = match v.get(EXPECTED_CHAT_INPUT_LEVEL_KEY) {
+                    None | Some(JsonValue::Null) => None,
+                    Some(val) => match val.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1) {
+                        Some(lvl) => Some(lvl),
+                        None => {
+                            return HttpResponse::error_json(
+                                400,
+                                "expected_chat_input_level must be a positive integer",
+                            );
+                        }
+                    },
+                };
                 // An advancing fence (`"fence_advance":1`) gets its `new_term` here, on the
                 // leader: exactly one past the base term (the Raft term or a higher term either
                 // fencing guard has observed), so the caller never chooses an absolute term.
@@ -25203,18 +27528,25 @@ impl MultiRaftTransport {
                     .get("omitted_start_hints")
                     .map(parse_omitted_start_hints)
                     .unwrap_or_default();
+                let leader_trial = v
+                    .get(LEADER_TRIAL_KEY)
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
                 let op_name = cmd.op_name();
                 let ClassifiedProposal {
                     result,
                     not_found_class,
                     refused_before_log,
+                    chat_input_mismatch_apply_level,
                 } = manager.propose_cmd_quorum_classified_with_hints(
                     &group,
                     cmd,
                     expected_fencing_term,
                     expected_spans_clear_apply_level,
+                    expected_chat_input_level,
                     issuer.as_ref(),
                     &omitted_start_hints,
+                    leader_trial,
                     Duration::from_millis(timeout_ms),
                 );
                 match result {
@@ -25299,6 +27631,16 @@ impl MultiRaftTransport {
                         retry_after_ms,
                         ProposeRefusalClass::of_refusal(&msg),
                     ),
+                    Err(DbError::Unavailable {
+                        reason: CHAT_INPUT_LEVEL_MISMATCH_REASON,
+                        retry_after_ms,
+                        ambiguous: false,
+                        msg,
+                    }) => propose_chat_input_level_mismatch_response(
+                        &msg,
+                        retry_after_ms,
+                        chat_input_mismatch_apply_level.unwrap_or_else(|| group.apply_level()),
+                    ),
                     // A `ResourceExhausted` may come from apply after the append and its text can
                     // quote the request, so it is never tagged unprocessed. A refusal class, which
                     // tells a router it may resend, goes only on one raised before the command
@@ -25313,6 +27655,20 @@ impl MultiRaftTransport {
                             Some(class) => propose_refusal_response(&msg, Some(class)),
                             None => propose_resource_exhausted_response(&msg),
                         }
+                    }
+                    Err(DbError::Timeout(msg)) if refused_before_log => {
+                        let mut m = BTreeMap::new();
+                        m.insert("error".into(), JsonValue::String(msg));
+                        m.insert("processed".into(), JsonValue::Bool(false));
+                        HttpResponse::json(504, JsonValue::Object(m).to_canonical_string())
+                    }
+                    Err(DbError::Unavailable {
+                        reason,
+                        retry_after_ms,
+                        ambiguous: false,
+                        msg,
+                    }) if refused_before_log => {
+                        propose_not_processed_response(reason, &msg, retry_after_ms)
                     }
                     Err(e) => HttpResponse::error_json(500, &e.to_string()),
                 }
@@ -27305,6 +29661,9 @@ struct ShardLeaderEntry {
     /// Monotonic once observed: `true` if any replica of this shard has reported
     /// [`NON_FINITE_FLOAT_FEATURE`] active or `apply_level >= LEVEL_NON_NULLABLE_FLOAT_CHECKS`.
     non_finite_float_activated: bool,
+    /// Cached chat-input apply level for this shard (0 = unknown, meaning legacy level 2).
+    /// Updated both up and down whenever a shard leader answers `chat_input_level_mismatch`.
+    chat_input_apply_level: u32,
     /// Monotonic once observed: `true` if any replica of this shard has reported
     /// `apply_level >= LEVEL_ICEBERG_STAGED_COMMIT` (level 3).
     apply_level_3_activated: bool,
@@ -27345,6 +29704,7 @@ impl ShardLeaderTracker {
                 cached_term: 0,
                 replica_supported_ops: HashMap::new(),
                 non_finite_float_activated: false,
+                chat_input_apply_level: 0,
                 apply_level_3_activated: false,
             });
             let replicas_changed = {
@@ -27429,6 +29789,32 @@ impl ShardLeaderTracker {
             && let Some(entry) = g.get_mut(&shard_id)
         {
             entry.non_finite_float_activated = true;
+        }
+    }
+
+    /// Update the cached chat-input apply level for `shard_id` (moves both up and down).
+    pub fn set_chat_input_apply_level(&self, shard_id: u32, level: u32) {
+        if let Ok(mut g) = self.shards.write()
+            && let Some(entry) = g.get_mut(&shard_id)
+        {
+            entry.chat_input_apply_level = level;
+        }
+    }
+
+    /// Expected chat-input apply level (2 or 3) to parse flagged span batches for `shard_id`.
+    /// Unknown (0) defaults to legacy level 2 so a `v1.13.2` leader or level-1/2 shard never
+    /// receives level-3-only output before the leader confirms level 3.
+    pub fn chat_input_expected_level(&self, shard_id: u32) -> u32 {
+        let lvl = self
+            .shards
+            .read()
+            .ok()
+            .and_then(|g| g.get(&shard_id).map(|e| e.chat_input_apply_level))
+            .unwrap_or(0);
+        if lvl >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT {
+            crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT
+        } else {
+            crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT - 1
         }
     }
 
@@ -28034,9 +30420,87 @@ impl ShardLeaderRouter {
         best
     }
 
+    /// Probe replicas of `shard_id` via `/status` within `deadline` to discover the active leader.
+    pub(crate) fn discover_leader_with_deadline(
+        &self,
+        shard_id: u32,
+        deadline: Instant,
+    ) -> Option<(ShardReplicaEndpoint, ShardGroupStatus)> {
+        let replicas = self.tracker.candidate_replicas(shard_id);
+        let mut best: Option<(ShardReplicaEndpoint, ShardGroupStatus)> = None;
+        for ep in replicas {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let timeout = remaining.min(self.transport.rpc_timeout());
+            let probe_deadline = deadline.min(Instant::now() + timeout);
+            match self.transport.send_status_with_deadline(
+                &ep.raft_addr,
+                shard_id,
+                timeout,
+                probe_deadline,
+            ) {
+                Ok(st) => {
+                    self.tracker.record_success(&ep.raft_addr);
+                    self.tracker.update_replica_supported_ops(
+                        shard_id,
+                        &ep.raft_addr,
+                        status_gate_ops(&st),
+                    );
+                    if st.role == RaftRole::Leader {
+                        let replace = best
+                            .as_ref()
+                            .is_none_or(|(_, prev)| st.current_term > prev.current_term);
+                        if replace {
+                            best = Some((ep.clone(), st));
+                        }
+                    } else if let Some(ref hint_addr) = st.leader_addr {
+                        self.tracker.apply_not_leader_hint(
+                            shard_id,
+                            &NotLeader {
+                                shard_id,
+                                leader_id: st.leader_id,
+                                leader_hint: Some(hint_addr.clone()),
+                                current_term: st.current_term,
+                            },
+                        );
+                    }
+                }
+                Err(_) => {
+                    self.tracker.record_failure(&ep.raft_addr);
+                    self.tracker.invalidate_leader(shard_id, &ep.raft_addr);
+                }
+            }
+        }
+        if let Some((ref ep, ref st)) = best {
+            self.tracker
+                .update_leader(shard_id, st.node_id, &ep.raft_addr, st.current_term);
+        }
+        best
+    }
+
     /// Fetch live `ShardGroupStatus` from a specific replica.
     pub fn shard_status(&self, shard_id: u32, raft_addr: &str) -> Result<ShardGroupStatus> {
         self.transport.send_status(raft_addr, shard_id)
+    }
+
+    /// Fetch live `ShardGroupStatus` from a specific replica bounded by `timeout`.
+    pub(crate) fn shard_status_with_timeout(
+        &self,
+        shard_id: u32,
+        raft_addr: &str,
+        timeout: Duration,
+    ) -> Result<ShardGroupStatus> {
+        let eff = timeout.min(self.transport.rpc_timeout());
+        let deadline = Instant::now() + eff;
+        self.transport
+            .send_status_with_deadline(raft_addr, shard_id, eff, deadline)
+    }
+
+    /// Expected chat-input apply level (2 or 3) cached for `shard_id` (unknown -> 2).
+    pub fn chat_input_expected_level(&self, shard_id: u32) -> u32 {
+        self.tracker.chat_input_expected_level(shard_id)
     }
 
     /// Route a batch of `Span`s to `shard_id`'s Raft leader, automatically following `NotLeader`
@@ -28056,7 +30520,26 @@ impl ShardLeaderRouter {
         &self,
         shard_id: u32,
         spans: Vec<Span>,
+        omitted_start_hints: Vec<(usize, bool)>,
+        timeout: Duration,
+    ) -> Result<ProposeReceipt> {
+        self.propose_span_batch_quorum_with_omitted_starts_and_fields(
+            shard_id,
+            spans,
+            omitted_start_hints,
+            &[],
+            timeout,
+        )
+    }
+
+    /// [`Self::propose_span_batch_quorum_with_omitted_starts`] with extra non-persisted top-level
+    /// propose JSON fields (such as `expected_chat_input_level`).
+    pub fn propose_span_batch_quorum_with_omitted_starts_and_fields(
+        &self,
+        shard_id: u32,
+        spans: Vec<Span>,
         mut omitted_start_hints: Vec<(usize, bool)>,
+        extra_fields: &[(&str, JsonValue)],
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
         for (i, sp) in spans.iter().enumerate() {
@@ -28066,7 +30549,7 @@ impl ShardLeaderRouter {
         }
         let normalized = normalize_spans_for_replication(spans);
         let cmd = MultiRaftCmd::from_spans_with_omitted_starts(0, &normalized, omitted_start_hints);
-        self.propose_cmd_with_failover(shard_id, &cmd, None, timeout)
+        self.propose_cmd_with_failover_fields(shard_id, &cmd, None, extra_fields, timeout)
     }
 
     /// Route a batch of `EvalScore`s to `shard_id`'s Raft leader with automatic failover & quorum HA!
@@ -28321,7 +30804,7 @@ impl ShardLeaderRouter {
         if let Some(a) = assertion {
             fields.push(("admin_assertion", a.to_json()));
         }
-        self.propose_cmd_with_failover_inner(shard_id, &cmd, None, &fields, timeout, false)
+        self.propose_cmd_with_failover_inner(shard_id, &cmd, None, &fields, timeout, false, false)
     }
 
     /// `true` when `err` is the error a non-retrying propose returns after an attempt whose
@@ -28488,13 +30971,32 @@ impl ShardLeaderRouter {
         extra_fields: &[(&str, JsonValue)],
         timeout: Duration,
     ) -> Result<ProposeReceipt> {
+        let already_has_trial = extra_fields
+            .iter()
+            .any(|(k, v)| *k == LEADER_TRIAL_KEY && v.as_bool() == Some(true));
+        let wants_trial = already_has_trial || cmd_wants_leader_trial(cmd);
+        let owned_fields: Vec<(&str, JsonValue)>;
+        let effective_fields: &[(&str, JsonValue)] = if wants_trial && !already_has_trial {
+            let mut v = extra_fields.to_vec();
+            v.push((LEADER_TRIAL_KEY, JsonValue::Bool(true)));
+            owned_fields = v;
+            &owned_fields
+        } else {
+            extra_fields
+        };
+        let effective_timeout = if wants_trial {
+            timeout.max(Duration::from_secs(120))
+        } else {
+            timeout
+        };
         self.propose_cmd_with_failover_inner(
             shard_id,
             cmd,
             expected_fencing_term,
-            extra_fields,
-            timeout,
+            effective_fields,
+            effective_timeout,
             cmd.retry_after_ambiguous(),
+            wants_trial,
         )
     }
 
@@ -28503,6 +31005,7 @@ impl ShardLeaderRouter {
     /// error for which [`Self::is_propose_outcome_unknown`] is `true`, instead of resending the
     /// command. `NotLeader` redirects are still followed, and a replica that fails a connection
     /// check before the send (nothing was sent to it) is skipped for the next one.
+    #[allow(clippy::too_many_arguments)]
     fn propose_cmd_with_failover_inner(
         &self,
         shard_id: u32,
@@ -28511,6 +31014,7 @@ impl ShardLeaderRouter {
         extra_fields: &[(&str, JsonValue)],
         timeout: Duration,
         retry_after_ambiguous: bool,
+        give_attempt_all_time_left: bool,
     ) -> Result<ProposeReceipt> {
         // Checked before the mixed-version gate, which would otherwise report a shard with no
         // registered replicas as a replica that lacks the op.
@@ -28585,7 +31089,7 @@ impl ShardLeaderRouter {
                     // the whole remaining budget, so a slow commit is not cut short and reported
                     // as unknown.
                     let per_attempt_budget = |rem: Duration| {
-                        if retry_after_ambiguous {
+                        if retry_after_ambiguous && !give_attempt_all_time_left {
                             rem.min(attempt_cap)
                         } else {
                             rem
@@ -28767,6 +31271,24 @@ impl ShardLeaderRouter {
                                 msg,
                             ));
                         }
+                        Ok(ProposeAttempt::Rejected(
+                            ProposeRejection::ChatInputLevelMismatch { active_level },
+                            msg,
+                        )) => {
+                            // Leader refused before appending because `expected_chat_input_level`
+                            // disagreed with its active apply level across level 3. Update the
+                            // cached shard level (up or down) and return immediately so the
+                            // coordinator reparses and retries within the same request deadline.
+                            self.tracker.record_success(&target_addr);
+                            self.tracker
+                                .set_chat_input_apply_level(shard_id, active_level);
+                            return Err(DbError::unavailable(
+                                CHAT_INPUT_LEVEL_MISMATCH_REASON,
+                                0,
+                                had_ambiguous_attempt,
+                                msg,
+                            ));
+                        }
                         Ok(ProposeAttempt::Unclassified503(msg)) => {
                             // An HTTP 503 with no reason tag, no known class and none of the
                             // messages that untagged builds write only before the append, for
@@ -28776,6 +31298,13 @@ impl ShardLeaderRouter {
                             // the reply may come from another build.
                             self.tracker.invalidate_replica_supported_ops(shard_id);
                             return Err(DbError::ResourceExhausted(msg));
+                        }
+                        Ok(ProposeAttempt::PreLogTimeout(msg)) => {
+                            // The leader timed out during a pre-log check and confirmed nothing
+                            // was appended. Keep it healthy and cached as leader, and return a
+                            // clear timeout refusal immediately.
+                            self.tracker.record_success(&target_addr);
+                            return Err(DbError::Timeout(msg));
                         }
                         Ok(ProposeAttempt::Outcome(ProposeOutcome::Committed(mut receipt))) => {
                             self.tracker.record_success(&target_addr);
@@ -29019,6 +31548,151 @@ fn is_unknown_op_refusal(msg: &str, op: &str) -> bool {
     rest == needle
 }
 
+/// `true` when `cmd` carries a statement covered by the leader query trial (`DELETE`/`UPDATE`/
+/// `ALTER TABLE` first action with subqueries, `CREATE MATERIALIZED VIEW name AS ...` excluding
+/// `CreateClickHouseMv`, `REFRESH`, `PROMOTE TO DATASET`, `EXECUTE`, a migration, or a rollback).
+fn cmd_wants_leader_trial(cmd: &MultiRaftCmd) -> bool {
+    use crate::query::lexer::SqlDialect;
+
+    let sql_wants_trial = |sql: &str, dialect: SqlDialect| -> bool {
+        let parsed = crate::query::parser::parse_query_with_dialect(sql, dialect).or_else(|e| {
+            if dialect == SqlDialect::ClickHouse {
+                let _legacy = crate::query::lexer::LegacyClickHouseEscapes::enter();
+                crate::query::parser::parse_query_with_dialect(sql, dialect)
+            } else {
+                Err(e)
+            }
+        });
+        parsed
+            .as_ref()
+            .is_ok_and(crate::query::executor::stmt_wants_leader_trial)
+    };
+
+    match cmd {
+        MultiRaftCmd::ExecuteDdl { sql, .. } => sql_wants_trial(sql, SqlDialect::Standard),
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            method,
+            path,
+            query,
+            body_b64,
+            headers,
+            ..
+        } => {
+            let norm = path.trim_end_matches('/');
+            if norm == "/mcp" {
+                return false;
+            }
+            let batch_wants_trial = |stmts: &[String]| -> bool {
+                for sql in stmts {
+                    let Ok(parsed) =
+                        crate::query::parser::parse_query_with_dialect(sql, SqlDialect::Standard)
+                    else {
+                        return false;
+                    };
+                    match parsed {
+                        crate::query::ast::Statement::PrepareStmt { .. }
+                        | crate::query::ast::Statement::CreateTable { .. }
+                        | crate::query::ast::Statement::CreateCustomTable { .. } => continue,
+                        _ => {
+                            return crate::query::executor::stmt_wants_leader_trial(&parsed);
+                        }
+                    }
+                }
+                false
+            };
+            if norm == "/api/v1/admin/migrations/record" {
+                let Ok(body) = crate::codec::base64::base64_decode(body_b64) else {
+                    return false;
+                };
+                let Ok(s) = std::str::from_utf8(&body) else {
+                    return false;
+                };
+                let Ok(parsed) = json::parse(s) else {
+                    return false;
+                };
+                if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array()) {
+                    let stmts: Vec<String> = arr
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    return batch_wants_trial(&stmts);
+                }
+                if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+                    return [1u32, crate::cluster::apply_level::APPLY_LEVEL_MAX]
+                        .into_iter()
+                        .any(|lvl| {
+                            crate::storage::migrations::split_migration_sql_at(lvl, sql)
+                                .is_ok_and(|stmts| batch_wants_trial(&stmts))
+                        });
+                }
+                return false;
+            }
+            if norm == "/api/v1/admin/migrations/rollback" {
+                let Ok(body) = crate::codec::base64::base64_decode(body_b64) else {
+                    return false;
+                };
+                let Ok(s) = std::str::from_utf8(&body) else {
+                    return false;
+                };
+                let Ok(parsed) = json::parse(s) else {
+                    return false;
+                };
+                let stmts: Vec<String> = parsed
+                    .get("inverse_sqls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return batch_wants_trial(&stmts);
+            }
+            if path != "/" && norm != "/api/v1/query" {
+                return false;
+            }
+            let Ok(body) = crate::codec::base64::base64_decode(body_b64) else {
+                return false;
+            };
+            let hdr_map: HashMap<String, String> = headers
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                .collect();
+            let req = HttpRequest {
+                method: method.clone(),
+                path: path.clone(),
+                query: query.clone(),
+                headers: hdr_map,
+                body,
+            };
+            if req.path == "/" {
+                if let Some(Ok(sql)) =
+                    crate::server::routes::clickhouse_http_substituted_sql(&req, false)
+                        .or_else(|| {
+                            crate::server::routes::clickhouse_http_handler_sql(&req).map(Ok)
+                        })
+                {
+                    return sql_wants_trial(&sql, SqlDialect::ClickHouse);
+                }
+                return false;
+            }
+            if norm == "/api/v1/query"
+                && let Some((sql, dialect)) = replicated_query_body_sql(&req)
+            {
+                return sql_wants_trial(&sql, dialect);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Pause before the next round of [`ShardLeaderRouter::propose_cmd_with_failover`] after a node
 /// refused the write as unavailable in `consecutive` rounds in a row (counted from 1): 50 ms,
 /// doubling each round up to 1 s, plus up to half of that again taken from `jitter_seed`, so
@@ -29095,7 +31769,10 @@ fn statement_is_non_idempotent_mutation(stmt: &crate::query::ast::Statement) -> 
         | Statement::DeleteFrom { .. }
         | Statement::TruncateTable { .. }
         | Statement::DeleteUser { .. }
-        | Statement::PurgeTrace { .. } => true,
+        | Statement::PurgeTrace { .. }
+        | Statement::PromoteDataset { .. }
+        | Statement::ExecutePrepared { .. } => true,
+        Statement::ExplainAnalyze(inner) => statement_is_non_idempotent_mutation(inner),
         Statement::AlterTable { actions, .. } => actions.iter().any(|a| {
             matches!(
                 a,
@@ -29802,6 +32479,415 @@ fn allocates_dataset_version(cmd: &MultiRaftCmd) -> bool {
     )
 }
 
+const MAX_PROMOTE_EXECUTE_CHAIN_DEPTH: usize = 16;
+
+enum PromoteTargetResolution {
+    NotPromote,
+    Target {
+        name: String,
+        used_prepared: bool,
+        explicit_trace_ids: Vec<TraceId>,
+    },
+    LookupError(DbError),
+    Unresolvable(String),
+}
+
+#[derive(Clone)]
+struct PromoteCheckedSnapshot {
+    dataset_name: String,
+    role_name: String,
+    policies: Vec<crate::security::RlsPolicy>,
+    has_explicit_datasets_write: bool,
+    dataset_mutation_gen: u64,
+    used_grant: bool,
+    was_scanned: bool,
+    checked_explicit_trace_ids: bool,
+    used_prepared: bool,
+    checked_level: u32,
+}
+
+struct PromoteScanNeeded {
+    cmd: Option<MultiRaftCmd>,
+    dataset_name: String,
+    role_name: String,
+    effective_level: u32,
+    used_prepared: bool,
+    explicit_trace_ids: Vec<TraceId>,
+    had_pending_dataset_write: bool,
+}
+
+enum PromoteCatalogVerify {
+    NotPromote,
+    NotLeader(NotLeader),
+    Ready(PromoteCheckedSnapshot),
+    NeedsScan {
+        dataset_name: String,
+        used_prepared: bool,
+        explicit_trace_ids: Vec<TraceId>,
+    },
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn http_payload_may_contain_promote_or_execute(
+    body: &[u8],
+    query: &str,
+    headers: &BTreeMap<String, String>,
+) -> bool {
+    contains_ascii_ci(body, b"promote")
+        || contains_ascii_ci(body, b"execute")
+        || contains_bytes(body, b"\\u")
+        || contains_ascii_ci(query.as_bytes(), b"promote")
+        || contains_ascii_ci(query.as_bytes(), b"execute")
+        || contains_bytes(query.as_bytes(), b"%")
+        || headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("content-encoding"))
+}
+
+/// Fast byte prefilter for unapplied Raft log entries in `has_pending_dataset_write`.
+/// Skips span/score/custom-row ingest batches and non-dataset commands without JSON decoding.
+fn log_entry_may_touch_datasets(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(512)];
+    if contains_bytes(head, br#""op":"ingest_span_batch""#)
+        || contains_bytes(head, br#""op":"ingest_score_batch""#)
+        || contains_bytes(head, br#""op":"insert_custom_rows""#)
+        || contains_bytes(head, br#""op":"no_op""#)
+        || contains_bytes(head, br#""op":"adopt_apply_level""#)
+    {
+        return false;
+    }
+    if contains_bytes(bytes, br#""op":"execute_ddl"#) {
+        let sql_slice = bytes
+            .windows(7)
+            .position(|w| w == br#""sql":""#)
+            .map(|pos| &bytes[pos + 7..])
+            .unwrap_or(bytes);
+        return contains_ascii_ci(sql_slice, b"datasets")
+            || contains_ascii_ci(sql_slice, b"promote")
+            || contains_ascii_ci(sql_slice, b"execute");
+    }
+    if contains_bytes(bytes, br#""op":"apply_local_http_write"#) {
+        return contains_ascii_ci(bytes, b"datasets")
+            || contains_ascii_ci(bytes, b"promote")
+            || contains_ascii_ci(bytes, b"execute")
+            || contains_bytes(bytes, b"/api/v1/query")
+            || contains_bytes(bytes, b"/mcp")
+            || contains_bytes(bytes, b"/api/v1/admin/migrations/record")
+            || contains_bytes(bytes, br#""path":"/""#);
+    }
+    false
+}
+
+fn extract_stmt_promote_target(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+    active_role: Option<&str>,
+    effective_level: u32,
+) -> PromoteTargetResolution {
+    let mut owned_stmt: Option<crate::query::ast::Statement> = None;
+    let mut exec_depth = 0usize;
+    let mut used_prepared = false;
+    loop {
+        let mut cur = owned_stmt.as_ref().unwrap_or(stmt);
+        while let crate::query::ast::Statement::ExplainAnalyze(inner) = cur {
+            cur = inner.as_ref();
+        }
+        match cur {
+            crate::query::ast::Statement::PromoteDataset { dataset_name, .. } => {
+                return PromoteTargetResolution::Target {
+                    name: dataset_name.clone(),
+                    used_prepared,
+                    explicit_trace_ids: Vec::new(),
+                };
+            }
+            crate::query::ast::Statement::ExecutePrepared { name, params } => {
+                used_prepared = true;
+                if exec_depth >= MAX_PROMOTE_EXECUTE_CHAIN_DEPTH {
+                    return PromoteTargetResolution::Unresolvable(
+                        "prepared statement nesting depth exceeded".into(),
+                    );
+                }
+                exec_depth += 1;
+                let (template, stored_dialect) =
+                    match db.get_prepared_statement_with_dialect(active_role, name) {
+                        Ok(Some(pair)) => pair,
+                        Ok(None) => {
+                            return PromoteTargetResolution::LookupError(DbError::NotFound(
+                                format!("prepared statement '{name}' not found"),
+                            ));
+                        }
+                        Err(e) => {
+                            return PromoteTargetResolution::Unresolvable(format!(
+                                "failed to look up prepared statement '{name}': {e}"
+                            ));
+                        }
+                    };
+                let bound = match crate::security::bind_prepared_params(&template, params) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return PromoteTargetResolution::LookupError(e);
+                    }
+                };
+                let dialect = if effective_level
+                    < crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT
+                {
+                    crate::query::lexer::SqlDialect::Standard
+                } else {
+                    stored_dialect
+                };
+                let parsed = {
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                    crate::query::parser::parse_query_with_dialect(bound.trim(), dialect)
+                };
+                match parsed {
+                    Ok(p) => owned_stmt = Some(p),
+                    Err(e) => {
+                        return PromoteTargetResolution::LookupError(e);
+                    }
+                }
+            }
+            _ => return PromoteTargetResolution::NotPromote,
+        }
+    }
+}
+
+fn extract_http_promote_target(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    active_role: Option<&str>,
+    effective_level: u32,
+) -> PromoteTargetResolution {
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return PromoteTargetResolution::NotPromote;
+    }
+    let norm_path = if req.path == "/" {
+        "/"
+    } else {
+        req.path.trim_end_matches('/')
+    };
+    match norm_path {
+        "/api/v1/datasets/promote" => {
+            let Ok(text) = std::str::from_utf8(&req.body) else {
+                return PromoteTargetResolution::Unresolvable(
+                    "invalid UTF-8 in dataset promote body".into(),
+                );
+            };
+            let Ok(val) = json::parse(text) else {
+                return PromoteTargetResolution::Unresolvable(
+                    "invalid JSON in dataset promote body".into(),
+                );
+            };
+            if val.as_object().is_none() {
+                return PromoteTargetResolution::Unresolvable(
+                    "dataset promote body must be a JSON object".into(),
+                );
+            }
+            let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("golden");
+            let mut explicit_trace_ids = Vec::new();
+            let mut seen_tids = std::collections::HashSet::new();
+            if let Some(arr) = val.get("trace_ids").and_then(JsonValue::as_array) {
+                for item in arr {
+                    if let Some(st) = item.as_str().filter(|x| !x.trim().is_empty()) {
+                        let (tid, _) = TraceId::parse_lossless(st);
+                        if seen_tids.insert(tid) {
+                            explicit_trace_ids.push(tid);
+                        }
+                    }
+                }
+            }
+            PromoteTargetResolution::Target {
+                name: name.to_string(),
+                used_prepared: false,
+                explicit_trace_ids,
+            }
+        }
+        "/api/v1/query" => {
+            let Some((sql_str, dialect)) = replicated_query_body_sql(req) else {
+                if req
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-encoding"))
+                    || std::str::from_utf8(&req.body).is_err()
+                    || contains_ascii_ci(&req.body, b"promote")
+                    || contains_ascii_ci(&req.body, b"execute")
+                    || contains_bytes(&req.body, b"\\u")
+                {
+                    return PromoteTargetResolution::Unresolvable(
+                        "cannot extract SQL from /api/v1/query body".into(),
+                    );
+                }
+                return PromoteTargetResolution::NotPromote;
+            };
+            let parsed = {
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                crate::query::parser::parse_query_with_dialect(sql_str.trim(), dialect)
+            };
+            match parsed {
+                Ok(stmt) => extract_stmt_promote_target(db, &stmt, active_role, effective_level),
+                Err(e) => {
+                    if contains_ascii_ci(sql_str.as_bytes(), b"promote")
+                        || contains_ascii_ci(sql_str.as_bytes(), b"execute")
+                    {
+                        PromoteTargetResolution::Unresolvable(format!(
+                            "cannot parse /api/v1/query SQL: {e}"
+                        ))
+                    } else {
+                        PromoteTargetResolution::NotPromote
+                    }
+                }
+            }
+        }
+        "/" => {
+            let Some((raw_sql, prepared)) = crate::server::routes::clickhouse_http_request_sql(req)
+            else {
+                let q_param = crate::server::routes::parse_query_param(&req.query, "query")
+                    .unwrap_or_default();
+                let decoded_body: std::borrow::Cow<'_, [u8]> = match req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                    .map(|(_, v)| v.as_str())
+                {
+                    Some(ce) => match crate::server::http::decompress_http_request_body(
+                        &req.body,
+                        ce,
+                        crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+                    ) {
+                        Ok(b) => std::borrow::Cow::Owned(b),
+                        Err(_) => {
+                            return PromoteTargetResolution::Unresolvable(
+                                "cannot decode ClickHouse HTTP request".into(),
+                            );
+                        }
+                    },
+                    None => std::borrow::Cow::Borrowed(&req.body),
+                };
+                if crate::server::routes::clickhouse_http_insert_readonly_info(
+                    &q_param,
+                    &decoded_body,
+                )
+                .is_some()
+                {
+                    return PromoteTargetResolution::NotPromote;
+                }
+                if req
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-encoding"))
+                    || std::str::from_utf8(&req.body).is_err()
+                {
+                    return PromoteTargetResolution::Unresolvable(
+                        "cannot decode ClickHouse HTTP request".into(),
+                    );
+                }
+                return PromoteTargetResolution::NotPromote;
+            };
+            let sql_to_parse = prepared.as_deref().unwrap_or(raw_sql.as_str()).trim();
+            if sql_to_parse.is_empty() {
+                return PromoteTargetResolution::NotPromote;
+            }
+            let parsed = {
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                crate::query::parser::parse_query_with_dialect(
+                    sql_to_parse,
+                    crate::query::lexer::SqlDialect::ClickHouse,
+                )
+            };
+            match parsed {
+                Ok(stmt) => extract_stmt_promote_target(db, &stmt, active_role, effective_level),
+                Err(e) => {
+                    if contains_ascii_ci(sql_to_parse.as_bytes(), b"promote")
+                        || contains_ascii_ci(sql_to_parse.as_bytes(), b"execute")
+                    {
+                        PromoteTargetResolution::Unresolvable(format!(
+                            "cannot parse ClickHouse HTTP SQL: {e}"
+                        ))
+                    } else {
+                        PromoteTargetResolution::NotPromote
+                    }
+                }
+            }
+        }
+        "/mcp" => {
+            let Ok(text) = std::str::from_utf8(&req.body) else {
+                return PromoteTargetResolution::Unresolvable("invalid UTF-8 in /mcp body".into());
+            };
+            let Ok(val) = json::parse(text) else {
+                if contains_ascii_ci(&req.body, b"promote")
+                    || contains_ascii_ci(&req.body, b"execute")
+                    || contains_bytes(&req.body, b"\\u")
+                {
+                    return PromoteTargetResolution::Unresolvable(
+                        "invalid JSON in /mcp body".into(),
+                    );
+                }
+                return PromoteTargetResolution::NotPromote;
+            };
+            if val.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
+                return PromoteTargetResolution::NotPromote;
+            }
+            let Some(params) = val.get("params") else {
+                return PromoteTargetResolution::NotPromote;
+            };
+            if params.get("name").and_then(|v| v.as_str()) != Some("trajectdb_query_sql") {
+                return PromoteTargetResolution::NotPromote;
+            }
+            let Some(args) = params.get("arguments") else {
+                return PromoteTargetResolution::Unresolvable(
+                    "missing arguments in MCP trajectdb_query_sql".into(),
+                );
+            };
+            let Some(sql) = args
+                .get("query")
+                .or_else(|| args.get("sql"))
+                .and_then(|v| v.as_str())
+            else {
+                return PromoteTargetResolution::Unresolvable(
+                    "missing SQL in MCP trajectdb_query_sql".into(),
+                );
+            };
+            let parsed = {
+                let _level = crate::cluster::apply_level::ApplyLevelScope::enter(effective_level);
+                crate::query::parser::parse_query_with_dialect(
+                    sql.trim(),
+                    crate::query::lexer::SqlDialect::Standard,
+                )
+            };
+            match parsed {
+                Ok(stmt) => extract_stmt_promote_target(db, &stmt, active_role, effective_level),
+                Err(e) => {
+                    if contains_ascii_ci(sql.as_bytes(), b"promote")
+                        || contains_ascii_ci(sql.as_bytes(), b"execute")
+                    {
+                        PromoteTargetResolution::Unresolvable(format!(
+                            "cannot parse MCP trajectdb_query_sql SQL: {e}"
+                        ))
+                    } else {
+                        PromoteTargetResolution::NotPromote
+                    }
+                }
+            }
+        }
+        _ => PromoteTargetResolution::NotPromote,
+    }
+}
+
 /// Count how many statements in `sql_text` are `PROMOTE TRACES ... TO DATASET <target_name>`.
 fn count_sql_promotes_for_dataset(sql_text: &str, target_name: &str) -> usize {
     if !sql_text.to_ascii_lowercase().contains("promote") {
@@ -29865,7 +32951,7 @@ fn count_sql_promotes_for_dataset(sql_text: &str, target_name: &str) -> usize {
 /// `None` when `i` does not start one of these.
 ///
 /// [`SqlDialect::ClickHouse`]: crate::query::lexer::SqlDialect::ClickHouse
-fn sql_quoted_span_end(
+pub(crate) fn sql_quoted_span_end(
     s: &str,
     i: usize,
     dialect: crate::query::lexer::SqlDialect,
@@ -32836,10 +35922,19 @@ fn replicated_http_write_sql_texts_with_dialect(
 ///    has not stored, with `DbError::NotFound("role '<name>' not found")`. Inside a migration body
 ///    (`allow_in_body_create_role == true`), allow `GRANT`/`REVOKE` when an earlier statement of
 ///    the same body creates that role.
-/// 2. Collect referenced `OidcScoped` roles (from parsed statements ONLY — never text search!) for
+/// 2. At apply level >= [`crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES`] (level 3),
+///    when an executing `CREATE ROLE` targets a role the leader stores with an origin other than
+///    `OidcScoped`, refuse before appending with `DbError::InvalidArgument("role '<name>' already exists")`.
+///    Inside a migration body (`allow_in_body_create_role == true`), an earlier `DROP ROLE` for
+///    that name lifts this refusal (a second `CREATE ROLE` without an intervening `DROP` is left
+///    to apply, where carried `oidc_roles` decide identically on every replica).
+/// 3. Collect referenced `OidcScoped` roles (from parsed statements ONLY — never text search!) for
 ///    `GRANT`, `REVOKE`, `CREATE ROLE`, `DROP ROLE`, `CREATE POLICY`, `SET ROLE`, the owner of the
 ///    view in `REFRESH MATERIALIZED VIEW`, and the owner in `SYSTEM RELOAD DICTIONARY` (plus
 ///    `SYSTEM RELOAD DICTIONARIES`).
+///
+/// Returns `Ok(true)` when at least one executing `CREATE ROLE` was inspected so the caller can
+/// pin `pre_check_apply_level` against a concurrent apply-level adoption before append.
 fn collect_sql_oidc_roles_and_precheck_grants(
     db: &TrajectDb,
     texts_with_dialect: &[(String, crate::query::lexer::SqlDialect)],
@@ -32848,7 +35943,7 @@ fn collect_sql_oidc_roles_and_precheck_grants(
     apply_level: u32,
     allow_in_body_create_role: bool,
     out_oidc_roles: &mut Vec<crate::engine::OidcRoleValues>,
-) -> Result<()> {
+) -> Result<bool> {
     use crate::query::ast::{Statement, SystemCommand};
     use crate::query::lexer::SqlDialect;
 
@@ -32866,7 +35961,9 @@ fn collect_sql_oidc_roles_and_precheck_grants(
 
     let mut pending_prepared: HashMap<String, Option<(String, SqlDialect)>> = HashMap::new();
     let mut created_in_body: HashSet<String> = HashSet::new();
+    let mut dropped_in_body: HashSet<String> = HashSet::new();
     let mut active_exec_role: Option<String> = resolved_role.map(str::to_string);
+    let mut saw_executing_create_role = false;
 
     let mut record_if_oidc_scoped = |role_name: &str| -> Result<()> {
         if let Some(vals) = db.oidc_role_values_if_oidc_scoped(role_name)? {
@@ -32878,8 +35975,22 @@ fn collect_sql_oidc_roles_and_precheck_grants(
     let mut inspect_leaf = |stmt: &Statement, executes: bool, active_exec_role: &mut Option<String>| -> Result<()> {
         match stmt {
             Statement::CreateRole { role_name, .. } => {
-                if executes && allow_in_body_create_role {
-                    created_in_body.insert(role_name.trim().to_ascii_lowercase());
+                if executes {
+                    saw_executing_create_role = true;
+                    let low = role_name.trim().to_ascii_lowercase();
+                    if apply_level >= crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES
+                        && !(allow_in_body_create_role && dropped_in_body.contains(&low))
+                        && db.role_origin_stored(role_name)?.is_some_and(|origin| {
+                            origin != crate::security::RoleOrigin::OidcScoped
+                        })
+                    {
+                        return Err(DbError::InvalidArgument(format!(
+                            "role '{role_name}' already exists"
+                        )));
+                    }
+                    if allow_in_body_create_role {
+                        created_in_body.insert(low);
+                    }
                 }
                 record_if_oidc_scoped(role_name)?;
             }
@@ -32894,8 +36005,13 @@ fn collect_sql_oidc_roles_and_precheck_grants(
                 }
                 record_if_oidc_scoped(role_name)?;
             }
-            Statement::DropRole { role_name }
-            | Statement::CreatePolicy { role_name, .. } => {
+            Statement::DropRole { role_name } => {
+                if executes && allow_in_body_create_role {
+                    dropped_in_body.insert(role_name.trim().to_ascii_lowercase());
+                }
+                record_if_oidc_scoped(role_name)?;
+            }
+            Statement::CreatePolicy { role_name, .. } => {
                 record_if_oidc_scoped(role_name)?;
             }
             Statement::SetRole { role_name } => {
@@ -33097,7 +36213,7 @@ fn collect_sql_oidc_roles_and_precheck_grants(
             }
         }
     }
-    Ok(())
+    Ok(saw_executing_create_role)
 }
 
 /// The refusal for a DML subquery that follows a statement that may change a schema in one
@@ -34677,6 +37793,16 @@ fn inspect_raft_dir_encryption(persist_dir: &Path) -> Result<(bool, bool)> {
             }
         }
     }
+    let del_subq_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+    if del_subq_path.exists() {
+        let raw = fs::read(&del_subq_path)?;
+        if !raw.is_empty() {
+            has_any = true;
+            if is_aead_envelope(&raw) {
+                has_enc = true;
+            }
+        }
+    }
     let stream_base = persist_dir.join("snapshot_stream_v2");
     if let Ok(entries) = fs::read_dir(&stream_base) {
         for entry in entries.flatten() {
@@ -34786,6 +37912,36 @@ fn migrate_plaintext_shard_files_to_kms(
         && let Some(mixed_keys) = load_owned_keys(&keys_path, shard_id, Some(kr))?
     {
         persist_owned_keys(&keys_path, shard_id, &mixed_keys, Some(kr))?;
+    }
+    let del_subq_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+    if del_subq_path.exists() {
+        let mut raw = fs::read(&del_subq_path).map_err(|e| {
+            DbError::Storage(format!(
+                "failed to read span DELETE subquery cache '{}': {e}",
+                del_subq_path.display()
+            ))
+        })?;
+        if !is_aead_envelope(&raw) {
+            // Seal the raw bytes as-is without decoding so a damaged plaintext file never prevents
+            // the shard from opening during KMS switch-on: it becomes a sealed damaged file that
+            // still fails closed on the next span DELETE with a subquery and is cleared by
+            // snapshot install or operator removal.
+            let aad = delete_subquery_cache_aad(shard_id);
+            let sealed_res = kr.encrypt(&aad, &raw);
+            crate::crypto::aead::zeroize_bytes(&mut raw);
+            let sealed = sealed_res.map_err(|e| {
+                DbError::Storage(format!(
+                    "failed to seal span DELETE subquery cache '{}': {e}",
+                    del_subq_path.display()
+                ))
+            })?;
+            atomic_write_file(&del_subq_path, &sealed).map_err(|e| {
+                DbError::Storage(format!(
+                    "failed to write span DELETE subquery cache '{}': {e}",
+                    del_subq_path.display()
+                ))
+            })?;
+        }
     }
     Ok(())
 }
@@ -54919,6 +58075,615 @@ mod tests {
         Ok(())
     }
 
+    fn make_volatile_ext_test_spans(count: usize) -> Vec<Span> {
+        let base_ns = 1_760_000_000_000_000_000u64;
+        (0..count)
+            .map(|i| {
+                let mut tid_bytes = [0u8; 16];
+                tid_bytes[0..8].copy_from_slice(&(0x4360_0000_0000_0000u64 + i as u64).to_be_bytes());
+                tid_bytes[8..16].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                let mut sid_bytes = [0u8; 8];
+                sid_bytes.copy_from_slice(&(0x1000u64 + i as u64).to_be_bytes());
+                let start_ns = base_ns + (i as u64) * 1_000_000;
+                Span {
+                    trace_id: TraceId(tid_bytes),
+                    span_id: SpanId(sid_bytes),
+                    name: format!("span-{i:03}"),
+                    start_ns,
+                    end_ns: start_ns + 500_000,
+                    ..Span::default()
+                }
+            })
+            .collect()
+    }
+
+    fn make_volatile_ext_test_scores(spans: &[Span]) -> Vec<EvalScore> {
+        spans
+            .iter()
+            .enumerate()
+            .map(|(i, sp)| EvalScore {
+                score_id: format!("sc-{i:03}"),
+                trace_id: sp.trace_id,
+                span_id: Some(sp.span_id),
+                name: "quality".into(),
+                value_num: Some(0.9),
+                value_bool: None,
+                value_cat: None,
+                source: crate::model::eval::ScoreSource::LlmJudge,
+                evaluator_version: "v1".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: sp.start_ns,
+                version_ns: sp.start_ns,
+            })
+            .collect()
+    }
+
+    fn seed_volatile_ext_mem_and_flushed_stores(
+        tag: &str,
+        spans: &[Span],
+        scores: Option<&[EvalScore]>,
+        setup_sql: &[&str],
+    ) -> Result<(
+        std::path::PathBuf,
+        Arc<ShardRaftGroup>,
+        std::path::PathBuf,
+        Arc<ShardRaftGroup>,
+    )> {
+        let mem_dir = temp_dir(&format!("{tag}_mem"));
+        let flushed_dir = temp_dir(&format!("{tag}_flushed"));
+        let mem_group = purge_test_group(&mem_dir)?;
+        let flushed_group = purge_test_group(&flushed_dir)?;
+
+        mem_group.db.ingest_spans(spans.to_vec())?;
+        if let Some(sc_list) = scores {
+            for sc in sc_list {
+                mem_group.db.put_score(sc.clone())?;
+            }
+        }
+
+        // Flush into four distinct segments of 50 spans each.
+        let chunk_size = (spans.len() / 4).max(1);
+        for (ci, chunk) in spans.chunks(chunk_size).enumerate() {
+            flushed_group.db.ingest_spans(chunk.to_vec())?;
+            if let Some(sc_list) = scores {
+                let start = ci * chunk_size;
+                let end = (start + chunk.len()).min(sc_list.len());
+                for sc in &sc_list[start..end] {
+                    flushed_group.db.put_score(sc.clone())?;
+                }
+            }
+            flushed_group.db.flush()?;
+        }
+        assert_eq!(
+            mem_group.db.inner.read().unwrap().columnar.segments.len(),
+            0,
+            "{tag}: in-memory store must stay unflushed"
+        );
+        assert_eq!(
+            flushed_group.db.inner.read().unwrap().columnar.segments.len(),
+            4,
+            "{tag}: flushed store must hold 4 segments"
+        );
+
+        for sql in setup_sql {
+            mem_group.db.query(sql)?;
+            flushed_group.db.query(sql)?;
+        }
+        Ok((mem_dir, mem_group, flushed_dir, flushed_group))
+    }
+
+    fn encode_volatile_ext_entry(cmd: &MultiRaftCmd, apply_level: u32, entry_time_ns: u64) -> Vec<u8> {
+        let mut value = cmd.to_json();
+        if let JsonValue::Object(fields) = &mut value {
+            fields.insert(crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(), JsonValue::Int(i64::from(apply_level)));
+            fields.insert("purge_floor_ns".into(), JsonValue::Int(entry_time_ns as i64));
+        }
+        value.to_canonical_string().into_bytes()
+    }
+
+    fn sorted_span_trace_ids(db: &TrajectDb) -> Result<Vec<String>> {
+        let res = db.query("SELECT trace_id FROM spans ORDER BY trace_id")?;
+        Ok(res
+            .rows
+            .into_iter()
+            .map(|row| row[0].as_str().expect("trace_id string").to_string())
+            .collect())
+    }
+
+    fn volatile_ext_admin_principal() -> ReplicatedPrincipal {
+        ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        }
+    }
+
+    #[test]
+    fn replicated_volatile_ext_default_uuid_delete_parity_replay_and_restart() -> Result<()> {
+        const ENTRY_TIME_NS: u64 = 1_767_225_600_000_000_000;
+        let spans = make_volatile_ext_test_spans(200);
+        let setup = ["ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()"];
+        let (mem_dir, mem_group, flushed_dir, flushed_group) =
+            seed_volatile_ext_mem_and_flushed_stores("vol_ext_uuid_del", &spans, None, &setup)?;
+
+        // In-memory deterministic_uuid flag must never leak into serialized extension JSON.
+        let mut ext_check = mem_group.db.builtin_table_extensions("spans")[0].clone();
+        ext_check.deterministic_uuid = true;
+        let ext_json = ext_check.to_json();
+        assert!(
+            ext_json.get("deterministic_uuid").is_none(),
+            "to_json must not serialize the in-memory deterministic_uuid flag: {ext_json:?}"
+        );
+
+        // Plain direct SELECT still produces a fresh UUID on every read (without using the SQL
+        // query-result cache, and also across two distinct plain `db.query` calls).
+        let direct_1 = mem_group
+            .db
+            .query_as_role_with_cache("SELECT rid FROM spans ORDER BY trace_id LIMIT 1", None, false)?
+            .rows[0][0]
+            .as_str()
+            .expect("rid string")
+            .to_string();
+        let direct_2 = mem_group
+            .db
+            .query_as_role_with_cache("SELECT rid FROM spans ORDER BY trace_id LIMIT 1", None, false)?
+            .rows[0][0]
+            .as_str()
+            .expect("rid string")
+            .to_string();
+        let direct_3 = mem_group
+            .db
+            .query("SELECT rid AS rid_plain FROM spans ORDER BY trace_id LIMIT 1")?
+            .rows[0][0]
+            .as_str()
+            .expect("rid string")
+            .to_string();
+        assert_ne!(
+            direct_1, direct_2,
+            "direct SELECT must keep generating a fresh rid on each read"
+        );
+        assert_ne!(
+            direct_2, direct_3,
+            "plain db.query SELECT must keep generating a fresh rid on each read"
+        );
+        assert_eq!(direct_1.len(), 36, "UUID layout kept");
+
+        let delete_sql = "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE rid < '8')";
+        let entry_bytes = encode_volatile_ext_entry(
+            &MultiRaftCmd::execute_ddl(1, delete_sql.to_string(), None),
+            crate::cluster::apply_level::LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS,
+            ENTRY_TIME_NS,
+        );
+        let entry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: entry_bytes,
+        };
+
+        let out_mem = mem_group.apply_single_entry(&entry, false)?;
+        assert!(out_mem.apply_error.is_none(), "mem apply: {:?}", out_mem.apply_error);
+        let out_flushed = flushed_group.apply_single_entry(&entry, false)?;
+        assert!(
+            out_flushed.apply_error.is_none(),
+            "flushed apply: {:?}",
+            out_flushed.apply_error
+        );
+
+        let kept_mem = sorted_span_trace_ids(&mem_group.db)?;
+        let kept_flushed = sorted_span_trace_ids(&flushed_group.db)?;
+        assert_eq!(kept_mem, kept_flushed, "memory and 4-segment stores must keep identical spans");
+        assert!(
+            !kept_mem.is_empty() && kept_mem.len() < 200,
+            "expected partial deterministic delete, kept {}",
+            kept_mem.len()
+        );
+
+        // Applying the same entry a second time keeps the exact same spans.
+        let out_mem_2 = mem_group.apply_single_entry(&entry, false)?;
+        assert!(out_mem_2.apply_error.is_none(), "mem replay: {:?}", out_mem_2.apply_error);
+        let out_flushed_2 = flushed_group.apply_single_entry(&entry, false)?;
+        assert!(
+            out_flushed_2.apply_error.is_none(),
+            "flushed replay: {:?}",
+            out_flushed_2.apply_error
+        );
+        assert_eq!(sorted_span_trace_ids(&mem_group.db)?, kept_mem);
+        assert_eq!(sorted_span_trace_ids(&flushed_group.db)?, kept_mem);
+
+        // Restarting the flushed store and applying the same entry again keeps the exact same spans.
+        drop(flushed_group);
+        let restarted = purge_test_group(&flushed_dir)?;
+        let out_restarted = restarted.apply_single_entry(&entry, false)?;
+        assert!(
+            out_restarted.apply_error.is_none(),
+            "restarted replay: {:?}",
+            out_restarted.apply_error
+        );
+        assert_eq!(sorted_span_trace_ids(&restarted.db)?, kept_mem);
+
+        drop(restarted);
+        drop(mem_group);
+        let _ = fs::remove_dir_all(&mem_dir);
+        let _ = fs::remove_dir_all(&flushed_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_volatile_ext_default_clock_tick_level3_vs_level2_and_direct_apply() -> Result<()> {
+        const ENTRY_TIME_NS: u64 = 1_767_225_600_000_000_000;
+        let spans = make_volatile_ext_test_spans(200);
+        let setup = ["ALTER TABLE spans ADD COLUMN tick Int64 DEFAULT toUnixTimestamp64Nano(now64(9))"];
+        let delete_sql =
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE tick < 1780000000000000000)";
+
+        // Level 3: evaluates DEFAULT at entry time (1767225600e9 < 1780000000e9) -> removes all 200.
+        let (mem_dir_l3, mem_l3, flushed_dir_l3, flushed_l3) =
+            seed_volatile_ext_mem_and_flushed_stores("vol_ext_tick_l3", &spans, None, &setup)?;
+        let entry_l3 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: encode_volatile_ext_entry(
+                &MultiRaftCmd::execute_ddl(1, delete_sql.to_string(), None),
+                crate::cluster::apply_level::LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS,
+                ENTRY_TIME_NS,
+            ),
+        };
+        assert!(mem_l3.apply_single_entry(&entry_l3, false)?.apply_error.is_none());
+        assert!(flushed_l3.apply_single_entry(&entry_l3, false)?.apply_error.is_none());
+        assert_eq!(sorted_span_trace_ids(&mem_l3.db)?.len(), 0);
+        assert_eq!(sorted_span_trace_ids(&flushed_l3.db)?.len(), 0);
+        drop(mem_l3);
+        drop(flushed_l3);
+        let _ = fs::remove_dir_all(&mem_dir_l3);
+        let _ = fs::remove_dir_all(&flushed_dir_l3);
+
+        // Level 2: keeps v1.13.2 wall-clock evaluation (> 1780000000e9) -> removes none.
+        let (mem_dir_l2, mem_l2, flushed_dir_l2, flushed_l2) =
+            seed_volatile_ext_mem_and_flushed_stores("vol_ext_tick_l2", &spans, None, &setup)?;
+        let entry_l2 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: encode_volatile_ext_entry(
+                &MultiRaftCmd::execute_ddl(1, delete_sql.to_string(), None),
+                2,
+                ENTRY_TIME_NS,
+            ),
+        };
+        assert!(mem_l2.apply_single_entry(&entry_l2, false)?.apply_error.is_none());
+        assert!(flushed_l2.apply_single_entry(&entry_l2, false)?.apply_error.is_none());
+        assert_eq!(sorted_span_trace_ids(&mem_l2.db)?.len(), 200);
+        assert_eq!(sorted_span_trace_ids(&flushed_l2.db)?.len(), 200);
+
+        // Standalone query_as_role_replicated_apply without a Multi-Raft entry (time 0, no level)
+        // must NOT read 1970; it keeps wall-clock evaluation and removes none.
+        mem_l2.db.query_as_role_replicated_apply(delete_sql, None)?;
+        flushed_l2.db.query_as_role_replicated_apply(delete_sql, None)?;
+        assert_eq!(sorted_span_trace_ids(&mem_l2.db)?.len(), 200);
+        assert_eq!(sorted_span_trace_ids(&flushed_l2.db)?.len(), 200);
+
+        drop(mem_l2);
+        drop(flushed_l2);
+        let _ = fs::remove_dir_all(&mem_dir_l2);
+        let _ = fs::remove_dir_all(&flushed_dir_l2);
+        Ok(())
+    }
+
+    #[test]
+    fn replicated_volatile_ext_default_parity_across_routes_and_statements() -> Result<()> {
+        const ENTRY_TIME_NS: u64 = 1_767_225_600_000_000_000;
+        let level3 = crate::cluster::apply_level::LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS;
+        let admin = volatile_ext_admin_principal();
+        let spans = make_volatile_ext_test_spans(200);
+        let del_sql = "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE rid < '8')";
+
+        // 1-4: HTTP routes `/api/v1/query`, `/`, `/mcp`, and `/api/v1/admin/migrations/record`.
+        let http_cases: Vec<(&str, MultiRaftCmd)> = vec![
+            (
+                "http_api_v1_query",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        format!(r#"{{"query":"{del_sql}"}}"#).as_bytes(),
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                },
+            ),
+            (
+                "http_clickhouse_root",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(del_sql.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                },
+            ),
+            (
+                "http_mcp",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"{del_sql}"}}}}}}"#
+                        )
+                        .as_bytes(),
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                },
+            ),
+            (
+                "http_migration",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        format!(
+                            r#"{{"version":"001_del_rid","name":"del_rid","statements":["{del_sql}"]}}"#
+                        )
+                        .as_bytes(),
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin.clone()),
+                },
+            ),
+        ];
+
+        let mut expected_kept: Option<Vec<String>> = None;
+        for (name, cmd) in http_cases {
+            let setup = ["ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()"];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores(name, &spans, None, &setup)?;
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(&cmd, level3, ENTRY_TIME_NS),
+            };
+            let om = mem_g.apply_single_entry(&entry, true)?;
+            assert!(om.apply_error.is_none(), "{name} mem err: {:?}", om.apply_error);
+            if let Some((status, ref body)) = om.http_response {
+                assert_eq!(status, 200, "{name} mem status: {}", String::from_utf8_lossy(body));
+            }
+            let of = fl_g.apply_single_entry(&entry, true)?;
+            assert!(of.apply_error.is_none(), "{name} flushed err: {:?}", of.apply_error);
+            if let Some((status, ref body)) = of.http_response {
+                assert_eq!(status, 200, "{name} flushed status: {}", String::from_utf8_lossy(body));
+            }
+            let km = sorted_span_trace_ids(&mem_g.db)?;
+            let kf = sorted_span_trace_ids(&fl_g.db)?;
+            assert_eq!(km, kf, "{name}: memory and 4-segment stores must match");
+            assert!(!km.is_empty() && km.len() < 200, "{name}: kept {}", km.len());
+            if let Some(ref prev) = expected_kept {
+                assert_eq!(&km, prev, "{name}: must keep same trace set across entry routes");
+            } else {
+                expected_kept = Some(km);
+            }
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+        let expected_kept = expected_kept.expect("baseline trace set");
+
+        // 5: EXECUTE prepared statement.
+        {
+            let setup = [
+                "ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()",
+                "PREPARE del_rid AS DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE rid < '8')",
+            ];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores("vol_ext_exec", &spans, None, &setup)?;
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, "EXECUTE del_rid".into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            let km = sorted_span_trace_ids(&mem_g.db)?;
+            let kf = sorted_span_trace_ids(&fl_g.db)?;
+            assert_eq!(km, kf);
+            assert_eq!(km, expected_kept);
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        // 6: PROMOTE TO DATASET 'g' WHERE trace_id IN (...).
+        {
+            let setup = ["ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()"];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores("vol_ext_promote", &spans, None, &setup)?;
+            let promote_sql = "PROMOTE TO DATASET 'g' WHERE trace_id IN (SELECT trace_id FROM spans WHERE rid < '8')";
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, promote_sql.into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            let promoted_ids = |db: &TrajectDb| -> Result<Vec<String>> {
+                let dss = db.inner.read().unwrap().eval_lsm.all_datasets()?;
+                let ds = dss.into_iter().find(|d| d.name == "g").expect("dataset g");
+                let mut ids: Vec<String> = ds
+                    .items
+                    .iter()
+                    .filter_map(|it| it.display_source_trace_id())
+                    .collect();
+                ids.sort();
+                Ok(ids)
+            };
+            let pm = promoted_ids(&mem_g.db)?;
+            let pf = promoted_ids(&fl_g.db)?;
+            assert_eq!(pm, pf, "PROMOTE dataset items must match across stores");
+            assert!(!pm.is_empty() && pm.len() < 200);
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        // 7: UPDATE value `(SELECT max(rid) FROM spans)`.
+        {
+            let setup = [
+                "ALTER TABLE spans ADD COLUMN rid String DEFAULT generateUUIDv4()",
+                "CREATE TABLE upd_dst (id Int64, best String) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO upd_dst VALUES (1, '')",
+            ];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores("vol_ext_update", &spans, None, &setup)?;
+            let upd_sql = "UPDATE upd_dst SET best = (SELECT max(rid) FROM spans) WHERE id = 1";
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, upd_sql.into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            let bm = mem_g.db.query("SELECT best FROM upd_dst WHERE id = 1")?.rows[0][0]
+                .as_str()
+                .expect("best string")
+                .to_string();
+            let bf = fl_g.db.query("SELECT best FROM upd_dst WHERE id = 1")?.rows[0][0]
+                .as_str()
+                .expect("best string")
+                .to_string();
+            assert_eq!(bm, bf, "UPDATE scalar subquery max(rid) must match across stores");
+            assert_eq!(bm.len(), 36, "max(rid) must be a full UUID");
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        // 8: `rid FixedString(1)` (coerced to 1-byte prefix).
+        {
+            let setup = [
+                "ALTER TABLE spans ADD COLUMN rid FixedString(1) DEFAULT generateUUIDv4()",
+                "CREATE TABLE upd_fs1 (id Int64, best String) ENGINE = MergeTree ORDER BY id",
+                "INSERT INTO upd_fs1 VALUES (1, '')",
+            ];
+            let (mem_dir, mem_g, fl_dir, fl_g) =
+                seed_volatile_ext_mem_and_flushed_stores("vol_ext_fs1", &spans, None, &setup)?;
+            let entry_upd = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(
+                        1,
+                        "UPDATE upd_fs1 SET best = (SELECT max(rid) FROM spans) WHERE id = 1".into(),
+                        None,
+                    ),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry_upd, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry_upd, false)?.apply_error.is_none());
+            let bm = mem_g.db.query("SELECT best FROM upd_fs1 WHERE id = 1")?.rows[0][0]
+                .as_str()
+                .expect("best fs1")
+                .to_string();
+            let bf = fl_g.db.query("SELECT best FROM upd_fs1 WHERE id = 1")?.rows[0][0]
+                .as_str()
+                .expect("best fs1")
+                .to_string();
+            assert_eq!(bm, bf);
+            assert_eq!(bm.len(), 1, "FixedString(1) must coerce deterministic UUID to 1 byte");
+
+            let entry_del = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, del_sql.into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry_del, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry_del, false)?.apply_error.is_none());
+            let km = sorted_span_trace_ids(&mem_g.db)?;
+            let kf = sorted_span_trace_ids(&fl_g.db)?;
+            assert_eq!(km, kf);
+            assert_eq!(km, expected_kept);
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        // 9: `scores s` with `s.rid`.
+        {
+            let scores = make_volatile_ext_test_scores(&spans);
+            let setup = ["ALTER TABLE scores ADD COLUMN rid String DEFAULT generateUUIDv4()"];
+            let (mem_dir, mem_g, fl_dir, fl_g) = seed_volatile_ext_mem_and_flushed_stores(
+                "vol_ext_scores",
+                &spans,
+                Some(&scores),
+                &setup,
+            )?;
+            let scores_del_sql =
+                "DELETE FROM spans WHERE trace_id IN (SELECT s.trace_id FROM scores s WHERE s.rid < '8')";
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: encode_volatile_ext_entry(
+                    &MultiRaftCmd::execute_ddl(1, scores_del_sql.into(), None),
+                    level3,
+                    ENTRY_TIME_NS,
+                ),
+            };
+            assert!(mem_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(fl_g.apply_single_entry(&entry, false)?.apply_error.is_none());
+            let km = sorted_span_trace_ids(&mem_g.db)?;
+            let kf = sorted_span_trace_ids(&fl_g.db)?;
+            assert_eq!(km, kf, "scores s with s.rid must delete identical spans on both stores");
+            assert!(!km.is_empty() && km.len() < 200, "scores s kept {}", km.len());
+            drop(mem_g);
+            drop(fl_g);
+            let _ = fs::remove_dir_all(&mem_dir);
+            let _ = fs::remove_dir_all(&fl_dir);
+        }
+
+        Ok(())
+    }
+
+
     /// A replica that applied a compaction entry and the insert after it, then stopped before it
     /// saved its applied index, applies both entries again from its log when it restarts. It
     /// must end with the rows of a replica that applied each entry once: running the compaction
@@ -59645,6 +63410,235 @@ mod tests {
             .propose_span_batch_quorum(0, vec![make_quorum_span("quorum_changed")], Duration::from_secs(5))
             .expect_err("changed propose_span_batch_quorum with start_ns=0 must still be refused");
         assert_refused(q_err, quorum_sid, "propose_span_batch_quorum omitted-start changed");
+
+        // 6. Identical retries carrying OpenAI nested `tool_calls` at `_version` 3 must succeed
+        //    at level 1 (REST `?dedup_span_id=1` and raw `IngestSpanBatch`), while changed writes
+        //    are still refused.
+        let tc_rest_sid = SpanId::new_random();
+        let tc_rest_body = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"nested_tc_rest","_version":3,"start_ns":1760000000000000000,"end_ns":1760000000001000000,"input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}]"#,
+            tid.to_hex(),
+            tc_rest_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans/batch", "dedup_span_id=1", tc_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("initial nested tool_calls REST write commits at level 1");
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans/batch", "dedup_span_id=1", tc_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("identical nested tool_calls REST retry at _version=3 must succeed at level 1");
+
+        let tc_batch_sid = SpanId::new_random();
+        let tc_batch_json = format!(
+            r#"[{{"trace_id":"{}","span_id":"{}","name":"nested_tc_batch","_version":3,"start_ns":1760000000000000000,"end_ns":1760000000001000000,"input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}}]}}]"#,
+            tid.to_hex(),
+            tc_batch_sid.to_hex(),
+        );
+        let mk_batch_cmd = || MultiRaftCmd::IngestSpanBatch {
+            fencing_term: 0,
+            spans_json: tc_batch_json.clone(),
+            omitted_start_hints: Vec::new(),
+        };
+        group
+            .propose_cmd_local(mk_batch_cmd(), None)?
+            .expect("initial nested tool_calls IngestSpanBatch commits at level 1");
+        group
+            .propose_cmd_local(mk_batch_cmd(), None)?
+            .expect("identical nested tool_calls IngestSpanBatch retry at _version=3 must succeed at level 1");
+
+        drop(group);
+        drop(mgr);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn level1_gate_accepts_long_attrs_string_retries_rest_and_jsoneachrow() -> Result<()> {
+        let dir = temp_dir("l1_long_attrs_string_retries");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mgr = MultiRaftManager::new(1, dir.join("raft"), "127.0.0.1:0");
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft").join("shard_0"),
+            Arc::clone(&db),
+        );
+        cfg.preserve_downgrade = true;
+        let group = mgr.open_and_add_shard(cfg)?;
+        let _ = group.trigger_election()?;
+        group.apply_committed()?;
+        assert_eq!(
+            group.apply_level(),
+            crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+        );
+
+        group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)".into(),
+                    None,
+                ),
+                None,
+            )?
+            .expect("ADD COLUMN attrs_string commits");
+        group.apply_committed()?;
+
+        let http_cmd = |path: &str, query: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: crate::codec::base64::base64_encode(body),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+
+        let assert_refused = |err: DbError, label: &str| match err {
+            DbError::Unavailable {
+                reason,
+                ambiguous,
+                msg,
+                ..
+            } => {
+                assert_eq!(
+                    reason, "mixed_version_gate",
+                    "{label}: expected mixed_version_gate, got {reason:?}: {msg}"
+                );
+                assert!(
+                    !ambiguous,
+                    "{label}: pre-log refusal must set ambiguous=false: {msg}"
+                );
+            }
+            other => panic!("{label}: expected Unavailable(mixed_version_gate), got {other:?}"),
+        };
+
+        let tid = TraceId::new_random();
+        let long_a = "a".repeat(3000);
+        let long_a_changed = "z".repeat(3000);
+        let long_b = "b".repeat(3000);
+        let long_b_changed = "y".repeat(3000);
+
+        // 1. REST `/api/v1/spans?dedup_span_id=1` with `_version: 1` and long attrs_string text.
+        let rest_sid = SpanId::new_random();
+        let rest_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"rest_long","start_ns":1764000000000000000,"_version":1,"attrs_string":{{"note":"{long_a}","cfg":{{"a":1}}}}}}"#,
+            tid.to_hex(),
+            rest_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", rest_body.as_bytes()),
+                None,
+            )?
+            .expect("initial REST long attrs_string write commits");
+        group.apply_committed()?;
+
+        let rest_stored = db
+            .get_trace_spans(&tid)?
+            .into_iter()
+            .find(|s| s.span_id == rest_sid)
+            .expect("REST span must be stored after apply");
+        assert!(
+            !rest_stored.attributes.contains_key("note"),
+            "level-1 apply must keep pruning long attrs_string.note from attributes"
+        );
+        assert!(
+            !rest_stored.attributes.contains_key("cfg"),
+            "level-1 apply must keep pruning object attrs_string.cfg from attributes"
+        );
+
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", rest_body.as_bytes()),
+                None,
+            )?
+            .expect("identical REST retry at level 1 must be accepted");
+        group.apply_committed()?;
+
+        let rest_changed = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"rest_long","start_ns":1764000000000000000,"_version":1,"attrs_string":{{"note":"{long_a_changed}","cfg":{{"a":1}}}}}}"#,
+            tid.to_hex(),
+            rest_sid.to_hex(),
+        );
+        let rest_err = group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", rest_changed.as_bytes()),
+                None,
+            )
+            .expect_err("changed REST payload at _version 1 must still be refused");
+        assert_refused(rest_err, "REST changed attrs_string");
+
+        // 2. ClickHouse HTTP `JSONEachRow` with `_version: 1` and long attrs_string text.
+        let ch_sid = SpanId::new_random();
+        let ch_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"ch_long","start_ns":1764000001000000000,"_version":1,"is_deleted":0,"attrs_string":{{"note":"{long_b}","cfg":{{"a":1}}}}}}"#,
+            tid.to_hex(),
+            ch_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    ch_body.as_bytes(),
+                ),
+                None,
+            )?
+            .expect("initial JSONEachRow long attrs_string write commits");
+        group.apply_committed()?;
+
+        let ch_stored = db
+            .get_trace_spans(&tid)?
+            .into_iter()
+            .find(|s| s.span_id == ch_sid)
+            .expect("JSONEachRow span must be stored after apply");
+        assert!(
+            !ch_stored.attributes.contains_key("note"),
+            "level-1 JSONEachRow apply must keep pruning long attrs_string.note from attributes"
+        );
+        assert!(
+            !ch_stored.attributes.contains_key("cfg"),
+            "level-1 JSONEachRow apply must keep pruning object attrs_string.cfg from attributes"
+        );
+
+        group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    ch_body.as_bytes(),
+                ),
+                None,
+            )?
+            .expect("identical JSONEachRow retry at level 1 must be accepted");
+        group.apply_committed()?;
+
+        let ch_changed = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"ch_long","start_ns":1764000001000000000,"_version":1,"is_deleted":0,"attrs_string":{{"note":"{long_b_changed}","cfg":{{"a":1}}}}}}"#,
+            tid.to_hex(),
+            ch_sid.to_hex(),
+        );
+        let ch_err = group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    ch_changed.as_bytes(),
+                ),
+                None,
+            )
+            .expect_err("changed JSONEachRow payload at _version 1 must still be refused");
+        assert_refused(ch_err, "JSONEachRow changed attrs_string");
 
         drop(group);
         drop(mgr);
@@ -70436,6 +74430,1355 @@ mod tests {
         }
     }
 
+    fn seed_signin_oidc_role_and_policy(
+        db: &TrajectDb,
+        role_name: &str,
+        policy_name: &str,
+        tenant: &str,
+        override_created_ns: Option<u64>,
+    ) {
+        db.store_oidc_pair_for_apply(&crate::engine::OidcRoleValues {
+            role_name: role_name.to_string(),
+            can_write: true,
+            policy: Some(crate::engine::OidcPolicyValues {
+                policy_name: policy_name.to_string(),
+                filter_column: "tenant_id".to_string(),
+                filter_value: tenant.to_string(),
+            }),
+        })
+        .unwrap();
+        if let Some(created_ns) = override_created_ns {
+            let role = crate::security::GrantedRole::from(crate::security::RoleDef {
+                role_name: role_name.to_string(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: None,
+                created_ns,
+            });
+            let mut inner = db.inner.write().unwrap();
+            inner
+                .wal
+                .append(
+                    crate::storage::wal::WalRecordType::RolePut,
+                    &role.encode_bin_with_origin(crate::security::RoleOrigin::OidcScoped),
+                )
+                .unwrap();
+            inner
+                .eval_lsm
+                .put_role_with_origin(&role, crate::security::RoleOrigin::OidcScoped)
+                .unwrap();
+        }
+    }
+
+    fn role_with_origin_for_test(
+        db: &TrajectDb,
+        role_name: &str,
+    ) -> Option<(crate::security::GrantedRole, crate::security::RoleOrigin)> {
+        db.list_roles_with_origin()
+            .unwrap()
+            .into_iter()
+            .find(|(r, _)| r.role_name.eq_ignore_ascii_case(role_name))
+    }
+
+    fn superuser_replicated_principal_for_test() -> ReplicatedPrincipal {
+        ReplicatedPrincipal {
+            actor: "admin@test.local".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: vec!["scope:admin".into()],
+            unscoped_single_tenant: false,
+            auth_method: "oidc_jwt".into(),
+        }
+    }
+
+    #[test]
+    fn create_role_over_signin_role_level3_all_paths_and_after_grants() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+
+        for after_grants in [false, true] {
+            for path_kind in ["execute_ddl", "http", "mcp", "execute"] {
+                let dir = temp_dir(&format!(
+                    "create_role_l3_{path_kind}_{}",
+                    if after_grants { "granted" } else { "raw" }
+                ));
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", None);
+                if after_grants {
+                    db.query(&format!("REVOKE ALL ON * FROM {role_name}")).unwrap();
+                    db.query(&format!("GRANT SELECT ON spans TO {role_name}")).unwrap();
+                    let (r_pre, orig_pre) = role_with_origin_for_test(&db, role_name).unwrap();
+                    assert_eq!(orig_pre, crate::security::RoleOrigin::OidcScoped);
+                    assert!(r_pre.allowed_tables.contains("spans"));
+                }
+
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:19981".to_string());
+                let mut cfg =
+                    ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+                cfg.snapshot_threshold = 0;
+                let follower = ShardRaftGroup::open(cfg).unwrap();
+                follower.runtime.lock().unwrap().active_apply_level = level;
+
+                let mut entries: Vec<RaftLogEntry> = Vec::new();
+                match path_kind {
+                    "execute_ddl" => {
+                        let cmd = MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: format!("CREATE ROLE {role_name}"),
+                            caller_role: None,
+                        };
+                        entries.push(RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes(level),
+                        });
+                    }
+                    "http" => {
+                        let body = format!(r#"{{"query":"CREATE ROLE {role_name}"}}"#);
+                        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/api/v1/query".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(body.as_bytes()),
+                            headers: BTreeMap::from([(
+                                "content-type".into(),
+                                "application/json".into(),
+                            )]),
+                            auth_token: None,
+                            principal: Some(superuser_replicated_principal_for_test()),
+                        };
+                        entries.push(RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes(level),
+                        });
+                    }
+                    "mcp" => {
+                        let body = format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"CREATE ROLE {role_name}"}}}}}}"#
+                        );
+                        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                            fencing_term: 1,
+                            method: "POST".into(),
+                            path: "/mcp".into(),
+                            query: String::new(),
+                            body_b64: base64_encode(body.as_bytes()),
+                            headers: BTreeMap::from([(
+                                "content-type".into(),
+                                "application/json".into(),
+                            )]),
+                            auth_token: None,
+                            principal: Some(superuser_replicated_principal_for_test()),
+                        };
+                        entries.push(RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes(level),
+                        });
+                    }
+                    "execute" => {
+                        let prep = MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: format!("PREPARE p_cr_oidc AS CREATE ROLE {role_name}"),
+                            caller_role: None,
+                        };
+                        let exec = MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: "EXECUTE p_cr_oidc".into(),
+                            caller_role: None,
+                        };
+                        entries.push(RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: prep.to_log_bytes(level),
+                        });
+                        entries.push(RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: exec.to_log_bytes(level),
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+
+                let last_idx = entries.len() as u64;
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries,
+                    leader_commit: last_idx,
+                };
+                let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success, "append failed for {path_kind} after_grants={after_grants}");
+                follower.apply_committed().unwrap();
+                assert_eq!(
+                    follower.last_applied_index(),
+                    last_idx,
+                    "follower halted for {path_kind} after_grants={after_grants}"
+                );
+                {
+                    let rt = follower.runtime.lock().unwrap();
+                    assert!(
+                        !rt.applied_errors.contains_key(&last_idx),
+                        "{path_kind} after_grants={after_grants}: unexpected apply_error {:?}",
+                        rt.applied_errors.get(&last_idx)
+                    );
+                    if let Some((status, resp_body)) = rt.applied_http_responses.get(&last_idx) {
+                        assert_eq!(
+                            *status,
+                            200,
+                            "{path_kind} after_grants={after_grants}: HTTP {status}: {}",
+                            String::from_utf8_lossy(resp_body)
+                        );
+                        if path_kind == "mcp" {
+                            let body_str = String::from_utf8_lossy(resp_body);
+                            assert!(
+                                !body_str.contains("already exists")
+                                    && !body_str.contains(r#""isError":true"#),
+                                "mcp after_grants={after_grants}: MCP returned error: {body_str}"
+                            );
+                        }
+                    }
+                }
+
+                let (role, origin) = role_with_origin_for_test(&db, role_name)
+                    .expect("role must still exist after CREATE ROLE");
+                assert_eq!(
+                    origin,
+                    crate::security::RoleOrigin::SqlManaged,
+                    "{path_kind} after_grants={after_grants}: origin must become SqlManaged"
+                );
+                assert!(
+                    !role.can_write
+                        && !role.is_superuser
+                        && !role.can_admin
+                        && role.allowed_tables.is_empty()
+                        && role.write_tables.is_empty(),
+                    "{path_kind} after_grants={after_grants}: role must have no rights, got {role:?}"
+                );
+                let policies = db.list_policies().unwrap();
+                let pol = policies
+                    .iter()
+                    .find(|p| p.policy_name.eq_ignore_ascii_case(policy_name))
+                    .expect("row policy must stay unchanged");
+                assert_eq!(pol.table_name, "*");
+                assert_eq!(pol.role_name, role_name);
+                assert_eq!(pol.filter_column, "tenant_id");
+                assert_eq!(pol.filter_value, "acme");
+                let read_err = db
+                    .query_as_role("SELECT count(*) FROM spans", Some(role_name))
+                    .unwrap_err();
+                assert!(
+                    matches!(read_err, DbError::PermissionDenied(_))
+                        || read_err.to_string().to_ascii_lowercase().contains("permission denied"),
+                    "{path_kind} after_grants={after_grants}: expected permission denied, got {read_err:?}"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn role_statements_level3_override_future_version_in_memory_and_flushed() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+
+        for flushed in [false, true] {
+            let dir = temp_dir(&format!(
+                "role_stmt_future_ver_{}",
+                if flushed { "flushed" } else { "mem" }
+            ));
+            let db_dir = dir.join("db");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            let future_ns = crate::model::ids::now_unix_nanos() + 3_600_000_000_000;
+            seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", Some(future_ns));
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19982".to_string());
+            let mut cfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+            cfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let mut next_idx = 1u64;
+            let mut apply_ddl = |sql: &str| {
+                let prev = next_idx - 1;
+                let cmd = MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: sql.to_string(),
+                    caller_role: None,
+                };
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: prev,
+                    prev_log_term: if prev == 0 { 0 } else { 1 },
+                    entries: vec![RaftLogEntry {
+                        index: next_idx,
+                        term: 1,
+                        command: cmd.to_log_bytes(level),
+                    }],
+                    leader_commit: next_idx,
+                };
+                let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success, "flushed={flushed} sql=`{sql}` append failed");
+                follower.apply_committed().unwrap();
+                assert_eq!(
+                    follower.last_applied_index(),
+                    next_idx,
+                    "flushed={flushed} sql=`{sql}` halted"
+                );
+                let rt = follower.runtime.lock().unwrap();
+                assert!(
+                    !rt.applied_errors.contains_key(&next_idx),
+                    "flushed={flushed} sql=`{sql}` recorded error {:?}",
+                    rt.applied_errors.get(&next_idx)
+                );
+                next_idx += 1;
+            };
+
+            // 1. CREATE ROLE replaces 1h-ahead OidcScoped role.
+            apply_ddl(&format!("CREATE ROLE {role_name}"));
+            let (r1, o1) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(o1, crate::security::RoleOrigin::SqlManaged, "flushed={flushed}");
+            assert!(!r1.can_write && r1.allowed_tables.is_empty(), "flushed={flushed}: {r1:?}");
+            assert!(r1.definition.created_ns > future_ns, "flushed={flushed}");
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            // 2. GRANT INSERT ON spans takes effect over the bumped future version.
+            apply_ddl(&format!("GRANT INSERT ON spans TO {role_name}"));
+            let (r2, o2) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(o2, crate::security::RoleOrigin::SqlManaged, "flushed={flushed}");
+            assert!(r2.allows_write("spans"), "flushed={flushed}: GRANT lost: {r2:?}");
+            assert!(r2.definition.created_ns > r1.definition.created_ns);
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            // 3. REVOKE ALL ON spans takes effect over the bumped future version.
+            apply_ddl(&format!("REVOKE ALL ON spans FROM {role_name}"));
+            let (r3, _) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert!(
+                !r3.allows_write("spans") && r3.allowed_tables.is_empty(),
+                "flushed={flushed}: REVOKE lost: {r3:?}"
+            );
+            assert!(r3.definition.created_ns > r2.definition.created_ns);
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            // 4. DROP ROLE takes effect over the bumped future version.
+            apply_ddl(&format!("DROP ROLE {role_name}"));
+            assert!(
+                role_with_origin_for_test(&db, role_name).is_none(),
+                "flushed={flushed}: DROP ROLE lost"
+            );
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            // 5. CREATE ROLE again takes effect over the bumped future tombstone.
+            apply_ddl(&format!("CREATE ROLE {role_name}"));
+            let (r5, o5) = role_with_origin_for_test(&db, role_name)
+                .expect("second CREATE ROLE after DROP ROLE must take effect");
+            assert_eq!(o5, crate::security::RoleOrigin::SqlManaged, "flushed={flushed}");
+            assert!(
+                !r5.can_write && r5.allowed_tables.is_empty(),
+                "flushed={flushed}: second CREATE ROLE must have no rights: {r5:?}"
+            );
+            assert!(r5.definition.created_ns > r3.definition.created_ns);
+
+            drop(follower);
+            drop(db);
+
+            // Reopen from disk to confirm WAL + SST state matches.
+            let reopened = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+            let (r_reopen, o_reopen) = role_with_origin_for_test(&reopened, role_name)
+                .expect("reopened DB must still have recreated role");
+            assert_eq!(o_reopen, crate::security::RoleOrigin::SqlManaged);
+            assert!(!r_reopen.can_write && r_reopen.allowed_tables.is_empty());
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn create_role_over_signin_role_refused_at_levels_1_2_no_raft_and_sql_managed_at_level3() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+
+        // 1. Levels 1 and 2: CREATE ROLE refuses existing OidcScoped sign-in role, unchanged.
+        for level in [1u32, 2u32] {
+            let dir = temp_dir(&format!("create_role_refused_l{level}"));
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", None);
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19984".to_string());
+            let mut cfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+            cfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("CREATE ROLE {role_name}"),
+                caller_role: None,
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+            let err_msg = follower
+                .runtime
+                .lock()
+                .unwrap()
+                .applied_errors
+                .get(&1)
+                .map(|e| format!("{e:?}"))
+                .unwrap_or_default();
+            assert!(
+                err_msg.contains("already exists"),
+                "level={level}: expected already exists error, got {err_msg}"
+            );
+            let (role, origin) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(origin, crate::security::RoleOrigin::OidcScoped);
+            assert!(role.can_write && role.allowed_tables.contains("*"));
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Outside Raft (direct SQL): refuses existing OidcScoped sign-in role, unchanged.
+        {
+            let dir = temp_dir("create_role_refused_no_raft");
+            let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+            seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", None);
+            let err = db.query(&format!("CREATE ROLE {role_name}")).unwrap_err();
+            assert!(
+                err.to_string().contains("already exists"),
+                "no-raft CREATE ROLE must fail with already exists, got {err:?}"
+            );
+            let (role, origin) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(origin, crate::security::RoleOrigin::OidcScoped);
+            assert!(role.can_write && role.allowed_tables.contains("*"));
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Hand-made (SqlManaged) role at level 3 without the carried role in the entry:
+        //    refuses with already exists, leaving grants unchanged.
+        {
+            let dir = temp_dir("create_role_refused_sql_managed_l3");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            db.query(&format!("CREATE ROLE {role_name}")).unwrap();
+            db.query(&format!("GRANT SELECT ON spans TO {role_name}")).unwrap();
+
+            let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19985".to_string());
+            let mut cfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+            cfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("CREATE ROLE {role_name}"),
+                caller_role: None,
+            };
+            let flags_without_role = LogEnvelopeFlags::default();
+            assert!(flags_without_role.oidc_roles.is_empty());
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes_issued(level, None, flags_without_role),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+            let err_msg = follower
+                .runtime
+                .lock()
+                .unwrap()
+                .applied_errors
+                .get(&1)
+                .map(|e| format!("{e:?}"))
+                .unwrap_or_default();
+            assert!(
+                err_msg.contains("already exists"),
+                "hand-made role at level 3 without carried role must fail with already exists, got {err_msg}"
+            );
+            let (role, origin) = role_with_origin_for_test(&db, role_name).unwrap();
+            assert_eq!(origin, crate::security::RoleOrigin::SqlManaged);
+            assert!(
+                !role.can_write && role.allowed_tables == HashSet::from(["spans".to_string()]),
+                "hand-made role grants must remain unchanged, got {role:?}"
+            );
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 4. Follower with SqlManaged vs CliManaged vs Legacy at level 3 when entry carries `x`:
+        //    SqlManaged is replaced (emptied); CliManaged and Legacy still fail with already exists.
+        for stored_origin in [
+            crate::security::RoleOrigin::SqlManaged,
+            crate::security::RoleOrigin::CliManaged,
+            crate::security::RoleOrigin::Legacy,
+        ] {
+            let dir = temp_dir(&format!("create_role_carried_l3_{stored_origin:?}"));
+            {
+                let seed_db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+                let seeded = crate::security::GrantedRole::from(crate::security::RoleDef {
+                    role_name: role_name.to_string(),
+                    is_superuser: false,
+                    can_write: true,
+                    can_admin: false,
+                    allowed_tables: HashSet::from(["spans".to_string()]),
+                    api_key: None,
+                    created_ns: crate::model::ids::now_unix_nanos(),
+                });
+                let mut inner = seed_db.inner.write().unwrap();
+                inner
+                    .wal
+                    .append(
+                        crate::storage::wal::WalRecordType::RolePut,
+                        &seeded.encode_bin_with_origin(stored_origin),
+                    )
+                    .unwrap();
+                inner
+                    .eval_lsm
+                    .put_role_with_origin(&seeded, stored_origin)
+                    .unwrap();
+            }
+            // Reopen so initial_auth_cache reflects the persisted role and origin.
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+
+            let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19986".to_string());
+            let mut cfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+            cfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let flags_with_role = LogEnvelopeFlags {
+                oidc_roles: vec![crate::engine::OidcRoleValues {
+                    role_name: role_name.to_string(),
+                    can_write: true,
+                    policy: Some(crate::engine::OidcPolicyValues {
+                        policy_name: policy_name.to_string(),
+                        filter_column: "tenant_id".to_string(),
+                        filter_value: "acme".to_string(),
+                    }),
+                }],
+                ..LogEnvelopeFlags::default()
+            };
+            let cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("CREATE ROLE {role_name}"),
+                caller_role: None,
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes_issued(level, None, flags_with_role),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+
+            let err_opt = follower
+                .runtime
+                .lock()
+                .unwrap()
+                .applied_errors
+                .get(&1)
+                .map(|e| format!("{e:?}"));
+            let (role, origin) = role_with_origin_for_test(&db, role_name).unwrap();
+            if stored_origin == crate::security::RoleOrigin::SqlManaged {
+                assert!(
+                    err_opt.is_none(),
+                    "carried role over SqlManaged at level 3 must succeed, got {err_opt:?}"
+                );
+                assert_eq!(origin, crate::security::RoleOrigin::SqlManaged);
+                assert!(
+                    !role.can_write
+                        && role.allowed_tables.is_empty()
+                        && role.write_tables.is_empty(),
+                    "carried role over SqlManaged must clear all grants, got {role:?}"
+                );
+            } else {
+                let err_msg = err_opt.unwrap_or_default();
+                assert!(
+                    err_msg.contains("already exists"),
+                    "{stored_origin:?} role at level 3 must still refuse even when carried, got {err_msg}"
+                );
+                assert_eq!(origin, stored_origin);
+                assert!(
+                    role.can_write && role.allowed_tables.contains("spans"),
+                    "{stored_origin:?} grants must stay unchanged, got {role:?}"
+                );
+            }
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn migration_checkpoint_create_role_over_signin_role_resumes_grant_only_spans() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let stmt1 = format!("CREATE ROLE {role_name}");
+        let stmt2 = format!("GRANT SELECT ON spans TO {role_name}");
+        let stmts = [stmt1.as_str(), stmt2.as_str()];
+        let body = migration_json_body("v_create_role_over_signin", "statements", &stmts);
+
+        for stop_pt in [
+            MigrationTestHookPoint::AfterEffect {
+                stmt_idx: 0,
+                action_idx: None,
+            },
+            MigrationTestHookPoint::AfterStateWrite {
+                stmt_idx: 1,
+                action_idx: None,
+            },
+        ] {
+            let (want, got) = run_migration_checkpoint_stop_case(
+                "create_role_over_signin_mig",
+                crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES,
+                LogEnvelopeFlags::default(),
+                |db| {
+                    seed_signin_oidc_role_and_policy(db, role_name, policy_name, "acme", None);
+                },
+                "/api/v1/admin/migrations/record",
+                &body,
+                stop_pt,
+                |db| {
+                    let role = role_with_origin_for_test(db, role_name).map(|(r, o)| {
+                        let mut allowed: Vec<String> = r.allowed_tables.iter().cloned().collect();
+                        allowed.sort();
+                        let mut writes: Vec<String> = r.write_tables.iter().cloned().collect();
+                        writes.sort();
+                        (o, r.can_write, allowed, writes)
+                    });
+                    let has_pol = db
+                        .list_policies()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p.policy_name.eq_ignore_ascii_case(policy_name));
+                    (role, has_pol)
+                },
+            );
+            assert_eq!(
+                want,
+                (
+                    Some((
+                        crate::security::RoleOrigin::SqlManaged,
+                        false,
+                        vec!["spans".to_string()],
+                        Vec::new(),
+                    )),
+                    true,
+                ),
+                "reference server must have only spans on SqlManaged role ({stop_pt:?})"
+            );
+            assert_eq!(
+                got, want,
+                "resumed server must match reference with only spans ({stop_pt:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_checkpoint_create_role_carried_over_sql_managed_resumes_cleanly() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let stmt0 = format!("CREATE ROLE {role_name}");
+        let stmt1 = "CREATE TABLE a (id Int64) ENGINE = MergeTree ORDER BY id";
+        let stmts = [stmt0.as_str(), stmt1];
+        let body = migration_json_body("v_create_role_carried_sql_managed", "statements", &stmts);
+        let flags = LogEnvelopeFlags {
+            oidc_roles: vec![crate::engine::OidcRoleValues {
+                role_name: role_name.to_string(),
+                can_write: true,
+                policy: Some(crate::engine::OidcPolicyValues {
+                    policy_name: policy_name.to_string(),
+                    filter_column: "tenant_id".to_string(),
+                    filter_value: "acme".to_string(),
+                }),
+            }],
+            ..LogEnvelopeFlags::default()
+        };
+
+        for stop_pt in [
+            MigrationTestHookPoint::AfterStateWrite {
+                stmt_idx: 0,
+                action_idx: None,
+            },
+            MigrationTestHookPoint::AfterEffect {
+                stmt_idx: 0,
+                action_idx: None,
+            },
+        ] {
+            let (want, got) = run_migration_checkpoint_stop_case(
+                "create_role_carried_sql_managed_mig",
+                crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES,
+                flags.clone(),
+                |db| {
+                    db.query(&format!("CREATE ROLE {role_name}")).unwrap();
+                    db.query(&format!("GRANT SELECT ON spans TO {role_name}"))
+                        .unwrap();
+                    db.query(&format!("GRANT INSERT ON spans TO {role_name}"))
+                        .unwrap();
+                },
+                "/api/v1/admin/migrations/record",
+                &body,
+                stop_pt,
+                |db| {
+                    let role = role_with_origin_for_test(db, role_name).map(|(r, o)| {
+                        let mut allowed: Vec<String> = r.allowed_tables.iter().cloned().collect();
+                        allowed.sort();
+                        let mut writes: Vec<String> = r.write_tables.iter().cloned().collect();
+                        writes.sort();
+                        (o, r.can_write, allowed, writes)
+                    });
+                    let table_a_exists = db.query("SELECT count(*) FROM a").is_ok();
+                    (role, table_a_exists)
+                },
+            );
+            assert_eq!(
+                want,
+                (
+                    Some((
+                        crate::security::RoleOrigin::SqlManaged,
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                    )),
+                    true,
+                ),
+                "reference server must leave x without rights and create table a ({stop_pt:?})"
+            );
+            assert_eq!(
+                got, want,
+                "resumed server must leave x without rights and create table a ({stop_pt:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_after_target_grant_and_create_role_replay_leaves_no_rights() {
+        let role_name = "oidc_writer_aabbccddeeff";
+        let policy_name = "oidc_rls_aabbccddeeff";
+        let level = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+        let dir = temp_dir("snap_after_target_grant_create_role");
+
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_src"))).unwrap());
+        seed_signin_oidc_role_and_policy(&db, role_name, policy_name, "acme", None);
+
+        let peers_src: HashMap<u64, String> = [(2u64, "127.0.0.1:19987".to_string())].into();
+        let mut cfg_src =
+            ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers_src, dir.join("raft_src"), db.clone());
+        cfg_src.snapshot_threshold = 0;
+        let src = ShardRaftGroup::open(cfg_src).unwrap();
+        src.runtime.lock().unwrap().active_apply_level = level;
+
+        let oidc_flags = LogEnvelopeFlags {
+            oidc_roles: vec![crate::engine::OidcRoleValues {
+                role_name: role_name.to_string(),
+                can_write: true,
+                policy: Some(crate::engine::OidcPolicyValues {
+                    policy_name: policy_name.to_string(),
+                    filter_column: "tenant_id".to_string(),
+                    filter_value: "acme".to_string(),
+                }),
+            }],
+            ..LogEnvelopeFlags::default()
+        };
+
+        // Entry 1: baseline DDL so snapshot target index is 1.
+        let e1 = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: "CREATE TABLE snap_role_base (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+                caller_role: None,
+            }
+            .to_log_bytes(level),
+        };
+        let (r1, _) = src
+            .handle_append_entries_deferred(&AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![e1],
+                leader_commit: 1,
+            })
+            .unwrap();
+        assert!(r1.success);
+        src.apply_committed().unwrap();
+        assert_eq!(src.last_applied_index(), 1);
+
+        // Entries 2 and 3 (behind snapshot target_idx=1): GRANT then CREATE ROLE carrying x.
+        let e2 = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("GRANT INSERT ON spans TO {role_name}"),
+                caller_role: None,
+            }
+            .to_log_bytes_issued(level, None, oidc_flags.clone()),
+        };
+        let e3 = RaftLogEntry {
+            index: 3,
+            term: 1,
+            command: MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: format!("CREATE ROLE {role_name}"),
+                caller_role: None,
+            }
+            .to_log_bytes_issued(level, None, oidc_flags),
+        };
+        let ae_tail = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            entries: vec![e2, e3],
+            leader_commit: 3,
+        };
+
+        let src_for_hook = src.clone();
+        let expected_pdir = src.persist_dir.clone();
+        let ae_for_hook = ae_tail.clone();
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_c = hook_fired.clone();
+        let snap_idx = {
+            let _hook = AfterSnapshotTargetHookGuard::install(move |pdir, target_idx| {
+                if pdir == expected_pdir.as_path()
+                    && target_idx == 1
+                    && !hook_fired_c.swap(true, Ordering::SeqCst)
+                {
+                    let (r, _) = src_for_hook
+                        .handle_append_entries_deferred(&ae_for_hook)
+                        .unwrap();
+                    assert!(r.success);
+                    src_for_hook.apply_committed().unwrap();
+                }
+            });
+            src.force_compact_snapshot().unwrap()
+        };
+        assert!(hook_fired.load(Ordering::SeqCst), "after-snapshot-target hook must fire");
+        assert_eq!(snap_idx, 1, "snapshot must record last_included_index=1");
+        assert_eq!(src.last_applied_index(), 3);
+
+        // Install the snapshot onto a fresh follower; because entries 2 and 3 applied before the
+        // snapshot read storage, the follower starts with SqlManaged `x` at applied_index=1.
+        let db_f = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db_dst"))).unwrap());
+        let peers_dst: HashMap<u64, String> = [(1u64, "127.0.0.1:19988".to_string())].into();
+        let mut cfg_dst =
+            ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers_dst, dir.join("raft_dst"), db_f.clone());
+        cfg_dst.snapshot_threshold = 0;
+        let dst = ShardRaftGroup::open(cfg_dst).unwrap();
+        dst.runtime.lock().unwrap().active_apply_level = level;
+
+        let (manifest, snap_term) = {
+            let rt = src.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data).unwrap(),
+                rt.node.snapshot_term,
+            )
+        };
+        assert_eq!(manifest.applied_index, 1);
+        let cdir = PathBuf::from(&manifest.chunks_dir);
+        for seq in 0..manifest.chunk_count {
+            let disk = fs::read(cdir.join(format!("chunk_{seq:06}.bin"))).unwrap();
+            let bytes =
+                decrypt_snapshot_chunk_from_disk(0, manifest.applied_index, seq, &disk, None)
+                    .unwrap();
+            let req = InstallSnapshotReq {
+                term: 1,
+                leader_id: 1,
+                last_included_index: manifest.applied_index,
+                last_included_term: snap_term,
+                data: bytes,
+            };
+            assert!(
+                dst.handle_install_snapshot_chunk(
+                    &req,
+                    seq,
+                    manifest.chunk_count,
+                    seq + 1 == manifest.chunk_count,
+                )
+                .unwrap()
+                .success
+            );
+        }
+        assert_eq!(dst.last_applied_index(), 1);
+        let (_, pre_origin) = role_with_origin_for_test(&db_f, role_name)
+            .expect("snapshot must already include x from post-target apply");
+        assert_eq!(pre_origin, crate::security::RoleOrigin::SqlManaged);
+
+        // Replay both entries 2 (GRANT) and 3 (CREATE ROLE carrying x) on the follower:
+        // x must end with NO rights and zero apply errors.
+        let (r_tail, _) = dst.handle_append_entries_deferred(&ae_tail).unwrap();
+        assert!(r_tail.success);
+        dst.apply_committed().unwrap();
+        assert_eq!(dst.last_applied_index(), 3);
+        assert!(
+            dst.runtime.lock().unwrap().applied_errors.is_empty(),
+            "replay of GRANT + carried CREATE ROLE after snapshot install must not record errors: {:?}",
+            dst.runtime.lock().unwrap().applied_errors
+        );
+        let (role_after, origin_after) = role_with_origin_for_test(&db_f, role_name)
+            .expect("role must exist after replay");
+        assert_eq!(origin_after, crate::security::RoleOrigin::SqlManaged);
+        assert!(
+            !role_after.can_write
+                && !role_after.is_superuser
+                && !role_after.can_admin
+                && role_after.allowed_tables.is_empty()
+                && role_after.write_tables.is_empty(),
+            "replayed GRANT + CREATE ROLE must leave x without rights, got {role_after:?}"
+        );
+        assert!(
+            db_f.list_policies()
+                .unwrap()
+                .iter()
+                .any(|p| p.policy_name.eq_ignore_ascii_case(policy_name)),
+            "row policy must remain intact"
+        );
+
+        drop((dst, db_f, src, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_precheck_create_role_level3_refuses_non_oidc_and_respects_body_rules() {
+        let token = "create-role-precheck-admin";
+        let (dir, db, leader) = elected_leader_with_admin_key("cr_l3_precheck", token);
+        let level3 = crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES;
+
+        let set_level = |lvl: u32| {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = lvl;
+            rt.last_catalog_change_index = rt.persisted_applied_index;
+        };
+        let last_log_idx = || leader.runtime.lock().unwrap().node.last_log_index();
+
+        let sql_role = "oidc_writer_sql000000001";
+        let cli_role = "oidc_writer_cli000000002";
+        let legacy_role = "oidc_writer_leg000000003";
+        let oidc_role = "oidc_writer_oid000000004";
+        let absent_role = "oidc_writer_abs000000005";
+
+        // Seed SqlManaged, CliManaged, Legacy, and OidcScoped roles on the leader.
+        db.query(&format!("CREATE ROLE {sql_role}")).unwrap();
+        db.query(&format!("GRANT SELECT ON spans TO {sql_role}"))
+            .unwrap();
+        db.query(&format!("PREPARE p_cr_sql AS CREATE ROLE {sql_role}"))
+            .unwrap();
+        for (name, origin) in [
+            (cli_role, crate::security::RoleOrigin::CliManaged),
+            (legacy_role, crate::security::RoleOrigin::Legacy),
+        ] {
+            let r = crate::security::GrantedRole::from(crate::security::RoleDef {
+                role_name: name.to_string(),
+                is_superuser: false,
+                can_write: false,
+                can_admin: false,
+                allowed_tables: HashSet::from(["spans".to_string()]),
+                api_key: None,
+                created_ns: crate::model::ids::now_unix_nanos(),
+            });
+            let mut inner = db.inner.write().unwrap();
+            inner
+                .wal
+                .append(
+                    crate::storage::wal::WalRecordType::RolePut,
+                    &r.encode_bin_with_origin(origin),
+                )
+                .unwrap();
+            inner.eval_lsm.put_role_with_origin(&r, origin).unwrap();
+        }
+        db.set_api_key(vec![token.to_string()]).unwrap();
+        seed_signin_oidc_role_and_policy(&db, oidc_role, "oidc_rls_oid000000004", "acme", None);
+
+        // Verify role_exact_revision_ns reads zero SST blocks once RoleIndex is warm (including flushed tombstone).
+        {
+            db.query("CREATE ROLE role_rev_idx_check").unwrap();
+            db.drop_role("role_rev_idx_check").unwrap();
+            db.flush().unwrap();
+            // Warm role_index once after flush.
+            let _ = db.list_roles_with_origin().unwrap();
+            let blocks_before = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+            {
+                let inner = db.inner.read().unwrap();
+                assert!(inner.eval_lsm.role_exact_revision_ns(sql_role).unwrap().is_some());
+                assert!(
+                    inner
+                        .eval_lsm
+                        .role_exact_revision_ns("role_rev_idx_check")
+                        .unwrap()
+                        .is_some(),
+                    "flushed role tombstone revision must stay visible in RoleIndex"
+                );
+            }
+            assert_eq!(
+                crate::storage::eval_lsm::eval_lsm_sst_block_read_count() - blocks_before,
+                0,
+                "warm RoleIndex must serve role_exact_revision_ns with zero SST block reads"
+            );
+        }
+
+        // 1. Level 3: SqlManaged, CliManaged, and Legacy are refused BEFORE append across
+        //    ExecuteDdl, HTTP /api/v1/query, /mcp, EXECUTE, and migration body.
+        set_level(level3);
+        let idx_before = last_log_idx();
+        for existing in [sql_role, cli_role, legacy_role] {
+            let err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: format!("CREATE ROLE {existing}"),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+                "ExecuteDdl CREATE ROLE {existing} must fail InvalidArgument already exists, got {err:?}"
+            );
+            let http_err = leader
+                .propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/query",
+                        &format!(r#"{{"query":"CREATE ROLE {existing}"}}"#),
+                    ),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(http_err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+                "HTTP CREATE ROLE {existing} must fail InvalidArgument already exists, got {http_err:?}"
+            );
+            let mcp_err = leader
+                .propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/mcp",
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"trajectdb_query_sql","arguments":{{"query":"CREATE ROLE {existing}"}}}}}}"#
+                        ),
+                    ),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(mcp_err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+                "MCP CREATE ROLE {existing} must fail InvalidArgument already exists, got {mcp_err:?}"
+            );
+            let mig_body = migration_json_body(
+                &format!("v_refuse_{existing}"),
+                "statements",
+                &[&format!("CREATE ROLE {existing}")],
+            );
+            let mig_err = leader
+                .propose_cmd_local(
+                    admin_http_post(token, "/api/v1/admin/migrations/record", &mig_body),
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(mig_err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+                "migration CREATE ROLE {existing} must fail InvalidArgument already exists, got {mig_err:?}"
+            );
+        }
+        let exec_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: "EXECUTE p_cr_sql".into(),
+                    caller_role: None,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(exec_err, DbError::InvalidArgument(ref m) if m.contains("already exists")),
+            "EXECUTE CREATE ROLE over SqlManaged must fail InvalidArgument already exists, got {exec_err:?}"
+        );
+        assert_eq!(
+            last_log_idx(),
+            idx_before,
+            "refused level-3 CREATE ROLE proposals must not append to Raft log"
+        );
+
+        // 2. EXPLAIN CREATE ROLE x (executes == false) is NOT refused by leader precheck.
+        set_level(level3);
+        let res_explain = leader
+            .propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: format!("EXPLAIN CREATE ROLE {sql_role}"),
+                    caller_role: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(res_explain.is_ok(), "EXPLAIN CREATE ROLE must be appended: {res_explain:?}");
+
+        // 3. Levels 1 and 2: leader does NOT refuse CREATE ROLE over SqlManaged.
+        for low_lvl in [1u32, 2u32] {
+            set_level(low_lvl);
+            let res_low = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 0,
+                        sql: format!("CREATE ROLE {sql_role}"),
+                        caller_role: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            assert!(
+                res_low.is_ok(),
+                "level {low_lvl} leader must not refuse CREATE ROLE over SqlManaged: {res_low:?}"
+            );
+        }
+
+        // 4. Level 3: earlier DROP ROLE in same migration body lifts the refusal on SqlManaged.
+        set_level(level3);
+        let drop_then_create = migration_json_body(
+            "v_drop_then_create",
+            "statements",
+            &[
+                &format!("DROP ROLE {sql_role}"),
+                &format!("CREATE ROLE {sql_role}"),
+            ],
+        );
+        let res_drop_create = leader
+            .propose_cmd_local(
+                admin_http_post(token, "/api/v1/admin/migrations/record", &drop_then_create),
+                None,
+            )
+            .unwrap();
+        assert!(
+            res_drop_create.is_ok(),
+            "migration DROP ROLE + CREATE ROLE must be appended: {res_drop_create:?}"
+        );
+
+        // 5. Level 3: second CREATE ROLE in same body without DROP — leader does not look at it;
+        //    Change 2 decides at apply:
+        //    (a) OidcScoped on leader -> entry carries role -> 200 on every server (emptied again).
+        //    (b) Absent on leader -> entry does NOT carry role -> already exists on every server.
+        set_level(level3);
+        let dup_oidc_body = migration_json_body(
+            "v_dup_create_oidc",
+            "statements",
+            &[
+                &format!("CREATE ROLE {oidc_role}"),
+                &format!("CREATE ROLE {oidc_role}"),
+            ],
+        );
+        let (idx_dup_oidc, _, _) = leader
+            .propose_cmd_local(
+                admin_http_post(token, "/api/v1/admin/migrations/record", &dup_oidc_body),
+                None,
+            )
+            .unwrap()
+            .expect("expected leader append for dup CREATE ROLE over OidcScoped");
+        let oidc_entry_bytes = {
+            let rt = leader.runtime.lock().unwrap();
+            rt.node
+                .log
+                .iter()
+                .find(|e| e.index == idx_dup_oidc)
+                .unwrap()
+                .command
+                .clone()
+        };
+        let (_, oidc_env) = MultiRaftCmd::decode_log_entry(&oidc_entry_bytes).unwrap();
+        assert!(
+            oidc_env
+                .oidc_roles
+                .iter()
+                .any(|r| r.role_name.eq_ignore_ascii_case(oidc_role)),
+            "entry must carry OidcScoped role"
+        );
+
+        set_level(level3);
+        let dup_abs_body = migration_json_body(
+            "v_dup_create_absent",
+            "statements",
+            &[
+                &format!("CREATE ROLE {absent_role}"),
+                &format!("CREATE ROLE {absent_role}"),
+            ],
+        );
+        let (idx_dup_abs, _, _) = leader
+            .propose_cmd_local(
+                admin_http_post(token, "/api/v1/admin/migrations/record", &dup_abs_body),
+                None,
+            )
+            .unwrap()
+            .expect("expected leader append for dup CREATE ROLE over absent role");
+        let abs_entry_bytes = {
+            let rt = leader.runtime.lock().unwrap();
+            rt.node
+                .log
+                .iter()
+                .find(|e| e.index == idx_dup_abs)
+                .unwrap()
+                .command
+                .clone()
+        };
+        let (_, abs_env) = MultiRaftCmd::decode_log_entry(&abs_entry_bytes).unwrap();
+        assert!(
+            abs_env.oidc_roles.is_empty(),
+            "absent role must not be carried in oidc_roles"
+        );
+
+        // Apply both entries on fresh level-3 followers (for dup_oidc, verify both OidcScoped and
+        // SqlManaged initial states yield HTTP 200 and an empty SqlManaged role; for dup_abs,
+        // verify HTTP 400 already exists).
+        for init_sql in [false, true] {
+            let fdir = temp_dir(&format!("dup_create_apply_sql_{init_sql}"));
+            let fdb = Arc::new(TrajectDb::open(DbConfig::new(fdir.join("db"))).unwrap());
+            fdb.set_api_key(vec![token.to_string()]).unwrap();
+            if init_sql {
+                fdb.query(&format!("CREATE ROLE {oidc_role}")).unwrap();
+                fdb.query(&format!("GRANT SELECT ON spans TO {oidc_role}"))
+                    .unwrap();
+            } else {
+                seed_signin_oidc_role_and_policy(
+                    &fdb,
+                    oidc_role,
+                    "oidc_rls_oid000000004",
+                    "acme",
+                    None,
+                );
+            }
+            let peers: HashMap<u64, String> = [(1u64, "127.0.0.1:19989".to_string())].into();
+            let mut fcfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, fdir.join("raft"), fdb.clone());
+            fcfg.snapshot_threshold = 0;
+            let follower = ShardRaftGroup::open(fcfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level3;
+
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: oidc_entry_bytes.clone(),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: abs_entry_bytes.clone(),
+                    },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 2);
+
+            let rt = follower.runtime.lock().unwrap();
+            let (st1, b1) = rt.applied_http_responses.get(&1).expect("entry 1 response");
+            assert_eq!(
+                *st1,
+                200,
+                "init_sql={init_sql}: dup CREATE ROLE carrying x must answer 200, got {st1}: {}",
+                String::from_utf8_lossy(b1)
+            );
+            let (st2, b2) = rt.applied_http_responses.get(&2).expect("entry 2 response");
+            let b2_str = String::from_utf8_lossy(b2);
+            assert!(
+                *st2 != 200 && b2_str.contains("already exists"),
+                "init_sql={init_sql}: dup CREATE ROLE without carried x must fail with already exists, got HTTP {st2}: {b2_str}"
+            );
+            drop(rt);
+
+            let (r_oidc, o_oidc) = role_with_origin_for_test(&fdb, oidc_role).unwrap();
+            assert_eq!(o_oidc, crate::security::RoleOrigin::SqlManaged);
+            assert!(!r_oidc.can_write && r_oidc.allowed_tables.is_empty());
+
+            drop((follower, fdb));
+            let _ = fs::remove_dir_all(&fdir);
+        }
+
+        drop((leader, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
     #[test]
     fn oidc_roles_envelope_accepts_empty_policy_fields_and_skips_blank_role_names() -> Result<()> {
         let level = crate::cluster::apply_level::LEVEL_OIDC_ROLE_IN_ENTRY;
@@ -75685,8 +81028,8 @@ mod tests {
                 g.handle_append_entries_deferred(&ae).unwrap();
 
                 // Lock master KeyRing right before `ALTER TABLE t_enc ADD COLUMN extra`:
-                // Try 1 mutates in memory and hits `persist_entry` locked refusal;
-                // Try 2 enters `resuming_this` and hits `repersist_catalog_entry` locked refusal!
+                // both Try 1 and Try 2 refuse at the ALTER entry check before mutating
+                // memory or writing plaintext catalog records.
                 let kr_hook = kr.clone();
                 let locked = Arc::new(AtomicBool::new(false));
                 let locked_h = Arc::clone(&locked);
@@ -75712,7 +81055,7 @@ mod tests {
                 );
                 assert_eq!(g.last_applied_index(), 0);
 
-                // Try 2 while STILL locked (exercises `repersist_catalog_entry` locked check).
+                // Try 2 while STILL locked (refuses at the ALTER entry check without writing plaintext).
                 let r2 = g.apply_committed();
                 assert!(
                     r2.is_err(),
@@ -75720,8 +81063,18 @@ mod tests {
                 );
                 assert_eq!(g.last_applied_index(), 0);
 
-                // Unlock master KeyRing and finish!
+                // Exercise `repersist_catalog_entry` directly while the master KeyRing is locked.
+                let repersist_locked = db.custom_tables().repersist_catalog_entry("t_enc");
+                assert!(
+                    repersist_locked.is_err(),
+                    "level={level}: repersist_catalog_entry must refuse while master KeyRing is locked"
+                );
+
+                // Unlock master KeyRing, verify `repersist_catalog_entry` succeeds, and finish!
                 kr.restore_master_key(1, master_key).unwrap();
+                db.custom_tables()
+                    .repersist_catalog_entry("t_enc")
+                    .expect("repersist_catalog_entry must succeed once master KeyRing is unlocked");
                 g.apply_committed().unwrap();
                 assert_eq!(g.last_applied_index(), 1);
                 assert!(db.migrations().is_applied("v_enc_alter_locked").unwrap());
@@ -79354,8 +84707,7 @@ mod tests {
             let mgr1 = MultiRaftManager::new(1, dir.join("n1"), "127.0.0.1:19961");
             mgr1.add_shard_group(g1.clone()).unwrap();
             let is_retryable_catalog_msg = |msg: &str| {
-                msg.contains("not proposed")
-                    || msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
+                msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
                     || msg.contains("retry the write")
             };
             let propose_local_retry = |cmd: &MultiRaftCmd| {
@@ -79490,8 +84842,18 @@ mod tests {
                 let mut propose_resp =
                     MultiRaftTransport::dispatch_http_request(&mgr1, &make_propose_http(&cmd));
                 for _ in 0..20 {
-                    if propose_resp.status == 503
-                        && is_retryable_catalog_msg(&String::from_utf8_lossy(&propose_resp.body))
+                    let is_not_proposed_404 = propose_resp.status == 404
+                        && parse_json_bytes(&propose_resp.body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("error_class")
+                                    .and_then(|c| c.as_str())
+                                    .map(|s| s == PROPOSE_NOT_PROPOSED_ERROR_CLASS)
+                            })
+                            .unwrap_or(false);
+                    if (propose_resp.status == 503
+                        && is_retryable_catalog_msg(&String::from_utf8_lossy(&propose_resp.body)))
+                        || is_not_proposed_404
                     {
                         sync_three_replicas(&g1, &g2, &g3);
                         std::thread::sleep(Duration::from_millis(20));
@@ -81562,6 +86924,679 @@ mod tests {
             catalog_effect(&MultiRaftCmd::from_scores(0, &[])),
             CatalogEffect::None
         );
+    }
+
+    #[test]
+    fn region_rule_between_check_and_append_is_refused() {
+        let make_span = |seq: u64| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("org_id".into(), JsonValue::String("acme".into()));
+            Span {
+                trace_id: TraceId::from_hex(&format!("{seq:032x}")).unwrap(),
+                span_id: SpanId::from_hex(&format!("{seq:016x}")).unwrap(),
+                name: format!("race_span_{seq}"),
+                start_ns: 1_770_000_000_000_000_000 + seq,
+                end_ns: 1_770_000_000_000_001_000 + seq,
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+        let make_score = |seq: u64| crate::model::eval::EvalScore {
+            score_id: format!("race_score_{seq}"),
+            trace_id: TraceId::from_hex(&format!("{seq:032x}")).unwrap(),
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.9),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Api,
+            evaluator_version: String::new(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_770_000_000_000_000_000 + seq,
+            version_ns: 1_770_000_000_000_000_000 + seq,
+        };
+
+        let cases: Vec<(&str, u32, MultiRaftCmd)> = vec![
+            ("span_l1", 1, MultiRaftCmd::from_spans(0, &[make_span(1)])),
+            ("span_l2", 2, MultiRaftCmd::from_spans(0, &[make_span(2)])),
+            ("span_l3", 3, MultiRaftCmd::from_spans(0, &[make_span(3)])),
+            (
+                "score_l2",
+                2,
+                MultiRaftCmd::from_scores_scoped(0, &[make_score(4)], None, Some("acme".into())),
+            ),
+            (
+                "score_l3",
+                3,
+                MultiRaftCmd::from_scores_scoped(0, &[make_score(5)], None, Some("acme".into())),
+            ),
+        ];
+
+        for (label, level, cmd) in cases {
+            let dir = temp_dir(&format!("region_rule_race_{label}"));
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            leader.runtime.lock().unwrap().active_apply_level = level;
+
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let rule_idx_slot = Arc::new(Mutex::new(None::<u64>));
+            {
+                let leader_cb = leader.clone();
+                let hook_ran_cb = hook_ran.clone();
+                let rule_idx_cb = rule_idx_slot.clone();
+                BEFORE_APPEND_TEST_HOOK.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        hook_ran_cb.store(true, Ordering::SeqCst);
+                        let (rule_idx, _, _) = leader_cb
+                            .propose_cmd_local(
+                                MultiRaftCmd::execute_ddl(
+                                    0,
+                                    "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'".into(),
+                                    None,
+                                ),
+                                None,
+                            )
+                            .expect("region rule proposal inside hook must succeed")
+                            .expect("leader must still lead");
+                        *rule_idx_cb.lock().unwrap() = Some(rule_idx);
+                    }));
+                });
+            }
+
+            let started = Instant::now();
+            let err = leader
+                .propose_cmd_local(cmd, None)
+                .expect_err(&format!("{label}: batch raced with region rule must be refused"));
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = None;
+            });
+            let elapsed = started.elapsed();
+            assert!(hook_ran.load(Ordering::SeqCst), "{label}: hook must have run");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "{label}: expected refusal in under 1s, took {elapsed:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_))
+                    && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+                "{label}: expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG refusal, got: {err}"
+            );
+            assert_eq!(
+                ProposeRefusalClass::of_refusal(&msg),
+                Some(ProposeRefusalClass::Unavailable),
+                "{label}: refusal must be classified Unavailable: {msg}"
+            );
+
+            let rule_idx = rule_idx_slot
+                .lock()
+                .unwrap()
+                .expect("hook must have recorded rule_idx");
+            let rt = leader.runtime.lock().unwrap();
+            let last = rt.node.log.last().expect("log must hold the region rule");
+            assert_eq!(
+                last.index, rule_idx,
+                "{label}: last log entry must be the region rule, not the refused batch"
+            );
+            assert!(
+                String::from_utf8_lossy(&last.command).contains("SET GEO RESIDENCY POLICY"),
+                "{label}: last log entry must contain SET GEO RESIDENCY POLICY"
+            );
+            drop(rt);
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn region_check_from_an_earlier_term_is_refused() {
+        let dir = temp_dir("region_check_earlier_term");
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+        );
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        let _ = group.trigger_election().unwrap();
+        let _ = group.apply_committed().unwrap();
+        group.runtime.lock().unwrap().active_apply_level = 3;
+
+        let term_before = group.runtime.lock().unwrap().node.current_term;
+        let log_len_before = group.runtime.lock().unwrap().node.log.len();
+        {
+            let grp_clone = group.clone();
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    {
+                        let mut rt = grp_clone.runtime.lock().unwrap();
+                        rt.node.step_down_quorum_lost();
+                    }
+                    grp_clone.trigger_election().unwrap();
+                    assert!(
+                        grp_clone.runtime.lock().unwrap().node.current_term > term_before,
+                        "re-election must advance the term"
+                    );
+                }));
+            });
+        }
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String("acme".into()));
+        let span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "term_flip_span".into(),
+            attributes: attrs,
+            ..Span::default()
+        };
+        let err = group
+            .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+            .expect_err("term change between region check and append must refuse");
+        BEFORE_APPEND_TEST_HOOK.with(|h| {
+            *h.borrow_mut() = None;
+        });
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_))
+                && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+            "expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG refusal, got: {err}"
+        );
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&msg),
+            Some(ProposeRefusalClass::Unavailable),
+            "refusal must be classified Unavailable: {msg}"
+        );
+        let entries_after: Vec<RaftLogEntry> = group.runtime.lock().unwrap().node.log.clone();
+        assert!(
+            !entries_after[log_len_before..]
+                .iter()
+                .any(|e| String::from_utf8_lossy(&e.command).contains("term_flip_span")),
+            "refused span batch must not have been appended to the Raft log"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn halted_leader_refuses_span_retryably() {
+        let dir = temp_dir("halted_leader_span_retryable");
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+        );
+        let leader = leader_with_silent_peer(&dir, db.clone());
+        leader.runtime.lock().unwrap().active_apply_level = 3;
+
+        let (rule_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            assert_eq!(rt.last_region_rule_index, rule_idx);
+            assert!(rt.persisted_applied_index < rule_idx);
+            rt.apply_halted = true;
+            rt.halted_at_index = Some(rt.persisted_applied_index + 1);
+            rt.last_apply_error = Some("injected apply halt".into());
+        }
+        let log_len = leader.status().unwrap().log_len;
+
+        let span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "halted_span".into(),
+            ..Span::default()
+        };
+        let started = Instant::now();
+        let err = leader
+            .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+            .expect_err("halted leader below last_region_rule_index must refuse span");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "halted leader must refuse at once without waiting, took {elapsed:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_))
+                && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+            "expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG refusal, got: {err}"
+        );
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&msg),
+            Some(ProposeRefusalClass::Unavailable),
+            "halted refusal for region check must be classified Unavailable: {msg}"
+        );
+        assert_eq!(
+            leader.status().unwrap().log_len,
+            log_len,
+            "refused span must not enter the Raft log"
+        );
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn election_counts_only_sql_and_http_entries() {
+        // 1. Unapplied span only -> last_region_rule_index is 0 after election.
+        {
+            let dir = temp_dir("election_region_rule_span_only");
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "unapplied_span".into(),
+                ..Span::default()
+            };
+            leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.step_down_quorum_lost();
+            }
+            let rv = leader.trigger_election().unwrap().unwrap();
+            assert!(leader.on_vote_response(
+                2,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            ));
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                0,
+                "unapplied span must leave last_region_rule_index at 0"
+            );
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Unapplied ALTER followed by unapplied span -> last_region_rule_index is ALTER's index.
+        {
+            let dir = temp_dir("election_region_rule_alter");
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            db.query("CREATE TABLE elect_t (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let (alter_idx, _, _) = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, "ALTER TABLE elect_t ADD COLUMN c String".into(), None),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "span_after_alter".into(),
+                ..Span::default()
+            };
+            let (span_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            assert!(span_idx > alter_idx);
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.step_down_quorum_lost();
+            }
+            let rv = leader.trigger_election().unwrap().unwrap();
+            assert!(leader.on_vote_response(
+                2,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            ));
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                alter_idx,
+                "unapplied ALTER must set last_region_rule_index to the ALTER's index"
+            );
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Unapplied HTTP entry followed by unapplied span -> last_region_rule_index is HTTP's index.
+        {
+            let dir = temp_dir("election_region_rule_http");
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            db.query("CREATE TABLE elect_http_t (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let http_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(br#"{"query":"ALTER TABLE elect_http_t ADD COLUMN c String"}"#),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            };
+            let (http_idx, _, _) = leader.propose_cmd_local(http_cmd, None).unwrap().unwrap();
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "span_after_http".into(),
+                ..Span::default()
+            };
+            let (span_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            assert!(span_idx > http_idx);
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.step_down_quorum_lost();
+            }
+            let rv = leader.trigger_election().unwrap().unwrap();
+            assert!(leader.on_vote_response(
+                2,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            ));
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                http_idx,
+                "unapplied HTTP entry must set last_region_rule_index to the HTTP entry's index"
+            );
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 4. Unapplied entry whose log_command_head is missing -> counted as its index.
+        {
+            let dir = temp_dir("election_region_rule_unknown_head");
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let raw_idx = {
+                let mut rt = leader.runtime.lock().unwrap();
+                let idx = rt.node.propose(b"not-valid-json".to_vec()).unwrap();
+                rt.node.step_down_quorum_lost();
+                idx
+            };
+            let rv = leader.trigger_election().unwrap().unwrap();
+            assert!(leader.on_vote_response(
+                2,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            ));
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                raw_idx,
+                "entry without a valid log_command_head must set last_region_rule_index"
+            );
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn spans_do_not_wait_for_unrelated_changes() {
+        for (label, sql) in [
+            ("alter", "ALTER TABLE unrel_t ADD COLUMN c String"),
+            ("vacuum", "VACUUM"),
+            ("grant", "GRANT WRITE ON unrel_t TO unrel_role"),
+        ] {
+            let dir = temp_dir(&format!("spans_no_wait_{label}"));
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            db.query("CREATE TABLE unrel_t (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.create_role(crate::security::RoleDef {
+                role_name: "unrel_role".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: HashSet::new(),
+                api_key: Some("unrel-role-key".into()),
+                created_ns: now_unix_nanos(),
+            })
+            .unwrap();
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let (change_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_catalog_change_index,
+                change_idx
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                0,
+                "{label}: unrelated DDL must not advance last_region_rule_index"
+            );
+
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("fast_span_{label}"),
+                ..Span::default()
+            };
+            let started = Instant::now();
+            let (span_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{label}: span must not wait for unrelated change"
+            );
+            assert!(span_idx > change_idx);
+
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Pending region rule without a configured local region does not hold spans.
+        {
+            let dir = temp_dir("spans_no_wait_no_region");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let (rule_idx, _, _) = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'".into(),
+                        None,
+                    ),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                0,
+                "without local_region, last_region_rule_index stays 0"
+            );
+
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "fast_span_no_region".into(),
+                ..Span::default()
+            };
+            let started = Instant::now();
+            let (span_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "span without local region must not wait for pending region rule"
+            );
+            assert!(span_idx > rule_idx);
+
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn region_rule_classifier() {
+        let ddl = |sql: &str| {
+            may_change_region_rules(&MultiRaftCmd::execute_ddl(0, sql.into(), None))
+        };
+        let http = |method: &str, path: &str, query: &str, body: &str| {
+            may_change_region_rules(&MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: method.into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            })
+        };
+
+        // Both SQL statements.
+        assert!(ddl("SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'"));
+        assert!(ddl("DROP GEO RESIDENCY POLICY 'acme'"));
+        assert!(ddl("DROP GEO RESIDENCY POLICY IF EXISTS 'acme'"));
+
+        // Wrapped forms (EXPLAIN ANALYZE, PREPARE, EXECUTE, JSON \u escape, percent-encoded, param_).
+        assert!(ddl("EXPLAIN ANALYZE SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'"));
+        assert!(ddl("PREPARE p AS SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'"));
+        assert!(ddl("EXECUTE p"));
+        assert!(http(
+            "POST",
+            "/api/v1/query",
+            "",
+            r#"{"query":"SET \u0047EO RESIDENCY POLICY 'acme' REGION 'eu-west-1'"}"#,
+        ));
+        assert!(http(
+            "POST",
+            "/",
+            "query=SET%20%47EO%20RESIDENCY%20POLICY%20'acme'%20REGION%20'eu-west-1'",
+            "",
+        ));
+        assert!(http(
+            "POST",
+            "/",
+            "query=SET%20POLICY&param_region=eu-west-1",
+            "",
+        ));
+
+        // Routes and OIDC config.
+        assert!(http(
+            "POST",
+            "/api/v1/cluster/geo/policies",
+            "",
+            r#"{"tenant_id":"acme","home_region":"eu-west-1","mode":"strict_pinned"}"#,
+        ));
+        assert!(http("DELETE", "/api/v1/cluster/geo/policies/acme", "", ""));
+        assert!(http("POST", "/api/v1/admin/oidc/config", "", r#"{"tenant_claim":"org_id"}"#));
+
+        // MCP tool calls.
+        assert!(http(
+            "POST",
+            "/mcp",
+            "",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_geo_policy","arguments":{}}}"#,
+        ));
+        assert!(http(
+            "POST",
+            "/api/v1/mcp",
+            "",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute_sql","arguments":{}}}"#,
+        ));
+
+        // Migration with the rule only in `down`.
+        assert!(http(
+            "POST",
+            "/api/v1/admin/migrations/record",
+            "",
+            r#"{"version":"v1","statements":["ALTER TABLE t ADD COLUMN c String"],"down":["DROP GEO RESIDENCY POLICY 'acme'"]}"#,
+        ));
+
+        // Undecodable HTTP body returns true.
+        assert!(may_change_region_rules(&MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: "!!!not-base64!!!".into(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        }));
+        assert!(may_change_region_rules(&MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: base64_encode(&[0xff, 0xfe]),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        }));
+
+        // Unrelated catalog changes and non-Changes commands return false.
+        assert!(!ddl("ALTER TABLE t ADD COLUMN c String"));
+        assert!(!ddl("VACUUM"));
+        assert!(!ddl("GRANT WRITE ON t TO r"));
+        assert!(!ddl("INSERT INTO t VALUES ('geo')"));
+        assert!(!http(
+            "POST",
+            "/api/v1/query",
+            "",
+            r#"{"query":"ALTER TABLE t ADD COLUMN c String"}"#,
+        ));
+        assert!(!http(
+            "POST",
+            "/api/v1/admin/migrations/record",
+            "",
+            r#"{"version":"v2","statements":["ALTER TABLE t ADD COLUMN c String"]}"#,
+        ));
+        assert!(!http("POST", "/api/v1/memories", "", r#"{"content":"geo"}"#));
+        assert!(!may_change_region_rules(&MultiRaftCmd::from_spans(0, &[Span::default()])));
+        assert!(!may_change_region_rules(&MultiRaftCmd::Noop));
     }
 
     /// A two-replica group whose leader (node 1) has appended the no-op of its term but has not
@@ -84164,6 +90199,7 @@ mod tests {
                 None,
                 None,
                 Duration::from_secs(2),
+                Duration::from_secs(30),
                 &mut false,
                 false,
             )
@@ -84184,6 +90220,7 @@ mod tests {
                 None,
                 None,
                 Duration::from_secs(2),
+                Duration::from_secs(30),
                 &mut false,
                 false,
             )
@@ -84203,6 +90240,7 @@ mod tests {
                 None,
                 None,
                 Duration::from_secs(2),
+                Duration::from_secs(30),
                 &mut false,
                 false,
             )
@@ -84221,6 +90259,7 @@ mod tests {
                 None,
                 None,
                 Duration::from_secs(2),
+                Duration::from_secs(30),
                 &mut false,
                 false,
             )
@@ -84250,6 +90289,7 @@ mod tests {
                 None,
                 None,
                 Duration::from_secs(2),
+                Duration::from_secs(30),
                 &mut false,
                 false,
             )
@@ -84274,6 +90314,7 @@ mod tests {
                 None,
                 None,
                 Duration::from_secs(2),
+                Duration::from_secs(30),
                 &mut false,
                 false,
             )
@@ -84320,6 +90361,7 @@ mod tests {
                     None,
                     None,
                     Duration::from_secs(2),
+                    Duration::from_secs(30),
                     &mut false,
                     false,
                 )
@@ -84357,6 +90399,7 @@ mod tests {
                 None,
                 None,
                 Duration::from_secs(2),
+                Duration::from_secs(30),
                 &mut false,
                 false,
             )
@@ -84385,6 +90428,7 @@ mod tests {
                 None,
                 None,
                 Duration::from_secs(2),
+                Duration::from_secs(30),
                 &mut false,
                 false,
             )
@@ -84438,14 +90482,14 @@ mod tests {
                         None,
                         None,
                         Duration::from_secs(2),
+                        Duration::from_secs(30),
                         &mut false,
                         false,
                     );
                     match res {
                         Err(DbError::ResourceExhausted(ref msg))
                             if attempt < 19
-                                && (msg.contains("not proposed")
-                                    || msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
+                                && (msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
                                     || msg.contains("retry the write")) =>
                         {
                             let mut rt = leader.runtime.lock().unwrap();
@@ -85073,6 +91117,2668 @@ mod tests {
             drop(peer);
             drop(db);
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Replicated span DELETE with a scalar subquery keeps its precomputed subquery answer in
+    /// memory across retries when `applied_index.state` cannot be saved, across `ExecuteDdl`,
+    /// `/api/v1/query`, `/`, `ALTER TABLE observations DELETE WHERE`, and two `DELETE WHERE`
+    /// actions in one `ALTER TABLE`, for apply levels 1 to 3.
+    #[test]
+    fn span_delete_subquery_retry_caches_scalar_across_applied_index_failures_levels_1_to_3() {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let mut json_headers = BTreeMap::new();
+        json_headers.insert("content-type".to_string(), "application/json".to_string());
+
+        let make_span = |tokens: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("tok_{tokens}"),
+            input_tokens: tokens,
+            start_ns: base_ns + tokens,
+            end_ns: base_ns + tokens + 10,
+            ..Span::default()
+        };
+        let read_tokens = |db: &TrajectDb| -> Vec<i64> {
+            db.query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+        let del_sql = "DELETE FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+        let alter_obs_sql =
+            "ALTER TABLE observations DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+        let double_alter_spans_sql = concat!(
+            "ALTER TABLE spans ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans), ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans)"
+        );
+        let double_alter_obs_sql = concat!(
+            "ALTER TABLE observations ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans), ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans)"
+        );
+
+        let variants: Vec<(&str, MultiRaftCmd)> = vec![
+            (
+                "execute_ddl_delete_spans",
+                MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None),
+            ),
+            (
+                "http_query_delete_spans",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(format!(r#"{{"query":"{del_sql}"}}"#).as_bytes()),
+                    headers: json_headers.clone(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+            (
+                "http_ch_delete_spans",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(del_sql.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+            (
+                "execute_ddl_alter_observations",
+                MultiRaftCmd::execute_ddl(1, alter_obs_sql.to_string(), None),
+            ),
+            (
+                "http_query_alter_observations",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(
+                        format!(r#"{{"query":"{alter_obs_sql}"}}"#).as_bytes(),
+                    ),
+                    headers: json_headers.clone(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+            (
+                "http_ch_alter_observations",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(alter_obs_sql.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+            ),
+        ];
+
+        for level in [1u32, 2, 3] {
+            for (tag, cmd) in &variants {
+                let (dir, db, follower) =
+                    apply_level_test_follower(&format!("del_subq_t1_{tag}_l{level}"));
+                follower.runtime.lock().unwrap().active_apply_level = level;
+                for tokens in [1u64, 2, 3] {
+                    db.ingest_span(make_span(tokens)).unwrap();
+                }
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply, "level={level} tag={tag}");
+
+                // Block `applied_index.state` publication for three apply retries.
+                let staging = follower.persist_dir.join("applied_index.tmp");
+                fs::create_dir(&staging).unwrap();
+                for attempt in 1..=3 {
+                    let err = follower
+                        .apply_committed()
+                        .expect_err("applied_index.tmp directory must block applied watermark save");
+                    assert!(
+                        matches!(err, DbError::Io(_)),
+                        "level={level} tag={tag} attempt={attempt}: {err:?}"
+                    );
+                    assert_eq!(follower.last_applied_index(), 0);
+                    assert_eq!(
+                        follower.delete_subquery_cache_len(),
+                        1,
+                        "level={level} tag={tag} attempt={attempt}: subquery result must stay cached"
+                    );
+                    assert_eq!(
+                        read_tokens(&db),
+                        vec![2, 3],
+                        "level={level} tag={tag} attempt={attempt}: spans 2 and 3 must stay"
+                    );
+                }
+
+                fs::remove_dir(&staging).unwrap();
+                follower.apply_committed().unwrap();
+                assert_eq!(follower.last_applied_index(), 1);
+                assert_eq!(
+                    follower.delete_subquery_cache_len(),
+                    0,
+                    "level={level} tag={tag}: cache must drop once applied_index advances"
+                );
+                assert_eq!(
+                    read_tokens(&db),
+                    vec![2, 3],
+                    "level={level} tag={tag}: spans 2 and 3 must stay after watermark saves"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Two DELETE WHERE actions in one ALTER TABLE with values 1..=5: 3..=5 stay across retries.
+            for (tag, sql) in [
+                ("double_alter_spans", double_alter_spans_sql),
+                ("double_alter_observations", double_alter_obs_sql),
+            ] {
+                let (dir, db, follower) =
+                    apply_level_test_follower(&format!("del_subq_t1_{tag}_l{level}"));
+                follower.runtime.lock().unwrap().active_apply_level = level;
+                for tokens in 1u64..=5 {
+                    db.ingest_span(make_span(tokens)).unwrap();
+                }
+                let cmd = MultiRaftCmd::execute_ddl(1, sql.to_string(), None);
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+                assert!(resp.success && should_apply, "level={level} tag={tag}");
+
+                let staging = follower.persist_dir.join("applied_index.tmp");
+                fs::create_dir(&staging).unwrap();
+                for attempt in 1..=3 {
+                    let err = follower
+                        .apply_committed()
+                        .expect_err("applied_index.tmp directory must block applied watermark save");
+                    assert!(
+                        matches!(err, DbError::Io(_)),
+                        "level={level} tag={tag} attempt={attempt}: {err:?}"
+                    );
+                    assert_eq!(follower.last_applied_index(), 0);
+                    assert_eq!(
+                        follower.delete_subquery_cache_len(),
+                        2,
+                        "level={level} tag={tag} attempt={attempt}: each action must cache its own step"
+                    );
+                    assert_eq!(
+                        read_tokens(&db),
+                        vec![3, 4, 5],
+                        "level={level} tag={tag} attempt={attempt}: spans 3..=5 must stay"
+                    );
+                }
+
+                fs::remove_dir(&staging).unwrap();
+                follower.apply_committed().unwrap();
+                assert_eq!(follower.last_applied_index(), 1);
+                assert_eq!(follower.delete_subquery_cache_len(), 0);
+                assert_eq!(
+                    read_tokens(&db),
+                    vec![3, 4, 5],
+                    "level={level} tag={tag}: spans 3..=5 must stay after watermark saves"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Replicated span DELETE with an `IN (SELECT ...)` subquery keeps the trace IDs found on the
+    /// first try when segment 1 is removed and segment 2 fails on `.tdv` write, so the retry still
+    /// removes the remaining span of that trace and leaves only the other traces (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_retry_caches_in_subquery_across_segment_failure_levels_1_to_3() {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        for level in [1u32, 2, 3] {
+            let (dir, db, follower) =
+                apply_level_test_follower(&format!("del_subq_t2_seg_fail_l{level}"));
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            let err_trace = TraceId::new_random();
+            let other_a = TraceId::new_random();
+            let other_b = TraceId::new_random();
+
+            // Segment 1: error span of `err_trace`.
+            db.ingest_span(Span {
+                trace_id: err_trace,
+                span_id: SpanId::new_random(),
+                name: "err_span".into(),
+                status: crate::SpanStatus::Error,
+                start_ns: base_ns + 1,
+                end_ns: base_ns + 10,
+                ..Span::default()
+            })
+            .unwrap();
+            db.flush().unwrap();
+
+            // Segment 2: good span of `err_trace` beside spans of other traces.
+            for (tid, name, off) in [
+                (err_trace, "err_trace_good_span", 20u64),
+                (other_a, "other_a", 30u64),
+                (other_b, "other_b", 40u64),
+            ] {
+                db.ingest_span(Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: name.into(),
+                    status: crate::SpanStatus::Ok,
+                    start_ns: base_ns + off,
+                    end_ns: base_ns + off + 10,
+                    ..Span::default()
+                })
+                .unwrap();
+            }
+            db.flush().unwrap();
+
+            let segs_dir = dir.join("db").join("segments");
+            assert!(segs_dir.join("seg_00000001.tseg").exists());
+            assert!(segs_dir.join("seg_00000002.tseg").exists());
+            let tdv_blocker = segs_dir.join("seg_00000002.tseg.tdv");
+            fs::create_dir(&tdv_blocker).unwrap();
+
+            let cmd = MultiRaftCmd::execute_ddl(
+                1,
+                "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE status = 'ERROR')"
+                    .into(),
+                None,
+            );
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply, "level={level}");
+
+            // First try removes segment 1's error span, then fails writing segment 2's `.tdv`.
+            let err = follower
+                .apply_committed()
+                .expect_err("seg_00000002.tseg.tdv directory must block second segment delete");
+            assert!(matches!(err, DbError::Io(_)), "level={level}: {err:?}");
+            assert_eq!(follower.last_applied_index(), 0);
+            assert_eq!(follower.delete_subquery_cache_len(), 1);
+            assert_eq!(
+                db.query("SELECT COUNT(*) FROM spans WHERE status = 'ERROR'")
+                    .unwrap()
+                    .rows[0][0]
+                    .as_i64(),
+                Some(0),
+                "level={level}: segment 1 error span must already be removed before retry"
+            );
+
+            // Remove blocker and retry: cached IN subquery still matches `err_trace`'s good span.
+            fs::remove_dir(&tdv_blocker).unwrap();
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+            assert_eq!(follower.delete_subquery_cache_len(), 0);
+
+            let remaining: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                remaining,
+                vec!["other_a".to_string(), "other_b".to_string()],
+                "level={level}: only the other traces must remain"
+            );
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Replicated span DELETE with an `EXISTS (SELECT ...)` subquery keeps its first-try answer
+    /// across a mid-delete segment `.tdv` failure: with 1 in segment 1 and 2, 3 in segment 2,
+    /// `DELETE FROM spans WHERE input_tokens < 3 AND EXISTS (SELECT 1 FROM spans WHERE input_tokens = 1)`
+    /// leaves only 3 (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_retry_caches_exists_across_segment_failure_levels_1_to_3() {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        for level in [1u32, 2, 3] {
+            let (dir, db, follower) =
+                apply_level_test_follower(&format!("del_subq_t3_exists_l{level}"));
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            // Segment 1: input_tokens = 1.
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s1".into(),
+                input_tokens: 1,
+                start_ns: base_ns + 1,
+                end_ns: base_ns + 10,
+                ..Span::default()
+            })
+            .unwrap();
+            db.flush().unwrap();
+
+            // Segment 2: input_tokens = 2 and 3.
+            for tokens in [2u64, 3] {
+                db.ingest_span(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("s{tokens}"),
+                    input_tokens: tokens,
+                    start_ns: base_ns + tokens * 10,
+                    end_ns: base_ns + tokens * 10 + 5,
+                    ..Span::default()
+                })
+                .unwrap();
+            }
+            db.flush().unwrap();
+
+            let segs_dir = dir.join("db").join("segments");
+            assert!(segs_dir.join("seg_00000001.tseg").exists());
+            assert!(segs_dir.join("seg_00000002.tseg").exists());
+            let tdv_blocker = segs_dir.join("seg_00000002.tseg.tdv");
+            fs::create_dir(&tdv_blocker).unwrap();
+
+            let cmd = MultiRaftCmd::execute_ddl(
+                1,
+                "DELETE FROM spans WHERE input_tokens < 3 AND EXISTS (SELECT 1 FROM spans WHERE input_tokens = 1)"
+                    .into(),
+                None,
+            );
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes(level),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply, "level={level}");
+
+            let err = follower
+                .apply_committed()
+                .expect_err("seg_00000002.tseg.tdv directory must block second segment delete");
+            assert!(matches!(err, DbError::Io(_)), "level={level}: {err:?}");
+            assert_eq!(follower.last_applied_index(), 0);
+            assert_eq!(follower.delete_subquery_cache_len(), 1);
+
+            let after_try1: Vec<i64> = db
+                .query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(after_try1, vec![2, 3], "level={level}: span 1 already removed on try 1");
+
+            fs::remove_dir(&tdv_blocker).unwrap();
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 1);
+            assert_eq!(follower.delete_subquery_cache_len(), 0);
+
+            let remaining: Vec<i64> = db
+                .query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(remaining, vec![3], "level={level}: only span 3 must remain");
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A later Raft entry with the exact same span-DELETE SQL evaluates its subquery fresh, other
+    /// tables (custom and relational) keep nothing in the cache, and both single-shot and streamed
+    /// snapshot installs drop all kept entries (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_cache_refreshes_on_later_entry_skips_other_tables_and_clears_on_snapshot_levels_1_to_3()
+    {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let del_sql = "DELETE FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+        for level in [1u32, 2, 3] {
+            let (dir, db, follower) =
+                apply_level_test_follower(&format!("del_subq_t4_scope_l{level}"));
+            follower.runtime.lock().unwrap().active_apply_level = level;
+
+            for tokens in [1u64, 2, 3] {
+                db.ingest_span(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: format!("s{tokens}"),
+                    input_tokens: tokens,
+                    start_ns: base_ns + tokens,
+                    end_ns: base_ns + tokens + 10,
+                    ..Span::default()
+                })
+                .unwrap();
+            }
+            db.query("CREATE TABLE ct_del_subq (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO ct_del_subq VALUES (1), (2), (3)")
+                .unwrap();
+            db.query("CREATE TABLE rel_del_subq (id INT PRIMARY KEY)")
+                .unwrap();
+            db.query("INSERT INTO rel_del_subq VALUES (1), (2), (3)")
+                .unwrap();
+
+            // Two identical span-DELETE entries in sequence: entry 1 retries once, then both apply.
+            let entries = vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                        .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                        .to_log_bytes(level),
+                },
+            ];
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries,
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply, "level={level}");
+
+            let staging = follower.persist_dir.join("applied_index.tmp");
+            fs::create_dir(&staging).unwrap();
+            assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+            assert_eq!(follower.delete_subquery_cache_len(), 1);
+            fs::remove_dir(&staging).unwrap();
+
+            // Entry 1 finishes with its cached answer (removing 1), drops the cache, and entry 2
+            // re-evaluates fresh (removing 2), leaving only 3.
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 2);
+            assert_eq!(follower.delete_subquery_cache_len(), 0);
+            let remaining_spans: Vec<i64> = db
+                .query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                remaining_spans,
+                vec![3],
+                "level={level}: later entry with identical SQL must evaluate fresh"
+            );
+
+            // Other tables (custom DELETE, custom ALTER DELETE WHERE, relational DELETE) and SELECT
+            // must keep nothing in the cache even when applied_index.tmp blocks save.
+            let other_entries = vec![
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "DELETE FROM ct_del_subq WHERE id = (SELECT min(id) FROM ct_del_subq)"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "ALTER TABLE ct_del_subq DELETE WHERE id = (SELECT min(id) FROM ct_del_subq)"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 5,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "DELETE FROM rel_del_subq WHERE id = (SELECT min(id) FROM rel_del_subq)"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 6,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(
+                        1,
+                        "SELECT input_tokens FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)"
+                            .into(),
+                        None,
+                    )
+                    .to_log_bytes(level),
+                },
+            ];
+            let ae2 = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 2,
+                prev_log_term: 1,
+                entries: other_entries,
+                leader_commit: 6,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae2).unwrap();
+            assert!(resp.success && should_apply, "level={level}");
+
+            fs::create_dir(&staging).unwrap();
+            assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+            assert_eq!(
+                follower.delete_subquery_cache_len(),
+                0,
+                "level={level}: custom/relational deletes and SELECT must keep nothing in cache"
+            );
+            fs::remove_dir(&staging).unwrap();
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 6);
+            assert_eq!(follower.delete_subquery_cache_len(), 0);
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+
+            // Both single-shot and streamed snapshot installs must drop all kept entries.
+            for streamed in [false, true] {
+                let (sdir, sdb, sgroup) = apply_level_test_follower(&format!(
+                    "del_subq_t4_snap_{streamed}_l{level}"
+                ));
+                sgroup.runtime.lock().unwrap().active_apply_level = level;
+                for tokens in [1u64, 2] {
+                    sdb.ingest_span(Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: format!("sn{tokens}"),
+                        input_tokens: tokens,
+                        start_ns: base_ns + tokens,
+                        end_ns: base_ns + tokens + 10,
+                        ..Span::default()
+                    })
+                    .unwrap();
+                }
+                let ae_del = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                            .to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) =
+                    sgroup.handle_append_entries_deferred(&ae_del).unwrap();
+                assert!(resp.success && should_apply);
+                let staging = sgroup.persist_dir.join("applied_index.tmp");
+                fs::create_dir(&staging).unwrap();
+                assert!(matches!(sgroup.apply_committed(), Err(DbError::Io(_))));
+                assert_eq!(sgroup.delete_subquery_cache_len(), 1);
+                fs::remove_dir(&staging).unwrap();
+
+                let snap_span = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "from_snap".into(),
+                    input_tokens: 99,
+                    start_ns: base_ns + 99,
+                    end_ns: base_ns + 109,
+                    ..Span::default()
+                };
+                if streamed {
+                    let chunk = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 0,
+                        chunk_seq: 0,
+                        total_chunks: 1,
+                        applied_index: 5,
+                        fencing_term: 2,
+                        fencing_leader_id: 1,
+                        spans: vec![snap_span],
+                        scores: Vec::new(),
+                        custom_tables_chunk_json: None,
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                        lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
+                        shredded_keys: None,
+                    };
+                    let req = InstallSnapshotReq {
+                        term: 2,
+                        leader_id: 1,
+                        last_included_index: 5,
+                        last_included_term: 2,
+                        data: chunk.to_bytes_at_level(Some(level)),
+                    };
+                    assert!(sgroup
+                        .handle_install_snapshot_chunk(&req, 0, 1, true)
+                        .unwrap()
+                        .success);
+                } else {
+                    let snap = ShardSnapshotPayload {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 0,
+                        applied_index: 5,
+                        fencing_term: 2,
+                        fencing_leader_id: 1,
+                        spans: vec![snap_span],
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
+                    };
+                    let req = InstallSnapshotReq {
+                        term: 2,
+                        leader_id: 1,
+                        last_included_index: 5,
+                        last_included_term: 2,
+                        data: snap.to_bytes_at_level(Some(level)),
+                    };
+                    assert!(sgroup.handle_install_snapshot(&req).unwrap().success);
+                }
+                assert_eq!(
+                    sgroup.delete_subquery_cache_len(),
+                    0,
+                    "level={level} streamed={streamed}: snapshot install must drop cached subqueries"
+                );
+
+                drop(sgroup);
+                drop(sdb);
+                let _ = fs::remove_dir_all(&sdir);
+            }
+        }
+    }
+
+    /// While cold segments are detached (`has_pending_cold_segments()`), a replicated span DELETE
+    /// with a subquery must cache nothing before halting on detached cold segments; once the cold
+    /// object store is attached, the retry evaluates fresh against the full span set so trace T
+    /// (whose error span lived in the detached cold file and whose good span lived locally) stays
+    /// whole under `NOT IN` (levels 2 and 3).
+    #[test]
+    fn span_delete_subquery_does_not_cache_while_cold_segments_detached_levels_2_and_3() -> Result<()>
+    {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        let old_ns = 1_700_000_000_000_000_000u64;
+        let sql_variants = [
+            (
+                "delete_from",
+                "DELETE FROM spans WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE status = 'ERROR')",
+            ),
+            (
+                "alter_delete_where",
+                "ALTER TABLE spans DELETE WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE status = 'ERROR')",
+            ),
+        ];
+
+        for level in [2u32, 3] {
+            for (tag, sql) in sql_variants {
+                let dir = temp_dir(&format!("del_subq_t5_cold_{tag}_l{level}"));
+                let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+                let trace_t = TraceId::new_random();
+                let trace_other = TraceId::new_random();
+
+                // Seed trace T's error span and tier it to the cold object store.
+                {
+                    let mut cfg = DbConfig::new(dir.join("db"));
+                    cfg.cold_store = Some(cold.clone());
+                    let db = TrajectDb::open(cfg)?;
+                    db.ingest_span(Span {
+                        trace_id: trace_t,
+                        span_id: SpanId::new_random(),
+                        name: "t_error_cold".into(),
+                        status: crate::SpanStatus::Error,
+                        start_ns: old_ns,
+                        end_ns: old_ns + 1000,
+                        ..Span::default()
+                    })?;
+                    db.flush()?;
+                    db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                        policy_id: "del_subq_detached_cold".into(),
+                        warm_after_secs: Some(60),
+                        cold_after_secs: Some(3600),
+                        tape_after_secs: None,
+                        expire_after_secs: None,
+                        keep_eval_scores_forever: true,
+                        created_ns: old_ns,
+                        rules: Vec::new(),
+                    })?;
+                    let moved =
+                        db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+                    assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+                }
+
+                // Reopen without cold_store so trace T's error span is in a detached cold file,
+                // then store trace T's good span and an unrelated trace locally.
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+                assert!(db.has_pending_cold_segments()?);
+                db.ingest_span(Span {
+                    trace_id: trace_t,
+                    span_id: SpanId::new_random(),
+                    name: "t_good_local".into(),
+                    status: crate::SpanStatus::Ok,
+                    start_ns: old_ns + 2000,
+                    end_ns: old_ns + 3000,
+                    ..Span::default()
+                })?;
+                db.ingest_span(Span {
+                    trace_id: trace_other,
+                    span_id: SpanId::new_random(),
+                    name: "other_local".into(),
+                    status: crate::SpanStatus::Ok,
+                    start_ns: old_ns + 4000,
+                    end_ns: old_ns + 5000,
+                    ..Span::default()
+                })?;
+                db.flush()?;
+                assert!(db.has_pending_cold_segments()?);
+
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(level);
+                let follower = ShardRaftGroup::open(cfg)?;
+                follower.runtime.lock().unwrap().active_apply_level = level;
+
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, sql.to_string(), None)
+                            .to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+                assert!(resp.success && should_apply, "level={level} tag={tag}");
+
+                // First try halts on detached cold segments and must cache nothing.
+                let err = follower
+                    .apply_committed()
+                    .expect_err("detached cold segment must halt replicated span DELETE");
+                assert!(
+                    matches!(err, DbError::Storage(_)),
+                    "level={level} tag={tag}: {err:?}"
+                );
+                assert_eq!(follower.last_applied_index(), 0);
+                assert_eq!(
+                    follower.delete_subquery_cache_len(),
+                    0,
+                    "level={level} tag={tag}: must not cache subquery while cold segments are detached"
+                );
+                assert!(db.is_multi_raft_apply_halted());
+
+                // Attach cold store and retry: subquery re-evaluates against full spans, finding
+                // trace T's error span, so trace T stays whole and only `other_local` is deleted.
+                db.attach_cold_object_store(cold.clone())?;
+                assert!(!db.has_pending_cold_segments()?);
+                follower.apply_committed()?;
+                assert_eq!(follower.last_applied_index(), 1);
+                assert!(!db.is_multi_raft_apply_halted());
+                assert_eq!(follower.delete_subquery_cache_len(), 0);
+
+                let remaining: Vec<String> = db
+                    .query("SELECT name FROM spans ORDER BY name")?
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    remaining,
+                    vec!["t_error_cold".to_string(), "t_good_local".to_string()],
+                    "level={level} tag={tag}: trace T must stay whole after cold store attaches"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// Persisted span DELETE subquery cache survives full server restarts (reopening both
+    /// `TrajectDb` and `ShardRaftGroup`) across scalar `ExecuteDdl`, `/api/v1/query`, `/`,
+    /// `ALTER TABLE observations DELETE WHERE`, two `DELETE WHERE` actions in one `ALTER TABLE`,
+    /// and mid-delete segment `.tdv` failure (`IN`), removes `delete_subquery_cache.state` once
+    /// `applied_index.state` advances, removes stale files on open, and clears files on both
+    /// single-shot and streamed snapshot installs (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_cache_persists_across_reopen_and_cleans_up_levels_1_to_3() {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let mut json_headers = BTreeMap::new();
+        json_headers.insert("content-type".to_string(), "application/json".to_string());
+
+        let make_span = |tokens: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("tok_{tokens}"),
+            input_tokens: tokens,
+            start_ns: base_ns + tokens,
+            end_ns: base_ns + tokens + 10,
+            ..Span::default()
+        };
+        let read_tokens = |db: &TrajectDb| -> Vec<i64> {
+            db.query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+        let open_follower = |dir: &Path, level: u32| -> (Arc<TrajectDb>, Arc<ShardRaftGroup>) {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:1".to_string());
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                peers,
+                dir.join("follower_raft"),
+                db.clone(),
+            );
+            cfg.apply_level_max_override = Some(level);
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            follower.runtime.lock().unwrap().active_apply_level = level;
+            (db, follower)
+        };
+
+        let del_sql = "DELETE FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+        let alter_obs_sql =
+            "ALTER TABLE observations DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+        let double_alter_sql = concat!(
+            "ALTER TABLE spans ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans), ",
+            "DELETE WHERE input_tokens = (SELECT min(input_tokens) FROM spans)"
+        );
+
+        type ReopenVariant = (&'static str, MultiRaftCmd, Vec<u64>, Vec<i64>, usize);
+        let variants: Vec<ReopenVariant> = vec![
+            (
+                "execute_ddl",
+                MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None),
+                vec![1, 2, 3],
+                vec![2, 3],
+                1,
+            ),
+            (
+                "http_query",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(format!(r#"{{"query":"{del_sql}"}}"#).as_bytes()),
+                    headers: json_headers.clone(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+                vec![1, 2, 3],
+                vec![2, 3],
+                1,
+            ),
+            (
+                "http_ch",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(del_sql.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                },
+                vec![1, 2, 3],
+                vec![2, 3],
+                1,
+            ),
+            (
+                "alter_observations",
+                MultiRaftCmd::execute_ddl(1, alter_obs_sql.to_string(), None),
+                vec![1, 2, 3],
+                vec![2, 3],
+                1,
+            ),
+            (
+                "double_alter_spans",
+                MultiRaftCmd::execute_ddl(1, double_alter_sql.to_string(), None),
+                vec![1, 2, 3, 4, 5],
+                vec![3, 4, 5],
+                2,
+            ),
+        ];
+
+        for level in [1u32, 2, 3] {
+            for (tag, cmd, initial_tokens, expected_remaining, expected_entries) in &variants {
+                let dir = temp_dir(&format!("del_subq_t6_reopen_{tag}_l{level}"));
+                let cache_path;
+                let staging_path;
+                {
+                    let (db, follower) = open_follower(&dir, level);
+                    for &tokens in initial_tokens {
+                        db.ingest_span(make_span(tokens)).unwrap();
+                    }
+                    db.flush().unwrap();
+
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    let (resp, should_apply) =
+                        follower.handle_append_entries_deferred(&ae).unwrap();
+                    assert!(resp.success && should_apply, "level={level} tag={tag}");
+
+                    staging_path = follower.persist_dir.join("applied_index.tmp");
+                    cache_path = follower.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                    fs::create_dir(&staging_path).unwrap();
+                    let err = follower
+                        .apply_committed()
+                        .expect_err("applied_index.tmp must block watermark save");
+                    assert!(
+                        matches!(err, DbError::Io(_)),
+                        "level={level} tag={tag}: {err:?}"
+                    );
+                    assert_eq!(follower.last_applied_index(), 0);
+                    assert!(
+                        cache_path.exists(),
+                        "level={level} tag={tag}: cache file must exist on disk after try 1"
+                    );
+                    assert_eq!(follower.delete_subquery_cache_len(), *expected_entries);
+                    assert_eq!(read_tokens(&db), *expected_remaining);
+                }
+
+                // Reopen both database and Raft shard group after the interrupted first try.
+                {
+                    let (db2, follower2) = open_follower(&dir, level);
+                    assert_eq!(
+                        follower2.delete_subquery_cache_len(),
+                        *expected_entries,
+                        "level={level} tag={tag}: cache must reload on reopen"
+                    );
+                    // Deliver commit watermark from leader (commit_index is volatile in Raft).
+                    let ae_commit = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 1,
+                        prev_log_term: 1,
+                        entries: Vec::new(),
+                        leader_commit: 1,
+                    };
+                    let (resp, should_apply) =
+                        follower2.handle_append_entries_deferred(&ae_commit).unwrap();
+                    assert!(resp.success && should_apply, "level={level} tag={tag}");
+
+                    // One more blocked retry after reopen must still keep the exact same spans.
+                    assert!(matches!(follower2.apply_committed(), Err(DbError::Io(_))));
+                    assert_eq!(read_tokens(&db2), *expected_remaining);
+                    assert!(cache_path.exists());
+
+                    fs::remove_dir(&staging_path).unwrap();
+                    follower2.apply_committed().unwrap();
+                    assert_eq!(follower2.last_applied_index(), 1);
+                    assert_eq!(follower2.delete_subquery_cache_len(), 0);
+                    assert!(
+                        !cache_path.exists(),
+                        "level={level} tag={tag}: cache file must be removed once entry completes"
+                    );
+                    assert_eq!(
+                        read_tokens(&db2),
+                        *expected_remaining,
+                        "level={level} tag={tag}: remaining spans must match after reopen"
+                    );
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Reopen after a mid-delete segment `.tdv` failure on an `IN (SELECT ...)` subquery.
+            {
+                let dir = temp_dir(&format!("del_subq_t6_in_reopen_l{level}"));
+                let err_trace = TraceId::new_random();
+                let other_a = TraceId::new_random();
+                let other_b = TraceId::new_random();
+                let segs_dir = dir.join("db").join("segments");
+                let tdv_blocker = segs_dir.join("seg_00000002.tseg.tdv");
+                let cache_path;
+                {
+                    let (db, follower) = open_follower(&dir, level);
+                    db.ingest_span(Span {
+                        trace_id: err_trace,
+                        span_id: SpanId::new_random(),
+                        name: "err_span".into(),
+                        status: crate::SpanStatus::Error,
+                        start_ns: base_ns + 1,
+                        end_ns: base_ns + 10,
+                        ..Span::default()
+                    })
+                    .unwrap();
+                    db.flush().unwrap();
+                    for (tid, name, off) in [
+                        (err_trace, "err_trace_good_span", 20u64),
+                        (other_a, "other_a", 30u64),
+                        (other_b, "other_b", 40u64),
+                    ] {
+                        db.ingest_span(Span {
+                            trace_id: tid,
+                            span_id: SpanId::new_random(),
+                            name: name.into(),
+                            status: crate::SpanStatus::Ok,
+                            start_ns: base_ns + off,
+                            end_ns: base_ns + off + 10,
+                            ..Span::default()
+                        })
+                        .unwrap();
+                    }
+                    db.flush().unwrap();
+                    fs::create_dir(&tdv_blocker).unwrap();
+
+                    let cmd = MultiRaftCmd::execute_ddl(
+                        1,
+                        "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE status = 'ERROR')"
+                            .into(),
+                        None,
+                    );
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: cmd.to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    let (resp, should_apply) =
+                        follower.handle_append_entries_deferred(&ae).unwrap();
+                    assert!(resp.success && should_apply);
+                    cache_path = follower.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                    assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+                    assert!(cache_path.exists());
+                    assert_eq!(
+                        db.query("SELECT COUNT(*) FROM spans WHERE status = 'ERROR'")
+                            .unwrap()
+                            .rows[0][0]
+                            .as_i64(),
+                        Some(0)
+                    );
+                }
+
+                fs::remove_dir(&tdv_blocker).unwrap();
+                {
+                    let (db2, follower2) = open_follower(&dir, level);
+                    assert_eq!(follower2.delete_subquery_cache_len(), 1);
+                    let ae_commit = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 1,
+                        prev_log_term: 1,
+                        entries: Vec::new(),
+                        leader_commit: 1,
+                    };
+                    assert!(follower2
+                        .handle_append_entries_deferred(&ae_commit)
+                        .unwrap()
+                        .0
+                        .success);
+                    follower2.apply_committed().unwrap();
+                    assert_eq!(follower2.last_applied_index(), 1);
+                    assert!(!cache_path.exists());
+                    let remaining: Vec<String> = db2
+                        .query("SELECT name FROM spans ORDER BY name")
+                        .unwrap()
+                        .rows
+                        .into_iter()
+                        .map(|r| r[0].as_str().unwrap().to_string())
+                        .collect();
+                    assert_eq!(
+                        remaining,
+                        vec!["other_a".to_string(), "other_b".to_string()],
+                        "level={level}: reopened IN subquery must remove remaining error-trace span"
+                    );
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Stale file cleanup on open when entry index <= persisted applied_index.
+            {
+                let dir = temp_dir(&format!("del_subq_t6_stale_open_l{level}"));
+                let cache_path;
+                {
+                    let (db, follower) = open_follower(&dir, level);
+                    for tokens in [1u64, 2, 3] {
+                        db.ingest_span(make_span(tokens)).unwrap();
+                    }
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                                .to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    assert!(follower.handle_append_entries_deferred(&ae).unwrap().0.success);
+                    let staging = follower.persist_dir.join("applied_index.tmp");
+                    fs::create_dir(&staging).unwrap();
+                    assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+                    cache_path = follower.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                    assert!(cache_path.exists());
+                    let saved_bytes = fs::read(&cache_path).unwrap();
+                    fs::remove_dir(&staging).unwrap();
+                    follower.apply_committed().unwrap();
+                    assert!(!cache_path.exists());
+                    // Simulate a crash after applied_index.state=1 was saved but before removal.
+                    fs::write(&cache_path, &saved_bytes).unwrap();
+                    assert!(cache_path.exists());
+                }
+                {
+                    let (_db2, follower2) = open_follower(&dir, level);
+                    assert_eq!(follower2.last_applied_index(), 1);
+                    assert_eq!(follower2.delete_subquery_cache_len(), 0);
+                    assert!(
+                        !cache_path.exists(),
+                        "level={level}: stale cache file with index <= applied_index must be removed on open"
+                    );
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Both single-shot and streamed snapshot installs remove the persisted cache file.
+            for streamed in [false, true] {
+                let dir = temp_dir(&format!("del_subq_t6_snap_file_{streamed}_l{level}"));
+                let (db, sgroup) = open_follower(&dir, level);
+                for tokens in [1u64, 2] {
+                    db.ingest_span(make_span(tokens)).unwrap();
+                }
+                let ae_del = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                            .to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                assert!(sgroup.handle_append_entries_deferred(&ae_del).unwrap().0.success);
+                let staging = sgroup.persist_dir.join("applied_index.tmp");
+                let cache_path = sgroup.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                fs::create_dir(&staging).unwrap();
+                assert!(matches!(sgroup.apply_committed(), Err(DbError::Io(_))));
+                assert!(cache_path.exists());
+                fs::remove_dir(&staging).unwrap();
+
+                let snap_span = make_span(99);
+                if streamed {
+                    let chunk = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 0,
+                        chunk_seq: 0,
+                        total_chunks: 1,
+                        applied_index: 5,
+                        fencing_term: 2,
+                        fencing_leader_id: 1,
+                        spans: vec![snap_span],
+                        scores: Vec::new(),
+                        custom_tables_chunk_json: None,
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                        lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
+                        shredded_keys: None,
+                    };
+                    let req = InstallSnapshotReq {
+                        term: 2,
+                        leader_id: 1,
+                        last_included_index: 5,
+                        last_included_term: 2,
+                        data: chunk.to_bytes_at_level(Some(level)),
+                    };
+                    assert!(sgroup
+                        .handle_install_snapshot_chunk(&req, 0, 1, true)
+                        .unwrap()
+                        .success);
+                } else {
+                    let snap = ShardSnapshotPayload {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 0,
+                        applied_index: 5,
+                        fencing_term: 2,
+                        fencing_leader_id: 1,
+                        spans: vec![snap_span],
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
+                    };
+                    let req = InstallSnapshotReq {
+                        term: 2,
+                        leader_id: 1,
+                        last_included_index: 5,
+                        last_included_term: 2,
+                        data: snap.to_bytes_at_level(Some(level)),
+                    };
+                    assert!(sgroup.handle_install_snapshot(&req).unwrap().success);
+                }
+                assert_eq!(sgroup.delete_subquery_cache_len(), 0);
+                assert!(
+                    !cache_path.exists(),
+                    "level={level} streamed={streamed}: snapshot install must remove cache file"
+                );
+                drop(sgroup);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Re-run Test 5 (detached cold file + `NOT IN`), reopening both `TrajectDb` and
+    /// `ShardRaftGroup` after the first halted attempt: no cache file is written while cold
+    /// segments are detached, and after reopening and attaching the cold store, trace T stays
+    /// whole and no cache file remains on disk (levels 2 and 3).
+    #[test]
+    fn span_delete_subquery_detached_cold_reopen_does_not_persist_cache_levels_2_and_3()
+    -> Result<()> {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        let old_ns = 1_700_000_000_000_000_000u64;
+        let sql_variants = [
+            (
+                "delete_from",
+                "DELETE FROM spans WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE status = 'ERROR')",
+            ),
+            (
+                "alter_delete_where",
+                "ALTER TABLE spans DELETE WHERE trace_id NOT IN (SELECT trace_id FROM spans WHERE status = 'ERROR')",
+            ),
+        ];
+
+        for level in [2u32, 3] {
+            for (tag, sql) in sql_variants {
+                let dir = temp_dir(&format!("del_subq_t6_cold_reopen_{tag}_l{level}"));
+                let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+                let trace_t = TraceId::new_random();
+                let trace_other = TraceId::new_random();
+
+                {
+                    let mut cfg = DbConfig::new(dir.join("db"));
+                    cfg.cold_store = Some(cold.clone());
+                    let db = TrajectDb::open(cfg)?;
+                    db.ingest_span(Span {
+                        trace_id: trace_t,
+                        span_id: SpanId::new_random(),
+                        name: "t_error_cold".into(),
+                        status: crate::SpanStatus::Error,
+                        start_ns: old_ns,
+                        end_ns: old_ns + 1000,
+                        ..Span::default()
+                    })?;
+                    db.flush()?;
+                    db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                        policy_id: "del_subq_detached_cold_reopen".into(),
+                        warm_after_secs: Some(60),
+                        cold_after_secs: Some(3600),
+                        tape_after_secs: None,
+                        expire_after_secs: None,
+                        keep_eval_scores_forever: true,
+                        created_ns: old_ns,
+                        rules: Vec::new(),
+                    })?;
+                    let moved =
+                        db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+                    assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+                }
+
+                let cache_path;
+                {
+                    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+                    assert!(db.has_pending_cold_segments()?);
+                    db.ingest_span(Span {
+                        trace_id: trace_t,
+                        span_id: SpanId::new_random(),
+                        name: "t_good_local".into(),
+                        status: crate::SpanStatus::Ok,
+                        start_ns: old_ns + 2000,
+                        end_ns: old_ns + 3000,
+                        ..Span::default()
+                    })?;
+                    db.ingest_span(Span {
+                        trace_id: trace_other,
+                        span_id: SpanId::new_random(),
+                        name: "other_local".into(),
+                        status: crate::SpanStatus::Ok,
+                        start_ns: old_ns + 4000,
+                        end_ns: old_ns + 5000,
+                        ..Span::default()
+                    })?;
+                    db.flush()?;
+
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db.clone(),
+                    );
+                    cfg.apply_level_max_override = Some(level);
+                    let follower = ShardRaftGroup::open(cfg)?;
+                    follower.runtime.lock().unwrap().active_apply_level = level;
+                    cache_path = follower.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, sql.to_string(), None)
+                                .to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+                    assert!(resp.success && should_apply, "level={level} tag={tag}");
+
+                    let err = follower
+                        .apply_committed()
+                        .expect_err("detached cold segment must halt replicated span DELETE");
+                    assert!(matches!(err, DbError::Storage(_)));
+                    assert_eq!(follower.last_applied_index(), 0);
+                    assert_eq!(follower.delete_subquery_cache_len(), 0);
+                    assert!(
+                        !cache_path.exists(),
+                        "level={level} tag={tag}: must not write cache file while cold segments are detached"
+                    );
+                }
+
+                // Reopen server, attach cold store, and retry.
+                {
+                    let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+                    assert!(db2.has_pending_cold_segments()?);
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db2.clone(),
+                    );
+                    cfg.apply_level_max_override = Some(level);
+                    let follower2 = ShardRaftGroup::open(cfg)?;
+                    follower2.runtime.lock().unwrap().active_apply_level = level;
+                    assert!(!cache_path.exists());
+                    assert_eq!(follower2.delete_subquery_cache_len(), 0);
+
+                    db2.attach_cold_object_store(cold.clone())?;
+                    assert!(!db2.has_pending_cold_segments()?);
+                    let ae_commit = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 1,
+                        prev_log_term: 1,
+                        entries: Vec::new(),
+                        leader_commit: 1,
+                    };
+                    assert!(follower2
+                        .handle_append_entries_deferred(&ae_commit)?
+                        .0
+                        .success);
+                    follower2.apply_committed()?;
+                    assert_eq!(follower2.last_applied_index(), 1);
+                    assert_eq!(follower2.delete_subquery_cache_len(), 0);
+                    assert!(
+                        !cache_path.exists(),
+                        "level={level} tag={tag}: cache file must be gone after entry completes"
+                    );
+
+                    let remaining: Vec<String> = db2
+                        .query("SELECT name FROM spans ORDER BY name")?
+                        .rows
+                        .into_iter()
+                        .map(|r| r[0].as_str().unwrap().to_string())
+                        .collect();
+                    assert_eq!(
+                        remaining,
+                        vec!["t_error_cold".to_string(), "t_good_local".to_string()],
+                        "level={level} tag={tag}: trace T must stay whole after reopen and cold attach"
+                    );
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// With a master key configured, `delete_subquery_cache.state` is AEAD-sealed on disk and
+    /// contains no plaintext subquery value, both when created under encryption and when
+    /// encryption is switched on over an existing plaintext shard directory (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_cache_encrypted_and_tde_migration_hides_plaintext_levels_1_to_3() {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let master_key = [0x5Au8; 32];
+        let canary = "alpha_canary_marker_739182645";
+        let keep_b = "beta_keep_marker_111111111";
+        let keep_c = "gamma_keep_marker_222222222";
+        let del_sql = "DELETE FROM spans WHERE name = (SELECT min(name) FROM spans)";
+
+        let make_named_span = |name: &str, off: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.to_string(),
+            input_tokens: off,
+            start_ns: base_ns + off,
+            end_ns: base_ns + off + 10,
+            ..Span::default()
+        };
+        let read_names = |db: &TrajectDb| -> Vec<String> {
+            db.query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        for level in [1u32, 2, 3] {
+            // Part A: store encrypted from the start (both group+db KeyRing and db-only KeyRing).
+            for set_raft_kr in [true, false] {
+                let dir = temp_dir(&format!(
+                    "del_subq_t6_enc_rkr_{set_raft_kr}_l{level}"
+                ));
+                let cache_path;
+                let staging_path;
+                {
+                    let kr = KeyRing::new(1, master_key);
+                    let mut db_cfg = DbConfig::new(dir.join("db"));
+                    db_cfg.key_ring = Some(kr.clone());
+                    let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                    for (idx, name) in [canary, keep_b, keep_c].iter().enumerate() {
+                        db.ingest_span(make_named_span(name, idx as u64 + 1)).unwrap();
+                    }
+                    db.flush().unwrap();
+
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db.clone(),
+                    );
+                    if set_raft_kr {
+                        cfg = cfg.with_key_ring(kr.clone());
+                    }
+                    cfg.apply_level_max_override = Some(level);
+                    let follower = ShardRaftGroup::open(cfg).unwrap();
+                    follower.runtime.lock().unwrap().active_apply_level = level;
+
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                                .to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    assert!(follower.handle_append_entries_deferred(&ae).unwrap().0.success);
+
+                    staging_path = follower.persist_dir.join("applied_index.tmp");
+                    cache_path = follower.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                    fs::create_dir(&staging_path).unwrap();
+                    assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+                    assert!(cache_path.exists());
+                    let raw = fs::read(&cache_path).unwrap();
+                    assert!(
+                        is_aead_envelope(&raw),
+                        "level={level} set_raft_kr={set_raft_kr}: cache file must be AEAD-sealed"
+                    );
+                    assert!(
+                        !raw.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                        "level={level} set_raft_kr={set_raft_kr}: sealed cache file must contain no plaintext value"
+                    );
+                    assert_eq!(read_names(&db), vec![keep_b.to_string(), keep_c.to_string()]);
+                }
+
+                // Reopen encrypted store and finish the entry from the sealed cache file.
+                {
+                    let kr = KeyRing::new(1, master_key);
+                    let mut db_cfg = DbConfig::new(dir.join("db"));
+                    db_cfg.key_ring = Some(kr.clone());
+                    let db2 = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db2.clone(),
+                    );
+                    if set_raft_kr {
+                        cfg = cfg.with_key_ring(kr.clone());
+                    }
+                    cfg.apply_level_max_override = Some(level);
+                    let follower2 = ShardRaftGroup::open(cfg).unwrap();
+                    follower2.runtime.lock().unwrap().active_apply_level = level;
+                    assert_eq!(follower2.delete_subquery_cache_len(), 1);
+
+                    let ae_commit = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 1,
+                        prev_log_term: 1,
+                        entries: Vec::new(),
+                        leader_commit: 1,
+                    };
+                    assert!(follower2
+                        .handle_append_entries_deferred(&ae_commit)
+                        .unwrap()
+                        .0
+                        .success);
+                    fs::remove_dir(&staging_path).unwrap();
+                    follower2.apply_committed().unwrap();
+                    assert_eq!(follower2.last_applied_index(), 1);
+                    assert!(!cache_path.exists());
+                    assert_eq!(read_names(&db2), vec![keep_b.to_string(), keep_c.to_string()]);
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Part B: encryption switched on (`migrate_legacy_plaintext_raft = true`) seals an
+            // existing plaintext `delete_subquery_cache.state` file on open.
+            {
+                let dir = temp_dir(&format!("del_subq_t6_tde_switchon_l{level}"));
+                let cache_path;
+                let staging_path;
+                {
+                    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                    for (idx, name) in [canary, keep_b, keep_c].iter().enumerate() {
+                        db.ingest_span(make_named_span(name, idx as u64 + 1)).unwrap();
+                    }
+                    db.flush().unwrap();
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db.clone(),
+                    );
+                    cfg.apply_level_max_override = Some(level);
+                    let follower = ShardRaftGroup::open(cfg).unwrap();
+                    follower.runtime.lock().unwrap().active_apply_level = level;
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                                .to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    assert!(follower.handle_append_entries_deferred(&ae).unwrap().0.success);
+                    staging_path = follower.persist_dir.join("applied_index.tmp");
+                    cache_path = follower.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                    fs::create_dir(&staging_path).unwrap();
+                    assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+                    let raw_plain = fs::read(&cache_path).unwrap();
+                    assert!(raw_plain.starts_with(DELETE_SUBQUERY_CACHE_MAGIC));
+                    assert!(
+                        raw_plain.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                        "level={level}: sanity check that plaintext cache holds canary before TDE switch-on"
+                    );
+                }
+
+                // Switch KMS encryption on for the Raft shard directory on reopen.
+                {
+                    let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                    let kr = KeyRing::new(1, master_key);
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db2.clone(),
+                    )
+                    .with_key_ring(kr);
+                    cfg.migrate_legacy_plaintext_raft = true;
+                    cfg.apply_level_max_override = Some(level);
+                    let follower2 = ShardRaftGroup::open(cfg).unwrap();
+                    follower2.runtime.lock().unwrap().active_apply_level = level;
+
+                    let raw_enc = fs::read(&cache_path).unwrap();
+                    assert!(
+                        is_aead_envelope(&raw_enc),
+                        "level={level}: TDE switch-on must seal existing delete_subquery_cache.state"
+                    );
+                    assert!(
+                        !raw_enc.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                        "level={level}: TDE switch-on must leave zero plaintext values in cache file"
+                    );
+                    assert_eq!(follower2.delete_subquery_cache_len(), 1);
+
+                    let ae_commit = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 1,
+                        prev_log_term: 1,
+                        entries: Vec::new(),
+                        leader_commit: 1,
+                    };
+                    assert!(follower2
+                        .handle_append_entries_deferred(&ae_commit)
+                        .unwrap()
+                        .0
+                        .success);
+                    fs::remove_dir(&staging_path).unwrap();
+                    follower2.apply_committed().unwrap();
+                    assert_eq!(follower2.last_applied_index(), 1);
+                    assert!(!cache_path.exists());
+                    assert_eq!(read_names(&db2), vec![keep_b.to_string(), keep_c.to_string()]);
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// A locked master key, a failed cache-file write, or a damaged/corrupted cache file on disk
+    /// all fail with `DbError::Storage` before deleting any spans (writing no cache file on lock
+    /// or write error), and unlocking or clearing the fault lets the entry finish cleanly
+    /// (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_cache_locked_key_write_failure_and_damaged_file_levels_1_to_3() {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let master_key = [0xA5u8; 32];
+        let del_sql = "DELETE FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let mut json_headers = BTreeMap::new();
+        json_headers.insert("content-type".to_string(), "application/json".to_string());
+
+        let make_span = |tokens: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("tok_{tokens}"),
+            input_tokens: tokens,
+            start_ns: base_ns + tokens,
+            end_ns: base_ns + tokens + 10,
+            ..Span::default()
+        };
+        let read_tokens = |db: &TrajectDb| -> Vec<i64> {
+            db.query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        for level in [1u32, 2, 3] {
+            // Part A: locked master key across both ExecuteDdl and HTTP /api/v1/query.
+            let locked_cmds = [
+                (
+                    "execute_ddl",
+                    MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None),
+                ),
+                (
+                    "http_query",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 1,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(format!(r#"{{"query":"{del_sql}"}}"#).as_bytes()),
+                        headers: json_headers.clone(),
+                        auth_token: None,
+                        principal: Some(admin_rp.clone()),
+                    },
+                ),
+            ];
+            for (tag, cmd) in &locked_cmds {
+                let dir = temp_dir(&format!("del_subq_t6_locked_{tag}_l{level}"));
+                let kr = KeyRing::new(1, master_key);
+                let mut db_cfg = DbConfig::new(dir.join("db"));
+                db_cfg.key_ring = Some(kr.clone());
+                let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                for tokens in [1u64, 2, 3] {
+                    db.ingest_span(make_span(tokens)).unwrap();
+                }
+                db.flush().unwrap();
+
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db.clone(),
+                )
+                .with_key_ring(kr.clone());
+                cfg.apply_level_max_override = Some(level);
+                let follower = ShardRaftGroup::open(cfg).unwrap();
+                follower.runtime.lock().unwrap().active_apply_level = level;
+
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                assert!(follower.handle_append_entries_deferred(&ae).unwrap().0.success);
+
+                // Lock master key before apply: must fail with DbError::Storage, write no file,
+                // and delete no spans.
+                kr.lock_and_zeroize().unwrap();
+                assert!(kr.is_master_locked());
+                let cache_path = follower.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                let err = follower
+                    .apply_committed()
+                    .expect_err("locked master key must refuse span DELETE with subquery");
+                assert!(
+                    matches!(err, DbError::Storage(_)),
+                    "level={level} tag={tag}: expected DbError::Storage, got {err:?}"
+                );
+                assert_eq!(follower.last_applied_index(), 0);
+                assert_eq!(follower.delete_subquery_cache_len(), 0);
+                assert!(
+                    !cache_path.exists(),
+                    "level={level} tag={tag}: locked key must write no cache file"
+                );
+
+                // Unlock master key: confirm zero spans were deleted, then finish entry cleanly.
+                kr.restore_master_key(1, master_key).unwrap();
+                assert_eq!(
+                    read_tokens(&db),
+                    vec![1, 2, 3],
+                    "level={level} tag={tag}: no span may be deleted while key was locked"
+                );
+                follower.apply_committed().unwrap();
+                assert_eq!(follower.last_applied_index(), 1);
+                assert_eq!(follower.delete_subquery_cache_len(), 0);
+                assert!(!cache_path.exists());
+                assert_eq!(
+                    read_tokens(&db),
+                    vec![2, 3],
+                    "level={level} tag={tag}: entry must finish cleanly after unlocking key"
+                );
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Part B: failed cache-file write (`delete_subquery_cache.tmp` blocked by a directory).
+            {
+                let dir = temp_dir(&format!("del_subq_t6_write_fail_l{level}"));
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                for tokens in [1u64, 2, 3] {
+                    db.ingest_span(make_span(tokens)).unwrap();
+                }
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(level);
+                let follower = ShardRaftGroup::open(cfg).unwrap();
+                follower.runtime.lock().unwrap().active_apply_level = level;
+
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                            .to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                assert!(follower.handle_append_entries_deferred(&ae).unwrap().0.success);
+
+                let cache_path = follower.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                let tmp_blocker = cache_path.with_extension("tmp");
+                fs::create_dir(&tmp_blocker).unwrap();
+
+                let err = follower
+                    .apply_committed()
+                    .expect_err("failed cache write must halt before any delete");
+                assert!(
+                    matches!(err, DbError::Storage(_)),
+                    "level={level}: expected DbError::Storage on cache write failure, got {err:?}"
+                );
+                assert_eq!(follower.last_applied_index(), 0);
+                assert_eq!(follower.delete_subquery_cache_len(), 0);
+                assert!(!cache_path.exists());
+                assert_eq!(
+                    read_tokens(&db),
+                    vec![1, 2, 3],
+                    "level={level}: failed cache write must delete zero spans"
+                );
+
+                fs::remove_dir(&tmp_blocker).unwrap();
+                follower.apply_committed().unwrap();
+                assert_eq!(follower.last_applied_index(), 1);
+                assert!(!cache_path.exists());
+                assert_eq!(read_tokens(&db), vec![2, 3]);
+
+                drop(follower);
+                drop(db);
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Part C: damaged / corrupted cache file on disk (unencrypted bad CRC, encrypted
+            // plaintext rejection, and encrypted bit-flipped AEAD ciphertext), plus snapshot
+            // install clearing a damaged file.
+            for mode in ["unencrypted_corrupt", "encrypted_plaintext", "encrypted_bitflip"] {
+                let encrypted = mode != "unencrypted_corrupt";
+                let dir = temp_dir(&format!("del_subq_t6_damaged_{mode}_l{level}"));
+                let cache_path;
+                {
+                    let mut db_cfg = DbConfig::new(dir.join("db"));
+                    if encrypted {
+                        db_cfg.key_ring = Some(KeyRing::new(1, master_key));
+                    }
+                    let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                    for tokens in [1u64, 2, 3] {
+                        db.ingest_span(make_span(tokens)).unwrap();
+                    }
+                    db.flush().unwrap();
+
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db.clone(),
+                    );
+                    if encrypted {
+                        cfg = cfg.with_key_ring(KeyRing::new(1, master_key));
+                    }
+                    cfg.apply_level_max_override = Some(level);
+                    let follower = ShardRaftGroup::open(cfg).unwrap();
+                    follower.runtime.lock().unwrap().active_apply_level = level;
+
+                    let ae = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                                .to_log_bytes(level),
+                        }],
+                        leader_commit: 0,
+                    };
+                    assert!(follower.handle_append_entries_deferred(&ae).unwrap().0.success);
+                    cache_path = follower.persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                    match mode {
+                        "unencrypted_corrupt" | "encrypted_plaintext" => {
+                            fs::write(&cache_path, b"DSQC\x01\x00\x00\x00corrupted_payload")
+                                .unwrap();
+                        }
+                        "encrypted_bitflip" => {
+                            let kr_seal = KeyRing::new(1, master_key);
+                            let mut sealed = kr_seal
+                                .encrypt(&delete_subquery_cache_aad(0), b"DSQC\x01\x00\x00\x00")
+                                .unwrap();
+                            let last = sealed.len() - 1;
+                            sealed[last] ^= 0xFF;
+                            assert!(is_aead_envelope(&sealed));
+                            fs::write(&cache_path, &sealed).unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+
+                // Reopen: open succeeds so snapshot repair remains possible, but applying the
+                // span DELETE fails with DbError::Storage before deleting any spans.
+                {
+                    let mut db_cfg = DbConfig::new(dir.join("db"));
+                    if encrypted {
+                        db_cfg.key_ring = Some(KeyRing::new(1, master_key));
+                    }
+                    let db2 = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db2.clone(),
+                    );
+                    if encrypted {
+                        cfg = cfg.with_key_ring(KeyRing::new(1, master_key));
+                    }
+                    cfg.apply_level_max_override = Some(level);
+                    let follower2 = ShardRaftGroup::open(cfg).unwrap();
+                    follower2.runtime.lock().unwrap().active_apply_level = level;
+                    let ae_commit = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 1,
+                        prev_log_term: 1,
+                        entries: Vec::new(),
+                        leader_commit: 1,
+                    };
+                    assert!(follower2
+                        .handle_append_entries_deferred(&ae_commit)
+                        .unwrap()
+                        .0
+                        .success);
+                    let err = follower2
+                        .apply_committed()
+                        .expect_err("damaged cache file must fail with DbError::Storage");
+                    assert!(
+                        matches!(err, DbError::Storage(_)),
+                        "level={level} mode={mode}: expected DbError::Storage, got {err:?}"
+                    );
+                    assert!(
+                        err.to_string().contains(DELETE_SUBQUERY_CACHE_FILE),
+                        "level={level} mode={mode}: error must name cache file, got {err}"
+                    );
+                    assert!(
+                        err.to_string().contains(DELETE_SUBQUERY_CACHE_RECOVERY_HINT),
+                        "level={level} mode={mode}: error must include move-aside recovery guidance, got {err}"
+                    );
+                    assert_eq!(follower2.last_applied_index(), 0);
+                    assert_eq!(
+                        read_tokens(&db2),
+                        vec![1, 2, 3],
+                        "level={level} mode={mode}: damaged cache file must delete zero spans"
+                    );
+
+                    // Installing a snapshot clears the damaged cache file and heals the replica.
+                    let snap = ShardSnapshotPayload {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 0,
+                        applied_index: 5,
+                        fencing_term: 2,
+                        fencing_leader_id: 1,
+                        spans: vec![make_span(99)],
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        lww_tombstones: Vec::new(),
+                        geo_residency_policies: None,
+                    };
+                    let req = InstallSnapshotReq {
+                        term: 2,
+                        leader_id: 1,
+                        last_included_index: 5,
+                        last_included_term: 2,
+                        data: snap.to_bytes_at_level(Some(level)),
+                    };
+                    assert!(follower2.handle_install_snapshot(&req).unwrap().success);
+                    assert!(
+                        !cache_path.exists(),
+                        "level={level} mode={mode}: snapshot install must remove damaged cache file"
+                    );
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Switching KMS encryption on over a legacy plaintext shard directory containing a damaged
+    /// `delete_subquery_cache.state` (one flipped byte) seals the raw bytes without failing open,
+    /// leaves no plaintext value anywhere in the shard folder, fails closed with `DbError::Storage`
+    /// and move-aside recovery guidance on the next span `DELETE` with a subquery, and lets the
+    /// `DELETE` proceed once the file is moved aside (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_cache_damaged_plaintext_tde_switchon_and_move_aside_levels_1_to_3() {
+        fn dir_contains_bytes(root: &Path, needle: &[u8]) -> Option<PathBuf> {
+            let Ok(entries) = fs::read_dir(root) else {
+                return None;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(found) = dir_contains_bytes(&path, needle) {
+                        return Some(found);
+                    }
+                } else if let Ok(bytes) = fs::read(&path)
+                    && bytes.windows(needle.len()).any(|w| w == needle)
+                {
+                    return Some(path);
+                }
+            }
+            None
+        }
+
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let master_key = [0x6Bu8; 32];
+        let canary = "alpha_damaged_canary_847291635";
+        let keep_b = "beta_keep_marker_111111111";
+        let keep_c = "gamma_keep_marker_222222222";
+        let del_sql = "DELETE FROM spans WHERE name = (SELECT min(name) FROM spans)";
+
+        let make_named_span = |name: &str, off: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.to_string(),
+            input_tokens: off,
+            start_ns: base_ns + off,
+            end_ns: base_ns + off + 10,
+            ..Span::default()
+        };
+        let read_names = |db: &TrajectDb| -> Vec<String> {
+            db.query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        for level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("del_subq_damaged_tde_switchon_l{level}"));
+            let cache_path;
+            let persist_dir;
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                for (idx, name) in [canary, keep_b, keep_c].iter().enumerate() {
+                    db.ingest_span(make_named_span(name, idx as u64 + 1)).unwrap();
+                }
+                db.flush().unwrap();
+
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db.clone(),
+                );
+                cfg.apply_level_max_override = Some(level);
+                let follower = ShardRaftGroup::open(cfg).unwrap();
+                follower.runtime.lock().unwrap().active_apply_level = level;
+
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                            .to_log_bytes(level),
+                    }],
+                    leader_commit: 1,
+                };
+                assert!(follower.handle_append_entries_deferred(&ae).unwrap().0.success);
+
+                persist_dir = follower.persist_dir.clone();
+                let staging_path = persist_dir.join("applied_index.tmp");
+                cache_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                fs::create_dir(&staging_path).unwrap();
+                assert!(matches!(follower.apply_committed(), Err(DbError::Io(_))));
+                fs::remove_dir(&staging_path).unwrap();
+
+                let mut damaged = fs::read(&cache_path).unwrap();
+                assert!(damaged.starts_with(DELETE_SUBQUERY_CACHE_MAGIC));
+                assert!(
+                    damaged.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                    "level={level}: sanity check that plaintext cache holds canary before flip"
+                );
+                // Flip a single byte in the trailing CRC32C checksum.
+                let last = damaged.len() - 1;
+                damaged[last] ^= 0x01;
+                assert!(decode_delete_subquery_cache(&cache_path, &damaged).is_err());
+                fs::write(&cache_path, &damaged).unwrap();
+                assert_eq!(read_names(&db), vec![keep_b.to_string(), keep_c.to_string()]);
+            }
+
+            // Enable KMS encryption on reopen: shard must open cleanly, leave zero plaintext
+            // values anywhere in the shard directory, and stop the DELETE with DbError::Storage.
+            {
+                let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                let kr = KeyRing::new(1, master_key);
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db2.clone(),
+                )
+                .with_key_ring(kr);
+                cfg.migrate_legacy_plaintext_raft = true;
+                cfg.apply_level_max_override = Some(level);
+                let follower2 = ShardRaftGroup::open(cfg).unwrap();
+                follower2.runtime.lock().unwrap().active_apply_level = level;
+
+                assert!(persist_dir.join(RAFT_TDE_MARKER_FILE).exists());
+                assert!(!persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists());
+                assert!(cache_path.exists());
+                let raw_sealed = fs::read(&cache_path).unwrap();
+                assert!(
+                    is_aead_envelope(&raw_sealed),
+                    "level={level}: damaged plaintext cache must be sealed during TDE switch-on"
+                );
+                assert_eq!(
+                    dir_contains_bytes(&persist_dir, canary.as_bytes()),
+                    None,
+                    "level={level}: no plaintext value may remain anywhere in shard folder"
+                );
+                assert_eq!(follower2.delete_subquery_cache_len(), 0);
+
+                let ae_commit = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: Vec::new(),
+                    leader_commit: 1,
+                };
+                assert!(follower2
+                    .handle_append_entries_deferred(&ae_commit)
+                    .unwrap()
+                    .0
+                    .success);
+                let err = follower2
+                    .apply_committed()
+                    .expect_err("sealed damaged cache must refuse span DELETE with subquery");
+                assert!(
+                    matches!(err, DbError::Storage(_)),
+                    "level={level}: expected DbError::Storage, got {err:?}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(DELETE_SUBQUERY_CACHE_FILE),
+                    "level={level}: error must name cache file, got {msg}"
+                );
+                assert!(
+                    msg.contains(DELETE_SUBQUERY_CACHE_RECOVERY_HINT),
+                    "level={level}: error must include move-aside recovery guidance, got {msg}"
+                );
+                assert_eq!(follower2.last_applied_index(), 0);
+                assert_eq!(
+                    read_names(&db2),
+                    vec![keep_b.to_string(), keep_c.to_string()],
+                    "level={level}: failing closed must delete zero additional spans"
+                );
+            }
+
+            // Resuming an interrupted migration when the damaged file is already sealed must also
+            // succeed without bricking open.
+            {
+                fs::remove_file(persist_dir.join(RAFT_TDE_MARKER_FILE)).unwrap();
+                fs::write(
+                    persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE),
+                    b"TDE_MIGRATING1
+",
+                )
+                .unwrap();
+                let db_resume = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                let kr = KeyRing::new(1, master_key);
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db_resume.clone(),
+                )
+                .with_key_ring(kr);
+                cfg.migrate_legacy_plaintext_raft = true;
+                cfg.apply_level_max_override = Some(level);
+                let follower_resume = ShardRaftGroup::open(cfg).unwrap();
+                assert!(persist_dir.join(RAFT_TDE_MARKER_FILE).exists());
+                assert!(!persist_dir.join(RAFT_TDE_MIGRATING_MARKER_FILE).exists());
+                assert_eq!(follower_resume.delete_subquery_cache_len(), 0);
+            }
+
+            // Move the damaged file aside while stopped and start again: DELETE now succeeds.
+            fs::rename(&cache_path, dir.join("delete_subquery_cache.state.aside")).unwrap();
+            {
+                let db3 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+                let kr = KeyRing::new(1, master_key);
+                let mut peers = HashMap::new();
+                peers.insert(1u64, "127.0.0.1:1".to_string());
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    dir.join("follower_raft"),
+                    db3.clone(),
+                )
+                .with_key_ring(kr);
+                cfg.apply_level_max_override = Some(level);
+                let follower3 = ShardRaftGroup::open(cfg).unwrap();
+                follower3.runtime.lock().unwrap().active_apply_level = level;
+
+                let ae_commit = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: Vec::new(),
+                    leader_commit: 1,
+                };
+                assert!(follower3
+                    .handle_append_entries_deferred(&ae_commit)
+                    .unwrap()
+                    .0
+                    .success);
+                follower3.apply_committed().unwrap();
+                assert_eq!(follower3.last_applied_index(), 1);
+                assert!(!cache_path.exists());
+                assert_eq!(follower3.delete_subquery_cache_len(), 0);
+                // Because the cache was moved aside after the first attempt already removed
+                // `canary`, re-evaluating `min(name)` selects and removes `keep_b`.
+                assert_eq!(read_names(&db3), vec![keep_c.to_string()]);
+            }
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// On shard open with encryption enabled (`raft_tde.marker` present), a valid plaintext
+    /// `delete_subquery_cache.state` whose entries all have `index <= persisted_applied` is
+    /// removed automatically, whereas a plaintext file with any entry `index > persisted_applied`
+    /// or a bad CRC32C checksum stays refused with `DbError::Storage` and move-aside recovery
+    /// guidance (levels 1 to 3).
+    #[test]
+    fn span_delete_subquery_cache_plaintext_with_tde_marker_prunes_applied_and_refuses_pending_or_damaged_levels_1_to_3()
+    {
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let master_key = [0x7Cu8; 32];
+        let del_sql =
+            "DELETE FROM spans WHERE input_tokens = (SELECT min(input_tokens) FROM spans)";
+
+        let make_span = |tokens: u64| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("tok_{tokens}"),
+            input_tokens: tokens,
+            start_ns: base_ns + tokens,
+            end_ns: base_ns + tokens + 10,
+            ..Span::default()
+        };
+        let read_tokens = |db: &TrajectDb| -> Vec<i64> {
+            db.query("SELECT input_tokens FROM spans ORDER BY input_tokens")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+        let make_entry = |index: u64, val: i64| {
+            (
+                SpanDeleteSubqueryCacheKey {
+                    index,
+                    term: 1,
+                    step: 0,
+                    call_within_step: 0,
+                    subquery_order: 0,
+                    sql_text_hash: [index as u8; 32],
+                },
+                CachedSpanDeleteSubquery {
+                    columns_len: 1,
+                    rows: Arc::new(vec![vec![JsonValue::Int(val)]]),
+                },
+            )
+        };
+
+        for level in [1u32, 2, 3] {
+            for case in ["applied_valid", "pending_valid", "applied_bad_crc"] {
+                let dir = temp_dir(&format!("del_subq_plain_tde_{case}_l{level}"));
+                let cache_path;
+                let persist_dir;
+                {
+                    let kr = KeyRing::new(1, master_key);
+                    let mut db_cfg = DbConfig::new(dir.join("db"));
+                    db_cfg.key_ring = Some(kr.clone());
+                    let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                    for tokens in [1u64, 2, 3] {
+                        db.ingest_span(make_span(tokens)).unwrap();
+                    }
+                    db.flush().unwrap();
+
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db.clone(),
+                    )
+                    .with_key_ring(kr);
+                    cfg.apply_level_max_override = Some(level);
+                    let follower = ShardRaftGroup::open(cfg).unwrap();
+                    follower.runtime.lock().unwrap().active_apply_level = level;
+
+                    // Apply entry 1 cleanly so `persisted_applied == 1` and `raft_tde.marker` exists.
+                    let ae1 = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 0,
+                        prev_log_term: 0,
+                        entries: vec![RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                                .to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    assert!(follower.handle_append_entries_deferred(&ae1).unwrap().0.success);
+                    follower.apply_committed().unwrap();
+                    assert_eq!(follower.last_applied_index(), 1);
+                    assert_eq!(read_tokens(&db), vec![2, 3]);
+
+                    // Append entry 2 uncommitted so reopen keeps `persisted_applied == 1`.
+                    let ae2 = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 1,
+                        prev_log_term: 1,
+                        entries: vec![RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, del_sql.to_string(), None)
+                                .to_log_bytes(level),
+                        }],
+                        leader_commit: 1,
+                    };
+                    assert!(follower.handle_append_entries_deferred(&ae2).unwrap().0.success);
+
+                    persist_dir = follower.persist_dir.clone();
+                    cache_path = persist_dir.join(DELETE_SUBQUERY_CACHE_FILE);
+                    assert!(persist_dir.join(RAFT_TDE_MARKER_FILE).exists());
+                    assert!(!cache_path.exists());
+
+                    let mut entries = HashMap::new();
+                    let (k1, v1) = make_entry(1, 1);
+                    entries.insert(k1, v1);
+                    if case == "pending_valid" {
+                        // Mix an applied entry (index 1) and a pending entry (index 2 > 1).
+                        let (k2, v2) = make_entry(2, 2);
+                        entries.insert(k2, v2);
+                    }
+                    let mut plain = encode_delete_subquery_cache(&entries).unwrap();
+                    if case == "applied_bad_crc" {
+                        let last = plain.len() - 1;
+                        plain[last] ^= 0x01;
+                    }
+                    assert!(!is_aead_envelope(&plain));
+                    fs::write(&cache_path, &plain).unwrap();
+                }
+
+                // Reopen encrypted shard directory with `raft_tde.marker` and plaintext file.
+                {
+                    let kr = KeyRing::new(1, master_key);
+                    let mut db_cfg = DbConfig::new(dir.join("db"));
+                    db_cfg.key_ring = Some(kr.clone());
+                    let db2 = Arc::new(TrajectDb::open(db_cfg).unwrap());
+                    let mut peers = HashMap::new();
+                    peers.insert(1u64, "127.0.0.1:1".to_string());
+                    let mut cfg = ShardRaftConfig::new(
+                        0,
+                        2,
+                        "127.0.0.1:0",
+                        peers,
+                        dir.join("follower_raft"),
+                        db2.clone(),
+                    )
+                    .with_key_ring(kr);
+                    cfg.apply_level_max_override = Some(level);
+                    let follower2 = ShardRaftGroup::open(cfg).unwrap();
+                    follower2.runtime.lock().unwrap().active_apply_level = level;
+
+                    let ae_commit2 = AppendEntriesReq {
+                        term: 1,
+                        leader_id: 1,
+                        prev_log_index: 2,
+                        prev_log_term: 1,
+                        entries: Vec::new(),
+                        leader_commit: 2,
+                    };
+                    assert!(follower2
+                        .handle_append_entries_deferred(&ae_commit2)
+                        .unwrap()
+                        .0
+                        .success);
+
+                    if case == "applied_valid" {
+                        assert!(
+                            !cache_path.exists(),
+                            "level={level}: applied valid plaintext cache must be removed on open"
+                        );
+                        assert_eq!(follower2.delete_subquery_cache_len(), 0);
+                        follower2.apply_committed().unwrap();
+                        assert_eq!(follower2.last_applied_index(), 2);
+                        assert!(!cache_path.exists());
+                        assert_eq!(read_tokens(&db2), vec![3]);
+                    } else {
+                        assert!(
+                            cache_path.exists(),
+                            "level={level} case={case}: pending or bad-CRC plaintext cache must remain on disk"
+                        );
+                        let err = follower2
+                            .apply_committed()
+                            .expect_err("pending or damaged plaintext cache must stay refused");
+                        assert!(
+                            matches!(err, DbError::Storage(_)),
+                            "level={level} case={case}: expected DbError::Storage, got {err:?}"
+                        );
+                        let msg = err.to_string();
+                        assert!(
+                            msg.contains(DELETE_SUBQUERY_CACHE_FILE),
+                            "level={level} case={case}: error must name cache file, got {msg}"
+                        );
+                        assert!(
+                            msg.contains("plaintext"),
+                            "level={level} case={case}: error must report refused plaintext cache, got {msg}"
+                        );
+                        assert!(
+                            msg.contains(DELETE_SUBQUERY_CACHE_RECOVERY_HINT),
+                            "level={level} case={case}: error must include move-aside recovery guidance, got {msg}"
+                        );
+                        assert_eq!(follower2.last_applied_index(), 1);
+                        assert_eq!(read_tokens(&db2), vec![2, 3]);
+                    }
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
         }
     }
 
@@ -97339,6 +106045,728 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn chat_input_follows_apply_level() -> Result<()> {
+        let dir = temp_dir("chat_input_apply_level");
+        let pad_2100 = "q".repeat(2100);
+        let mixed_input = format!(
+            r#"[{{"role":"user","content":"{pad_2100}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+        );
+        assert!(mixed_input.len() >= 2048);
+        let nested_msgs = r#"[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}]"#;
+
+        for target_level in [1u32, 2u32, 3u32] {
+            let sub = dir.join(format!("level_{target_level}"));
+            let mut db_cfg = DbConfig::new(sub.join("db"));
+            db_cfg.enable_pii_redaction = true;
+            let db = Arc::new(TrajectDb::open(db_cfg)?);
+            // Rename a spans extension column so ClickHouse HTTP JSONEachRow runs through
+            // `Span::from_json` (`can_move_native == false`) on the parallel >128 KiB worker path,
+            // exercising BOTH nested tool calls and incomplete large-input raw retention.
+            db.query("ALTER TABLE spans ADD COLUMN ch_lvl_orig String")?;
+            db.query("ALTER TABLE spans RENAME COLUMN ch_lvl_orig TO ch_lvl_renamed")?;
+
+            let mgr = MultiRaftManager::new(1, sub.join("raft"), "127.0.0.1:0");
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                sub.join("raft").join("shard_0"),
+                Arc::clone(&db),
+            );
+            if target_level == 1 {
+                cfg.preserve_downgrade = true;
+            }
+            cfg.apply_level_max_override = Some(target_level);
+            let group = mgr.open_and_add_shard(cfg)?;
+            let _ = group.trigger_election()?;
+            group.apply_committed()?;
+            if target_level > 1 {
+                let adopted = group.maybe_propose_apply_level_adoption()?;
+                assert!(adopted, "single-node shard must adopt level {target_level}");
+                group.apply_committed()?;
+            }
+            assert_eq!(group.apply_level(), target_level);
+
+            let expect_new = target_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+            let http_cmd = |path: &str, query: &str, body: &[u8]| MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            };
+
+            // 1. Raw POST /api/v1/spans
+            let tid_rest = TraceId::new_random();
+            let sid_rest = SpanId::new_random();
+            let rest_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"rest_lvl","input":{mixed_input}}}"#,
+                tid_rest.to_hex(),
+                sid_rest.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", rest_body.as_bytes()), None)?
+                .expect("rest propose commits");
+
+            // 2. POST /v1/traces (OTLP JSON)
+            let tid_otlp = TraceId::new_random();
+            let sid_otlp = SpanId::new_random();
+            let msgs_lit = JsonValue::String(nested_msgs.to_string()).to_canonical_string();
+            let otlp_body = format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","name":"otlp_lvl","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"gen_ai.input.messages","value":{{"stringValue":{msgs_lit}}}}}]}}]}}]}}]}}"#,
+                tid_otlp.to_hex(),
+                sid_otlp.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/v1/traces", "", otlp_body.as_bytes()), None)?
+                .expect("otlp propose commits");
+
+            // 3. SQL INSERT INTO spans (leader-materialized in ApplyLocalHttpWrite)
+            let tid_sql = TraceId::new_random();
+            let sid_sql = SpanId::new_random();
+            let sql_escaped = mixed_input.replace('\'', "''");
+            let sql_stmt = format!(
+                "INSERT INTO spans (trace_id, span_id, name, input_text) VALUES ('{}', '{}', 'sql_lvl', '{sql_escaped}')",
+                tid_sql.to_hex(),
+                sid_sql.to_hex(),
+            );
+            let mut sql_obj = BTreeMap::new();
+            sql_obj.insert("query".into(), JsonValue::String(sql_stmt));
+            let sql_body = JsonValue::Object(sql_obj).to_canonical_string();
+            group
+                .propose_cmd_local(http_cmd("/api/v1/query", "", sql_body.as_bytes()), None)?
+                .expect("sql insert propose commits");
+
+            // 4. PII-redacted leader-rewritten IngestSpanBatch (email triggers `*spans_json` rewrite)
+            let tid_pii = TraceId::new_random();
+            let sid_pii = SpanId::new_random();
+            let pii_input = format!(
+                r#"[{{"role":"user","content":"contact alice@example.com {pad_2100}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+            );
+            let pii_batch_json = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"pii_lvl","start_ns":1760000000000000000,"end_ns":1760000000001000000,"input":{pii_input}}}]"#,
+                tid_pii.to_hex(),
+                sid_pii.to_hex(),
+            );
+            group
+                .propose_cmd_local(
+                    MultiRaftCmd::IngestSpanBatch {
+                        fencing_term: 0,
+                        spans_json: pii_batch_json,
+                        omitted_start_hints: Vec::new(),
+                    },
+                    None,
+                )?
+                .expect("pii IngestSpanBatch commits");
+
+            // 5. >= 2 JSONEachRow lines totaling > 128 KiB (parallel NDJSON worker path)
+            let tid_ch1 = TraceId::new_random();
+            let sid_ch1 = SpanId::new_random();
+            let tid_ch2 = TraceId::new_random();
+            let sid_ch2 = SpanId::new_random();
+            let big_pad = "w".repeat(70_000);
+            let ch_big_input = format!(
+                r#"[{{"role":"user","content":"{big_pad}"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"get_weather","arguments":"{{\"city\":\"Paris\"}}"}}}}]}},{{"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{{}}"}},{{"type":"function_call_output","call_id":"c1","output":"18C"}}]"#
+            );
+            let ch_ndjson = format!(
+                "{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"name\":\"ch_par_1\",\"input\":{ch_big_input}}}\n{{\"trace_id\":\"{}\",\"span_id\":\"{}\",\"name\":\"ch_par_2\",\"input\":{ch_big_input}}}\n",
+                tid_ch1.to_hex(),
+                sid_ch1.to_hex(),
+                tid_ch2.to_hex(),
+                sid_ch2.to_hex(),
+            );
+            assert!(ch_ndjson.len() > 128 * 1024);
+            group
+                .propose_cmd_local(
+                    http_cmd(
+                        "/",
+                        "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                        ch_ndjson.as_bytes(),
+                    ),
+                    None,
+                )?
+                .expect("parallel CH JSONEachRow commits");
+
+            // 6. Small (< 2 KiB) input with JSON-escaped \n and \t secrets (REST + IngestSpanBatch)
+            let pii_key = "sk-proj-55556666777788889999000011";
+            let pii_card = "4111-1111-1111-1111";
+            let pii_ssn = "123-45-6789";
+            let pii_email = "esc.lvl@example.com";
+            let small_esc_input = format!(
+                r#"[{{"role":"user","content":"hdr\n{pii_key}\t{pii_card}\n{pii_ssn}\t{pii_email}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]"#
+            );
+            assert!(small_esc_input.len() < 2048);
+            let tid_esc_rest = TraceId::new_random();
+            let sid_esc_rest = SpanId::new_random();
+            let esc_rest_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"esc_rest","input":{small_esc_input}}}"#,
+                tid_esc_rest.to_hex(),
+                sid_esc_rest.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", esc_rest_body.as_bytes()), None)?
+                .expect("esc_rest commits");
+
+            let tid_esc_batch = TraceId::new_random();
+            let sid_esc_batch = SpanId::new_random();
+            let esc_batch_json = format!(
+                r#"[{{"trace_id":"{}","span_id":"{}","name":"esc_batch","start_ns":1760000000000000000,"end_ns":1760000000001000000,"input":{small_esc_input}}}]"#,
+                tid_esc_batch.to_hex(),
+                sid_esc_batch.to_hex(),
+            );
+            group
+                .propose_cmd_local(
+                    MultiRaftCmd::IngestSpanBatch {
+                        fencing_term: 0,
+                        spans_json: esc_batch_json,
+                        omitted_start_hints: Vec::new(),
+                    },
+                    None,
+                )?
+                .expect("esc_batch commits");
+
+            // 7. Large (>= 2 KiB) mixed array with JSON-escaped secrets via REST
+            let large_esc_input = format!(
+                r#"[{{"role":"user","content":"hdr\n{pii_key}\t{pii_card}\n{pii_ssn}\t{pii_email} {pad_2100}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}}]"#
+            );
+            assert!(large_esc_input.len() >= 2048);
+            let tid_esc_large = TraceId::new_random();
+            let sid_esc_large = SpanId::new_random();
+            let esc_large_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"esc_large","input":{large_esc_input}}}"#,
+                tid_esc_large.to_hex(),
+                sid_esc_large.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", esc_large_body.as_bytes()), None)?
+                .expect("esc_large commits");
+
+            // 8. Duplicate flat `tool_calls` + `parts` and `"attributes": {"input": null}` gate
+            let tid_small_gates = TraceId::new_random();
+            let sid_small_gates = SpanId::new_random();
+            let small_gates_body = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"small_gates","attributes":{{"input":null}},"input":"raw_small_text","input_messages":[{{"role":"assistant","content":null,"tool_calls":[{{"id":"c_dup","name":"lookup","arguments":"{{}}"}}],"parts":[{{"type":"tool_call","id":"c_dup","name":"lookup","arguments":"{{}}"}}]}}]}}"#,
+                tid_small_gates.to_hex(),
+                sid_small_gates.to_hex(),
+            );
+            group
+                .propose_cmd_local(http_cmd("/api/v1/spans", "", small_gates_body.as_bytes()), None)?
+                .expect("small_gates commits");
+
+            group.apply_committed()?;
+
+            // Assert exact level-1/2 (v1.13.2) vs level-3 parity across all 5 paths.
+            for (label, tid, msg_idx, check_raw_attr) in [
+                ("rest", &tid_rest, 1usize, true),
+                ("otlp", &tid_otlp, 0usize, false),
+                ("sql_insert", &tid_sql, 1usize, true),
+                ("pii_batch", &tid_pii, 1usize, true),
+                ("ch_parallel_1", &tid_ch1, 1usize, true),
+                ("ch_parallel_2", &tid_ch2, 1usize, true),
+            ] {
+                let spans = db.get_trace_spans_hydrated(tid)?;
+                assert_eq!(spans.len(), 1, "level {target_level} {label}: expected 1 span");
+                let sp = &spans[0];
+                if label == "pii_batch" {
+                    assert!(
+                        sp.input_messages[0].content.contains("[REDACTED_EMAIL]"),
+                        "level {target_level} pii_batch must have triggered PII rewrite"
+                    );
+                }
+                if expect_new {
+                    assert_eq!(
+                        sp.input_messages[msg_idx].tool_calls.len(),
+                        1,
+                        "level {target_level} {label}: nested tool_calls must survive at level 3"
+                    );
+                    assert_eq!(sp.input_messages[msg_idx].tool_calls[0].id, "call_1");
+                    assert_eq!(sp.input_messages[msg_idx].tool_calls[0].name, "get_weather");
+                    assert_eq!(
+                        sp.input_messages[msg_idx].tool_calls[0].arguments,
+                        r#"{"city":"Paris"}"#
+                    );
+                    if check_raw_attr {
+                        let raw = sp
+                            .attributes
+                            .get("input")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or_else(|| {
+                                panic!("level {target_level} {label}: attributes.input must survive at level 3")
+                            });
+                        assert!(raw.contains("get_weather") && raw.contains("18C"));
+                    }
+                } else {
+                    assert!(
+                        sp.input_messages[msg_idx].tool_calls.is_empty(),
+                        "level {target_level} {label}: nested tool_calls must match v1.13.2 (dropped) below level 3"
+                    );
+                    if check_raw_attr {
+                        assert!(
+                            !sp.attributes.contains_key("input"),
+                            "level {target_level} {label}: large mixed attributes.input must match v1.13.2 (omitted) below level 3"
+                        );
+                    }
+                }
+            }
+
+            // Assert JSON-escaped PII redaction parity at levels 1 & 2 vs level 3.
+            for (label, tid) in [("esc_rest", &tid_esc_rest), ("esc_batch", &tid_esc_batch)] {
+                let spans = db.get_trace_spans_hydrated(tid)?;
+                assert_eq!(spans.len(), 1, "level {target_level} {label}");
+                let raw = spans[0]
+                    .attributes
+                    .get("input")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_else(|| panic!("level {target_level} {label}: missing attributes.input"));
+                if expect_new {
+                    for secret in [pii_key, pii_card, pii_ssn, pii_email] {
+                        assert!(!raw.contains(secret), "level {target_level} {label} retained {secret}: {raw}");
+                    }
+                    assert!(
+                        json::parse(raw).is_ok(),
+                        "level {target_level} {label}: redacted attributes.input must be valid JSON: {raw}"
+                    );
+                    let q = db.query(&format!(
+                        "SELECT input_text FROM spans WHERE trace_id = '{}'",
+                        tid.to_hex()
+                    ))?;
+                    let sql_it = q.rows[0][0].as_str().expect("sql input_text");
+                    assert_eq!(sql_it, raw, "level {target_level} {label}");
+                } else {
+                    assert!(raw.contains(pii_key), "level {target_level} {label} must stay v1.13.2: {raw}");
+                    assert!(raw.contains(pii_card), "level {target_level} {label} must stay v1.13.2: {raw}");
+                    assert!(raw.contains(pii_ssn), "level {target_level} {label} must stay v1.13.2: {raw}");
+                    assert!(raw.contains(r"\[REDACTED_EMAIL]"), "level {target_level} {label} must stay v1.13.2: {raw}");
+                }
+            }
+
+            let spans_esc_large = db.get_trace_spans_hydrated(&tid_esc_large)?;
+            assert_eq!(spans_esc_large.len(), 1);
+            if expect_new {
+                let raw = spans_esc_large[0]
+                    .attributes
+                    .get("input")
+                    .and_then(JsonValue::as_str)
+                    .expect("level 3 esc_large must retain attributes.input");
+                for secret in [pii_key, pii_card, pii_ssn, pii_email] {
+                    assert!(!raw.contains(secret), "level 3 esc_large retained {secret}: {raw}");
+                }
+                assert!(
+                    json::parse(raw).is_ok(),
+                    "level 3 esc_large attributes.input must be valid JSON: {raw}"
+                );
+            } else {
+                assert!(
+                    !spans_esc_large[0].attributes.contains_key("input"),
+                    "level {target_level} esc_large must match v1.13.2 (omitted)"
+                );
+            }
+
+            let spans_gates = db.get_trace_spans_hydrated(&tid_small_gates)?;
+            assert_eq!(spans_gates.len(), 1);
+            if expect_new {
+                assert_eq!(
+                    spans_gates[0].input_messages[0].tool_calls.len(),
+                    1,
+                    "level 3 must deduplicate matching parts tool_call against tool_calls"
+                );
+                assert_eq!(
+                    spans_gates[0].attributes.get("input"),
+                    Some(&JsonValue::String("raw_small_text".into())),
+                    "level 3 must treat attributes.input: null like missing"
+                );
+            } else {
+                assert_eq!(
+                    spans_gates[0].input_messages[0].tool_calls.len(),
+                    2,
+                    "level {target_level} must preserve v1.13.2 parts projection"
+                );
+                assert!(
+                    !spans_gates[0].attributes.contains_key("input"),
+                    "level {target_level} must preserve v1.13.2 (null attributes.input suppresses copy)"
+                );
+            }
+
+            drop(group);
+            drop(mgr);
+            drop(db);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn level3_pii_snapshot_preserves_exact_row_hashes_on_empty_and_late_followers() -> Result<()> {
+        use crate::cluster::apply_level::{LEVEL_OPENAI_CHAT_INPUT, LEVEL_PER_MODEL_PRICING};
+        use crate::cluster::rebalancer::compute_span_canonical_blake3;
+        use crate::codec::json;
+
+        let dir = temp_dir("level3_pii_snap_exact_hashes");
+        let make_pii_db = |name: &str| {
+            let mut cfg = DbConfig::new(dir.join(name).join("db"));
+            cfg.enable_pii_redaction = true;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let open_group = |name: &str,
+                          node_id: u64,
+                          peer_id: u64,
+                          db: Arc<TrajectDb>,
+                          max_override: Option<u32>| {
+            let mut peers = HashMap::new();
+            peers.insert(peer_id, format!("127.0.0.1:{}", 21880 + peer_id));
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                peers,
+                dir.join(name).join("raft"),
+                db,
+            );
+            cfg.snapshot_threshold = 0;
+            cfg.apply_level_max_override = max_override;
+            ShardRaftGroup::open(cfg).unwrap()
+        };
+        let elect_leader = |group: &ShardRaftGroup| -> u64 {
+            let t = {
+                let mut rt = group.runtime.lock().unwrap();
+                rt.node.start_election().unwrap();
+                let t = rt.node.current_term;
+                assert!(rt
+                    .node
+                    .handle_vote_response(
+                        2,
+                        &RequestVoteResp {
+                            term: t,
+                            vote_granted: true,
+                        },
+                    )
+                    .unwrap());
+                rt.on_became_leader().unwrap();
+                rt.node.commit_index = rt.node.last_log_index();
+                t
+            };
+            group.apply_committed().unwrap();
+            t
+        };
+        let elect_and_commit = |group: &ShardRaftGroup, term: u64, cmd: MultiRaftCmd| -> u64 {
+            let idx = {
+                let mut rt = group.runtime.lock().unwrap();
+                let lvl = rt.active_apply_level;
+                let data = cmd.to_log_bytes(lvl);
+                let idx = rt.node.propose(data).unwrap();
+                rt.node.commit_index = rt.node.commit_index.max(idx);
+                idx
+            };
+            group.apply_committed().unwrap();
+            let st = group.status().unwrap();
+            assert_eq!(st.last_applied, idx);
+            assert!(
+                st.last_apply_error.is_none(),
+                "apply error at term {term}: {:?}",
+                st.last_apply_error
+            );
+            idx
+        };
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let l2_raw_input = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let l3_raw_input = r#"{"code":"def f():\n@app.route('/x')\n    return 1"}"#.to_string();
+
+        // 1. Start leader at apply_level_max = 2, adopt level 2, and store Row 1 with a key
+        //    after `\n` (which v1.13.2/level-2 PII redaction leaves untouched on the leader).
+        let db_leader = make_pii_db("leader");
+        let leader_l2 = open_group("leader", 1, 2, db_leader.clone(), Some(LEVEL_PER_MODEL_PRICING));
+        let term1 = elect_leader(&leader_l2);
+        elect_and_commit(&leader_l2, term1, MultiRaftCmd::AdoptApplyLevel { level: 2 });
+        assert_eq!(leader_l2.status().unwrap().apply_level, 2);
+
+        let tid_l2 = TraceId::new_random();
+        let mut sp_l2 = Span {
+            trace_id: tid_l2,
+            span_id: SpanId::new_random(),
+            name: "row-stored-at-level-2".into(),
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_100_000_000,
+            ..Span::default()
+        };
+        sp_l2
+            .attributes
+            .insert("input".into(), JsonValue::String(l2_raw_input.clone()));
+        elect_and_commit(&leader_l2, term1, MultiRaftCmd::from_spans(term1, &[sp_l2]));
+
+        // Upgrade leader to level 3, adopt level 3, and store Row 2 with `\n@app.route('/x')`.
+        drop(leader_l2);
+        let leader = open_group("leader", 1, 2, db_leader.clone(), None);
+        let term2 = elect_leader(&leader);
+        elect_and_commit(
+            &leader,
+            term2,
+            MultiRaftCmd::AdoptApplyLevel {
+                level: LEVEL_OPENAI_CHAT_INPUT,
+            },
+        );
+        assert_eq!(leader.status().unwrap().apply_level, LEVEL_OPENAI_CHAT_INPUT);
+
+        let tid_l3 = TraceId::new_random();
+        let mut sp_l3 = Span {
+            trace_id: tid_l3,
+            span_id: SpanId::new_random(),
+            name: "row-stored-at-level-3".into(),
+            start_ns: 1_700_000_001_000_000_000,
+            end_ns: 1_700_000_001_100_000_000,
+            ..Span::default()
+        };
+        sp_l3
+            .attributes
+            .insert("input".into(), JsonValue::String(l3_raw_input.clone()));
+        elect_and_commit(&leader, term2, MultiRaftCmd::from_spans(term2, &[sp_l3]));
+
+        // Sanity-check leader stored both rows as expected.
+        let leader_spans = export_all_hydrated_spans(&db_leader)?;
+        assert_eq!(leader_spans.len(), 2);
+        let leader_hashes: BTreeMap<(TraceId, SpanId), [u8; 32]> = leader_spans
+            .iter()
+            .map(|sp| ((sp.trace_id, sp.span_id), compute_span_canonical_blake3(sp)))
+            .collect();
+        let leader_l2_row = leader_spans.iter().find(|s| s.trace_id == tid_l2).unwrap();
+        let leader_l3_row = leader_spans.iter().find(|s| s.trace_id == tid_l3).unwrap();
+        assert_eq!(
+            leader_l2_row.attributes.get("input").and_then(JsonValue::as_str),
+            Some(l2_raw_input.as_str()),
+            "level-2 row stays unmasked on leader"
+        );
+        assert_eq!(
+            leader_l3_row.attributes.get("input").and_then(JsonValue::as_str),
+            Some(l3_raw_input.as_str()),
+            "level-3 row keeps valid JSON with \\n@app.route('/x') on leader"
+        );
+        assert!(json::parse(leader_l3_row.attributes["input"].as_str().unwrap()).is_ok());
+
+        // Compact a level-3 streaming snapshot on the leader.
+        let snap_idx = leader.force_compact_snapshot()?;
+        let (manifest, snap_term) = {
+            let rt = leader.runtime.lock().unwrap();
+            (
+                SnapshotStreamManifest::try_from_bytes(&rt.node.snapshot_data)
+                    .expect("streaming snapshot manifest"),
+                rt.node.snapshot_term,
+            )
+        };
+        let chunks_dir = PathBuf::from(&manifest.chunks_dir);
+        let mut raw_chunks = Vec::with_capacity(manifest.chunk_count);
+        for seq in 0..manifest.chunk_count {
+            raw_chunks.push(fs::read(chunks_dir.join(format!("chunk_{seq:06}.bin")))?);
+        }
+
+        // Helper to install streaming chunks onto a follower and assert identical row hashes.
+        let install_stream_and_verify = |label: &str, follower: &ShardRaftGroup, db_f: &Arc<TrajectDb>| -> Result<()> {
+            for (seq, bytes) in raw_chunks.iter().enumerate() {
+                let req = InstallSnapshotReq {
+                    term: term2,
+                    leader_id: 1,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    data: bytes.clone(),
+                };
+                let is_done = seq + 1 == raw_chunks.len();
+                let resp = follower.handle_install_snapshot_chunk(&req, seq, raw_chunks.len(), is_done)?;
+                assert!(resp.success, "{label}: chunk {seq} failed");
+            }
+            assert_eq!(follower.status().unwrap().apply_level, LEVEL_OPENAI_CHAT_INPUT);
+            let f_spans = export_all_hydrated_spans(db_f)?;
+            assert_eq!(f_spans.len(), leader_spans.len(), "{label}: span count mismatch");
+            let f_hashes: BTreeMap<(TraceId, SpanId), [u8; 32]> = f_spans
+                .iter()
+                .map(|sp| ((sp.trace_id, sp.span_id), compute_span_canonical_blake3(sp)))
+                .collect();
+            assert_eq!(f_hashes, leader_hashes, "{label}: follower row hashes differ from leader");
+            let f_l3 = f_spans.iter().find(|s| s.trace_id == tid_l3).unwrap();
+            assert_eq!(
+                f_l3.attributes.get("input").and_then(JsonValue::as_str),
+                Some(l3_raw_input.as_str()),
+                "{label}: \\n@app.route('/x') must not be re-masked into invalid JSON"
+            );
+            assert!(json::parse(f_l3.attributes["input"].as_str().unwrap()).is_ok());
+            Ok(())
+        };
+
+        // 2a. Empty follower (`needs_reconcile = false`, multi_raft.rs:11358).
+        let db_empty = make_pii_db("follower_empty");
+        let follower_empty = open_group("follower_empty", 2, 1, db_empty.clone(), None);
+        install_stream_and_verify("empty_follower", &follower_empty, &db_empty)?;
+
+        // 2b. Late follower (`needs_reconcile = true`, multi_raft.rs:11258): seed a stale local
+        //     trace so snapshot install runs the full reconcile path before importing data chunks.
+        let db_late = make_pii_db("follower_late");
+        let follower_late = open_group("follower_late", 2, 1, db_late.clone(), None);
+        let stale_tid = TraceId::new_random();
+        let stale_sp = Span {
+            trace_id: stale_tid,
+            span_id: SpanId::new_random(),
+            name: "stale-follower-span".into(),
+            start_ns: 1_699_000_000_000_000_000,
+            end_ns: 1_699_000_000_100_000_000,
+            ..Span::default()
+        };
+        db_late.ingest_spans_dedup(vec![stale_sp])?;
+        {
+            let mut rt = follower_late.runtime.lock().unwrap();
+            rt.owned_traces.insert(stale_tid);
+        }
+        install_stream_and_verify("late_follower", &follower_late, &db_late)?;
+
+        // 2c. Single-payload snapshot install (`handle_install_snapshot`, multi_raft.rs:11956).
+        let db_single = make_pii_db("follower_single");
+        let follower_single = open_group("follower_single", 2, 1, db_single.clone(), None);
+        let single_payload = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: snap_idx,
+            fencing_term: term2,
+            fencing_leader_id: 1,
+            spans: leader_spans.clone(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            lww_tombstones: Vec::new(),
+            geo_residency_policies: None,
+        };
+        let single_req = InstallSnapshotReq {
+            term: term2,
+            leader_id: 1,
+            last_included_index: snap_idx,
+            last_included_term: snap_term,
+            data: single_payload.to_bytes_at_level(Some(LEVEL_OPENAI_CHAT_INPUT)),
+        };
+        assert!(follower_single.handle_install_snapshot(&single_req)?.success);
+        let single_spans = export_all_hydrated_spans(&db_single)?;
+        let single_hashes: BTreeMap<(TraceId, SpanId), [u8; 32]> = single_spans
+            .iter()
+            .map(|sp| ((sp.trace_id, sp.span_id), compute_span_canonical_blake3(sp)))
+            .collect();
+        assert_eq!(
+            single_hashes, leader_hashes,
+            "single_follower: follower row hashes differ from leader"
+        );
+
+        drop((
+            leader,
+            follower_empty,
+            follower_late,
+            follower_single,
+            db_leader,
+            db_empty,
+            db_late,
+            db_single,
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_input_level_mismatch_refusal_returns_503_with_level_and_never_appends() -> Result<()> {
+        let dir = temp_dir("chat_input_level_mismatch_503");
+
+        // 1. Unit-check classify_propose_503 and ShardLeaderTracker up-and-down cache.
+        let body = r#"{"error":"mismatch","reason":"chat_input_level_mismatch","processed":false,"retry_after_ms":0,"apply_level":3}"#;
+        let parsed = json::parse(body)?;
+        assert_eq!(
+            classify_propose_503(&parsed, "mismatch"),
+            Propose503::Rejected(ProposeRejection::ChatInputLevelMismatch { active_level: 3 })
+        );
+        let tracker = ShardLeaderTracker::new();
+        tracker.register_shard(0, vec![ShardReplicaEndpoint::new(1, 0, "http://127.0.0.1:1", "127.0.0.1:2")]);
+        assert_eq!(tracker.chat_input_expected_level(0), 2, "unknown defaults to legacy 2");
+        tracker.set_chat_input_apply_level(0, 3);
+        assert_eq!(tracker.chat_input_expected_level(0), 3, "moves up to 3");
+        tracker.set_chat_input_apply_level(0, 2);
+        assert_eq!(tracker.chat_input_expected_level(0), 2, "moves down to 2");
+
+        // 2. Live single-replica leader at level 3 refuses expected_chat_input_level=2 with HTTP 503
+        //    (NEVER 500!), processed=false, apply_level=3, and does NOT append to the Raft log.
+        let mut db_cfg = crate::engine::DbConfig::new(dir.join("db_l3"));
+        db_cfg.auto_sketch_embeddings = false;
+        db_cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(db_cfg)?);
+        let mut ncfg = MultiRaftNodeConfig::new(1, "127.0.0.1:0", dir.join("raft_n1"));
+        ncfg.heartbeat_ms = 30;
+        ncfg.election_timeout_ms = 120;
+        let node = MultiRaftClusterNode::spawn(ncfg)?;
+        node.add_shard(0, HashMap::new(), db.clone(), None)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !node
+            .shard_status(0)
+            .is_ok_and(|s| s.role == RaftRole::Leader && s.apply_level == 3)
+        {
+            assert!(Instant::now() < deadline, "timed out waiting for level-3 leader");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let log_len_before = node.shard_status(0)?.log_len;
+        let span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "mismatch-span".into(),
+            ..Span::default()
+        };
+        let cmd = MultiRaftCmd::from_spans(0, &[span]);
+        let transport = MultiRaftTransport::new(None, "localhost");
+        let attempt = transport.send_propose_attempt(
+            node.addr(),
+            0,
+            &cmd,
+            None,
+            &[(EXPECTED_CHAT_INPUT_LEVEL_KEY, JsonValue::Int(2))],
+            Duration::from_secs(5),
+        )?;
+        assert!(
+            matches!(
+                attempt,
+                ProposeAttempt::Rejected(
+                    ProposeRejection::ChatInputLevelMismatch { active_level: 3 },
+                    _
+                )
+            ),
+            "expected ChatInputLevelMismatch(3), got {attempt:?}"
+        );
+        assert_eq!(
+            node.shard_status(0)?.log_len,
+            log_len_before,
+            "mismatched proposal must be refused before appending to Raft log"
+        );
+
+        // Matching expected_chat_input_level=3 commits cleanly.
+        let ok_attempt = transport.send_propose_attempt(
+            node.addr(),
+            0,
+            &cmd,
+            None,
+            &[(EXPECTED_CHAT_INPUT_LEVEL_KEY, JsonValue::Int(3))],
+            Duration::from_secs(5),
+        )?;
+        assert!(
+            matches!(ok_attempt, ProposeAttempt::Outcome(ProposeOutcome::Committed(_))),
+            "matching expected_chat_input_level=3 must commit, got {ok_attempt:?}"
+        );
+
+        node.stop();
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
 
 /// Routed replication of non-legacy Raft ops, and how the router reads propose refusals.
@@ -105519,6 +114947,7 @@ mod routed_replication_tests {
                 None,
                 None,
                 Duration::from_secs(5),
+                Duration::from_secs(30),
                 &mut exp_reached_log,
                 false,
             )
@@ -106546,6 +115975,7 @@ mod routed_replication_tests {
                 None,
                 None,
                 Duration::from_secs(5),
+                Duration::from_secs(30),
                 &mut exp2_reached_log,
                 false,
             )
@@ -119648,6 +129078,485 @@ mod routed_replication_tests {
     }
 
     #[test]
+    fn test_entry_query_memory_limit_bytes_floor_rules() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+        assert_eq!(crate::engine::entry_query_memory_limit_bytes(0), 0);
+        assert_eq!(
+            crate::engine::entry_query_memory_limit_bytes(256 * MIB),
+            GIB
+        );
+        assert_eq!(crate::engine::entry_query_memory_limit_bytes(GIB), GIB);
+        assert_eq!(
+            crate::engine::entry_query_memory_limit_bytes(2 * GIB),
+            2 * GIB
+        );
+        assert_eq!(crate::engine::entry_query_memory_room_bytes(0), 0);
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(
+                crate::engine::entry_query_memory_limit_bytes(0)
+            ),
+            0
+        );
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(
+                crate::engine::entry_query_memory_limit_bytes(256 * MIB)
+            ),
+            4 * GIB
+        );
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(
+                crate::engine::entry_query_memory_limit_bytes(GIB)
+            ),
+            4 * GIB
+        );
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(
+                crate::engine::entry_query_memory_limit_bytes(2 * GIB)
+            ),
+            8 * GIB
+        );
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(usize::MAX),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn test_apply_level_3_entry_memory_limit_floor_and_legacy_parity() {
+        const DELETE_SQL: &str =
+            "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+        const CREATE_MV_SQL: &str =
+            "CREATE MATERIALIZED VIEW m AS SELECT trace_id FROM spans WHERE model = 'x'";
+        const REFRESH_MV_SQL: &str = "REFRESH MATERIALIZED VIEW m";
+
+        let make_span = |i: u32| -> Span {
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[0] = 0x55;
+            tid_bytes[12..16].copy_from_slice(&(i + 1).to_be_bytes());
+            let start_ns = 1_700_000_000_000_000_000 + u64::from(i) * 1_000;
+            Span {
+                trace_id: TraceId(tid_bytes),
+                span_id: SpanId::from_hex(&format!("{:016x}", u64::from(i) + 1)).unwrap(),
+                name: format!("entry_mem_span_{i}"),
+                model: "x".into(),
+                start_ns,
+                end_ns: start_ns + 500,
+                ..Span::default()
+            }
+        };
+        let base_spans: Vec<Span> = (0..300u32).map(make_span).collect();
+        let t0 = base_spans[0].trace_id.to_hex();
+        let t1 = base_spans[1].trace_id.to_hex();
+        let seed_t_sql = format!(
+            "INSERT INTO t (trace_id) VALUES ('{t0}'), ('{t1}'), ('keep_trace')"
+        );
+        let reinsert_t0_sql = format!("INSERT INTO t (trace_id) VALUES ('{t0}')");
+        let mig_record_cmd = |version: &str| {
+            let body = format!(
+                r#"{{"version":"{version}","statements":["{DELETE_SQL}"]}}"#
+            );
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            }
+        };
+
+        let dir = temp_dir("entry_mem_limit_l3");
+
+        // 1. Level 3 with 64 KiB limit: DELETE, CREATE MATERIALIZED VIEW, REFRESH MATERIALIZED VIEW,
+        //    and a migration running DELETE all succeed, and the next entry applies.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_l3_64k"));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, follower) = open_drop_choice_test_follower_with_cfg(&dir, "l3_64k", cfg);
+
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &base_spans).to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id"
+                                .into(),
+                            None,
+                        )
+                        .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, seed_t_sql.clone(), None)
+                            .to_log_bytes(3),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+
+            // Direct query still hits the 64 KiB limit.
+            assert!(matches!(
+                db.query(DELETE_SQL),
+                Err(DbError::ResourceExhausted(_))
+            ));
+
+            // Statement 1 (DELETE), Statement 2 (CREATE MV), extra span + REFRESH MV,
+            // re-insert + migration with Statement 1, and a following entry all apply at level 3.
+            let extra_span = make_span(300);
+            append_commit_on_follower(
+                &follower,
+                3,
+                1,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 4,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, DELETE_SQL.into(), None)
+                            .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 5,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, CREATE_MV_SQL.into(), None)
+                            .to_log_bytes(3),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id").unwrap().rows,
+                vec![vec![JsonValue::String("keep_trace".into())]]
+            );
+            let mv_after_create = db
+                .list_materialized_views()
+                .unwrap()
+                .into_iter()
+                .find(|v| v.name == "m")
+                .expect("view m created at level 3");
+            assert_eq!(mv_after_create.rows.len(), 300);
+
+            append_commit_on_follower(
+                &follower,
+                5,
+                1,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 6,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &[extra_span]).to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 7,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, REFRESH_MV_SQL.into(), None)
+                            .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 8,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, reinsert_t0_sql.clone(), None)
+                            .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 9,
+                        term: 1,
+                        command: mig_record_cmd("m_entry_mem_l3").to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 10,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "INSERT INTO t (trace_id) VALUES ('after_next')".into(),
+                            None,
+                        )
+                        .to_log_bytes(3),
+                    },
+                    RaftLogEntry {
+                        index: 11,
+                        term: 1,
+                        command: MultiRaftCmd::Noop.to_log_bytes(3),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+            assert_eq!(follower.last_applied_index(), 11);
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+            let mv_after_refresh = db
+                .list_materialized_views()
+                .unwrap()
+                .into_iter()
+                .find(|v| v.name == "m")
+                .expect("view m refreshed at level 3");
+            assert_eq!(mv_after_refresh.rows.len(), 301);
+            assert!(
+                db.migrations()
+                    .get_applied("m_entry_mem_l3")
+                    .unwrap()
+                    .is_some(),
+                "level-3 replicated migration must be recorded"
+            );
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id").unwrap().rows,
+                vec![
+                    vec![JsonValue::String("after_next".into())],
+                    vec![JsonValue::String("keep_trace".into())],
+                ]
+            );
+            drop(follower);
+            drop(db);
+        }
+
+        // 2. Levels 1 and 2 with 64 KiB limit: ResourceExhausted on first and second runs;
+        //    no row is deleted.
+        for level in [1u32, 2u32] {
+            let label = format!("legacy_l{level}");
+            let mut cfg = DbConfig::new(dir.join(format!("db_{label}")));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, follower) = open_drop_choice_test_follower_with_cfg(&dir, &label, cfg);
+
+            append_commit_on_follower(
+                &follower,
+                0,
+                0,
+                1,
+                vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::from_spans(1, &base_spans).to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(
+                            1,
+                            "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id"
+                                .into(),
+                            None,
+                        )
+                        .to_log_bytes(level),
+                    },
+                    RaftLogEntry {
+                        index: 3,
+                        term: 1,
+                        command: MultiRaftCmd::execute_ddl(1, seed_t_sql.clone(), None)
+                            .to_log_bytes(level),
+                    },
+                ],
+            );
+            follower.apply_committed().unwrap();
+
+            let expected_rows = db
+                .query("SELECT trace_id FROM t ORDER BY trace_id")
+                .unwrap()
+                .rows;
+            assert_eq!(expected_rows.len(), 3);
+
+            append_commit_on_follower(
+                &follower,
+                3,
+                1,
+                1,
+                vec![RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: MultiRaftCmd::execute_ddl(1, DELETE_SQL.into(), None)
+                        .to_log_bytes(level),
+                }],
+            );
+            for attempt in 1..=2 {
+                let err = follower.apply_committed().unwrap_err();
+                assert!(
+                    matches!(err, DbError::ResourceExhausted(_)),
+                    "level {level} attempt {attempt}: expected ResourceExhausted, got {err:?}"
+                );
+                assert_eq!(follower.last_applied_index(), 3);
+                assert_eq!(
+                    db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                        .unwrap()
+                        .rows,
+                    expected_rows,
+                    "level {level} attempt {attempt}: no row may be deleted"
+                );
+            }
+            drop(follower);
+            drop(db);
+        }
+
+        // 3. Level 3: servers with 64 KiB and 256 MiB produce equal rows.
+        {
+            let run_server = |label: &str, mem_bytes: usize| -> (Vec<Vec<JsonValue>>, Vec<String>) {
+                let mut cfg = DbConfig::new(dir.join(format!("db_{label}")));
+                cfg.max_query_memory_bytes = mem_bytes;
+                let (db, follower) = open_drop_choice_test_follower_with_cfg(&dir, label, cfg);
+                append_commit_on_follower(
+                    &follower,
+                    0,
+                    0,
+                    1,
+                    vec![
+                        RaftLogEntry {
+                            index: 1,
+                            term: 1,
+                            command: MultiRaftCmd::from_spans(1, &base_spans).to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(
+                                1,
+                                "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id"
+                                    .into(),
+                                None,
+                            )
+                            .to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, seed_t_sql.clone(), None)
+                                .to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 4,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, DELETE_SQL.into(), None)
+                                .to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 5,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, CREATE_MV_SQL.into(), None)
+                                .to_log_bytes(3),
+                        },
+                        RaftLogEntry {
+                            index: 6,
+                            term: 1,
+                            command: MultiRaftCmd::execute_ddl(1, REFRESH_MV_SQL.into(), None)
+                                .to_log_bytes(3),
+                        },
+                    ],
+                );
+                follower.apply_committed().unwrap();
+                let t_rows = db
+                    .query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows;
+                let mut m_rows: Vec<String> = db
+                    .list_materialized_views()
+                    .unwrap()
+                    .into_iter()
+                    .find(|v| v.name == "m")
+                    .expect("view m must exist")
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].to_canonical_string())
+                    .collect();
+                m_rows.sort();
+                drop(follower);
+                drop(db);
+                (t_rows, m_rows)
+            };
+
+            let (t_64k, m_64k) = run_server("parity_64k", 64 * 1024);
+            let (t_256m, m_256m) = run_server("parity_256m", 256 * 1024 * 1024);
+            assert_eq!(t_64k, vec![vec![JsonValue::String("keep_trace".into())]]);
+            assert_eq!(t_64k, t_256m);
+            assert_eq!(m_64k.len(), 300);
+            assert_eq!(m_64k, m_256m);
+        }
+
+        // 4. Single server with 64 KiB limit: statement 1 alone AND in a migration return HTTP 429.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_single_64k"));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.ingest_spans(base_spans.clone()).unwrap();
+            db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+                .unwrap();
+            db.query(&seed_t_sql).unwrap();
+
+            let su_principal = admin_replicated_principal().into_principal();
+
+            let resp_direct = crate::server::routes::handle_request_with_principal(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: format!(r#"{{"query":"{DELETE_SQL}"}}"#).into_bytes(),
+                },
+                su_principal.clone(),
+            );
+            assert_eq!(
+                resp_direct.status,
+                429,
+                "single-server DELETE alone must answer 429, got {}: {}",
+                resp_direct.status,
+                String::from_utf8_lossy(&resp_direct.body)
+            );
+
+            let resp_mig = crate::server::routes::handle_request_with_principal(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: format!(
+                        r#"{{"version":"single_mem_429","statements":["{DELETE_SQL}"]}}"#
+                    )
+                    .into_bytes(),
+                },
+                su_principal,
+            );
+            assert_eq!(
+                resp_mig.status,
+                429,
+                "single-server migration with DELETE must answer 429, got {}: {}",
+                resp_mig.status,
+                String::from_utf8_lossy(&resp_mig.body)
+            );
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows
+                    .len(),
+                3,
+                "single-server 429 must not delete any row"
+            );
+            assert!(
+                db.migrations()
+                    .get_applied("single_mem_429")
+                    .unwrap()
+                    .is_none(),
+                "failed single-server migration must not be recorded"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_apply_level_3_ivf_vector_budgeted_search_during_replicated_apply() {
         use crate::storage::ivf_vector::{IvfBuildConfig, IvfQuantBits, IvfVectorItem};
         use crate::storage::vector::DistanceMetric;
@@ -121197,6 +131106,3093 @@ mod routed_replication_tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+
+    }
+
+    #[test]
+    fn promote_refused_before_log() {
+        use crate::security::{hash_api_key, RoleDef};
+        use std::collections::HashSet;
+
+        for max_lvl in [2u32, 3u32] {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_mr_promote_refuse_l{max_lvl}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut db_cfg = DbConfig::new(dir.join("db"));
+            db_cfg.auth_required = true;
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+            let tid_a = TraceId([0xa1; 16]);
+            let mut sp_a = Span {
+                trace_id: tid_a,
+                span_id: SpanId([1; 8]),
+                name: "span_a".into(),
+                ..Span::default()
+            };
+            sp_a.attributes
+                .insert("project_id".into(), JsonValue::String("proj_a".into()));
+            db.ingest_spans(vec![sp_a]).unwrap();
+            let ds_json = json::parse(&format!(
+                r#"{{"name":"golden","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","source_trace_id":"{}"}}]}}"#,
+                tid_a.to_hex()
+            ))
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_json).unwrap())
+                .unwrap();
+
+            db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+                .unwrap();
+            for sql in [
+                "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+                "GRANT SELECT ON traces TO tenant_b",
+                "GRANT SELECT ON spans TO tenant_b",
+                "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+            ] {
+                db.query_as_role(sql, Some("owner_su")).unwrap();
+            }
+            db.query_as_role(
+                "PREPARE p_prom AS PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'",
+                Some("tenant_b"),
+            )
+            .unwrap();
+            // Prepared in ClickHouse dialect: `'gold\x65n'` decodes to `golden` at apply level >= 2.
+            db.prepare_statement_as_role_with_dialect(
+                "p_ch_hex",
+                "PROMOTE TO DATASET 'gold\\x65n' FROM TRACES WHERE trace_id = 'none'",
+                Some("tenant_b"),
+                crate::query::lexer::SqlDialect::ClickHouse,
+                false,
+            )
+            .unwrap();
+            // Dataset with an item without source_trace_id.
+            let manual_ds = json::parse(
+                r#"{"name":"manual_ds","items":[{"item_id":"m1","input":"manual_secret"}]}"#,
+            )
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&manual_ds).unwrap())
+                .unwrap();
+            db.create_role(RoleDef {
+                role_name: "scoped_admin".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(hash_api_key("scoped_admin_key")),
+                created_ns: now_unix_nanos(),
+            })
+            .unwrap();
+            db.query_as_role(
+                "CREATE POLICY p_sa ON spans FOR scoped_admin USING (project_id = 'proj_b')",
+                Some("owner_su"),
+            )
+            .unwrap();
+
+            let mut raft_cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            );
+            raft_cfg.apply_level_max_override = Some(max_lvl);
+            let leader = ShardRaftGroup::open(raft_cfg).unwrap();
+            assert!(leader.trigger_election().unwrap().is_none());
+            leader.apply_committed().unwrap();
+            assert!(leader.maybe_propose_apply_level_adoption().unwrap());
+            leader.apply_committed().unwrap();
+            assert_eq!(leader.apply_level(), max_lvl, "lvl={max_lvl}");
+
+            let log_len_before = leader.runtime.lock().unwrap().node.log.len();
+            let tb_headers = BTreeMap::from([("x-api-key".into(), "tb_key".into())]);
+            let sa_headers = BTreeMap::from([("x-api-key".into(), "scoped_admin_key".into())]);
+
+            let proposals = vec![
+                (
+                    "execute_ddl_sql",
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                ),
+                (
+                    "execute_ddl_prepared",
+                    MultiRaftCmd::execute_ddl(0, "EXECUTE p_prom".into(), Some("tenant_b".into())),
+                ),
+                (
+                    "http_query_sql",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}"#,
+                        ),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "clickhouse_format_json",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            b"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none' FORMAT JSON",
+                        ),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "http_execute_prepared",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(br#"{"query":"EXECUTE p_prom"}"#),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "mcp_query_sql",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/mcp".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}}}"#,
+                        ),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "rest_promote_scoped_admin",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/datasets/promote".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(br#"{"name":"golden","trace_ids":[]}"#),
+                        headers: sa_headers,
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "execute_ddl_ch_hex_prepared",
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "EXECUTE p_ch_hex".into(),
+                        Some("tenant_b".into()),
+                    ),
+                ),
+                (
+                    "http_query_ch_hex_prepared",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(br#"{"query":"EXECUTE p_ch_hex"}"#),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "ch_http_ch_hex_prepared",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(b"EXECUTE p_ch_hex"),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "execute_ddl_unresolvable_prepared",
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "EXECUTE missing_stmt_never_defined".into(),
+                        Some("tenant_b".into()),
+                    ),
+                ),
+                (
+                    "http_query_unresolvable_prepared",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(br#"{"query":"EXECUTE missing_stmt_never_defined"}"#),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "execute_ddl_no_source_trace",
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'manual_ds' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                ),
+                (
+                    "http_query_json_unicode_promote",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            br#"{"query":"\u0050ROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}"#,
+                        ),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "ch_http_percent_encoded_promote",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/".into(),
+                        query: "query=%50ROMOTE%20TO%20DATASET%20%27golden%27%20FROM%20TRACES%20WHERE%20trace_id%20%3D%20%27none%27".into(),
+                        body_b64: String::new(),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+            ];
+            // 1, 2, and 6 EXPLAIN ANALYZE wrappers in front of PROMOTE and ClickHouse-prepared
+            // EXECUTE: strictly PermissionDenied before the log.
+            let mut proposals = proposals;
+            for n in [1usize, 2, 6] {
+                let prefix = "EXPLAIN ANALYZE ".repeat(n);
+                let prom_sql = format!(
+                    "{prefix}PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"
+                );
+                let exec_sql = format!("{prefix}EXECUTE p_ch_hex");
+                proposals.push((
+                    "explain_analyze_promote_ddl",
+                    MultiRaftCmd::execute_ddl(0, prom_sql.clone(), Some("tenant_b".into())),
+                ));
+                proposals.push((
+                    "explain_analyze_promote_http",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            format!(r#"{{"query":"{}"}}"#, prom_sql).as_bytes(),
+                        ),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ));
+                proposals.push((
+                    "explain_analyze_exec_ch_ddl",
+                    MultiRaftCmd::execute_ddl(0, exec_sql.clone(), Some("tenant_b".into())),
+                ));
+                proposals.push((
+                    "explain_analyze_exec_ch_http",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            format!(r#"{{"query":"{}"}}"#, exec_sql).as_bytes(),
+                        ),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ));
+            }
+
+            for (label, cmd) in proposals {
+                let err = leader
+                    .propose_cmd_local(cmd, None)
+                    .expect_err(&format!("lvl={max_lvl} {label}: must refuse pre-log"));
+                if label == "http_query_unresolvable_prepared"
+                    || label == "execute_ddl_unresolvable_prepared"
+                {
+                    assert!(
+                        matches!(err, DbError::NotFound(ref m) if m.contains("prepared statement 'missing_stmt_never_defined' not found")),
+                        "lvl={max_lvl} {label}: expected NotFound for unknown prepared statement, got {err:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(err, DbError::PermissionDenied(_)),
+                        "lvl={max_lvl} {label}: expected PermissionDenied, got {err:?}"
+                    );
+                }
+                assert_eq!(
+                    leader.runtime.lock().unwrap().node.log.len(),
+                    log_len_before,
+                    "lvl={max_lvl} {label}: log_len must remain unchanged"
+                );
+            }
+
+            // 8 and 9 EXPLAIN ANALYZE wrappers exceed the statement nesting depth limit and are
+            // refused with InvalidArgument before the log.
+            for n in [8usize, 9] {
+                let prefix = "EXPLAIN ANALYZE ".repeat(n);
+                let prom_sql = format!(
+                    "{prefix}PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"
+                );
+                let exec_sql = format!("{prefix}EXECUTE p_ch_hex");
+                for (label, sql_text) in [
+                    ("explain_depth_promote", prom_sql),
+                    ("explain_depth_exec", exec_sql),
+                ] {
+                    let err = leader
+                        .propose_cmd_local(
+                            MultiRaftCmd::execute_ddl(0, sql_text, Some("tenant_b".into())),
+                            None,
+                        )
+                        .expect_err(&format!("lvl={max_lvl} {label} n={n}: must refuse pre-log"));
+                    assert!(
+                        matches!(err, DbError::InvalidArgument(_)),
+                        "lvl={max_lvl} {label} n={n}: expected InvalidArgument, got {err:?}"
+                    );
+                    assert_eq!(
+                        leader.runtime.lock().unwrap().node.log.len(),
+                        log_len_before,
+                        "lvl={max_lvl} {label} n={n}: log_len must remain unchanged"
+                    );
+                }
+            }
+
+            // GRANT SELECT ON datasets alone must STILL be refused (403) before log at both levels 2 & 3.
+            db.query_as_role("GRANT SELECT ON datasets TO tenant_b", Some("owner_su"))
+                .unwrap();
+            let select_only_err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+                .expect_err("GRANT SELECT ON datasets alone must still return 403 on Raft leader");
+            assert!(
+                matches!(select_only_err, DbError::PermissionDenied(_)),
+                "lvl={max_lvl}: expected PermissionDenied for SELECT-only grant, got {select_only_err:?}"
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before
+            );
+
+            // Own-dataset encoded promotes succeed cleanly without retryable refusal or GRANT WRITE.
+            let tid_b = TraceId([0xb1; 16]);
+            let mut sp_b = Span {
+                trace_id: tid_b,
+                span_id: SpanId([2; 8]),
+                name: "span_b".into(),
+                ..Span::default()
+            };
+            sp_b.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            db.ingest_spans(vec![sp_b]).unwrap();
+            let own_ds_json = json::parse(&format!(
+                r#"{{"name":"own_ds","items":[{{"item_id":"item-b","input":"beta","source_trace_id":"{}"}}]}}"#,
+                tid_b.to_hex()
+            ))
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&own_ds_json).unwrap())
+                .unwrap();
+            for (label, own_cmd) in [
+                (
+                    "own_http_query_json_unicode_promote",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            br#"{"query":"\u0050ROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'"}"#,
+                        ),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+                (
+                    "own_ch_http_percent_encoded_promote",
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/".into(),
+                        query: "query=%50ROMOTE%20TO%20DATASET%20%27own_ds%27%20FROM%20TRACES%20WHERE%20trace_id%20%3D%20%27none%27".into(),
+                        body_b64: String::new(),
+                        headers: tb_headers.clone(),
+                        auth_token: None,
+                        principal: None,
+                    },
+                ),
+            ] {
+                let _ = leader
+                    .propose_cmd_local(own_cmd, None)
+                    .unwrap_or_else(|e| panic!("lvl={max_lvl} {label}: own dataset must succeed, got {e:?}"));
+                leader.apply_committed().unwrap();
+            }
+            let log_len_before = leader.runtime.lock().unwrap().node.log.len();
+
+            // Explicit GRANT WRITE ON datasets: refused below level 3, accepted at level 3.
+            db.query_as_role("GRANT WRITE ON datasets TO tenant_b", Some("owner_su"))
+                .unwrap();
+            let granted_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(
+                    br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}"#,
+                ),
+                headers: tb_headers,
+                auth_token: None,
+                principal: None,
+            };
+            if max_lvl < crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY {
+                let err = leader
+                    .propose_cmd_local(granted_cmd, None)
+                    .expect_err("grant must still be refused below level 3");
+                assert!(matches!(err, DbError::PermissionDenied(_)), "{err:?}");
+                assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_len_before);
+            } else {
+                let _ = leader
+                    .propose_cmd_local(granted_cmd, None)
+                    .expect("grant must be accepted at level 3");
+                assert!(leader.runtime.lock().unwrap().node.log.len() > log_len_before);
+            }
+
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn promote_waits_for_pending_dataset() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_promote_pending_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
+
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+
+        // Append POST /api/v1/datasets for 'golden' into the leader log without applying it.
+        let ds_post = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/datasets".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"name":"golden","items":[{"item_id":"item-a","input":"alpha_prompt_payload"}]}"#,
+            ),
+            headers: BTreeMap::from([("x-api-key".into(), "su_key".into())]),
+            auth_token: None,
+            principal: None,
+        };
+        let log_len_before = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let _ = rt.node.propose(ds_post.to_bytes()).unwrap();
+            rt.node.log.len()
+        };
+
+        let err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .expect_err("must return retryable refusal while dataset write is unapplied");
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_)),
+            "expected retryable ResourceExhausted, got {err:?}"
+        );
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&err.to_string()),
+            Some(ProposeRefusalClass::Unavailable),
+            "retryable refusal must carry Unavailable class for router failover: {err}"
+        );
+        assert_eq!(
+            leader.runtime.lock().unwrap().node.log.len(),
+            log_len_before
+        );
+
+        // Encoded HTTP promote forms targeting the pending dataset also return retryable refusal.
+        let tb_headers = BTreeMap::from([("x-api-key".into(), "tb_key".into())]);
+        for (label, encoded_cmd) in [
+            (
+                "http_query_json_unicode_promote",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(
+                        br#"{"query":"\u0050ROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}"#,
+                    ),
+                    headers: tb_headers.clone(),
+                    auth_token: None,
+                    principal: None,
+                },
+            ),
+            (
+                "ch_http_percent_encoded_promote",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: "query=%50ROMOTE%20TO%20DATASET%20%27golden%27%20FROM%20TRACES%20WHERE%20trace_id%20%3D%20%27none%27".into(),
+                    body_b64: String::new(),
+                    headers: tb_headers.clone(),
+                    auth_token: None,
+                    principal: None,
+                },
+            ),
+        ] {
+            let err = leader
+                .propose_cmd_local(encoded_cmd, None)
+                .expect_err(&format!("{label}: must return retryable refusal while dataset write is unapplied"));
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_)),
+                "{label}: expected retryable ResourceExhausted, got {err:?}"
+            );
+            assert_eq!(
+                ProposeRefusalClass::of_refusal(&err.to_string()),
+                Some(ProposeRefusalClass::Unavailable),
+                "{label}: retryable refusal must carry Unavailable class: {err}"
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before
+            );
+        }
+
+        // Apply the pending write so log is clean, then test byte prefilter and `extract_http_promote_target` parity.
+        leader.apply_committed().unwrap();
+        let tid_b = TraceId([0xb2; 16]);
+        let mut sp_b = Span {
+            trace_id: tid_b,
+            span_id: SpanId([2; 8]),
+            name: "span_b".into(),
+            ..Span::default()
+        };
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("proj_b".into()));
+        db.ingest_spans(vec![sp_b]).unwrap();
+        let own_ds = json::parse(&format!(
+            r#"{{"name":"own_ds","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+            tid_b.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&own_ds).unwrap())
+            .unwrap();
+
+        // Pending IngestSpanBatch (even containing "datasets" text) and pending promote whose
+        // `name` is `"other"` (with ignored `dataset_name: "own_ds"`) must NOT block `own_ds`.
+        let span_batch = MultiRaftCmd::IngestSpanBatch {
+            fencing_term: 0,
+            spans_json: r#"[{"name":"mentions datasets promote execute"}]"#.into(),
+            omitted_start_hints: Vec::new(),
+        };
+        let other_promote = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/datasets/promote".into(),
+            query: String::new(),
+            body_b64: base64_encode(br#"{"name":"other","dataset_name":"own_ds","trace_ids":[]}"#),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let _ = rt.node.propose(span_batch.to_bytes()).unwrap();
+            let _ = rt.node.propose(other_promote.to_bytes()).unwrap();
+            assert!(!leader.has_pending_dataset_write(&rt, "own_ds"));
+            assert!(leader.has_pending_dataset_write(&rt, "other"));
+        }
+
+        // Pending promote omitting `name` defaults to `"golden"` (matching handler, ignoring `dataset_name`).
+        let default_promote = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/datasets/promote".into(),
+            query: String::new(),
+            body_b64: base64_encode(br#"{"dataset_name":"other","trace_ids":[]}"#),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let _ = rt.node.propose(default_promote.to_bytes()).unwrap();
+            assert!(leader.has_pending_dataset_write(&rt, "golden"));
+            assert!(!leader.has_pending_dataset_write(&rt, "own_ds"));
+        }
+
+        // Pending JSON-unicode and URL-percent-encoded promotes (and migration record) match their
+        // own target dataset without blocking unrelated `own_ds` promotes.
+        let pending_json_unicode = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"\u0050ROMOTE TO DATASET 'pending_u' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let pending_ch_percent = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=%50ROMOTE%20TO%20DATASET%20%27pending_p%27%20FROM%20TRACES%20WHERE%20trace_id%20%3D%20%27none%27".into(),
+            body_b64: String::new(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let pending_mig_unicode = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"version":"v1","sql":"\u0050ROMOTE TO DATASET 'pending_m' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let _ = rt.node.propose(pending_json_unicode.to_bytes()).unwrap();
+            let _ = rt.node.propose(pending_ch_percent.to_bytes()).unwrap();
+            let _ = rt.node.propose(pending_mig_unicode.to_bytes()).unwrap();
+            assert!(leader.has_pending_dataset_write(&rt, "pending_u"));
+            assert!(leader.has_pending_dataset_write(&rt, "pending_p"));
+            assert!(leader.has_pending_dataset_write(&rt, "pending_m"));
+            assert!(!leader.has_pending_dataset_write(&rt, "own_ds"));
+        }
+
+        // Open entry at apply level 2 executing a ClickHouse-dialect prepared statement whose
+        // dataset name uses a hex escape (`pend\x69ng_ch` -> `pending_ch`) must match via
+        // `env.apply_level` (not `env.semantics_level`).
+        db.prepare_statement_as_role_with_dialect(
+            "p_ch_pending",
+            "PROMOTE TO DATASET 'pend\\x69ng_ch' FROM TRACES WHERE trace_id = 'none'",
+            Some("tenant_b"),
+            crate::query::lexer::SqlDialect::ClickHouse,
+            false,
+        )
+        .unwrap();
+        let pending_ch_exec_l2 = MultiRaftCmd::execute_ddl(
+            0,
+            "EXECUTE p_ch_pending".into(),
+            Some("tenant_b".into()),
+        );
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let _ = rt
+                .node
+                .propose(pending_ch_exec_l2.to_log_bytes_issued(
+                    2,
+                    None,
+                    LogEnvelopeFlags::default(),
+                ))
+                .unwrap();
+            assert!(
+                leader.has_pending_dataset_write(&rt, "pending_ch"),
+                "open level-2 ClickHouse EXECUTE entry must resolve hex-escaped dataset name"
+            );
+            assert!(!leader.has_pending_dataset_write(&rt, "own_ds"));
+        }
+
+        // Proposing encoded promotes for `own_ds` succeeds cleanly while unrelated encoded writes
+        // remain unapplied in the log (no retry loop).
+        for (label, own_cmd) in [
+            (
+                "own_http_query_json_unicode_promote",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(
+                        br#"{"query":"\u0050ROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'"}"#,
+                    ),
+                    headers: tb_headers.clone(),
+                    auth_token: None,
+                    principal: None,
+                },
+            ),
+            (
+                "own_ch_http_percent_encoded_promote",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: "query=%50ROMOTE%20TO%20DATASET%20%27own_ds%27%20FROM%20TRACES%20WHERE%20trace_id%20%3D%20%27none%27".into(),
+                    body_b64: String::new(),
+                    headers: tb_headers.clone(),
+                    auth_token: None,
+                    principal: None,
+                },
+            ),
+        ] {
+            let _ = leader
+                .propose_cmd_local(own_cmd, None)
+                .unwrap_or_else(|e| panic!("{label}: own_ds promote must succeed without pending-write retry, got {e:?}"));
+            leader.apply_committed().unwrap();
+        }
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_version_moved_and_deferred_not_leader_retryable() {
+        // Part A: off-lock incremental new-item checks between passes:
+        // - appending one own item after the checked prefix lets the promote go through;
+        // - appending one foreign item after the checked prefix refuses with PermissionDenied and
+        //   leaves the Raft log untouched.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_mr_promote_ver_moved_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut db_cfg = DbConfig::new(dir.join("db"));
+            db_cfg.auth_required = true;
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+            let tid_b1 = TraceId([0xb3; 16]);
+            let tid_b2 = TraceId([0xb4; 16]);
+            let tid_a = TraceId([0xa4; 16]);
+            for (tid, sid, proj) in [
+                (tid_b1, SpanId([3; 8]), "proj_b"),
+                (tid_b2, SpanId([4; 8]), "proj_b"),
+                (tid_a, SpanId([5; 8]), "proj_a"),
+            ] {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: sid,
+                    name: format!("span_{proj}"),
+                    ..Span::default()
+                };
+                sp.attributes
+                    .insert("project_id".into(), JsonValue::String(proj.into()));
+                db.ingest_spans(vec![sp]).unwrap();
+            }
+            let ds_v1 = json::parse(&format!(
+                r#"{{"name":"golden","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+                tid_b1.to_hex()
+            ))
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v1).unwrap())
+                .unwrap();
+
+            db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+                .unwrap();
+            for sql in [
+                "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+                "GRANT SELECT ON traces TO tenant_b",
+                "GRANT SELECT ON spans TO tenant_b",
+                "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+            ] {
+                db.query_as_role(sql, Some("owner_su")).unwrap();
+            }
+
+            let leader = Arc::new(
+                ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft"),
+                    db.clone(),
+                ))
+                .unwrap(),
+            );
+            assert!(leader.trigger_election().unwrap().is_none());
+            leader.apply_committed().unwrap();
+
+            // Subcase A1: another writer appends ONE own item after the checked prefix `[b1]`
+            // during the scan -> incremental check inspects only the new item and succeeds.
+            let db_for_own = Arc::clone(&db);
+            leader.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                let ds_v2 = json::parse(&format!(
+                    r#"{{"name":"golden","version":2,"items":[{{"item_id":"b1","source_trace_id":"{}"}},{{"item_id":"b2","source_trace_id":"{}"}}]}}"#,
+                    tid_b1.to_hex(),
+                    tid_b2.to_hex()
+                ))
+                .unwrap();
+                db_for_own
+                    .put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v2).unwrap())
+                    .unwrap();
+            })));
+            leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+                .expect("appending one own item after checked prefix must succeed")
+                .expect("leader must append");
+            assert_eq!(db.get_dataset("golden", None).unwrap().unwrap().version, 3);
+
+            // Subcase A2: another writer appends ONE foreign item after the checked prefix
+            // `[b1, b2]` during the scan -> incremental check inspects only the new foreign item
+            // and refuses with PermissionDenied without growing the Raft log.
+            let log_len_before = leader.runtime.lock().unwrap().node.log.len();
+            let db_for_foreign = Arc::clone(&db);
+            leader.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                let ds_v4 = json::parse(&format!(
+                    r#"{{"name":"golden","version":4,"items":[{{"item_id":"b1","source_trace_id":"{}"}},{{"item_id":"b2","source_trace_id":"{}"}},{{"item_id":"f_new","source_trace_id":"{}"}}]}}"#,
+                    tid_b1.to_hex(),
+                    tid_b2.to_hex(),
+                    tid_a.to_hex()
+                ))
+                .unwrap();
+                db_for_foreign
+                    .put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v4).unwrap())
+                    .unwrap();
+            })));
+            let err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+                .expect_err("appending one foreign item after checked prefix must be refused");
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "expected PermissionDenied when new item is foreign, got {err:?}"
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before
+            );
+
+            // Subcase A3 (restored from 35786d16): another writer replaces the already-checked
+            // items with a foreign item during the scan -> leader re-checks and refuses with
+            // PermissionDenied without growing the Raft log.
+            let ds_v5_own = json::parse(&format!(
+                r#"{{"name":"golden","version":5,"items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+                tid_b1.to_hex()
+            ))
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v5_own).unwrap())
+                .unwrap();
+            let log_len_before_replace = leader.runtime.lock().unwrap().node.log.len();
+            let db_for_replace = Arc::clone(&db);
+            leader.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                let ds_v6_replaced = json::parse(
+                    r#"{"name":"golden","version":6,"items":[{"item_id":"f1","input":"foreign"}]}"#,
+                )
+                .unwrap();
+                db_for_replace
+                    .put_dataset(
+                        crate::model::eval::DatasetSnapshot::from_json(&ds_v6_replaced).unwrap(),
+                    )
+                    .unwrap();
+            })));
+            let err_replace = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+                .expect_err("replacing checked items with a foreign item must be refused");
+            assert!(
+                matches!(err_replace, DbError::PermissionDenied(_)),
+                "expected PermissionDenied when checked items are replaced by foreign item, got {err_replace:?}"
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before_replace
+            );
+
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Part B: leader steps down during the off-lock scan -> second pass immediately answers
+        // `NotLeader` without appending anything to the log.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_mr_promote_stepdown_leader_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut db_cfg = DbConfig::new(dir.join("db"));
+            db_cfg.auth_required = true;
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            let tid_b = TraceId([0xb9; 16]);
+            let mut sp_b = Span {
+                trace_id: tid_b,
+                span_id: SpanId([9; 8]),
+                name: "span_b".into(),
+                ..Span::default()
+            };
+            sp_b.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            db.ingest_spans(vec![sp_b]).unwrap();
+            let ds_v1 = json::parse(&format!(
+                r#"{{"name":"golden","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+                tid_b.to_hex()
+            ))
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_v1).unwrap())
+                .unwrap();
+            db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+                .unwrap();
+            for sql in [
+                "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+                "GRANT SELECT ON traces TO tenant_b",
+                "GRANT SELECT ON spans TO tenant_b",
+                "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+            ] {
+                db.query_as_role(sql, Some("owner_su")).unwrap();
+            }
+
+            let node = Arc::new(
+                ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft"),
+                    db.clone(),
+                ))
+                .unwrap(),
+            );
+            assert!(node.trigger_election().unwrap().is_none());
+            node.apply_committed().unwrap();
+            let log_len_before = node.runtime.lock().unwrap().node.log.len();
+
+            // Step the leader down right after the off-lock scan finishes and before Pass 2.
+            let node_for_hook = Arc::clone(&node);
+            node.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                let mut rt = node_for_hook.runtime.lock().unwrap();
+                rt.node.step_down_quorum_lost();
+            })));
+
+            let res = node
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'".into(),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+                .expect("step-down during scan must return Ok(Err(NotLeader))");
+            assert!(
+                res.is_err(),
+                "expected NotLeader after leader stepped down during scan, got {res:?}"
+            );
+            assert_eq!(node.runtime.lock().unwrap().node.log.len(), log_len_before);
+
+            drop(node);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn promote_recheck_zero_sst_reads_under_locks() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_promote_zero_sst_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        let tid_b = TraceId([0xb4; 16]);
+        let mut sp_b = Span {
+            trace_id: tid_b,
+            span_id: SpanId([4; 8]),
+            name: "span_b".into(),
+            ..Span::default()
+        };
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("proj_b".into()));
+        db.ingest_spans(vec![sp_b]).unwrap();
+        let ds = json::parse(&format!(
+            r#"{{"name":"sst_ds","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+            tid_b.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds).unwrap())
+            .unwrap();
+        // Flush dataset into an immutable `.tsst` file so any SST scan would increment block reads.
+        db.flush().unwrap();
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
+
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+
+        let reads_after_prescan = Arc::new(AtomicU64::new(0));
+        let reads_before_append = Arc::new(AtomicU64::new(0));
+        let ran_before_append = Arc::new(AtomicBool::new(false));
+        {
+            let cap = Arc::clone(&reads_after_prescan);
+            leader.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                cap.store(
+                    crate::storage::eval_lsm::eval_lsm_sst_block_read_count(),
+                    Ordering::SeqCst,
+                );
+            })));
+        }
+        {
+            let cap = Arc::clone(&reads_before_append);
+            let ran = Arc::clone(&ran_before_append);
+            leader.set_test_after_append_before_apply_hook(Some(Box::new(move || {
+                cap.store(
+                    crate::storage::eval_lsm::eval_lsm_sst_block_read_count(),
+                    Ordering::SeqCst,
+                );
+                ran.store(true, Ordering::SeqCst);
+            })));
+        }
+
+        let _ = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'sst_ds' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .expect("own flushed dataset promote must succeed");
+        assert!(ran_before_append.load(Ordering::SeqCst));
+        assert_eq!(
+            reads_before_append.load(Ordering::SeqCst),
+            reads_after_prescan.load(Ordering::SeqCst),
+            "re-checking promote under catalog_order and runtime locks must perform zero SST block reads"
+        );
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_prescan_budget_and_timeout_keeps_leader() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_promote_budget_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        let tid_b = TraceId([0xb5; 16]);
+        let mut sp_b = Span {
+            trace_id: tid_b,
+            span_id: SpanId([5; 8]),
+            name: "span_b".into(),
+            ..Span::default()
+        };
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("proj_b".into()));
+        db.ingest_spans(vec![sp_b]).unwrap();
+        let ds = json::parse(&format!(
+            r#"{{"name":"own_ds","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+            tid_b.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds).unwrap())
+            .unwrap();
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "tenant_b".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".into()]),
+            api_key: Some(crate::security::hash_api_key("tb_key")),
+            created_ns: 1,
+        })
+        .unwrap();
+        for sql in [
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            &addr,
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+
+        let mgr = Arc::new(MultiRaftManager::new(1, dir.join("mgr"), &addr));
+        mgr.add_shard_group(leader.clone()).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let statuses: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
+        let applier = {
+            let (leader, stop) = (leader.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let _ = leader.apply_committed();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let server = {
+            let (mgr, stop, statuses) = (mgr.clone(), stop.clone(), statuses.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let mut header_end = None;
+                            let mut content_len = 0usize;
+                            loop {
+                                match s.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if header_end.is_none()
+                                            && let Some(pos) =
+                                                buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            header_end = Some(pos + 4);
+                                            let head = String::from_utf8_lossy(&buf[..pos]);
+                                            for line in head.lines().skip(1) {
+                                                if let Some((k, v)) = line.split_once(':')
+                                                    && k.eq_ignore_ascii_case("content-length")
+                                                {
+                                                    content_len =
+                                                        v.trim().parse::<usize>().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                        if let Some(hend) = header_end
+                                            && buf.len() >= hend + content_len
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let Some(hend) = header_end else {
+                                continue;
+                            };
+                            let head = String::from_utf8_lossy(&buf[..hend - 4]).into_owned();
+                            let mut line = head.lines().next().unwrap_or("").split_whitespace();
+                            let method = line.next().unwrap_or("").to_string();
+                            let target = line.next().unwrap_or("");
+                            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                            let body = buf[hend..(hend + content_len).min(buf.len())].to_vec();
+                            let req = HttpRequest {
+                                method,
+                                path: path.to_string(),
+                                query: query.to_string(),
+                                headers: HashMap::new(),
+                                body,
+                            };
+                            let resp = MultiRaftTransport::dispatch_http_request(&mgr, &req);
+                            if req.path.ends_with("/propose") {
+                                statuses.lock().unwrap().push(resp.status);
+                            }
+                            let reason = match resp.status {
+                                200 => "OK",
+                                503 => "Service Unavailable",
+                                504 => "Gateway Timeout",
+                                _ => "Error",
+                            };
+                            let out = format!(
+                                "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp.status,
+                                resp.body.len()
+                            );
+                            let _ = s.write_all(out.as_bytes());
+                            let _ = s.write_all(&resp.body);
+                            let _ = s.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let mut by_shard = HashMap::new();
+        by_shard.insert(0u32, vec![ShardReplicaEndpoint::new(1, 0, &addr, &addr)]);
+        let router = ShardLeaderRouter::with_replicas(by_shard, None, "");
+        let cmd = MultiRaftCmd::execute_ddl(
+            0,
+            "PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'".into(),
+            Some("tenant_b".into()),
+        );
+
+        // Part A: pre-scan taking > 2s (2.1s) with a 30s propose request must succeed.
+        leader.set_test_promote_prescan_hook(Some(Box::new(|qctx| {
+            std::thread::sleep(Duration::from_millis(2_100));
+            qctx.check()
+        })));
+        let receipt = router
+            .propose_cmd_with_failover(0, &cmd, None, Duration::from_secs(30))
+            .expect("scan > 2s within 30s propose budget must succeed");
+        assert_eq!(receipt.leader_id, 1);
+        assert_eq!(
+            router.tracker.cached_leader_addr(0).map(|(a, _)| a),
+            Some(addr.clone())
+        );
+
+        // Part B: pre-scan exceeding propose budget returns clear pre-log refusal (HTTP 504, never 500),
+        // nothing appended, and router keeps its cached leader healthy. Use REST promote so the
+        // router keeps the 200 ms budget rather than applying #447's 120 s SQL leader-trial floor.
+        let rest_promote_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/datasets/promote".into(),
+            query: String::new(),
+            body_b64: base64_encode(br#"{"name":"own_ds","trace_ids":[]}"#),
+            headers: BTreeMap::from([("x-api-key".into(), "tb_key".into())]),
+            auth_token: None,
+            principal: None,
+        };
+        let log_len_before = leader.runtime.lock().unwrap().node.log.len();
+        leader.set_test_promote_prescan_hook(Some(Box::new(|qctx| {
+            std::thread::sleep(Duration::from_millis(180));
+            qctx.check()
+        })));
+        let err = router
+            .propose_cmd_with_failover(0, &rest_promote_cmd, None, Duration::from_millis(200))
+            .expect_err("scan exceeding request budget must return pre-log timeout");
+        assert!(
+            matches!(err, DbError::Timeout(ref m) if m.contains("nothing was written")),
+            "expected clear pre-log Timeout refusal, got {err:?}"
+        );
+        assert!(
+            !ShardLeaderRouter::is_propose_outcome_unknown(&err),
+            "pre-log timeout must never report unknown outcome: {err:?}"
+        );
+        assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_len_before);
+        assert_eq!(
+            router.tracker.cached_leader_addr(0).map(|(a, _)| a),
+            Some(addr.clone()),
+            "router must keep cached leader on pre-log timeout"
+        );
+        assert!(!router.tracker.is_unhealthy(&addr));
+        let recorded = statuses.lock().unwrap().clone();
+        assert_eq!(recorded, vec![200, 504], "expected [200, 504], never 500");
+
+        stop.store(true, Ordering::Release);
+        applier.join().unwrap();
+        server.join().unwrap();
+        drop(router);
+        drop(mgr);
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_ch_native_insert_and_single_auth_audit() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_promote_native_audit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        db_cfg.key_ring = Some(crate::crypto::aead::KeyRing::new(
+            1,
+            crate::crypto::aead::derive_key_from_secret("promote-native-audit-test-master"),
+        ));
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        let tid_a = TraceId([0xa6; 16]);
+        let mut sp_a = Span {
+            trace_id: tid_a,
+            span_id: SpanId([6; 8]),
+            name: "span_a".into(),
+            ..Span::default()
+        };
+        sp_a.attributes
+            .insert("project_id".into(), JsonValue::String("proj_a".into()));
+        let tid_b = TraceId([0xb6; 16]);
+        let mut sp_b = Span {
+            trace_id: tid_b,
+            span_id: SpanId([7; 8]),
+            name: "span_b".into(),
+            ..Span::default()
+        };
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("proj_b".into()));
+        db.ingest_spans(vec![sp_a, sp_b]).unwrap();
+        for (name, tid) in [("golden", tid_a), ("own_ds", tid_b)] {
+            let ds = json::parse(&format!(
+                r#"{{"name":"{name}","items":[{{"item_id":"i1","source_trace_id":"{}"}}]}}"#,
+                tid.to_hex()
+            ))
+            .unwrap();
+            db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds).unwrap())
+                .unwrap();
+        }
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
+
+        // ClickHouse INSERT ... FORMAT Native with non-UTF-8 binary body must resolve to NotPromote.
+        let native_req = HttpRequest {
+            method: "POST".into(),
+            path: "/".into(),
+            query: "query=INSERT%20INTO%20spans%20FORMAT%20Native".into(),
+            headers: HashMap::new(),
+            body: vec![0xff, 0xfe, 0x00, 0x01, 0x80],
+        };
+        assert!(matches!(
+            extract_http_promote_target(&db, &native_req, Some("tenant_b"), 3),
+            PromoteTargetResolution::NotPromote
+        ));
+
+        let leader = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+
+        let count_auth_success = || -> usize {
+            fs::read_to_string(db.audit_logger().path())
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("auth.success") && l.contains("tenant_b"))
+                .count()
+        };
+        let tb_headers = BTreeMap::from([("x-api-key".into(), "tb_key".into())]);
+        let before = count_auth_success();
+
+        // Refused promote still records one sign-in audit entry (authenticated once under catalog_order on pass 1).
+        let refused_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: tb_headers.clone(),
+            auth_token: None,
+            principal: None,
+        };
+        let err = leader
+            .propose_cmd_local(refused_cmd, None)
+            .expect_err("foreign promote must be refused");
+        assert!(matches!(err, DbError::PermissionDenied(_)));
+        let after_refused = count_auth_success();
+        assert_eq!(
+            after_refused,
+            before + 1,
+            "refused promote must emit exactly one auth.success audit record"
+        );
+
+        // Accepted promote also records exactly one sign-in audit entry (not two).
+        let ok_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: tb_headers,
+            auth_token: None,
+            principal: None,
+        };
+        let _ = leader
+            .propose_cmd_local(ok_cmd, None)
+            .expect("own promote must succeed");
+        let after_ok = count_auth_success();
+        assert_eq!(
+            after_ok,
+            after_refused + 1,
+            "accepted promote must emit exactly one auth.success audit record"
+        );
+
+        // OIDC JWT case: both `auth.success` and `auth.oidc.success` emit exactly once per
+        // request (refused and accepted two-pass promotes alike).
+        let oidc_secret = "promote-oidc-audit-hs256-secret-0";
+        let mut oidc_cfg =
+            crate::security::OidcConfig::new("https://issuer.promote.test", "trajectdb-promote");
+        oidc_cfg.allowed_algs = vec!["HS256".into()];
+        oidc_cfg.hs256_secret = Some(oidc_secret.into());
+        oidc_cfg.tenant_claim = "project_id".into();
+        oidc_cfg.tenant_rls_column = "project_id".into();
+        oidc_cfg.write_roles = vec!["writer".into()];
+        db.configure_oidc(oidc_cfg).unwrap();
+        let oidc_claims = BTreeMap::from([
+            (
+                "iss".to_string(),
+                JsonValue::String("https://issuer.promote.test".into()),
+            ),
+            (
+                "aud".to_string(),
+                JsonValue::String("trajectdb-promote".into()),
+            ),
+            ("exp".to_string(), JsonValue::Int(4_102_444_800)),
+            ("sub".to_string(), JsonValue::String("oidc-tenant-b".into())),
+            ("role".to_string(), JsonValue::String("writer".into())),
+            ("project_id".to_string(), JsonValue::String("proj_b".into())),
+        ]);
+        let oidc_jwt =
+            crate::security::sign_jwt_hs256(None, &oidc_claims, oidc_secret.as_bytes());
+        let oidc_headers =
+            BTreeMap::from([("authorization".into(), format!("Bearer {oidc_jwt}"))]);
+        let count_oidc_audit = |event: &str| -> usize {
+            fs::read_to_string(db.audit_logger().path())
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(event) && l.contains("oidc-tenant-b"))
+                .count()
+        };
+        let oidc_auth_before = count_oidc_audit("auth.success");
+        let oidc_jwt_before = count_oidc_audit("auth.oidc.success");
+
+        let oidc_refused = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"PROMOTE TO DATASET 'golden' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: oidc_headers.clone(),
+            auth_token: None,
+            principal: None,
+        };
+        let oidc_err = leader
+            .propose_cmd_local(oidc_refused, None)
+            .expect_err("OIDC foreign promote must be refused");
+        assert!(matches!(oidc_err, DbError::PermissionDenied(_)));
+        assert_eq!(
+            count_oidc_audit("auth.success"),
+            oidc_auth_before + 1,
+            "refused OIDC promote must emit exactly one auth.success record"
+        );
+        assert_eq!(
+            count_oidc_audit("auth.oidc.success"),
+            oidc_jwt_before + 1,
+            "refused OIDC promote must emit exactly one auth.oidc.success record"
+        );
+
+        let oidc_ok = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: oidc_headers,
+            auth_token: None,
+            principal: None,
+        };
+        let _ = leader
+            .propose_cmd_local(oidc_ok, None)
+            .expect("OIDC own promote must succeed");
+        assert_eq!(
+            count_oidc_audit("auth.success"),
+            oidc_auth_before + 2,
+            "accepted two-pass OIDC promote must emit exactly one auth.success record"
+        );
+        assert_eq!(
+            count_oidc_audit("auth.oidc.success"),
+            oidc_jwt_before + 2,
+            "accepted two-pass OIDC promote must emit exactly one auth.oidc.success record"
+        );
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_and_execute_insert_refuse_after_revoke_or_drop_role() {
+        for revoke_kind in ["revoke_write", "drop_role"] {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_mr_promote_revoke_{revoke_kind}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let mut db_cfg = DbConfig::new(dir.join("db"));
+            db_cfg.auth_required = true;
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            let mut fol_cfg = DbConfig::new(dir.join("follower_db"));
+            fol_cfg.auth_required = true;
+            let follower_db = Arc::new(TrajectDb::open(fol_cfg).unwrap());
+
+            let tid_b = TraceId([0xc1; 16]);
+            let mut sp_b = Span {
+                trace_id: tid_b,
+                span_id: SpanId([11; 8]),
+                name: "span_b".into(),
+                ..Span::default()
+            };
+            sp_b.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            for d in [&db, &follower_db] {
+                d.ingest_spans(vec![sp_b.clone()]).unwrap();
+                let ds = json::parse(&format!(
+                    r#"{{"name":"own_ds","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+                    tid_b.to_hex()
+                ))
+                .unwrap();
+                d.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds).unwrap())
+                    .unwrap();
+                d.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+                    .unwrap();
+                for sql in [
+                    "CREATE TABLE exec_rows (id Int64, note String) ENGINE = MergeTree ORDER BY id",
+                    "CREATE ROLE role_promote WRITE API_KEY 'rp_key'",
+                    "GRANT SELECT ON traces TO role_promote",
+                    "GRANT SELECT ON spans TO role_promote",
+                    "CREATE POLICY p_rp ON spans FOR role_promote USING (project_id = 'proj_b')",
+                    "CREATE ROLE role_exec WRITE API_KEY 're_key'",
+                    "GRANT WRITE ON exec_rows TO role_exec",
+                    "GRANT SELECT ON exec_rows TO role_exec",
+                ] {
+                    d.query_as_role(sql, Some("owner_su")).unwrap();
+                }
+            }
+
+            let leader = Arc::new(
+                ShardRaftGroup::open(ShardRaftConfig::new(
+                    0,
+                    1,
+                    "127.0.0.1:0",
+                    HashMap::new(),
+                    dir.join("raft"),
+                    db.clone(),
+                ))
+                .unwrap(),
+            );
+            assert!(leader.trigger_election().unwrap().is_none());
+            leader.apply_committed().unwrap();
+
+            let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19991".to_string())]),
+                dir.join("raft_fol"),
+                follower_db.clone(),
+            ))
+            .unwrap();
+
+            // 1. Promote: revoke write or drop role in the hook right after the off-lock scan.
+            let rev_sql_promote = if revoke_kind == "revoke_write" {
+                "REVOKE WRITE ON * FROM role_promote"
+            } else {
+                "DROP ROLE role_promote"
+            };
+            let leader_for_hook = Arc::clone(&leader);
+            let rev_sql_owned = rev_sql_promote.to_string();
+            leader.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+                leader_for_hook
+                    .propose_cmd_local(
+                        MultiRaftCmd::execute_ddl(0, rev_sql_owned, Some("owner_su".into())),
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+            })));
+            let log_len_before_promote = leader.runtime.lock().unwrap().node.log.len();
+            let err = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            br#"{"query":"PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'"}"#,
+                        ),
+                        headers: BTreeMap::from([("x-api-key".into(), "rp_key".into())]),
+                        auth_token: None,
+                        principal: None,
+                    },
+                    None,
+                )
+                .expect_err("promote after revoke/drop must be refused before log");
+            assert!(
+                matches!(err, DbError::PermissionDenied(_)),
+                "{revoke_kind} promote expected PermissionDenied (401/403), got {err:?}"
+            );
+            // Log grew by ONLY the revoke/drop DDL (+1), never the refused promote.
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before_promote + 1,
+                "{revoke_kind}: refused promote must not enter the Raft log"
+            );
+
+            // 2. Insert whose row holds the word `execute`: queue/run revoke or drop ahead of
+            //    it under `catalog_order`, so the insert waits and signs in under the lock.
+            let rev_sql_exec = if revoke_kind == "revoke_write" {
+                "REVOKE WRITE ON * FROM role_exec"
+            } else {
+                "DROP ROLE role_exec"
+            };
+            // Hold catalog_order write lock while spawning the insert, then apply revoke/drop
+            // right before releasing so the insert blocks on catalog_order and sees new rights.
+            let hold = leader.catalog_order.write().unwrap();
+            let leader_bg = Arc::clone(&leader);
+            let insert_handle = std::thread::spawn(move || {
+                leader_bg.propose_cmd_local(
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/api/v1/query".into(),
+                        query: String::new(),
+                        body_b64: base64_encode(
+                            br#"{"query":"INSERT INTO exec_rows (id, note) VALUES (1, 'please execute this task')"}"#,
+                        ),
+                        headers: BTreeMap::from([("x-api-key".into(), "re_key".into())]),
+                        auth_token: None,
+                        principal: None,
+                    },
+                    None,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            // Apply revoke/drop directly on the leader db before releasing catalog_order.
+            db.query_as_role(rev_sql_exec, Some("owner_su")).unwrap();
+            let log_len_before_insert = leader.runtime.lock().unwrap().node.log.len();
+            drop(hold);
+            let insert_err = insert_handle
+                .join()
+                .unwrap()
+                .expect_err("insert with 'execute' after revoke/drop must be refused");
+            assert!(
+                matches!(insert_err, DbError::PermissionDenied(_)),
+                "{revoke_kind} execute-insert expected PermissionDenied (401/403), got {insert_err:?}"
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().node.log.len(),
+                log_len_before_insert,
+                "{revoke_kind}: refused execute-insert must not enter the Raft log"
+            );
+
+            // Replicate leader log to follower: follower applies cleanly and NEVER halts!
+            let entries: Vec<RaftLogEntry> = leader.runtime.lock().unwrap().node.log.clone();
+            let commit_idx = leader.runtime.lock().unwrap().node.commit_index;
+            let term = leader.runtime.lock().unwrap().node.current_term;
+            let ae = AppendEntriesReq {
+                term,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries,
+                leader_commit: commit_idx,
+            };
+            let reply = follower.handle_append_entries(&ae).unwrap();
+            assert!(reply.success);
+            follower.apply_committed().unwrap();
+            assert!(!follower.runtime.lock().unwrap().apply_halted);
+
+            drop(follower);
+            drop(leader);
+            drop(follower_db);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn promote_survives_compaction_other_dataset_and_concurrent_8_promotes() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_promote_compaction_8x_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        let tid_b = TraceId([0xc2; 16]);
+        let mut sp_b = Span {
+            trace_id: tid_b,
+            span_id: SpanId([12; 8]),
+            name: "span_b".into(),
+            ..Span::default()
+        };
+        sp_b.attributes
+            .insert("project_id".into(), JsonValue::String("proj_b".into()));
+        db.ingest_spans(vec![sp_b]).unwrap();
+        let ds = json::parse(&format!(
+            r#"{{"name":"own_ds","items":[{{"item_id":"b1","source_trace_id":"{}"}}]}}"#,
+            tid_b.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds).unwrap())
+            .unwrap();
+        db.flush().unwrap();
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        // Create two policies in reverse alphabetical order (`p_z` then `p_a`) so SST merge
+        // reorders them unless sorted by name.
+        for sql in [
+            "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+            "GRANT SELECT ON traces TO tenant_b",
+            "GRANT SELECT ON spans TO tenant_b",
+            "CREATE POLICY p_z ON spans FOR tenant_b USING (project_id = 'proj_b')",
+            "CREATE POLICY p_a ON spans FOR tenant_b USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+            db.flush().unwrap();
+        }
+
+        let leader = Arc::new(
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap(),
+        );
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+
+        // Part A: SST file merge (compaction) + write to another dataset during the scan must NOT
+        // invalidate the promote for `own_ds` (and sorted policies survive the file merge).
+        let db_for_hook = Arc::clone(&db);
+        let tid_for_hook = tid_b;
+        leader.set_test_after_promote_prescan_hook(Some(Box::new(move || {
+            let other = json::parse(&format!(
+                r#"{{"name":"other_ds","items":[{{"item_id":"o1","source_trace_id":"{}"}}]}}"#,
+                tid_for_hook.to_hex()
+            ))
+            .unwrap();
+            db_for_hook
+                .put_dataset(crate::model::eval::DatasetSnapshot::from_json(&other).unwrap())
+                .unwrap();
+            db_for_hook.flush().unwrap();
+            let _ = db_for_hook.compact_eval_lsm().unwrap();
+        })));
+        let _ = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .expect("promote must succeed across compaction and unrelated dataset write")
+            .expect("leader must append");
+        assert_eq!(db.get_dataset("own_ds", None).unwrap().unwrap().version, 2);
+
+        // Part B: 8 concurrent promotes at once into the same own dataset, each adding a
+        // DIFFERENT own trace, must ALL succeed and preserve every newly promoted trace.
+        let mut added_tids = Vec::with_capacity(8);
+        for i in 0..8u8 {
+            let tid = TraceId([0xd0 + i; 16]);
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: SpanId([30 + i; 8]),
+                name: format!("concurrent_span_{i}"),
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            db.ingest_spans(vec![sp]).unwrap();
+            added_tids.push(tid);
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for &tid in &added_tids {
+            let l = Arc::clone(&leader);
+            let b = Arc::clone(&barrier);
+            let tid_hex = tid.to_hex();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                l.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        format!(
+                            "PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = '{tid_hex}'"
+                        ),
+                        Some("tenant_b".into()),
+                    ),
+                    None,
+                )
+            }));
+        }
+        for (i, h) in handles.into_iter().enumerate() {
+            let res = h
+                .join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("concurrent promote #{i} failed: {e:?}"));
+            assert!(res.is_ok(), "concurrent promote #{i} returned NotLeader");
+        }
+        let final_snap = db.get_dataset("own_ds", None).unwrap().unwrap();
+        assert_eq!(
+            final_snap.version, 10,
+            "all 8 concurrent promotes must succeed and advance own_ds from v2 to v10"
+        );
+        for tid in &added_tids {
+            assert!(
+                final_snap.items.iter().any(|it| it.source_trace_id == Some(*tid)),
+                "final dataset must include concurrently promoted trace {}",
+                tid.to_hex()
+            );
+        }
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_scan_concurrency_cap_and_idempotency_replay() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_promote_cap_idemp_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        for (role, key, proj, ds_name, count) in [
+            ("role_1", "k1", "p1", "big_ds_1", 65usize),
+            ("role_2", "k2", "p2", "big_ds_2", 65usize),
+            ("role_3", "k3", "p3", "big_ds_3", 65usize),
+        ] {
+            for sql in [
+                format!("CREATE ROLE {role} WRITE API_KEY '{key}'"),
+                format!("GRANT SELECT ON traces TO {role}"),
+                format!("GRANT SELECT ON spans TO {role}"),
+                format!("CREATE POLICY pol_{role} ON spans FOR {role} USING (project_id = '{proj}')"),
+            ] {
+                db.query_as_role(&sql, Some("owner_su")).unwrap();
+            }
+            let mut items = Vec::with_capacity(count);
+            for i in 0..count {
+                let tid = TraceId::new_random();
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    name: format!("{role}_sp_{i}"),
+                    ..Span::default()
+                };
+                sp.attributes
+                    .insert("project_id".into(), JsonValue::String(proj.into()));
+                db.ingest_spans(vec![sp]).unwrap();
+                items.push(crate::model::eval::DatasetItem {
+                    item_id: format!("{role}_it_{i}"),
+                    source_trace_id: Some(tid),
+                    source_span_id: None,
+                    input: None,
+                    expected: None,
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                });
+            }
+            let snap = crate::model::eval::DatasetSnapshot {
+                name: ds_name.into(),
+                version: 1,
+                parent_version: None,
+                description: String::new(),
+                items,
+                created_ns: 1,
+            };
+            db.put_dataset(snap).unwrap();
+        }
+        // Also seed a small (<=64 traces) dataset for role_3 so we verify small scans never block.
+        let small_tid = TraceId::new_random();
+        let mut small_sp = Span {
+            trace_id: small_tid,
+            span_id: SpanId::new_random(),
+            name: "r3_small".into(),
+            ..Span::default()
+        };
+        small_sp
+            .attributes
+            .insert("project_id".into(), JsonValue::String("p3".into()));
+        db.ingest_spans(vec![small_sp]).unwrap();
+        db.put_dataset(crate::model::eval::DatasetSnapshot {
+            name: "small_ds_3".into(),
+            version: 1,
+            parent_version: None,
+            description: String::new(),
+            items: vec![crate::model::eval::DatasetItem {
+                item_id: "s1".into(),
+                source_trace_id: Some(small_tid),
+                source_span_id: None,
+                input: None,
+                expected: None,
+                metadata: BTreeMap::new(),
+                tags: Vec::new(),
+            }],
+            created_ns: 1,
+        })
+        .unwrap();
+
+        let leader = Arc::new(
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap(),
+        );
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+
+        // Pause role_1 and role_2 inside their >64-trace scans using channels/condvar.
+        let (tx_entered, rx_entered) = std::sync::mpsc::channel::<String>();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        let tx_hook = Mutex::new(tx_entered);
+        leader.set_test_promote_large_scan_hook(Some(Arc::new(move |role: &str| {
+            let _ = tx_hook.lock().unwrap().send(role.to_string());
+            let (lock, cv) = &*gate_hook;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        })));
+
+        let l1 = Arc::clone(&leader);
+        let h1 = std::thread::spawn(move || {
+            l1.propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_1' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_1".into()),
+                ),
+                None,
+            )
+        });
+        assert_eq!(
+            rx_entered.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "role_1"
+        );
+
+        // Same role (`role_1`) concurrent >64-trace scan is refused retryably before scanning.
+        let same_role_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_1' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_1".into()),
+                ),
+                None,
+            )
+            .expect_err("second >64-trace scan for same role must be refused");
+        assert!(matches!(same_role_err, DbError::ResourceExhausted(_)));
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&same_role_err.to_string()),
+            Some(ProposeRefusalClass::Unavailable)
+        );
+
+        // Different role (`role_2`) takes the 2nd concurrency slot cleanly.
+        let l2 = Arc::clone(&leader);
+        let h2 = std::thread::spawn(move || {
+            l2.propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_2' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_2".into()),
+                ),
+                None,
+            )
+        });
+        assert_eq!(
+            rx_entered.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "role_2"
+        );
+
+        // 3rd role (`role_3`) with >64 traces is refused retryably while 2 slots are occupied.
+        let third_role_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_3' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_3".into()),
+                ),
+                None,
+            )
+            .expect_err("third concurrent >64-trace scan must be refused");
+        assert!(matches!(third_role_err, DbError::ResourceExhausted(_)));
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&third_role_err.to_string()),
+            Some(ProposeRefusalClass::Unavailable)
+        );
+
+        // Small scan (<=64 traces) for `role_3` STILL succeeds while both large slots are full!
+        let _ = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'small_ds_3' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_3".into()),
+                ),
+                None,
+            )
+            .expect("<=64-trace scan must not consume a large-scan slot")
+            .expect("leader must append");
+
+        // Release both active scans -> both finish and return their slots.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        leader.set_test_promote_large_scan_hook(None);
+        h1.join().unwrap().unwrap().unwrap();
+        h2.join().unwrap().unwrap().unwrap();
+
+        // Once slots are released, `role_3`'s >64-trace scan succeeds cleanly.
+        leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'big_ds_3' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("role_3".into()),
+                ),
+                None,
+            )
+            .expect("role_3 >64-trace scan must succeed after slots are freed")
+            .expect("leader must append");
+
+        // Part B: Idempotency-Key replay answers from the proposer cache without re-scanning.
+        let idemp_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"query":"PROMOTE TO DATASET 'small_ds_3' FROM TRACES WHERE trace_id = 'none'"}"#,
+            ),
+            headers: BTreeMap::from([
+                ("x-api-key".into(), "k3".into()),
+                ("idempotency-key".into(), "promote-idemp-key-1".into()),
+            ]),
+            auth_token: None,
+            principal: None,
+        };
+        let mut reached = false;
+        let first = leader
+            .propose_cmd_local_within(
+                idemp_cmd.clone(),
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                &mut reached,
+                true,
+            )
+            .expect("initial idempotent promote must succeed");
+        let LocalProposeResult::Appended {
+            index,
+            term,
+            span_count,
+            http_idemp: Some((cache_key, cache_term)),
+        } = first
+        else {
+            panic!("expected Appended with http_idemp slot");
+        };
+        leader.finish_proposer_http_idemp(
+            &cache_key,
+            cache_term,
+            Some(ProposeReceipt {
+                shard_id: 0,
+                index,
+                term,
+                leader_id: 1,
+                fencing_token: FencingToken {
+                    term,
+                    leader_id: 1,
+                    commit_index: index,
+                },
+                applied_spans: span_count,
+                http_status: Some(200),
+                http_body_b64: Some(base64_encode(br#"{"status":"ok"}"#)),
+                idempotency_replayed: false,
+            }),
+        );
+        // Poison the promote pre-scan hook: a replay must return Replayed before scanning!
+        leader.set_test_promote_prescan_hook(Some(Box::new(|_| {
+            panic!("idempotency replay must not invoke promote scan");
+        })));
+        let mut reached_replay = false;
+        let replayed = leader
+            .propose_cmd_local_within(
+                idemp_cmd,
+                None,
+                None,
+                None,
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+                &mut reached_replay,
+                true,
+            )
+            .expect("idempotent replay must succeed without scanning");
+        assert!(
+            matches!(replayed, LocalProposeResult::Replayed(r) if r.index == index),
+            "expected cached Replayed receipt"
+        );
+        assert!(!reached_replay);
+        leader.set_test_promote_prescan_hook(None);
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_rest_endpoint_waits_for_pending_catalog_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_rest_promote_catalog_wait_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        let tid_a = TraceId([0xd1; 16]);
+        let mut sp_a = Span {
+            trace_id: tid_a,
+            span_id: SpanId([21; 8]),
+            name: "span_a".into(),
+            ..Span::default()
+        };
+        sp_a.attributes
+            .insert("project_id".into(), JsonValue::String("proj_a".into()));
+        db.ingest_spans(vec![sp_a]).unwrap();
+        let ds_foreign = json::parse(&format!(
+            r#"{{"name":"golden","items":[{{"item_id":"a1","source_trace_id":"{}"}}]}}"#,
+            tid_a.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_foreign).unwrap())
+            .unwrap();
+
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        for (rname, rkey) in [("scoped_admin", "sa_key"), ("newly_scoped", "ns_key")] {
+            db.create_role(crate::security::RoleDef {
+                role_name: rname.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: std::collections::HashSet::from(["*".into()]),
+                api_key: Some(crate::security::hash_api_key(rkey)),
+                created_ns: 1,
+            })
+            .unwrap();
+        }
+        for sql in [
+            "GRANT WRITE ON datasets TO scoped_admin",
+            "CREATE POLICY p_sa ON spans FOR scoped_admin USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
+
+        for path in ["/api/v1/datasets/promote", "/api/v1/datasets/promote/"] {
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(br#"{"name":"golden","trace_ids":[]}"#),
+                headers: BTreeMap::from([("x-api-key".into(), "sa_key".into())]),
+                auth_token: None,
+                principal: None,
+            };
+            assert_eq!(catalog_effect(&cmd), CatalogEffect::Reads);
+        }
+
+        let leader = Arc::new(
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap(),
+        );
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+        assert!(leader.maybe_propose_apply_level_adoption().unwrap());
+        leader.apply_committed().unwrap();
+        assert!(
+            leader.runtime.lock().unwrap().effective_apply_level()
+                >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
+            "REVOKE-wait Case 1 must run at apply level 3 so the grant would otherwise pass"
+        );
+
+        // Case 1: unapplied REVOKE WRITE ON datasets in leader log -> REST promote waits & refuses.
+        let revoke_cmd = MultiRaftCmd::execute_ddl(
+            0,
+            "REVOKE WRITE ON datasets FROM scoped_admin".into(),
+            Some("owner_su".into()),
+        );
+        let log_len_after_revoke = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let lvl = rt.active_apply_level;
+            let idx = rt.node.propose(revoke_cmd.to_log_bytes(lvl)).unwrap();
+            rt.last_catalog_change_index = idx;
+            rt.node.log.len()
+        };
+        let l1 = Arc::clone(&leader);
+        let h1 = std::thread::spawn(move || {
+            l1.propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/datasets/promote".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(br#"{"name":"golden","trace_ids":[]}"#),
+                    headers: BTreeMap::from([("x-api-key".into(), "sa_key".into())]),
+                    auth_token: None,
+                    principal: None,
+                },
+                None,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!h1.is_finished());
+        leader.apply_committed().unwrap();
+        let err1 = h1.join().unwrap().expect_err("must refuse after revoke applies");
+        assert!(matches!(err1, DbError::PermissionDenied(_)), "got {err1:?}");
+        assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_len_after_revoke);
+
+        // Case 2: concurrent CREATE POLICY behind catalog_order.write() -> REST promote waits & refuses.
+        let hold = leader.catalog_order.write().unwrap();
+        let l2 = Arc::clone(&leader);
+        let h2 = std::thread::spawn(move || {
+            l2.propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/datasets/promote".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(br#"{"name":"golden","trace_ids":[]}"#),
+                    headers: BTreeMap::from([("x-api-key".into(), "ns_key".into())]),
+                    auth_token: None,
+                    principal: None,
+                },
+                None,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!h2.is_finished());
+        db.query_as_role(
+            "CREATE POLICY p_ns ON spans FOR newly_scoped USING (project_id = 'proj_b')",
+            Some("owner_su"),
+        )
+        .unwrap();
+        let log_len_before_case2 = leader.runtime.lock().unwrap().node.log.len();
+        drop(hold);
+        let err2 = h2.join().unwrap().expect_err("must refuse once new policy applies");
+        assert!(matches!(err2, DbError::PermissionDenied(_)), "got {err2:?}");
+        assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_len_before_case2);
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_repairs_explicit_tids_materialized_insert_prepared_errors_and_shutdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mr_promote_repairs_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut db_cfg = DbConfig::new(dir.join("db"));
+        db_cfg.auth_required = true;
+        let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+
+        let tid_a = TraceId([0xe1; 16]);
+        let tid_b = TraceId([0xe2; 16]);
+        let tid_unknown = TraceId([0xe3; 16]);
+        let tid_mixed = TraceId([0xe4; 16]);
+        for (tid, sid, proj) in [
+            (tid_a, SpanId([1; 8]), "proj_a"),
+            (tid_b, SpanId([2; 8]), "proj_b"),
+            (tid_mixed, SpanId([3; 8]), "proj_a"),
+            (tid_mixed, SpanId([4; 8]), "proj_b"),
+        ] { 
+            let mut sp = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: format!("sp_{proj}"),
+                ..Span::default()
+            };
+            sp.attributes
+                .insert("project_id".into(), JsonValue::String(proj.into()));
+            db.ingest_spans(vec![sp]).unwrap();
+        }
+        db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+            .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "tenant_b".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".into()]),
+            api_key: Some(crate::security::hash_api_key("tb_key")),
+            created_ns: 1,
+        })
+        .unwrap();
+        db.query_as_role(
+            "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+            Some("owner_su"),
+        )
+        .unwrap();
+        db.create_role(crate::security::RoleDef {
+            role_name: "tenant_b_grant".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: std::collections::HashSet::from(["*".into()]),
+            api_key: Some(crate::security::hash_api_key("tbg_key")),
+            created_ns: 1,
+        })
+        .unwrap();
+        for sql in [
+            "GRANT WRITE ON datasets TO tenant_b_grant",
+            "CREATE POLICY p_tbg ON spans FOR tenant_b_grant USING (project_id = 'proj_b')",
+        ] {
+            db.query_as_role(sql, Some("owner_su")).unwrap();
+        }
+        db.query_as_role(
+            "PREPARE p_one AS PROMOTE TO DATASET 'own_ds' FROM TRACES WHERE trace_id = $1",
+            Some("tenant_b"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "PREPARE p_lim AS SELECT 1 LIMIT $1",
+            Some("tenant_b"),
+        )
+        .unwrap();
+
+        // Repair 1 (single-server): explicit foreign trace_id is refused with 403; unknown trace_id
+        // (no spans yet) + own trace_id succeeds with 201.
+        let foreign_body = format!(
+            r#"{{"name":"mine_single","trace_ids":["{}","{}"]}}"#,
+            tid_a.to_hex(),
+            tid_b.to_hex()
+        );
+        let resp_foreign = crate::server::routes::handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/datasets/promote".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: foreign_body.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            resp_foreign.status,
+            403,
+            "single-server explicit foreign trace_id must return 403, got {}: {}",
+            resp_foreign.status,
+            String::from_utf8_lossy(&resp_foreign.body)
+        );
+        assert!(db.get_dataset("mine_single", None).unwrap().is_none());
+
+        // Single-server: role WITH GRANT WRITE ON datasets is ALSO refused with 403 on explicit
+        // foreign trace_id.
+        let resp_foreign_grant = crate::server::routes::handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/datasets/promote".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tbg_key".into())]),
+                body: foreign_body.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            resp_foreign_grant.status,
+            403,
+            "single-server explicit foreign trace_id must return 403 even with GRANT WRITE ON datasets, got {}: {}",
+            resp_foreign_grant.status,
+            String::from_utf8_lossy(&resp_foreign_grant.body)
+        );
+        assert!(db.get_dataset("mine_single", None).unwrap().is_none());
+
+        // Single-server: visible, mixed (one own span + one foreign span), and unknown trace_ids pass.
+        let unknown_ok_body = format!(
+            r#"{{"name":"mine_single","trace_ids":["{}","{}","{}"]}}"#,
+            tid_unknown.to_hex(),
+            tid_b.to_hex(),
+            tid_mixed.to_hex()
+        );
+        let resp_unknown = crate::server::routes::handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/datasets/promote".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".into(), "tb_key".into())]),
+                body: unknown_ok_body.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(
+            resp_unknown.status,
+            201,
+            "single-server unknown + own trace_ids must pass, got {}: {}",
+            resp_unknown.status,
+            String::from_utf8_lossy(&resp_unknown.body)
+        );
+
+        let leader = Arc::new(
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap(),
+        );
+        assert!(leader.trigger_election().unwrap().is_none());
+        leader.apply_committed().unwrap();
+
+        // Repair 1 (Multi-Raft leader): explicit foreign trace_id refused with PermissionDenied
+        // before the log; unknown + own trace_ids succeeds.
+        let log_before_r1 = leader.runtime.lock().unwrap().node.log.len();
+        let mr_foreign_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/datasets/promote".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(
+                        format!(
+                            r#"{{"name":"mine_mr","trace_ids":["{}","{}"]}}"#,
+                            tid_a.to_hex(),
+                            tid_b.to_hex()
+                        )
+                        .as_bytes(),
+                    ),
+                    headers: BTreeMap::from([("x-api-key".into(), "tb_key".into())]),
+                    auth_token: None,
+                    principal: None,
+                },
+                None,
+            )
+            .expect_err("Multi-Raft leader must refuse explicit foreign trace_id");
+        assert!(matches!(mr_foreign_err, DbError::PermissionDenied(_)));
+        assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_before_r1);
+
+        // Multi-Raft at apply level 3: role WITH GRANT WRITE ON datasets is ALSO refused with
+        // PermissionDenied (403) on an explicit foreign trace_id.
+        assert!(leader.maybe_propose_apply_level_adoption().unwrap());
+        leader.apply_committed().unwrap();
+        assert!(
+            leader.runtime.lock().unwrap().effective_apply_level()
+                >= crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY
+        );
+        let log_before_grant_foreign = leader.runtime.lock().unwrap().node.log.len();
+        let mr_foreign_grant_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/datasets/promote".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(
+                        format!(
+                            r#"{{"name":"mine_mr_grant","trace_ids":["{}"]}}"#,
+                            tid_a.to_hex()
+                        )
+                        .as_bytes(),
+                    ),
+                    headers: BTreeMap::from([("x-api-key".into(), "tbg_key".into())]),
+                    auth_token: None,
+                    principal: None,
+                },
+                None,
+            )
+            .expect_err("Multi-Raft leader at level 3 must refuse explicit foreign trace_id even with GRANT WRITE ON datasets");
+        assert!(
+            matches!(mr_foreign_grant_err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied for foreign explicit trace with grant at level 3, got {mr_foreign_grant_err:?}"
+        );
+        assert_eq!(
+            leader.runtime.lock().unwrap().node.log.len(),
+            log_before_grant_foreign
+        );
+
+        // Multi-Raft leader: unknown, visible, and mixed traces pass.
+        leader
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/datasets/promote".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(
+                        format!(
+                            r#"{{"name":"mine_mr","trace_ids":["{}","{}","{}"]}}"#,
+                            tid_unknown.to_hex(),
+                            tid_b.to_hex(),
+                            tid_mixed.to_hex()
+                        )
+                        .as_bytes(),
+                    ),
+                    headers: BTreeMap::from([("x-api-key".into(), "tb_key".into())]),
+                    auth_token: None,
+                    principal: None,
+                },
+                None,
+            )
+            .expect("Multi-Raft leader must allow unknown + own + mixed trace_ids")
+            .expect("leader must append");
+
+        // Repair 2: an unapplied leader-materialized INSERT INTO spans entry whose row holds
+        // `execute_tool` must NOT trigger `has_pending_dataset_write` or block promotes.
+        let mat_insert = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: base64_encode(
+                br#"{"_tdb_raft_materialized_spans":[{"trace_id":"e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2","name":"execute_tool","attributes":{"gen_ai.operation.name":"execute_tool"}}]}"#,
+            ),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let lvl = rt.active_apply_level;
+            let _ = rt.node.propose(mat_insert.to_log_bytes(lvl)).unwrap();
+            assert!(
+                !leader.has_pending_dataset_write(&rt, "mine_mr"),
+                "materialized built-in INSERT envelope must never be treated as a pending dataset write"
+            );
+        }
+        leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "PROMOTE TO DATASET 'mine_mr' FROM TRACES WHERE trace_id = 'none'".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .expect("promote must proceed despite unapplied materialized insert with 'execute'")
+            .expect("leader must append");
+
+        // Repair 4: EXECUTE of unknown prepared statement returns NotFound with engine text, and
+        // wrong parameter bind count preserves InvalidArgument (neither returns 403).
+        let log_before_r4 = leader.runtime.lock().unwrap().node.log.len();
+        let unknown_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "EXECUTE no_such_prepared_stmt".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .expect_err("unknown prepared statement must fail");
+        assert!(
+            matches!(unknown_err, DbError::NotFound(ref m) if m == "prepared statement 'no_such_prepared_stmt' not found"),
+            "expected exact NotFound message, got {unknown_err:?}"
+        );
+        let bind_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "EXECUTE p_one".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .expect_err("wrong bind arity must fail");
+        assert!(
+            matches!(bind_err, DbError::InvalidArgument(_)),
+            "expected InvalidArgument bind error (not 403), got {bind_err:?}"
+        );
+        // Bound text that fails to parse returns the parse error, not 403 PermissionDenied.
+        let parse_err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "EXECUTE p_lim USING ('not_an_int')".into(),
+                    Some("tenant_b".into()),
+                ),
+                None,
+            )
+            .expect_err("bound text that fails to parse must fail");
+        assert!(
+            !matches!(parse_err, DbError::PermissionDenied(_)),
+            "expected parse error (not 403 PermissionDenied), got {parse_err:?}"
+        );
+        assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_before_r4);
+
+        // Repair 7: leader shutting down during off-lock scan (`DbError::Unavailable { ambiguous: false }`)
+        // returns HTTP 503 with `processed: false` (so router tries another leader, never "outcome unknown").
+        let mgr = Arc::new(MultiRaftManager::new(1, dir.join("mgr"), "127.0.0.1:0"));
+        mgr.add_shard_group(Arc::clone(&leader)).unwrap();
+        let log_before_r7 = leader.runtime.lock().unwrap().node.log.len();
+        leader.set_test_promote_prescan_hook(Some(Box::new(|_| {
+            Err(DbError::unavailable(
+                "server_shutdown",
+                1_000,
+                false,
+                "statement cancelled: server is shutting down",
+            ))
+        })));
+        let propose_cmd = MultiRaftCmd::execute_ddl(
+            0,
+            "PROMOTE TO DATASET 'mine_mr' FROM TRACES WHERE trace_id = 'none'".into(),
+            Some("tenant_b".into()),
+        );
+        let propose_req_body = format!(
+            r#"{{"cmd":{},"timeout_ms":5000}}"#,
+            propose_cmd.to_json().to_canonical_string()
+        );
+        let resp_r7 = MultiRaftTransport::dispatch_http_request(
+            &mgr,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/raft/group/0/propose".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: propose_req_body.into_bytes(),
+            },
+        );
+        assert_eq!(
+            resp_r7.status,
+            503,
+            "pre-log Unavailable(ambiguous=false) must return HTTP 503, got {}: {}",
+            resp_r7.status,
+            String::from_utf8_lossy(&resp_r7.body)
+        );
+        let body_val = json::parse(&String::from_utf8_lossy(&resp_r7.body)).unwrap();
+        assert_eq!(
+            body_val.get("processed").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            body_val.get("reason").and_then(|v| v.as_str()),
+            Some("server_shutdown")
+        );
+        assert!(matches!(
+            classify_propose_503(
+                &body_val,
+                body_val.get("error").and_then(|v| v.as_str()).unwrap_or("")
+            ),
+            Propose503::Rejected(ProposeRejection::Unavailable)
+        ));
+        assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_before_r7);
+
+        drop(mgr);
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_apply_levels() {
+        use crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY;
+        use crate::security::{hash_api_key, RoleDef};
+        use std::collections::HashSet;
+
+        for lvl in [1u32, 2u32, 3u32] {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_mr_promote_apply_l{lvl}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+
+            let tid_a = TraceId([0xe1; 16]);
+            let mut sp_a = Span {
+                trace_id: tid_a,
+                span_id: SpanId([1; 8]),
+                name: "span_a".into(),
+                ..Span::default()
+            };
+            sp_a.attributes
+                .insert("project_id".into(), JsonValue::String("proj_a".into()));
+            let tid_b = TraceId([0xe2; 16]);
+            let mut sp_b = Span {
+                trace_id: tid_b,
+                span_id: SpanId([2; 8]),
+                name: "span_b".into(),
+                ..Span::default()
+            };
+            sp_b.attributes
+                .insert("project_id".into(), JsonValue::String("proj_b".into()));
+            db.ingest_spans(vec![sp_a, sp_b]).unwrap();
+            for ds_name in ["golden_sql", "golden_rest"] {
+                let ds_json = json::parse(&format!(
+                    r#"{{"name":"{ds_name}","items":[{{"item_id":"item-a","input":"alpha_prompt_payload","source_trace_id":"{}"}},{{"item_id":"item-b","input":"beta_prompt_payload","source_trace_id":"{}"}}]}}"#,
+                    tid_a.to_hex(),
+                    tid_b.to_hex()
+                ))
+                .unwrap();
+                db.put_dataset(crate::model::eval::DatasetSnapshot::from_json(&ds_json).unwrap())
+                    .unwrap();
+            }
+
+            db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")
+                .unwrap();
+            for sql in [
+                "CREATE ROLE tenant_b WRITE API_KEY 'tb_key'",
+                "GRANT SELECT ON traces TO tenant_b",
+                "GRANT SELECT ON spans TO tenant_b",
+                "CREATE POLICY p_tb ON spans FOR tenant_b USING (project_id = 'proj_b')",
+            ] {
+                db.query_as_role(sql, Some("owner_su")).unwrap();
+            }
+            db.create_role(RoleDef {
+                role_name: "scoped_admin".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".to_string()]),
+                api_key: Some(hash_api_key("scoped_admin_key")),
+                created_ns: now_unix_nanos(),
+            })
+            .unwrap();
+            db.query_as_role(
+                "CREATE POLICY p_sa ON spans FOR scoped_admin USING (project_id = 'proj_b')",
+                Some("owner_su"),
+            )
+            .unwrap();
+
+            let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                dir.join("follower_raft"),
+                db.clone(),
+            ))
+            .unwrap();
+
+            let stamp_cmd = |cmd: MultiRaftCmd| -> Vec<u8> {
+                let raw = cmd.to_bytes();
+                let mut val = json::parse(std::str::from_utf8(&raw).unwrap()).unwrap();
+                if let JsonValue::Object(ref mut m) = val {
+                    m.insert(APPLY_LEVEL_LOG_KEY.into(), JsonValue::Int(i64::from(lvl)));
+                }
+                val.to_canonical_string().into_bytes()
+            };
+
+            let tb_rp = ReplicatedPrincipal {
+                actor: "tenant_b".into(),
+                resolved_role: Some("tenant_b".into()),
+                is_admin: false,
+                is_superuser: false,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+                auth_method: "api_key".into(),
+            };
+            let sa_rp = ReplicatedPrincipal {
+                actor: "scoped_admin".into(),
+                resolved_role: Some("scoped_admin".into()),
+                is_admin: true,
+                is_superuser: false,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+                auth_method: "api_key".into(),
+            };
+
+            let sql_entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: stamp_cmd(MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(
+                        br#"{"query":"PROMOTE TO DATASET 'golden_sql' FROM TRACES WHERE trace_id = 'none'"}"#,
+                    ),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(tb_rp),
+                }),
+            };
+            let rest_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: stamp_cmd(MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/datasets/promote".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(br#"{"name":"golden_rest","trace_ids":[]}"#),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(sa_rp),
+                }),
+            };
+
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![sql_entry.clone(), rest_entry.clone()],
+                leader_commit: 2,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply, "lvl={lvl}");
+            {
+                let mut rt = follower.runtime.lock().unwrap();
+                rt.locally_proposed_entries.insert(1, 1);
+                rt.locally_proposed_entries.insert(2, 1);
+            }
+            follower.apply_committed().unwrap();
+            assert!(
+                !follower.runtime.lock().unwrap().apply_halted,
+                "lvl={lvl}: follower must never halt on committed promote"
+            );
+
+            assert_eq!(db.get_dataset("golden_sql", None).unwrap().unwrap().version, 2, "lvl={lvl}");
+            assert_eq!(db.get_dataset("golden_rest", None).unwrap().unwrap().version, 2, "lvl={lvl}");
+
+            let (sql_status, sql_body_bytes, rest_status, rest_body_bytes) = {
+                let rt = follower.runtime.lock().unwrap();
+                let (s1, b1) = rt.applied_http_responses.get(&1).expect("sql reply recorded").clone();
+                let (s2, b2) = rt.applied_http_responses.get(&2).expect("rest reply recorded").clone();
+                (s1, b1, s2, b2)
+            };
+            let sql_body = String::from_utf8_lossy(&sql_body_bytes);
+            let rest_body = String::from_utf8_lossy(&rest_body_bytes);
+            assert_eq!(sql_status, 200, "lvl={lvl}: {sql_body}");
+            assert_eq!(rest_status, 201, "lvl={lvl}: {rest_body}");
+            let sql_doc = json::parse(&sql_body).unwrap();
+            let rest_doc = json::parse(&rest_body).unwrap();
+            if lvl < crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY {
+                assert!(
+                    sql_body.contains("alpha_prompt_payload"),
+                    "lvl={lvl}: {sql_body}"
+                );
+                assert!(
+                    rest_body.contains("alpha_prompt_payload"),
+                    "lvl={lvl}: {rest_body}"
+                );
+                assert!(sql_doc.get("detail").and_then(|d| d.get("items")).is_some());
+                assert!(rest_doc.get("items").is_some());
+            } else {
+                // At level 3, replicated promote by a policy-bound role returns name, version,
+                // and item_count with NO `items` field (zero span scan inside apply).
+                assert!(
+                    !sql_body.contains("alpha_prompt_payload"),
+                    "lvl={lvl}: {sql_body}"
+                );
+                assert!(
+                    !sql_body.contains("beta_prompt_payload"),
+                    "lvl={lvl}: {sql_body}"
+                );
+                assert!(
+                    !rest_body.contains("alpha_prompt_payload"),
+                    "lvl={lvl}: {rest_body}"
+                );
+                assert!(
+                    !rest_body.contains("beta_prompt_payload"),
+                    "lvl={lvl}: {rest_body}"
+                );
+                let detail = sql_doc.get("detail").expect("detail object");
+                assert_eq!(
+                    detail.get("name").and_then(|v| v.as_str()),
+                    Some("golden_sql")
+                );
+                assert_eq!(detail.get("version").and_then(|v| v.as_u64()), Some(2));
+                assert_eq!(detail.get("item_count").and_then(|v| v.as_u64()), Some(2));
+                assert!(
+                    detail.get("items").is_none(),
+                    "lvl=3 SQL detail must omit items: {sql_body}"
+                );
+                assert_eq!(
+                    rest_doc.get("name").and_then(|v| v.as_str()),
+                    Some("golden_rest")
+                );
+                assert_eq!(rest_doc.get("version").and_then(|v| v.as_u64()), Some(2));
+                assert_eq!(rest_doc.get("item_count").and_then(|v| v.as_u64()), Some(2));
+                assert!(
+                    rest_doc.get("items").is_none(),
+                    "lvl=3 REST reply must omit items: {rest_body}"
+                );
+            }
+
+            drop(follower);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -123920,11 +136916,15 @@ mod routed_replication_tests {
             None,
             None,
             None,
+            None,
             &[],
             Duration::from_secs(2),
             Instant::now() + Duration::from_secs(2),
+            None,
+            false,
             &mut reached_log,
             true,
+            &mut None,
         );
         assert!(
             matches!(blocked_res, Err(DbError::InvalidArgument(_))) && !reached_log,
@@ -123949,11 +136949,15 @@ mod routed_replication_tests {
                 None,
                 None,
                 None,
+                None,
                 &[],
                 Duration::from_secs(2),
                 Instant::now() + Duration::from_secs(2),
+                None,
+                false,
                 &mut reached_log,
                 true,
+                &mut None,
             )
             .unwrap();
         assert!(reached_log, "writable commit must reach log: {res:?}");
@@ -131762,8 +144766,10 @@ mod routed_replication_tests {
     }
 
     /// Across apply levels 1, 2, and 3, an MCP `trajectdb_query_sql` read (`SELECT * FROM spans`)
-    /// that exceeds `max_query_memory_bytes` returns a normal MCP tool error result without
-    /// halting Multi-Raft apply; apply advances through the following `Noop`.
+    /// under a small local `max_query_memory_bytes` never halts Multi-Raft apply; apply advances
+    /// through the following `Noop`. At levels 1 and 2 the configured 4 KiB budget triggers a normal
+    /// MCP tool error reply, whereas at level 3 (`LEVEL_ENTRY_MEMORY_LIMIT`) the 1 GiB replicated
+    /// entry floor allows the query to succeed and return rows.
     #[test]
     fn drop_choice_mcp_query_memory_limit_does_not_halt_apply_at_all_levels() {
         let dir = temp_dir("drop_choice_mcp_mem");
@@ -131811,14 +144817,21 @@ mod routed_replication_tests {
                 command: mcp_query_sql_cmd("SELECT * FROM spans").to_log_bytes(level),
             };
             let direct_out = follower.apply_single_entry(&mcp_entry, true).unwrap();
-            let (status, body) = direct_out.http_response.expect("MCP tool error reply");
+            let (status, body) = direct_out.http_response.expect("MCP tool reply");
             let body_str = String::from_utf8_lossy(&body);
             assert_eq!(status, 200);
-            assert!(
-                body_str.contains(r#""isError":true"#)
-                    && body_str.contains("max_query_memory_bytes"),
-                "level {level}: expected MCP tool memory error reply, got {body_str}"
-            );
+            if level < crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT {
+                assert!(
+                    body_str.contains(r#""isError":true"#)
+                        && body_str.contains("max_query_memory_bytes"),
+                    "level {level}: expected MCP tool memory error reply, got {body_str}"
+                );
+            } else {
+                assert!(
+                    !body_str.contains(r#""isError":true"#) && body_str.contains("mem_span_0"),
+                    "level {level}: expected MCP tool rows under level-3 1 GiB entry floor, got {body_str}"
+                );
+            }
 
             append_commit_on_follower(
                 &follower,
@@ -131838,11 +144851,11 @@ mod routed_replication_tests {
             assert_eq!(
                 follower.last_applied_index(),
                 3,
-                "level {level}: apply must reach Noop after MCP memory-budget error"
+                "level {level}: apply must reach Noop after MCP query entry"
             );
             assert!(
                 !follower.runtime.lock().unwrap().apply_halted,
-                "level {level}: apply must not halt on MCP memory-budget error"
+                "level {level}: apply must not halt on MCP query entry"
             );
             drop(follower);
             drop(db);
@@ -132345,24 +145358,37 @@ mod routed_replication_tests {
                     rt.node.leader_id = Some(1);
                 }));
             });
+            let mut chat_input_mismatch = None;
+            let deadline = Instant::now() + Duration::from_secs(2);
             let res = group.propose_cmd_local_within_with_hints_once(
                 cmd,
                 None,
                 None,
                 None,
+                None,
                 &[],
-                Duration::from_secs(2),
-                Instant::now() + Duration::from_secs(2),
+                deadline,
+                deadline,
+                LeaderTrialMode::Disabled,
                 &mut reached_log,
                 false,
+                true,
+                None,
                 &mut apply_level_changed,
+                &mut chat_input_mismatch,
             );
             BEFORE_APPEND_TEST_HOOK.with(|slot| {
                 *slot.borrow_mut() = None;
             });
             assert!(
-                matches!(res, Ok(LocalProposeResult::NotLeader(_))),
-                "{label}: non-leader must return NotLeader right at the pre-check (never 409 Conflict), got {res:?}"
+                matches!(res, Ok(LocalProposeStep::Done(LocalProposeResult::NotLeader(_)))),
+                "{label}: non-leader must return NotLeader right at the pre-check (never 409 Conflict), got {}",
+                match &res {
+                    Ok(LocalProposeStep::Done(r)) => format!("Ok(Done({r:?}))"),
+                    Ok(LocalProposeStep::TrialNeeded(_)) => "Ok(TrialNeeded)".into(),
+                    Ok(LocalProposeStep::NeedsPromoteScan(_)) => "Ok(NeedsPromoteScan)".into(),
+                    Err(e) => format!("Err({e:?})"),
+                }
             );
             assert!(
                 !apply_level_changed,
@@ -134355,6 +147381,76 @@ mod routed_replication_tests {
         drop((leader, db));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn repair_snapshot_copies_on_became_leader_keeps_sending_and_blocks_peer3() {
+        let dir = temp_dir("repair_copies_became_leader_keeps_sending");
+        let (leader, db) = open_no_network_leader_group(&dir, "leader", &[1, 2, 3], 0, 20);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.on_became_leader().unwrap();
+        }
+        leader.record_peer_supported_ops(2, test_modern_peer_caps());
+        leader.record_peer_supported_ops(3, test_modern_peer_caps());
+        let tip = append_commit_and_apply_noops(&leader, 12);
+        let snap = leader.force_compact_snapshot().unwrap();
+        assert!(snap >= tip);
+
+        let t1 = Instant::now();
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.snapshot_copies.insert(2, Some(t1));
+            rt.node.next_index.insert(2, 1);
+            rt.node.match_index.insert(2, 0);
+        }
+
+        let rpc = leader.next_peer_rpc(2);
+        assert!(
+            matches!(rpc, Some(PeerGroupRpc::Snapshot(_))),
+            "peer 2 must receive snapshot RPC"
+        );
+        assert!(leader.runtime.lock().unwrap().snapshot_sending.contains(&2));
+
+        // Same server loses and regains leadership while peer 2's snapshot send is still active.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Follower;
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 3;
+            rt.on_became_leader().unwrap();
+            assert!(
+                rt.snapshot_sending.contains(&2),
+                "on_became_leader must keep in-flight snapshot_sending entries"
+            );
+        }
+
+        let t_past_10m = t1 + Duration::from_secs(601);
+        let t_after_grace = t_past_10m + Duration::from_millis(50);
+        assert!(!leader.observe_peer_apply_halted_with_mode_at(3, Some(tip), false, t_past_10m));
+        assert!(
+            !leader.observe_peer_apply_halted_with_mode_at(3, Some(tip), false, t_after_grace),
+            "peer 3 must still be refused after re-election while peer 2's copy is still sending"
+        );
+
+        let _ = leader.on_snapshot_send_outcome(
+            2,
+            2,
+            snap,
+            Instant::now(),
+            Err(DbError::Http("transient send error".into())),
+        );
+        assert!(!leader.runtime.lock().unwrap().snapshot_sending.contains(&2));
+        assert!(
+            leader.observe_peer_apply_halted_with_mode_at(3, Some(tip), false, t_after_grace),
+            "peer 3 must be allowed once peer 2's snapshot send finishes"
+        );
+
+        drop((leader, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn level3_delete_and_part_redaction_default_deny_follower_applies() -> Result<()> {
         use crate::cluster::apply_level::LEVEL_SPAN_DELETE_BEFORE_PART;
@@ -134864,6 +147960,1635 @@ mod routed_replication_tests {
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    fn make_leader_trial_manager(dir: &Path, group: &Arc<ShardRaftGroup>) -> Arc<MultiRaftManager> {
+        let mgr = Arc::new(MultiRaftManager::new(1, dir.join("mgr"), "127.0.0.1:0"));
+        mgr.groups.write().unwrap().insert(0, Arc::clone(group));
+        mgr
+    }
+
+    fn dispatch_propose_cmd(
+        mgr: &MultiRaftManager,
+        cmd: &MultiRaftCmd,
+        leader_trial: Option<bool>,
+        timeout_ms: u64,
+    ) -> (u16, JsonValue, String) {
+        let mut obj = BTreeMap::new();
+        obj.insert("cmd".into(), cmd.to_json());
+        obj.insert("timeout_ms".into(), JsonValue::Int(timeout_ms as i64));
+        if let Some(lt) = leader_trial {
+            obj.insert(LEADER_TRIAL_KEY.into(), JsonValue::Bool(lt));
+        }
+        let body = JsonValue::Object(obj).to_canonical_string().into_bytes();
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/raft/group/0/propose".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body,
+        };
+        let resp = MultiRaftTransport::dispatch_http_request(mgr, &req);
+        let text = String::from_utf8_lossy(&resp.body).to_string();
+        let val = parse_json_bytes(&resp.body).unwrap_or(JsonValue::Null);
+        (resp.status, val, text)
+    }
+
+    fn seed_300_heavy_spans(db: &TrajectDb, versions: u32) -> Vec<TraceId> {
+        let mut tids = Vec::with_capacity(300);
+        for i in 0..300u32 {
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[0] = 0x77;
+            tid_bytes[12..16].copy_from_slice(&(i + 1).to_be_bytes());
+            tids.push(TraceId(tid_bytes));
+        }
+        for ver in 1..=versions {
+            for (i, &tid) in tids.iter().enumerate() {
+                let start_ns = 1_700_000_000_000_000_000
+                    + (i as u64) * 1_000
+                    + u64::from(ver) * 10;
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::from_hex(&format!("{:016x}", (i as u64) + 1)).unwrap(),
+                    name: format!("trial_span_{i}_v{ver}"),
+                    model: "x".into(),
+                    start_ns,
+                    end_ns: start_ns + 500,
+                    ..Span::default()
+                };
+                if versions > 1 {
+                    sp.attributes
+                        .insert("_version".into(), JsonValue::Int(i64::from(ver)));
+                }
+                db.ingest_span(sp).unwrap();
+            }
+            db.flush().unwrap();
+        }
+        tids
+    }
+
+    fn mk_http_cmd(path: &str, body: &str) -> MultiRaftCmd {
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            auth_token: None,
+            principal: Some(admin_replicated_principal()),
+        }
+    }
+
+    #[test]
+    fn leader_trial_refuses() {
+        let dir = temp_dir("leader_trial_refuses");
+
+        for level in [1u32, 2u32, 3u32] {
+            let mut cfg = DbConfig::new(dir.join(format!("db_l{level}")));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, group) = open_single_leader_at_level(&dir, &format!("l{level}"), level, cfg);
+            if level >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT {
+                db.set_test_entry_memory_floor_bytes(Some(64 * 1024));
+            }
+            let mgr = make_leader_trial_manager(&dir, &group);
+
+            // Seed schema, pre-existing empty MV for REFRESH, prepared stmt, and recorded migration
+            // for rollback BEFORE flushing the 300 heavy spans.
+            let setup_sqls = [
+                "CREATE TABLE t (trace_id String, v Int64) ENGINE = MergeTree ORDER BY trace_id",
+                "INSERT INTO t (trace_id, v) VALUES ('seed_keep', 0)",
+                "CREATE MATERIALIZED VIEW m_ref AS SELECT trace_id FROM spans WHERE model = 'x'",
+                "PREPARE p_heavy AS DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')",
+            ];
+            for sql in setup_sqls {
+                let (st, v, txt) = dispatch_propose_cmd(
+                    &mgr,
+                    &MultiRaftCmd::execute_ddl(1, sql.into(), None),
+                    Some(true),
+                    10_000,
+                );
+                assert_eq!(st, 200, "level {level} setup `{sql}` failed: {txt}");
+                assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+            }
+            let (st, _, txt) = dispatch_propose_cmd(
+                &mgr,
+                &mk_http_cmd(
+                    "/api/v1/admin/migrations/record",
+                    r#"{"version":"v_rb_base","statements":["SELECT 1"]}"#,
+                ),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 200, "level {level} base migration failed: {txt}");
+
+            // Flush 300 spans (model = 'x', each its own trace -> 300 * 256B = 76.8 KiB > 64 KiB).
+            let tids = seed_300_heavy_spans(&db, 1);
+            let t0 = tids[0].to_hex();
+
+            // Positive control: CreateClickHouseMv must NOT be refused by leader trial.
+            let (st_ch, _, txt_ch) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "CREATE MATERIALIZED VIEW ch_mv ENGINE = MergeTree ORDER BY trace_id AS SELECT trace_id FROM spans WHERE model = 'x'".into(),
+                    None,
+                ),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_ch, 200,
+                "level {level}: CreateClickHouseMv must not run leader trial: {txt_ch}"
+            );
+
+            let heavy_del =
+                "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let heavy_upd =
+                "UPDATE t SET v = 1 WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let heavy_mv =
+                "CREATE MATERIALIZED VIEW m_heavy AS SELECT trace_id FROM spans WHERE model = 'x'";
+            let heavy_refresh = "REFRESH MATERIALIZED VIEW m_ref";
+            let heavy_promote =
+                "PROMOTE TO DATASET 'ds_heavy' FROM TRACES WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let heavy_explain = format!("EXPLAIN ANALYZE {heavy_del}");
+            let heavy_execute = "EXECUTE p_heavy";
+            let heavy_alter =
+                "ALTER TABLE t DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let heavy_mig_body =
+                format!(r#"{{"version":"v_heavy","statements":["{heavy_del}"]}}"#);
+            let heavy_rb_body =
+                format!(r#"{{"version":"v_rb_base","inverse_sqls":["{heavy_del}"]}}"#);
+
+            let cases: Vec<(&str, MultiRaftCmd)> = vec![
+                ("DELETE", MultiRaftCmd::execute_ddl(1, heavy_del.into(), None)),
+                ("UPDATE", MultiRaftCmd::execute_ddl(1, heavy_upd.into(), None)),
+                ("CREATE MATERIALIZED VIEW", MultiRaftCmd::execute_ddl(1, heavy_mv.into(), None)),
+                ("REFRESH", MultiRaftCmd::execute_ddl(1, heavy_refresh.into(), None)),
+                ("PROMOTE", MultiRaftCmd::execute_ddl(1, heavy_promote.into(), None)),
+                ("EXPLAIN ANALYZE", MultiRaftCmd::execute_ddl(1, heavy_explain, None)),
+                ("EXECUTE", MultiRaftCmd::execute_ddl(1, heavy_execute.into(), None)),
+                ("ALTER TABLE DELETE", MultiRaftCmd::execute_ddl(1, heavy_alter.into(), None)),
+                ("migration", mk_http_cmd("/api/v1/admin/migrations/record", &heavy_mig_body)),
+                ("rollback", mk_http_cmd("/api/v1/admin/migrations/rollback", &heavy_rb_body)),
+            ];
+
+            for (idx_case, (label, cmd)) in cases.into_iter().enumerate() {
+                let log_before = group.status().unwrap().log_len;
+                let (st, v, txt) = dispatch_propose_cmd(&mgr, &cmd, Some(true), 10_000);
+                // Propose call MUST return 503 (never 429) with the leader-trial refusal text.
+                assert_eq!(
+                    st, 503,
+                    "level {level} {label}: propose RPC must return 503 (never 429), got {st}: {txt}"
+                );
+                let err_msg = v.get("error").and_then(|x| x.as_str()).unwrap_or("");
+                assert!(
+                    is_leader_trial_refusal_msg(err_msg),
+                    "level {level} {label}: expected leader trial refusal prefix, got: {txt}"
+                );
+                let status_after = group.status().unwrap();
+                assert_eq!(
+                    status_after.log_len, log_before,
+                    "level {level} {label}: Raft log length must be unchanged after refusal"
+                );
+                assert!(
+                    status_after.last_apply_error.is_none(),
+                    "level {level} {label}: shard must not halt: {:?}",
+                    status_after.last_apply_error
+                );
+
+                // Next INSERT applies cleanly.
+                let ins_sql = format!(
+                    "INSERT INTO t (trace_id, v) VALUES ('ok_{level}_{idx_case}', {idx_case})"
+                );
+                let (st_ins, _, txt_ins) = dispatch_propose_cmd(
+                    &mgr,
+                    &MultiRaftCmd::execute_ddl(1, ins_sql, None),
+                    Some(true),
+                    10_000,
+                );
+                assert_eq!(
+                    st_ins, 200,
+                    "level {level} {label}: subsequent INSERT must apply: {txt_ins}"
+                );
+            }
+
+            // Two versions per span + `model = 'none'`: LWW dedup scans all span versions
+            // (>= 512B each), exceeding 64 KiB even though `model = 'none'` matches 0 rows.
+            let _ = seed_300_heavy_spans(&db, 2);
+            let del_none =
+                "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'none')";
+            let log_before = group.status().unwrap().log_len;
+            let (st_none, v_none, txt_none) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, del_none.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_none, 503,
+                "level {level} 2-version model='none' must refuse before log: {txt_none}"
+            );
+            assert!(
+                is_leader_trial_refusal_msg(
+                    v_none.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "level {level} 2-version model='none' wrong refusal text: {txt_none}"
+            );
+            assert_eq!(group.status().unwrap().log_len, log_before);
+            let (st_ins2, _, txt_ins2) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    format!("INSERT INTO t (trace_id, v) VALUES ('{t0}', 99)"),
+                    Some(false).and(None),
+                ),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st_ins2, 200, "level {level} post-2ver INSERT failed: {txt_ins2}");
+
+            // Without the `leader_trial` key: behaves as today (appends to log and apply stops).
+            let log_before_nokey = group.status().unwrap().log_len;
+            let (st_nk, v_nk, txt_nk) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, heavy_del.into(), None),
+                None,
+                5_000,
+            );
+            assert_ne!(
+                st_nk, 200,
+                "level {level} without leader_trial key must fail on apply: {txt_nk}"
+            );
+            assert!(
+                !is_leader_trial_refusal_msg(
+                    v_nk.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "level {level} without leader_trial key must NOT run trial: {txt_nk}"
+            );
+            let st_after_nk = group.status().unwrap();
+            assert!(
+                st_after_nk.log_len > log_before_nokey,
+                "level {level} without key must have appended to log"
+            );
+            assert!(
+                group.runtime.lock().unwrap().apply_halted,
+                "level {level} without key must halt apply as today"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_counts_like_an_entry() {
+        let dir = temp_dir("leader_trial_bm25");
+        for level in [1u32, 2u32] {
+            let mut cfg = DbConfig::new(dir.join(format!("db_l{level}")));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, group) = open_single_leader_at_level(&dir, &format!("l{level}"), level, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+
+            let tid = TraceId::new_random();
+            for i in 0..120u32 {
+                let extra_tokens: Vec<String> = (0..24)
+                    .map(|j| format!("prefx{:03}_{:02}_{}", i, j, "z".repeat(24)))
+                    .collect();
+                let output_text = if i == 0 {
+                    let mut top_tokens = extra_tokens;
+                    for j in 24..32 {
+                        top_tokens.push(format!("prefx000_{:02}_{}", j, "z".repeat(24)));
+                    }
+                    top_tokens.join(" ")
+                } else {
+                    extra_tokens.join(" ")
+                };
+                let start_ns = 1_700_000_000_000_000_000 + u64::from(i) * 1_000;
+                db.ingest_span(Span {
+                    trace_id: tid,
+                    span_id: SpanId::from_hex(&format!("{:016x}", i + 1)).unwrap(),
+                    name: format!("doc_{i}"),
+                    output_text,
+                    start_ns,
+                    end_ns: start_ns + 500,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            db.flush().unwrap();
+
+            // Verify direct query STILL exceeds 64 KiB (proving the trial must NOT run as an ordinary query).
+            let direct_res = db.query(
+                "SELECT name FROM spans ORDER BY BM25_SCORE(output_text, 'prefx*') DESC LIMIT 5",
+            );
+            assert!(
+                matches!(direct_res, Err(DbError::ResourceExhausted(_))),
+                "level {level}: direct BM25 query must exceed 64 KiB, got {direct_res:?}"
+            );
+
+            db.query("CREATE TABLE bm25_hits (name String) ENGINE = MergeTree ORDER BY name")
+                .unwrap();
+            db.query("INSERT INTO bm25_hits (name) VALUES ('doc_0'), ('untouched')")
+                .unwrap();
+
+            let del_sql = "DELETE FROM bm25_hits WHERE name IN (SELECT name FROM spans ORDER BY BM25_SCORE(output_text, 'prefx*') DESC LIMIT 5)";
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, del_sql.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st, 200,
+                "level {level}: leader trial must accept entry-allowed BM25 DELETE: {txt}"
+            );
+            assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+            assert_eq!(
+                db.query("SELECT name FROM bm25_hits").unwrap().rows,
+                vec![vec![JsonValue::String("untouched".into())]]
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_time() {
+        let dir = temp_dir("leader_trial_time");
+        let small_del =
+            "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+
+        // 1. max_query_ms = Some(200) with a paused trial (> 200ms): refused, log unchanged, next trial runs.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_200ms"));
+            cfg.max_query_ms = Some(200);
+            let (db, group) = open_single_leader_at_level(&dir, "t200", 3, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+            db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+                .unwrap();
+            db.query("INSERT INTO t (trace_id) VALUES ('a')").unwrap();
+
+            let pause = Arc::new(AtomicBool::new(true));
+            let pause_c = Arc::clone(&pause);
+            db.set_test_leader_trial_hook(Some(Arc::new(move || {
+                if pause_c.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(260));
+                }
+            })));
+
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st, 503, "paused trial > max_query_ms must refuse: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(v.get("error").and_then(|x| x.as_str()).unwrap_or("")),
+                "expected leader trial refusal text: {txt}"
+            );
+            assert_eq!(group.status().unwrap().log_len, log_before);
+
+            // Clear pause: next trial runs and succeeds.
+            pause.store(false, Ordering::Release);
+            let (st_ok, _, txt_ok) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st_ok, 200, "next trial after timeout refusal must succeed: {txt_ok}");
+        }
+
+        // 2. max_query_ms = Some(0): 0 ends at once (NOT unlimited).
+        {
+            let mut cfg = DbConfig::new(dir.join("db_0ms"));
+            cfg.max_query_ms = Some(0);
+            let (_db, group) = open_single_leader_at_level(&dir, "t0", 3, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+            let (st_ct, _, txt_ct) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id".into(),
+                    None,
+                ),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st_ct, 200, "setup CREATE TABLE t failed: {txt_ct}");
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st, 503, "max_query_ms = Some(0) must end immediately: {txt}");
+            assert!(is_leader_trial_refusal_msg(
+                v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+            ));
+            assert_eq!(group.status().unwrap().log_len, log_before);
+        }
+
+        // 3. Shutdown during a paused trial: refused, log unchanged, next trial runs once un-shutdown.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_sd"));
+            cfg.max_query_ms = Some(10_000);
+            let (db, group) = open_single_leader_at_level(&dir, "tsd", 3, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+            db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+                .unwrap();
+
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_c = Arc::clone(&entered);
+            let release_c = Arc::clone(&release);
+            db.set_test_leader_trial_hook(Some(Arc::new(move || {
+                {
+                    let mut g = entered_c.0.lock().unwrap();
+                    *g = true;
+                    entered_c.1.notify_all();
+                }
+                let mut r = release_c.0.lock().unwrap();
+                while !*r {
+                    r = release_c.1.wait(r).unwrap();
+                }
+            })));
+
+            let log_before = group.status().unwrap().log_len;
+            let mgr_t = Arc::clone(&mgr);
+            let handle = thread::spawn(move || {
+                dispatch_propose_cmd(
+                    &mgr_t,
+                    &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                    Some(true),
+                    5_000,
+                )
+            });
+
+            {
+                let mut g = entered.0.lock().unwrap();
+                while !*g {
+                    g = entered.1.wait(g).unwrap();
+                }
+            }
+            group.mark_shutdown();
+            {
+                let mut r = release.0.lock().unwrap();
+                *r = true;
+                release.1.notify_all();
+            }
+            let (st, v, txt) = handle.join().unwrap();
+            assert_eq!(st, 503, "shutdown during trial must refuse: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(v.get("error").and_then(|x| x.as_str()).unwrap_or("")),
+                "expected leader trial refusal text on shutdown: {txt}"
+            );
+            assert_eq!(group.status().unwrap().log_len, log_before);
+
+            // Clear shutdown and hook: slot was freed cleanly, so next trial runs and succeeds.
+            group.shutdown.store(false, Ordering::SeqCst);
+            db.set_test_leader_trial_hook(None);
+            let (st_next, _, txt_next) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                5_000,
+            );
+            assert_eq!(st_next, 200, "next trial after shutdown refusal must run: {txt_next}");
+        }
+
+        // 4. max_query_ms = None and a trial longer than half of proposal time: statement is appended as today.
+        {
+            let mut cfg = DbConfig::new(dir.join("db_none"));
+            cfg.max_query_ms = None;
+            let (db, group) = open_single_leader_at_level(&dir, "tnone", 3, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+            db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+                .unwrap();
+            db.set_test_leader_trial_hook(Some(Arc::new(|| {
+                // Proposal timeout = 1200ms -> half = 600ms; sleep 700ms (> half, < full).
+                thread::sleep(Duration::from_millis(700));
+            })));
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, small_del.into(), None),
+                Some(true),
+                1_200,
+            );
+            assert_eq!(
+                st, 200,
+                "max_query_ms: None with trial > half must append as today: {txt}"
+            );
+            assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+            assert!(group.status().unwrap().log_len > log_before);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_in_line() {
+        let dir = temp_dir("leader_trial_in_line");
+        let cfg = DbConfig::new(dir.join("db"));
+        let (db, group) = open_single_leader_at_level(&dir, "inline", 3, cfg);
+        let mgr = make_leader_trial_manager(&dir, &group);
+        db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+            .unwrap();
+        for i in 0..9u32 {
+            db.query(&format!("INSERT INTO t (trace_id) VALUES ('k_{i}')"))
+                .unwrap();
+        }
+
+        let first_only = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_only_c = Arc::clone(&first_only);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        db.set_test_leader_trial_hook(Some(Arc::new(move || {
+            if first_only_c.swap(false, Ordering::AcqRel) {
+                {
+                    let mut g = entered_c.0.lock().unwrap();
+                    *g = true;
+                    entered_c.1.notify_all();
+                }
+                let mut r = release_c.0.lock().unwrap();
+                while !*r {
+                    r = release_c.1.wait(r).unwrap();
+                }
+            }
+        })));
+
+        // Start paused trial statement.
+        let mgr_first = Arc::clone(&mgr);
+        let first_handle = thread::spawn(move || {
+            dispatch_propose_cmd(
+                &mgr_first,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'none_0')".into(),
+                    None,
+                ),
+                Some(true),
+                10_000,
+            )
+        });
+
+        // Wait until first trial is paused (holding trial slot, NO shard lock).
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        // CREATE TABLE commits DURING the paused trial!
+        let (st_ct, v_ct, txt_ct) = dispatch_propose_cmd(
+            &mgr,
+            &MultiRaftCmd::execute_ddl(
+                1,
+                "CREATE TABLE created_during_trial (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+                None,
+            ),
+            Some(true),
+            5_000,
+        );
+        assert_eq!(
+            st_ct, 200,
+            "CREATE TABLE must commit during a paused trial without waiting on it: {txt_ct}"
+        );
+        assert_eq!(v_ct.get("committed").and_then(|x| x.as_bool()), Some(true));
+
+        // Queue eight small DELETEs with subqueries in line behind the paused trial.
+        let mut del_handles = Vec::new();
+        for i in 1..=8u32 {
+            let mgr_i = Arc::clone(&mgr);
+            del_handles.push(thread::spawn(move || {
+                dispatch_propose_cmd(
+                    &mgr_i,
+                    &MultiRaftCmd::execute_ddl(
+                        1,
+                        format!(
+                            "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'none_{i}')"
+                        ),
+                        None,
+                    ),
+                    Some(true),
+                    10_000,
+                )
+            }));
+        }
+        thread::sleep(Duration::from_millis(50));
+
+        // Release the paused trial: first statement AND all 8 small DELETEs succeed.
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+
+        let (st_first, _, txt_first) = first_handle.join().unwrap();
+        assert_eq!(st_first, 200, "first trial statement must succeed: {txt_first}");
+        for (i, h) in del_handles.into_iter().enumerate() {
+            let (st_d, _, txt_d) = h.join().unwrap();
+            assert_eq!(st_d, 200, "queued small DELETE #{} must succeed: {txt_d}", i + 1);
+        }
+        assert_eq!(db.test_leader_trial_runs(), 9);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_first_write() {
+        let dir = temp_dir("leader_trial_first_write");
+        let cfg = DbConfig::new(dir.join("db"));
+        let (db, group) = open_single_leader_at_level(&dir, "first_write", 3, cfg);
+        let mgr = make_leader_trial_manager(&dir, &group);
+        db.query("CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id")
+            .unwrap();
+
+        // 1. Migration with two DELETEs with subqueries: counter shows 1 trial.
+        db.reset_test_leader_trial_runs();
+        let mig_body = r#"{"version":"v_two_dels","statements":["DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'm1')","DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'm2')"]}"#;
+        let (st_m, _, txt_m) = dispatch_propose_cmd(
+            &mgr,
+            &mk_http_cmd("/api/v1/admin/migrations/record", mig_body),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_m, 200, "migration with two DELETEs failed: {txt_m}");
+        assert_eq!(
+            db.test_leader_trial_runs(),
+            1,
+            "migration with two DELETEs must run exactly 1 trial"
+        );
+
+        // 2. ALTER TABLE with two DELETE WHERE actions with subqueries: counter shows 1 trial.
+        db.reset_test_leader_trial_runs();
+        let alter_sql = "ALTER TABLE t DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'a1'), DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'a2')";
+        let (st_a, _, txt_a) = dispatch_propose_cmd(
+            &mgr,
+            &MultiRaftCmd::execute_ddl(1, alter_sql.into(), None),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_a, 200, "ALTER TABLE with two actions failed: {txt_a}");
+        assert_eq!(
+            db.test_leader_trial_runs(),
+            1,
+            "ALTER TABLE with two actions must run exactly 1 trial (first action only)"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_prepare_and_view_context() {
+        let dir = temp_dir("leader_trial_prepare_view");
+        let mut cfg = DbConfig::new(dir.join("db"));
+        cfg.max_query_memory_bytes = 64 * 1024;
+        let (db, group) = open_single_leader_at_level(&dir, "prep_view", 3, cfg);
+        db.set_test_entry_memory_floor_bytes(Some(64 * 1024));
+        let mgr = make_leader_trial_manager(&dir, &group);
+
+        let mk_query_cmd = |sql: &str, extra_headers: &[(&str, &str)]| -> MultiRaftCmd {
+            let mut headers =
+                BTreeMap::from([("content-type".into(), "application/json".into())]);
+            for (k, v) in extra_headers {
+                headers.insert((*k).to_string(), (*v).to_string());
+            }
+            let body = JsonValue::Object(BTreeMap::from([(
+                "query".into(),
+                JsonValue::String(sql.to_string()),
+            )]))
+            .to_canonical_string();
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: None,
+                principal: Some(admin_replicated_principal()),
+            }
+        };
+
+        // Setup schema, existing database `foo`, branch `b1`, and MV `m` BEFORE seeding heavy spans.
+        for sql in [
+            "CREATE TABLE t (trace_id String, v Int64) ENGINE = MergeTree ORDER BY trace_id",
+            "INSERT INTO t (trace_id, v) VALUES ('keep', 1)",
+            "CREATE DATABASE foo",
+            "CREATE MATERIALIZED VIEW m AS SELECT trace_id FROM spans WHERE model = 'x'",
+        ] {
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, sql.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 200, "setup `{sql}` failed: {txt}");
+            assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+        }
+        let (st_br, v_br, txt_br) = dispatch_propose_cmd(
+            &mgr,
+            &mk_http_cmd("/api/v1/branches", r#"{"name":"b1"}"#),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_br, 200, "setup branch b1 failed: {txt_br}");
+        assert_eq!(
+            v_br.get("http_status").and_then(|x| x.as_i64()),
+            Some(201),
+            "branch b1 create response: {txt_br}"
+        );
+
+        // Seed 300 heavy spans (`model = 'x'`) plus 1 narrow span (`model = 'narrow'`).
+        let _ = seed_300_heavy_spans(&db, 1);
+        let narrow_tid = TraceId::new_random();
+        db.ingest_span(Span {
+            trace_id: narrow_tid,
+            span_id: SpanId::from_hex("0000000000009999").unwrap(),
+            name: "narrow_span".into(),
+            model: "narrow".into(),
+            start_ns: 1_700_000_010_000_000_000,
+            end_ns: 1_700_000_010_000_000_500,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        // 1. `REFRESH MATERIALIZED VIEW default.m` over the limit -> refused before log, log unchanged.
+        {
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "REFRESH MATERIALIZED VIEW default.m".into(),
+                    None,
+                ),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 503, "REFRESH default.m over limit must refuse: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(
+                    v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "REFRESH default.m must return leader trial refusal: {txt}"
+            );
+            assert_eq!(group.status().unwrap().log_len, log_before);
+            assert!(group.status().unwrap().last_apply_error.is_none());
+        }
+
+        // 2. `DELETE FROM t WHERE nosuchfn(v) = 1 AND trace_id IN (..)` over the limit -> 400 (NOT 429/trial refusal).
+        {
+            let bad_del = "DELETE FROM t WHERE nosuchfn(v) = 1 AND trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+            let (st_http, v_http, txt_http) = dispatch_propose_cmd(
+                &mgr,
+                &mk_query_cmd(bad_del, &[]),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_http, 200,
+                "invalid function DELETE over HTTP should proceed past trial without 503 refusal: {txt_http}"
+            );
+            assert_eq!(
+                v_http.get("http_status").and_then(|x| x.as_i64()),
+                Some(400),
+                "invalid function DELETE must return HTTP 400 (not 429): {txt_http}"
+            );
+            assert!(group.status().unwrap().last_apply_error.is_none());
+
+            let (st_ddl, v_ddl, txt_ddl) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, bad_del.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_ddl, 400,
+                "invalid function DELETE via ExecuteDdl must return 400 (not 503 trial refusal): {txt_ddl}"
+            );
+            assert!(
+                !is_leader_trial_refusal_msg(
+                    v_ddl.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "invalid function DELETE must not produce trial refusal text: {txt_ddl}"
+            );
+        }
+
+        // 3. View with header of another existing database (`foo`), over the limit -> refused before log.
+        for (label, sql) in [
+            (
+                "CREATE MV with X-ClickHouse-Database: foo",
+                "CREATE MATERIALIZED VIEW default.m_foo AS SELECT trace_id FROM spans WHERE model = 'x'",
+            ),
+            (
+                "REFRESH MV with X-ClickHouse-Database: foo",
+                "REFRESH MATERIALIZED VIEW default.m",
+            ),
+        ] {
+            let log_before = group.status().unwrap().log_len;
+            let (st, v, txt) = dispatch_propose_cmd(
+                &mgr,
+                &mk_query_cmd(sql, &[("x-clickhouse-database", "foo")]),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 503, "{label}: must refuse over limit: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(
+                    v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "{label}: expected leader trial refusal: {txt}"
+            );
+            assert_eq!(
+                group.status().unwrap().log_len,
+                log_before,
+                "{label}: Raft log length must be unchanged"
+            );
+            assert!(group.status().unwrap().last_apply_error.is_none());
+        }
+
+        // 4. Narrow view with a branch header that fits on `main` -> accepted.
+        // Positive control: running the view body directly on branch `b1` exceeds 64 KiB because
+        // branch scans do not take the columnar span fast path.
+        let branch_direct = db.query_as_role_on_branch(
+            "SELECT trace_id FROM spans WHERE model = 'narrow'",
+            Some("b1"),
+            None,
+        );
+        assert!(
+            matches!(branch_direct, Err(DbError::ResourceExhausted(_))),
+            "positive control: narrow SELECT on branch b1 must exceed 64 KiB, got: {branch_direct:?}"
+        );
+        let (st_mv_br, v_mv_br, txt_mv_br) = dispatch_propose_cmd(
+            &mgr,
+            &mk_query_cmd(
+                "CREATE MATERIALIZED VIEW m_narrow AS SELECT trace_id FROM spans WHERE model = 'narrow'",
+                &[("x-trajectdb-branch", "b1")],
+            ),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(
+            st_mv_br, 200,
+            "narrow view with branch header fitting on main must be accepted: {txt_mv_br}"
+        );
+        assert_eq!(
+            v_mv_br.get("http_status").and_then(|x| x.as_i64()),
+            Some(200),
+            "narrow view create must return HTTP 200: {txt_mv_br}"
+        );
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM m_narrow").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]]
+        );
+
+        let (st_ref_br, v_ref_br, txt_ref_br) = dispatch_propose_cmd(
+            &mgr,
+            &mk_query_cmd(
+                "REFRESH MATERIALIZED VIEW m_narrow",
+                &[("x-trajectdb-branch", "b1")],
+            ),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(
+            st_ref_br, 200,
+            "narrow view REFRESH with branch header fitting on main must be accepted: {txt_ref_br}"
+        );
+        assert_eq!(
+            v_ref_br.get("http_status").and_then(|x| x.as_i64()),
+            Some(200),
+            "narrow view REFRESH must return HTTP 200: {txt_ref_br}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_level_change_execute_ddl_retries_trial() {
+        let dir = temp_dir("leader_trial_lvl_change");
+        let cfg = DbConfig::new(dir.join("db"));
+        let (db, group) = open_single_leader_at_level(&dir, "lvl2", 2, cfg);
+        let mgr = make_leader_trial_manager(&dir, &group);
+
+        let (st_ct, _, txt_ct) = dispatch_propose_cmd(
+            &mgr,
+            &MultiRaftCmd::execute_ddl(
+                1,
+                "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id".into(),
+                None,
+            ),
+            Some(true),
+            10_000,
+        );
+        assert_eq!(st_ct, 200, "setup CREATE TABLE t failed: {txt_ct}");
+        assert_eq!(group.apply_level(), 2);
+
+        let first_only = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_only_c = Arc::clone(&first_only);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        db.reset_test_leader_trial_runs();
+        db.set_test_leader_trial_hook(Some(Arc::new(move || {
+            if first_only_c.swap(false, Ordering::AcqRel) {
+                {
+                    let mut g = entered_c.0.lock().unwrap();
+                    *g = true;
+                    entered_c.1.notify_all();
+                }
+                let mut r = release_c.0.lock().unwrap();
+                while !*r {
+                    r = release_c.1.wait(r).unwrap();
+                }
+            }
+        })));
+
+        let mgr_t = Arc::clone(&mgr);
+        let handle = thread::spawn(move || {
+            dispatch_propose_cmd(
+                &mgr_t,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'none')"
+                        .into(),
+                    None,
+                ),
+                Some(true),
+                10_000,
+            )
+        });
+
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        assert!(
+            group.maybe_propose_apply_level_adoption().unwrap(),
+            "apply level adoption from 2 to 3 must succeed while trial is paused"
+        );
+        assert_eq!(group.apply_level(), 3);
+
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+
+        let (st, v, txt) = handle.join().unwrap();
+        assert_eq!(
+            st, 200,
+            "ExecuteDdl must succeed after retrying trial at new apply level: {txt}"
+        );
+        assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(
+            db.test_leader_trial_runs(),
+            2,
+            "ExecuteDdl must run leader trial twice when apply level changes during paused trial"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_trial_cancelled_view_keeps_group_running() {
+        let dir = temp_dir("leader_trial_cancel_view");
+        let cfg = DbConfig::new(dir.join("db"));
+        let (db, group) = open_single_leader_at_level(&dir, "cancel_view", 3, cfg);
+        let mgr = make_leader_trial_manager(&dir, &group);
+
+        for sql in [
+            "CREATE TABLE t (trace_id String, v Int64) ENGINE = MergeTree ORDER BY trace_id",
+            "CREATE MATERIALIZED VIEW m_ref AS SELECT trace_id FROM spans WHERE model = 'x'",
+        ] {
+            let (st, _, txt) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, sql.into(), None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(st, 200, "setup `{sql}` failed: {txt}");
+        }
+
+        for (idx, (label, view_sql)) in [
+            (
+                "CREATE MATERIALIZED VIEW",
+                "CREATE MATERIALIZED VIEW m_cancel AS SELECT trace_id FROM spans WHERE model = 'x'",
+            ),
+            ("REFRESH MATERIALIZED VIEW", "REFRESH MATERIALIZED VIEW m_ref"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let entered_c = Arc::clone(&entered);
+            let release_c = Arc::clone(&release);
+            db.set_test_leader_trial_query_hook(Some(Arc::new(move || {
+                {
+                    let mut g = entered_c.0.lock().unwrap();
+                    *g = true;
+                    entered_c.1.notify_all();
+                }
+                let mut r = release_c.0.lock().unwrap();
+                while !*r {
+                    r = release_c.1.wait(r).unwrap();
+                }
+            })));
+
+            let log_before = group.status().unwrap().log_len;
+            let mgr_t = Arc::clone(&mgr);
+            let sql_owned = view_sql.to_string();
+            let handle = thread::spawn(move || {
+                dispatch_propose_cmd(
+                    &mgr_t,
+                    &MultiRaftCmd::execute_ddl(1, sql_owned, None),
+                    Some(true),
+                    10_000,
+                )
+            });
+
+            {
+                let mut g = entered.0.lock().unwrap();
+                while !*g {
+                    g = entered.1.wait(g).unwrap();
+                }
+            }
+
+            let active = db.list_active_queries();
+            assert!(
+                !active.is_empty(),
+                "{label}: view body trial query must be registered in active_queries"
+            );
+            let cancelled = active.iter().any(|q| db.cancel_query(&q.query_id));
+            assert!(cancelled, "{label}: cancel_query must find and cancel active trial query");
+            assert!(
+                !group.shutdown.load(Ordering::Acquire),
+                "{label}: cancelling view trial must NEVER set shard group shutdown flag"
+            );
+
+            {
+                let mut r = release.0.lock().unwrap();
+                *r = true;
+                release.1.notify_all();
+            }
+
+            let (st, v, txt) = handle.join().unwrap();
+            assert_eq!(st, 503, "{label}: cancelled view trial must be refused: {txt}");
+            assert!(
+                is_leader_trial_refusal_msg(
+                    v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "{label}: expected leader trial refusal text: {txt}"
+            );
+            assert_eq!(
+                group.status().unwrap().log_len,
+                log_before,
+                "{label}: Raft log length must be unchanged after cancelled trial"
+            );
+            assert!(
+                !group.shutdown.load(Ordering::Acquire),
+                "{label}: group shutdown flag must stay false after cancelled trial"
+            );
+
+            db.set_test_leader_trial_query_hook(None);
+
+            // Next write to the shard group must succeed cleanly.
+            let ins_sql = format!("INSERT INTO t (trace_id, v) VALUES ('ok_after_cancel_{idx}', {idx})");
+            let (st_next, v_next, txt_next) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, ins_sql, None),
+                Some(true),
+                10_000,
+            );
+            assert_eq!(
+                st_next, 200,
+                "{label}: next write after cancelled view trial must succeed: {txt_next}"
+            );
+            assert_eq!(v_next.get("committed").and_then(|x| x.as_bool()), Some(true));
+        }
+
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM t").unwrap().rows,
+            vec![vec![JsonValue::Int(2)]]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seed_unique_heavy_spans(db: &TrajectDb, start_idx: u32, count: u32) -> Vec<TraceId> {
+        let mut tids = Vec::with_capacity(count as usize);
+        for offset in 0..count {
+            let i = start_idx + offset;
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[0] = 0x88;
+            tid_bytes[12..16].copy_from_slice(&(i + 1).to_be_bytes());
+            let tid = TraceId(tid_bytes);
+            tids.push(tid);
+            let start_ns = 1_700_000_000_000_000_000 + u64::from(i) * 1_000;
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::from_hex(&format!("{:016x}", u64::from(i) + 1)).unwrap(),
+                name: format!("room_span_{i}"),
+                model: "x".into(),
+                start_ns,
+                end_ns: start_ns + 500,
+                ..Span::default()
+            })
+            .unwrap();
+        }
+        db.flush().unwrap();
+        tids
+    }
+
+    #[test]
+    fn entry_room() {
+        const HEAVY_DEL: &str =
+            "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+        let dir = temp_dir("entry_room");
+
+        // 1. Level 3 with 64 KiB test override of T (4 * T = 256 KiB), without the leader_trial
+        //    key: 600 spans (150 KiB) apply, 1,200 spans (300 KiB) stop, and raising the setting
+        //    and reopening continues cleanly.
+        {
+            let db_dir = dir.join("db_l3");
+            let mut cfg = DbConfig::new(db_dir.clone());
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, group) = open_single_leader_at_level(&dir, "l3", 3, cfg);
+            db.set_test_entry_memory_floor_bytes(Some(64 * 1024));
+            let mgr = make_leader_trial_manager(&dir, &group);
+
+            let (st_ct, _, txt_ct) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id".into(),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_ct, 200, "level 3 CREATE TABLE failed: {txt_ct}");
+
+            // Seed 600 unique flushed spans (600 * 256B = 153.6 KiB: > T=64 KiB, <= 4*T=256 KiB).
+            let tids_first = seed_unique_heavy_spans(&db, 0, 600);
+            let t0 = tids_first[0].to_hex();
+            let t599 = tids_first[599].to_hex();
+            let (st_ins, _, txt_ins) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    format!("INSERT INTO t (trace_id) VALUES ('{t0}'), ('{t599}'), ('keep_trace')"),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_ins, 200, "level 3 seed INSERT failed: {txt_ins}");
+
+            // Direct query still hits T = 64 KiB.
+            assert!(
+                matches!(db.query(HEAVY_DEL), Err(DbError::ResourceExhausted(_))),
+                "direct 600-span DELETE must exceed 64 KiB"
+            );
+
+            // Replicated entry at level 3 without the key uses 4 * T = 256 KiB: 600 spans apply.
+            let (st_600, v_600, txt_600) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, HEAVY_DEL.into(), None),
+                None,
+                10_000,
+            );
+            assert_eq!(
+                st_600, 200,
+                "level 3 entry with 600 spans must apply within 4*T headroom: {txt_600}"
+            );
+            assert_eq!(v_600.get("committed").and_then(|x| x.as_bool()), Some(true));
+            assert!(!group.runtime.lock().unwrap().apply_halted);
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("keep_trace".into())]]
+            );
+
+            // Add 600 more unique flushed spans -> 1,200 total (1,200 * 256B = 307.2 KiB > 4*T).
+            let tids_second = seed_unique_heavy_spans(&db, 600, 600);
+            let t1199 = tids_second[599].to_hex();
+            let (st_reins, _, txt_reins) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    format!("INSERT INTO t (trace_id) VALUES ('{t0}'), ('{t1199}')"),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_reins, 200, "level 3 re-insert failed: {txt_reins}");
+
+            let log_before_1200 = group.status().unwrap().log_len;
+            let (st_1200, v_1200, txt_1200) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, HEAVY_DEL.into(), None),
+                None,
+                5_000,
+            );
+            assert_ne!(
+                st_1200, 200,
+                "level 3 entry with 1,200 spans must exceed 4*T and stop: {txt_1200}"
+            );
+            assert!(
+                !is_leader_trial_refusal_msg(
+                    v_1200.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "without leader_trial key must not return trial refusal: {txt_1200}"
+            );
+            let halted_status = group.status().unwrap();
+            assert!(
+                halted_status.log_len > log_before_1200,
+                "1,200-span entry must be appended to the Raft log"
+            );
+            assert!(
+                group.runtime.lock().unwrap().apply_halted,
+                "1,200-span entry must halt apply at 4*T = 256 KiB"
+            );
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows
+                    .len(),
+                3,
+                "halted 1,200-span DELETE must not delete rows"
+            );
+            let halted_log_len = halted_status.log_len as u64;
+
+            // Raise the setting (128 KiB -> T=128 KiB, 4*T=512 KiB > 307.2 KiB) and reopen:
+            // keeping the 64 KiB test floor proves the raised setting itself unblocks replay.
+            drop(mgr);
+            drop(group);
+            drop(db);
+
+            let raft_dir = dir.join("raft_l3");
+            let mut raised_cfg = DbConfig::new(db_dir);
+            raised_cfg.max_query_memory_bytes = 128 * 1024;
+            let db_reopen = Arc::new(TrajectDb::open(raised_cfg).unwrap());
+            db_reopen.set_test_entry_memory_floor_bytes(Some(64 * 1024));
+            let group_reopen = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &raft_dir,
+                db_reopen.clone(),
+            ))
+            .unwrap();
+            assert!(group_reopen.trigger_election().unwrap().is_none());
+            group_reopen.apply_committed().unwrap();
+
+            assert!(
+                !group_reopen.runtime.lock().unwrap().apply_halted,
+                "reopen with raised setting must clear apply halt"
+            );
+            assert!(
+                group_reopen.status().unwrap().last_apply_error.is_none(),
+                "reopen must have no apply error: {:?}",
+                group_reopen.status().unwrap().last_apply_error
+            );
+            assert!(
+                group_reopen.last_applied_index() >= halted_log_len,
+                "reopen must apply the previously halted 1,200-span entry"
+            );
+            assert_eq!(
+                db_reopen
+                    .query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("keep_trace".into())]],
+                "replayed 1,200-span DELETE must remove matching rows"
+            );
+
+            let mgr_reopen = make_leader_trial_manager(&dir, &group_reopen);
+            let (st_next, v_next, txt_next) = dispatch_propose_cmd(
+                &mgr_reopen,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "INSERT INTO t (trace_id) VALUES ('after_reopen')".into(),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_next, 200, "subsequent INSERT after reopen must apply: {txt_next}");
+            assert_eq!(v_next.get("committed").and_then(|x| x.as_bool()), Some(true));
+            assert_eq!(
+                db_reopen
+                    .query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::String("after_reopen".into())],
+                    vec![JsonValue::String("keep_trace".into())],
+                ]
+            );
+        }
+
+        // 2. Levels 1 and 2 with 64 KiB limit, without the leader_trial key: 300 spans stop.
+        for level in [1u32, 2u32] {
+            let mut cfg = DbConfig::new(dir.join(format!("db_l{level}")));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, group) = open_single_leader_at_level(&dir, &format!("l{level}"), level, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+
+            let (st_ct, _, txt_ct) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id".into(),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_ct, 200, "level {level} CREATE TABLE failed: {txt_ct}");
+
+            let tids = seed_unique_heavy_spans(&db, 0, 300);
+            let t0 = tids[0].to_hex();
+            let (st_ins, _, txt_ins) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    format!("INSERT INTO t (trace_id) VALUES ('{t0}'), ('keep_trace')"),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_ins, 200, "level {level} seed INSERT failed: {txt_ins}");
+
+            let log_before = group.status().unwrap().log_len;
+            let (st_del, v_del, txt_del) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, HEAVY_DEL.into(), None),
+                None,
+                5_000,
+            );
+            assert_ne!(
+                st_del, 200,
+                "level {level}: 300 spans without key must stop at 64 KiB: {txt_del}"
+            );
+            assert!(
+                !is_leader_trial_refusal_msg(
+                    v_del.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "level {level}: without key must not return leader trial refusal: {txt_del}"
+            );
+            assert!(
+                group.status().unwrap().log_len > log_before,
+                "level {level}: entry must be appended to log"
+            );
+            assert!(
+                group.runtime.lock().unwrap().apply_halted,
+                "level {level}: 300 spans must halt apply"
+            );
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows
+                    .len(),
+                2,
+                "level {level}: halted DELETE must leave rows untouched"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_room_spill_threshold_and_worker_propagation() {
+        let dir = temp_dir("entry_room_spill_workers");
+        let base_t = 64 * 1024;
+        let room_4t = base_t * 4;
+        let spill_half_t = base_t / 2;
+
+        let mut cfg = DbConfig::new(dir.join("db_64k"));
+        cfg.max_query_memory_bytes = base_t;
+        cfg.query_spill_threshold_bytes = None;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.set_test_entry_memory_floor_bytes(Some(base_t));
+
+        // 1. Direct query: plain configured limit T, spill at T/2.
+        let direct = db.test_resolve_select_query_ctx();
+        assert_eq!(direct.max_memory_bytes, base_t);
+        assert_eq!(direct.spill_memory_limit_bytes, None);
+        assert_eq!(direct.effective_spill_threshold_bytes(), Some(spill_half_t));
+
+        // 2. Single-server migration (ReplicatedApplyGuard without ApplyLevelScope): unchanged.
+        {
+            let _repl = crate::engine::ReplicatedApplyGuard::enter(0);
+            let mig = db.test_resolve_select_query_ctx();
+            assert_eq!(mig.max_memory_bytes, base_t);
+            assert_eq!(mig.spill_memory_limit_bytes, None);
+            assert_eq!(mig.effective_spill_threshold_bytes(), Some(spill_half_t));
+        }
+
+        // 3. Replicated apply at levels 1 and 2 (and snapshot install at level 1): plain setting.
+        for lvl in [1u32, 2u32] {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+            let ctx = db.test_resolve_select_query_ctx();
+            assert_eq!(ctx.max_memory_bytes, base_t, "level {lvl} must keep plain setting");
+            assert_eq!(ctx.spill_memory_limit_bytes, None);
+            assert_eq!(ctx.effective_spill_threshold_bytes(), Some(spill_half_t));
+        }
+
+        // 4. Replicated apply at level 3: main thread AND ScopedWorkerPool workers get 4 * T limit
+        //    while keeping spill threshold at T / 2 (NOT 4 * T / 2 = 2 * T).
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT,
+            );
+            let main_ctx = db.test_resolve_select_query_ctx();
+            assert_eq!(main_ctx.max_memory_bytes, room_4t);
+            assert_eq!(main_ctx.spill_memory_limit_bytes, Some(base_t));
+            assert_eq!(main_ctx.effective_spill_threshold_bytes(), Some(spill_half_t));
+
+            struct WorkerCtxSnapshot {
+                mem: usize,
+                spill_base: Option<usize>,
+                eff_spill: Option<usize>,
+            }
+            let worker_results: Mutex<Vec<WorkerCtxSnapshot>> = Mutex::new(Vec::new());
+            crate::query::morsel::run_scoped(4, |_| {
+                let wctx = db.test_resolve_select_query_ctx();
+                worker_results.lock().unwrap().push(WorkerCtxSnapshot {
+                    mem: wctx.max_memory_bytes,
+                    spill_base: wctx.spill_memory_limit_bytes,
+                    eff_spill: wctx.effective_spill_threshold_bytes(),
+                });
+            });
+            let results = worker_results.into_inner().unwrap();
+            assert_eq!(results.len(), 4);
+            for snap in results {
+                assert_eq!(snap.mem, room_4t, "worker must see 4*T in level-3 entry");
+                assert_eq!(snap.spill_base, Some(base_t));
+                assert_eq!(
+                    snap.eff_spill,
+                    Some(spill_half_t),
+                    "worker spill threshold must stay at T/2"
+                );
+            }
+
+            // 5. LeaderTrial inside level 3 keeps T (NOT 4 * T) on BOTH main thread and workers.
+            let _repl = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _trial = crate::engine::LeaderTrialGuard::enter(crate::engine::LeaderTrial {
+                memory_limit_bytes: base_t,
+                deadline: Some(Instant::now() + Duration::from_secs(5)),
+                cancel: None,
+                shutdown: None,
+            });
+            let trial_main = db.test_resolve_select_query_ctx();
+            assert_eq!(trial_main.max_memory_bytes, base_t, "leader trial must keep T");
+            assert_eq!(trial_main.spill_memory_limit_bytes, None);
+            assert_eq!(trial_main.effective_spill_threshold_bytes(), Some(spill_half_t));
+
+            let trial_workers: Mutex<Vec<(usize, Option<usize>)>> = Mutex::new(Vec::new());
+            crate::query::morsel::run_scoped(4, |_| {
+                let wctx = db.test_resolve_select_query_ctx();
+                trial_workers
+                    .lock()
+                    .unwrap()
+                    .push((wctx.max_memory_bytes, wctx.effective_spill_threshold_bytes()));
+            });
+            for (mem, eff_spill) in trial_workers.into_inner().unwrap() {
+                assert_eq!(mem, base_t, "worker inside leader trial must keep T");
+                assert_eq!(eff_spill, Some(spill_half_t));
+            }
+        }
+
+        // 6. Configured 0 stays 0 (unlimited, no automatic spill threshold) even at level 3.
+        {
+            let mut cfg_zero = DbConfig::new(dir.join("db_zero"));
+            cfg_zero.max_query_memory_bytes = 0;
+            cfg_zero.query_spill_threshold_bytes = None;
+            let db_zero = TrajectDb::open(cfg_zero).unwrap();
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT,
+            );
+            let ctx0 = db_zero.test_resolve_select_query_ctx();
+            assert_eq!(ctx0.max_memory_bytes, 0);
+            assert_eq!(ctx0.effective_spill_threshold_bytes(), None);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_rpc_without_overall_deadline_retries_hanging_pooled_conn_while_status_deadline_bounds_wait() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = Arc::clone(&conn_count);
+        thread::spawn(move || {
+            let ok_body =
+                r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"last_applied":5}"#;
+            let ok_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{ok_body}",
+                ok_body.len()
+            );
+            for stream in listener.incoming().flatten() {
+                let idx = conn_count_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = ok_resp.clone();
+                thread::spawn(move || {
+                    let mut s = stream;
+                    let mut buf = [0u8; 4096];
+                    if idx == 0 {
+                        // First request on pooled connection succeeds; second request on the
+                        // same kept connection hangs longer than rpc_timeout.
+                        if s.read(&mut buf).unwrap_or(0) > 0 {
+                            let _ = s.write_all(resp.as_bytes());
+                            let _ = s.flush();
+                        }
+                        if s.read(&mut buf).unwrap_or(0) > 0 {
+                            thread::sleep(Duration::from_secs(2));
+                        }
+                    } else if s.read(&mut buf).unwrap_or(0) > 0 {
+                        // Fresh retry connection answers immediately.
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                    }
+                });
+            }
+        });
+
+        let mut transport = MultiRaftTransport::new(None, "localhost");
+        transport.rpc_timeout = Duration::from_millis(120);
+        transport.connect_timeout = Duration::from_millis(500);
+
+        // Prime keep-alive pool with connection 0.
+        let st1 = transport.send_status(&addr, 0).expect("first status must succeed");
+        assert_eq!(st1.current_term, 3);
+        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        // Normal send_status (overall_deadline = None) times out on hung pooled connection 0,
+        // then retries on fresh connection 1 and succeeds.
+        let st2 = transport
+            .send_status(&addr, 0)
+            .expect("normal peer RPC must retry hung pooled connection and succeed");
+        assert_eq!(st2.current_term, 3);
+        assert!(
+            conn_count.load(Ordering::SeqCst) >= 2,
+            "must have dialed a fresh second connection after pooled timeout"
+        );
+
+        // Meanwhile, shard_status_with_timeout and discover_leader_with_deadline bound total
+        // elapsed time when a server accepts and never responds.
+        let hang_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in hang_listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(
+                1,
+                0,
+                format!("http://{hang_addr}"),
+                hang_addr.clone(),
+            )],
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+        let t0 = Instant::now();
+        let err = router.shard_status_with_timeout(0, &hang_addr, Duration::from_millis(120));
+        assert!(err.is_err(), "hanging replica must time out");
+        assert!(
+            t0.elapsed() < Duration::from_millis(600),
+            "shard_status_with_timeout must bound total wait, elapsed={:?}",
+            t0.elapsed()
+        );
+        let t1 = Instant::now();
+        let discovered =
+            router.discover_leader_with_deadline(0, Instant::now() + Duration::from_millis(120));
+        assert!(discovered.is_none(), "hanging replica must not yield leader");
+        assert!(
+            t1.elapsed() < Duration::from_millis(600),
+            "discover_leader_with_deadline must bound total wait, elapsed={:?}",
+            t1.elapsed()
+        );
     }
 }
 #[cfg(test)]
@@ -138594,6 +153319,7 @@ mod shared_refusal_tests {
                 None,
                 None,
                 Duration::from_millis(50),
+                Duration::from_secs(30),
                 &mut reached_log,
                 false,
             );
@@ -142149,18 +156875,23 @@ mod shared_refusal_tests {
         );
         let commit_before = cluster.node(li).shard_status(0).unwrap().commit_index;
 
-        let res = cluster.try_propose_http(
-            "POST",
-            "/api/v1/admin/migrations/rollback",
-            "",
-            rb_body.as_bytes(),
-            sr_admin_headers(),
-            Duration::from_millis(800),
-        );
-        assert!(
-            res.is_err(),
-            "leader without lake root must stop instead of recording 500 on rollback: {res:?}"
-        );
+        // Submit rollback on a helper thread: #447 raises the router proposal floor to 120 s for
+        // rollback statements carrying a subquery, which exceeds this test's 60 s auto-repair
+        // grace window if awaited synchronously while the halted leader waits to commit.
+        let router_for_rb = Arc::clone(&cluster.router);
+        let rb_bytes = rb_body.into_bytes();
+        let rb_handle = thread::spawn(move || {
+            router_for_rb.propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/admin/migrations/rollback".into(),
+                String::new(),
+                &rb_bytes,
+                sr_admin_headers(),
+                None,
+                Duration::from_millis(800),
+            )
+        });
 
         let dl = Instant::now() + Duration::from_secs(15);
         let rb_idx = loop {
@@ -142224,6 +156955,14 @@ mod shared_refusal_tests {
                 vec![JsonValue::Int(2), JsonValue::String("Tokyo".into())],
             ],
             "halted leader without lake root must not have deleted Paris"
+        );
+        // Stop the cluster so the leader-trial rollback RPC returns immediately, and confirm it
+        // never succeeded with a recorded 500 receipt.
+        drop(cluster);
+        let res = rb_handle.join().unwrap();
+        assert!(
+            res.is_err(),
+            "leader without lake root must stop instead of recording 500 on rollback: {res:?}"
         );
     }
 
@@ -142786,6 +157525,181 @@ mod shared_refusal_tests {
                 );
                 cluster.wait_all_applied(rec.index, Duration::from_secs(10));
             }
+        }
+    }
+
+    #[test]
+    fn region_rule_held_on_leader_refuses_batch_before_log() {
+        let policy_body = br#"{"tenant_id":"acme","home_region":"eu-west-1","mode":"strict_pinned"}"#;
+        let run_case = |kind: &str, level: u32| {
+            let cluster = SrCluster::spawn_with_region(
+                &format!("region_rule_held_{kind}_l{level}"),
+                [None, None, None],
+                Some(level),
+                60_000,
+                Some("us-east-1".into()),
+            );
+            cluster.propose_span_and_verify(&format!("seed_{kind}_l{level}"), 100 + level as u64);
+
+            let li = cluster.leader_idx();
+            let leader_grp = cluster.group(li);
+            let log_len_before = leader_grp.status().unwrap().log_len;
+
+            // Hold apply on the leader so the incoming region rule enters the log without applying.
+            let hold_apply = leader_grp.apply_lock.lock().unwrap();
+
+            let router_a = cluster.router.clone();
+            let handle_a = thread::spawn(move || {
+                router_a.propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/api/v1/cluster/geo/policies".into(),
+                    String::new(),
+                    policy_body,
+                    sr_admin_headers(),
+                    None,
+                    Duration::from_secs(10),
+                )
+            });
+
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            let log_len_with_rule = loop {
+                let st = leader_grp.status().unwrap();
+                if st.log_len > log_len_before {
+                    let rt = leader_grp.runtime.lock().unwrap();
+                    if rt.last_region_rule_index > rt.persisted_applied_index {
+                        break st.log_len;
+                    }
+                }
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "{kind} level {level}: timed out waiting for policy entry to enter leader log"
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+
+            let router_b = cluster.router.clone();
+            let kind_owned = kind.to_string();
+            let handle_b = thread::spawn(move || {
+                if kind_owned == "span" {
+                    let mut attrs = BTreeMap::new();
+                    attrs.insert("org_id".into(), JsonValue::String("acme".into()));
+                    let seq = 200 + level as u64;
+                    let sp = Span {
+                        trace_id: TraceId::from_hex(&format!("{seq:032x}")).unwrap(),
+                        span_id: SpanId::from_hex(&format!("{seq:016x}")).unwrap(),
+                        name: format!("acme_span_l{level}"),
+                        start_ns: 1_770_000_000_000_000_000 + seq,
+                        end_ns: 1_770_000_000_000_001_000 + seq,
+                        attributes: attrs,
+                        ..Span::default()
+                    };
+                    router_b.propose_span_batch_quorum(0, vec![sp], Duration::from_secs(10))
+                } else {
+                    let seq = 300 + level as u64;
+                    let sc = crate::model::eval::EvalScore {
+                        score_id: format!("acme_score_l{level}"),
+                        trace_id: TraceId::from_hex(&format!("{seq:032x}")).unwrap(),
+                        span_id: None,
+                        name: "quality".into(),
+                        value_num: Some(0.9),
+                        value_bool: None,
+                        value_cat: None,
+                        source: crate::model::eval::ScoreSource::Api,
+                        evaluator_version: String::new(),
+                        rationale: String::new(),
+                        experiment_id: String::new(),
+                        dataset_item_id: String::new(),
+                        created_ns: 1_770_000_000_000_000_000 + seq,
+                        version_ns: 1_770_000_000_000_000_000 + seq,
+                    };
+                    router_b.propose_score_batch_quorum_scoped(
+                        0,
+                        vec![sc],
+                        None,
+                        Some("acme".into()),
+                        Duration::from_secs(10),
+                    )
+                }
+            });
+
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(
+                leader_grp.status().unwrap().log_len,
+                log_len_with_rule,
+                "{kind} level {level}: batch must wait while region rule is unapplied"
+            );
+
+            drop(hold_apply);
+            cluster.node(li).manager().notify_applier();
+
+            let rule_rec = handle_a
+                .join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{kind} level {level}: policy write failed: {e:?}"));
+            assert_eq!(
+                rule_rec.http_status,
+                Some(201),
+                "{kind} level {level}: expected 201 for geo policy set: {rule_rec:?}"
+            );
+            cluster.wait_all_applied(rule_rec.index, Duration::from_secs(10));
+
+            let err = handle_b
+                .join()
+                .unwrap()
+                .expect_err(&format!("{kind} level {level}: acme batch must be refused"));
+            assert_eq!(
+                err.http_status(),
+                403,
+                "{kind} level {level}: expected 403 refusal, got {err:?}"
+            );
+            assert!(
+                matches!(err, DbError::PermissionDenied(_))
+                    && err.to_string().contains("geo_residency_violation"),
+                "{kind} level {level}: expected geo_residency_violation PermissionDenied, got {err:?}"
+            );
+            assert_eq!(
+                leader_grp.status().unwrap().log_len,
+                log_len_with_rule,
+                "{kind} level {level}: refused batch must not grow the Raft log"
+            );
+            cluster.assert_no_stop_no_copy();
+
+            // A span for an unaffected tenant (`other`) still reaches all three replicas.
+            let mut other_attrs = BTreeMap::new();
+            other_attrs.insert("org_id".into(), JsonValue::String("other".into()));
+            let other_seq = 400 + level as u64;
+            let other_name = format!("other_{kind}_l{level}");
+            let other_span = Span {
+                trace_id: TraceId::from_hex(&format!("{other_seq:032x}")).unwrap(),
+                span_id: SpanId::from_hex(&format!("{other_seq:016x}")).unwrap(),
+                name: other_name.clone(),
+                start_ns: 1_770_000_000_000_000_000 + other_seq,
+                end_ns: 1_770_000_000_000_001_000 + other_seq,
+                attributes: other_attrs,
+                ..Span::default()
+            };
+            let other_rec = cluster
+                .router
+                .propose_span_batch_quorum(0, vec![other_span], Duration::from_secs(10))
+                .unwrap_or_else(|e| panic!("{kind} level {level}: other span write failed: {e:?}"));
+            cluster.wait_all_applied(other_rec.index, Duration::from_secs(10));
+            let sql = format!("SELECT count() FROM spans WHERE name = '{other_name}'");
+            for i in 0..3 {
+                assert_eq!(
+                    sr_query_count(cluster.db(i), &sql),
+                    1,
+                    "{kind} level {level}: node {i} missing span for tenant other"
+                );
+            }
+            cluster.assert_no_stop_no_copy();
+        };
+
+        for level in [1u32, 2, 3] {
+            run_case("span", level);
+        }
+        for level in [2u32, 3] {
+            run_case("score", level);
         }
     }
 }

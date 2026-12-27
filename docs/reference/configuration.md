@@ -46,6 +46,8 @@ For NVMe capacity, `--nvme-cache-gb` and then `TRAJECTDB_NVME_CACHE_GB` are chec
 | Block cache | `--block-cache-mb 64` | 64 MiB |
 | HTTP | `--bind 127.0.0.1:4318` | No listener |
 
+In a Multi-Raft cluster from apply level 3, SQL statements inside a replicated log entry may use four times the larger of `--max-query-memory-mb` and 1 GiB (`0` stays unlimited). Before appending to the Raft log, the shard leader tries the query of a replicated `DELETE`, `UPDATE`, or materialized view first and answers HTTP `429` before anything is written when the query needs more than `--max-query-memory-mb` (from apply level 3: more than the larger of the setting and 1 GiB; `0` is unlimited) or runs longer than `--max-query-ms`.
+
 ### Embedded fields
 
 The following [constructor expressions](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) apply before caller overrides.

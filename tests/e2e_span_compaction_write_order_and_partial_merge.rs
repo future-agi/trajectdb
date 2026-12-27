@@ -2617,12 +2617,23 @@ fn local_vacuum_off_lock_cold_read_allows_concurrent_select_and_ingest() {
     let victim_tid = TraceId([0xC2; 16]);
     let victim_sid = SpanId([0xD2; 8]);
 
-    let make_padded = |extra: Vec<Span>, tag: &str| {
+    let live_tid = TraceId([0xC9; 16]);
+    let live_sid = SpanId([0xD9; 8]);
+
+    let make_padded = |extra: Vec<Span>, file_idx: u8, tag: &str| {
         let mut rows = extra;
         for i in 0..120u64 {
+            let mut tb = [0u8; 16];
+            tb[0] = 0xA0;
+            tb[1] = file_idx;
+            tb[8..16].copy_from_slice(&i.to_be_bytes());
+            let mut sb = [0u8; 8];
+            sb[0] = 0xB0;
+            sb[1] = file_idx;
+            sb[6..8].copy_from_slice(&(i as u16).to_be_bytes());
             rows.push(plain_span(
-                TraceId::new_random(),
-                SpanId::new_random(),
+                TraceId(tb),
+                SpanId(sb),
                 base_ns + 5_000 + i,
                 &format!("pad_{tag}_{i}"),
                 SpanStatus::Ok,
@@ -2640,6 +2651,7 @@ fn local_vacuum_off_lock_cold_read_allows_concurrent_select_and_ingest() {
                     plain_span(shared_tid, shared_sid, base_ns, "older_x", SpanStatus::Ok, "old"),
                     plain_span(victim_tid, victim_sid, base_ns + 1, "victim", SpanStatus::Ok, "v"),
                 ],
+                1,
                 "s1",
             ),
             10,
@@ -2658,12 +2670,17 @@ fn local_vacuum_off_lock_cold_read_allows_concurrent_select_and_ingest() {
                         SpanStatus::Ok,
                         "new",
                     )],
+                    2,
                     "s2",
                 ),
                 10,
                 50,
             )
             .unwrap();
+        assert!(
+            !s2.zonemap.may_match_trace(&victim_tid) && !s2.zonemap.may_match_trace(&live_tid),
+            "deterministic padding must keep cold segment s2 skipped for both victim_tid (0xC2) and live_tid (0xC9)"
+        );
         (s2.zonemap.segment_id, s2.path.clone())
     };
     let min_tidx = store
@@ -2730,8 +2747,6 @@ fn local_vacuum_off_lock_cold_read_allows_concurrent_select_and_ingest() {
     }
 
     // While VACUUM is blocked inside get_range, both a SELECT and an ingest MUST complete!
-    let live_tid = TraceId([0xC9; 16]);
-    let live_sid = SpanId([0xD9; 8]);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let db_conc = db.clone();
     std::thread::spawn(move || {

@@ -41,6 +41,8 @@ Do not run span, trace, or user erasures (`DELETE USER`, `PURGE TRACE`, `DELETE 
 
 Until the rebalance reaches `COMMITTED`, do not run `CLEAR COLUMN` on `spans` and do not run segment merges on the newly added shard: avoid `VACUUM`, `OPTIMIZE`, `SYSTEM COMPACT`, `POST /api/v1/admin/compact`, `trajectdb compact`, `--auto-tenant-compaction`, and the object-store compactor (for example, set `compactor.replicas=0` while scaling out). Keeping the earlier copied row alongside post-cutover appends allows final-delta retries to recognize unchanged copied rows without overwriting newer equal-version updates. This protects shards without Multi-Raft. With `--multi-raft-shards` a repeated last copy can still replace a newer update of the same version; send such an update with a higher `_version`, or after `COMMITTED`. Until `COMMITTED` do not write spans directly to an old shard, and do not use `INSERT INTO spans` with a value that only a shard can compute (`dictGet`, `currentUser()`, a subquery): when such a write sets a span back to its earlier values, it is ignored.
 
+Before starting a rebalance or automatic shard split in a Multi-Raft cluster, wait until the new shard reports the same `apply_level` as the existing shards, and do not run an automatic split between upgrading storage shards and upgrading coordinators. Target shards always re-run PII redaction during rebalance import under their active apply level (so pre-upgrade rows carrying an API key after a line break are masked when they move).
+
 Roll coordinators to a consistent view and compare the same trace lookups and aggregates through each endpoint. Check write-read behavior for keys on both sides of the moved boundary.
 
 ## Rollback {#rollback}

@@ -938,3 +938,238 @@ fn mv_rewrite_skips_dotted_attr_paths_and_preserves_controls() {
         );
     }
 }
+
+#[test]
+fn nested_rewrites_do_not_use_views() {
+    let dir_views = TempDirGuard::new("tdb_nested_mv_views");
+    let dir_plain = TempDirGuard::new("tdb_nested_mv_plain");
+
+    let mut cfg_views = DbConfig::new(&dir_views.0);
+    cfg_views.enable_query_cache = false;
+    let db_views = TrajectDb::open(cfg_views).expect("open db_views");
+
+    let mut cfg_plain = DbConfig::new(&dir_plain.0);
+    cfg_plain.enable_query_cache = false;
+    let db_plain = TrajectDb::open(cfg_plain).expect("open db_plain");
+
+    // Views first on db_views so all three cover all ingested spans.
+    db_views
+        .query(
+            "CREATE MATERIALIZED VIEW by_region ENGINE = AggregatingMergeTree() ORDER BY r \
+             AS SELECT attributes['region'] AS r, countState() AS c FROM spans GROUP BY attributes['region']",
+        )
+        .expect("create by_region");
+    db_views
+        .query(
+            "CREATE MATERIALIZED VIEW by_n ENGINE = AggregatingMergeTree() ORDER BY n \
+             AS SELECT attributes['n'] AS n, countState() AS c FROM spans GROUP BY attributes['n']",
+        )
+        .expect("create by_n");
+    db_views
+        .query(
+            "CREATE MATERIALIZED VIEW by_model ENGINE = AggregatingMergeTree() ORDER BY model \
+             AS SELECT model, countState() AS c, sumState(cost_usd) AS sc FROM spans GROUP BY model",
+        )
+        .expect("create by_model");
+
+    // Stored view of Query 1 created before ingest on both stores.
+    let q1_as_written =
+        "SELECT s.attributes.region, count() AS c FROM (SELECT attributes FROM spans) AS s GROUP BY s.attributes.region";
+    let create_v = format!("CREATE MATERIALIZED VIEW v AS {q1_as_written}");
+    db_views
+        .query(&create_v)
+        .expect("create stored view v on db_views");
+    db_plain
+        .query(&create_v)
+        .expect("create stored view v on db_plain");
+
+    // Three spans: region eu, eu, us; n = 5, 5, 7 (numbers); model a, a, b; cost_usd 1 each.
+    let make_case_spans = || {
+        let specs = [
+            (1u64, "eu", 5i64, "a"),
+            (2u64, "eu", 5i64, "a"),
+            (3u64, "us", 7i64, "b"),
+        ];
+        specs
+            .into_iter()
+            .map(|(idx, region, n, model)| {
+                let mut sp = make_span(idx, 0, false, &format!("s-{idx}"));
+                sp.model = model.into();
+                sp.cost_usd = 1.0;
+                sp.attributes
+                    .insert("region".into(), JsonValue::String(region.into()));
+                sp.attributes.insert("n".into(), JsonValue::Int(n));
+                sp
+            })
+            .collect::<Vec<_>>()
+    };
+    db_views
+        .ingest_spans(make_case_spans())
+        .expect("ingest spans into db_views");
+    db_plain
+        .ingest_spans(make_case_spans())
+        .expect("ingest spans into db_plain");
+
+    let sort_rows = |rows: &[Vec<JsonValue>]| -> Vec<Vec<JsonValue>> {
+        let mut out = rows.to_vec();
+        out.sort_by_key(|r| format!("{r:?}"));
+        out
+    };
+
+    for flushed in [false, true] {
+        if flushed {
+            db_views.flush().expect("flush db_views");
+            db_plain.flush().expect("flush db_plain");
+        }
+        assert!(
+            db_views.mv_catalog().is_span_coverage_valid(),
+            "db_views span coverage must stay valid (flushed={flushed})"
+        );
+
+        // Control 1: direct attributes.region still uses by_region (COUNT_1).
+        let ctrl1 = "SELECT attributes.region, count() FROM spans GROUP BY attributes.region";
+        let r_ctrl1 = db_views.query(ctrl1).expect("ctrl1");
+        assert_eq!(
+            mv_rewrite_of(&r_ctrl1.extra_json),
+            Some(JsonValue::String("by_region".into())),
+            "ctrl1 must use by_region (flushed={flushed})"
+        );
+        assert_eq!(
+            r_ctrl1.columns,
+            vec!["attributes.region", "COUNT_1"],
+            "ctrl1 columns (flushed={flushed})"
+        );
+        let r_ctrl1_plain = db_plain.query(ctrl1).expect("ctrl1 plain");
+        assert_eq!(
+            sort_rows(&r_ctrl1.rows),
+            sort_rows(&r_ctrl1_plain.rows),
+            "ctrl1 rows must match plain store (flushed={flushed})"
+        );
+
+        // Control 2: nested s.attributes['region'] still uses by_region.
+        let ctrl2 = "SELECT s.attributes['region'] AS r, count() AS c FROM (SELECT attributes FROM spans) AS s GROUP BY s.attributes['region']";
+        let r_ctrl2 = db_views.query(ctrl2).expect("ctrl2");
+        let r_ctrl2_plain = db_plain.query(ctrl2).expect("ctrl2 plain");
+        assert_eq!(
+            mv_rewrite_of(&r_ctrl2.extra_json),
+            Some(JsonValue::String("by_region".into())),
+            "ctrl2 must use by_region (flushed={flushed})"
+        );
+        assert_eq!(r_ctrl2.columns, r_ctrl2_plain.columns);
+        assert_eq!(sort_rows(&r_ctrl2.rows), sort_rows(&r_ctrl2_plain.rows));
+
+        // 1. Query 1 with unaliased count(): region, COUNT(), no mv_rewrite.
+        let q1_unaliased =
+            "SELECT s.attributes.region, count() FROM (SELECT attributes FROM spans) AS s GROUP BY s.attributes.region";
+        let r_q1 = db_views.query(q1_unaliased).expect("q1_unaliased");
+        let r_q1_plain = db_plain.query(q1_unaliased).expect("q1_unaliased plain");
+        assert_eq!(
+            mv_rewrite_of(&r_q1.extra_json),
+            None,
+            "q1_unaliased must not use mv_rewrite (flushed={flushed})"
+        );
+        assert_eq!(
+            r_q1.columns,
+            vec!["region", "COUNT()"],
+            "q1_unaliased columns (flushed={flushed})"
+        );
+        assert_eq!(r_q1.columns, r_q1_plain.columns);
+        assert_eq!(sort_rows(&r_q1.rows), sort_rows(&r_q1_plain.rows));
+        assert_eq!(
+            sort_rows(&r_q1.rows),
+            sort_rows(&[
+                vec![JsonValue::String("eu".into()), JsonValue::Int(2)],
+                vec![JsonValue::String("us".into()), JsonValue::Int(1)],
+            ])
+        );
+
+        // 2. Query 2: outer reads t.region, t.c -> eu 2, us 1 (not NULL).
+        let q2 = format!("SELECT t.region, t.c FROM ({q1_as_written}) AS t");
+        let r_q2 = db_views.query(&q2).expect("q2");
+        let r_q2_plain = db_plain.query(&q2).expect("q2 plain");
+        assert_eq!(
+            mv_rewrite_of(&r_q2.extra_json),
+            None,
+            "q2 must not use mv_rewrite (flushed={flushed})"
+        );
+        assert_eq!(r_q2.columns, r_q2_plain.columns);
+        assert_eq!(sort_rows(&r_q2.rows), sort_rows(&r_q2_plain.rows));
+        assert_eq!(
+            sort_rows(&r_q2.rows),
+            sort_rows(&[
+                vec![JsonValue::String("eu".into()), JsonValue::Int(2)],
+                vec![JsonValue::String("us".into()), JsonValue::Int(1)],
+            ])
+        );
+
+        // 3. Text filter on numeric attribute: s.attributes.n = '5' -> 2 (not 0).
+        let q_num_text =
+            "SELECT count() AS c FROM (SELECT attributes FROM spans) AS s WHERE s.attributes.n = '5'";
+        let r_num = db_views.query(q_num_text).expect("q_num_text");
+        let r_num_plain = db_plain.query(q_num_text).expect("q_num_text plain");
+        assert_eq!(
+            mv_rewrite_of(&r_num.extra_json),
+            None,
+            "q_num_text must not use mv_rewrite (flushed={flushed})"
+        );
+        assert_eq!(r_num.columns, r_num_plain.columns);
+        assert_eq!(r_num.rows, r_num_plain.rows);
+        assert_eq!(r_num.rows, vec![vec![JsonValue::Int(2)]]);
+
+        // 4. Nested attrs_string lookup: s.attrs_string['region'] -> COUNT(), no mv_rewrite.
+        let q_attrs_str = "SELECT s.attrs_string['region'] AS r, count() FROM (SELECT attrs_string FROM spans) AS s GROUP BY s.attrs_string['region']";
+        let r_as = db_views.query(q_attrs_str).expect("q_attrs_str");
+        let r_as_plain = db_plain.query(q_attrs_str).expect("q_attrs_str plain");
+        assert_eq!(
+            mv_rewrite_of(&r_as.extra_json),
+            None,
+            "q_attrs_str must not use mv_rewrite (flushed={flushed})"
+        );
+        assert_eq!(
+            r_as.columns,
+            vec!["r", "COUNT()"],
+            "q_attrs_str columns (flushed={flushed})"
+        );
+        assert_eq!(r_as.columns, r_as_plain.columns);
+        assert_eq!(sort_rows(&r_as.rows), sort_rows(&r_as_plain.rows));
+
+        // 5. Renamed alias clash: sum(s.cost_usd) AS model -> COUNT(), no mv_rewrite.
+        let q_clash = "SELECT sum(s.cost_usd) AS model, count() FROM (SELECT model, cost_usd FROM spans) AS s GROUP BY s.model";
+        let r_cl = db_views.query(q_clash).expect("q_clash");
+        let r_cl_plain = db_plain.query(q_clash).expect("q_clash plain");
+        assert_eq!(
+            mv_rewrite_of(&r_cl.extra_json),
+            None,
+            "q_clash must not use mv_rewrite (flushed={flushed})"
+        );
+        assert_eq!(
+            r_cl.columns,
+            vec!["model", "COUNT()"],
+            "q_clash columns (flushed={flushed})"
+        );
+        assert_eq!(r_cl.columns, r_cl_plain.columns);
+        assert_eq!(sort_rows(&r_cl.rows), sort_rows(&r_cl_plain.rows));
+
+        // 6. Stored view REFRESH + SELECT region -> eu, us (not NULL).
+        db_views
+            .query("REFRESH MATERIALIZED VIEW v")
+            .expect("refresh v on db_views");
+        db_plain
+            .query("REFRESH MATERIALIZED VIEW v")
+            .expect("refresh v on db_plain");
+        let r_v = db_views.query("SELECT region FROM v").expect("select v");
+        let r_v_plain = db_plain
+            .query("SELECT region FROM v")
+            .expect("select v plain");
+        assert_eq!(r_v.columns, vec!["region"]);
+        assert_eq!(r_v.columns, r_v_plain.columns);
+        assert_eq!(sort_rows(&r_v.rows), sort_rows(&r_v_plain.rows));
+        assert_eq!(
+            sort_rows(&r_v.rows),
+            sort_rows(&[
+                vec![JsonValue::String("eu".into())],
+                vec![JsonValue::String("us".into())],
+            ])
+        );
+    }
+}

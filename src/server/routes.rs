@@ -348,15 +348,17 @@ pub fn authenticate_http_request(
     )
 }
 
-pub(crate) fn authenticate_http_request_with_oidc(
+pub(crate) fn authenticate_http_request_with_oidc_and_audit(
     db: &TrajectDb,
     req: &HttpRequest,
+    record_success_audit: bool,
 ) -> std::result::Result<(AuthenticatedPrincipal, Option<crate::engine::OidcRoleValues>), HttpResponse>
 {
-    authenticate_http_request_with_policy_and_oidc(
+    authenticate_http_request_with_policy_oidc_and_audit(
         db,
         req,
         &crate::server::http::HttpSecurityPolicy::default(),
+        record_success_audit,
     )
 }
 
@@ -393,13 +395,14 @@ pub(crate) fn authenticate_http_request_with_policy(
     req: &HttpRequest,
     policy: &crate::server::http::HttpSecurityPolicy,
 ) -> std::result::Result<AuthenticatedPrincipal, HttpResponse> {
-    authenticate_http_request_with_policy_and_oidc(db, req, policy).map(|(p, _)| p)
+    authenticate_http_request_with_policy_oidc_and_audit(db, req, policy, true).map(|(p, _)| p)
 }
 
-fn authenticate_http_request_with_policy_and_oidc(
+fn authenticate_http_request_with_policy_oidc_and_audit(
     db: &TrajectDb,
     req: &HttpRequest,
     policy: &crate::server::http::HttpSecurityPolicy,
+    record_success_audit: bool,
 ) -> std::result::Result<(AuthenticatedPrincipal, Option<crate::engine::OidcRoleValues>), HttpResponse>
 {
     let is_clickhouse_sql = req.path == "/"
@@ -468,7 +471,7 @@ fn authenticate_http_request_with_policy_and_oidc(
     };
 
     if is_protected {
-        match db.authenticate_http_bearer_with_oidc(supplied_key.as_deref()) {
+        match db.authenticate_http_bearer_with_oidc_and_audit(supplied_key.as_deref(), record_success_audit) {
             Ok((p, oidc_values)) => {
                 if needs_read_only_browser_sql_check
                     && let Err(msg) = crate::server::http::check_read_only_browser_sql(req)
@@ -490,7 +493,8 @@ fn authenticate_http_request_with_policy_and_oidc(
                 // audit-read endpoints so `/audit/verify` stays read-only). This runs on the node
                 // that receives the request, before any Raft proposal; replicated apply never
                 // calls this function, so a follower's audit state cannot change an apply result.
-                if (p.auth_method == "api_key" || p.auth_method == "oidc_jwt")
+                if record_success_audit
+                    && (p.auth_method == "api_key" || p.auth_method == "oidc_jwt")
                     && !req.path.starts_with("/api/v1/audit/")
                     && let Err(err) = db.audit_logger().log_event(
                         &p.actor,
@@ -5299,6 +5303,53 @@ pub(crate) fn pre_check_local_http_write_geo_residency(
     Ok(())
 }
 
+/// Leader pre-proposal geo-residency check for `POST /api/v1/internal/shard/import`.
+///
+/// Enforced at every apply level whenever geo-residency enforcement is active so shard imports
+/// carrying a disallowed span are refused before entering the Raft log instead of stopping
+/// followers at apply. Non-UTF-8, malformed, oversized, and empty bodies pass through so the
+/// route handler produces its normal response.
+pub(crate) fn pre_check_shard_import_geo_residency(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if req.method != "POST"
+        || req.path != "/api/v1/internal/shard/import"
+        || !db.geo_residency_enforcement_active()
+    {
+        return Ok(());
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return Ok(());
+    };
+    let Ok(mut val) = json::parse(body_str) else {
+        return Ok(());
+    };
+    // Matches `MAX_INGEST_BATCH_SPANS` in `handle_ingest_spans_impl`.
+    const MAX_SHARD_IMPORT_BATCH_SPANS: usize = 10_000;
+    let spans = match parse_http_ingest_spans_from_json(
+        db,
+        &mut val,
+        principal,
+        true,
+        MAX_SHARD_IMPORT_BATCH_SPANS,
+    ) {
+        Ok(s) => s,
+        Err((403, msg)) => return Err(crate::error::DbError::PermissionDenied(msg)),
+        Err(_) => return Ok(()),
+    };
+    if spans.is_empty() {
+        return Ok(());
+    }
+    db.enforce_geo_residency_for_spans(&spans).map_err(|e| match e {
+        crate::error::DbError::PermissionDenied(_) => {
+            crate::error::DbError::PermissionDenied(e.to_string())
+        }
+        other => other,
+    })
+}
+
 struct StoreMemoryErr {
     status: u16,
     msg: String,
@@ -6932,6 +6983,31 @@ fn apply_span_builtin_extensions(db: &TrajectDb, raw_json: &JsonValue, sp: &mut 
     apply_span_builtin_extensions_with_exts(&exts, raw_json, sp);
 }
 
+/// Collect non-null keys from the sent `attrs_string` object when level-3 (or direct) span
+/// extension rules are active. Returns `None` below `LEVEL_DOTTED_ATTR_ROW_PATH` (levels 1 and 2)
+/// so legacy pruning stays unchanged. Must be called before the extension loop in both callers
+/// because `apply_span_builtin_extensions_with_exts_mut` removes matched extension keys from the
+/// row.
+fn collect_attrs_string_keep_keys(
+    raw_json: &JsonValue,
+) -> Option<std::collections::HashSet<String>> {
+    if crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
+        return None;
+    }
+    let keys = raw_json
+        .as_object()
+        .and_then(|m| m.get("attrs_string"))
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter(|(_, v)| !matches!(v, JsonValue::Null))
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(keys)
+}
+
 pub(crate) fn apply_span_builtin_extensions_with_exts(
     exts: &[crate::engine::BuiltinColumnExtension],
     raw_json: &JsonValue,
@@ -6940,6 +7016,7 @@ pub(crate) fn apply_span_builtin_extensions_with_exts(
     if exts.is_empty() {
         return;
     }
+    let attrs_string_keep_keys = collect_attrs_string_keep_keys(raw_json);
     let obj = raw_json.as_object();
     for ext in exts {
         let name_low = ext.name.to_ascii_lowercase();
@@ -6966,7 +7043,15 @@ pub(crate) fn apply_span_builtin_extensions_with_exts(
         if let Some(val) = raw_val
             && !matches!(val, JsonValue::Null)
         {
-            finish_apply_span_extension(exts, ext, &name_low, val, sp, false);
+            finish_apply_span_extension(
+                exts,
+                ext,
+                &name_low,
+                val,
+                sp,
+                false,
+                attrs_string_keep_keys.as_ref(),
+            );
         }
     }
 }
@@ -6980,6 +7065,7 @@ fn apply_span_builtin_extensions_with_exts_mut(
     if exts.is_empty() {
         return;
     }
+    let attrs_string_keep_keys = collect_attrs_string_keep_keys(raw_json);
     let mut obj = match raw_json {
         JsonValue::Object(m) => Some(m),
         _ => None,
@@ -7020,7 +7106,15 @@ fn apply_span_builtin_extensions_with_exts_mut(
             && !matches!(val, JsonValue::Null)
         {
             let skip_reparse = attrs_extra_large_skipped && name_low == "attributes_extra";
-            finish_apply_span_extension(exts, ext, &name_low, val, sp, skip_reparse);
+            finish_apply_span_extension(
+                exts,
+                ext,
+                &name_low,
+                val,
+                sp,
+                skip_reparse,
+                attrs_string_keep_keys.as_ref(),
+            );
         }
     }
 }
@@ -7032,13 +7126,18 @@ fn finish_apply_span_extension(
     val: JsonValue,
     sp: &mut Span,
     skip_json_str_prune: bool,
+    attrs_string_keep_keys: Option<&std::collections::HashSet<String>>,
 ) {
-    if !skip_json_str_prune
-        && matches!(
-            name_low,
-            "attrs_string" | "attributes_extra" | "metadata" | "resource_attrs"
-        )
-    {
+    let should_prune = !skip_json_str_prune
+        && if attrs_string_keep_keys.is_none() {
+            matches!(
+                name_low,
+                "attrs_string" | "attributes_extra" | "metadata" | "resource_attrs"
+            )
+        } else {
+            matches!(name_low, "attributes_extra" | "metadata" | "resource_attrs")
+        };
+    if should_prune {
         let mut container_keys: Vec<String> = Vec::new();
         match &val {
             JsonValue::Object(m) => {
@@ -7094,6 +7193,7 @@ fn finish_apply_span_extension(
         }
         for ck in container_keys {
             if !ck.eq_ignore_ascii_case(&ext.attr_key)
+                && attrs_string_keep_keys.is_none_or(|keep| !keep.contains(&ck))
                 && !matches!(
                     ck.as_str(),
                     "project_id"
@@ -12561,6 +12661,17 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
         }
     }
 
+    // Leader-side extraction is only called below level 2; run span extension pruning under
+    // `APPLY_LEVEL_MIN` so extracted spans match level-1 apply and identical retries succeed.
+    let apply_l1_span_exts = |exts: &[crate::engine::BuiltinColumnExtension],
+                              raw: &JsonValue,
+                              sp: &mut Span| {
+        let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+            crate::cluster::apply_level::APPLY_LEVEL_MIN,
+        );
+        apply_span_builtin_extensions_with_exts(exts, raw, sp);
+    };
+
     if is_edge_sync {
         if !principal.can_write {
             return Err(DbError::PermissionDenied(
@@ -12613,7 +12724,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
             let norm = normalize_edge_sync_span_json(item);
             let mut sp = Span::from_json(&norm)?;
             crate::model::span::normalize_omitted_start_for_lww_gate(&norm, &mut sp);
-            apply_span_builtin_extensions_with_exts(&span_exts, &norm, &mut sp);
+            apply_l1_span_exts(&span_exts, &norm, &mut sp);
             spans.push(sp);
         }
         let write_policies = if principal.is_superuser {
@@ -12657,7 +12768,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
                 strip_spoofed_internal_raw_id_attrs(item);
                 let mut sp = Span::from_json(item)?;
                 crate::model::span::normalize_omitted_start_for_lww_gate(item, &mut sp);
-                apply_span_builtin_extensions_with_exts(&span_exts, item, &mut sp);
+                apply_l1_span_exts(&span_exts, item, &mut sp);
                 spans.push(sp);
             }
         } else if let JsonValue::Object(ref mut obj) = val
@@ -12668,14 +12779,14 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
                 strip_spoofed_internal_raw_id_attrs(item);
                 let mut sp = Span::from_json(item)?;
                 crate::model::span::normalize_omitted_start_for_lww_gate(item, &mut sp);
-                apply_span_builtin_extensions_with_exts(&span_exts, item, &mut sp);
+                apply_l1_span_exts(&span_exts, item, &mut sp);
                 spans.push(sp);
             }
         } else {
             strip_spoofed_internal_raw_id_attrs(&mut val);
             let mut sp = Span::from_json(&val)?;
             crate::model::span::normalize_omitted_start_for_lww_gate(&val, &mut sp);
-            apply_span_builtin_extensions_with_exts(&span_exts, &val, &mut sp);
+            apply_l1_span_exts(&span_exts, &val, &mut sp);
             spans.push(sp);
         }
         if spans.is_empty() {
@@ -12737,7 +12848,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
                 let v = JsonValue::Object(row_map);
                 let mut sp = Span::from_json(&v)?;
                 crate::model::span::normalize_omitted_start_for_lww_gate(&v, &mut sp);
-                apply_span_builtin_extensions_with_exts(&span_exts, &v, &mut sp);
+                apply_l1_span_exts(&span_exts, &v, &mut sp);
                 spans.push(sp);
             }
         }
@@ -12766,7 +12877,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
                 strip_spoofed_internal_raw_id_attrs(&mut v);
                 let mut sp = Span::from_json(&v)?;
                 crate::model::span::normalize_omitted_start_for_lww_gate(&v, &mut sp);
-                apply_span_builtin_extensions_with_exts(&span_exts, &v, &mut sp);
+                apply_l1_span_exts(&span_exts, &v, &mut sp);
                 spans.push(sp);
             }
         }
@@ -17332,7 +17443,23 @@ fn handle_promote_dataset(
             .filter_map(JsonValue::as_str)
             .map(TraceId::parse_lossless);
         return match db.promote_dataset_with_ids(name, tids, desc) {
-            Ok(snap) => HttpResponse::json(201, snap.to_json().to_canonical_string()),
+            Ok(snap) => {
+                let body = if !principal.is_superuser
+                    && crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_DATASET_PROMOTE_REPLY,
+                    )
+                    && let Ok(policies) = crate::query::executor::role_span_rls_policies(
+                        db,
+                        principal.resolved_role.as_deref(),
+                    )
+                    && !policies.is_empty()
+                {
+                    snap.to_summary_json().to_canonical_string()
+                } else {
+                    snap.to_json().to_canonical_string()
+                };
+                HttpResponse::json(201, body)
+            }
             Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
         };
     }
@@ -17387,6 +17514,8 @@ fn handle_promote_dataset(
         }
     }
 
+    let explicit_tid_count = tids.len();
+
     if let Some(sel) = selector_sql {
         let upper = sel.to_ascii_uppercase();
         let sql = if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
@@ -17438,10 +17567,38 @@ fn handle_promote_dataset(
         }
     }
 
-    match db.promote_dataset_with_ids(name, tids, desc) {
-        Ok(snap) => HttpResponse::json(201, snap.to_json().to_canonical_string()),
-        Err(e) => db_err_to_http_resp(e),
+    let qctx = db.default_query_ctx(None);
+    let role = (!principal.is_superuser)
+        .then_some(principal.resolved_role.as_deref())
+        .flatten();
+    if explicit_tid_count > 0 {
+        let explicit_tids: Vec<TraceId> = tids[..explicit_tid_count]
+            .iter()
+            .map(|(tid, _)| *tid)
+            .collect();
+        match crate::query::executor::role_promote_scope(db, role) {
+            Ok(Some(scope)) => {
+                if let Err(e) = crate::query::executor::check_explicit_promote_trace_ids(
+                    db,
+                    &explicit_tids,
+                    &scope.policies,
+                    &qctx,
+                ) {
+                    return db_err_to_http_resp(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => return db_err_to_http_resp(e),
+        }
     }
+    let (snap, policies) = match crate::query::executor::promote_dataset_checked_single_server(
+        db, name, &tids, desc, role, &qctx,
+    ) {
+        Ok(res) => res,
+        Err(e) => return db_err_to_http_resp(e),
+    };
+    let body = crate::query::executor::promoted_snapshot_reply_json(db, snap, &policies, &qctx);
+    HttpResponse::json(201, body.to_canonical_string())
 }
 
 fn handle_put_experiment(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
@@ -19780,8 +19937,8 @@ fn build_autocomplete_json(
 
 /// Metadata-only coordinator-to-shard table routing probe (`POST /api/v1/internal/resolve-tables`).
 /// Classifies each requested table name in the active database using the caller's exact
-/// authenticated principal (`"customer"`, `"single_shard"`, or `"not_found"`) without loading rows
-/// or listing unrelated catalog entries.
+/// authenticated principal (`"customer"`, `"denied"`, `"single_shard"`, `"busy"`, or `"not_found"`)
+/// without loading rows or listing unrelated catalog entries.
 fn handle_internal_resolve_tables(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -24338,7 +24495,17 @@ pub(crate) fn edge_merkle_node_key(node_hash: Hash256) -> Hash256 {
 fn edge_server_dag_key(node_hash: Hash256, pii_enabled: bool) -> Hash256 {
     let mut input = [0u8; 33];
     input[..32].copy_from_slice(&node_hash.0);
-    input[32] = u8::from(pii_enabled);
+    // Encode the active masking rules in the final byte: 0 = no masking, 1 = legacy (v1.13.2)
+    // masking at Multi-Raft levels 1-2, 2 = level-3+ / single-node masking. Keeps v1.13.2 keys
+    // identical below level 3 while preventing a level-3 replica from reusing a level-2 link
+    // whose stored node was masked under the older rules.
+    input[32] = if !pii_enabled {
+        0
+    } else if crate::cluster::apply_level::legacy_chat_input_active() {
+        1
+    } else {
+        2
+    };
     Hash256(crate::crypto::blake3::hmac_sha256(
         EDGE_SERVER_DAG_KEY_PREFIX,
         &input,
@@ -40721,6 +40888,370 @@ mod erase_seq_http_tests {
             let turns_non_obj = post_json("/api/v1/voice/turns", "[1]");
             assert_ne!(turns_non_obj.status, 400);
         });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_edge_sync_sdag_link_separates_legacy_and_level3_pii_rules() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_OPENAI_CHAT_INPUT};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_sync_sdag_pii_lvl_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let open_pii_db = |name: &str| {
+            let mut cfg = DbConfig::new(dir.join(name));
+            cfg.enable_pii_redaction = true;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+        let db_upgraded = open_pii_db("with_l2_link");
+        let db_fresh = open_pii_db("without_l2_link");
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+        let turn1_text = format!(r#"{{"note":"line\n{api_key}"}}"#);
+        let turn1_bytes = turn1_text.as_bytes();
+        let turn1_blob = Hash256(crate::crypto::blake3::hash(turn1_bytes));
+        let turn1_node = Hash256(crate::edge::compute_merkle_node_hash(
+            None,
+            "user",
+            turn1_bytes,
+        ));
+        let turn1_b64 = base64::base64_encode(turn1_bytes);
+
+        let turn2_text = "follow-up question";
+        let turn2_bytes = turn2_text.as_bytes();
+        let turn2_blob = Hash256(crate::crypto::blake3::hash(turn2_bytes));
+        let turn2_node = Hash256(crate::edge::compute_merkle_node_hash(
+            Some(turn1_node.0),
+            "assistant",
+            turn2_bytes,
+        ));
+        let turn2_b64 = base64::base64_encode(turn2_bytes);
+
+        let push_body_t1 = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{turn1_b64}"}}],"merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}}],"spans":[{{"trace_id":"aaaa0000000000000000000000000001","span_id":"aaaa000000000001","name":"edge-l2","start_ns":1700000000000000000,"end_ns":1700000000100000000,"prompt_head_hash":"{}"}}]}}"#,
+            turn1_blob.to_hex(),
+            turn1_node.to_hex(),
+            turn1_blob.to_hex(),
+            turn1_node.to_hex(),
+        );
+        let push_body_chain = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{}","data_b64":"{turn1_b64}"}},{{"hash":"{}","data_b64":"{turn2_b64}"}}],"merkle_nodes":[{{"hash":"{}","role":"user","content_blob":"{}"}},{{"hash":"{}","parent":"{}","role":"assistant","content_blob":"{}"}}],"spans":[{{"trace_id":"aaaa0000000000000000000000000002","span_id":"aaaa000000000002","name":"edge-l3","start_ns":1700000001000000000,"end_ns":1700000001100000000,"prompt_head_hash":"{}"}}]}}"#,
+            turn1_blob.to_hex(),
+            turn2_blob.to_hex(),
+            turn1_node.to_hex(),
+            turn1_blob.to_hex(),
+            turn2_node.to_hex(),
+            turn1_node.to_hex(),
+            turn2_blob.to_hex(),
+            turn2_node.to_hex(),
+        );
+
+        // 1. At apply level 2, push turn 1 onto `db_upgraded` -> persists a level-2 `TEDG-SDAG\0`
+        //    link (key byte 1) pointing to the legacy-masked node (where `\n<api_key>` was untouched).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 10, || {
+            let _l2 = ApplyLevelScope::enter(2);
+            let resp = handle_request(
+                &db_upgraded,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/edge/sync".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: push_body_t1.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                200,
+                "level-2 edge push failed: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        });
+
+        // 2. Advance to apply level 3 and push the full 2-turn chain to BOTH `db_upgraded` (which
+        //    holds the old level-2 link) and `db_fresh` (no link, like a snapshot-installed replica).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+            let _l3 = ApplyLevelScope::enter(LEVEL_OPENAI_CHAT_INPUT);
+            for (label, db) in [("upgraded", &db_upgraded), ("fresh", &db_fresh)] {
+                let resp = handle_request(
+                    db,
+                    &HttpRequest {
+                        method: "POST".into(),
+                        path: "/api/v1/edge/sync".into(),
+                        query: String::new(),
+                        headers: HashMap::new(),
+                        body: push_body_chain.as_bytes().to_vec(),
+                    },
+                );
+                assert_eq!(
+                    resp.status,
+                    200,
+                    "level-3 edge push on {label} failed: {}",
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+        });
+
+        let tid2 = TraceId::parse_flexible("aaaa0000000000000000000000000002").unwrap();
+        let sp_up = &db_upgraded.get_trace_spans_hydrated(&tid2).unwrap()[0];
+        let sp_fr = &db_fresh.get_trace_spans_hydrated(&tid2).unwrap()[0];
+
+        assert_eq!(
+            sp_up.context_dag_head, sp_fr.context_dag_head,
+            "upgraded replica with level-2 link and fresh replica without link must compute identical context_dag_head at level 3"
+        );
+        for (label, sp) in [("upgraded", sp_up), ("fresh", sp_fr)] {
+            assert_eq!(sp.input_messages.len(), 2, "{label} message count");
+            let c0 = &sp.input_messages[0].content;
+            assert!(
+                !c0.contains(api_key) && c0.contains("[REDACTED_API_KEY]"),
+                "{label} must mask key behind literal \\\\n at level 3: {c0}"
+            );
+        }
+
+        drop((db_upgraded, db_fresh));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attrs_string_extension_retention_respects_apply_levels_rest_and_jsoneachrow() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_routes_attrs_string_levels_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "ALTER TABLE spans \
+             ADD COLUMN attrs_string Map(String, String), \
+             ADD COLUMN metadata String DEFAULT '{}', \
+             ADD COLUMN resource_attrs String DEFAULT '{}', \
+             ADD COLUMN attributes_extra String DEFAULT '{}'",
+        )
+        .unwrap();
+
+        let long_note = "a".repeat(3000);
+        let long_meta = "m".repeat(3000);
+        let long_extra = "e".repeat(3000);
+        let long_res = "r".repeat(3000);
+        let long_only_meta = "z".repeat(3000);
+        let long_null_meta = "n".repeat(3000);
+
+        let build_row = |tid: TraceId, sid: SpanId| {
+            format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"s","start_ns":1764000000000000000,"attrs_string":{{"note":"{long_note}","cfg":{{"a":1}},"short_shared":"from-attrs","null_key":null}},"metadata":{{"note":"{long_meta}","short_shared":"{long_meta}","meta_only_big":"{long_only_meta}","null_key":"{long_null_meta}"}},"resource_attrs":{{"short_shared":"{long_res}"}},"attributes_extra":{{"note":"{long_extra}"}}}}"#,
+                tid.to_hex(),
+                sid.to_hex(),
+            )
+        };
+
+        let run_case = |label: &str, level: Option<u32>, expect_retained: bool| {
+            for is_jer in [false, true] {
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                let row = build_row(tid, sid);
+                let req = if is_jer {
+                    HttpRequest {
+                        method: "POST".into(),
+                        path: "/".into(),
+                        query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+                        headers: HashMap::new(),
+                        body: format!("{row}\n").into_bytes(),
+                    }
+                } else {
+                    let mut headers = HashMap::new();
+                    headers.insert("content-type".into(), "application/json".into());
+                    HttpRequest {
+                        method: "POST".into(),
+                        path: "/api/v1/spans".into(),
+                        query: String::new(),
+                        headers,
+                        body: format!("[{row}]").into_bytes(),
+                    }
+                };
+                let resp = match level {
+                    Some(lvl) => {
+                        let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+                        handle_request(&db, &req)
+                    }
+                    None => handle_request(&db, &req),
+                };
+                assert!(
+                    resp.status == 200 || resp.status == 201,
+                    "{label} (jer={is_jer}): unexpected status {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                );
+                let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+                assert_eq!(spans.len(), 1, "{label} (jer={is_jer}): expected 1 span");
+                let sp = &spans[0];
+                assert!(
+                    sp.attributes.contains_key("attrs_string"),
+                    "{label} (jer={is_jer}): added attrs_string column must stay present"
+                );
+                assert!(
+                    !sp.attributes.contains_key("meta_only_big"),
+                    "{label} (jer={is_jer}): non-attrs_string large metadata key must stay pruned"
+                );
+                assert!(
+                    !sp.attributes.contains_key("null_key"),
+                    "{label} (jer={is_jer}): null entry in attrs_string must not protect metadata key"
+                );
+                if expect_retained {
+                    assert_eq!(
+                        sp.attributes.get("note"),
+                        Some(&JsonValue::String(long_note.clone())),
+                        "{label} (jer={is_jer}): long attrs_string.note must remain in attributes"
+                    );
+                    assert_eq!(
+                        sp.attributes.get("cfg"),
+                        Some(&JsonValue::String(r#"{"a":1}"#.into())),
+                        "{label} (jer={is_jer}): object attrs_string.cfg must remain in attributes"
+                    );
+                    assert_eq!(
+                        sp.attributes.get("short_shared"),
+                        Some(&JsonValue::String("from-attrs".into())),
+                        "{label} (jer={is_jer}): short attrs_string key must survive sibling metadata/resource_attrs pruning"
+                    );
+                } else {
+                    assert!(
+                        !sp.attributes.contains_key("note"),
+                        "{label} (jer={is_jer}): legacy level must keep pruning long attrs_string.note"
+                    );
+                    assert!(
+                        !sp.attributes.contains_key("cfg"),
+                        "{label} (jer={is_jer}): legacy level must keep pruning object attrs_string.cfg"
+                    );
+                    assert!(
+                        !sp.attributes.contains_key("short_shared"),
+                        "{label} (jer={is_jer}): legacy level must keep pruning shared metadata key"
+                    );
+                }
+            }
+        };
+
+        run_case("level_1", Some(1), false);
+        run_case("level_2", Some(2), false);
+        run_case(
+            "level_3",
+            Some(crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH),
+            true,
+        );
+        run_case("direct", None, true);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attrs_string_extension_retention_respects_apply_levels_parallel_ndjson() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_routes_attrs_string_parallel_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "ALTER TABLE spans \
+             ADD COLUMN attrs_string Map(String, String), \
+             ADD COLUMN metadata String DEFAULT '{}'",
+        )
+        .unwrap();
+
+        // 4 rows x ~40 KiB each > 128 KiB total -> triggers `use_parallel_ndjson` across worker threads.
+        let long_meta = "m".repeat(3000);
+        let run_parallel_case = |label: &str, level: Option<u32>, expect_retained: bool| {
+            let tid = TraceId::new_random();
+            let mut expected: Vec<(SpanId, String)> = Vec::new();
+            let mut body = String::new();
+            for i in 0..4usize {
+                let sid = SpanId::new_random();
+                let note = format!("row{i}_{}", "x".repeat(40_000));
+                body.push_str(&format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"p{i}","start_ns":{},"attrs_string":{{"note":"{note}","cfg":{{"a":1}}}},"metadata":{{"note":"{long_meta}"}}}}"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    1_764_000_000_000_000_000u64 + i as u64,
+                ));
+                body.push('\n');
+                expected.push((sid, note));
+            }
+            assert!(
+                body.len() >= 128 * 1024,
+                "{label}: test payload must exceed 128 KiB parallel threshold (got {} bytes)",
+                body.len()
+            );
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/".into(),
+                query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+                headers: HashMap::new(),
+                body: body.into_bytes(),
+            };
+            let resp = match level {
+                Some(lvl) => {
+                    let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+                    handle_request(&db, &req)
+                }
+                None => handle_request(&db, &req),
+            };
+            assert_eq!(
+                resp.status,
+                200,
+                "{label}: unexpected status {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), expected.len(), "{label}: expected 4 spans");
+            for (sid, note) in expected {
+                let sp = spans
+                    .iter()
+                    .find(|s| s.span_id == sid)
+                    .unwrap_or_else(|| panic!("{label}: missing span {}", sid.to_hex()));
+                if expect_retained {
+                    assert_eq!(
+                        sp.attributes.get("note"),
+                        Some(&JsonValue::String(note)),
+                        "{label}: parallel NDJSON must retain attrs_string.note in attributes"
+                    );
+                    assert_eq!(
+                        sp.attributes.get("cfg"),
+                        Some(&JsonValue::String(r#"{"a":1}"#.into())),
+                        "{label}: parallel NDJSON must retain attrs_string.cfg in attributes"
+                    );
+                } else {
+                    assert!(
+                        !sp.attributes.contains_key("note"),
+                        "{label}: parallel NDJSON at legacy level must prune attrs_string.note"
+                    );
+                    assert!(
+                        !sp.attributes.contains_key("cfg"),
+                        "{label}: parallel NDJSON at legacy level must prune attrs_string.cfg"
+                    );
+                }
+            }
+        };
+
+        run_parallel_case("level_1", Some(1), false);
+        run_parallel_case("level_2", Some(2), false);
+        run_parallel_case(
+            "level_3",
+            Some(crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH),
+            true,
+        );
+        run_parallel_case("direct", None, true);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

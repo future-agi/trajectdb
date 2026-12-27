@@ -93,6 +93,14 @@ pub const LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES: u32 = 3;
 /// `v1.13.2` default `[0; 7]` / `50.0 Hz` semantics.
 pub const LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ: u32 = 3;
 
+/// First level at which Multi-Raft apply resolves wildcard-preceded `SELECT` expressions in
+/// `ORDER BY` and `LIMIT BY` by projected row width (falling back to direct expression evaluation
+/// when wildcards appear on both sides), matching direct queries and standalone migrations. Below
+/// this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps the
+/// pre-level-3 cursor-counting loop so materialized views and DML subqueries store identical rows
+/// across mixed-version replicas.
+pub const LEVEL_ORDER_BY_WILDCARD_POSITION: u32 = 3;
+
 /// First level at which Multi-Raft apply clamps Iceberg `last-updated-ms` and server-generated
 /// `snapshot-log` timestamps to remain monotonic with existing log entries and derives server
 /// timestamps from the replicated Raft log entry (`purge_floor_ns`) rather than each replica's
@@ -723,6 +731,12 @@ pub const LEVEL_VOICE_SESSION_ALL_MATCH_AUTH: u32 = 3;
 /// folding.
 pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 
+/// First level at which Multi-Raft apply compares `Bool` values with numeric constants written in
+/// the statement as `1` and `0` in SQL predicates, `IN` lists/subqueries, and external-lake scans.
+/// Below this level (levels 1 and 2), replicated apply keeps `v1.13.2` comparison and typed join
+/// kernel behavior so mixed-version replicas never diverge.
+pub const LEVEL_BOOL_NUMBER_COMPARE: u32 = 3;
+
 /// First level at which `resolve_branch_view` omits attributes carrying reserved internal FastCDC
 /// blob pointer prefixes (`__tdb_cdc__:` / `__tdb_cdc_json__:`) from branch overlay spans while
 /// leaving base `main` spans untouched. Below it (levels 1 and 2, including on scoped worker pool
@@ -735,6 +749,16 @@ pub const LEVEL_BRANCH_OVERLAY_STRIP_CDC_PREFIX: u32 = 3;
 /// (levels 1 and 2, including on scoped worker pool threads), replicated apply keeps `v1.13.2`
 /// behavior and ignores extra timezone arguments.
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
+
+/// First level at which `SUM`, `SUMIF`, `AVG`, `AVGIF`, `AVG_DISTINCT`, and `AVG_DISTINCT_IF`
+/// over stored `Bool` values count `true` as `1` (`1.0`) and `false` as `0` (`0.0`) across
+/// `spans` (vectorized scans, coordinator derived-table aggregates, and legacy fallback branches)
+/// and custom tables (columnar scans, unflushed memtable folds, promoted `JSON` sub-columns, and
+/// `FINAL` queries), matching whole-row evaluation. Below it (levels 1 and 2, including on scoped
+/// worker pool threads), Multi-Raft apply preserves the `v1.13.2` behaviour that skips stored
+/// booleans on those paths. Direct statements and standalone single-server migrations always use
+/// level 3.
+pub const LEVEL_SUM_AVG_STORED_BOOL: u32 = 3;
 
 /// First level at which Multi-Raft apply treats non-zero `UInt64` and wide-integer values as
 /// truthy in `json_truthy` and `expr_val_truthy` (including on scoped worker pool threads). Below
@@ -848,11 +872,45 @@ pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
 
 /// First level at which Multi-Raft apply slices matching source rows by `LIMIT`/`OFFSET` before
 /// select-list projection in `finish_select_with_scratch`, resolves schema-qualified
-/// `db.table.col` / `public.table.col` column prefixes, and applies exact-case single-table
-/// column-pruning and top-k qualifier guards during replicated SQL DML. Below it, replicated SQL
-/// DML preserves `v1.13.2` (level-2) behavior, while direct queries and standalone migrations
-/// without a lower apply-level scope always use level-3 semantics.
+/// `db.table.col` / `public.table.col` column prefixes (and strips `<db>.<table>.` / `<table>.`
+/// column prefixes from `DELETE FROM`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE` / `UPDATE`
+/// expressions while preserving lambda parameters, declared dotted column names, and object/JSON
+/// column qualifiers, so a number column compared with `'abc'` such as `items.val > 'abc'` is
+/// refused as with the bare name), and applies
+/// exact-case single-table column-pruning and top-k
+/// qualifier guards during replicated SQL DML. Below it, replicated SQL DML preserves `v1.13.2`
+/// (level-2) behavior, while direct queries and standalone migrations without a lower apply-level
+/// scope always use level-3 semantics.
 pub const LEVEL_PRE_PROJECTION_LIMIT: u32 = 3;
+
+/// First level at which Multi-Raft apply parses OpenAI nested `function` / `custom` tool calls in
+/// `ToolCall::from_json`, deduplicates `parts` tool calls against `tool_calls`, retains raw
+/// `attributes["input"]` for large (>= 2 KiB) chat inputs unless represented losslessly in
+/// `input_messages` (treating `"attributes": {"input": null}` like missing), and treats JSON
+/// escape sequences (`\n`, `\r`, `\t`, `\b`, `\f`, `\uXXXX`) as word boundaries in PII
+/// redaction (and skips re-redacting already-stored rows imported from level-3+ snapshots). Below
+/// it (levels 1 and 2, matching `v1.13.2`), replicated apply keeps the prior semantics so
+/// mixed-version replicas never diverge.
+pub const LEVEL_OPENAI_CHAT_INPUT: u32 = 3;
+
+/// First level at which Multi-Raft apply omits `items` from replicated dataset promote replies
+/// for policy-bound roles (returning `name`, `version`, and `item_count` with no span scan inside
+/// apply) and allows policy-bound roles with an explicit `GRANT WRITE ON datasets` to append to
+/// datasets containing items outside their row policies. Below this level (levels 1 and 2),
+/// replicated apply keeps the v1.13.2 full reply items so mixed-version replicas stay consistent,
+/// and the leader refuses grant-based cross-policy appends before logging.
+pub const LEVEL_DATASET_PROMOTE_REPLY: u32 = 3;
+
+/// First level at which Multi-Raft apply evaluates dynamic `DEFAULT` expressions on added
+/// `spans` and `scores` columns deterministically during SQL query execution: `generateUUIDv4()`
+/// derives a stable UUID per row from a BLAKE3 hash of the row key (`trace_id` + `span_id` for
+/// spans, `lsm_key()` for scores) and the column's `attr_key`, and every other `default_expr`
+/// (such as `now()`, `now64(...)`, or `toUnixTimestamp64Nano(now64(9))`) is evaluated once at
+/// the log entry's leader timestamp (`purge_floor_ns`) before scanning rows. Below this level
+/// (levels 1 and 2), as well as on direct queries and standalone single-node migrations outside a
+/// Multi-Raft apply scope, dynamic defaults on added columns continue to use wall-clock time or
+/// fresh randomness.
+pub const LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS: u32 = 3;
 
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
 /// - lookup errors from `dictGet*`, `dictHas`, `dictGetOrDefault`, and `dictGetOrNull`
@@ -932,13 +990,17 @@ pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 
 /// First level at which Multi-Raft apply uses the level-3 derived-subquery merge rules:
 /// A derived subquery is not merged when an outer clause has a JSON path or dotted reference that
-/// cannot be rewritten. Lookups and dotted names on a plain column of the derived subquery are
-/// rewritten to that column. When a merged derived column in `GROUP BY`, `HAVING`, `ORDER BY`, or
-/// `LIMIT BY` clashes with an outer `SELECT` alias, the merge rewrites shadowed projection aliases
-/// to internal output names and restores the visible column names afterwards (except for queries
-/// with window functions, `WITH ROLLUP`, wildcards, or a lookup on the shadowed alias). Qualified
-/// `LIMIT BY` columns that do not equal a select item check the full written name in the source
-/// row first.
+/// cannot be rewritten. Lookups on a plain column of the derived subquery are rewritten to that
+/// column, and dotted attribute names are rewritten only when the innermost `FROM` is `spans` with
+/// no `JOIN` at any level. When an unaliased dotted `attributes.<key>` select item shares its last
+/// word with another select item or a nested column read outside an aggregate in another select
+/// item, `HAVING`, or `ORDER BY` (without `WITH ROLLUP`, `LIMIT BY`, or an unexempt bare-word
+/// reference), or when a merged derived column in `GROUP BY`, `HAVING`, `ORDER BY`, or `LIMIT BY`
+/// clashes with an outer `SELECT` alias, the merge rewrites shadowed projection aliases to internal
+/// output names and restores the visible column names afterwards (except for queries with window
+/// functions, `WITH ROLLUP`, wildcards, or a lookup on the shadowed alias). Qualified `LIMIT BY`
+/// columns that do not equal a select item check the full written name in the source row first. A statement that needed one of these rewrites reads the spans, not a materialized
+/// view.
 /// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 merge planner behaviour.
 pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 
@@ -977,6 +1039,17 @@ pub const LEVEL_EXPIRY_BY_FILE: u32 = 3;
 /// a `WHERE` identifier matches an outer `SELECT` projection alias. Below this level (levels 1 and
 /// 2), replicated apply keeps the v1.13.2 predicate pushdown behaviour.
 pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
+
+/// First level at which Multi-Raft apply evaluates `spans` columns added with `ALTER TABLE`
+/// (including their `DEFAULT` values and `RENAME`/`CLEAR` metadata) during `DELETE FROM spans`
+/// and `ALTER TABLE spans DELETE WHERE`, skips added columns in whole-row text searches, handles
+/// volatile defaults and level-1 clock-cleared columns conservatively across replicas, and records
+/// built-in column mutation steps alongside `builtin_schema_extensions.json` so replayed
+/// multi-action `ALTER TABLE spans` entries skip already-completed actions. Below this level
+/// (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply preserves the v1.13.2
+/// behaviour where `DELETE` ignores added columns. Direct statements and standalone single-node
+/// migrations use level-3 behaviour.
+pub const LEVEL_SPAN_DELETE_ADDED_COLUMNS: u32 = 3;
 
 /// First level at which Multi-Raft apply commits an in-batch span delete before applying a later
 /// partial span for the same key in the same LWW batch so previously stored fields are not merged
@@ -1064,6 +1137,19 @@ pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
 /// runs the same SQL text; direct statements and standalone migrations always separate the signs.
 pub const LEVEL_PREPARED_NEGATIVE_PARAM: u32 = 3;
 
+/// First level at which a Multi-Raft leader refuses `CREATE ROLE` when it stores that role with
+/// an origin other than [`crate::security::RoleOrigin::OidcScoped`] (unless an earlier `DROP ROLE`
+/// in the same migration body removes it), Multi-Raft apply replaces an existing
+/// [`crate::security::RoleOrigin::OidcScoped`] sign-in role—or an existing
+/// [`crate::security::RoleOrigin::SqlManaged`] role when the entry carries that role in its
+/// `oidc_roles` list—on `CREATE ROLE` with a fresh [`crate::security::RoleOrigin::SqlManaged`]
+/// record (clearing prior grants while leaving row policies unchanged), and replicated
+/// `CREATE ROLE`, `GRANT`, `REVOKE`, and `DROP ROLE` statements stamp versions at least one
+/// nanosecond above any stored revision (`role_exact_revision_ns`).
+/// Apply behavior holds only inside a Multi-Raft entry stamped at this level or higher
+/// (`scoped_apply_level()`).
+pub const LEVEL_ROLE_STATEMENT_RULES: u32 = 3;
+
 /// First level at which Multi-Raft apply skips local IVF vector indexes when evaluating
 /// vector-ordered `spans` queries (reading stored rows directly so every replica computes the
 /// same row order regardless of local index state or flush boundaries) and disables the
@@ -1079,17 +1165,47 @@ pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
 /// apply identically across every replica.
 pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 
-/// First level at which Multi-Raft apply suppresses built-in span column planner hints
-/// (zonemap/bloom equality and range hints, trigram bloom needles, and `trace_id` IN-list
-/// pruning) for dotted attribute names (`attributes.<key>`, `attrs_string.<key>`,
-/// `attrs_number.<key>`, `attrs_bool.<key>`), except `project_id`, `org_id`, and `workspace_id`
-/// string equality (whose segment index is built from those attributes), and skips transparent
-/// materialized view auto-rewrite for dotted attribute column paths (such as `attrs_string.<key>`,
-/// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `spans.attributes.<key>`) so those
-/// queries scan spans instead of matching built-in column views. Below this level (levels 1 and 2,
-/// plus unstamped Multi-Raft entries), replicated apply keeps the v1.13.2 planner hint and
-/// materialized view rewrite behaviour so entries committed under earlier builds produce identical
-/// results across mixed-version replicas.
+/// First level at which Multi-Raft apply:
+/// 1. Suppresses built-in span column planner hints (zonemap/bloom equality and range hints,
+///    trigram bloom needles, and `trace_id` IN-list pruning) for dotted attribute names
+///    (`attributes.<key>`, `attrs_string.<key>`, `attrs_number.<key>`, `attrs_bool.<key>`),
+///    except `project_id`, `org_id`, and `workspace_id` string equality (whose segment index is
+///    built from those attributes), skips transparent materialized view auto-rewrite for dotted
+///    attribute column paths (such as `attrs_string.<key>`, `attrs_number.<key>`,
+///    `attrs_bool.<key>`, and qualified `spans.attributes.<key>`) so those queries scan spans
+///    instead of matching built-in column views, takes the first attribute map prefix in
+///    `extract_dotted_attr_col` (so e.g. `attrs_string.http.attributes.method` resolves to key
+///    `http.attributes.method` instead of matching `.attributes.` first as `method`), retains
+///    spans refused by compiled dotted attribute map scan predicates (`attrs_string.<key>`,
+///    `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`)
+///    during span `DELETE` and `ALTER TABLE ... DELETE WHERE` (only spans refused by the scan
+///    predicate are kept, so `DELETE ... WHERE attrs_string.region = 'eu'` still removes
+///    nothing until whole-row evaluation is added), and evaluates rewritten `WHERE` copies for
+///    `metadata`, `resource_attrs`, and `attributes_extra` (dotted, arrow, subscript,
+///    `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and `JSONExtract*` forms, targeting a
+///    stored added column of the same name when present on the span and `attributes` otherwise)
+///    during span `DELETE` and `ALTER TABLE ... DELETE WHERE` so missing-key predicates keep
+///    spans that hold the value (`metadata.region = 'eu'` still removes nothing;
+///    `attributes.region` works).
+/// 2. Treats array-indexed dotted attribute paths (`!is_shredded_path(key)`) as unindexed during
+///    flushed-segment columnar prefiltering when both the path's first segment (`attr_path_root`)
+///    is in `unindexed_attr_val_keys` and some shorter prefix is stored whole in the segment
+///    (either as a dedicated subcolumn or inside a non-empty overflow tail), and leaves the span
+///    fast path for filtered/non-aggregate array-indexed paths even on unflushed stores with no
+///    segments yet (keeping unfiltered streaming array aggregates on the fast path). Flat scalar
+///    keys and split plain objects keep their shredded columnar prefilter, while a `JOIN` of
+///    `spans` on a real array and `LIKE` on a whole array element remain exceptions.
+///
+/// 3. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
+///    objects, and lists, as well as keys also present in `metadata`, `resource_attrs`, or
+///    `attributes_extra`) in span `attributes` alongside the added `attrs_string` column.
+///
+/// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
+/// the v1.13.2 planner hint, fast-path, segment-prefilter, materialized view rewrite,
+/// prefix-priority dotted attribute extraction, row-only span `DELETE`, and HTTP span extension
+/// pruning behaviour so entries committed under earlier builds produce identical results across
+/// mixed-version replicas.
+/// Standalone single-node migrations use level-3 behaviour.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
 /// First level at which `POST /api/v1/edge/sync` pushes carrying blob references mark held text
@@ -1098,6 +1214,13 @@ pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 /// this level (levels 1 and 2), replicated apply keeps earlier partial-mask handling so
 /// mixed-version replicas converge on identical rows during rolling upgrades.
 pub const LEVEL_EDGE_PUSH_TEXT_MARKS: u32 = 3;
+
+/// First level at which SQL statements inside a replicated Multi-Raft log entry may use up to
+/// four times the larger of `max_query_memory_bytes` and 1 GiB (`0` stays unlimited), while
+/// keeping the spill-to-disk threshold at half of that base limit (and keeping the shard leader's
+/// pre-append trial at the base limit). Below this level (levels 1 and 2), replicated entries use
+/// the server's configured `max_query_memory_bytes` directly, matching `v1.13.2`.
+pub const LEVEL_ENTRY_MEMORY_LIMIT: u32 = 3;
 
 /// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging
 /// filename and caps copied outside archived-tape basenames at 241 bytes (falling back to
@@ -1180,6 +1303,10 @@ std::thread_local! {
     static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_DOTTED_ATTR_ROW_PATH: Cell<bool> = const { Cell::new(false) };
+    /// Thread-local override / worker-forwarded flag for [`legacy_chat_input_active`]: used by
+    /// scoped worker pools, the level-1 equal-version gate, and leader-side rewrites below
+    /// [`LEVEL_OPENAI_CHAT_INPUT`] without mutating `CURRENT_APPLY_LEVEL`.
+    static LEGACY_CHAT_INPUT: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1293,6 +1420,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_iceberg_monotonic_timestamps: bool,
     legacy_sql_ordinal_and_alias_rules: bool,
     legacy_dotted_attr_row_path: bool,
+    legacy_chat_input: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1344,6 +1472,7 @@ impl ApplyContextSnapshot {
             || self.legacy_iceberg_monotonic_timestamps
             || self.legacy_sql_ordinal_and_alias_rules
             || self.legacy_dotted_attr_row_path
+            || self.legacy_chat_input
     }
 }
 
@@ -1739,9 +1868,11 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 }
 
 /// Returns `true` when dotted span attribute names (`attributes.<key>`, `attrs_string.<key>`,
-/// `attrs_number.<key>`, `attrs_bool.<key>`) must preserve pre-level-3 (`v1.13.2`) planner hint
-/// and materialized view auto-rewrite behaviour on this thread or on a scoped worker executing on
-/// its behalf.
+/// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) and
+/// HTTP-ingested `attrs_string` extension pruning must preserve pre-level-3 (`v1.13.2`)
+/// planner hint, flushed-segment prefilter, materialized view auto-rewrite, prefix-priority
+/// dotted attribute extraction, span `DELETE` / `ALTER TABLE ... DELETE WHERE` row-only, and
+/// extension pruning behaviour on this thread or on a scoped worker executing on its behalf.
 ///
 /// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
 /// and Multi-Raft entries at or above [`LEVEL_DOTTED_ATTR_ROW_PATH`].
@@ -1749,6 +1880,17 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 pub(crate) fn legacy_dotted_attr_row_path_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_DOTTED_ATTR_ROW_PATH)
         || WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(Cell::get)
+}
+
+/// Returns `true` when `ORDER BY` and `LIMIT BY` projection matching resolves wildcard-preceded
+/// `SELECT` items by projected row width on this thread or on a scoped pool worker executing on
+/// its behalf.
+///
+/// Returns `true` for direct statements, standalone single-node migrations outside Multi-Raft,
+/// and Multi-Raft entries at or above [`LEVEL_ORDER_BY_WILDCARD_POSITION`].
+#[inline]
+pub(crate) fn order_by_wildcard_position_active() -> bool {
+    apply_semantics_at_least_forwarded(LEVEL_ORDER_BY_WILDCARD_POSITION)
 }
 
 /// Returns `true` when span fallback pre-filtering must keep pre-level-3 (`v1.13.2`) evaluation
@@ -1795,6 +1937,35 @@ pub(crate) fn legacy_sql_ordinal_and_alias_rules_active() -> bool {
         || WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES.with(Cell::get)
 }
 
+/// Returns `true` when chat-input parsing (`ToolCall::from_json`, `ChatMessage` part-call
+/// deduplication, `Span::from_json_inner` large-input raw retention / null attribute replacement)
+/// and JSON-escape PII redaction boundaries must keep v1.13.2 (level 1/2) behaviour: inside a
+/// Multi-Raft entry below [`LEVEL_OPENAI_CHAT_INPUT`], on a scoped worker running on behalf of
+/// such a caller, or inside an explicit [`with_legacy_chat_input`] scope (used by the level-1
+/// equal-version gate and leader-side rewrites below level 3).
+///
+/// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
+/// and Multi-Raft entries at or above [`LEVEL_OPENAI_CHAT_INPUT`].
+#[inline]
+pub(crate) fn legacy_chat_input_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_OPENAI_CHAT_INPUT)
+        || LEGACY_CHAT_INPUT.with(Cell::get)
+}
+
+/// Run `f` with this thread's [`legacy_chat_input_active`] override flag set to `legacy`,
+/// restoring the previous value afterwards (also on unwind). Does not change `CURRENT_APPLY_LEVEL`
+/// or any unrelated apply-level gate.
+pub(crate) fn with_legacy_chat_input<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEGACY_CHAT_INPUT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(LEGACY_CHAT_INPUT.with(|c| c.replace(legacy)));
+    f()
+}
+
 /// Run `f` with this thread's [`legacy_relational_type_coercion_active`] worker flag set to
 /// `legacy`, restoring the previous value afterwards (also on unwind).
 pub(crate) fn with_worker_legacy_relational_type_coercion<R>(
@@ -1821,10 +1992,12 @@ pub(crate) fn legacy_merge_combinator_check_active() -> bool {
 }
 
 /// Returns `true` when level-3 pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified
-/// `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards must keep
-/// pre-level-3 replicated SQL DML parity on this thread or on a scoped worker executing on its
-/// behalf. Direct queries, standalone migrations (without a lower apply-level scope), and level-3+
-/// replicated apply always return `false`.
+/// `db.table.col` prefix resolution (including table- and database-qualified column prefixes in
+/// `DELETE FROM`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE` / `UPDATE` expressions), and
+/// single-table
+/// case-variant pruning/top-k guards must keep pre-level-3 replicated SQL DML parity on this
+/// thread or on a scoped worker executing on its behalf. Direct queries, standalone migrations
+/// (without a lower apply-level scope), and level-3+ replicated apply always return `false`.
 #[inline]
 pub(crate) fn legacy_pre_projection_limit_active() -> bool {
     !apply_semantics_at_least(LEVEL_PRE_PROJECTION_LIMIT)
@@ -1900,6 +2073,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
         legacy_sql_ordinal_and_alias_rules: legacy_sql_ordinal_and_alias_rules_active(),
         legacy_dotted_attr_row_path: legacy_dotted_attr_row_path_active(),
+        legacy_chat_input: legacy_chat_input_active(),
     }
 }
 
@@ -1953,6 +2127,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_iceberg_ts: bool,
         prev_sql_ordinal_alias: bool,
         prev_dotted_attr_row_path: bool,
+        prev_chat_input: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -2017,6 +2192,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES
                 .with(|c| c.set(self.prev_sql_ordinal_alias));
             WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.set(self.prev_dotted_attr_row_path));
+            LEGACY_CHAT_INPUT.with(|c| c.set(self.prev_chat_input));
         }
     }
     let _restore = Restore {
@@ -2109,6 +2285,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_sql_ordinal_and_alias_rules)),
         prev_dotted_attr_row_path: WORKER_LEGACY_DOTTED_ATTR_ROW_PATH
             .with(|c| c.replace(ctx.legacy_dotted_attr_row_path)),
+        prev_chat_input: LEGACY_CHAT_INPUT.with(|c| c.replace(ctx.legacy_chat_input)),
     };
     f()
 }
@@ -2454,6 +2631,13 @@ pub(crate) fn scoped_apply_level() -> Option<u32> {
     })
 }
 
+/// `true` only while applying a Multi-Raft log entry stamped at or above
+/// [`LEVEL_ROLE_STATEMENT_RULES`]. Returns `false` outside any Multi-Raft entry (direct
+/// statements and standalone migrations) and inside entries below level 3.
+pub(crate) fn role_statement_rules_active() -> bool {
+    scoped_apply_level().is_some_and(|l| l >= LEVEL_ROLE_STATEMENT_RULES)
+}
+
 /// `true` while this thread is inside an explicit [`ApplyLevelScope`] or a Multi-Raft apply entry.
 pub(crate) fn in_scoped_apply_level() -> bool {
     scoped_apply_level().is_some()
@@ -2497,6 +2681,27 @@ pub(crate) fn with_forwarded_apply_level<R>(level: Option<u32>, f: impl FnOnce()
 /// `morsel::run_scoped*` worker pool threads.
 pub fn apply_semantics_at_least_forwarded(level: u32) -> bool {
     forwarded_apply_level().is_none_or(|l| l >= level)
+}
+
+/// `true` when `Bool` values compare with written numeric constants as `1` and `0` in SQL
+/// predicates, `IN` lists/subqueries, and external-lake scans. Active for direct statements,
+/// standalone migrations, and Multi-Raft entries at or above [`LEVEL_BOOL_NUMBER_COMPARE`]
+/// (including on `morsel::run_scoped*` pool worker threads).
+#[inline]
+pub(crate) fn bool_number_compare_active() -> bool {
+    apply_semantics_at_least_forwarded(LEVEL_BOOL_NUMBER_COMPARE)
+}
+
+/// Returns `true` when `SUM`, `SUMIF`, `AVG`, `AVGIF`, `AVG_DISTINCT`, and `AVG_DISTINCT_IF` over
+/// stored `Bool` values (in `spans`, custom tables, promoted `JSON` sub-columns, and `FINAL`
+/// queries) count `true` as `1` (`1.0`) and `false` as `0` (`0.0`): outside a Multi-Raft apply
+/// entry (including direct queries and standalone single-server migrations) and inside Multi-Raft
+/// entries at or above [`LEVEL_SUM_AVG_STORED_BOOL`], including on scoped worker pool threads.
+///
+/// Read once on the calling thread and pass the resulting `bool` into inner loops and worker tasks.
+#[inline]
+pub(crate) fn sum_avg_stored_bool_enabled() -> bool {
+    apply_semantics_at_least_forwarded(LEVEL_SUM_AVG_STORED_BOOL)
 }
 
 /// `true` outside a Multi-Raft entry. Inside one, `true` only when the entry's level is at least
@@ -4283,6 +4488,52 @@ mod tests {
     }
 
     #[test]
+    fn bool_number_compare_gate_uses_level_3_and_forwards_to_workers() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let caller_tid = std::thread::current().id();
+        assert_eq!(LEVEL_BOOL_NUMBER_COMPARE, 3);
+        assert!(bool_number_compare_active());
+
+        for legacy_lvl in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!bool_number_compare_active());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(
+                    !bool_number_compare_active(),
+                    "level {legacy_lvl} must stay inactive on morsel worker threads"
+                );
+                if std::thread::current().id() != caller_tid {
+                    helper_checked.store(true, Ordering::SeqCst);
+                }
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_BOOL_NUMBER_COMPARE);
+            assert!(bool_number_compare_active());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(
+                    bool_number_compare_active(),
+                    "level 3 must stay active on morsel worker threads"
+                );
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn worker_pool_forwards_level3_dotted_attr_row_path_gate() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -4413,6 +4664,91 @@ mod tests {
     }
 
     #[test]
+    fn worker_pool_forwards_sum_avg_stored_bool_flag() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_SUM_AVG_STORED_BOOL, 3);
+        assert!(sum_avg_stored_bool_enabled());
+
+        let caller_tid = std::thread::current().id();
+
+        // Standalone single-server migration runs under ReplicatedApplyGuard without a Multi-Raft
+        // apply-level scope and must keep sum_avg_stored_bool_enabled() == true on caller + workers.
+        let helper_checked_mig = AtomicBool::new(false);
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(sum_avg_stored_bool_enabled());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(sum_avg_stored_bool_enabled());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_mig.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_mig.load(Ordering::SeqCst));
+
+        // Multi-Raft levels 1 and 2 must keep the flag OFF on caller and scoped worker threads.
+        for level in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 70 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                assert!(!sum_avg_stored_bool_enabled());
+                let barrier = Barrier::new(2);
+                crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    assert!(!sum_avg_stored_bool_enabled());
+                    if std::thread::current().id() != caller_tid {
+                        helper_checked.store(true, Ordering::SeqCst);
+                    }
+                });
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        // Multi-Raft level 3 must turn the flag ON on caller and scoped worker threads.
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 73, || {
+            let _level = ApplyLevelScope::enter(LEVEL_SUM_AVG_STORED_BOOL);
+            assert!(sum_avg_stored_bool_enabled());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(sum_avg_stored_bool_enabled());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn order_by_wildcard_position_gate_uses_level_3() {
+        assert_eq!(LEVEL_ORDER_BY_WILDCARD_POSITION, 3);
+        assert!(order_by_wildcard_position_active());
+        for legacy_lvl in [1u32, LEVEL_ORDER_BY_WILDCARD_POSITION - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!order_by_wildcard_position_active());
+            with_forwarded_apply_level(Some(legacy_lvl), || {
+                assert!(!order_by_wildcard_position_active());
+            });
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION);
+            assert!(order_by_wildcard_position_active());
+        }
+        with_forwarded_apply_level(Some(LEVEL_ORDER_BY_WILDCARD_POSITION - 1), || {
+            assert!(!order_by_wildcard_position_active());
+        });
+        with_forwarded_apply_level(Some(LEVEL_ORDER_BY_WILDCARD_POSITION), || {
+            assert!(order_by_wildcard_position_active());
+        });
+    }
+
+    #[test]
     fn level_3_constants_match_upgrades_doc_list() {
         let mut code = level_3_constants(include_str!("apply_level.rs"));
         let docs = level_3_rules_in_docs(include_str!("../../docs/operations/upgrades.md"));
@@ -4508,5 +4844,127 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
             assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
         });
+    }
+
+    #[test]
+    fn role_statement_rules_gate_requires_scoped_level_3() {
+        assert_eq!(LEVEL_ROLE_STATEMENT_RULES, 3);
+        assert!(!role_statement_rules_active());
+        {
+            let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!role_statement_rules_active());
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            assert!(!role_statement_rules_active());
+        });
+        for low_lvl in [1u32, LEVEL_ROLE_STATEMENT_RULES - 1] {
+            let _level = ApplyLevelScope::enter(low_lvl);
+            assert!(!role_statement_rules_active());
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_ROLE_STATEMENT_RULES);
+            assert!(role_statement_rules_active());
+        }
+    }
+
+    #[test]
+    fn worker_pool_and_override_gate_legacy_chat_input_at_level_3() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_OPENAI_CHAT_INPUT, 3);
+        assert!(!legacy_chat_input_active());
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+
+        // Explicit `with_legacy_chat_input(true, ..)` toggles ONLY the chat-input gate without
+        // setting `CURRENT_APPLY_LEVEL` or relaxing timestamp bounds, and forwards to workers.
+        let helper_checked_override = AtomicBool::new(false);
+        with_legacy_chat_input(true, || {
+            assert!(legacy_chat_input_active());
+            assert_eq!(scoped_apply_level(), None);
+            assert!(!replicated_apply_below(LEVEL_STRICT_SPAN_UINT64_TIMESTAMP));
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(legacy_chat_input_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_override.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(!legacy_chat_input_active());
+        assert!(helper_checked_override.load(Ordering::SeqCst));
+
+        // Levels 1 and 2 inside Multi-Raft apply keep v1.13.2 chat-input semantics on caller and
+        // worker threads; level 3 enables the new semantics.
+        for level in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 40 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                assert!(legacy_chat_input_active());
+                let worker_ctx = capture_worker_apply_context();
+                let apply_ctx = capture_apply_context();
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    assert!(legacy_chat_input_active());
+                    if std::thread::current().id() != caller_tid {
+                        helper_checked.store(true, Ordering::SeqCst);
+                    }
+                });
+                let worker_saw_legacy = std::thread::spawn(move || {
+                    with_worker_apply_context(worker_ctx, || {
+                        with_apply_context(apply_ctx, legacy_chat_input_active)
+                    })
+                })
+                .join()
+                .unwrap();
+                assert!(worker_saw_legacy, "level {level} must stay legacy on parallel workers");
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 43, || {
+            let _level = ApplyLevelScope::enter(LEVEL_OPENAI_CHAT_INPUT);
+            assert!(!legacy_chat_input_active());
+            let worker_ctx = capture_worker_apply_context();
+            let apply_ctx = capture_apply_context();
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_chat_input_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+            let worker_saw_legacy = std::thread::spawn(move || {
+                with_worker_apply_context(worker_ctx, || {
+                    with_apply_context(apply_ctx, legacy_chat_input_active)
+                })
+            })
+            .join()
+            .unwrap();
+            assert!(!worker_saw_legacy, "level 3 must clear legacy flag on parallel workers");
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
+
+        // Standalone single-node migrations outside Multi-Raft get level-3 semantics.
+        let helper_checked_mig = AtomicBool::new(false);
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!legacy_chat_input_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_chat_input_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_mig.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_mig.load(Ordering::SeqCst));
     }
 }

@@ -579,3 +579,966 @@ fn test_edge_sync_push_where_observation_type_matches_raw_value() {
 fn test_edge_sync_push_limit_by_observation_type_uses_raw_value() {
     run_limit_by_test(Route::EdgeSyncPush, "edge_limit_by");
 }
+
+fn delete_count(db: &TrajectDb, sql: &str) -> i64 {
+    db.query(sql)
+        .unwrap_or_else(|e| panic!("DELETE failed: {sql}\nerr: {e}"))
+        .rows[0][1]
+        .as_i64()
+        .expect("affected row count")
+}
+
+fn span_count(db: &TrajectDb) -> i64 {
+    db.query("SELECT count() FROM spans")
+        .expect("SELECT count()")
+        .rows[0][0]
+        .as_i64()
+        .expect("count int")
+}
+
+fn post_three_http_spans(db: &TrajectDb, extra_on_first: &str, flushed: bool, tdb: &TempDb) {
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+    let first = if extra_on_first.is_empty() {
+        format!(
+            "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"s1\",\"start_ns\":{START_LLM_NS}}}"
+        )
+    } else {
+        format!(
+            "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"s1\",{extra_on_first},\"start_ns\":{START_LLM_NS}}}"
+        )
+    };
+    let rows = [
+        first,
+        format!(
+            "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_RERANK}\",\"name\":\"s2\",\"start_ns\":{START_RERANK_NS}}}"
+        ),
+        format!(
+            "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_GEN}\",\"name\":\"s3\",\"start_ns\":{START_GEN_NS}}}"
+        ),
+    ];
+    Route::Json.post(&http.addr, &rows);
+    http.stop();
+    if flushed {
+        flush_to_segments(tdb, "delete_added_columns");
+    }
+}
+
+#[test]
+fn test_delete_added_columns_http_ingest_matrix() {
+    let delete_forms = |pred: &str| -> [String; 2] {
+        [
+            format!("DELETE FROM spans WHERE {pred}"),
+            format!("ALTER TABLE spans DELETE WHERE {pred}"),
+        ]
+    };
+
+    for flushed in [false, true] {
+        // 1. team IS NULL -> 2; team = 'x' -> 1
+        for (pred, expected) in [("team IS NULL", 2i64), ("team = 'x'", 1i64)] {
+            for sql in delete_forms(pred) {
+                let tdb = TempDb::open("del_team");
+                tdb.db
+                    .query("ALTER TABLE spans ADD COLUMN team String")
+                    .expect("add team");
+                post_three_http_spans(&tdb.db, "\"team\":\"x\"", flushed, &tdb);
+                let deleted = delete_count(&tdb.db, &sql);
+                assert_eq!(
+                    deleted, expected,
+                    "flushed={flushed} sql={sql}: deleted mismatch"
+                );
+                assert_eq!(
+                    span_count(&tdb.db),
+                    3 - expected,
+                    "flushed={flushed} sql={sql}: remaining mismatch"
+                );
+            }
+        }
+
+        // 2. Dotted column name: app.team IS NULL -> 2 (unquoted and backtick-quoted)
+        for pred in ["app.team IS NULL", "`app.team` IS NULL"] {
+            for sql in delete_forms(pred) {
+                let tdb = TempDb::open("del_app_team");
+                tdb.db
+                    .query("ALTER TABLE spans ADD COLUMN `app.team` String")
+                    .expect("add app.team");
+                post_three_http_spans(&tdb.db, "\"app.team\":\"x\"", flushed, &tdb);
+                let deleted = delete_count(&tdb.db, &sql);
+                assert_eq!(deleted, 2, "flushed={flushed} sql={sql}: deleted mismatch");
+                assert_eq!(
+                    span_count(&tdb.db),
+                    1,
+                    "flushed={flushed} sql={sql}: remaining mismatch"
+                );
+            }
+        }
+
+        // 3. After RENAME COLUMN team TO squad: squad IS NULL -> 2
+        for sql in delete_forms("squad IS NULL") {
+            let tdb = TempDb::open("del_rename_squad");
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN team String")
+                .expect("add team");
+            post_three_http_spans(&tdb.db, "\"team\":\"x\"", flushed, &tdb);
+            tdb.db
+                .query("ALTER TABLE spans RENAME COLUMN team TO squad")
+                .expect("rename team to squad");
+            let deleted = delete_count(&tdb.db, &sql);
+            assert_eq!(deleted, 2, "flushed={flushed} sql={sql}: deleted mismatch");
+            assert_eq!(
+                span_count(&tdb.db),
+                1,
+                "flushed={flushed} sql={sql}: remaining mismatch"
+            );
+        }
+
+        // 4. tier String DEFAULT 'free': tier IS NULL -> 0, tier = 'free' -> 2,
+        //    tier = 'free' AND whole-row text searches for 'free' -> 0
+        for (pred, expected) in [
+            ("tier IS NULL", 0i64),
+            ("tier = 'free'", 2i64),
+            ("tier = 'free' AND SEARCH_TEXT('free')", 0i64),
+            ("tier = 'free' AND PHRASE_SEARCH('free')", 0i64),
+            ("tier = 'free' AND FUZZY_SEARCH('free')", 0i64),
+        ] {
+            for sql in delete_forms(pred) {
+                let tdb = TempDb::open("del_tier_default");
+                tdb.db
+                    .query("ALTER TABLE spans ADD COLUMN tier String DEFAULT 'free'")
+                    .expect("add tier");
+                post_three_http_spans(&tdb.db, "\"tier\":\"pro\"", flushed, &tdb);
+                let deleted = delete_count(&tdb.db, &sql);
+                assert_eq!(
+                    deleted, expected,
+                    "flushed={flushed} sql={sql}: deleted mismatch"
+                );
+                assert_eq!(
+                    span_count(&tdb.db),
+                    3 - expected,
+                    "flushed={flushed} sql={sql}: remaining mismatch"
+                );
+            }
+        }
+
+        // 5. service_name String DEFAULT '': service_name = '' -> 2
+        for sql in delete_forms("service_name = ''") {
+            let tdb = TempDb::open("del_service_name_default");
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN service_name String DEFAULT ''")
+                .expect("add service_name");
+            post_three_http_spans(&tdb.db, "\"service_name\":\"api\"", flushed, &tdb);
+            let deleted = delete_count(&tdb.db, &sql);
+            assert_eq!(deleted, 2, "flushed={flushed} sql={sql}: deleted mismatch");
+            assert_eq!(
+                span_count(&tdb.db),
+                1,
+                "flushed={flushed} sql={sql}: remaining mismatch"
+            );
+        }
+
+        // 6. observation_type String sent with 3,000 letters, equal to that text -> 1
+        let long_obs = "a".repeat(3000);
+        let obs_pred = format!("observation_type = '{long_obs}'");
+        for sql in delete_forms(&obs_pred) {
+            let tdb = TempDb::open("del_long_obs");
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN observation_type String")
+                .expect("add observation_type");
+            let extra = format!("\"observation_type\":\"{long_obs}\"");
+            post_three_http_spans(&tdb.db, &extra, flushed, &tdb);
+            let deleted = delete_count(&tdb.db, &sql);
+            assert_eq!(deleted, 1, "flushed={flushed} sql={sql}: deleted mismatch");
+            assert_eq!(
+                span_count(&tdb.db),
+                2,
+                "flushed={flushed} sql={sql}: remaining mismatch"
+            );
+        }
+
+        // 7. attrs_string.region IS NULL AND service_name = '' removes ONLY spans that have neither
+        for sql in delete_forms("attrs_string.region IS NULL AND service_name = ''") {
+            let tdb = TempDb::open("del_attr_map_and_default");
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN service_name String DEFAULT ''")
+                .expect("add service_name");
+            let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+            let span_4 = "a1b2c3d4e5f60004";
+            let rows = [
+                // Has region only -> must stay
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"only_region\",\"attributes\":{{\"region\":\"eu\"}},\"start_ns\":{START_LLM_NS}}}"
+                ),
+                // Has service_name only -> must stay
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_RERANK}\",\"name\":\"only_svc\",\"service_name\":\"api\",\"start_ns\":{START_RERANK_NS}}}"
+                ),
+                // Has both -> must stay
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_GEN}\",\"name\":\"both\",\"service_name\":\"api\",\"attributes\":{{\"region\":\"us\"}},\"start_ns\":{START_GEN_NS}}}"
+                ),
+                // Has neither -> must be deleted
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{span_4}\",\"name\":\"neither\",\"start_ns\":{}}}",
+                    START_GEN_NS + 1_000_000_000
+                ),
+            ];
+            Route::Json.post(&http.addr, &rows);
+            http.stop();
+            if flushed {
+                flush_to_segments(&tdb, "del_attr_map_and_default");
+            }
+            let deleted = delete_count(&tdb.db, &sql);
+            assert_eq!(deleted, 1, "flushed={flushed} sql={sql}: deleted mismatch");
+            let remaining_names: Vec<String> = tdb
+                .db
+                .query("SELECT name FROM spans ORDER BY start_ns")
+                .expect("select remaining")
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                remaining_names,
+                vec!["only_region", "only_svc", "both"],
+                "flushed={flushed} sql={sql}: wrong surviving spans"
+            );
+        }
+
+        // 8. Dotted JSON column name with nested path: `app.team` JSON,
+        //    WHERE app.team.region IS NULL removes the 2 spans without region and keeps the 1 with it.
+        for sql in delete_forms("app.team.region IS NULL") {
+            let tdb = TempDb::open("del_app_team_json_nested");
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN `app.team` JSON")
+                .expect("add app.team JSON");
+            let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+            let rows = [
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"s1\",\"app.team\":{{\"region\":\"eu\"}},\"start_ns\":{START_LLM_NS}}}"
+                ),
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_RERANK}\",\"name\":\"s2\",\"app.team\":{{\"owner\":\"ops\"}},\"start_ns\":{START_RERANK_NS}}}"
+                ),
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_GEN}\",\"name\":\"s3\",\"start_ns\":{START_GEN_NS}}}"
+                ),
+            ];
+            Route::Json.post(&http.addr, &rows);
+            http.stop();
+            if flushed {
+                flush_to_segments(&tdb, "del_app_team_json_nested");
+            }
+            let deleted = delete_count(&tdb.db, &sql);
+            assert_eq!(deleted, 2, "flushed={flushed} sql={sql}: deleted mismatch");
+            let remaining_names: Vec<String> = tdb
+                .db
+                .query("SELECT name FROM spans ORDER BY start_ns")
+                .expect("select remaining")
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                remaining_names,
+                vec!["s1"],
+                "flushed={flushed} sql={sql}: wrong surviving spans"
+            );
+        }
+
+        // 9. Added column sharing a built-in name (`input_text`): when a span keeps its built-in
+        //    value from `input_messages`, whole-row text search must still search `input_text`.
+        for pred in [
+            "input_text != '' AND NOT SEARCH_TEXT('keep')",
+            "input_text != '' AND NOT PHRASE_SEARCH('please keep')",
+            "input_text != '' AND NOT FUZZY_SEARCH('please')",
+        ] {
+            for sql in delete_forms(pred) {
+                let tdb = TempDb::open("del_builtin_input_text_search");
+                tdb.db
+                    .query("ALTER TABLE spans ADD COLUMN input_text String")
+                    .expect("add input_text");
+                let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                let rows = [
+                    format!(
+                        "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"keep_span\",\"input_messages\":[{{\"role\":\"user\",\"content\":\"please keep\"}}],\"start_ns\":{START_LLM_NS}}}"
+                    ),
+                    format!(
+                        "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_RERANK}\",\"name\":\"drop_span\",\"input_messages\":[{{\"role\":\"user\",\"content\":\"other message\"}}],\"start_ns\":{START_RERANK_NS}}}"
+                    ),
+                ];
+                Route::Json.post(&http.addr, &rows);
+                http.stop();
+                if flushed {
+                    flush_to_segments(&tdb, "del_builtin_input_text_search");
+                }
+                let deleted = delete_count(&tdb.db, &sql);
+                assert_eq!(deleted, 1, "flushed={flushed} sql={sql}: deleted mismatch");
+                let remaining_names: Vec<String> = tdb
+                    .db
+                    .query("SELECT name FROM spans ORDER BY start_ns")
+                    .expect("select remaining")
+                    .rows
+                    .into_iter()
+                    .map(|r| r[0].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(
+                    remaining_names,
+                    vec!["keep_span"],
+                    "flushed={flushed} sql={sql}: kept built-in input_text span must stay"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_delete_metadata_column_and_combined_predicates_http_ingest() {
+    let delete_forms = |pred: &str| -> [String; 2] {
+        [
+            format!("DELETE FROM spans WHERE {pred}"),
+            format!("ALTER TABLE spans DELETE WHERE {pred}"),
+        ]
+    };
+
+    let long_note = "m".repeat(3000);
+    let long_note_extra = format!(r#""metadata":{{"note":"{long_note}"}}"#);
+    let long_note_eq_pred = format!("metadata.note = '{long_note}'");
+
+    for flushed in [false, true] {
+        // 1. Added column `metadata String`, 1 of 3 spans with value:
+        //    - metadata.note IS NULL (3,000 letters) -> 2
+        //    - spans.metadata.note IS NULL (3,000 letters, table-qualified) -> 2
+        //    - metadata.note = '<3,000 letters>' -> 1
+        for (label, pred, expected) in [
+            ("meta_note_is_null", "metadata.note IS NULL", 2i64),
+            ("spans_meta_note_is_null", "spans.metadata.note IS NULL", 2i64),
+            ("meta_note_eq_3000", long_note_eq_pred.as_str(), 1i64),
+        ] {
+            for sql in delete_forms(pred) {
+                let tdb = TempDb::open(label);
+                tdb.db
+                    .query("ALTER TABLE spans ADD COLUMN metadata String")
+                    .expect("add metadata");
+                post_three_http_spans(&tdb.db, &long_note_extra, flushed, &tdb);
+                let deleted = delete_count(&tdb.db, &sql);
+                assert_eq!(
+                    deleted, expected,
+                    "{label} (flushed={flushed}, sql={sql}): deleted mismatch"
+                );
+                assert_eq!(
+                    span_count(&tdb.db),
+                    3 - expected,
+                    "{label} (flushed={flushed}, sql={sql}): remaining mismatch"
+                );
+            }
+        }
+
+        // 2. metadata.guardrail_policy IS NULL ({"name":"pii"}) -> 2
+        for sql in delete_forms("metadata.guardrail_policy IS NULL") {
+            let tdb = TempDb::open("meta_guardrail_policy");
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN metadata String")
+                .expect("add metadata");
+            post_three_http_spans(
+                &tdb.db,
+                r#""metadata":{"guardrail_policy":{"name":"pii"}}"#,
+                flushed,
+                &tdb,
+            );
+            let deleted = delete_count(&tdb.db, &sql);
+            assert_eq!(deleted, 2, "flushed={flushed} sql={sql}: deleted mismatch");
+            assert_eq!(
+                span_count(&tdb.db),
+                1,
+                "flushed={flushed} sql={sql}: remaining mismatch"
+            );
+        }
+
+        // 3. Added column `metadata String`, span with `metadata.region` sent BEFORE the ALTER:
+        //    `metadata.region IS NULL` -> 2, and `METADATA.region IS NULL` -> 2.
+        //    Also `METADATA.region IS NULL` when sent AFTER the ALTER -> 2.
+        for (label, pred, sent_before_alter) in [
+            ("meta_region_before_alter", "metadata.region IS NULL", true),
+            ("meta_upper_region_before_alter", "METADATA.region IS NULL", true),
+            ("meta_upper_region_after_alter", "METADATA.region IS NULL", false),
+        ] {
+            for sql in delete_forms(pred) {
+                let tdb = TempDb::open(label);
+                if sent_before_alter {
+                    let http =
+                        spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                    let pre_row = [format!(
+                        "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"s1\",\"metadata\":{{\"region\":\"eu\"}},\"start_ns\":{START_LLM_NS}}}"
+                    )];
+                    Route::Json.post(&http.addr, &pre_row);
+                    http.stop();
+                    tdb.db
+                        .query("ALTER TABLE spans ADD COLUMN metadata String")
+                        .expect("add metadata");
+                    let http2 =
+                        spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http2");
+                    let post_rows = [
+                        format!(
+                            "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_RERANK}\",\"name\":\"s2\",\"start_ns\":{START_RERANK_NS}}}"
+                        ),
+                        format!(
+                            "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_GEN}\",\"name\":\"s3\",\"start_ns\":{START_GEN_NS}}}"
+                        ),
+                    ];
+                    Route::Json.post(&http2.addr, &post_rows);
+                    http2.stop();
+                    if flushed {
+                        flush_to_segments(&tdb, label);
+                    }
+                } else {
+                    tdb.db
+                        .query("ALTER TABLE spans ADD COLUMN metadata String")
+                        .expect("add metadata");
+                    post_three_http_spans(
+                        &tdb.db,
+                        r#""metadata":{"region":"eu"}"#,
+                        flushed,
+                        &tdb,
+                    );
+                }
+                let deleted = delete_count(&tdb.db, &sql);
+                assert_eq!(
+                    deleted, 2,
+                    "{label} (flushed={flushed}, sql={sql}): deleted mismatch"
+                );
+                assert_eq!(
+                    span_count(&tdb.db),
+                    1,
+                    "{label} (flushed={flushed}, sql={sql}): remaining mismatch"
+                );
+            }
+        }
+
+        // 4. Columns `metadata` and `team`, one span with `team = 'x'` and without `metadata`:
+        //    `metadata.region IS NULL AND team = 'x'` -> removes 1.
+        for sql in delete_forms("metadata.region IS NULL AND team = 'x'") {
+            let tdb = TempDb::open("meta_and_team");
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN metadata String, ADD COLUMN team String")
+                .expect("add metadata and team");
+            let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+            let rows = [
+                // Has team='x' and NO metadata -> must be deleted
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"target_team_only\",\"team\":\"x\",\"start_ns\":{START_LLM_NS}}}"
+                ),
+                // Has team='x' AND metadata.region='eu' -> must stay
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_RERANK}\",\"name\":\"has_both\",\"team\":\"x\",\"metadata\":{{\"region\":\"eu\"}},\"start_ns\":{START_RERANK_NS}}}"
+                ),
+                // Has team='y' and no metadata -> must stay
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_GEN}\",\"name\":\"other_team\",\"team\":\"y\",\"start_ns\":{START_GEN_NS}}}"
+                ),
+            ];
+            Route::Json.post(&http.addr, &rows);
+            http.stop();
+            if flushed {
+                flush_to_segments(&tdb, "meta_and_team");
+            }
+            let deleted = delete_count(&tdb.db, &sql);
+            assert_eq!(deleted, 1, "flushed={flushed} sql={sql}: deleted mismatch");
+            let remaining_names: Vec<String> = tdb
+                .db
+                .query("SELECT name FROM spans ORDER BY start_ns")
+                .expect("select remaining")
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                remaining_names,
+                vec!["has_both", "other_team"],
+                "flushed={flushed} sql={sql}: wrong surviving spans"
+            );
+        }
+
+        // 5. `attrs_string.region IS NULL AND metadata.env IS NULL AND team = 'x'`:
+        //    removes ONLY the single span that fits all three.
+        for sql in delete_forms("attrs_string.region IS NULL AND metadata.env IS NULL AND team = 'x'")
+        {
+            let tdb = TempDb::open("attr_map_meta_and_team");
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN metadata String, ADD COLUMN team String")
+                .expect("add metadata and team");
+            let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+            let span_4 = "a1b2c3d4e5f60004";
+            let span_5 = "a1b2c3d4e5f60005";
+            let rows = [
+                // Has region only -> must stay
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_LLM}\",\"name\":\"has_region\",\"team\":\"x\",\"attributes\":{{\"region\":\"eu\"}},\"start_ns\":{START_LLM_NS}}}"
+                ),
+                // Has metadata.env only -> must stay
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_RERANK}\",\"name\":\"has_env\",\"team\":\"x\",\"metadata\":{{\"env\":\"prod\"}},\"start_ns\":{START_RERANK_NS}}}"
+                ),
+                // Wrong team -> must stay
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{SPAN_GEN}\",\"name\":\"wrong_team\",\"team\":\"y\",\"start_ns\":{START_GEN_NS}}}"
+                ),
+                // Has both region and env -> must stay
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{span_4}\",\"name\":\"has_region_and_env\",\"team\":\"x\",\"attributes\":{{\"region\":\"us\"}},\"metadata\":{{\"env\":\"stage\"}},\"start_ns\":{}}}",
+                    START_GEN_NS + 1_000_000_000
+                ),
+                // Fits all three (no region, no env, team='x') -> must be deleted
+                format!(
+                    "{{\"trace_id\":\"{TRACE}\",\"span_id\":\"{span_5}\",\"name\":\"fits_all_three\",\"team\":\"x\",\"start_ns\":{}}}",
+                    START_GEN_NS + 2_000_000_000
+                ),
+            ];
+            Route::Json.post(&http.addr, &rows);
+            http.stop();
+            if flushed {
+                flush_to_segments(&tdb, "attr_map_meta_and_team");
+            }
+            let deleted = delete_count(&tdb.db, &sql);
+            assert_eq!(deleted, 1, "flushed={flushed} sql={sql}: deleted mismatch");
+            let remaining_names: Vec<String> = tdb
+                .db
+                .query("SELECT name FROM spans ORDER BY start_ns")
+                .expect("select remaining")
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                remaining_names,
+                vec!["has_region", "has_env", "wrong_team", "has_region_and_env"],
+                "flushed={flushed} sql={sql}: wrong surviving spans"
+            );
+        }
+
+        // 6. Added column `attributes_extra String DEFAULT '{}'`:
+        //    three spans, one with a 3,000-letter note (stored only in the column) and one with
+        //    a short note: `attributes_extra->'note' IS NULL` (any letter case and behind `spans.`)
+        //    removes 2 both normally and as a level 3 entry.
+        let long_ae_note = "a".repeat(3000);
+        for (note_label, extra_json) in [
+            (
+                "long_3000",
+                format!(r#""attributes_extra":{{"note":"{long_ae_note}"}}"#),
+            ),
+            (
+                "short",
+                r#""attributes_extra":{"note":"short"}"#.to_string(),
+            ),
+        ] {
+            for pred in [
+                "attributes_extra->'note' IS NULL",
+                "ATTRIBUTES_EXTRA->'note' IS NULL",
+                "spans.attributes_extra->'note' IS NULL",
+            ] {
+                for as_level3_entry in [false, true] {
+                    for sql in delete_forms(pred) {
+                        let tdb = TempDb::open(&format!("ae_arrow_{note_label}"));
+                        tdb.db
+                            .query(
+                                "ALTER TABLE spans ADD COLUMN attributes_extra String DEFAULT '{}'",
+                            )
+                            .expect("add attributes_extra");
+                        post_three_http_spans(&tdb.db, &extra_json, flushed, &tdb);
+                        let deleted = if as_level3_entry {
+                            let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+                                trajectdb::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH,
+                            );
+                            delete_count(&tdb.db, &sql)
+                        } else {
+                            delete_count(&tdb.db, &sql)
+                        };
+                        assert_eq!(
+                            deleted, 2,
+                            "ae_arrow {note_label} l3={as_level3_entry} flushed={flushed} sql={sql}: deleted mismatch"
+                        );
+                        let remaining_names: Vec<String> = tdb
+                            .db
+                            .query("SELECT name FROM spans ORDER BY start_ns")
+                            .expect("select remaining")
+                            .rows
+                            .into_iter()
+                            .map(|r| r[0].as_str().unwrap().to_string())
+                            .collect();
+                        assert_eq!(
+                            remaining_names,
+                            vec!["s1"],
+                            "ae_arrow {note_label} l3={as_level3_entry} flushed={flushed} sql={sql}: wrong survivors"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 7. Combined #436 + #448: `metadata.region IS NULL AND NOT SEARCH_TEXT('keep')` with an
+        //    added `input_text` column (plus `metadata String DEFAULT '{"note":"please keep"}'`).
+        //    Verifies the per-row text-search skip list holds during rewritten metadata-map WHERE
+        //    copies (skipping metadata's DEFAULT so the third span is deleted) while keeping
+        //    built-in `input_messages` searchable and `metadata.region` spans intact.
+        for pred in [
+            "metadata.region IS NULL AND NOT SEARCH_TEXT('keep')",
+            "metadata.region IS NULL AND input_text != '' AND NOT SEARCH_TEXT('keep')",
+            "metadata.region IS NULL AND input_text != '' AND NOT PHRASE_SEARCH('please keep')",
+            "metadata.region IS NULL AND input_text != '' AND NOT FUZZY_SEARCH('please')",
+        ] {
+            for as_level3_entry in [false, true] {
+                for sql in delete_forms(pred) {
+                    let tdb = TempDb::open("meta_and_search_text_skip");
+                    tdb.db
+                        .query("ALTER TABLE spans ADD COLUMN input_text String")
+                        .expect("add input_text");
+                    tdb.db
+                        .query(
+                            r#"ALTER TABLE spans ADD COLUMN metadata String DEFAULT '{"note":"please keep"}'"#,
+                        )
+                        .expect("add metadata");
+                    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                    let rows = [
+                        // Has metadata.region -> kept by rewritten copy
+                        format!(
+                            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_LLM}","name":"has_region","metadata":{{"region":"eu"}},"input_messages":[{{"role":"user","content":"other"}}],"start_ns":{START_LLM_NS}}}"#
+                        ),
+                        // Built-in input_messages contains 'please keep' -> kept (input_text not skipped)
+                        format!(
+                            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_RERANK}","name":"keep_builtin_input","input_messages":[{{"role":"user","content":"please keep"}}],"start_ns":{START_RERANK_NS}}}"#
+                        ),
+                        // No metadata, other input -> metadata gets DEFAULT '{"note":"please keep"}'
+                        // which must be skipped on both original WHERE and rewritten copy -> deleted
+                        format!(
+                            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_GEN}","name":"drop_default_meta","input_messages":[{{"role":"user","content":"other"}}],"start_ns":{START_GEN_NS}}}"#
+                        ),
+                    ];
+                    Route::Json.post(&http.addr, &rows);
+                    http.stop();
+                    if flushed {
+                        flush_to_segments(&tdb, "meta_and_search_text_skip");
+                    }
+                    let deleted = if as_level3_entry {
+                        let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(
+                            trajectdb::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH,
+                        );
+                        delete_count(&tdb.db, &sql)
+                    } else {
+                        delete_count(&tdb.db, &sql)
+                    };
+                    assert_eq!(
+                        deleted, 1,
+                        "combined skip guard l3={as_level3_entry} flushed={flushed} sql={sql}: deleted mismatch"
+                    );
+                    let remaining_names: Vec<String> = tdb
+                        .db
+                        .query("SELECT name FROM spans ORDER BY start_ns")
+                        .expect("select remaining")
+                        .rows
+                        .into_iter()
+                        .map(|r| r[0].as_str().unwrap().to_string())
+                        .collect();
+                    assert_eq!(
+                        remaining_names,
+                        vec!["has_region", "keep_builtin_input"],
+                        "combined skip guard l3={as_level3_entry} flushed={flushed} sql={sql}: wrong survivors"
+                    );
+                }
+            }
+        }
+    }
+
+    // Guard: a custom table with its own column named `attributes_extra` keeps the exact same
+    // behaviour for `attributes_extra->'note'` as before (does NOT bind as a Map subscript and
+    // behaves identically to `attributes->'note'`, while `attributes_extra['note']` still reads
+    // the custom Map column).
+    let tdb = TempDb::open("custom_table_attributes_extra_arrow_guard");
+    tdb.db
+        .query(
+            "CREATE TABLE custom_ae_map (id UInt64, attributes_extra Map(String, String), attributes Map(String, String)) ENGINE = MergeTree ORDER BY id",
+        )
+        .expect("create custom_ae_map");
+    tdb.db
+        .query(
+            "INSERT INTO custom_ae_map VALUES (1, map('note', 'from_extra'), map('note', 'from_attrs')), (2, map('other', 'x'), map('note', 'from_attrs'))",
+        )
+        .expect("insert custom_ae_map");
+    tdb.db
+        .query(
+            "CREATE TABLE custom_ae_only (id UInt64, attributes_extra String) ENGINE = MergeTree ORDER BY id",
+        )
+        .expect("create custom_ae_only");
+    tdb.db
+        .query(
+            r#"INSERT INTO custom_ae_only VALUES (1, '{"note":"only_extra"}'), (2, '{}')"#,
+        )
+        .expect("insert custom_ae_only");
+    for flushed in [false, true] {
+        if flushed {
+            tdb.db.custom_tables().flush_table("custom_ae_map").unwrap();
+            tdb.db
+                .custom_tables()
+                .flush_table("custom_ae_only")
+                .unwrap();
+        }
+        let arrow_rows = tdb
+            .db
+            .query("SELECT id, attributes_extra->'note' FROM custom_ae_map ORDER BY id")
+            .unwrap()
+            .rows;
+        let attrs_arrow_rows = tdb
+            .db
+            .query("SELECT id, attributes->'note' FROM custom_ae_map ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            arrow_rows, attrs_arrow_rows,
+            "flushed={flushed}: attributes_extra->'note' must match attributes->'note' on custom table"
+        );
+        let qual_arrow_rows = tdb
+            .db
+            .query("SELECT t.id, t.attributes_extra->'note' FROM custom_ae_map AS t ORDER BY t.id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            qual_arrow_rows, attrs_arrow_rows,
+            "flushed={flushed}: qualified t.attributes_extra->'note' must match attributes->'note'"
+        );
+        let sub_rows = tdb
+            .db
+            .query("SELECT id, attributes_extra['note'] FROM custom_ae_map ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            sub_rows,
+            vec![
+                vec![
+                    trajectdb::codec::json::JsonValue::Int(1),
+                    trajectdb::codec::json::JsonValue::String("from_extra".into()),
+                ],
+                vec![
+                    trajectdb::codec::json::JsonValue::Int(2),
+                    trajectdb::codec::json::JsonValue::String("".into()),
+                ],
+            ],
+            "flushed={flushed}: bracket subscript must keep reading custom Map column"
+        );
+        let only_arrow_rows = tdb
+            .db
+            .query("SELECT id, attributes_extra->'note' FROM custom_ae_only ORDER BY id")
+            .unwrap()
+            .rows;
+        let only_attrs_rows = tdb
+            .db
+            .query("SELECT id, attributes->'note' FROM custom_ae_only ORDER BY id")
+            .unwrap()
+            .rows;
+        assert_eq!(
+            only_arrow_rows, only_attrs_rows,
+            "flushed={flushed}: custom table with String attributes_extra must keep arrow behaviour"
+        );
+        let custom_deleted = tdb
+            .db
+            .query("DELETE FROM custom_ae_map WHERE attributes_extra->'note' = 'from_extra'")
+            .unwrap()
+            .rows[0][1]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            custom_deleted, 0,
+            "flushed={flushed}: DELETE on custom table must keep arrow behaviour"
+        );
+    }
+}
+
+fn assert_attrs_string_long_and_nested_queries(
+    db: &TrajectDb,
+    route: &str,
+    phase: &str,
+    expected_notes: &[String],
+) {
+    let ctx = format!("{route} ({phase})");
+
+    let notes = first_column_strings(
+        db,
+        "SELECT attrs_string['note'] FROM spans ORDER BY span_id ASC",
+    );
+    assert_eq!(
+        notes, expected_notes,
+        "{ctx}: SELECT attrs_string['note'] must return exact values (including 2047, 2048, 3000 bytes)"
+    );
+
+    assert_eq!(
+        count(
+            db,
+            "SELECT count() FROM spans WHERE attrs_string.note IS NULL"
+        ),
+        Some(0),
+        "{ctx}: attrs_string.note IS NULL must match 0 spans"
+    );
+
+    let cfgs = first_column_strings(
+        db,
+        "SELECT attrs_string['cfg'] FROM spans ORDER BY span_id ASC",
+    );
+    assert_eq!(
+        cfgs,
+        vec![r#"{"a":1}"#.to_string(); expected_notes.len()],
+        "{ctx}: SELECT attrs_string['cfg'] must return serialized object"
+    );
+
+    let items = first_column_strings(
+        db,
+        "SELECT attrs_string['items'] FROM spans ORDER BY span_id ASC",
+    );
+    assert_eq!(
+        items,
+        vec!["[1,2]".to_string(); expected_notes.len()],
+        "{ctx}: SELECT attrs_string['items'] must return serialized list"
+    );
+
+    db.query("DELETE FROM spans WHERE attrs_string['note'] IS NULL")
+        .unwrap_or_else(|e| panic!("{ctx}: DELETE failed: {e}"));
+    assert_eq!(
+        count(db, "SELECT count() FROM spans"),
+        Some(expected_notes.len() as i64),
+        "{ctx}: DELETE WHERE attrs_string['note'] IS NULL must remove 0 spans"
+    );
+    assert_eq!(
+        first_column_strings(
+            db,
+            "SELECT attrs_string['note'] FROM spans ORDER BY span_id ASC"
+        ),
+        expected_notes,
+        "{ctx}: attrs_string['note'] must still read back after DELETE ... IS NULL"
+    );
+}
+
+fn run_attrs_string_long_text_test(route: Route, label: &str) {
+    let tdb = TempDb::open(label);
+    let db = &tdb.db;
+    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+        .expect("add attrs_string column");
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let note_2047 = "a".repeat(2047);
+    let note_2048 = "b".repeat(2048);
+    let note_3000 = "c".repeat(3000);
+    let expected_notes = vec![note_2047.clone(), note_2048.clone(), note_3000.clone()];
+    let rows = vec![
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_LLM}","name":"s2047","start_ns":{START_LLM_NS},"attrs_string":{{"note":"{note_2047}","cfg":{{"a":1}},"items":[1,2]}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_RERANK}","name":"s2048","start_ns":{START_RERANK_NS},"attrs_string":{{"note":"{note_2048}","cfg":{{"a":1}},"items":[1,2]}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_GEN}","name":"s3000","start_ns":{START_GEN_NS},"attrs_string":{{"note":"{note_3000}","cfg":{{"a":1}},"items":[1,2]}}}}"#
+        ),
+    ];
+
+    route.post(&http.addr, &rows);
+    assert_attrs_string_long_and_nested_queries(db, route.label(), "memtable", &expected_notes);
+    flush_to_segments(&tdb, route.label());
+    assert_attrs_string_long_and_nested_queries(db, route.label(), "flushed", &expected_notes);
+
+    http.stop();
+}
+
+fn assert_attrs_string_survives_metadata_note(
+    db: &TrajectDb,
+    route: &str,
+    phase: &str,
+    expected_notes: &[String],
+) {
+    let ctx = format!("{route} ({phase})");
+    assert_eq!(
+        first_column_strings(
+            db,
+            "SELECT attrs_string['note'] FROM spans ORDER BY span_id ASC"
+        ),
+        expected_notes,
+        "{ctx}: attrs_string['note'] must read the attrs_string value alongside a long metadata note"
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT count() FROM spans WHERE attrs_string.note IS NULL"
+        ),
+        Some(0),
+        "{ctx}: attrs_string.note IS NULL must match 0 spans"
+    );
+    db.query("DELETE FROM spans WHERE attrs_string['note'] IS NULL")
+        .unwrap_or_else(|e| panic!("{ctx}: DELETE failed: {e}"));
+    assert_eq!(
+        count(db, "SELECT count() FROM spans"),
+        Some(expected_notes.len() as i64),
+        "{ctx}: DELETE WHERE attrs_string['note'] IS NULL must remove 0 spans"
+    );
+}
+
+fn run_attrs_string_metadata_coexistence_test(route: Route, label: &str) {
+    let tdb = TempDb::open(label);
+    let db = &tdb.db;
+    db.query(
+        "ALTER TABLE spans \
+         ADD COLUMN attrs_string Map(String, String), \
+         ADD COLUMN metadata String DEFAULT '{}'",
+    )
+    .expect("add attrs_string and metadata columns");
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let long_a = "a".repeat(3000);
+    let short_a = "short-obj-note".to_string();
+    let long_b = "b".repeat(3000);
+    let short_b = "short-text-note".to_string();
+    let long_meta = "m".repeat(3000);
+    let meta_json_text = format!(r#"{{\"note\":\"{long_meta}\"}}"#);
+    let expected_notes = vec![
+        long_a.clone(),
+        short_a.clone(),
+        long_b.clone(),
+        short_b.clone(),
+    ];
+
+    let rows = vec![
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"a1b2c3d4e5f60011","name":"long_obj","start_ns":{START_LLM_NS},"attrs_string":{{"note":"{long_a}"}},"metadata":{{"note":"{long_meta}"}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"a1b2c3d4e5f60012","name":"short_obj","start_ns":{START_RERANK_NS},"attrs_string":{{"note":"{short_a}"}},"metadata":{{"note":"{long_meta}"}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"a1b2c3d4e5f60013","name":"long_text","start_ns":{START_GEN_NS},"attrs_string":{{"note":"{long_b}"}},"metadata":"{meta_json_text}"}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"a1b2c3d4e5f60014","name":"short_text","start_ns":{},"attrs_string":{{"note":"{short_b}"}},"metadata":"{meta_json_text}"}}"#,
+            START_GEN_NS + 1_000_000_000
+        ),
+    ];
+
+    route.post(&http.addr, &rows);
+    assert_attrs_string_survives_metadata_note(db, route.label(), "memtable", &expected_notes);
+    flush_to_segments(&tdb, route.label());
+    assert_attrs_string_survives_metadata_note(db, route.label(), "flushed", &expected_notes);
+
+    http.stop();
+}
+
+#[test]
+fn test_json_route_attrs_string_long_text_and_nested_values() {
+    run_attrs_string_long_text_test(Route::Json, "json_attrs_string_long");
+}
+
+#[test]
+fn test_jsoneachrow_route_attrs_string_long_text_and_nested_values() {
+    run_attrs_string_long_text_test(Route::JsonEachRow, "jer_attrs_string_long");
+}
+
+#[test]
+fn test_json_route_attrs_string_note_survives_long_metadata_note() {
+    run_attrs_string_metadata_coexistence_test(Route::Json, "json_attrs_string_meta");
+}
+
+#[test]
+fn test_jsoneachrow_route_attrs_string_note_survives_long_metadata_note() {
+    run_attrs_string_metadata_coexistence_test(Route::JsonEachRow, "jer_attrs_string_meta");
+}

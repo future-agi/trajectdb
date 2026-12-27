@@ -2881,6 +2881,84 @@ thread_local! {
     static SNAPSHOT_INSTALL_APPLY_LEVEL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Minimum query memory limit (1 GiB) applied to SQL statements inside a replicated Multi-Raft
+/// log entry at or above [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`].
+pub(crate) const ENTRY_QUERY_MEMORY_FLOOR_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Headroom factor applied on top of the level-3 base entry memory limit `T` when executing a
+/// SQL statement inside a replicated Multi-Raft log entry (giving `4 * T`, while the leader
+/// pre-append trial keeps `T` and the spill-to-disk switch stays at `T / 2`).
+pub(crate) const ENTRY_QUERY_MEMORY_ROOM_FACTOR: usize = 4;
+
+/// Base query memory limit `T` for a SQL statement executed inside a replicated Multi-Raft log
+/// entry at or above [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`].
+///
+/// Keeps `0` as `0` (unlimited) and raises any smaller positive setting to at least
+/// [`ENTRY_QUERY_MEMORY_FLOOR_BYTES`] (1 GiB); settings above 1 GiB are returned unchanged.
+#[inline]
+pub(crate) fn entry_query_memory_limit_bytes(configured_bytes: usize) -> usize {
+    if configured_bytes == 0 {
+        0
+    } else {
+        configured_bytes.max(ENTRY_QUERY_MEMORY_FLOOR_BYTES)
+    }
+}
+
+/// Effective query memory limit (`4 * T`) inside a replicated Multi-Raft log entry at or above
+/// [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`], given the base limit `T`.
+///
+/// Keeps `0` as `0` (unlimited) and saturates for very large settings.
+#[inline]
+pub(crate) fn entry_query_memory_room_bytes(base_t_bytes: usize) -> usize {
+    base_t_bytes.saturating_mul(ENTRY_QUERY_MEMORY_ROOM_FACTOR)
+}
+
+/// Limits installed on the current thread while a Multi-Raft shard leader tries the read part
+/// of a replicated statement before appending it to the Raft log.
+#[derive(Clone, Debug)]
+pub(crate) struct LeaderTrial {
+    pub(crate) memory_limit_bytes: usize,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    pub(crate) shutdown: Option<Arc<AtomicBool>>,
+}
+
+thread_local! {
+    static ACTIVE_LEADER_TRIAL: std::cell::RefCell<Option<LeaderTrial>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the enclosing [`LeaderTrial`] scope on early return or unwind.
+pub(crate) struct LeaderTrialGuard {
+    prev: Option<LeaderTrial>,
+}
+
+impl LeaderTrialGuard {
+    pub(crate) fn enter(trial: LeaderTrial) -> Self {
+        Self::enter_opt(Some(trial))
+    }
+
+    pub(crate) fn enter_opt(trial: Option<LeaderTrial>) -> Self {
+        let prev = ACTIVE_LEADER_TRIAL.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), trial));
+        Self { prev }
+    }
+}
+
+impl Drop for LeaderTrialGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_LEADER_TRIAL.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Active [`LeaderTrial`] on the current thread, if any.
+#[inline]
+pub(crate) fn active_leader_trial() -> Option<LeaderTrial> {
+    ACTIVE_LEADER_TRIAL.with(|cell| cell.borrow().clone())
+}
+
 /// `true` while the current thread executes a statement applied from a replicated log. The
 /// executor then never runs the operator full LWW reconcile (`OPTIMIZE TABLE <span table> FINAL`)
 /// and runs the ordinary compaction instead.
@@ -3193,6 +3271,44 @@ pub(crate) enum OidcStoreMode {
     /// exactly (case- and whitespace-sensitive), and advances role version past any earlier delete
     /// mark so a log entry ordered after `DROP ROLE` deterministically restores a missing role.
     ReplicatedApply,
+}
+
+/// Outcome of [`try_read_bounded`]: acquired guard or timed-out busy wait.
+pub(crate) enum TryReadTimed<'a, T> {
+    Guard(std::sync::RwLockReadGuard<'a, T>),
+    Busy,
+}
+
+/// Try to acquire a shared `RwLock` read guard for at most `timeout`.
+/// A poisoned lock always returns `Err(DbError::LockPoisoned)`, never `Busy`.
+pub(crate) fn try_read_bounded<T>(
+    lock: &RwLock<T>,
+    timeout: std::time::Duration,
+) -> Result<TryReadTimed<'_, T>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match lock.try_read() {
+            Ok(guard) => return Ok(TryReadTimed::Guard(guard)),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Err(DbError::LockPoisoned(e.to_string()));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(TryReadTimed::Busy);
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(rem.min(std::time::Duration::from_millis(5)));
+            }
+        }
+    }
+}
+
+/// Bounded lookup result from [`TrajectDb::cached_role_and_policies_bounded`].
+pub(crate) enum CachedRoleLookup {
+    Found(Arc<GrantedRole>, Vec<RlsPolicy>),
+    Missing,
+    Busy,
 }
 
 /// Role and tenant metadata shared by the name and key indexes. Cached
@@ -3594,6 +3710,11 @@ pub struct BuiltinColumnExtension {
     pub cleared_raft_steps: BTreeMap<u32, (u64, u32)>,
     /// Whether this extension column accepts `NULL` values.
     pub nullable: bool,
+    /// Transient in-memory flag set only while executing a query inside a level-3+ Multi-Raft
+    /// log entry for an extension column whose `DEFAULT` is `generateUUIDv4()`. Never serialized
+    /// by [`Self::to_json`].
+    #[doc(hidden)]
+    pub deterministic_uuid: bool,
 }
 
 impl BuiltinColumnExtension {
@@ -3610,6 +3731,7 @@ impl BuiltinColumnExtension {
             cleared_at_epoch: 0,
             cleared_raft_steps: BTreeMap::new(),
             nullable,
+            deterministic_uuid: false,
         }
     }
 
@@ -3720,6 +3842,7 @@ impl BuiltinColumnExtension {
             cleared_at_epoch,
             cleared_raft_steps,
             nullable,
+            deterministic_uuid: false,
         })
     }
 }
@@ -3733,6 +3856,47 @@ struct BuiltinExtensionsState {
     /// earlier Raft entry after a later `CLEAR COLUMN` persisted `table_clear_epochs` stamps
     /// spans with the exact epoch active at that entry's log position.
     span_clear_raft_history: BTreeMap<u32, Vec<(u64, u32, u64, u64)>>,
+    /// Per-shard highest `(raft_index, step_ordinal)` persisted by built-in column mutations
+    /// (`ADD`, `DROP`, `MODIFY`, `RENAME`, `CLEAR`) at apply level 3+
+    /// (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`), so replaying a multi-action `ALTER TABLE` entry skips
+    /// already-completed actions up to that step.
+    raft_steps: BTreeMap<u32, (u64, u32)>,
+}
+
+impl BuiltinExtensionsState {
+    fn record_raft_step(
+        &mut self,
+        raft_step: Option<(u32, u64, u32)>,
+    ) -> Option<(u32, Option<(u64, u32)>)> {
+        let (sid, ridx, step) = raft_step?;
+        let prev = self.raft_steps.get(&sid).copied();
+        if prev.is_none_or(|p| (ridx, step) > p) {
+            self.raft_steps.insert(sid, (ridx, step));
+        }
+        Some((sid, prev))
+    }
+
+    fn rollback_raft_step(&mut self, saved: Option<(u32, Option<(u64, u32)>)>) {
+        if let Some((sid, prev)) = saved {
+            match prev {
+                Some(v) => {
+                    self.raft_steps.insert(sid, v);
+                }
+                None => {
+                    self.raft_steps.remove(&sid);
+                }
+            }
+        }
+    }
+}
+
+fn active_level3_builtin_raft_step() -> Option<(u32, u64, u32)> {
+    if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+        crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+    ) {
+        return None;
+    }
+    crate::cluster::multi_raft::peek_raft_apply_step()
 }
 
 const BUILTIN_SCHEMA_EXTENSIONS_FILE: &str = "builtin_schema_extensions.json";
@@ -3902,6 +4066,16 @@ fn serialize_builtin_schema_extensions(state: &BuiltinExtensionsState) -> Vec<u8
             );
         }
     }
+    if !state.raft_steps.is_empty() {
+        let mut steps_obj = BTreeMap::new();
+        for (&sid, &(ridx, step)) in &state.raft_steps {
+            steps_obj.insert(
+                sid.to_string(),
+                JsonValue::Array(vec![JsonValue::Int(ridx as i64), JsonValue::Int(step as i64)]),
+            );
+        }
+        root.insert("raft_steps".into(), JsonValue::Object(steps_obj));
+    }
     JsonValue::Object(root)
         .to_canonical_string()
         .into_bytes()
@@ -3941,6 +4115,27 @@ fn parse_span_clear_raft_history(parsed: &JsonValue) -> BTreeMap<u32, Vec<(u64, 
         entries.sort_by_key(|&(ridx, step, _, _)| (ridx, step));
         if !entries.is_empty() {
             out.insert(sid, entries);
+        }
+    }
+    out
+}
+
+fn parse_builtin_raft_steps(parsed: &JsonValue) -> BTreeMap<u32, (u64, u32)> {
+    let mut out = BTreeMap::new();
+    let Some(steps_obj) = parsed.get("raft_steps").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (sid_str, arr_val) in steps_obj {
+        let Ok(sid) = sid_str.parse::<u32>() else {
+            continue;
+        };
+        let Some(parts) = arr_val.as_array() else {
+            continue;
+        };
+        if parts.len() == 2
+            && let (Some(ridx), Some(step)) = (parts[0].as_u64(), parts[1].as_u64())
+        {
+            out.insert(sid, (ridx, step as u32));
         }
     }
     out
@@ -4011,6 +4206,7 @@ fn load_builtin_schema_extensions(storage_root: &Path) -> Result<BuiltinExtensio
         }
     }
     out.span_clear_raft_history = parse_span_clear_raft_history(&parsed);
+    out.raft_steps = parse_builtin_raft_steps(&parsed);
     Ok(out)
 }
 
@@ -4463,6 +4659,39 @@ struct SpanChunkHealthCache {
     unhealthy_reason: Option<String>,
 }
 
+#[cfg(test)]
+type LeaderTrialHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Local read-only / locked-keyring state probe used when classifying span `DELETE`
+/// metadata-map copy errors without re-acquiring the engine `RwLock`.
+#[derive(Clone)]
+pub(crate) struct SpanDeleteLocalBlockState {
+    read_only: bool,
+    forced_read_only: Arc<AtomicBool>,
+    tde_required: Arc<AtomicBool>,
+    resolved_key_ring: Option<KeyRing>,
+}
+
+impl SpanDeleteLocalBlockState {
+    pub(crate) fn is_blocked(&self) -> bool {
+        if self.read_only || self.forced_read_only.load(Ordering::Acquire) {
+            return true;
+        }
+        if self
+            .resolved_key_ring
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            return true;
+        }
+        let active = self
+            .resolved_key_ring
+            .as_ref()
+            .filter(|kr| kr.has_master_key());
+        self.tde_required.load(Ordering::Acquire) && active.is_none()
+    }
+}
+
 #[derive(Clone)]
 pub struct TrajectDb {
     instance_id: u64,
@@ -4517,6 +4746,14 @@ pub struct TrajectDb {
     active_tx_count: Arc<AtomicUsize>,
     expired_tx_count: Arc<AtomicUsize>,
     query_config: QueryConfigDefaults,
+    #[cfg(test)]
+    test_entry_memory_floor_override: Arc<AtomicUsize>,
+    #[cfg(test)]
+    test_leader_trial_runs: Arc<AtomicUsize>,
+    #[cfg(test)]
+    test_leader_trial_hook: Arc<Mutex<Option<LeaderTrialHook>>>,
+    #[cfg(test)]
+    test_leader_trial_query_hook: Arc<Mutex<Option<LeaderTrialHook>>>,
     flush_rows_threshold: usize,
     flush_bytes_threshold: usize,
     /// Indexed auth & RLS lookup cache, separate from `self.inner`.
@@ -10249,6 +10486,14 @@ impl TrajectDb {
             active_tx_count: Arc::new(AtomicUsize::new(0)),
             expired_tx_count: Arc::new(AtomicUsize::new(0)),
             query_config,
+            #[cfg(test)]
+            test_entry_memory_floor_override: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_leader_trial_runs: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_leader_trial_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_leader_trial_query_hook: Arc::new(Mutex::new(None)),
             flush_rows_threshold,
             flush_bytes_threshold,
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
@@ -12014,6 +12259,25 @@ impl TrajectDb {
         JsonValue::Object(root)
     }
 
+    /// Return `true` when the active Multi-Raft log entry's current step is already covered by a
+    /// persisted built-in column mutation at apply level 3+ (`LEVEL_SPAN_DELETE_ADDED_COLUMNS`),
+    /// so replaying a multi-action `ALTER TABLE` entry skips actions up to that saved step.
+    pub(crate) fn builtin_alter_raft_step_covered(&self) -> bool {
+        if !crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+            crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+        ) {
+            return false;
+        }
+        let Some((sid, ridx, step)) = crate::cluster::multi_raft::peek_raft_apply_step() else {
+            return false;
+        };
+        self.builtin_extensions
+            .read()
+            .ok()
+            .and_then(|g| g.raft_steps.get(&sid).copied())
+            .is_some_and(|(saved_idx, saved_step)| saved_idx == ridx && step <= saved_step)
+    }
+
     /// Return all registered typed extension columns for a built-in table
     /// (`"spans"`, `"scores"`, or `"annotations"`).
     pub fn builtin_table_extensions(&self, table: &str) -> Vec<BuiltinColumnExtension> {
@@ -12141,12 +12405,14 @@ impl TrajectDb {
                 }
             }
             cols.push(col);
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     if let Some(cols) = guard.tables.get_mut(canonical) {
                         cols.pop();
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     return Err(err);
                 }
             }
@@ -12195,12 +12461,14 @@ impl TrajectDb {
                 )));
             };
             let removed = cols.remove(pos);
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     if let Some(cols) = guard.tables.get_mut(canonical) {
                         cols.insert(pos, removed);
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     return Err(err);
                 }
             }
@@ -12259,6 +12527,7 @@ impl TrajectDb {
                 cols[pos].default_value = new_default;
                 cols[pos].default_expr = new_default_expr;
             }
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -12267,6 +12536,7 @@ impl TrajectDb {
                     {
                         *slot = prev;
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     return Err(err);
                 }
             }
@@ -12335,6 +12605,7 @@ impl TrajectDb {
                 )));
             }
             let prev_name = std::mem::replace(&mut cols[pos].name, new_trimmed.to_string());
+            let prev_raft_step = guard.record_raft_step(active_level3_builtin_raft_step());
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -12343,6 +12614,7 @@ impl TrajectDb {
                     {
                         slot.name = prev_name;
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     return Err(err);
                 }
             }
@@ -12448,6 +12720,13 @@ impl TrajectDb {
                     }
                 }
             }
+            let prev_raft_step = if crate::cluster::apply_level::apply_semantics_at_least_forwarded(
+                crate::cluster::apply_level::LEVEL_SPAN_DELETE_ADDED_COLUMNS,
+            ) {
+                guard.record_raft_step(raft_step)
+            } else {
+                None
+            };
             match persist_builtin_schema_extensions(&self.storage_root, &guard) {
                 Ok(bytes) => {
                     let advanced = if canonical == "spans"
@@ -12479,6 +12758,7 @@ impl TrajectDb {
                             }
                         }
                     }
+                    guard.rollback_raft_step(prev_raft_step);
                     if let Some(ext) = guard
                         .tables
                         .get_mut(canonical)
@@ -12575,6 +12855,7 @@ impl TrajectDb {
             }
         }
         next_state.span_clear_raft_history = parse_span_clear_raft_history(&parsed);
+        next_state.raft_steps = parse_builtin_raft_steps(&parsed);
         let next_span_epoch = next_state.clear_epochs.get("spans").copied().unwrap_or(0);
         let (persisted_bytes, prev_span_epoch) = {
             let mut guard = self
@@ -14306,6 +14587,16 @@ impl TrajectDb {
             .ok()
             .and_then(|db| db.config.resolved_key_ring())
             .filter(|kr| kr.has_master_key())
+    }
+
+    /// Return a clone of the configured `KeyRing` (if any), preserving locked master-key state so
+    /// callers can distinguish a locked key from an unencrypted database.
+    pub(crate) fn resolved_key_ring(&self) -> Result<Option<KeyRing>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.config.resolved_key_ring())
     }
 
     /// Return the active master `KeyRing` required for durable named KMS encryption keys.
@@ -24269,8 +24560,13 @@ impl TrajectDb {
                     .as_deref()
                     .map(str::to_string)
                     .unwrap_or_else(|| seg.path.display().to_string());
+                let detail = if action == "skipping" {
+                    "hidden on this server only, not due"
+                } else {
+                    "hidden rows that are not due leave the shared list with this file"
+                };
                 eprintln!(
-                    "[trajectdb] warning: retention {action} shared-manifest segment '{file_label}' ({hidden_count} hidden rows): hidden on this server only, not due"
+                    "[trajectdb] warning: retention {action} shared-manifest segment '{file_label}' ({hidden_count} hidden rows): {detail}"
                 );
             };
 
@@ -26897,6 +27193,8 @@ impl TrajectDb {
         {
             crate::query::executor::check_dml_where_search_predicate(wc)?;
         }
+        let eval_ctx = crate::query::executor::prepare_span_delete(self, where_clause, eval_ctx)?;
+        let eval_ctx = eval_ctx.as_ref();
         self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
@@ -26904,6 +27202,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _mv_erasure = self.lock_mv_erasure_write()?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+        eval_ctx.refresh_span_delete_local_block_state(self.span_delete_local_block_state(&db));
         // re-check the read-only latch under the lock this delete writes through.
         self.ensure_writable()?;
         if let Some(qc) = qctx {
@@ -26911,6 +27210,7 @@ impl TrajectDb {
         }
         let is_replicated =
             in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let _suspend_regex_abort = is_replicated.then(crate::query::regex::suspend_abort);
         if db.columnar.has_pending_cold() {
             let msg = "cannot DELETE spans while cold segment(s) are detached; attach cold object store first".to_string();
             // Only an entry at the level that adopts the halt stops apply here; an earlier entry
@@ -26983,7 +27283,9 @@ impl TrajectDb {
         // any pre-existing `.tseg` files!
         let merkle_handle = db.merkle.read_handle();
         let need_hydrate_for_where = where_clause
-            .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
+            .is_some_and(crate::query::executor::span_where_needs_payload_hydration)
+            || eval_ctx.has_span_delete_extensions()
+            || eval_ctx.has_span_delete_meta_maps();
         let map_del_hydration_err = |e: DbError| {
             if (is_replicated && !is_node_local_hydration_error(&e))
                 || crate::cluster::apply_level::replicated_node_local_halt_active()
@@ -28573,6 +28875,67 @@ impl TrajectDb {
         Ok(out)
     }
 
+    /// Bounded variant of [`Self::with_auth_cache`] that waits at most `timeout` for `auth_cache`
+    /// (and, if invalidated, `self.inner`). A poisoned lock returns `Err(DbError::LockPoisoned)`,
+    /// never `Ok(None)`.
+    fn with_auth_cache_bounded<T, F>(&self, timeout: std::time::Duration, f: F) -> Result<Option<T>>
+    where
+        F: Fn(&AuthLookupCache) -> T,
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        let rem = || deadline.saturating_duration_since(std::time::Instant::now());
+        {
+            match try_read_bounded(&self.auth_cache, rem())? {
+                TryReadTimed::Guard(guard) if guard.valid => return Ok(Some(f(&guard))),
+                TryReadTimed::Guard(_) => {}
+                TryReadTimed::Busy => return Ok(None),
+            }
+        }
+        // Follow the writer lock order (`self.inner` -> `self.auth_cache`) with bounded wait.
+        let db = match try_read_bounded(&self.inner, rem())? {
+            TryReadTimed::Guard(db) => db,
+            TryReadTimed::Busy => return Ok(None),
+        };
+        {
+            match try_read_bounded(&self.auth_cache, rem())? {
+                TryReadTimed::Guard(guard) if guard.valid => return Ok(Some(f(&guard))),
+                TryReadTimed::Guard(_) => {}
+                TryReadTimed::Busy => return Ok(None),
+            }
+        }
+        let roles = db.all_roles_with_origin_effective()?;
+        let policies = db.all_policies_effective()?;
+        let fresh = AuthLookupCache::build(
+            &db.config.api_keys,
+            &roles,
+            &policies,
+            self.oidc.is_configured(),
+            db.config.auth_required,
+        );
+        let out = f(&fresh);
+        if let Ok(mut guard) = self.auth_cache.write() {
+            *guard = fresh;
+        }
+        Ok(Some(out))
+    }
+
+    pub(crate) fn cached_role_and_policies_bounded(
+        &self,
+        role_name: &str,
+        timeout: std::time::Duration,
+    ) -> Result<CachedRoleLookup> {
+        let low = role_name.trim().to_ascii_lowercase();
+        match self.with_auth_cache_bounded(timeout, |c| {
+            c.roles_by_name
+                .get(&low)
+                .map(|r| (Arc::clone(&r.grants), r.rls_policies.clone()))
+        })? {
+            Some(Some((role, policies))) => Ok(CachedRoleLookup::Found(role, policies)),
+            Some(None) => Ok(CachedRoleLookup::Missing),
+            None => Ok(CachedRoleLookup::Busy),
+        }
+    }
+
     fn lookup_cached_role_by_name(&self, role_name: &str) -> Result<Option<CachedRoleInfo>> {
         let low = role_name.trim().to_ascii_lowercase();
         self.with_auth_cache(|c| c.roles_by_name.get(&low).cloned())
@@ -29149,15 +29512,14 @@ impl TrajectDb {
         &self,
         supplied: Option<&str>,
     ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
-        self.authenticate_http_bearer_with_oidc(supplied)
+        self.authenticate_http_bearer_with_oidc_and_audit(supplied, true)
             .map(|(principal, _)| principal)
     }
 
-    /// Same as [`Self::authenticate_http_bearer`], also returning the caller's OIDC role/policy
-    /// values captured from the same auth-cache read that ended OIDC sign-in (when applicable).
-    pub(crate) fn authenticate_http_bearer_with_oidc(
+    pub(crate) fn authenticate_http_bearer_with_oidc_and_audit(
         &self,
         supplied: Option<&str>,
+        record_success_audit: bool,
     ) -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
         let (mut result, oidc_values) = (|| -> std::result::Result<(AuthenticatedPrincipal, Option<OidcRoleValues>), HttpAuthFailure> {
             if let Some(tok) = supplied
@@ -29168,14 +29530,16 @@ impl TrajectDb {
                     Ok(claims) => {
                         let (principal, oidc_values) =
                             self.resolve_oidc_principal_with_values(&claims)?;
-                        let _ = self.audit_logger.log_event(
-                            &principal.actor,
-                            principal.resolved_role.as_deref().unwrap_or("admin"),
-                            principal.tenant_label(),
-                            "auth.oidc.success",
-                            format!("alg={},iss={}", claims.alg, claims.iss),
-                            "allow",
-                        );
+                        if record_success_audit {
+                            let _ = self.audit_logger.log_event(
+                                &principal.actor,
+                                principal.resolved_role.as_deref().unwrap_or("admin"),
+                                principal.tenant_label(),
+                                "auth.oidc.success",
+                                format!("alg={},iss={}", claims.alg, claims.iss),
+                                "allow",
+                            );
+                        }
                         return Ok((principal, oidc_values));
                     }
                     Err(err) => {
@@ -29701,6 +30065,19 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         Ok(db.eval_lsm.get_role_with_origin(role_name)?.is_some())
+    }
+
+    /// Return the stored [`RoleOrigin`] for `role_name` in the durable RBAC role table
+    /// (`eval_lsm`), or `None` when not stored. Matches [`Self::create_role_impl`].
+    pub(crate) fn role_origin_stored(&self, role_name: &str) -> Result<Option<RoleOrigin>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db
+            .eval_lsm
+            .get_role_with_origin(role_name)?
+            .map(|(_, origin)| origin))
     }
 
     fn resolve_oidc_principal(
@@ -32449,7 +32826,15 @@ impl TrajectDb {
     // ---- RBAC Roles & Row-Level Security (RLS) ----
 
     /// Strictly create a new RBAC role; rejects duplicate role names with `DbError::InvalidArgument`
-    /// so an existing role's privileges or API key can NEVER be silently overwritten!
+    /// so an existing role's privileges or API key are not silently overwritten. Inside a Multi-Raft
+    /// log entry at or above [`crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES`] (level 3),
+    /// an existing [`RoleOrigin::OidcScoped`] sign-in role—or an existing [`RoleOrigin::SqlManaged`]
+    /// role when the log entry itself carries that role in its sign-in roles (`oidc_roles`)—is
+    /// replaced with a fresh [`RoleOrigin::SqlManaged`] record (clearing any previously granted
+    /// rights while keeping row policies unchanged) and stamped above any stored revision
+    /// (`role_exact_revision_ns + 1`); `SqlManaged` roles without the carried entry role,
+    /// `CliManaged`, and legacy (origin-less) roles are still rejected.
+    /// Outside a Multi-Raft entry or below level 3, any existing role is rejected.
     pub fn create_role(&self, role: impl Into<GrantedRole>) -> Result<()> {
         let actor = current_audit_actor();
         self.create_role_as_actor(role, &actor)
@@ -32480,6 +32865,24 @@ impl TrajectDb {
         self.create_role_impl(role, &actor, true, RoleOrigin::CliManaged)
     }
 
+    /// Inside a Multi-Raft entry at or above [`crate::cluster::apply_level::LEVEL_ROLE_STATEMENT_RULES`],
+    /// advance the role write/delete version strictly past any stored revision (live record or
+    /// tombstone, in memory or flushed to SST) so a newer stored timestamp cannot silently shadow
+    /// replicated `CREATE ROLE`, `GRANT`, `REVOKE`, or `DROP ROLE` statements.
+    fn next_role_statement_version_ns(
+        eval_lsm: &EvalLsmStore,
+        role_name: &str,
+        base_ns: u64,
+    ) -> Result<u64> {
+        if !crate::cluster::apply_level::role_statement_rules_active() {
+            return Ok(base_ns);
+        }
+        Ok(match eval_lsm.role_exact_revision_ns(role_name)? {
+            Some(prev) => base_ns.max(prev.saturating_add(1)),
+            None => base_ns,
+        })
+    }
+
     fn create_role_impl(
         &self,
         role: impl Into<GrantedRole>,
@@ -32502,7 +32905,16 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if !allow_replace && db.eval_lsm.get_role(&role_name)?.is_some() {
+        let l3_role_rules = crate::cluster::apply_level::role_statement_rules_active();
+        if !allow_replace
+            && let Some((_, existing_origin)) = db.eval_lsm.get_role_with_origin(&role_name)?
+            && !(l3_role_rules
+                && (existing_origin == RoleOrigin::OidcScoped
+                    || (existing_origin == RoleOrigin::SqlManaged
+                        && crate::cluster::multi_raft::current_raft_apply_carries_oidc_role(
+                            &role_name,
+                        ))))
+        {
             drop(db);
             let _ = self.audit_logger.log_event(
                 actor,
@@ -32562,6 +32974,11 @@ impl TrajectDb {
                 )));
             }
         }
+        role.definition.created_ns = Self::next_role_statement_version_ns(
+            &db.eval_lsm,
+            &role_name,
+            role.definition.created_ns,
+        )?;
         db.wal
             .append(WalRecordType::RolePut, &role.encode_bin_with_origin(origin))?;
         db.eval_lsm.put_role_with_origin(&role, origin)?;
@@ -32592,7 +33009,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let ver = now_unix_nanos();
+        let ver = Self::next_role_statement_version_ns(&db.eval_lsm, name, now_unix_nanos())?;
         let mut payload = Vec::with_capacity(8 + name.len());
         payload.extend_from_slice(&ver.to_le_bytes());
         payload.extend_from_slice(name.as_bytes());
@@ -32641,7 +33058,8 @@ impl TrajectDb {
             table
         };
         role.grant(target.to_ascii_lowercase(), can_write);
-        role.definition.created_ns = now_unix_nanos();
+        role.definition.created_ns =
+            Self::next_role_statement_version_ns(&db.eval_lsm, role_name, now_unix_nanos())?;
         db.wal
             .append(WalRecordType::RolePut, &role.encode_bin_with_origin(origin))?;
         db.eval_lsm.put_role_with_origin(&role, origin)?;
@@ -32724,7 +33142,8 @@ impl TrajectDb {
             table
         };
         role.revoke(target.to_ascii_lowercase(), revoke_read, revoke_write);
-        role.definition.created_ns = now_unix_nanos();
+        role.definition.created_ns =
+            Self::next_role_statement_version_ns(&db.eval_lsm, role_name, now_unix_nanos())?;
         db.wal
             .append(WalRecordType::RolePut, &role.encode_bin_with_origin(origin))?;
         db.eval_lsm.put_role_with_origin(&role, origin)?;
@@ -33601,6 +34020,20 @@ impl TrajectDb {
         Ok(Some(entries))
     }
 
+    /// Mask a WAL-replicated span only when the legacy (v1.13.2) rules would change it, then
+    /// apply the current rules. Rows already masked by a leader on either the old or new rules
+    /// stay byte-identical to the leader so replicated predicate DELETEs still match them.
+    fn redact_replicated_wal_span_pii_helper(sp: &mut Span) -> u64 {
+        let mut legacy_probe = sp.clone();
+        let legacy_hits = crate::cluster::apply_level::with_legacy_chat_input(true, || {
+            redact_span_pii(&mut legacy_probe)
+        });
+        if legacy_hits == 0 {
+            return 0;
+        }
+        redact_span_pii(sp)
+    }
+
     /// Apply replicated WAL entries idempotently on a follower replica shard.
     pub fn apply_replicated_wal_entries(&self, entries: Vec<WalEntry>) -> Result<usize> {
         if self.read_only {
@@ -33684,7 +34117,7 @@ impl TrajectDb {
                             // follower's local Merkle-DAG store, flushing Merkle BEFORE WAL append!
                             let mut pii_redacted = false;
                             if self.ingest_flags.enable_pii_redaction {
-                                let n = redact_span_pii(&mut sp);
+                                let n = Self::redact_replicated_wal_span_pii_helper(&mut sp);
                                 if n > 0 {
                                     db.pii_redactions_total += n;
                                     pii_redacted = true;
@@ -33799,7 +34232,7 @@ impl TrajectDb {
                         }
                     } else if let Ok(mut sp) = Span::decode_bin(&entry.payload) {
                         let wal_bin = if self.ingest_flags.enable_pii_redaction {
-                            let n = redact_span_pii(&mut sp);
+                            let n = Self::redact_replicated_wal_span_pii_helper(&mut sp);
                             if n > 0 {
                                 db.pii_redactions_total += n;
                                 sp.encode_bin()
@@ -35160,6 +35593,17 @@ impl TrajectDb {
         trace_ids: impl IntoIterator<Item = (TraceId, Option<String>)>,
         description: &str,
     ) -> Result<DatasetSnapshot> {
+        self.promote_dataset_with_ids_if_version(name, trace_ids, description, None)?
+            .ok_or_else(|| DbError::Storage("unexpected dataset version mismatch".into()))
+    }
+
+    pub(crate) fn promote_dataset_with_ids_if_version(
+        &self,
+        name: &str,
+        trace_ids: impl IntoIterator<Item = (TraceId, Option<String>)>,
+        description: &str,
+        expected_version: Option<Option<u32>>,
+    ) -> Result<Option<DatasetSnapshot>> {
         use crate::model::ids::{ATTR_RAW_SPAN_ID, ATTR_RAW_TRACE_ID};
         self.ensure_writable()?;
         if crate::cluster::multi_raft::current_raft_apply_entry().is_none() {
@@ -35170,6 +35614,11 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let prev = db.eval_lsm.get_dataset(name, None)?;
+        if let Some(expected) = expected_version
+            && prev.as_ref().map(|p| p.version) != expected
+        {
+            return Ok(None);
+        }
         let (version, parent_version) = Self::next_dataset_version(prev.as_ref())?;
         let mut items = prev.map(|p| p.items).unwrap_or_default();
 
@@ -35225,7 +35674,7 @@ impl TrajectDb {
         db.wal.append(WalRecordType::DatasetSnapshot, &snap.encode_bin())?;
         db.eval_lsm.put_dataset(&snap)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
-        Ok(snap)
+        Ok(Some(snap))
     }
 
     pub fn get_dataset(&self, name: &str, version: Option<u32>) -> Result<Option<DatasetSnapshot>> {
@@ -35234,6 +35683,17 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.eval_lsm.get_dataset(name, version)
+    }
+
+    /// Per-dataset hashed generation counter in `EvalLsmStore` (O(1) atomic read, zero SST/file
+    /// I/O). Increments on mutations to `name` (or remote SST mounts), never on compaction or
+    /// unrelated datasets in other hash buckets.
+    pub(crate) fn dataset_mutation_gen(&self, name: &str) -> Result<u64> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.eval_lsm.dataset_mutation_gen(name))
     }
 
     pub fn resolve_dataset_item_messages(&self, item: &DatasetItem) -> Result<Vec<ChatMessage>> {
@@ -38889,6 +39349,395 @@ impl TrajectDb {
         qctx
     }
 
+    /// Configured `max_query_ms` timeout from [`DbConfig`].
+    #[inline]
+    pub(crate) fn configured_max_query_ms(&self) -> Option<u64> {
+        self.query_config.max_query_ms
+    }
+
+    /// Effective entry query memory floor in bytes (`ENTRY_QUERY_MEMORY_FLOOR_BYTES`, or the
+    /// per-instance test override when configured in unit tests).
+    #[inline]
+    fn effective_entry_memory_floor_bytes(&self) -> usize {
+        #[cfg(test)]
+        {
+            let ov = self.test_entry_memory_floor_override.load(Ordering::Acquire);
+            if ov > 0 {
+                return ov;
+            }
+        }
+        ENTRY_QUERY_MEMORY_FLOOR_BYTES
+    }
+
+    /// Base query memory limit `T` for a replicated log entry at `apply_level` on this DB.
+    #[inline]
+    pub(crate) fn effective_entry_memory_limit_bytes(&self, apply_level: u32) -> usize {
+        let configured = self.query_config.max_query_memory_bytes;
+        if apply_level >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT {
+            let floor = self.effective_entry_memory_floor_bytes();
+            if floor == ENTRY_QUERY_MEMORY_FLOOR_BYTES {
+                entry_query_memory_limit_bytes(configured)
+            } else if configured == 0 {
+                0
+            } else {
+                configured.max(floor)
+            }
+        } else {
+            configured
+        }
+    }
+
+    /// Resolve `(max_query_ms, max_query_memory_bytes, spill_memory_limit_bytes, trial_deadline)`
+    /// for a SQL statement executed through `query_inner_full`.
+    ///
+    /// - Active [`LeaderTrial`] takes precedence and keeps memory limit `T` (with spill threshold
+    ///   derived from `T`) and the trial deadline.
+    /// - Inside a replicated Multi-Raft log entry (including `ScopedWorkerPool` workers) at or
+    ///   above [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`], the statement memory
+    ///   limit is `4 * T` (`0` stays `0`) while `spill_memory_limit_bytes` stays at `Some(T)` so
+    ///   the switch to disk remains at `T / 2`.
+    /// - Direct queries, single-server migrations, snapshot installs below level 3, and
+    ///   replicated entries at levels 1-2 keep the configured `max_query_memory_bytes` unchanged.
+    fn resolve_stmt_query_limits(
+        &self,
+        is_copy_from: bool,
+        q_start: Instant,
+        active_trial: Option<&LeaderTrial>,
+    ) -> (Option<u64>, usize, Option<usize>, Option<Instant>) {
+        if let Some(trial) = active_trial {
+            let rem_ms = trial
+                .deadline
+                .map(|dl| dl.saturating_duration_since(q_start).as_millis() as u64);
+            return (rem_ms, trial.memory_limit_bytes, None, trial.deadline);
+        }
+        let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+        let ms = if is_copy_from
+            || fwd_level.is_some_and(|l| {
+                l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS
+            })
+        {
+            None
+        } else {
+            self.query_config.max_query_ms
+        };
+        let (mem, spill_base) = if let Some(lvl) = fwd_level
+            && lvl >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT
+        {
+            let base_t = self.effective_entry_memory_limit_bytes(lvl);
+            (entry_query_memory_room_bytes(base_t), Some(base_t))
+        } else {
+            (self.query_config.max_query_memory_bytes, None)
+        };
+        (ms, mem, spill_base, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_resolve_select_query_ctx(&self) -> QueryExecutionContext {
+        let q_start = Instant::now();
+        let active_trial = active_leader_trial();
+        let cancel_flag = active_trial
+            .as_ref()
+            .and_then(|t| t.cancel.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let (stmt_ms, stmt_mem, stmt_spill_base, trial_deadline) =
+            self.resolve_stmt_query_limits(false, q_start, active_trial.as_ref());
+        let mut qctx = QueryExecutionContext::new(stmt_ms, stmt_mem, Some(cancel_flag))
+            .with_start_deadline(q_start, stmt_ms);
+        if let Some(spill_base) = stmt_spill_base {
+            qctx = qctx.with_spill_memory_limit_bytes(spill_base);
+        }
+        if let Some(dl) = trial_deadline {
+            qctx.deadline = Some(dl);
+        }
+        qctx.shutdown = Some(self.shutdown_cancel_flag());
+        qctx.group_shutdown = active_trial.as_ref().and_then(|t| t.shutdown.clone());
+        qctx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_entry_memory_floor_bytes(&self, bytes: Option<usize>) {
+        self.test_entry_memory_floor_override
+            .store(bytes.unwrap_or(0), Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_test_leader_trial_run(&self) {
+        self.test_leader_trial_runs.fetch_add(1, Ordering::AcqRel);
+        let hook = self
+            .test_leader_trial_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_leader_trial_runs(&self) -> usize {
+        self.test_leader_trial_runs.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_test_leader_trial_runs(&self) {
+        self.test_leader_trial_runs.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_leader_trial_hook(&self, hook: Option<LeaderTrialHook>) {
+        *self
+            .test_leader_trial_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_leader_trial_query_hook(&self, hook: Option<LeaderTrialHook>) {
+        *self
+            .test_leader_trial_query_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    fn run_test_leader_trial_query_hook(&self) {
+        let hook = self
+            .test_leader_trial_query_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    /// Build a [`QueryExecutionContext`] for a Multi-Raft leader trial, honoring [`LeaderTrial`]
+    /// on the current thread first (memory limit `T`, trial deadline, cancel flag, and group
+    /// shutdown flag).
+    pub(crate) fn leader_trial_query_ctx(
+        &self,
+        active_database: Option<&str>,
+        branch: Option<&str>,
+        dialect: crate::query::lexer::SqlDialect,
+    ) -> QueryExecutionContext {
+        let now = Instant::now();
+        let (max_ms, max_mem, cancel, group_shutdown, explicit_deadline) =
+            if let Some(trial) = active_leader_trial() {
+                let rem_ms = trial
+                    .deadline
+                    .map(|dl| dl.saturating_duration_since(now).as_millis() as u64);
+                (
+                    rem_ms,
+                    trial.memory_limit_bytes,
+                    trial.cancel,
+                    trial.shutdown,
+                    trial.deadline,
+                )
+            } else {
+                (
+                    self.query_config.max_query_ms,
+                    self.query_config.max_query_memory_bytes,
+                    None,
+                    None,
+                    None,
+                )
+            };
+        let mut qctx = QueryExecutionContext::new(max_ms, max_mem, cancel)
+            .with_start_deadline(now, max_ms);
+        if let Some(dl) = explicit_deadline {
+            qctx.deadline = Some(dl);
+        }
+        if let Some(thresh) = self.query_config.query_spill_threshold_bytes {
+            qctx = qctx.with_spill(self.query_config.data_dir.clone(), thresh);
+            if let Ok(db) = self.inner.read() {
+                qctx = qctx.with_spill_key_ring(db.config.resolved_key_ring());
+            }
+        }
+        qctx.shutdown = Some(self.shutdown_cancel_flag());
+        qctx.group_shutdown = group_shutdown;
+        if let Some(db_name) = active_database {
+            qctx = qctx.with_active_database(db_name);
+        }
+        if let Some(br) = branch.map(str::trim).filter(|b| !b.is_empty() && *b != MAIN_BRANCH) {
+            qctx = qctx.with_branch(br);
+        }
+        if dialect == crate::query::lexer::SqlDialect::ClickHouse {
+            qctx = qctx.with_clickhouse_dialect(true);
+        }
+        qctx
+    }
+
+    /// Run a read-only SQL query during a Multi-Raft leader trial, going through
+    /// [`Self::query_inner_full`] so [`LeaderTrial`] controls memory, deadline, and cancellation.
+    pub(crate) fn query_for_leader_trial(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        active_database: Option<&str>,
+        branch: Option<&str>,
+        dialect: crate::query::lexer::SqlDialect,
+    ) -> Result<QueryResult> {
+        let cancel = active_leader_trial().and_then(|t| t.cancel);
+        self.query_inner_full(
+            sql,
+            role,
+            DEFAULT_TX_SESSION,
+            cancel,
+            false,
+            false,
+            active_database,
+            None,
+            false,
+            dialect,
+            None,
+            false,
+            false,
+            branch,
+            None,
+            None,
+            false,
+            None,
+        )
+    }
+
+    /// Read-only trial of `CREATE MATERIALIZED VIEW name AS <query_sql>`: performs the same
+    /// validation and body query as [`Self::create_materialized_view_as_role`] without writing
+    /// anything, dropping the rows.
+    pub(crate) fn try_create_materialized_view_query(
+        &self,
+        name: &str,
+        query_sql: &str,
+        role: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let (parsed, is_ch) = crate::query::executor::parse_view_sql_with_dialect(query_sql)?;
+        if !is_pure_select_stmt(&parsed) {
+            return Err(DbError::InvalidArgument(
+                "CREATE MATERIALIZED VIEW only permits pure SELECT / UNION read-only queries"
+                    .into(),
+            ));
+        }
+        let (caller_is_admin, caller_low) = self.role_admin_info(role)?;
+        let low_name = name.to_ascii_lowercase();
+        if is_builtin_table_name(&low_name) {
+            return Err(DbError::InvalidArgument(format!(
+                "cannot create materialized view '{name}': name conflicts with a built-in table"
+            )));
+        }
+        let existing_opt = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db.eval_lsm.user_table_exists(&low_name)? {
+                return Err(DbError::InvalidArgument(format!(
+                    "cannot create materialized view '{name}': name conflicts with an existing user table"
+                )));
+            }
+            db.eval_lsm.get_materialized_view(&low_name)?
+        };
+        if let Some(existing) = existing_opt
+            && !caller_is_admin
+            && existing.owner_role != caller_low
+        {
+            let can_reclaim_unowned_legacy = existing.owner_role.is_none()
+                && match role {
+                    None => true,
+                    Some(rname) => {
+                        let db = self
+                            .inner
+                            .read()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        db.eval_lsm
+                            .get_role(rname)?
+                            .is_some_and(|r| r.is_superuser || r.can_admin)
+                    }
+                };
+            if !can_reclaim_unowned_legacy {
+                return Err(DbError::InvalidArgument(format!(
+                    "permission denied: materialized view '{name}' is owned by another role"
+                )));
+            }
+        }
+        let res = if is_ch {
+            let (clean_sql, _) = crate::query::executor::strip_view_dialect_prefix(query_sql);
+            self.query_for_leader_trial(
+                clean_sql,
+                role,
+                None,
+                None,
+                crate::query::lexer::SqlDialect::ClickHouse,
+            )?
+        } else {
+            self.query_for_leader_trial(
+                query_sql,
+                role,
+                None,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+            )?
+        };
+        drop(res);
+        Ok(())
+    }
+
+    /// Read-only trial of `REFRESH MATERIALIZED VIEW name`: checks permission and runs the stored
+    /// view body as its owner without writing anything, dropping the rows.
+    pub(crate) fn try_refresh_materialized_view_query(
+        &self,
+        name: &str,
+        caller_role: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+        let existing = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            db.eval_lsm
+                .get_materialized_view(name)?
+                .ok_or_else(|| DbError::NotFound(format!("materialized view '{name}'")))?
+        };
+        let (caller_is_admin, caller_low) = self.role_admin_info(caller_role)?;
+        if !caller_is_admin && existing.owner_role != caller_low {
+            return Err(DbError::InvalidArgument(format!(
+                "permission denied: only the owner or an admin may refresh materialized view '{name}'"
+            )));
+        }
+        let (parsed, is_ch) =
+            crate::query::executor::parse_view_sql_with_dialect(&existing.query_sql)?;
+        if !is_pure_select_stmt(&parsed) {
+            return Err(DbError::InvalidArgument(
+                "materialized view contains non-SELECT query and cannot be refreshed".into(),
+            ));
+        }
+        let run_as_non_owner = existing.owner_role != caller_low;
+        let _clear_any_policy = run_as_non_owner
+            .then(|| crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(None));
+        let res = if is_ch {
+            let (clean_sql, _) =
+                crate::query::executor::strip_view_dialect_prefix(&existing.query_sql);
+            self.query_for_leader_trial(
+                clean_sql,
+                existing.owner_role.as_deref(),
+                None,
+                None,
+                crate::query::lexer::SqlDialect::ClickHouse,
+            )?
+        } else {
+            self.query_for_leader_trial(
+                &existing.query_sql,
+                existing.owner_role.as_deref(),
+                None,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+            )?
+        };
+        drop(_clear_any_policy);
+        drop(res);
+        Ok(())
+    }
+
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         self.query_inner_with_cancel(sql, None, DEFAULT_TX_SESSION, None, true, true)
     }
@@ -39485,8 +40334,6 @@ impl TrajectDb {
         let start_quiescent = self.span_memtable.in_flight_inserts() == 0;
         let cache_enabled = self.query_config.enable_query_cache;
         let cache_cap = self.query_config.query_cache_capacity;
-        let max_query_ms = self.query_config.max_query_ms;
-        let max_query_memory_bytes = self.query_config.max_query_memory_bytes;
         let session_has_tx = if self.active_tx_count.load(Ordering::Acquire) > 0 {
             let db = self
                 .inner
@@ -39636,24 +40483,37 @@ impl TrajectDb {
                     }
                 }
 
-                let cancel_flag = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                let stmt_max_query_ms =
-                    if matches!(stmt, crate::query::ast::Statement::CopyFrom { .. })
-                        || crate::cluster::apply_level::forwarded_apply_level().is_some_and(|l| {
-                            l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS
-                        })
-                    {
-                        None
-                    } else {
-                        max_query_ms
-                    };
+                let active_trial = active_leader_trial();
+                #[cfg(test)]
+                let in_leader_trial = active_trial.is_some();
+                let cancel_flag = cancel
+                    .or_else(|| active_trial.as_ref().and_then(|t| t.cancel.clone()))
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                let group_shutdown = active_trial.as_ref().and_then(|t| t.shutdown.clone());
+                let (
+                    stmt_max_query_ms,
+                    stmt_max_query_memory_bytes,
+                    stmt_spill_memory_limit_bytes,
+                    trial_deadline,
+                ) = self.resolve_stmt_query_limits(
+                    matches!(stmt, crate::query::ast::Statement::CopyFrom { .. }),
+                    q_start,
+                    active_trial.as_ref(),
+                );
                 let mut qctx = QueryExecutionContext::new(
                     stmt_max_query_ms,
-                    max_query_memory_bytes,
+                    stmt_max_query_memory_bytes,
                     Some(cancel_flag.clone()),
                 )
                 .with_start_deadline(q_start, stmt_max_query_ms);
+                if let Some(spill_base) = stmt_spill_memory_limit_bytes {
+                    qctx = qctx.with_spill_memory_limit_bytes(spill_base);
+                }
+                if let Some(dl) = trial_deadline {
+                    qctx.deadline = Some(dl);
+                }
                 qctx.shutdown = Some(self.shutdown_cancel_flag());
+                qctx.group_shutdown = group_shutdown;
                 if let Some(db_name) = active_database {
                     qctx = qctx.with_active_database(db_name);
                 }
@@ -39740,6 +40600,10 @@ impl TrajectDb {
                     map: self.active_queries.clone(),
                     query_id,
                 };
+                #[cfg(test)]
+                if in_leader_trial {
+                    self.run_test_leader_trial_query_hook();
+                }
                 let is_non_select_mutation = !is_pure_select_stmt(&stmt);
                 let insert_values =
                     matches!(stmt, crate::query::ast::Statement::InsertInto { .. });
@@ -43230,24 +44094,14 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
-    /// Import materialized shard rows without re-estimating historical costs, running at the
-    /// caller's current apply level. Standalone, rebalancer, and level-2
-    /// `/api/v1/internal/shard/import` callers therefore consult and update the durable LWW
-    /// tombstone store normally, while the two Multi-Raft snapshot install call sites enter a
-    /// level-1 `ApplyLevelScope` so pre-adoption level-1 tombstone rows in a snapshot never seed
-    /// the durable store (durable tombstones are reconciled explicitly from snapshot metadata).
-    pub(crate) fn import_stored_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
-        let (live_ids, _) =
-            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
-        Ok(live_ids)
-    }
-
     /// Import rebalanced shard rows whose source-cleared columns and source write-epoch stamps
     /// were already normalized at export time (`export_rebalanced_spans_page_for_key`).
     /// When apply level 2+ write-epoch semantics are active and this target shard has a non-zero
     /// `spans` clear epoch, re-stamps non-deleted rows with the target shard's current epoch so
     /// surviving attributes stay visible under the target's existing clears while still being
-    /// masked by any future `CLEAR COLUMN` on the target.
+    /// masked by any future `CLEAR COLUMN` on the target. Always runs target-side PII redaction
+    /// under the active apply level (v1.13.2 rules at levels 1-2, current rules at level 3 and on
+    /// single nodes) so unmasked rows from an unmasked source or prior window are masked on move.
     pub fn import_rebalanced_spans(&self, spans: Vec<Span>) -> Result<Vec<(TraceId, SpanId)>> {
         self.import_rebalanced_spans_if_erase_seq(spans, None)
     }
@@ -43292,17 +44146,22 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
-    /// Streaming snapshot span import: when `bulk` is true, skips in-memory full-text and
-    /// auto-sketch HNSW population (marking `fulltext_complete = false` so BM25/MATCHES queries
-    /// transparently stream over all hydrated spans) while preserving explicit embeddings.
+    /// Streaming or single-payload snapshot span import: when `bulk` is true, skips in-memory
+    /// full-text and auto-sketch HNSW population (marking `fulltext_complete = false` so
+    /// BM25/MATCHES queries transparently stream over all hydrated spans) while preserving
+    /// explicit embeddings. Snapshots taken at or above `LEVEL_OPENAI_CHAT_INPUT` skip PII
+    /// re-redaction so already-stored rows stay bit-identical to the leader even while the
+    /// snapshot span import runs inside the level-1 tombstone scope.
     pub(crate) fn import_stored_spans_for_snapshot(
         &self,
         spans: Vec<Span>,
         bulk: bool,
+        snap_apply_level: u32,
     ) -> Result<Vec<(TraceId, SpanId)>> {
         if spans.is_empty() {
             return Ok(Vec::new());
         }
+        let skip_pii = snap_apply_level >= crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
         if bulk {
             if let Ok(db) = self.inner.read()
                 && let Ok(mut idx) = db.indexes.write()
@@ -43310,12 +44169,26 @@ impl TrajectDb {
                 idx.fulltext_complete = false;
                 idx.sketches_current = false;
             }
-            let (live_ids, _) =
-                self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::SnapshotBulk, None)?;
+            let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
+                spans,
+                &[],
+                SpanWriteSource::SnapshotBulk,
+                LwwIngestOptions {
+                    skip_pii_redaction: skip_pii,
+                    ..Default::default()
+                },
+            )?;
             return Ok(live_ids);
         }
-        let (live_ids, _) =
-            self.ingest_spans_lww_inner(spans, &[], SpanWriteSource::StoredRow, None)?;
+        let (live_ids, _) = self.ingest_spans_lww_inner_with_options(
+            spans,
+            &[],
+            SpanWriteSource::StoredRow,
+            LwwIngestOptions {
+                skip_pii_redaction: skip_pii,
+                ..Default::default()
+            },
+        )?;
         Ok(live_ids)
     }
 
@@ -44569,7 +45442,10 @@ impl TrajectDb {
         }
         // Single-point span PII redaction BEFORE LWW dedup, WAL, stateless S3, memtable,
         // tombstones, MVs, rollups, alerts, or secondary/FST indexing.
-        if self.ingest_flags.enable_pii_redaction {
+        // Already-stored rows from level-3+ snapshots skip re-redaction so followers stay
+        // bit-identical to their leader; rebalanced shard imports always pass
+        // `skip_pii_redaction = false` and re-run target-side redaction.
+        if self.ingest_flags.enable_pii_redaction && !options.skip_pii_redaction {
             let mut lww_pii = 0u64;
             for sp in &mut spans {
                 lww_pii += redact_span_pii(sp);
@@ -59953,6 +60829,32 @@ impl TrajectDb {
         Ok(active)
     }
 
+    /// Snapshot local read-only / keyring block inputs from an already-held `&DbInner` lock so
+    /// span `DELETE` copy-error checks never re-acquire `self.inner`.
+    pub(crate) fn span_delete_local_block_state(&self, db: &DbInner) -> SpanDeleteLocalBlockState {
+        SpanDeleteLocalBlockState {
+            read_only: self.read_only,
+            forced_read_only: Arc::clone(&self.forced_read_only),
+            tde_required: Arc::clone(&self.tde_required),
+            resolved_key_ring: db.config.resolved_key_ring(),
+        }
+    }
+
+    /// Snapshot local read-only / keyring block inputs before acquiring the engine write lock.
+    pub(crate) fn span_delete_local_block_state_unlocked(&self) -> SpanDeleteLocalBlockState {
+        let resolved_key_ring = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|db| db.config.resolved_key_ring());
+        SpanDeleteLocalBlockState {
+            read_only: self.read_only,
+            forced_read_only: Arc::clone(&self.forced_read_only),
+            tde_required: Arc::clone(&self.tde_required),
+            resolved_key_ring,
+        }
+    }
+
     /// Return `true` when this database instance is blocked from persisting writes by its own
     /// local state: read-only mode, a locked or unavailable master key ring, a store-local key
     /// ring handle missing a required master key, or an unreadable lock on any of those states.
@@ -71801,6 +72703,18 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))
     }
 
+    /// Bounded read of [`Self::external_lake_catalog`]; returns `Ok(None)` when busy after
+    /// `timeout` and `Err(DbError::LockPoisoned)` if the lock is poisoned.
+    pub(crate) fn external_lake_catalog_bounded(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Arc<ExternalTableCatalog>>> {
+        match try_read_bounded(&self.external_lake_catalog, timeout)? {
+            TryReadTimed::Guard(g) => Ok(Some(Arc::clone(&*g))),
+            TryReadTimed::Busy => Ok(None),
+        }
+    }
+
     /// Register a tenant-isolated external Parquet or Iceberg v2 table in the persistent KMS-encrypted
     /// `TEXT01` catalog, validating the URI fail-closed against `self.external_access_policy`.
     pub fn register_external_lake_table(
@@ -72302,6 +73216,7 @@ struct LwwIngestOptions<'a> {
     allow_equal_version_replace: Option<&'a HashSet<SpanLwwKey>>,
     if_erase_seq: Option<u64>,
     keep_newer: bool,
+    skip_pii_redaction: bool,
 }
 
 /// Return value of [`TrajectDb::ingest_spans_lww_with_guard`] carrying committed IDs, applied
@@ -78634,7 +79549,7 @@ mod tests {
             .collect();
 
         // 2. Real snapshot install order (both single-payload and streamed snapshot installs now
-        //    install `builtin_schema_extensions_json` BEFORE `import_stored_spans`): receiver
+        //    install `builtin_schema_extensions_json` BEFORE `import_stored_spans_for_snapshot`): receiver
         //    starts at `span_clear_epoch == 0`, installs extensions -> epoch 1, then imports.
         {
             let db_snap = TrajectDb::open(DbConfig::new(&dir_snap)).unwrap();
@@ -78643,7 +79558,7 @@ mod tests {
                 .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())
                 .unwrap();
             assert_eq!(db_snap.span_clear_epoch.load(Ordering::Acquire), 1);
-            db_snap.import_stored_spans(imported.clone()).unwrap();
+            db_snap.import_stored_spans_for_snapshot(imported.clone(), false, 2).unwrap();
 
             assert_eq!(db_live.search_fulltext("1", 10).unwrap().len(), 0);
             assert_eq!(
@@ -78711,7 +79626,7 @@ mod tests {
             {
                 let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(1);
                 db_l1
-                    .import_stored_spans(vec![imported[0].clone()])
+                    .import_stored_spans_for_snapshot(vec![imported[0].clone()], false, 1)
                     .unwrap();
             }
             assert_eq!(
@@ -78801,7 +79716,7 @@ mod tests {
             assert_eq!(db_legacy_snap.span_clear_epoch(), 0);
             {
                 let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(2);
-                db_legacy_snap.import_stored_spans(legacy_stored).unwrap();
+                db_legacy_snap.import_stored_spans_for_snapshot(legacy_stored, false, 2).unwrap();
             }
             assert_eq!(
                 db_legacy_snap.search_fulltext("5", 10).unwrap().len(),
@@ -81057,7 +81972,7 @@ mod tests {
         // 1. Stored-row import (shard rebalance backfill & Multi-Raft snapshot install):
         // Flush a sole `'' = 'Y'` span with client `tenant_id = 'B'`, export hydrated rows from
         // storage (where the transient override is no longer in memory), and import them into a
-        // target DB with active B and Y rules via `import_stored_spans`. Neither B nor Y fires.
+        // target DB with active B and Y rules via `import_stored_spans_for_snapshot`. Neither B nor Y fires.
         let tid_rebal = TraceId::new_random();
         {
             let db_src = TrajectDb::open(DbConfig::new(&dir_src)).unwrap();
@@ -81108,7 +82023,7 @@ mod tests {
                     .create_rule(mk_rule(rname, tenant), true)
                     .unwrap();
             }
-            let imported = db_dst.import_stored_spans(wire).unwrap();
+            let imported = db_dst.import_rebalanced_spans(wire).unwrap();
             assert_eq!(imported.len(), 1);
             let stored_dst = db_dst.get_trace_spans(&tid_rebal).unwrap();
             assert_eq!(stored_dst.len(), 1);
@@ -81118,14 +82033,14 @@ mod tests {
                     .streaming_alerts
                     .alert_history(Some("B"), 0, 10)
                     .is_empty(),
-                "import_stored_spans must not fire alerts for tenant B"
+                "import_stored_spans_for_snapshot must not fire alerts for tenant B"
             );
             assert!(
                 db_dst
                     .streaming_alerts
                     .alert_history(Some("Y"), 0, 10)
                     .is_empty(),
-                "import_stored_spans must not re-fire historical alerts on target"
+                "import_stored_spans_for_snapshot must not re-fire historical alerts on target"
             );
         }
 
@@ -93646,5 +94561,206 @@ mod tests {
             drop(db);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn replicate_from_leader_keeps_legacy_clean_rows_deletable_and_masks_unmasked_with_new_rules() {
+        use crate::cluster::apply_level::with_legacy_chat_input;
+        use crate::codec::json::JsonValue;
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wal_repl_pii_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let api_key = "sk-proj-1234567890abcdefghijklmnop";
+
+        // Part A: A v1.13.2-style leader with `--pii-redact` wrote a row containing `\n<api_key>`
+        // (old rules changed nothing on it), then deleted it with a predicate DELETE.
+        // The upgraded follower with `--pii-redact` must keep the row byte-identical to the leader
+        // so the replicated DELETE finds and removes it.
+        let mut leader_cfg = DbConfig::new(dir.join("leader_a"));
+        leader_cfg.enable_pii_redaction = true;
+        leader_cfg.auto_sketch_embeddings = false;
+        leader_cfg.async_secondary_indexing = false;
+        let leader_a = TrajectDb::open(leader_cfg).unwrap();
+
+        let tid_a = TraceId::new_random();
+        let mut sp_a = Span { trace_id: tid_a, span_id: SpanId::new_random(), name: "legacy-clean-row".into(), ..Span::default() };
+        sp_a.start_ns = 1_700_000_000_000_000_000;
+        sp_a.end_ns = 1_700_000_000_100_000_000;
+        sp_a.attributes.insert(
+            "input".into(),
+            JsonValue::String(format!(r#"{{"note":"line\n{api_key}"}}"#)),
+        );
+        with_legacy_chat_input(true, || {
+            leader_a.ingest_spans(vec![sp_a]).unwrap();
+        });
+        let leader_srv_a =
+            crate::server::http::spawn_server(leader_a.clone(), "127.0.0.1:0", 2).unwrap();
+
+        let mut fol_cfg_a = DbConfig::new(dir.join("follower_a"));
+        fol_cfg_a.enable_pii_redaction = true;
+        fol_cfg_a.auto_sketch_embeddings = false;
+        fol_cfg_a.async_secondary_indexing = false;
+        let follower_a = TrajectDb::open(fol_cfg_a).unwrap();
+
+        let applied1 = follower_a
+            .replicate_from_leader(&format!("http://{}", leader_srv_a.addr))
+            .unwrap();
+        assert!(applied1 >= 1);
+        assert_eq!(follower_a.get_trace_spans(&tid_a).unwrap().len(), 1);
+        // Stored bytes must match the leader because old rules changed nothing.
+        assert_eq!(
+            follower_a.get_trace_spans(&tid_a).unwrap()[0].attributes.get("input"),
+            leader_a.get_trace_spans(&tid_a).unwrap()[0].attributes.get("input"),
+            "follower must preserve legacy-clean row unchanged so bytes match leader"
+        );
+
+        // Now predicate-DELETE on leader and replicate the SpanDelete WAL record to follower.
+        leader_a
+            .query(&format!("DELETE FROM spans WHERE trace_id = '{}'", tid_a.to_hex()))
+            .unwrap();
+        assert!(leader_a.get_trace_spans(&tid_a).unwrap().is_empty());
+        let applied2 = follower_a
+            .replicate_from_leader(&format!("http://{}", leader_srv_a.addr))
+            .unwrap();
+        assert!(applied2 >= 1);
+        assert!(
+            follower_a.get_trace_spans(&tid_a).unwrap().is_empty(),
+            "replicated predicate DELETE must match and remove the row on the follower"
+        );
+        drop(leader_srv_a);
+
+        // Part B: A leader WITHOUT masking stored an unmasked row carrying an email, `\n<api_key>`,
+        // and `\n@app.route('/x')`. Old rules WOULD change it (email), so the follower masks it
+        // with the NEW rules: both email and `\n<api_key>` are masked, while `\n@app.route('/x')`
+        // stays intact!
+        let mut leader_cfg_b = DbConfig::new(dir.join("leader_b"));
+        leader_cfg_b.enable_pii_redaction = false;
+        leader_cfg_b.auto_sketch_embeddings = false;
+        leader_cfg_b.async_secondary_indexing = false;
+        let leader_b = TrajectDb::open(leader_cfg_b).unwrap();
+
+        let tid_b = TraceId::new_random();
+        let mut sp_b = Span { trace_id: tid_b, span_id: SpanId::new_random(), name: "unmasked-leader-row".into(), ..Span::default() };
+        sp_b.start_ns = 1_700_000_001_000_000_000;
+        sp_b.end_ns = 1_700_000_001_100_000_000;
+        sp_b.attributes.insert(
+            "input".into(),
+            JsonValue::String(format!(
+                r#"{{"email":"alice@example.com","key":"line\n{api_key}","code":"def f():\n@app.route('/x')"}}"#
+            )),
+        );
+        leader_b.ingest_spans(vec![sp_b]).unwrap();
+        let leader_srv_b =
+            crate::server::http::spawn_server(leader_b.clone(), "127.0.0.1:0", 2).unwrap();
+
+        let mut fol_cfg_b = DbConfig::new(dir.join("follower_b"));
+        fol_cfg_b.enable_pii_redaction = true;
+        fol_cfg_b.auto_sketch_embeddings = false;
+        fol_cfg_b.async_secondary_indexing = false;
+        let follower_b = TrajectDb::open(fol_cfg_b).unwrap();
+
+        let applied_b = follower_b
+            .replicate_from_leader(&format!("http://{}", leader_srv_b.addr))
+            .unwrap();
+        assert!(applied_b >= 1);
+        let stored_b = follower_b.get_trace_spans(&tid_b).unwrap();
+        assert_eq!(stored_b.len(), 1);
+        let inp_b = stored_b[0]
+            .attributes
+            .get("input")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(!inp_b.contains("alice@example.com"), "email must be masked: {inp_b}");
+        assert!(!inp_b.contains(api_key), "key after \\n must be masked with new rules: {inp_b}");
+        assert!(inp_b.contains("[REDACTED_EMAIL]"), "missing email marker: {inp_b}");
+        assert!(inp_b.contains("[REDACTED_API_KEY]"), "missing key marker: {inp_b}");
+        assert!(
+            inp_b.contains(r"\n@app.route('/x')"),
+            "code decorator must remain intact under new rules: {inp_b}"
+        );
+
+        drop((leader_srv_b, leader_a, follower_a, leader_b, follower_b));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promote_expected_version_moved() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_promote_ver_{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let tid = TraceId([0x44; 16]);
+        let ds_json = crate::codec::json::parse(&format!(
+            r#"{{"name":"ver_ds","items":[{{"item_id":"i1","source_trace_id":"{}"}}]}}"#,
+            tid.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(DatasetSnapshot::from_json(&ds_json).unwrap())
+            .unwrap();
+
+        // Expected None when v1 already exists -> returns None without writing.
+        assert!(
+            db.promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d", Some(None))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.get_dataset("ver_ds", None).unwrap().unwrap().version, 1);
+
+        // Expected Some(2) when latest is v1 -> returns None without writing.
+        assert!(
+            db.promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d", Some(Some(2)))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.get_dataset("ver_ds", None).unwrap().unwrap().version, 1);
+
+        // Expected Some(1) matches latest -> writes v2 cleanly.
+        let snap = db
+            .promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d", Some(Some(1)))
+            .unwrap()
+            .expect("matching version must succeed");
+        assert_eq!(snap.version, 2);
+        assert_eq!(db.get_dataset("ver_ds", None).unwrap().unwrap().version, 2);
+        let gen_after_v2 = db.dataset_mutation_gen("ver_ds").unwrap();
+        assert!(gen_after_v2 > 0);
+        let sib_gen_before = db.dataset_mutation_gen("ver_ds:variant").unwrap();
+
+        // Storing another dataset (whose name contains `:`) advances its own hashed counter
+        // without moving `ver_ds`.
+        let sib_json = crate::codec::json::parse(&format!(
+            r#"{{"name":"ver_ds:variant","version":9,"items":[{{"item_id":"s1","source_trace_id":"{}"}}]}}"#,
+            tid.to_hex()
+        ))
+        .unwrap();
+        db.put_dataset(DatasetSnapshot::from_json(&sib_json).unwrap())
+            .unwrap();
+        assert_eq!(db.dataset_mutation_gen("ver_ds").unwrap(), gen_after_v2);
+        assert!(db.dataset_mutation_gen("ver_ds:variant").unwrap() > sib_gen_before);
+
+        // Flush to SST: reading `dataset_mutation_gen` performs zero SST block reads,
+        // compaction/flush leaves the counter unchanged, and writing v3 advances it.
+        db.flush().unwrap();
+        let sst_reads_before = crate::storage::eval_lsm::eval_lsm_sst_block_read_count();
+        assert_eq!(db.dataset_mutation_gen("ver_ds").unwrap(), gen_after_v2);
+        assert_eq!(
+            crate::storage::eval_lsm::eval_lsm_sst_block_read_count(),
+            sst_reads_before
+        );
+        let snap3 = db
+            .promote_dataset_with_ids_if_version("ver_ds", Vec::new(), "d3", Some(Some(2)))
+            .unwrap()
+            .expect("v3 after flush must succeed");
+        assert_eq!(snap3.version, 3);
+        assert!(db.dataset_mutation_gen("ver_ds").unwrap() > gen_after_v2);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

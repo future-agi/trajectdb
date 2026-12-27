@@ -1192,3 +1192,825 @@ fn e2e_standalone_migration_uses_level_3_rules() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+fn commit_spans_cmd(
+    nodes: &[Option<Arc<MultiRaftClusterNode>>],
+    spans: &[trajectdb::model::span::Span],
+) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let (leader_idx, _) = wait_for_leader(nodes, Duration::from_secs(6));
+        let group = nodes[leader_idx]
+            .as_ref()
+            .expect("leader present")
+            .shard_group(0)
+            .expect("shard 0 group");
+        let last_err = match group.propose_cmd_local(MultiRaftCmd::from_spans(0, spans), None) {
+            Ok(Ok((idx, term, n))) => {
+                match group.wait_for_commit(idx, term, n, Duration::from_secs(5)) {
+                    Ok(_) => return idx,
+                    Err(e) => format!("wait_for_commit: {e:?}"),
+                }
+            }
+            Ok(Err(e)) => format!("propose inner: {e:?}"),
+            Err(e) => format!("propose outer: {e:?}"),
+        };
+        assert!(
+            Instant::now() < deadline,
+            "failed to commit spans (last_err={last_err})"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn make_bool_attr_span(
+    seed: u8,
+    model: &str,
+    cache_hit: bool,
+    version: Option<i64>,
+) -> trajectdb::model::span::Span {
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+
+    let mut sp = Span {
+        trace_id: TraceId([seed; 16]),
+        span_id: SpanId([seed, 2, 0, 0, 0, 0, 0, 1]),
+        name: format!("bool_span_{seed}"),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        model: model.to_string(),
+        cost_usd: 0.1,
+        start_ns: 1_700_000_000_000_000_000 + u64::from(seed) * 1_000,
+        end_ns: 1_700_000_000_000_000_500 + u64::from(seed) * 1_000,
+        ..Default::default()
+    };
+    sp.attributes
+        .insert("cache_hit".to_string(), JsonValue::Bool(cache_hit));
+    if let Some(v) = version {
+        sp.attributes
+            .insert("_version".to_string(), JsonValue::Int(v));
+    }
+    sp
+}
+
+#[test]
+fn e2e_apply_level_3_sum_avg_stored_bool_spans() {
+    let assert_near = |label: &str, val: &JsonValue, expected: f64| {
+        let got = val
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label}: expected numeric {expected}, got {val:?}"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{label}: expected {expected}, got {got}"
+        );
+    };
+
+    // --- Part A: Level 1 cluster preserves v1.13.2 behavior ---
+    let dir_l1 = make_temp_dir("sum_avg_bool_l1");
+    let addrs_l1: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+    let mut nodes_l1: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut dbs_l1: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for &(id, ref addr) in &addrs_l1 {
+        let (node, db) = spawn_replica(&dir_l1, id, addr, &addrs_l1, Some(1));
+        nodes_l1.push(Some(node));
+        dbs_l1.push(Some(db));
+    }
+    wait_all_apply_level(&nodes_l1, 1, Duration::from_secs(10));
+
+    commit_sql(
+        &nodes_l1,
+        "CREATE TABLE bool_out_l1 (id BIGINT, s DOUBLE, a DOUBLE)",
+    );
+    commit_sql(
+        &nodes_l1,
+        "INSERT INTO bool_out_l1 VALUES (1, NULL, NULL), (2, NULL, NULL), (3, NULL, NULL), (4, NULL, NULL)",
+    );
+    let idx = commit_spans_cmd(
+        &nodes_l1,
+        &[
+            make_bool_attr_span(1, "l1", true, None),
+            make_bool_attr_span(2, "l1", true, None),
+            make_bool_attr_span(3, "l1", false, None),
+        ],
+    );
+    wait_all_applied(&nodes_l1, idx, Duration::from_secs(10));
+
+    // Level 1 before flush (no duplicate removal): stores (NULL, NULL) matching v1.13.2.
+    let idx = commit_sql(
+        &nodes_l1,
+        "UPDATE bool_out_l1 SET s = (SELECT sum(cache_hit) FROM spans), a = (SELECT avg(cache_hit) FROM spans) WHERE id = 1",
+    );
+    wait_all_applied(&nodes_l1, idx, Duration::from_secs(10));
+
+    // Flush all replicas, then repeat at level 1 after flush.
+    for db in dbs_l1.iter().flatten() {
+        db.flush().expect("flush l1 replica");
+    }
+    let idx = commit_sql(
+        &nodes_l1,
+        "UPDATE bool_out_l1 SET s = (SELECT sum(cache_hit) FROM spans), a = (SELECT avg(cache_hit) FROM spans) WHERE id = 2",
+    );
+    wait_all_applied(&nodes_l1, idx, Duration::from_secs(10));
+
+    // Activate read-time duplicate removal on every level-1 replica via direct ingest_spans with
+    // versioned duplicates so live spans remain (true, true, false) while queries take the whole-row
+    // path, matching v1.13.2 level-1 behavior (sum=2 via ExactSumAcc, avg=NULL via legacy float branch).
+    for db in dbs_l1.iter().flatten() {
+        db.ingest_spans(vec![
+            make_bool_attr_span(3, "l1", false, Some(1)),
+            make_bool_attr_span(3, "l1", false, Some(2)),
+        ])
+        .expect("ingest versioned duplicate spans on l1 replica");
+    }
+    let idx = commit_sql(
+        &nodes_l1,
+        "UPDATE bool_out_l1 SET s = (SELECT sum(cache_hit) FROM spans), a = (SELECT avg(cache_hit) FROM spans) WHERE id = 3",
+    );
+    wait_all_applied(&nodes_l1, idx, Duration::from_secs(10));
+    for db in dbs_l1.iter().flatten() {
+        db.flush().expect("flush l1 dup replica");
+    }
+    let idx = commit_sql(
+        &nodes_l1,
+        "UPDATE bool_out_l1 SET s = (SELECT sum(cache_hit) FROM spans), a = (SELECT avg(cache_hit) FROM spans) WHERE id = 4",
+    );
+    wait_all_applied(&nodes_l1, idx, Duration::from_secs(10));
+
+    for (i, db) in dbs_l1.iter().flatten().enumerate() {
+        let rows = db
+            .query("SELECT id, s, a FROM bool_out_l1 ORDER BY id")
+            .expect("query bool_out_l1")
+            .rows;
+        assert_eq!(
+            rows[0],
+            vec![JsonValue::Int(1), JsonValue::Null, JsonValue::Null],
+            "l1 node {i} id=1"
+        );
+        assert_eq!(
+            rows[1],
+            vec![JsonValue::Int(2), JsonValue::Null, JsonValue::Null],
+            "l1 node {i} id=2"
+        );
+        assert_near(&format!("l1 node {i} id=3 sum"), &rows[2][1], 2.0);
+        assert_eq!(rows[2][2], JsonValue::Null, "l1 node {i} id=3 avg");
+        assert_near(&format!("l1 node {i} id=4 sum"), &rows[3][1], 2.0);
+        assert_eq!(rows[3][2], JsonValue::Null, "l1 node {i} id=4 avg");
+    }
+    for n in nodes_l1.into_iter().flatten() {
+        n.stop();
+    }
+    drop(dbs_l1);
+    let _ = fs::remove_dir_all(&dir_l1);
+
+    // --- Part B: Rolling upgrade Level 2 -> Level 3 ---
+    let dir = make_temp_dir("sum_avg_bool_l2_to_l3");
+    let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+    let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+    for &(id, ref addr) in &addrs {
+        let override_max = (id == 3).then_some(2);
+        let (node, db) = spawn_replica(&dir, id, addr, &addrs, override_max);
+        nodes.push(Some(node));
+        dbs.push(Some(db));
+    }
+    wait_all_apply_level(&nodes, 2, Duration::from_secs(10));
+
+    commit_sql(
+        &nodes,
+        "CREATE TABLE bool_out (id BIGINT, s DOUBLE, a DOUBLE)",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO bool_out VALUES \
+         (1, NULL, NULL), (2, NULL, NULL), (3, NULL, NULL), (4, NULL, NULL), \
+         (5, NULL, NULL), (6, NULL, NULL), (7, NULL, NULL)",
+    );
+    let idx = commit_spans_cmd(
+        &nodes,
+        &[
+            make_bool_attr_span(11, "base", true, None),
+            make_bool_attr_span(12, "base", true, None),
+            make_bool_attr_span(13, "base", false, None),
+        ],
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // Level 2 (before flush, no duplicate removal): stores (NULL, NULL) matching v1.13.2.
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE bool_out SET s = (SELECT sum(cache_hit) FROM spans WHERE model = 'base'), \
+                             a = (SELECT avg(cache_hit) FROM spans WHERE model = 'base') WHERE id = 1",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // Flush all replicas, then repeat at level 2 after flush.
+    for db in dbs.iter().flatten() {
+        db.flush().expect("flush l2 replica");
+    }
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE bool_out SET s = (SELECT sum(cache_hit) FROM spans WHERE model = 'base'), \
+                             a = (SELECT avg(cache_hit) FROM spans WHERE model = 'base') WHERE id = 2",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db
+            .query("SELECT id, s, a FROM bool_out WHERE id IN (1, 2) ORDER BY id")
+            .expect("query bool_out l2")
+            .rows;
+        assert_eq!(
+            rows[0],
+            vec![JsonValue::Int(1), JsonValue::Null, JsonValue::Null],
+            "l2 node {i} id=1"
+        );
+        assert_eq!(
+            rows[1],
+            vec![JsonValue::Int(2), JsonValue::Null, JsonValue::Null],
+            "l2 node {i} id=2"
+        );
+    }
+
+    // Upgrade replica 3 to level 3 -> cluster adopts apply level 3.
+    if let Some(n3) = nodes[2].take() {
+        n3.stop();
+    }
+    dbs[2] = None;
+    let (n3_up, db3_up) = spawn_replica(&dir, 3, &addrs[2].1, &addrs, None);
+    nodes[2] = Some(n3_up);
+    dbs[2] = Some(db3_up);
+    wait_all_apply_level(&nodes, 3, Duration::from_secs(10));
+
+    // Level 3 (no duplicate removal, already flushed): stores (2, 2/3).
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE bool_out SET s = (SELECT sum(cache_hit) FROM spans WHERE model = 'base'), \
+                             a = (SELECT avg(cache_hit) FROM spans WHERE model = 'base') WHERE id = 3",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // Level 3 (no duplicate removal, fresh unflushed spans -> before flush & after flush): stores (2, 2/3).
+    let idx = commit_spans_cmd(
+        &nodes,
+        &[
+            make_bool_attr_span(21, "fresh", true, None),
+            make_bool_attr_span(22, "fresh", true, None),
+            make_bool_attr_span(23, "fresh", false, None),
+        ],
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE bool_out SET s = (SELECT sum(cache_hit) FROM spans WHERE model = 'fresh'), \
+                             a = (SELECT avg(cache_hit) FROM spans WHERE model = 'fresh') WHERE id = 4",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    for db in dbs.iter().flatten() {
+        db.flush().expect("flush l3 fresh replica");
+    }
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE bool_out SET s = (SELECT sum(cache_hit) FROM spans WHERE model = 'fresh'), \
+                             a = (SELECT avg(cache_hit) FROM spans WHERE model = 'fresh') WHERE id = 5",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // Level 3 (WITH duplicate removal active on replica 0 only first, then all replicas, before
+    // flush & after flush): both whole-row dedup and vectorized replicas must store (2, 2/3).
+    dbs[0]
+        .as_ref()
+        .expect("replica 0")
+        .ingest_spans(vec![
+            make_bool_attr_span(23, "fresh", false, Some(1)),
+            make_bool_attr_span(23, "fresh", false, Some(2)),
+        ])
+        .expect("activate LWW dedup on replica 0");
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE bool_out SET s = (SELECT sum(cache_hit) FROM spans WHERE model = 'fresh'), \
+                             a = (SELECT avg(cache_hit) FROM spans WHERE model = 'fresh') WHERE id = 6",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    for db in dbs.iter().flatten().skip(1) {
+        db.ingest_spans(vec![
+            make_bool_attr_span(23, "fresh", false, Some(1)),
+            make_bool_attr_span(23, "fresh", false, Some(2)),
+        ])
+        .expect("activate LWW dedup on remaining replicas");
+    }
+    for db in dbs.iter().flatten() {
+        db.flush().expect("flush l3 dup replica");
+    }
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE bool_out SET s = (SELECT sum(cache_hit) FROM spans WHERE model = 'fresh'), \
+                             a = (SELECT avg(cache_hit) FROM spans WHERE model = 'fresh') WHERE id = 7",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db
+            .query("SELECT id, s, a FROM bool_out ORDER BY id")
+            .expect("query bool_out l3")
+            .rows;
+        assert_eq!(rows.len(), 7);
+        assert_eq!(
+            rows[0],
+            vec![JsonValue::Int(1), JsonValue::Null, JsonValue::Null]
+        );
+        assert_eq!(
+            rows[1],
+            vec![JsonValue::Int(2), JsonValue::Null, JsonValue::Null]
+        );
+        for (row_idx, row) in rows.iter().enumerate().take(7).skip(2) {
+            let rid = row_idx + 1;
+            assert_near(&format!("l3 node {i} id={rid} sum"), &row[1], 2.0);
+            assert_near(&format!("l3 node {i} id={rid} avg"), &row[2], 2.0 / 3.0);
+        }
+    }
+
+    for n in nodes.into_iter().flatten() {
+        n.stop();
+    }
+    drop(dbs);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_standalone_migration_avg_stored_bool_spans() {
+    let assert_near = |label: &str, val: &JsonValue, expected: f64| {
+        let got = val
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label}: expected numeric {expected}, got {val:?}"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{label}: expected {expected}, got {got}"
+        );
+    };
+
+    // Case 1: Standalone migration without duplicate spans (vectorized span agg path).
+    let dir_vec = make_temp_dir("standalone_mig_bool_vec");
+    let db_vec = TrajectDb::open(DbConfig::new(&dir_vec)).expect("open db_vec");
+    db_vec
+        .query("CREATE TABLE mig_bool (id BIGINT, s DOUBLE, a DOUBLE, aif DOUBLE)")
+        .expect("create mig_bool");
+    db_vec
+        .query("INSERT INTO mig_bool VALUES (1, NULL, NULL, NULL), (2, NULL, NULL, NULL)")
+        .expect("insert mig_bool");
+    db_vec
+        .ingest_spans(vec![
+            make_bool_attr_span(31, "m", true, None),
+            make_bool_attr_span(32, "m", true, None),
+            make_bool_attr_span(33, "m", false, None),
+        ])
+        .expect("ingest spans");
+
+    let mig_dir_1 = dir_vec.join("mig1");
+    fs::create_dir_all(&mig_dir_1).expect("mkdir mig1");
+    fs::write(
+        mig_dir_1.join("0001_unflushed.sql"),
+        "UPDATE mig_bool SET s = (SELECT sum(cache_hit) FROM spans), \
+                             a = (SELECT avg(cache_hit) FROM spans), \
+                             aif = (SELECT avgIf(cache_hit, cost_usd >= 0) FROM spans) WHERE id = 1;\n",
+    )
+    .expect("write 0001");
+    db_vec
+        .apply_migrations_dir(&mig_dir_1, None)
+        .expect("apply mig 1");
+    db_vec.flush().expect("flush db_vec");
+    fs::write(
+        mig_dir_1.join("0002_flushed.sql"),
+        "UPDATE mig_bool SET s = (SELECT sum(cache_hit) FROM spans), \
+                             a = (SELECT avg(cache_hit) FROM spans), \
+                             aif = (SELECT avgIf(cache_hit, cost_usd >= 0) FROM spans) WHERE id = 2;\n",
+    )
+    .expect("write 0002");
+    db_vec
+        .apply_migrations_dir(&mig_dir_1, None)
+        .expect("apply mig 2");
+
+    let rows_vec = db_vec
+        .query("SELECT id, s, a, aif FROM mig_bool ORDER BY id")
+        .expect("query mig_bool")
+        .rows;
+    for (idx, phase) in [(0, "unflushed"), (1, "flushed")] {
+        assert_near(&format!("vec {phase} sum"), &rows_vec[idx][1], 2.0);
+        assert_near(&format!("vec {phase} avg"), &rows_vec[idx][2], 2.0 / 3.0);
+        assert_near(&format!("vec {phase} avgIf"), &rows_vec[idx][3], 2.0 / 3.0);
+    }
+
+    // Case 2: Standalone migration with duplicate spans active (whole-row legacy agg branches).
+    let dir_dup = make_temp_dir("standalone_mig_bool_dup");
+    let db_dup = TrajectDb::open(DbConfig::new(&dir_dup)).expect("open db_dup");
+    db_dup
+        .query("CREATE TABLE mig_bool_dup (id BIGINT, s DOUBLE, a DOUBLE, aif DOUBLE)")
+        .expect("create mig_bool_dup");
+    db_dup
+        .query("INSERT INTO mig_bool_dup VALUES (1, NULL, NULL, NULL), (2, NULL, NULL, NULL)")
+        .expect("insert mig_bool_dup");
+    db_dup
+        .ingest_spans(vec![
+            make_bool_attr_span(41, "m", true, Some(1)),
+            make_bool_attr_span(42, "m", true, Some(1)),
+            make_bool_attr_span(43, "m", false, Some(1)),
+            make_bool_attr_span(43, "m", false, Some(2)),
+        ])
+        .expect("ingest dup spans");
+
+    let mig_dir_2 = dir_dup.join("mig2");
+    fs::create_dir_all(&mig_dir_2).expect("mkdir mig2");
+    fs::write(
+        mig_dir_2.join("0001_dup_unflushed.sql"),
+        "UPDATE mig_bool_dup SET s = (SELECT sum(cache_hit) FROM spans), \
+                                 a = (SELECT avg(cache_hit) FROM spans), \
+                                 aif = (SELECT avgIf(cache_hit, cost_usd >= 0) FROM spans) WHERE id = 1;\n",
+    )
+    .expect("write dup 0001");
+    db_dup
+        .apply_migrations_dir(&mig_dir_2, None)
+        .expect("apply dup mig 1");
+    db_dup.flush().expect("flush db_dup");
+    fs::write(
+        mig_dir_2.join("0002_dup_flushed.sql"),
+        "UPDATE mig_bool_dup SET s = (SELECT sum(cache_hit) FROM spans), \
+                                 a = (SELECT avg(cache_hit) FROM spans), \
+                                 aif = (SELECT avgIf(cache_hit, cost_usd >= 0) FROM spans) WHERE id = 2;\n",
+    )
+    .expect("write dup 0002");
+    db_dup
+        .apply_migrations_dir(&mig_dir_2, None)
+        .expect("apply dup mig 2");
+
+    let rows_dup = db_dup
+        .query("SELECT id, s, a, aif FROM mig_bool_dup ORDER BY id")
+        .expect("query mig_bool_dup")
+        .rows;
+    for (idx, phase) in [(0, "unflushed"), (1, "flushed")] {
+        assert_near(&format!("dup {phase} sum"), &rows_dup[idx][1], 2.0);
+        assert_near(&format!("dup {phase} avg"), &rows_dup[idx][2], 2.0 / 3.0);
+        assert_near(&format!("dup {phase} avgIf"), &rows_dup[idx][3], 2.0 / 3.0);
+    }
+
+    drop(db_vec);
+    drop(db_dup);
+    let _ = fs::remove_dir_all(&dir_vec);
+    let _ = fs::remove_dir_all(&dir_dup);
+}
+
+/// Level-3 rolling-upgrade test for `LEVEL_SUM_AVG_STORED_BOOL` on custom tables (`t`),
+/// promoted JSON sub-columns (`j`), and `ReplacingMergeTree` `FINAL` (`m`):
+/// - At levels 1 and 2, `UPDATE` stores what `v1.13.2` stores before and after flush & merge
+///   (`t`: NULL before and after flush; `j`: 2 before flush via whole-row path, NULL after flush;
+///   `m FINAL`: 2 before `OPTIMIZE TABLE m FINAL`, NULL after `OPTIMIZE TABLE m FINAL`).
+/// - At level 3, `UPDATE` stores `2` (and `avg = 2/3`) from `t`, `j`, and `m FINAL` before and
+///   after flush & merge, including when replicas have mixed flush/merge states.
+#[test]
+fn e2e_apply_level_3_sum_avg_stored_bool_custom_tables() {
+    let assert_near = |label: &str, val: &JsonValue, expected: f64| {
+        let got = val
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label}: expected numeric {expected}, got {val:?}"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{label}: expected {expected}, got {got} (raw={val:?})"
+        );
+    };
+
+    type KeptCluster = (
+        PathBuf,
+        Vec<(u64, String)>,
+        Vec<Option<Arc<MultiRaftClusterNode>>>,
+        Vec<Option<Arc<TrajectDb>>>,
+    );
+    let setup_and_verify_legacy = |tag: &str, level: u32, keep_cluster: bool| -> Option<KeptCluster> {
+        let dir = make_temp_dir(tag);
+        let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+        let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+        let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+        for &(id, ref addr) in &addrs {
+            let override_max = if level == 1 || id == 3 {
+                Some(level)
+            } else {
+                None
+            };
+            let (node, db) = spawn_replica(&dir, id, addr, &addrs, override_max);
+            nodes.push(Some(node));
+            dbs.push(Some(db));
+        }
+        wait_all_apply_level(&nodes, level, Duration::from_secs(10));
+
+        commit_sql(
+            &nodes,
+            "CREATE TABLE ct_bool_out (\
+                id BIGINT, t_s DOUBLE, t_a DOUBLE, j_s DOUBLE, j_a DOUBLE, m_s DOUBLE, m_a DOUBLE\
+             )",
+        );
+        commit_sql(
+            &nodes,
+            "INSERT INTO ct_bool_out VALUES \
+             (1, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (2, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (3, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (4, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (5, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (6, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (7, NULL, NULL, NULL, NULL, NULL, NULL)",
+        );
+        commit_sql(
+            &nodes,
+            "CREATE TABLE t (id Int64, ok Bool) ENGINE = MergeTree ORDER BY id",
+        );
+        commit_sql(
+            &nodes,
+            "CREATE TABLE j (id Int64, data JSON) ENGINE = MergeTree ORDER BY id",
+        );
+        commit_sql(
+            &nodes,
+            "CREATE TABLE m (id Int64, ok Bool) ENGINE = ReplacingMergeTree ORDER BY id",
+        );
+
+        // Seed `m` batch 1 and flush ONLY so `m` has 2 unmerged segments after the next flush,
+        // while `t` and `j` are inserted AFTER this flush so they are strictly unflushed in Phase 1.
+        let idx = commit_sql(
+            &nodes,
+            "INSERT INTO m VALUES (1, true), (2, true), (3, true)",
+        );
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+        for db in dbs.iter().flatten() {
+            db.custom_tables().flush_table("m").expect("flush m seg 1");
+        }
+        commit_sql(
+            &nodes,
+            "INSERT INTO t VALUES (1, true), (2, true), (3, false)",
+        );
+        commit_sql(
+            &nodes,
+            "INSERT INTO j VALUES \
+             (1, '{\"ok\": true}'), (2, '{\"ok\": true}'), (3, '{\"ok\": false}')",
+        );
+        let idx = commit_sql(&nodes, "INSERT INTO m VALUES (3, false)");
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+        // Phase 1 (before flush of t/j/m-batch2):
+        //   At level 1, v1.13.2 stores: t -> (NULL, NULL), j -> (2, NULL), m FINAL -> (2, NULL)
+        //   (at level 2, j and m FINAL store avg = 2/3).
+        let idx = commit_sql(
+            &nodes,
+            "UPDATE ct_bool_out SET \
+                t_s = (SELECT sum(ok) FROM t), t_a = (SELECT avg(ok) FROM t), \
+                j_s = (SELECT sum(j.data.ok) FROM j), j_a = (SELECT avg(j.data.ok) FROM j), \
+                m_s = (SELECT sum(ok) FROM m FINAL), m_a = (SELECT avg(ok) FROM m FINAL) \
+             WHERE id = 1",
+        );
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+        // Phase 2 (after flush of t/j/m-batch2; `m` has 2 unmerged segments so `need_lww = true`):
+        //   At level 1, v1.13.2 stores: t -> (NULL, NULL), j -> (NULL, NULL), m FINAL -> (2, NULL)
+        //   (at level 2, m FINAL stores avg = 2/3).
+        for db in dbs.iter().flatten() {
+            db.custom_tables()
+                .flush_all()
+                .expect("flush all custom tables phase 2");
+            assert!(
+                db.custom_tables()
+                    .resolve_json_subcol("j", "data", "ok")
+                    .is_some(),
+                "j.data.ok must be promoted after custom table flush"
+            );
+        }
+        let idx = commit_sql(
+            &nodes,
+            "UPDATE ct_bool_out SET \
+                t_s = (SELECT sum(ok) FROM t), t_a = (SELECT avg(ok) FROM t), \
+                j_s = (SELECT sum(j.data.ok) FROM j), j_a = (SELECT avg(j.data.ok) FROM j), \
+                m_s = (SELECT sum(ok) FROM m FINAL), m_a = (SELECT avg(ok) FROM m FINAL) \
+             WHERE id = 2",
+        );
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+        // Phase 3 (after `OPTIMIZE TABLE m FINAL` on all replicas -> `m` is clean_deduped):
+        //   v1.13.2 stores: t -> (NULL, NULL), j -> (NULL, NULL), m FINAL -> (NULL, NULL).
+        for db in dbs.iter().flatten() {
+            db.query("OPTIMIZE TABLE m FINAL")
+                .expect("optimize m FINAL on replica");
+        }
+        let idx = commit_sql(
+            &nodes,
+            "UPDATE ct_bool_out SET \
+                t_s = (SELECT sum(ok) FROM t), t_a = (SELECT avg(ok) FROM t), \
+                j_s = (SELECT sum(j.data.ok) FROM j), j_a = (SELECT avg(j.data.ok) FROM j), \
+                m_s = (SELECT sum(ok) FROM m FINAL), m_a = (SELECT avg(ok) FROM m FINAL) \
+             WHERE id = 3",
+        );
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+        for (i, db) in dbs.iter().flatten().enumerate() {
+            let rows = db
+                .query(
+                    "SELECT id, t_s, t_a, j_s, j_a, m_s, m_a \
+                     FROM ct_bool_out WHERE id IN (1, 2, 3) ORDER BY id",
+                )
+                .expect("query legacy ct_bool_out")
+                .rows;
+            // id=1 (before flush): t takes custom_tables memtable fold -> (NULL, NULL);
+            // j and m FINAL take whole-row ExactSumAcc (sum=2 at L1/L2; avg=NULL at L1 via
+            // LEVEL_JOIN_EXACT_INT_AGG=2, avg=2/3 at L2 matching v1.13.2).
+            assert_eq!(rows[0][1], JsonValue::Null, "l{level} node {i} id=1 t_s");
+            assert_eq!(rows[0][2], JsonValue::Null, "l{level} node {i} id=1 t_a");
+            assert_near(&format!("l{level} node {i} id=1 j_s"), &rows[0][3], 2.0);
+            if level == 1 {
+                assert_eq!(rows[0][4], JsonValue::Null, "l{level} node {i} id=1 j_a");
+            } else {
+                assert_near(&format!("l{level} node {i} id=1 j_a"), &rows[0][4], 2.0 / 3.0);
+            }
+            assert_near(&format!("l{level} node {i} id=1 m_s"), &rows[0][5], 2.0);
+            if level == 1 {
+                assert_eq!(rows[0][6], JsonValue::Null, "l{level} node {i} id=1 m_a");
+            } else {
+                assert_near(&format!("l{level} node {i} id=1 m_a"), &rows[0][6], 2.0 / 3.0);
+            }
+
+            // id=2 (after flush, before OPTIMIZE m FINAL): t and flushed j take custom_tables
+            // columnar path -> (NULL, NULL); unmerged m FINAL still takes whole-row path.
+            assert_eq!(rows[1][1], JsonValue::Null, "l{level} node {i} id=2 t_s");
+            assert_eq!(rows[1][2], JsonValue::Null, "l{level} node {i} id=2 t_a");
+            assert_eq!(rows[1][3], JsonValue::Null, "l{level} node {i} id=2 j_s");
+            assert_eq!(rows[1][4], JsonValue::Null, "l{level} node {i} id=2 j_a");
+            assert_near(&format!("l{level} node {i} id=2 m_s"), &rows[1][5], 2.0);
+            if level == 1 {
+                assert_eq!(rows[1][6], JsonValue::Null, "l{level} node {i} id=2 m_a");
+            } else {
+                assert_near(&format!("l{level} node {i} id=2 m_a"), &rows[1][6], 2.0 / 3.0);
+            }
+
+            // id=3 (after OPTIMIZE m FINAL): all (NULL, NULL)
+            assert_eq!(
+                rows[2],
+                vec![
+                    JsonValue::Int(3),
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                ],
+                "l{level} node {i} id=3"
+            );
+        }
+
+        if keep_cluster {
+            Some((dir, addrs, nodes, dbs))
+        } else {
+            for n in nodes.into_iter().flatten() {
+                n.stop();
+            }
+            drop(dbs);
+            let _ = fs::remove_dir_all(&dir);
+            None
+        }
+    };
+
+    // Part A: Level 1 cluster matches v1.13.2 across all 3 phases.
+    setup_and_verify_legacy("ct_bool_l1", 1, false);
+
+    // Part B: Level 2 cluster matches v1.13.2, then upgrades to Level 3.
+    let (dir, addrs, mut nodes, mut dbs) = setup_and_verify_legacy("ct_bool_l2_to_l3", 2, true)
+        .expect("level-2 cluster retained for upgrade");
+
+    // Upgrade replica 3 to level 3 -> cluster adopts apply level 3.
+    if let Some(n3) = nodes[2].take() {
+        n3.stop();
+    }
+    dbs[2] = None;
+    let (n3_up, db3_up) = spawn_replica(&dir, 3, &addrs[2].1, &addrs, None);
+    nodes[2] = Some(n3_up);
+    dbs[2] = Some(db3_up);
+    wait_all_apply_level(&nodes, 3, Duration::from_secs(10));
+
+    // Level 3 id=4 (already flushed t/j and OPTIMIZE-FINAL-merged m): ALL store (2, 2/3).
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE ct_bool_out SET \
+            t_s = (SELECT sum(ok) FROM t), t_a = (SELECT avg(ok) FROM t), \
+            j_s = (SELECT sum(j.data.ok) FROM j), j_a = (SELECT avg(j.data.ok) FROM j), \
+            m_s = (SELECT sum(ok) FROM m FINAL), m_a = (SELECT avg(ok) FROM m FINAL) \
+         WHERE id = 4",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // Fresh tables `t2`, `j2`, `m2` at Level 3: verify before flush, mixed flush/merge states
+    // across replicas (replica 0 flushed & merged while replicas 1/2 stay unflushed/unmerged),
+    // and after flush & merge on all replicas.
+    commit_sql(
+        &nodes,
+        "CREATE TABLE t2 (id Int64, ok Bool) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "CREATE TABLE j2 (id Int64, data JSON) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "CREATE TABLE m2 (id Int64, ok Bool) ENGINE = ReplacingMergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO t2 VALUES (1, true), (2, true), (3, false)",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO j2 VALUES \
+         (1, '{\"ok\": true}'), (2, '{\"ok\": true}'), (3, '{\"ok\": false}')",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO m2 VALUES (1, true), (2, true), (3, true)",
+    );
+    let idx = commit_sql(&nodes, "INSERT INTO m2 VALUES (3, false)");
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // id=5: Level 3 before flush on all replicas.
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE ct_bool_out SET \
+            t_s = (SELECT sum(ok) FROM t2), t_a = (SELECT avg(ok) FROM t2), \
+            j_s = (SELECT sum(j2.data.ok) FROM j2), j_a = (SELECT avg(j2.data.ok) FROM j2), \
+            m_s = (SELECT sum(ok) FROM m2 FINAL), m_a = (SELECT avg(ok) FROM m2 FINAL) \
+         WHERE id = 5",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // id=6: Level 3 mixed-replica state — flush + OPTIMIZE FINAL on replica 0 ONLY so replica 0
+    // uses the flushed/merged columnar fast path while replicas 1 & 2 use unflushed/whole-row paths.
+    {
+        let db0 = dbs[0].as_ref().expect("replica 0");
+        db0.custom_tables()
+            .flush_all()
+            .expect("flush custom tables on replica 0 only");
+        assert!(
+            db0.custom_tables()
+                .resolve_json_subcol("j2", "data", "ok")
+                .is_some(),
+            "j2.data.ok must be promoted on replica 0"
+        );
+        db0.query("OPTIMIZE TABLE m2 FINAL")
+            .expect("optimize m2 FINAL on replica 0 only");
+    }
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE ct_bool_out SET \
+            t_s = (SELECT sum(ok) FROM t2), t_a = (SELECT avg(ok) FROM t2), \
+            j_s = (SELECT sum(j2.data.ok) FROM j2), j_a = (SELECT avg(j2.data.ok) FROM j2), \
+            m_s = (SELECT sum(ok) FROM m2 FINAL), m_a = (SELECT avg(ok) FROM m2 FINAL) \
+         WHERE id = 6",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // id=7: Level 3 after flush + OPTIMIZE TABLE m2 FINAL on all replicas.
+    for db in dbs.iter().flatten() {
+        db.custom_tables()
+            .flush_all()
+            .expect("flush all custom tables l3");
+        db.query("OPTIMIZE TABLE m2 FINAL")
+            .expect("optimize m2 FINAL on all replicas l3");
+    }
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE ct_bool_out SET \
+            t_s = (SELECT sum(ok) FROM t2), t_a = (SELECT avg(ok) FROM t2), \
+            j_s = (SELECT sum(j2.data.ok) FROM j2), j_a = (SELECT avg(j2.data.ok) FROM j2), \
+            m_s = (SELECT sum(ok) FROM m2 FINAL), m_a = (SELECT avg(ok) FROM m2 FINAL) \
+         WHERE id = 7",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db
+            .query(
+                "SELECT id, t_s, t_a, j_s, j_a, m_s, m_a \
+                 FROM ct_bool_out WHERE id IN (4, 5, 6, 7) ORDER BY id",
+            )
+            .expect("query l3 ct_bool_out")
+            .rows;
+        assert_eq!(rows.len(), 4);
+        for (idx_r, row) in rows.iter().enumerate() {
+            let rid = idx_r + 4;
+            assert_near(&format!("l3 node {i} id={rid} t_s"), &row[1], 2.0);
+            assert_near(&format!("l3 node {i} id={rid} t_a"), &row[2], 2.0 / 3.0);
+            assert_near(&format!("l3 node {i} id={rid} j_s"), &row[3], 2.0);
+            assert_near(&format!("l3 node {i} id={rid} j_a"), &row[4], 2.0 / 3.0);
+            assert_near(&format!("l3 node {i} id={rid} m_s"), &row[5], 2.0);
+            assert_near(&format!("l3 node {i} id={rid} m_a"), &row[6], 2.0 / 3.0);
+        }
+    }
+
+    for n in nodes.into_iter().flatten() {
+        n.stop();
+    }
+    drop(dbs);
+    let _ = fs::remove_dir_all(&dir);
+}
