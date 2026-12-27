@@ -5569,3 +5569,193 @@ fn coordinator_move_past_end_ns_preserved_on_both_shards_and_resend() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn coordinator_startup_warns_on_scoped_api_keys() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::path::Path;
+
+    let dir = make_temp_dir("coord_scope_warn");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+
+    let run_case = |case_name: &str,
+                    keys_file: Option<&Path>,
+                    env_api_keys: Option<&str>|
+     -> String {
+        crate::ports::retry_on_addr_in_use(3, case_name, |attempt| {
+            let addr = format!("127.0.0.1:{}", free_port());
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_trajectdb"));
+            cmd.args([
+                "coordinator",
+                "--bind",
+                &addr,
+                "--shards",
+                &format!("0=http://{a0}"),
+                "--drain-secs",
+                "0",
+            ])
+            .env_remove("TRAJECTDB_API_KEYS")
+            .env_remove("TRAJECTDB_API_KEYS_FILE");
+            if let Some(path) = keys_file {
+                cmd.arg("--api-keys-file").arg(path);
+            }
+            if let Some(env_val) = env_api_keys {
+                cmd.env("TRAJECTDB_API_KEYS", env_val);
+            }
+            let stderr_path = dir.join(format!("{case_name}_{attempt}.stderr"));
+            let mut child = crate::ports::ManagedChild::spawn(case_name, &mut cmd, stderr_path)
+                .expect("spawn coordinator");
+            crate::ports::wait_ready_or_addr_in_use(
+                Duration::from_secs(30),
+                case_name,
+                std::slice::from_mut(&mut child),
+                || {
+                    let Ok(mut s) = TcpStream::connect(&addr) else {
+                        return false;
+                    };
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                    let req = format!(
+                        "GET /ping HTTP/1.1
+Host: {addr}
+Connection: close
+
+"
+                    );
+                    if s.write_all(req.as_bytes()).is_err() {
+                        return false;
+                    }
+                    let mut buf = String::new();
+                    s.read_to_string(&mut buf).is_ok() && buf.contains(" 200 ")
+                },
+            )?;
+            child.stop_now();
+            Ok(child.stderr_contents())
+        })
+    };
+
+    fn security_warning_lines(stderr: &str) -> Vec<&str> {
+        stderr
+            .lines()
+            .filter(|line| line.contains("[SECURITY WARNING]"))
+            .collect()
+    }
+
+    // 1. Limit only in --api-keys-file: one warning naming the limited role, never the key.
+    let file_only = dir.join("file_only.keys");
+    std::fs::write(
+        &file_only,
+        "admin:k_admin_file
+tb_writer:k_tb_file:project_id=tb
+analyst:k_ro_file
+",
+    )
+    .unwrap();
+    let stderr_file = run_case("limit_file_only", Some(&file_only), None);
+    let warn_file = security_warning_lines(&stderr_file);
+    assert_eq!(
+        warn_file.len(),
+        1,
+        "expected 1 warning for file-only limit; stderr:
+{stderr_file}"
+    );
+    assert!(warn_file[0].contains("tb_writer"), "got: {}", warn_file[0]);
+    assert!(!warn_file[0].contains("analyst"), "got: {}", warn_file[0]);
+    assert!(!warn_file[0].contains("k_tb_file"), "got: {}", warn_file[0]);
+    assert!(
+        !warn_file[0].contains("k_admin_file"),
+        "got: {}",
+        warn_file[0]
+    );
+
+    // 2. Limit only in TRAJECTDB_API_KEYS (with ';' between metadata parts): one warning.
+    let stderr_env = run_case(
+        "limit_env_only",
+        None,
+        Some("admin:k_admin_env,tc_writer:k_tc_env:project_id=tc;org_id=org_c"),
+    );
+    let warn_env = security_warning_lines(&stderr_env);
+    assert_eq!(
+        warn_env.len(),
+        1,
+        "expected 1 warning for env-only limit; stderr:
+{stderr_env}"
+    );
+    assert!(warn_env[0].contains("tc_writer"), "got: {}", warn_env[0]);
+    assert!(!warn_env[0].contains("k_tc_env"), "got: {}", warn_env[0]);
+    assert!(!warn_env[0].contains("k_admin_env"), "got: {}", warn_env[0]);
+
+    // 3. Limits in both file and TRAJECTDB_API_KEYS with two roles: one warning naming both.
+    let file_both = dir.join("both.keys");
+    std::fs::write(
+        &file_both,
+        "admin:k_admin_both
+ta_writer:k_ta_both:project_id=ta
+",
+    )
+    .unwrap();
+    let stderr_both = run_case(
+        "limit_both_sources",
+        Some(&file_both),
+        Some("tb_writer:k_tb_both:project_id=tb"),
+    );
+    let warn_both = security_warning_lines(&stderr_both);
+    assert_eq!(
+        warn_both.len(),
+        1,
+        "expected 1 combined warning naming both roles; stderr:
+{stderr_both}"
+    );
+    assert!(warn_both[0].contains("ta_writer"), "got: {}", warn_both[0]);
+    assert!(warn_both[0].contains("tb_writer"), "got: {}", warn_both[0]);
+    assert!(!warn_both[0].contains("k_ta_both"), "got: {}", warn_both[0]);
+    assert!(!warn_both[0].contains("k_tb_both"), "got: {}", warn_both[0]);
+
+    // 4. No limit in either file or TRAJECTDB_API_KEYS: no warning.
+    let file_none = dir.join("none.keys");
+    std::fs::write(
+        &file_none,
+        "admin:k_admin_none
+tb_writer:k_tb_none
+analyst:k_ro_none
+",
+    )
+    .unwrap();
+    let stderr_none = run_case(
+        "limit_none",
+        Some(&file_none),
+        Some("extra_writer:k_extra_none"),
+    );
+    let warn_none = security_warning_lines(&stderr_none);
+    assert!(
+        warn_none.is_empty(),
+        "expected no warnings without scoped keys; stderr:
+{stderr_none}"
+    );
+
+    // 5. Limited admin key: one admin warning stating scope has no effect, never the key.
+    let file_admin = dir.join("admin_scoped.keys");
+    std::fs::write(&file_admin, "admin:k_admin_scoped:project_id=ta
+").unwrap();
+    let stderr_admin = run_case("limit_admin_scoped", Some(&file_admin), None);
+    let warn_admin = security_warning_lines(&stderr_admin);
+    assert_eq!(
+        warn_admin.len(),
+        1,
+        "expected 1 admin warning; stderr:
+{stderr_admin}"
+    );
+    assert!(warn_admin[0].contains("admin"), "got: {}", warn_admin[0]);
+    assert!(
+        warn_admin[0].contains("no effect"),
+        "got: {}",
+        warn_admin[0]
+    );
+    assert!(
+        !warn_admin[0].contains("k_admin_scoped"),
+        "got: {}",
+        warn_admin[0]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

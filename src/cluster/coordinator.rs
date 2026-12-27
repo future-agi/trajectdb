@@ -91,8 +91,17 @@ type ShardHttpOutcome = (u32, Result<(u16, Vec<u8>)>);
 pub type CoordinatorOidcApply =
     Arc<dyn Fn(Option<crate::security::OidcConfig>) -> Result<()> + Send + Sync>;
 
-/// Role-level write & tenant-scope policy enforced by the Coordinator BEFORE routing writes
-/// (including direct Multi-Raft quorum proposals that bypass shard HTTP RBAC!).
+/// Role-level write and tenant-scope policy checked by the Coordinator before routing selected
+/// writes (including direct Multi-Raft quorum proposals).
+///
+/// `tenant_scopes` applies only to keyed span, OTLP, score, and annotation writes (plus explicit
+/// branch tenant fields on span and OTLP ingest), and has no effect on admin keys. It is not
+/// enforced on SQL reads, `/api/v1/branches/*` requests, `/api/v1/edge/sync`, forwarded SQL
+/// inserts, `UPDATE`, or `DELETE`. Only row-level security policies on the shards isolate
+/// tenants: configure plain `role:key` entries on every shard under the same role name (one role
+/// per tenant; shards refuse repeated role names), create a `CREATE POLICY` for each table the
+/// role may read, and revoke access to unneeded tables where appropriate. A shard started without
+/// API keys treats every caller as an administrator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordinatorApiKeyPolicy {
     pub role: String,
@@ -101,6 +110,8 @@ pub struct CoordinatorApiKeyPolicy {
     pub can_write: bool,
     /// Map of lowercase tenant column (`project_id`, `org_id`, `workspace_id`, `user_id`, `session_id`)
     /// to allowed tenant values for this API key. Empty means unscoped.
+    /// Applies only to the specific write endpoints noted on [`CoordinatorApiKeyPolicy`] and has
+    /// no effect when `is_admin` is `true`.
     pub tenant_scopes: BTreeMap<String, Vec<String>>,
 }
 
@@ -147,17 +158,29 @@ fn role_is_readonly_name(lower_role: &str) -> bool {
         || lower_role.ends_with("_readonly")
 }
 
-/// Parse `--api-keys-file` contents into structured `CoordinatorApiKeyPolicy` records.
+/// Parse `--api-keys-file` (or normalized `TRAJECTDB_API_KEYS`) contents into structured
+/// `CoordinatorApiKeyPolicy` records.
 ///
 /// Supports BOTH:
 /// 1. Standard TrajectDB line syntax:
 ///    - `admin:secret_key`
-///    - `analyst:ro_key` (inferred `can_write = false`!)
-///    - `tenant_writer:key_a:project_id=tenant_a,org_id=org_1` (optional 3rd metadata field!)
+///    - `analyst:ro_key` (inferred `can_write = false`)
+///    - `tenant_writer:key_a:project_id=tenant_a,org_id=org_1` (optional 3rd metadata field;
+///      belongs only in the coordinator's key file because shards split on the first `:` and
+///      refuse repeated role names; in `TRAJECTDB_API_KEYS`, separate metadata parts with `;`,
+///      such as `project_id=tenant_a;org_id=org_1`, because `,` starts a new key entry)
 ///    - `ro_tenant:key_ro:can_write=false,project_id=tenant_a`
 ///    - `<raw_key>` (legacy unnamed key; first unnamed key is admin)
 /// 2. JSON array or JSON-lines objects:
 ///    `{"role":"tenant_a","api_key":"sk-...","can_write":true,"project_id":"tenant_a"}`
+///
+/// Coordinator tenant scopes apply only to keyed span, OTLP, score, and annotation writes (plus
+/// explicit branch tenant fields on span and OTLP ingest) and have no effect on admin keys. They
+/// do not restrict SQL reads, `/api/v1/branches/*` requests, `/api/v1/edge/sync`, forwarded SQL
+/// inserts, `UPDATE`, or `DELETE`. Only row-level security policies on the shards isolate
+/// tenants: configure matching plain `role:key` entries on every shard (one role per tenant),
+/// define `CREATE POLICY` for each table the role may read, and revoke access to unneeded tables.
+/// A shard started without API keys treats every caller as an administrator.
 pub fn parse_api_keys_file_for_coordinator(content: &str) -> Result<Vec<CoordinatorApiKeyPolicy>> {
     let trimmed_all = content.trim();
     if trimmed_all.is_empty() {
@@ -286,6 +309,42 @@ pub fn parse_api_keys_file_for_coordinator(content: &str) -> Result<Vec<Coordina
         }
     }
     Ok(out)
+}
+
+/// Return startup warnings for coordinator API key policies that set `tenant_scopes`.
+///
+/// Each affected role is named once and no API key material is ever included.
+/// Non-admin limited roles and admin limited roles produce separate warnings.
+pub fn coordinator_api_key_scope_warnings(policies: &[CoordinatorApiKeyPolicy]) -> Vec<String> {
+    let mut limited_roles: BTreeSet<&str> = BTreeSet::new();
+    let mut limited_admin_roles: BTreeSet<&str> = BTreeSet::new();
+    for policy in policies {
+        if policy.tenant_scopes.is_empty() {
+            continue;
+        }
+        if policy.is_admin {
+            limited_admin_roles.insert(policy.role.as_str());
+        } else {
+            limited_roles.insert(policy.role.as_str());
+        }
+    }
+    let mut warnings = Vec::new();
+    if !limited_roles.is_empty() {
+        let roles = limited_roles.into_iter().collect::<Vec<_>>().join(", ");
+        warnings.push(format!(
+            "Coordinator API key tenant scopes configured for role(s): {roles}.              Coordinator tenant scopes apply only to keyed span, OTLP, score, and annotation writes              (and explicit branch tenant fields on span/OTLP ingest); they are not enforced on SQL reads,              /api/v1/branches/* requests, /api/v1/edge/sync, forwarded SQL inserts, UPDATE, or DELETE.              Only row-level security policies on the shards isolate tenants: configure plain role:key entries              on every shard under the same role name (one role per tenant) and add a CREATE POLICY for each              table the role may read (or REVOKE access to unneeded tables).              A shard started without API keys treats every caller as an administrator."
+        ));
+    }
+    if !limited_admin_roles.is_empty() {
+        let roles = limited_admin_roles
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        warnings.push(format!(
+            "Coordinator API key tenant scopes configured for admin role(s): {roles}.              Tenant scopes have no effect on admin keys."
+        ));
+    }
+    warnings
 }
 
 /// Extract the first admin raw API key from an `--api-keys-file` / `TRAJECTDB_API_KEYS` text
@@ -75551,4 +75610,133 @@ mod erase_seq_backfill_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn coordinator_api_key_scope_warnings_line_format_names_only_limited_role() {
+        let policies = parse_api_keys_file_for_coordinator(
+            "admin:KA
+tb_writer:KB:project_id=tb
+analyst:KR
+",
+        )
+        .unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(warnings[0].contains("tb_writer"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("analyst"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KB"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KA"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KR"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("CREATE POLICY"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("SQL reads"), "got: {}", warnings[0]);
+        assert!(
+            warnings[0].contains("/api/v1/branches/*"),
+            "got: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].contains("/api/v1/edge/sync"),
+            "got: {}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("UPDATE"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("DELETE"), "got: {}", warnings[0]);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_json_tenant_scopes_form() {
+        let json_arr = r#"[
+            {"role":"admin","api_key":"KA"},
+            {"role":"tb_writer","api_key":"KB","tenant_scopes":{"project_id":"tb"}},
+            {"role":"analyst","api_key":"KR"}
+        ]"#;
+        let policies = parse_api_keys_file_for_coordinator(json_arr).unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(warnings[0].contains("tb_writer"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("analyst"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KB"), "got: {}", warnings[0]);
+
+        let json_lines = concat!(
+            r#"{"role":"admin","api_key":"KA"}"#, "\n",
+            r#"{"role":"tb_writer","api_key":"KB","tenant_scopes":{"project_id":["tb"]}}"#, "\n",
+            r#"{"role":"analyst","api_key":"KR"}"#, "\n",
+        );
+        let policies_jl = parse_api_keys_file_for_coordinator(json_lines).unwrap();
+        let warnings_jl = coordinator_api_key_scope_warnings(&policies_jl);
+        assert_eq!(
+            warnings_jl.len(),
+            1,
+            "expected 1 warning for JSON-lines, got: {warnings_jl:?}"
+        );
+        assert!(
+            warnings_jl[0].contains("tb_writer"),
+            "got: {}",
+            warnings_jl[0]
+        );
+        assert!(
+            !warnings_jl[0].contains("analyst"),
+            "got: {}",
+            warnings_jl[0]
+        );
+        assert!(!warnings_jl[0].contains("KB"), "got: {}", warnings_jl[0]);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_deduplicates_two_limited_keys_of_one_role() {
+        let policies = parse_api_keys_file_for_coordinator(
+            "tb_writer:KB1:project_id=tb
+tb_writer:KB2:org_id=org_b
+",
+        )
+        .unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert_eq!(
+            warnings[0].matches("tb_writer").count(),
+            1,
+            "role should be named once: {}",
+            warnings[0]
+        );
+        assert!(!warnings[0].contains("KB1"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KB2"), "got: {}", warnings[0]);
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_admin_limited_key_gives_admin_warning() {
+        let policies = parse_api_keys_file_for_coordinator("admin:KA:project_id=tb
+").unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert_eq!(warnings.len(), 1, "expected 1 warning, got: {warnings:?}");
+        assert!(warnings[0].contains("admin"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("no effect"), "got: {}", warnings[0]);
+        assert!(!warnings[0].contains("KA"), "got: {}", warnings[0]);
+
+        let both = parse_api_keys_file_for_coordinator(
+            "admin:KA:project_id=tb
+tb_writer:KB:project_id=tb
+",
+        )
+        .unwrap();
+        let both_warnings = coordinator_api_key_scope_warnings(&both);
+        assert_eq!(
+            both_warnings.len(),
+            2,
+            "expected separate non-admin and admin warnings, got: {both_warnings:?}"
+        );
+        assert!(both_warnings[0].contains("tb_writer"));
+        assert!(both_warnings[1].contains("admin"));
+        assert!(both_warnings[1].contains("no effect"));
+        assert!(both_warnings.iter().all(|w| !w.contains("KA") && !w.contains("KB")));
+    }
+
+    #[test]
+    fn coordinator_api_key_scope_warnings_unlimited_key_gives_none() {
+        let policies = parse_api_keys_file_for_coordinator("tb_writer:KB
+").unwrap();
+        let warnings = coordinator_api_key_scope_warnings(&policies);
+        assert!(
+            warnings.is_empty(),
+            "expected no warnings for unlimited key, got: {warnings:?}"
+        );
+    }
 }
