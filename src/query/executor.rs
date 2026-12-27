@@ -32663,11 +32663,15 @@ fn is_ignored_attr_map_row_key(key: &str, row: &RowMap) -> bool {
 /// `default.spans.`), and `name` must never start with an existing key of `row` (ignoring added
 /// `attrs_string`/`attrs_number`/`attrs_bool` row keys and qualified `<alias>.attributes` row
 /// keys on spans).
-fn attr_map_key<'a>(name: &'a str, row: &RowMap) -> Option<&'a str> {
-    attr_map_key_with(name, |n| {
+fn attr_map_key_parts<'a>(name: &'a str, row: &RowMap) -> Option<(&'a str, &'a str)> {
+    attr_map_key_parts_with(name, |n| {
         row.keys()
             .any(|k| !is_ignored_attr_map_row_key(k, row) && name_starts_with_key_ci(n, k))
     })
+}
+
+fn attr_map_key<'a>(name: &'a str, row: &RowMap) -> Option<&'a str> {
+    attr_map_key_parts(name, row).map(|(_, key)| key)
 }
 
 fn lookup_attr_map_value<'a>(row: &'a RowMap, key: &str) -> Option<&'a JsonValue> {
@@ -32678,6 +32682,46 @@ fn lookup_attr_map_value<'a>(row: &'a RowMap, key: &str) -> Option<&'a JsonValue
     }
     let flat_key = format!("attributes->{key}");
     row.get(&flat_key)
+}
+
+/// Extract `key` from a single added virtual attribute map cell (`attrs_string`, `attrs_number`,
+/// or `attrs_bool`) using scan semantics (`span_attr_value`): reads `JsonValue::Object` directly
+/// and parses JSON-encoded object text (`String` columns), returning `JsonValue::Null` otherwise.
+fn lookup_added_attr_map_cell(cell: &JsonValue, key: &str) -> JsonValue {
+    match cell {
+        JsonValue::Object(obj) => span_attr_value(obj, key)
+            .cloned()
+            .unwrap_or(JsonValue::Null),
+        JsonValue::String(s) => {
+            let t = s.trim();
+            if t.starts_with('{')
+                && t.ends_with('}')
+                && let Ok(JsonValue::Object(obj)) = crate::codec::json::parse(t)
+            {
+                span_attr_value(&obj, key)
+                    .cloned()
+                    .unwrap_or(JsonValue::Null)
+            } else {
+                JsonValue::Null
+            }
+        }
+        _ => JsonValue::Null,
+    }
+}
+
+/// Look up `key` from an added `attrs_string`, `attrs_number`, or `attrs_bool` column in `row`
+/// (matched case-insensitively without any table prefix) using scan semantics
+/// (`span_attr_value`). Returns `JsonValue::Null` for other map names or when absent.
+fn lookup_added_attr_map_value(row: &RowMap, map_name: &str, key: &str) -> JsonValue {
+    if !is_virtual_attr_map_name(map_name) {
+        return JsonValue::Null;
+    }
+    let cell = row.get(map_name).or_else(|| {
+        row.iter()
+            .find(|(k, _)| !k.contains('.') && k.eq_ignore_ascii_case(map_name))
+            .map(|(_, v)| v)
+    });
+    cell.map_or(JsonValue::Null, |v| lookup_added_attr_map_cell(v, key))
 }
 
 fn expr_reads_attr_map(expr: &Expr, row: Option<&RowMap>) -> bool {
@@ -59533,13 +59577,15 @@ pub(crate) fn compare_bool_written_number(
 }
 
 #[inline]
-fn compare_sql_pred_exprs_in_row(
+#[allow(clippy::too_many_arguments)]
+fn compare_sql_pred_exprs_in_row_inner(
     lv: &JsonValue,
     rv: &JsonValue,
     left: &Expr,
     right: &Expr,
     is_equality: bool,
     row: Option<&RowMap>,
+    suppress_range_err: bool,
     ctx: &EvalContext,
 ) -> Option<SqlPredCmp> {
     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
@@ -59602,9 +59648,6 @@ fn compare_sql_pred_exprs_in_row(
     let lhs_scale = ctx.comparison_sources.operand_scale(left);
     let rhs_scale = ctx.comparison_sources.operand_scale(right);
     let equality = is_equality.then_some((left, right));
-    let suppress_range_err = !is_equality
-        && ctx.attr_maps.is_some()
-        && (expr_reads_attr_map(left, row) || expr_reads_attr_map(right, row));
     compare_sql_pred_opts(
         lv,
         rv,
@@ -59612,6 +59655,34 @@ fn compare_sql_pred_exprs_in_row(
         lhs_scale,
         rhs_scale,
         equality,
+        suppress_range_err,
+        ctx,
+    )
+}
+
+#[inline]
+fn compare_sql_pred_exprs_in_row(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    left: &Expr,
+    right: &Expr,
+    is_equality: bool,
+    row: Option<&RowMap>,
+    ctx: &EvalContext,
+) -> Option<SqlPredCmp> {
+    if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+        return None;
+    }
+    let suppress_range_err = !is_equality
+        && ctx.attr_maps.is_some()
+        && (expr_reads_attr_map(left, row) || expr_reads_attr_map(right, row));
+    compare_sql_pred_exprs_in_row_inner(
+        lv,
+        rv,
+        left,
+        right,
+        is_equality,
+        row,
         suppress_range_err,
         ctx,
     )
@@ -60928,17 +60999,15 @@ fn eval_between(
     row: Option<&RowMap>,
     ctx: &EvalContext,
 ) -> JsonValue {
-    let keep_row = ctx.attr_maps.is_some()
-        && (expr_reads_attr_map(expr, row)
-            || expr_reads_attr_map(low_expr, row)
-            || expr_reads_attr_map(high_expr, row));
+    let expr_attr = ctx.attr_maps.is_some() && expr_reads_attr_map(expr, row);
+    let low_attr = ctx.attr_maps.is_some() && expr_reads_attr_map(low_expr, row);
+    let high_attr = ctx.attr_maps.is_some() && expr_reads_attr_map(high_expr, row);
+    let keep_row = expr_attr || low_attr || high_attr;
+    let sup_lo = keep_row && (expr_attr || low_attr);
+    let sup_hi = keep_row && (expr_attr || high_attr);
     let row = if keep_row { row } else { None };
     let (ge, le) = if ctx.is_legacy_temporal_eval() {
         let is_ts = legacy_expr_is_timestamp_col(expr);
-        let sup_lo =
-            keep_row && (expr_reads_attr_map(expr, row) || expr_reads_attr_map(low_expr, row));
-        let sup_hi =
-            keep_row && (expr_reads_attr_map(expr, row) || expr_reads_attr_map(high_expr, row));
         (
             compare_sql_pred_opts(
                 value,
@@ -60971,18 +61040,20 @@ fn eval_between(
         )
     } else {
         (
-            compare_sql_pred_exprs_in_row(value, low, expr, low_expr, false, row, ctx).map(|cmp| {
-                match cmp {
-                    SqlPredCmp::Ordered(ord) => ord != Ordering::Less,
-                    SqlPredCmp::Unordered => false,
-                }
+            compare_sql_pred_exprs_in_row_inner(
+                value, low, expr, low_expr, false, row, sup_lo, ctx,
+            )
+            .map(|cmp| match cmp {
+                SqlPredCmp::Ordered(ord) => ord != Ordering::Less,
+                SqlPredCmp::Unordered => false,
             }),
-            compare_sql_pred_exprs_in_row(value, high, expr, high_expr, false, row, ctx).map(
-                |cmp| match cmp {
-                    SqlPredCmp::Ordered(ord) => ord != Ordering::Greater,
-                    SqlPredCmp::Unordered => false,
-                },
-            ),
+            compare_sql_pred_exprs_in_row_inner(
+                value, high, expr, high_expr, false, row, sup_hi, ctx,
+            )
+            .map(|cmp| match cmp {
+                SqlPredCmp::Ordered(ord) => ord != Ordering::Greater,
+                SqlPredCmp::Unordered => false,
+            }),
         )
     };
     match (ge, le) {
@@ -61264,10 +61335,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 return clone_row_value_checked(v, ctx);
             }
             if let Some(attr_maps) = ctx.attr_maps.as_deref()
-                && let Some(akey) = attr_map_key(c, row)
+                && let Some((map_name, akey)) = attr_map_key_parts(c, row)
             {
                 if let Some(v) = lookup_attr_map_value(row, akey) {
                     return clone_row_value_checked(v, ctx);
+                }
+                if is_virtual_attr_map_name(map_name) {
+                    return if attr_maps.allow_added_col_fallback {
+                        lookup_added_attr_map_value(row, map_name, akey)
+                    } else {
+                        JsonValue::Null
+                    };
                 }
                 if !attr_maps.allow_added_col_fallback {
                     return JsonValue::Null;
@@ -76458,10 +76536,17 @@ fn lookup_group_col(row: &RowMap, col: &str, ctx: &EvalContext) -> JsonValue {
             .unwrap_or(JsonValue::Null);
     }
     if let Some(attr_maps) = ctx.attr_maps.as_deref()
-        && let Some(akey) = attr_map_key(col, row)
+        && let Some((map_name, akey)) = attr_map_key_parts(col, row)
     {
         if let Some(v) = lookup_attr_map_value(row, akey) {
             return v.clone();
+        }
+        if is_virtual_attr_map_name(map_name) {
+            return if attr_maps.allow_added_col_fallback {
+                lookup_added_attr_map_value(row, map_name, akey)
+            } else {
+                JsonValue::Null
+            };
         }
         if !attr_maps.allow_added_col_fallback {
             return JsonValue::Null;
@@ -77134,7 +77219,32 @@ fn execute_aggregation(
                 }
                 let rollup_passes_having = match &stmt.having {
                     Some(hav) => {
-                        let hv = eval_agg_expr(hav, &sub_rows, &sub_row, rollup_having_ctx, qctx)?;
+                        let having_row_owned;
+                        let having_row: &RowMap = if rollup_having_ctx.attr_maps.is_some()
+                            && let Some(first) = sub_rows.first()
+                        {
+                            let mut patched: Option<RowMap> = None;
+                            for ge in &resolved_gb[k..] {
+                                if let Expr::Column(c) = ge
+                                    && attr_map_key(c, first).is_some()
+                                    && !sub_row.contains_key(c)
+                                {
+                                    patched
+                                        .get_or_insert_with(|| sub_row.clone())
+                                        .entry(c.clone())
+                                        .or_insert(JsonValue::Null);
+                                }
+                            }
+                            if let Some(p) = patched {
+                                having_row_owned = p;
+                                &having_row_owned
+                            } else {
+                                &sub_row
+                            }
+                        } else {
+                            &sub_row
+                        };
+                        let hv = eval_agg_expr(hav, &sub_rows, having_row, rollup_having_ctx, qctx)?;
                         json_truthy(&hv)
                     }
                     None => true,
@@ -81572,10 +81682,17 @@ fn eval_order_key(
         return v_proj;
     }
     if let Some(attr_maps) = ctx.attr_maps.as_deref()
-        && let Some(akey) = attr_map_key(&ob.column, source)
+        && let Some((map_name, akey)) = attr_map_key_parts(&ob.column, source)
     {
         if let Some(v) = lookup_attr_map_value(source, akey) {
             return v.clone();
+        }
+        if is_virtual_attr_map_name(map_name) {
+            return if attr_maps.allow_added_col_fallback {
+                lookup_added_attr_map_value(source, map_name, akey)
+            } else {
+                JsonValue::Null
+            };
         }
         if !attr_maps.allow_added_col_fallback {
             return JsonValue::Null;
@@ -107772,18 +107889,25 @@ fn span_attr_map_key<'a>(name: &'a str, exts: &[BuiltinColumnExtension]) -> Opti
     }
 }
 
-fn span_attr_map_uses_added_col(name: &str, exts: &[BuiltinColumnExtension]) -> bool {
-    if exts.is_empty() {
-        return false;
-    }
-    let Some((map_seg, _)) = attr_map_key_parts_with(name, |n| {
+fn span_attr_map_key_parts<'a>(
+    name: &'a str,
+    exts: &[BuiltinColumnExtension],
+) -> Option<(&'a str, &'a str)> {
+    attr_map_key_parts_with(name, |n| {
         span_default_row()
             .keys()
             .any(|k| name_starts_with_key_ci(n, k))
             || exts.iter().any(|e| {
                 !is_virtual_attr_map_name(&e.name) && name_starts_with_key_ci(n, &e.name)
             })
-    }) else {
+    })
+}
+
+fn span_attr_map_uses_added_col(name: &str, exts: &[BuiltinColumnExtension]) -> bool {
+    if exts.is_empty() {
+        return false;
+    }
+    let Some((map_seg, _)) = span_attr_map_key_parts(name, exts) else {
         return false;
     };
     is_virtual_attr_map_name(map_seg) && exts.iter().any(|e| e.name.eq_ignore_ascii_case(map_seg))
@@ -107935,7 +108059,21 @@ pub(crate) fn prepare_span_delete<'a>(
         let mut refs = Vec::new();
         collect_col_refs_deep_expr(wc, &mut refs);
         for ext in &span_exts {
-            if refs
+            if is_virtual_attr_map_name(&ext.name) {
+                let direct_ref = refs.iter().any(|r| r.eq_ignore_ascii_case(&ext.name));
+                let keyed_ref = refs.iter().any(|r| {
+                    span_attr_map_key_parts(r, &span_exts)
+                        .is_some_and(|(map_seg, _)| map_seg.eq_ignore_ascii_case(&ext.name))
+                });
+                if direct_ref || keyed_ref {
+                    let mut chosen = ext.clone();
+                    if keyed_ref && !direct_ref {
+                        chosen.default_value = None;
+                        chosen.default_expr = None;
+                    }
+                    selected_exts.push(chosen);
+                }
+            } else if refs
                 .iter()
                 .any(|r| col_ref_matches_builtin_ext_name(r, &ext.name))
             {
@@ -128072,7 +128210,7 @@ enum SpanTopKey {
     Path(String),
     Attr {
         key: String,
-        fallback_path: Option<String>,
+        fallback_col: Option<String>,
     },
 }
 
@@ -128222,20 +128360,20 @@ fn span_top_keys(
             };
             if stmt.joins.is_empty()
                 && !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
-                && let Some(akey) = attr_map_key(raw_col, &default_row)
+                && let Some((map_name, akey)) = attr_map_key_parts(raw_col, &default_row)
             {
-                let fallback_path = if allow_added_col_fallback {
-                    let stripped = strip_from_qualifier(raw_col);
-                    let has_added_map_head = stripped.split_once('.').is_some_and(|(head, _)| {
-                        is_virtual_attr_map_name(head) && default_row.contains_key(head)
-                    });
-                    has_added_map_head.then_some(stripped)
+                let fallback_col = if allow_added_col_fallback && is_virtual_attr_map_name(map_name)
+                {
+                    default_row
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(map_name))
+                        .cloned()
                 } else {
                     None
                 };
                 return SpanTopKey::Attr {
                     key: akey.to_string(),
-                    fallback_path,
+                    fallback_col,
                 };
             }
             let stripped = strip_from_qualifier(raw_col);
@@ -128403,18 +128541,17 @@ fn eval_span_top_key_path(
 fn eval_span_top_key_attr(
     row: &RowMap,
     key: &str,
-    fallback_path: Option<&str>,
+    fallback_col: Option<&str>,
     span_hydrated: bool,
     merkle_handle: &crate::storage::merkle_dag::MerkleReadHandle,
     qctx: &QueryExecutionContext,
 ) -> Result<JsonValue> {
     let fallback = || -> Result<JsonValue> {
-        let Some(path) = fallback_path else {
+        let Some(col_name) = fallback_col else {
             return Ok(JsonValue::Null);
         };
         if !span_hydrated
-            && let Some((head, tail)) = path.split_once('.')
-            && let Some(base @ JsonValue::String(s)) = row.get(head)
+            && let Some(base @ JsonValue::String(s)) = row.get(col_name)
             && (s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
                 || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX))
         {
@@ -128423,14 +128560,14 @@ fn eval_span_top_key_attr(
             if added > 0 {
                 qctx.reserve_memory(added)?;
             }
-            let found = resolve_json_nested_path(&v, tail);
+            let found = lookup_added_attr_map_cell(&v, key);
             drop(v);
             if added > 0 {
                 qctx.release_memory(added);
             }
-            return Ok(found.unwrap_or(JsonValue::Null));
+            return Ok(found);
         }
-        Ok(resolve_dot_path_in_row(row, path).unwrap_or(JsonValue::Null))
+        Ok(lookup_added_attr_map_value(row, col_name, key))
     };
     let Some(JsonValue::Object(attr_map)) = row.get("attributes") else {
         let flat_key = format!("attributes->{key}");
@@ -128508,10 +128645,10 @@ fn eval_span_top_keys_for_entry(
             SpanTopKey::Path(path) => {
                 eval_span_top_key_path(row, sp, path, span_hydrated, merkle_handle, qctx)?
             }
-            SpanTopKey::Attr { key, fallback_path } => eval_span_top_key_attr(
+            SpanTopKey::Attr { key, fallback_col } => eval_span_top_key_attr(
                 row,
                 key,
-                fallback_path.as_deref(),
+                fallback_col.as_deref(),
                 span_hydrated,
                 merkle_handle,
                 qctx,
@@ -151355,7 +151492,7 @@ mod tests {
                 let with_fallback = eval_span_top_key_attr(
                     &row,
                     "note",
-                    Some("attrs_string.note"),
+                    Some("attrs_string"),
                     false,
                     &merkle_handle,
                     &qctx,
