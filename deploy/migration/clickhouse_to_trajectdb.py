@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import sys
@@ -1256,7 +1257,8 @@ class CheckpointJournal:
                     self._conn.execute("DELETE FROM checkpoints")
                     self._conn.execute("DELETE FROM deleted_no_trace_ids")
                     self._conn.execute(
-                        "DELETE FROM checkpoint_meta WHERE meta_key LIKE 'legacy_unfinished:%'"
+                        "DELETE FROM checkpoint_meta WHERE meta_key LIKE 'legacy_unfinished:%' "
+                        "OR meta_key LIKE 'custom_run_mark:%'"
                     )
                 self._conn.execute(
                     "INSERT INTO checkpoint_meta (meta_key, meta_value) VALUES ('ch_database', ?) "
@@ -1318,7 +1320,48 @@ class CheckpointJournal:
             ).fetchone()
             return int(row[0]) if row else 0
 
-    def reset_partition_checkpoints(self, table_name: str, partition_key: str) -> None:
+    def count_other_partitions_with_completed_work(
+        self, table_name: str, exclude_partition_key: str
+    ) -> int:
+        """Count other partitions of `table_name` (not themselves `incomplete`) that are completed
+        or already have a finished batch that `--resume` would skip."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) FROM (
+                    SELECT partition_key
+                    FROM partition_state
+                    WHERE table_name = ? AND partition_key != ? AND status = 'completed'
+                    UNION
+                    SELECT c.partition_key
+                    FROM checkpoints c
+                    LEFT JOIN partition_state p
+                        ON p.table_name = c.table_name AND p.partition_key = c.partition_key
+                    WHERE c.table_name = ? AND c.partition_key != ? AND c.status = 'completed'
+                      AND COALESCE(p.status, '') != 'incomplete'
+                )
+                """,
+                (table_name, exclude_partition_key, table_name, exclude_partition_key),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def get_custom_partition_run_mark(self, table_name: str, partition_key: str) -> str:
+        """Return the per-partition Idempotency-Key run mark stored on incomplete reset, or ''."""
+        meta_key = f"custom_run_mark:{table_name}:{partition_key}"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT meta_value FROM checkpoint_meta WHERE meta_key = ?",
+                (meta_key,),
+            ).fetchone()
+            return str(row[0]) if row and row[0] else ""
+
+    def reset_partition_checkpoints(
+        self,
+        table_name: str,
+        partition_key: str,
+        *,
+        custom_run_mark: Optional[str] = None,
+    ) -> None:
         """Clear per-batch checkpoints for one partition before re-reading it from offset 0."""
         with self._lock:
             self._conn.execute(
@@ -1329,6 +1372,13 @@ class CheckpointJournal:
                 "DELETE FROM deleted_no_trace_ids WHERE table_name = ? AND partition_key = ?",
                 (table_name, partition_key),
             )
+            if custom_run_mark:
+                meta_key = f"custom_run_mark:{table_name}:{partition_key}"
+                self._conn.execute(
+                    "INSERT INTO checkpoint_meta (meta_key, meta_value) VALUES (?, ?) "
+                    "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
+                    (meta_key, custom_run_mark),
+                )
             self._conn.commit()
 
     def upsert_partition(
@@ -2056,19 +2106,40 @@ class ClickHouseClient:
                 else:
                     cursor_vals, tie_skip = _parse_custom_order_cursor(last_id, len(order_cols))
                     if cursor_vals is not None:
+                        if tie_skip > 0:
+                            eq_pred = _build_keyset_eq_predicate(
+                                order_cols, cursor_vals, col_types=custom_order_col_types
+                            )
+                            count_preds = predicates + [eq_pred]
+                            count_where = f"WHERE {' AND '.join(count_preds)}"
+                            cnt_rows = self.query_json_each_row(
+                                f"SELECT count() AS cursor_key_rows FROM `{table}` FINAL {count_where}"
+                            )
+                            equal_key_count = to_int(
+                                _first_val(
+                                    cnt_rows,
+                                    "cursor_key_rows",
+                                    "total_rows",
+                                    "count()",
+                                    "COUNT(*)",
+                                ),
+                                0,
+                            )
+                            if equal_key_count >= int(tie_skip):
+                                offset_clause = f"OFFSET {int(tie_skip)}"
+                            else:
+                                # Fewer rows remain at the cursor key than `tie_skip` (e.g. a row
+                                # was deleted): fetch `batch_size + tie_skip` without OFFSET and
+                                # drop at most `tie_skip` leading rows whose key equals the cursor.
+                                fetch_limit = int(batch_size) + int(tie_skip)
+                                drop_order_cols = order_cols
+                                drop_cursor_vals = cursor_vals
+                                drop_tie_skip = int(tie_skip)
                         predicates.append(
                             _build_keyset_ge_predicate(
                                 order_cols, cursor_vals, col_types=custom_order_col_types
                             )
                         )
-                        if tie_skip > 0:
-                            # Fetch `batch_size + tie_skip` without OFFSET and drop at most
-                            # `tie_skip` leading rows only while their key still equals the cursor,
-                            # so deleting the cursor row never skips the next row.
-                            fetch_limit = int(batch_size) + int(tie_skip)
-                            drop_order_cols = order_cols
-                            drop_cursor_vals = cursor_vals
-                            drop_tie_skip = int(tie_skip)
                     elif batch_offset > 0:
                         offset_clause = f"OFFSET {int(batch_offset)}"
 
@@ -2261,6 +2332,28 @@ def _sql_literal_for_keyset(val: Any, col_type: str = "") -> str:
         if ts_expr is not None:
             return ts_expr
     return f"'{escape_sql_literal(str(val))}'"
+
+
+def _build_keyset_eq_predicate(
+    order_cols: Sequence[str],
+    cursor_vals: Sequence[Any],
+    col_types: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Build a NULL-safe equality predicate for all keyset columns."""
+    if not order_cols or len(order_cols) != len(cursor_vals):
+        raise ValueError("order_cols and cursor_vals must be non-empty and have equal length")
+
+    types_map = col_types or {}
+    terms: List[str] = []
+    for col, val in zip(order_cols, cursor_vals):
+        col_q = _quote_ch_ident(col)
+        if val is None:
+            terms.append(f"{col_q} IS NULL")
+        else:
+            terms.append(f"{col_q} = {_sql_literal_for_keyset(val, types_map.get(col, ''))}")
+    if len(terms) == 1:
+        return terms[0]
+    return "(" + " AND ".join(terms) + ")"
 
 
 def _build_keyset_ge_predicate(
@@ -2562,8 +2655,10 @@ def _validate_resumed_datetime_cursor(
                     raise ValueError(
                         f"Cannot safely --resume table {table!r} partition {partition_key!r}: stored "
                         f"DateTime/DateTime64 cursor for column 'id' ({cursor_id!r}) has no explicit "
-                        "UTC/timezone offset (written by a pre-UTC migrator). Restart without "
-                        "--resume or use a fresh checkpoint DB to avoid skipping or duplicating rows."
+                        "UTC/timezone offset (written by a pre-UTC migrator). "
+                        f"Empty the whole target table first (TRUNCATE TABLE {table}), then run "
+                        f"only this table (--tables {table}) with a new --checkpoint-db; keep the "
+                        "old checkpoint file for the other tables to avoid duplicate rows."
                     )
             return
         for col, val in zip(custom_order_cols, cursor_vals):
@@ -2578,8 +2673,10 @@ def _validate_resumed_datetime_cursor(
                 raise ValueError(
                     f"Cannot safely --resume table {table!r} partition {partition_key!r}: stored "
                     f"DateTime/DateTime64 cursor for column {col!r} ({val!r}) has no explicit "
-                    "UTC/timezone offset (written by a pre-UTC migrator). Restart without "
-                    "--resume or use a fresh checkpoint DB to avoid skipping or duplicating rows."
+                    "UTC/timezone offset (written by a pre-UTC migrator). "
+                    f"Empty the whole target table first (TRUNCATE TABLE {table}), then run "
+                    f"only this table (--tables {table}) with a new --checkpoint-db; keep the "
+                    "old checkpoint file for the other tables to avoid duplicate rows."
                 )
 
 
@@ -2783,11 +2880,14 @@ def _custom_target_partition_row_count(
     effective_cutoff_ts: str = "",
     cutoff_ts_col: str = "",
     col_types: Optional[Mapping[str, str]] = None,
-) -> Tuple[Optional[int], str]:
+) -> Tuple[Optional[int], str, bool]:
     """Verify whether the target custom partition in TrajectDB is empty before resuming it.
 
-    Returns `(0, "")` only when the target partition is provably empty; otherwise returns
-    `(count_or_none, reason)` so `--resume` fails closed instead of doubling plain MergeTree rows.
+    Returns `(0, "", False)` only when the target partition is provably empty; otherwise returns
+    `(count_or_none, reason, whole_table_reload_only)` so `--resume` fails closed instead of
+    doubling plain MergeTree rows. When `whole_table_reload_only` is True, no partition predicate
+    can be built while another non-incomplete partition already has completed work, so `--resume`
+    must refuse even when the target table is empty.
     """
     validate_sql_ident(table, "table")
     tdb_cutoff_pred = tdb_cutoff_predicate_for_table(table, effective_cutoff_ts, cutoff_ts_col)
@@ -2808,38 +2908,45 @@ def _custom_target_partition_row_count(
                 return (
                     None,
                     f"failed to query target partition {partition_key!r} of {table!r}: {exc}",
+                    False,
                 )
             cnt = _parse_tdb_row_count(rows)
             if cnt is None:
                 return (
                     None,
                     f"could not determine row count for target partition {partition_key!r} of {table!r}",
+                    False,
                 )
             if cnt == 0:
-                return (0, "")
+                return (0, "", False)
             return (
                 cnt,
                 f"target partition {partition_key!r} of {table!r} still has {cnt} row(s)",
+                False,
             )
-        completed_other = journal.count_completed_partitions(table)
-        if completed_other > 0:
+        other_with_completed = journal.count_other_partitions_with_completed_work(
+            table, partition_key
+        )
+        if other_with_completed > 0:
             return (
                 None,
                 f"cannot verify target partition {partition_key!r} of {table!r} is empty "
-                f"independently while {completed_other} other partition(s) are already completed",
+                f"independently while {other_with_completed} other partition(s) already have "
+                "completed batch(es)",
+                True,
             )
 
     where_whole = f" WHERE {tdb_cutoff_pred}" if tdb_cutoff_pred else ""
     try:
         rows = tdb.query_sql(f"SELECT COUNT(*) AS total_rows FROM {table}{where_whole}")
     except Exception as exc:
-        return (None, f"failed to query target table {table!r}: {exc}")
+        return (None, f"failed to query target table {table!r}: {exc}", False)
     cnt = _parse_tdb_row_count(rows)
     if cnt is None:
-        return (None, f"could not determine row count in target table {table!r}")
+        return (None, f"could not determine row count in target table {table!r}", False)
     if cnt == 0:
-        return (0, "")
-    return (cnt, f"target table {table!r} still has {cnt} row(s)")
+        return (0, "", False)
+    return (cnt, f"target table {table!r} still has {cnt} row(s)", False)
 
 
 def migrate_partition(
@@ -2891,7 +2998,7 @@ def migrate_partition(
     resume_batches = resume
     if resume and prev_partition_status == "incomplete":
         if kind == "custom":
-            target_cnt, target_reason = _custom_target_partition_row_count(
+            target_cnt, target_reason, whole_table_reload_only = _custom_target_partition_row_count(
                 ch=ch,
                 tdb=tdb,
                 journal=journal,
@@ -2903,16 +3010,31 @@ def migrate_partition(
                 col_types=custom_all_col_types or custom_order_col_types,
             )
             if target_cnt != 0:
-                LOG.warning(
-                    "Cannot resume incomplete custom partition %s/%s: %s. "
-                    "Empty this partition in the target table first, then re-run with --resume "
-                    "(or empty the whole target table and run only --tables %s with a new "
-                    "--checkpoint-db, keeping the old checkpoint file for other tables).",
-                    table,
-                    partition_key,
-                    target_reason,
-                    table,
-                )
+                if whole_table_reload_only:
+                    LOG.warning(
+                        "Cannot resume incomplete custom partition %s/%s: %s. "
+                        "Empty the whole target table (TRUNCATE TABLE %s), then run only "
+                        "--tables %s with a new --checkpoint-db (keeping the old checkpoint "
+                        "file for other tables).",
+                        table,
+                        partition_key,
+                        target_reason,
+                        table,
+                        table,
+                    )
+                else:
+                    LOG.warning(
+                        "Cannot resume incomplete custom partition %s/%s: %s. "
+                        "Empty this partition in the target table first, then re-run with --resume "
+                        "(or empty the whole target table with TRUNCATE TABLE %s and run only "
+                        "--tables %s with a new --checkpoint-db, keeping the old checkpoint file "
+                        "for other tables).",
+                        table,
+                        partition_key,
+                        target_reason,
+                        table,
+                        table,
+                    )
                 stats["incomplete_partition"] = {
                     "table": table,
                     "partition_key": partition_key,
@@ -2920,12 +3042,15 @@ def migrate_partition(
                     "reason": target_reason,
                 }
                 return stats
+            run_mark = secrets.token_hex(8)
             LOG.info(
                 "Incomplete custom partition %s/%s target is empty; resetting batch checkpoints to re-read from start",
                 table,
                 partition_key,
             )
-            journal.reset_partition_checkpoints(table, partition_key)
+            journal.reset_partition_checkpoints(
+                table, partition_key, custom_run_mark=run_mark
+            )
             resume_batches = False
         elif kind in ("scores", "annotations"):
             legacy_cnt = journal.count_legacy_completed_batches(table, partition_key)
@@ -2963,6 +3088,12 @@ def migrate_partition(
             resume_batches = False
 
     journal.upsert_partition(table, partition_key, total_rows, "in_progress")
+
+    custom_run_mark = (
+        journal.get_custom_partition_run_mark(table, partition_key)
+        if kind == "custom"
+        else ""
+    )
 
     partition_id_unique = False
     if (
@@ -3046,18 +3177,18 @@ def migrate_partition(
                                 f"Cannot safely --resume old checkpoint for custom table {table!r} "
                                 f"partition {partition_key!r}: cursor {cursor_id!r} is a plain 'id' cursor, "
                                 "but 'id' values in this partition are not unique and non-NULL. "
-                                f"Empty the whole target table first, then run only this table (--tables {table}) "
-                                "with a new --checkpoint-db; keep the old checkpoint file for the other tables "
-                                "to avoid duplicate rows."
+                                f"Empty the whole target table first (TRUNCATE TABLE {table}), then run "
+                                f"only this table (--tables {table}) with a new --checkpoint-db; keep the "
+                                "old checkpoint file for the other tables to avoid duplicate rows."
                             )
                     else:
                         raise ValueError(
                             f"Cannot safely --resume custom table {table!r} partition {partition_key!r}: "
                             f"checkpoint cursor {cursor_id!r} is not a tie-safe JSON keyset cursor "
                             f"for columns {list(custom_order_cols)!r}. "
-                            f"Empty the whole target table first, then run only this table (--tables {table}) "
-                            "with a new --checkpoint-db; keep the old checkpoint file for the other tables "
-                            "to avoid duplicate rows."
+                            f"Empty the whole target table first (TRUNCATE TABLE {table}), then run "
+                            f"only this table (--tables {table}) with a new --checkpoint-db; keep the "
+                            "old checkpoint file for the other tables to avoid duplicate rows."
                         )
                 elif partition_id_unique:
                     active_custom_keyset_col = "id"
@@ -3314,7 +3445,11 @@ def migrate_partition(
             elif kind == "custom":
                 payload_text = format_jsoneachrow_insert(table, raw_rows)
                 sha_hex = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
-                batch_idem = f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
+                batch_idem = (
+                    f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}:{custom_run_mark}"
+                    if custom_run_mark
+                    else f"chmig:{table}:{partition_key}:{batch_offset}:{sha_hex[:24]}"
+                )
                 journal.record_batch(
                     table,
                     partition_key,
@@ -3376,19 +3511,50 @@ def migrate_partition(
             )
             if batch_offset != expected_final_rows:
                 if kind == "custom":
-                    LOG.warning(
-                        "Partition row-count mismatch for custom table %s/%s: migrated %d row(s), "
-                        "ClickHouse FINAL count is %d; marking partition incomplete without re-reading "
-                        "to avoid duplicating rows in a plain MergeTree target. Pause source writes, "
-                        "empty this partition in the target table, then re-run with --resume "
-                        "(or empty the whole target table and run only --tables %s with a new "
-                        "--checkpoint-db, keeping the old checkpoint file for other tables).",
-                        table,
-                        partition_key,
-                        batch_offset,
-                        expected_final_rows,
-                        table,
+                    whole_table_only = (
+                        partition_mode == "partition_id"
+                        and _build_tdb_custom_partition_predicate(
+                            ch,
+                            table,
+                            partition_key,
+                            custom_all_col_types or custom_order_col_types or {},
+                        )
+                        is None
+                        and journal.count_other_partitions_with_completed_work(
+                            table, partition_key
+                        )
+                        > 0
                     )
+                    if whole_table_only:
+                        LOG.warning(
+                            "Partition row-count mismatch for custom table %s/%s: migrated %d row(s), "
+                            "ClickHouse FINAL count is %d; marking partition incomplete without re-reading "
+                            "to avoid duplicating rows in a plain MergeTree target. Pause source writes, "
+                            "empty the whole target table (TRUNCATE TABLE %s), then run only --tables %s "
+                            "with a new --checkpoint-db (keeping the old checkpoint file for other tables).",
+                            table,
+                            partition_key,
+                            batch_offset,
+                            expected_final_rows,
+                            table,
+                            table,
+                        )
+                    else:
+                        LOG.warning(
+                            "Partition row-count mismatch for custom table %s/%s: migrated %d row(s), "
+                            "ClickHouse FINAL count is %d; marking partition incomplete without re-reading "
+                            "to avoid duplicating rows in a plain MergeTree target. Pause source writes, "
+                            "empty this partition in the target table, then re-run with --resume "
+                            "(or empty the whole target table with TRUNCATE TABLE %s and run only "
+                            "--tables %s with a new --checkpoint-db, keeping the old checkpoint file "
+                            "for other tables).",
+                            table,
+                            partition_key,
+                            batch_offset,
+                            expected_final_rows,
+                            table,
+                            table,
+                        )
                     journal.upsert_partition(
                         table,
                         partition_key,

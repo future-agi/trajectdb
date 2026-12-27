@@ -332,13 +332,16 @@ class TestKeysetPaginationAndCutoffUtc(unittest.TestCase):
                         "seq": "UInt64",
                     },
                 )
-                self.assertEqual(len(captured), 1)
+                self.assertEqual(len(captured), 2)
                 expected_expr = f"toDateTime64('{expected_lit}', 9, 'UTC')"
-                self.assertIn(f"`event_time` > {expected_expr}", captured[0])
+                self.assertIn("SELECT count() AS cursor_key_rows", captured[0])
                 self.assertIn(f"`event_time` = {expected_expr}", captured[0])
                 self.assertNotIn(f"'{cursor_ts}'", captured[0])
-                self.assertIn("`tenant_id` = 'acme'", captured[0])
-                self.assertIn("`seq` >= 7", captured[0])
+                self.assertIn(f"`event_time` > {expected_expr}", captured[1])
+                self.assertIn(f"`event_time` = {expected_expr}", captured[1])
+                self.assertNotIn(f"'{cursor_ts}'", captured[1])
+                self.assertIn("`tenant_id` = 'acme'", captured[1])
+                self.assertIn("`seq` >= 7", captured[1])
 
     def test_pre_1970_span_and_custom_keyset_cursors_do_not_clamp_to_epoch(self):
         captured: List[str] = []
@@ -378,10 +381,13 @@ class TestKeysetPaginationAndCutoffUtc(unittest.TestCase):
                     custom_order_cols=("ts",),
                     custom_order_col_types={"ts": col_type},
                 )
-                self.assertEqual(len(captured), 1)
+                self.assertEqual(len(captured), 2)
                 expected_expr = f"toDateTime64('{expected_lit}', 9, 'UTC')"
-                self.assertIn(f"(`ts` >= {expected_expr} OR `ts` IS NULL)", captured[0])
+                self.assertIn("SELECT count() AS cursor_key_rows", captured[0])
+                self.assertIn(f"`ts` = {expected_expr}", captured[0])
                 self.assertNotIn("1970-01-01", captured[0])
+                self.assertIn(f"(`ts` >= {expected_expr} OR `ts` IS NULL)", captured[1])
+                self.assertNotIn("1970-01-01", captured[1])
 
         captured.clear()
         ch.fetch_batch_keyset(

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import importlib.util
 import io
@@ -221,48 +222,59 @@ class TestSandboxVerifierAndHarnessHardening(unittest.TestCase):
         scv = self.scv
         n = 1500
         self.assertGreater(n, sys.getrecursionlimit())
+        pops = 0
+
+        class _CountingDeque(collections.deque):
+            def popleft(self):
+                nonlocal pops
+                pops += 1
+                return super().popleft()
+
         # Two float columns (w and v) force the BFS augmenting-path matcher (1-float-col uses O(n log n) sort).
-        # With c reversed (c[0]=n-1 .. c[n-1]=0):
-        #   b[0] fits j=0,1 -> greedy takes j=1; ...; b[n-2] fits j=n-2,n-1 -> greedy takes j=n-1.
-        #   Only j=0 is left free. b[n-1] fits ONLY the last candidate (j=n-1), which is already taken
-        #   by b[n-2], forcing a full 1500-hop BFS augmenting path back to j=0!
+        # The greedy initial pass picks the last free candidate in adj[bi] when all matches use float tolerance:
+        # with c_norm built in ascending order (j = 0..n-1), b[0] takes j=1, ..., b[n-2] takes j=n-1, leaving
+        # j=0 free and b[n-1] (which fits only j=n-1) unmatched, forcing a 1500-hop BFS augmenting path to j=0.
         b_norm = [
             [("str", "grp"), ("num", 2.5), ("num", 1.0 + (i + 0.5) * 1e-6)]
-            for i in range(n - 1)
+            for i in range(n)
         ]
-        b_norm.append([("str", "grp"), ("num", 2.5), ("num", 1.0 + (n - 0.5) * 1e-6)])
         c_norm = [
             [("str", "grp"), ("num", 2.5), ("num", 1.0 + j * 1e-6)]
-            for j in reversed(range(n))
+            for j in range(n)
         ]
-        matched, used_tol, err = scv._unordered_float_multiset_match(b_norm, c_norm, float_tol=1.2e-6)
+        with mock.patch.object(scv, "deque", _CountingDeque):
+            matched, used_tol, err = scv._unordered_float_multiset_match(b_norm, c_norm, float_tol=1.2e-6)
         self.assertTrue(matched, err)
         self.assertTrue(used_tol)
+        self.assertGreaterEqual(pops, n - 1, f"expected deep BFS search, got {pops} pops")
 
-        # Also exercise the full 1500-hop BFS end-to-end through compare_row_sets(ordered=False),
-        # where compare_row_sets sorts both sides ascending by (k, w, v):
-        # Putting w = 2.5 + 1e-6 on the row with v = 1.0 - 0.5e-6 places it LAST after sorting,
-        # while it fits ONLY c[0], forcing greedy (b[i]->c[i]) to miss it and BFS to run 1500 hops.
+        # Also exercise the deep augmenting-path BFS end-to-end through compare_row_sets(ordered=False):
+        # compare_row_sets sorts both sides ascending by (k, w, v), so giving only c row j=0 w = 2.5 + 1e-6
+        # moves j=0 to c_norm[n-1], leaving j=1..n-1 at c_norm[0..n-2]. Greedy pairs b[0]->j=0 (last free) and
+        # b[i]->j=i+1 for i=1..n-2, leaving c_norm[0] (j=1) free and b[n-1] unmatched for an (n-1)-hop BFS.
+        pops = 0
         b_res = scv.QueryExecResult(
             ok=True,
             latency_ms=1.0,
             columns=["k", "w", "v"],
-            rows=(
-                [["grp", 2.5, 1.0 + (i + 0.5) * 1e-6] for i in range(n - 1)]
-                + [["grp", 2.5 + 1e-6, 1.0 - 0.5e-6]]
-            ),
+            rows=[["grp", 2.5, 1.0 + (i + 0.5) * 1e-6] for i in range(n)],
             row_count=n,
         )
         c_res = scv.QueryExecResult(
             ok=True,
             latency_ms=1.0,
             columns=["k", "w", "v"],
-            rows=[["grp", 2.5, 1.0 + j * 1e-6] for j in reversed(range(n))],
+            rows=[
+                ["grp", 2.5 + (1e-6 if j == 0 else 0.0), 1.0 + j * 1e-6]
+                for j in range(n)
+            ],
             row_count=n,
         )
-        parity = scv.compare_row_sets(b_res, c_res, ordered=False, float_tol=1.2e-6)
+        with mock.patch.object(scv, "deque", _CountingDeque):
+            parity = scv.compare_row_sets(b_res, c_res, ordered=False, float_tol=1.2e-6)
         self.assertTrue(parity.passed, parity.diff_summary)
         self.assertEqual(parity.match_mode, "UNORDERED_FLOAT_TOLERANT")
+        self.assertGreaterEqual(pops, n - 1, f"expected deep BFS search via compare_row_sets, got {pops} pops")
 
     def test_shadow_verifier_single_float_sort_multi_float_cap_bool_key_and_simple_agg(self):
         """1-float-col sorts 10k rows linearly; >1 float cols >2000 rows reports error; Bool==0/1; SimpleAggregateFunction."""

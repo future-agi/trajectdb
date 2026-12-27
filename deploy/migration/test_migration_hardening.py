@@ -107,6 +107,7 @@ class _SqliteCustomCH(mig.ClickHouseClient):
         *,
         on_count_hook=None,
         on_page_hook=None,
+        after_page_hook=None,
         partition_key_expr: str = "",
         partition_col: str = "",
     ) -> None:
@@ -116,6 +117,7 @@ class _SqliteCustomCH(mig.ClickHouseClient):
         self.sorting_key = sorting_key
         self.on_count_hook = on_count_hook
         self.on_page_hook = on_page_hook
+        self.after_page_hook = after_page_hook
         self.partition_key_expr = partition_key_expr
         self.partition_col = partition_col
         self.queries: List[str] = []
@@ -123,6 +125,7 @@ class _SqliteCustomCH(mig.ClickHouseClient):
         self.page_calls = 0
         self.conn = sqlite3.connect(":memory:")
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("toDateTime64", 3, lambda lit, _prec, _tz: str(lit))
         ddl_cols = ", ".join(f"`{name}` {sql_ty}" for name, sql_ty, _ in self.col_defs)
         self.conn.execute(f"CREATE TABLE `{table}` ({ddl_cols})")
         self.insert_rows(initial_rows)
@@ -164,7 +167,7 @@ class _SqliteCustomCH(mig.ClickHouseClient):
                 return [dict(r) for r in rows]
             cnt = self.conn.execute(f"SELECT COUNT(*) FROM `{self.table}`").fetchone()[0]
             return [{"partition_key": "all", "total_rows": cnt}]
-        sqlite_sql = sql.replace(" FINAL", "").replace(" NULLS LAST", "")
+        sqlite_sql = sql.replace(" FINAL", "")
         if self.partition_col:
             sqlite_sql = re.sub(
                 r"_partition_id = '(\d{6})'",
@@ -172,16 +175,23 @@ class _SqliteCustomCH(mig.ClickHouseClient):
                 sqlite_sql,
             )
         if sql.strip().upper().startswith("SELECT COUNT()"):
+            sqlite_sql = re.sub(r"\bcount\(\)", "COUNT(*)", sqlite_sql, flags=re.IGNORECASE)
+            if "AS cursor_key_rows" in sql:
+                cnt = self.conn.execute(sqlite_sql).fetchone()[0]
+                return [{"cursor_key_rows": cnt}]
             self.count_calls += 1
             if self.on_count_hook is not None:
                 self.on_count_hook(self.count_calls, self)
-            sqlite_sql = re.sub(r"\bcount\(\)", "COUNT(*)", sqlite_sql, flags=re.IGNORECASE)
             cnt = self.conn.execute(sqlite_sql).fetchone()[0]
             return [{"total_rows": cnt}]
         if sql.startswith("SELECT * FROM"):
             self.page_calls += 1
             if self.on_page_hook is not None:
                 self.on_page_hook(self.page_calls, self)
+            out_rows = [dict(r) for r in self.conn.execute(sqlite_sql).fetchall()]
+            if self.after_page_hook is not None:
+                self.after_page_hook(self.page_calls, self)
+            return out_rows
         return [dict(r) for r in self.conn.execute(sqlite_sql).fetchall()]
 
 
@@ -783,11 +793,11 @@ class TestMigrationHardening(unittest.TestCase):
         finally:
             ch_ur.close()
 
-        # Case C: Table WITHOUT unique `id` (composite keyset without OFFSET) — row at cursor deleted before page 2!
+        # Case C: Table WITHOUT unique `id` (composite keyset) — row at cursor deleted before page 2!
         initial_non_unique = [(1, 10, "a"), (1, 20, "b"), (2, 10, "c"), (3, 10, "d"), (4, 10, "e")]
 
-        def delete_cursor_row_non_unique(page_no: int, mock_ch: _SqliteCustomCH) -> None:
-            if page_no == 2:
+        def delete_cursor_row_after_page1(page_no: int, mock_ch: _SqliteCustomCH) -> None:
+            if page_no == 1:
                 mock_ch.execute_mutation("DELETE FROM `dup_tbl` WHERE id = 1 AND updated_at = 20")
 
         ch_nu = _SqliteCustomCH(
@@ -795,7 +805,7 @@ class TestMigrationHardening(unittest.TestCase):
             [("id", "INT", "Int64"), ("updated_at", "INT", "Int64"), ("val", "TEXT", "String")],
             "id, updated_at",
             initial_non_unique,
-            on_page_hook=delete_cursor_row_non_unique,
+            after_page_hook=delete_cursor_row_after_page1,
         )
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -809,8 +819,11 @@ class TestMigrationHardening(unittest.TestCase):
                     self.assertEqual([(r["id"], r["updated_at"], r["val"]) for r in tdb.rows], initial_non_unique)
                     self.assertEqual(rep["status"], "incomplete")
                     page_sql = [q for q in ch_nu.queries if q.startswith("SELECT * FROM")]
-                    self.assertTrue(all("OFFSET" not in q for q in page_sql), page_sql)
-                    self.assertTrue(any("LIMIT 3" in q for q in page_sql), page_sql)
+                    # Page 2 saw cursor row deleted (count 0 < tie_skip 1) -> fallback LIMIT 3 without OFFSET;
+                    # Page 3 saw cursor row present (count 1 >= tie_skip 1) -> fast LIMIT 2 OFFSET 1.
+                    self.assertIn("LIMIT 3", page_sql[1])
+                    self.assertNotIn("OFFSET", page_sql[1])
+                    self.assertIn("LIMIT 2 OFFSET 1", page_sql[2])
                 finally:
                     j.close()
         finally:
@@ -1117,6 +1130,435 @@ class TestMigrationHardening(unittest.TestCase):
                     j.close()
         finally:
             ch3.close()
+
+    def test_incomplete_custom_partition_resume_uses_run_mark_against_idempotent_target(self):
+        """Stand-in target remembering Idempotency-Keys across DELETE stores all rows on incomplete --resume."""
+
+        class _IdempotentCustomTDB(_FakeCustomTDB):
+            def __init__(self, fail_on_call: int = -1) -> None:
+                super().__init__()
+                self.seen_keys: set = set()
+                self.received_keys: List[str] = []
+                self.skipped_duplicate_keys: List[str] = []
+                self.fail_on_call = fail_on_call
+                self._call_count = 0
+
+            def insert_custom_rows_jsoneachrow(
+                self, table: str, rows: Sequence[Dict[str, Any]], idempotency_key: str = ""
+            ) -> Tuple[str, str]:
+                self._call_count += 1
+                self.received_keys.append(idempotency_key)
+                if self._call_count == self.fail_on_call:
+                    raise RuntimeError("injected transient error")
+                if idempotency_key and idempotency_key in self.seen_keys:
+                    # Server remembers seen Idempotency-Key and answers OK without storing rows.
+                    self.skipped_duplicate_keys.append(idempotency_key)
+                    return ("", "replayed")
+                if idempotency_key:
+                    self.seen_keys.add(idempotency_key)
+                return super().insert_custom_rows_jsoneachrow(
+                    table=table, rows=rows, idempotency_key=idempotency_key
+                )
+
+            def delete_partition_rows(self, col: str, prefix: str) -> None:
+                # DELETE removes rows but does NOT clear server idempotency receipts.
+                self.rows = [r for r in self.rows if not str(r.get(col) or "").startswith(prefix)]
+
+        initial = [
+            (1, "2026-01-10", "p1_a"),
+            (2, "2026-01-11", "p1_b"),
+            (3, "2026-02-10", "p2_a"),
+            (4, "2026-02-11", "p2_b"),
+            (5, "2026-02-12", "p2_c"),
+            (6, "2026-02-13", "p2_d"),
+        ]
+
+        # Late row in 2026-02 arrives on count check so 2026-02 is marked incomplete, while page 1
+        # of 2026-02 ((3, p2_a), (4, p2_b)) is unchanged on the re-read!
+        def add_late_row_in_p2(call_no: int, mock_ch: _SqliteCustomCH) -> None:
+            if call_no == 2:
+                mock_ch.insert_rows([(7, "2026-02-14", "p2_e")])
+
+        ch = _SqliteCustomCH(
+            "idem_events",
+            [("id", "INT", "Int64"), ("day", "TEXT", "Date"), ("val", "TEXT", "String")],
+            "id",
+            initial,
+            on_count_hook=add_late_row_in_p2,
+            partition_key_expr="toYYYYMM(day)",
+            partition_col="day",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                ckpt = Path(td) / "ckpt_idem.sqlite"
+                j = mig.CheckpointJournal(ckpt)
+                try:
+                    tdb = _IdempotentCustomTDB()
+                    rep1 = mig.run_migration(
+                        ch=ch, tdb=tdb, journal=j, tables=["idem_events"], batch_size=2, workers=1, resume=False
+                    )
+                    self.assertEqual(rep1["status"], "incomplete")
+                    # Fresh checkpoint file must NOT have any custom_run_mark in checkpoint_meta.
+                    self.assertEqual(j.get_custom_partition_run_mark("idem_events", "202601"), "")
+                    self.assertEqual(j.get_custom_partition_run_mark("idem_events", "202602"), "")
+                    # Unmarked key stays exact 5-part format (`chmig:table:part:offset:sha24`).
+                    first_run_keys = list(tdb.received_keys)
+                    self.assertTrue(all(len(k.split(":")) == 5 for k in first_run_keys), first_run_keys)
+
+                    # Ordinary repeat with the exact same unmarked key is still recognised & deduplicated.
+                    tdb.insert_custom_rows_jsoneachrow(
+                        "idem_events", [{"id": 3, "day": "2026-02-10", "val": "p2_a"}], first_run_keys[1]
+                    )
+                    self.assertEqual(len(tdb.skipped_duplicate_keys), 1)
+                    self.assertEqual(len(tdb.rows), 6)
+
+                    # Operator runs DELETE on partition 202602 (seen_keys remain cached in stand-in target!).
+                    tdb.delete_partition_rows("day", "2026-02")
+                    self.assertEqual(len(tdb.rows), 2)
+
+                    # Crash on batch 2 of the --resume re-read to also verify persisted run mark survives retries.
+                    ch.on_count_hook = None
+                    tdb.fail_on_call = tdb._call_count + 2
+                    with self.assertRaises(RuntimeError):
+                        mig.run_migration(
+                            ch=ch, tdb=tdb, journal=j, tables=["idem_events"], batch_size=2, workers=1, resume=True
+                        )
+                    run_mark = j.get_custom_partition_run_mark("idem_events", "202602")
+                    self.assertTrue(run_mark, "expected random run mark stored in checkpoint_meta")
+                    self.assertEqual(j.get_custom_partition_run_mark("idem_events", "202601"), "")
+                    # Page 1 of 202602 (unchanged payload!) used the new run mark and WAS stored.
+                    reread_batch1_key = tdb.received_keys[-2]
+                    self.assertTrue(reread_batch1_key.endswith(f":{run_mark}"), reread_batch1_key)
+                    self.assertEqual(len(tdb.rows), 4)
+
+                    # Second --resume continues in_progress re-read using the SAME persisted run mark!
+                    tdb.fail_on_call = -1
+                    rep2 = mig.run_migration(
+                        ch=ch, tdb=tdb, journal=j, tables=["idem_events"], batch_size=2, workers=1, resume=True
+                    )
+                    self.assertEqual(rep2["status"], "ok")
+                    self.assertEqual(j.get_custom_partition_run_mark("idem_events", "202602"), run_mark)
+                    for k in tdb.received_keys[-2:]:
+                        self.assertTrue(k.endswith(f":{run_mark}"), k)
+                    self.assertEqual(
+                        sorted((r["id"], r["day"], r["val"]) for r in tdb.rows),
+                        [
+                            (1, "2026-01-10", "p1_a"),
+                            (2, "2026-01-11", "p1_b"),
+                            (3, "2026-02-10", "p2_a"),
+                            (4, "2026-02-11", "p2_b"),
+                            (5, "2026-02-12", "p2_c"),
+                            (6, "2026-02-13", "p2_d"),
+                            (7, "2026-02-14", "p2_e"),
+                        ],
+                    )
+                finally:
+                    j.close()
+        finally:
+            ch.close()
+
+    def test_equal_key_count_uses_offset_or_fallback_on_deleted_row(self):
+        """Equal-key paging queries count() first: uses OFFSET when count>=tie_skip and fallback when smaller."""
+        # Path 1: count() >= tie_skip (many rows sharing one key, NULL keys, partition + cutoff) -> OFFSET!
+        rows_many: List[Tuple[Any, ...]] = []
+        for i in range(12):
+            rows_many.append(("proj_a", f"2026-01-01 00:00:{i:02d}.000000", i))
+        for i in range(3):
+            rows_many.append(("proj_b", f"2026-01-01 00:01:{i:02d}.000000", 100 + i))
+        for i in range(5):
+            rows_many.append((None, f"2026-01-01 00:02:{i:02d}.000000", 200 + i))
+        # Row beyond cutoff (excluded by cutoff predicate on both count() and SELECT *)
+        rows_many.append(("proj_a", "2026-01-02 01:00:00.000000", 999))
+
+        ch1 = _SqliteCustomCH(
+            "tied_events",
+            [
+                ("project_id", "TEXT", "Nullable(String)"),
+                ("created_at", "TEXT", "DateTime64(6, 'UTC')"),
+                ("seq", "INT", "Int64"),
+            ],
+            "project_id",
+            rows_many,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                j = mig.CheckpointJournal(Path(td) / "ckpt_tie1.sqlite")
+                try:
+                    tdb = _FakeCustomTDB()
+                    rep = mig.run_migration(
+                        ch=ch1,
+                        tdb=tdb,
+                        journal=j,
+                        tables=["tied_events"],
+                        batch_size=4,
+                        workers=1,
+                        resume=False,
+                        cutoff_ts="2026-01-01T23:59:59Z",
+                        overlap_secs=0,
+                        cutoff_ts_col="created_at",
+                    )
+                    self.assertEqual(rep["status"], "ok")
+                    self.assertEqual(len(tdb.rows), 20)
+                    self.assertEqual(
+                        sorted(r["seq"] for r in tdb.rows),
+                        list(range(12)) + [100, 101, 102] + list(range(200, 205)),
+                    )
+                    count_queries = [q for q in ch1.queries if "AS cursor_key_rows" in q]
+                    page_queries = [q for q in ch1.queries if q.startswith("SELECT * FROM")]
+                    self.assertGreaterEqual(len(count_queries), 4)
+                    # Every equal-key count query carries cutoff and NULL-safe equality.
+                    self.assertTrue(all("`created_at` <= toDateTime64(" in q for q in count_queries), count_queries)
+                    self.assertTrue(any("`project_id` IS NULL" in q for q in count_queries), count_queries)
+                    # Every page after page 1 uses LIMIT 4 OFFSET <tie_skip> (never downloads earlier ties!).
+                    for q in page_queries[1:]:
+                        self.assertIn("LIMIT 4 OFFSET ", q, q)
+                    self.assertTrue(any("LIMIT 4 OFFSET 8" in q for q in page_queries), page_queries)
+                finally:
+                    j.close()
+        finally:
+            ch1.close()
+
+        # Path 2: count() < tie_skip after deleting a row at the cursor key (non-NULL and NULL ties) -> fallback!
+        rows_del: List[Tuple[Any, ...]] = [
+            ("proj_a", 1),
+            ("proj_a", 2),
+            ("proj_a", 3),
+            ("proj_a", 4),
+            ("proj_b", 5),
+            ("proj_b", 6),
+            (None, 7),
+            (None, 8),
+            (None, 9),
+        ]
+
+        def delete_one_proj_a_after_page1(page_no: int, mock_ch: _SqliteCustomCH) -> None:
+            if page_no == 1:
+                # Page 1 took seq=1,2,3 (tie_skip=3 for 'proj_a'). Delete two 'proj_a' rows so
+                # only 2 remain (< tie_skip=3); OFFSET 3 would skip ('proj_b', 5)!
+                mock_ch.execute_mutation("DELETE FROM `tied_del` WHERE project_id = 'proj_a' AND seq IN (1, 2)")
+
+        ch2 = _SqliteCustomCH(
+            "tied_del",
+            [("project_id", "TEXT", "Nullable(String)"), ("seq", "INT", "Int64")],
+            "project_id",
+            rows_del,
+            after_page_hook=delete_one_proj_a_after_page1,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                j = mig.CheckpointJournal(Path(td) / "ckpt_tie2.sqlite")
+                try:
+                    tdb = _FakeCustomTDB()
+                    rep = mig.run_migration(
+                        ch=ch2, tdb=tdb, journal=j, tables=["tied_del"], batch_size=3, workers=1, resume=False
+                    )
+                    # ('proj_b', 5) MUST NOT be skipped!
+                    migrated_seqs = [r["seq"] for r in tdb.rows]
+                    self.assertIn(5, migrated_seqs)
+                    self.assertIn(6, migrated_seqs)
+                    self.assertIn(7, migrated_seqs)
+                    self.assertIn(8, migrated_seqs)
+                    self.assertIn(9, migrated_seqs)
+                    self.assertEqual(rep["status"], "incomplete")
+                    page_queries = [q for q in ch2.queries if q.startswith("SELECT * FROM")]
+                    # Page 2 saw count(proj_a)=2 < tie_skip=3 -> fallback LIMIT 6 (3+3) without OFFSET!
+                    self.assertIn("LIMIT 6", page_queries[1])
+                    self.assertNotIn("OFFSET", page_queries[1])
+                    # Later page with unchanged cursor key still uses fast LIMIT 3 OFFSET <tie_skip>.
+                    self.assertTrue(any("LIMIT 3 OFFSET " in q for q in page_queries[2:]), page_queries)
+                finally:
+                    j.close()
+        finally:
+            ch2.close()
+
+    def test_unfilterable_partition_refuses_even_when_target_empty_if_other_partition_has_finished_batch(self):
+        """toYYYYMM(DateTime64 without 'UTC') refuses --resume even on empty target if another non-incomplete partition has a finished batch."""
+        initial = [
+            (1, "2026-01-10 00:00:00.000", "p1_a"),
+            (2, "2026-01-11 00:00:00.000", "p1_b"),
+            (3, "2026-02-10 00:00:00.000", "p2_a"),
+            (4, "2026-02-11 00:00:00.000", "p2_b"),
+        ]
+        # Case 1: Other partition (`202602`) is `in_progress` (neither `completed` nor `incomplete`) with a
+        # finished batch, while `202601` is `incomplete` and the target table is COMPLETELY EMPTY!
+        ch_ip = _SqliteCustomCH(
+            "noz_events",
+            [
+                ("id", "INT", "Int64"),
+                ("ts", "TEXT", "DateTime64(3)"),
+                ("val", "TEXT", "String"),
+            ],
+            "id",
+            initial,
+            partition_key_expr="toYYYYMM(ts)",
+            partition_col="ts",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                j = mig.CheckpointJournal(Path(td) / "ckpt_noz_ip.sqlite")
+                try:
+                    j.bind_or_verify_scope("default", "", resume=False)
+                    j.upsert_partition("noz_events", "202601", 2, "incomplete")
+                    j.upsert_partition("noz_events", "202602", 2, "in_progress")
+                    j.record_batch(
+                        "noz_events",
+                        "202602",
+                        0,
+                        1,
+                        "completed",
+                        "sha0",
+                        "chmig:noz_events:202602:0:sha0",
+                        last_ts="",
+                        last_id="3",
+                    )
+                    tdb = _FakeCustomTDB()
+                    self.assertEqual(tdb.rows, [])
+                    with self.assertLogs("clickhouse_to_trajectdb", level="WARNING") as cm:
+                        part_stats = mig.migrate_partition(
+                            ch=ch_ip,
+                            tdb=tdb,
+                            journal=j,
+                            table="noz_events",
+                            partition_mode="partition_id",
+                            partition_key="202601",
+                            total_rows=2,
+                            batch_size=2,
+                            resume=True,
+                            custom_order_cols=("id",),
+                            custom_all_col_types={"id": "Int64", "ts": "DateTime64(3)", "val": "String"},
+                        )
+                    self.assertIn("incomplete_partition", part_stats)
+                    self.assertEqual(part_stats["rows_migrated"], 0)
+                    self.assertEqual(j.get_partition_status("noz_events", "202601"), "incomplete")
+                    self.assertEqual(tdb.rows, [])
+                    # Refused before even checking target table count (refuses even on empty target).
+                    self.assertEqual(tdb.sql_queries, [])
+                    warn_text = "\n".join(cm.output)
+                    self.assertIn("TRUNCATE TABLE noz_events", warn_text)
+                    self.assertIn("Empty the whole target table", warn_text)
+                    self.assertIn("--tables noz_events", warn_text)
+                    self.assertIn("new --checkpoint-db", warn_text)
+                    self.assertNotIn("Empty this partition", warn_text)
+                    self.assertNotIn("re-run with --resume", warn_text)
+                finally:
+                    j.close()
+        finally:
+            ch_ip.close()
+
+        # Case 2: End-to-end via run_migration when `202601` is `completed` and `202602` is `incomplete`,
+        # with an EMPTY target table.
+        ch_done = _SqliteCustomCH(
+            "noz_events",
+            [
+                ("id", "INT", "Int64"),
+                ("ts", "TEXT", "DateTime64(3)"),
+                ("val", "TEXT", "String"),
+            ],
+            "id",
+            initial,
+            partition_key_expr="toYYYYMM(ts)",
+            partition_col="ts",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                j = mig.CheckpointJournal(Path(td) / "ckpt_noz_done.sqlite")
+                try:
+                    j.bind_or_verify_scope("default", "", resume=False)
+                    j.upsert_partition("noz_events", "202601", 2, "completed")
+                    j.record_batch(
+                        "noz_events",
+                        "202601",
+                        0,
+                        2,
+                        "completed",
+                        "sha0",
+                        "chmig:noz_events:202601:0:sha0",
+                        last_ts="",
+                        last_id="2",
+                    )
+                    j.upsert_partition("noz_events", "202602", 2, "incomplete")
+                    tdb = _FakeCustomTDB()
+                    self.assertEqual(tdb.rows, [])
+                    with self.assertLogs("clickhouse_to_trajectdb", level="WARNING") as cm:
+                        rep = mig.run_migration(
+                            ch=ch_done,
+                            tdb=tdb,
+                            journal=j,
+                            tables=["noz_events"],
+                            batch_size=2,
+                            workers=1,
+                            resume=True,
+                        )
+                    self.assertEqual(rep["status"], "incomplete")
+                    self.assertEqual(rep["rows_migrated"], 0)
+                    self.assertEqual(j.get_partition_status("noz_events", "202602"), "incomplete")
+                    self.assertEqual(tdb.rows, [])
+                    self.assertEqual(tdb.sql_queries, [])
+                    warn_text = "\n".join(cm.output)
+                    self.assertIn("TRUNCATE TABLE noz_events", warn_text)
+                    self.assertIn("Empty the whole target table", warn_text)
+                    self.assertIn("--tables noz_events", warn_text)
+                    self.assertIn("new --checkpoint-db", warn_text)
+                    self.assertNotIn("Empty this partition", warn_text)
+                    self.assertNotIn("re-run with --resume", warn_text)
+                finally:
+                    j.close()
+        finally:
+            ch_done.close()
+
+        # Control: if the other partition is ITSELF `incomplete`, count_other_partitions_with_completed_work is 0.
+        with tempfile.TemporaryDirectory() as td:
+            j = mig.CheckpointJournal(Path(td) / "ckpt_noz_both_inc.sqlite")
+            try:
+                j.bind_or_verify_scope("default", "", resume=False)
+                j.upsert_partition("noz_events", "202601", 2, "incomplete")
+                j.record_batch(
+                    "noz_events", "202601", 0, 1, "completed", "sha0", "k0", last_ts="", last_id="1"
+                )
+                j.upsert_partition("noz_events", "202602", 2, "incomplete")
+                self.assertEqual(j.count_other_partitions_with_completed_work("noz_events", "202602"), 0)
+            finally:
+                j.close()
+
+    def test_custom_offsetless_datetime_cursor_refusal_matches_whole_table_guidance(self):
+        """Both custom offset-less DateTime cursor refusals (plain 'id' and composite) match 3045-3061 guidance."""
+        # 1. Plain 'id' column of DateTime64 type without UTC offset (lines 2562-2567)
+        with self.assertRaises(ValueError) as ctx_plain:
+            mig._validate_resumed_datetime_cursor(
+                table="dt_id_tbl",
+                partition_key="all",
+                kind="custom",
+                cursor_ts="",
+                cursor_id="2026-01-02 06:30:00.123",
+                custom_order_cols=("id",),
+                custom_order_col_types={"id": "DateTime64(3, 'Asia/Kolkata')"},
+            )
+        msg_plain = str(ctx_plain.exception)
+        self.assertIn("Empty the whole target table first (TRUNCATE TABLE dt_id_tbl)", msg_plain)
+        self.assertIn("--tables dt_id_tbl", msg_plain)
+        self.assertIn("new --checkpoint-db", msg_plain)
+        self.assertIn("old checkpoint file for the other tables", msg_plain)
+        self.assertNotIn("Restart without --resume", msg_plain)
+        self.assertNotIn("fresh checkpoint DB", msg_plain)
+
+        # 2. Composite JSON cursor with DateTime64 column without UTC offset (lines 2578-2583)
+        with self.assertRaises(ValueError) as ctx_comp:
+            mig._validate_resumed_datetime_cursor(
+                table="dt_comp_tbl",
+                partition_key="202601",
+                kind="custom",
+                cursor_ts="",
+                cursor_id=json.dumps({"k": ["acme", "2026-01-02 06:30:00.123"], "s": 1}),
+                custom_order_cols=("tenant_id", "ts"),
+                custom_order_col_types={"tenant_id": "String", "ts": "DateTime64(3, 'Asia/Kolkata')"},
+            )
+        msg_comp = str(ctx_comp.exception)
+        self.assertIn("Empty the whole target table first (TRUNCATE TABLE dt_comp_tbl)", msg_comp)
+        self.assertIn("--tables dt_comp_tbl", msg_comp)
+        self.assertIn("new --checkpoint-db", msg_comp)
+        self.assertIn("old checkpoint file for the other tables", msg_comp)
+        self.assertNotIn("Restart without --resume", msg_comp)
+        self.assertNotIn("fresh checkpoint DB", msg_comp)
 
 
 if __name__ == "__main__":
