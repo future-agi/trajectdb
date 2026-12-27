@@ -55274,6 +55274,88 @@ mod tests {
         Ok(())
     }
 
+    /// At apply level 3, a custom table whose stored TTL expression hits
+    /// `DbError::ResourceExhausted` (such as an oversized `range(n)` allocation) must NOT halt
+    /// Multi-Raft apply on either the leader or a follower: the error is recorded as
+    /// `InvalidArgument`, the database pass still writes the span segment, and a subsequent
+    /// `ALTER TABLE ev MODIFY TTL` applies cleanly.
+    #[test]
+    fn plain_compaction_ttl_resource_exhausted_records_and_allows_alter_ttl_at_level_3(
+    ) -> Result<()> {
+        let stamp_ns = now_unix_nanos();
+        let old_ts = (stamp_ns / 1_000_000_000) as i64 - 5 * 86_400;
+        let level = crate::cluster::apply_level::LEVEL_COMPACTION_NODE_FAULT_HALTS;
+        for is_proposer in [true, false] {
+            let dir = temp_dir("compact_ttl_res_l3");
+            let group = purge_test_group(&dir)?;
+            let db_dir = dir.join("db");
+            group.db.query(
+                "CREATE TABLE ev (id Int64, ts Int64, n Int64) ENGINE = MergeTree ORDER BY id \
+                 TTL ts + INTERVAL 1 DAY DELETE WHERE length(range(n)) > 5",
+            )?;
+            group.db.query(&format!(
+                "INSERT INTO ev VALUES (1, {old_ts}, 9223372036854775807)"
+            ))?;
+            ingest_unflushed_span(&group.db)?;
+            assert_eq!(count_span_segments(&db_dir), 0);
+
+            let vacuum_entry = compaction_entry_for_level(1, level, "VACUUM", false, stamp_ns);
+            let outcome = group.apply_single_entry(&vacuum_entry, is_proposer)?;
+            assert!(
+                !group.db.is_multi_raft_apply_halted(),
+                "proposer={is_proposer}: TTL ResourceExhausted must not halt apply"
+            );
+            assert!(
+                matches!(
+                    outcome.apply_error,
+                    Some(AppliedEntryError::InvalidArgument(ref m))
+                        if m.contains("VACUUM") && m.contains("ev") && m.contains("range()")
+                ),
+                "proposer={is_proposer}: expected recorded InvalidArgument from range(), got {:?}",
+                outcome.apply_error
+            );
+            assert!(
+                count_span_segments(&db_dir) >= 1,
+                "proposer={is_proposer}: database pass must still write span segment"
+            );
+            assert_eq!(ev_table_ids(&group.db)?, vec![1]);
+
+            let alter_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(
+                    1,
+                    "ALTER TABLE ev MODIFY TTL ts + INTERVAL 1 DAY DELETE".into(),
+                    None,
+                )
+                .to_log_bytes(level),
+            };
+            let alter_outcome = group.apply_single_entry(&alter_entry, is_proposer)?;
+            assert!(
+                alter_outcome.apply_error.is_none(),
+                "proposer={is_proposer}: ALTER TABLE ev MODIFY TTL must apply cleanly, got {:?}",
+                alter_outcome.apply_error
+            );
+
+            let follow_up_vacuum = compaction_entry_for_level(3, level, "VACUUM", false, stamp_ns);
+            let follow_up_outcome = group.apply_single_entry(&follow_up_vacuum, is_proposer)?;
+            assert!(
+                follow_up_outcome.apply_error.is_none(),
+                "proposer={is_proposer}: follow-up VACUUM after MODIFY TTL must succeed, got {:?}",
+                follow_up_outcome.apply_error
+            );
+            assert_eq!(
+                ev_table_ids(&group.db)?,
+                Vec::<i64>::new(),
+                "proposer={is_proposer}: modified TTL must expire the old row on follow-up VACUUM"
+            );
+
+            drop(group);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
     /// Below apply level 3 (levels 1 and 2), plain `VACUUM` and `SYSTEM COMPACT` keep `v1.13.2`
     /// behavior: a custom-table manifest-directory fault is recorded as a client error and `ev`
     /// retains both rows.
@@ -55354,6 +55436,7 @@ mod tests {
             DbError::NotFound("x".into()),
             DbError::PermissionDenied("x".into()),
             DbError::PayloadTooLarge("x".into()),
+            DbError::ResourceExhausted("mem".into()),
             DbError::Json("x".into()),
             DbError::Codec("x".into()),
             DbError::Corruption("x".into()),
@@ -55368,7 +55451,6 @@ mod tests {
             DbError::Storage("disk".into()),
             DbError::StorageFull("enospc".into()),
             DbError::LockPoisoned("poison".into()),
-            DbError::ResourceExhausted("mem".into()),
             DbError::Timeout("timeout".into()),
             DbError::QueryCancelled("cancel".into()),
             DbError::Http("http".into()),

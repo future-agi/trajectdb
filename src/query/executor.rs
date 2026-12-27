@@ -4942,6 +4942,10 @@ pub(crate) fn is_compaction_non_halting_error(err: &DbError) -> bool {
             | DbError::NotFound(_)
             | DbError::PermissionDenied(_)
             | DbError::PayloadTooLarge(_)
+            // Inside a Multi-Raft log entry, query memory limits are disabled, so
+            // `ResourceExhausted` during compaction comes only from deterministic evaluation of a
+            // stored TTL condition; `StorageFull`, `Io`, and `Storage` remain halting.
+            | DbError::ResourceExhausted(_)
             | DbError::Json(_)
             | DbError::Codec(_)
             | DbError::Corruption(_)
