@@ -1996,6 +1996,74 @@ fn test_select_added_column_default_case_9_40_added_columns_guard() {
                 "Case 9 absent environment LIKE 'staging%' must prune both segments"
             );
         }
+
+        // Absent-attribute value queries on `wide_db` (store where no span has `environment` or `project_id`):
+        let expected_n = if flushed { 200i64 } else { 100i64 };
+        let q_gb = wide_db.db.default_query_ctx(None);
+        let r_gb = execute_statement_with_ctx(
+            &wide_db.db,
+            parse_query("SELECT environment, count() FROM spans GROUP BY environment").unwrap(),
+            None,
+            "",
+            &q_gb,
+        )
+        .unwrap();
+        assert_eq!(
+            r_gb.rows,
+            vec![vec![JsonValue::String("prod".into()), JsonValue::Int(expected_n)]],
+            "Case 9 absent environment GROUP BY flushed={flushed}"
+        );
+        assert_eq!(
+            q_gb.exec_stats.vectorized_span_aggs(),
+            1,
+            "Case 9 absent environment GROUP BY must stay vectorized flushed={flushed}"
+        );
+        let q_mc = wide_db.db.default_query_ctx(None);
+        let r_mc = execute_statement_with_ctx(
+            &wide_db.db,
+            parse_query("SELECT min(environment), count(DISTINCT environment) FROM spans").unwrap(),
+            None,
+            "",
+            &q_mc,
+        )
+        .unwrap();
+        assert_eq!(
+            r_mc.rows,
+            vec![vec![JsonValue::String("prod".into()), JsonValue::Int(1)]],
+            "Case 9 absent environment min + count(DISTINCT) flushed={flushed}"
+        );
+        assert_eq!(
+            q_mc.exec_stats.vectorized_span_aggs(),
+            1,
+            "Case 9 absent environment min + count(DISTINCT) must stay vectorized flushed={flushed}"
+        );
+        let r_dist_proj = wide_db
+            .db
+            .query("SELECT DISTINCT project_id FROM spans")
+            .unwrap();
+        assert_eq!(
+            r_dist_proj.rows,
+            vec![vec![JsonValue::String("proj_default".into())]],
+            "Case 9 absent project_id DISTINCT flushed={flushed}"
+        );
+        let r_lim_proj = wide_db
+            .db
+            .query("SELECT project_id FROM spans LIMIT 1 BY project_id")
+            .unwrap();
+        assert_eq!(
+            r_lim_proj.rows,
+            vec![vec![JsonValue::String("proj_default".into())]],
+            "Case 9 absent project_id LIMIT 1 BY flushed={flushed}"
+        );
+        let r_raw_env = wide_db
+            .db
+            .query("SELECT attributes.environment, count() FROM spans GROUP BY attributes.environment")
+            .unwrap();
+        assert_eq!(
+            r_raw_env.rows,
+            vec![vec![JsonValue::Null, JsonValue::Int(expected_n)]],
+            "Case 9 absent attributes.environment must remain NULL flushed={flushed}"
+        );
     }
 }
 
@@ -2066,6 +2134,57 @@ fn test_select_added_column_default_case_12_select_matches_delete() {
                 span_count(&tdb.db),
                 3 - deleted,
                 "Case 12 flushed={flushed} pred={pred}: remaining rows mismatch"
+            );
+        }
+
+        // Also check fast-path promoted column (`environment`) with the same Case 1 predicates.
+        for pred_tpl in case1_preds {
+            let pred = pred_tpl.replace("prompt_version", "environment");
+            let tdb = open_no_cache_db("case12_env_sel_eq_del", |_| {});
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'v1'")
+                .unwrap();
+            let tid = TraceId([0xC3; 16]);
+            tdb.db
+                .ingest_spans(vec![
+                    make_default_filter_span(tid, 1, None, "s1", "m1", START_LLM_NS, "", &[]),
+                    make_default_filter_span(
+                        tid,
+                        2,
+                        None,
+                        "s2",
+                        "m2",
+                        START_RERANK_NS,
+                        "",
+                        &[("environment", JsonValue::String("v1".into()))],
+                    ),
+                    make_default_filter_span(
+                        tid,
+                        3,
+                        None,
+                        "s3",
+                        "m3",
+                        START_GEN_NS,
+                        "",
+                        &[("environment", JsonValue::String("v2".into()))],
+                    ),
+                ])
+                .unwrap();
+            if flushed {
+                flush_to_segments(&tdb, "case12_env_sel_eq_del");
+            }
+            let sel_sql = format!("SELECT count() FROM spans WHERE {pred}");
+            let del_sql = format!("DELETE FROM spans WHERE {pred}");
+            let selected = count(&tdb.db, &sel_sql).expect("select count");
+            let deleted = delete_count(&tdb.db, &del_sql);
+            assert_eq!(
+                selected, deleted,
+                "Case 12 (environment) flushed={flushed} pred={pred}: SELECT count() must equal DELETE affected"
+            );
+            assert_eq!(
+                span_count(&tdb.db),
+                3 - deleted,
+                "Case 12 (environment) flushed={flushed} pred={pred}: remaining rows mismatch"
             );
         }
     }
@@ -3153,5 +3272,589 @@ fn test_select_added_column_default_case_13_fast_joins_renamed_and_cleared() {
                 "{ctx_tag}: cleared self-join p.cost < 1"
             );
         }
+    }
+}
+
+
+#[test]
+fn test_select_added_column_default_case_8_fast_values_and_light_rows() {
+    use trajectdb::query::executor::execute_statement_with_ctx;
+    use trajectdb::query::parser::parse_query;
+    use trajectdb::TraceId;
+
+    // Part A: `environment String DEFAULT 'a'` with spans `(none, staging)` before and after FLUSH.
+    let tdb = open_no_cache_db("case8_env", |cfg| {
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb.db
+        .query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'a'")
+        .unwrap();
+    let tid = TraceId([0x88; 16]);
+    tdb.db
+        .ingest_spans(vec![
+            make_default_filter_span(
+                tid,
+                1,
+                None,
+                "s_none",
+                "z_model",
+                START_LLM_NS,
+                "none",
+                &[],
+            ),
+            make_default_filter_span(
+                tid,
+                2,
+                None,
+                "s_staging",
+                "b_model",
+                START_RERANK_NS,
+                "staging",
+                &[("environment", JsonValue::String("staging".into()))],
+            ),
+        ])
+        .unwrap();
+
+    for flushed in [false, true] {
+        if flushed {
+            flush_to_segments(&tdb, "case8_env");
+        }
+        let tag = format!("case8_env(flushed={flushed})");
+
+        // GROUP BY environment (vectorized fast path)
+        let q_gb = tdb.db.default_query_ctx(None);
+        let r_gb = execute_statement_with_ctx(
+            &tdb.db,
+            parse_query(
+                "SELECT environment, count() FROM spans GROUP BY environment ORDER BY environment ASC",
+            )
+            .unwrap(),
+            None,
+            "",
+            &q_gb,
+        )
+        .unwrap();
+        assert_eq!(r_gb.columns[0], "environment", "{tag}: GROUP BY col name");
+        assert_eq!(
+            r_gb.rows,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("staging".into()), JsonValue::Int(1)],
+            ],
+            "{tag}: GROUP BY environment"
+        );
+        assert_eq!(
+            q_gb.exec_stats.vectorized_span_aggs(),
+            1,
+            "{tag}: GROUP BY environment must stay vectorized"
+        );
+
+        // min(environment) -> 'a', max(environment) -> 'staging', count(DISTINCT environment) -> 2
+        let q_aggs = tdb.db.default_query_ctx(None);
+        let r_aggs = execute_statement_with_ctx(
+            &tdb.db,
+            parse_query(
+                "SELECT min(environment), max(environment), count(DISTINCT environment) FROM spans",
+            )
+            .unwrap(),
+            None,
+            "",
+            &q_aggs,
+        )
+        .unwrap();
+        assert_eq!(
+            r_aggs.rows,
+            vec![vec![
+                JsonValue::String("a".into()),
+                JsonValue::String("staging".into()),
+                JsonValue::Int(2),
+            ]],
+            "{tag}: min/max/count(DISTINCT)"
+        );
+        assert_eq!(
+            q_aggs.exec_stats.vectorized_span_aggs(),
+            1,
+            "{tag}: min/max/count(DISTINCT) must stay vectorized"
+        );
+
+        // Projection
+        let r_proj = tdb
+            .db
+            .query("SELECT environment FROM spans ORDER BY start_time ASC")
+            .unwrap();
+        assert_eq!(r_proj.columns, vec!["environment"], "{tag}: projection col name");
+        assert_eq!(
+            r_proj.rows,
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("staging".into())],
+            ],
+            "{tag}: projection"
+        );
+
+        // DISTINCT
+        let r_dist = tdb
+            .db
+            .query("SELECT DISTINCT environment FROM spans ORDER BY environment ASC")
+            .unwrap();
+        assert_eq!(
+            r_dist.rows,
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("staging".into())],
+            ],
+            "{tag}: DISTINCT"
+        );
+
+        // ORDER BY LIMIT 1
+        let r_ob = tdb
+            .db
+            .query("SELECT environment FROM spans ORDER BY environment ASC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            r_ob.rows,
+            vec![vec![JsonValue::String("a".into())]],
+            "{tag}: ORDER BY LIMIT 1"
+        );
+
+        // HAVING
+        let q_hav = tdb.db.default_query_ctx(None);
+        let r_hav = execute_statement_with_ctx(
+            &tdb.db,
+            parse_query(
+                "SELECT environment, count() FROM spans GROUP BY environment HAVING environment = 'a'",
+            )
+            .unwrap(),
+            None,
+            "",
+            &q_hav,
+        )
+        .unwrap();
+        assert_eq!(
+            r_hav.rows,
+            vec![vec![JsonValue::String("a".into()), JsonValue::Int(1)]],
+            "{tag}: HAVING environment = 'a'"
+        );
+        assert_eq!(
+            q_hav.exec_stats.vectorized_span_aggs(),
+            1,
+            "{tag}: HAVING must stay vectorized"
+        );
+
+        // Table-qualified `spans.environment`
+        let r_qual = tdb
+            .db
+            .query(
+                "SELECT spans.environment, count() FROM spans GROUP BY spans.environment ORDER BY spans.environment ASC",
+            )
+            .unwrap();
+        assert_eq!(r_qual.columns[0], "environment", "{tag}: spans.environment col name");
+        assert_eq!(
+            r_qual.rows,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("staging".into()), JsonValue::Int(1)],
+            ],
+            "{tag}: GROUP BY spans.environment"
+        );
+        let r_qual_proj = tdb
+            .db
+            .query("SELECT spans.environment FROM spans ORDER BY start_time ASC")
+            .unwrap();
+        assert_eq!(
+            r_qual_proj.rows,
+            vec![
+                vec![JsonValue::String("a".into())],
+                vec![JsonValue::String("staging".into())],
+            ],
+            "{tag}: SELECT spans.environment"
+        );
+
+        // Alias named like another column (both `environment AS model` and `model AS environment`)
+        let r_al_gb = tdb
+            .db
+            .query("SELECT environment AS model, count() FROM spans GROUP BY model ORDER BY model ASC")
+            .unwrap();
+        assert_eq!(r_al_gb.columns[0], "model", "{tag}: user alias preserved");
+        assert_eq!(
+            r_al_gb.rows,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("staging".into()), JsonValue::Int(1)],
+            ],
+            "{tag}: environment AS model GROUP BY model"
+        );
+        let r_al_ob = tdb
+            .db
+            .query("SELECT environment AS model FROM spans ORDER BY model ASC LIMIT 1")
+            .unwrap();
+        assert_eq!(r_al_ob.columns, vec!["model"]);
+        assert_eq!(
+            r_al_ob.rows,
+            vec![vec![JsonValue::String("a".into())]],
+            "{tag}: environment AS model ORDER BY model LIMIT 1"
+        );
+        let r_shadow_gb = tdb
+            .db
+            .query(
+                "SELECT model AS environment, count() FROM spans GROUP BY environment ORDER BY environment ASC",
+            )
+            .unwrap();
+        assert_eq!(r_shadow_gb.columns[0], "environment");
+        assert_eq!(
+            r_shadow_gb.rows,
+            vec![
+                vec![JsonValue::String("b_model".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("z_model".into()), JsonValue::Int(1)],
+            ],
+            "{tag}: model AS environment must group by model, not environment default"
+        );
+        let r_shadow_ob = tdb
+            .db
+            .query("SELECT model AS environment FROM spans ORDER BY environment ASC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            r_shadow_ob.rows,
+            vec![vec![JsonValue::String("b_model".into())]],
+            "{tag}: model AS environment ORDER BY environment LIMIT 1 must sort by model"
+        );
+
+        // `GROUP BY attributes.environment` keeps NULL (raw attribute!)
+        let r_raw = tdb
+            .db
+            .query("SELECT attributes.environment, count() FROM spans GROUP BY attributes.environment")
+            .unwrap();
+        assert!(
+            r_raw
+                .rows
+                .iter()
+                .any(|r| matches!(r[0], JsonValue::Null) && r[1].as_i64() == Some(1)),
+            "{tag}: GROUP BY attributes.environment must keep NULL: {:?}",
+            r_raw.rows
+        );
+        assert!(
+            r_raw
+                .rows
+                .iter()
+                .any(|r| r[0].as_str() == Some("staging") && r[1].as_i64() == Some(1)),
+            "{tag}: GROUP BY attributes.environment must keep staging: {:?}",
+            r_raw.rows
+        );
+
+        // Both defaulted `environment` and raw `attributes.environment` in one query!
+        let r_both = tdb
+            .db
+            .query(
+                "SELECT environment, attributes.environment, count() FROM spans GROUP BY environment, attributes.environment ORDER BY environment ASC",
+            )
+            .unwrap();
+        assert_eq!(
+            r_both.rows,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Null, JsonValue::Int(1)],
+                vec![
+                    JsonValue::String("staging".into()),
+                    JsonValue::String("staging".into()),
+                    JsonValue::Int(1),
+                ],
+            ],
+            "{tag}: defaulted environment + raw attributes.environment together"
+        );
+
+        // LIMIT 1 BY environment routed to light rows (when `environment` is not in SELECT)
+        let r_lim_env = tdb
+            .db
+            .query("SELECT name FROM spans ORDER BY start_time ASC LIMIT 1 BY environment")
+            .unwrap();
+        assert_eq!(
+            r_lim_env.rows,
+            vec![
+                vec![JsonValue::String("s_none".into())],
+                vec![JsonValue::String("s_staging".into())],
+            ],
+            "{tag}: LIMIT 1 BY environment"
+        );
+    }
+
+    // Part B: `project_id String DEFAULT 'p1'` (and `org_id`, `workspace_id`, `service_name`,
+    // `is_deleted`) exercising light rows (`DISTINCT`, `ORDER BY`, `LIMIT BY`), vectorized scan,
+    // and vectorized aggregation (`GROUP BY`, `width_bucket`).
+    let tdb_p = open_no_cache_db("case8_proj_and_six", |cfg| {
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb_p
+        .db
+        .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+        .unwrap();
+    tdb_p
+        .db
+        .query("ALTER TABLE spans ADD COLUMN org_id String DEFAULT 'o1'")
+        .unwrap();
+    tdb_p
+        .db
+        .query("ALTER TABLE spans ADD COLUMN workspace_id String DEFAULT 'w1'")
+        .unwrap();
+    tdb_p
+        .db
+        .query("ALTER TABLE spans ADD COLUMN service_name String DEFAULT 'svc1'")
+        .unwrap();
+    tdb_p
+        .db
+        .query("ALTER TABLE spans ADD COLUMN is_deleted UInt8 DEFAULT 0")
+        .unwrap();
+
+    let tid_p = TraceId([0x89; 16]);
+    tdb_p
+        .db
+        .ingest_spans(vec![
+            make_default_filter_span(
+                tid_p,
+                1,
+                None,
+                "s_none_1",
+                "z_model",
+                START_LLM_NS,
+                "",
+                &[],
+            ),
+            make_default_filter_span(
+                tid_p,
+                2,
+                None,
+                "s_none_2",
+                "m_model",
+                START_RERANK_NS,
+                "",
+                &[],
+            ),
+            make_default_filter_span(
+                tid_p,
+                3,
+                None,
+                "s_p2",
+                "a_model",
+                START_GEN_NS,
+                "",
+                &[
+                    ("project_id", JsonValue::String("p2".into())),
+                    ("org_id", JsonValue::String("o2".into())),
+                    ("workspace_id", JsonValue::String("w2".into())),
+                    ("service_name", JsonValue::String("svc2".into())),
+                ],
+            ),
+        ])
+        .unwrap();
+
+    for flushed in [false, true] {
+        if flushed {
+            flush_to_segments(&tdb_p, "case8_proj_and_six");
+        }
+        let tag = format!("case8_six(flushed={flushed})");
+
+        // `SELECT DISTINCT project_id` -> p1, p2 (light rows!)
+        let r_dp = tdb_p
+            .db
+            .query("SELECT DISTINCT project_id FROM spans ORDER BY project_id ASC")
+            .unwrap();
+        assert_eq!(r_dp.columns, vec!["project_id"]);
+        assert_eq!(
+            r_dp.rows,
+            vec![
+                vec![JsonValue::String("p1".into())],
+                vec![JsonValue::String("p2".into())],
+            ],
+            "{tag}: SELECT DISTINCT project_id"
+        );
+
+        // `LIMIT 1 BY project_id` -> p1, p2 (deduplicates s_none_1 + s_none_2 into one p1!)
+        let r_lbp = tdb_p
+            .db
+            .query("SELECT project_id FROM spans ORDER BY project_id ASC LIMIT 1 BY project_id")
+            .unwrap();
+        assert_eq!(
+            r_lbp.rows,
+            vec![
+                vec![JsonValue::String("p1".into())],
+                vec![JsonValue::String("p2".into())],
+            ],
+            "{tag}: LIMIT 1 BY project_id"
+        );
+        let r_lbp_name = tdb_p
+            .db
+            .query("SELECT name FROM spans ORDER BY start_time ASC LIMIT 1 BY project_id")
+            .unwrap();
+        assert_eq!(
+            r_lbp_name.rows,
+            vec![
+                vec![JsonValue::String("s_none_1".into())],
+                vec![JsonValue::String("s_p2".into())],
+            ],
+            "{tag}: SELECT name LIMIT 1 BY project_id"
+        );
+
+        // Light rows ORDER BY project_id LIMIT 1 + vectorized scan ORDER BY start_time LIMIT 2
+        let r_obp = tdb_p
+            .db
+            .query("SELECT project_id FROM spans ORDER BY project_id ASC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            r_obp.rows,
+            vec![vec![JsonValue::String("p1".into())]],
+            "{tag}: ORDER BY project_id ASC LIMIT 1"
+        );
+        let r_obp_desc = tdb_p
+            .db
+            .query("SELECT name, project_id FROM spans ORDER BY project_id DESC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            r_obp_desc.rows,
+            vec![vec![
+                JsonValue::String("s_p2".into()),
+                JsonValue::String("p2".into()),
+            ]],
+            "{tag}: ORDER BY project_id DESC LIMIT 1"
+        );
+        let r_scan_proj = tdb_p
+            .db
+            .query("SELECT project_id FROM spans ORDER BY start_time ASC LIMIT 2")
+            .unwrap();
+        assert_eq!(
+            r_scan_proj.rows,
+            vec![
+                vec![JsonValue::String("p1".into())],
+                vec![JsonValue::String("p1".into())],
+            ],
+            "{tag}: vectorized scan projection of project_id"
+        );
+
+        // Alias collision on light-row column `project_id`
+        let r_p_shadow = tdb_p
+            .db
+            .query("SELECT model AS project_id FROM spans ORDER BY project_id ASC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            r_p_shadow.rows,
+            vec![vec![JsonValue::String("a_model".into())]],
+            "{tag}: model AS project_id ORDER BY project_id LIMIT 1"
+        );
+        let r_p_as_model = tdb_p
+            .db
+            .query("SELECT project_id AS model FROM spans ORDER BY model ASC LIMIT 1")
+            .unwrap();
+        assert_eq!(
+            r_p_as_model.rows,
+            vec![vec![JsonValue::String("p1".into())]],
+            "{tag}: project_id AS model ORDER BY model LIMIT 1"
+        );
+
+        // Remaining fast-path names: `org_id`, `workspace_id`, `service_name`, `is_deleted`
+        for (col, dval, sval) in [
+            ("org_id", "o1", "o2"),
+            ("workspace_id", "w1", "w2"),
+            ("service_name", "svc1", "svc2"),
+        ] {
+            let r_g = tdb_p
+                .db
+                .query(&format!(
+                    "SELECT {col}, count() FROM spans GROUP BY {col} ORDER BY {col} ASC"
+                ))
+                .unwrap();
+            assert_eq!(
+                r_g.rows,
+                vec![
+                    vec![JsonValue::String(dval.into()), JsonValue::Int(2)],
+                    vec![JsonValue::String(sval.into()), JsonValue::Int(1)],
+                ],
+                "{tag}: GROUP BY {col}"
+            );
+            let r_d = tdb_p
+                .db
+                .query(&format!("SELECT DISTINCT {col} FROM spans ORDER BY {col} ASC"))
+                .unwrap();
+            assert_eq!(
+                r_d.rows,
+                vec![
+                    vec![JsonValue::String(dval.into())],
+                    vec![JsonValue::String(sval.into())],
+                ],
+                "{tag}: DISTINCT {col}"
+            );
+            let r_l = tdb_p
+                .db
+                .query(&format!(
+                    "SELECT {col} FROM spans ORDER BY {col} ASC LIMIT 1 BY {col}"
+                ))
+                .unwrap();
+            assert_eq!(
+                r_l.rows,
+                vec![
+                    vec![JsonValue::String(dval.into())],
+                    vec![JsonValue::String(sval.into())],
+                ],
+                "{tag}: LIMIT 1 BY {col}"
+            );
+        }
+
+        // `is_deleted`: GROUP BY, DISTINCT, LIMIT 1 BY, scan projection, and width_bucket!
+        // Live spans either omit `is_deleted` (filled with DEFAULT 0) or store explicit 0.
+        let r_del_gb = tdb_p
+            .db
+            .query("SELECT is_deleted, count() FROM spans GROUP BY is_deleted ORDER BY is_deleted ASC")
+            .unwrap();
+        assert_eq!(
+            r_del_gb.rows,
+            vec![vec![JsonValue::Int(0), JsonValue::Int(3)]],
+            "{tag}: GROUP BY is_deleted"
+        );
+        let r_del_dist = tdb_p
+            .db
+            .query("SELECT DISTINCT is_deleted FROM spans ORDER BY is_deleted ASC")
+            .unwrap();
+        assert_eq!(
+            r_del_dist.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "{tag}: DISTINCT is_deleted"
+        );
+        let r_del_lb = tdb_p
+            .db
+            .query("SELECT is_deleted FROM spans ORDER BY is_deleted ASC LIMIT 1 BY is_deleted")
+            .unwrap();
+        assert_eq!(
+            r_del_lb.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "{tag}: LIMIT 1 BY is_deleted"
+        );
+        let r_del_scan = tdb_p
+            .db
+            .query("SELECT is_deleted FROM spans ORDER BY start_time ASC LIMIT 2")
+            .unwrap();
+        assert_eq!(
+            r_del_scan.rows,
+            vec![vec![JsonValue::Int(0)], vec![JsonValue::Int(0)]],
+            "{tag}: vectorized scan projection of is_deleted"
+        );
+        let r_del_wb = tdb_p
+            .db
+            .query("SELECT width_bucket(is_deleted, 0, 2, 2) AS b, count() FROM spans GROUP BY b ORDER BY b ASC")
+            .unwrap();
+        assert_eq!(
+            r_del_wb.rows,
+            vec![vec![JsonValue::Int(1), JsonValue::Int(3)]],
+            "{tag}: width_bucket(is_deleted, 0, 2, 2)"
+        );
+        let r_del_raw = tdb_p
+            .db
+            .query("SELECT attributes.is_deleted, count() FROM spans GROUP BY attributes.is_deleted")
+            .unwrap();
+        assert!(
+            r_del_raw
+                .rows
+                .iter()
+                .any(|r| matches!(r[0], JsonValue::Null) && r[1].as_i64() == Some(3)),
+            "{tag}: raw attributes.is_deleted keeps NULL for missing rows: {:?}",
+            r_del_raw.rows
+        );
     }
 }

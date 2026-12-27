@@ -575,3 +575,201 @@ fn test_added_column_default_filter_across_two_shards() {
         srv.stop();
     }
 }
+
+
+/// Two shards through the coordinator honor added-column `DEFAULT` values on `GROUP BY`, `min`,
+/// `count(DISTINCT ...)`, `SELECT DISTINCT`, and `LIMIT BY` before and after `flush()`, and a
+/// mixed cluster where one shard has no default (matching v1.13.2) returns without error.
+#[test]
+fn test_added_column_default_case_8_values_across_two_shards() {
+    let dir = TempDir::new("added_default_case8_2shards");
+    let mut ring = ConsistentHashRing::new(64);
+    let mut dbs = Vec::new();
+    let mut srvs = Vec::new();
+
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
+        cfg.node_id = format!("tdb-c8-shard-{sid}");
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        db.query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'a'")
+            .unwrap();
+        db.query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+            .unwrap();
+        let tid = TraceId::new_random();
+        let base_id = u64::from(sid) * 100 + 1;
+        let s_none = llm_span(tid, base_id, "none", format!("s{sid}_0"));
+        let mut s_set = llm_span(tid, base_id + 1, "staging", format!("s{sid}_1"));
+        s_set
+            .attributes
+            .insert("environment".into(), JsonValue::String("staging".into()));
+        s_set
+            .attributes
+            .insert("project_id".into(), JsonValue::String("p2".into()));
+        db.ingest_spans(vec![s_none, s_set]).unwrap();
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).unwrap();
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        dbs.push(db);
+        srvs.push(srv);
+    }
+
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let addr = coord.addr.to_string();
+
+    for flushed in [false, true] {
+        if flushed {
+            for db in &dbs {
+                db.flush().unwrap();
+            }
+        }
+        let envs = coord_column(
+            &addr,
+            "SELECT environment, count() AS c FROM spans GROUP BY environment ORDER BY environment ASC",
+            0,
+            "environment",
+        );
+        let cnts: Vec<Option<i64>> = coord_column(
+            &addr,
+            "SELECT environment, count() AS c FROM spans GROUP BY environment ORDER BY environment ASC",
+            1,
+            "c",
+        )
+        .iter()
+        .map(JsonValue::as_i64)
+        .collect();
+        assert_eq!(
+            envs,
+            vec![
+                JsonValue::String("a".into()),
+                JsonValue::String("staging".into()),
+            ],
+            "2-shard Case 8 GROUP BY environment keys flushed={flushed}"
+        );
+        assert_eq!(
+            cnts,
+            vec![Some(2), Some(2)],
+            "2-shard Case 8 GROUP BY environment counts flushed={flushed}"
+        );
+
+        let min_env = coord_column(&addr, "SELECT min(environment) AS m FROM spans", 0, "m");
+        assert_eq!(
+            min_env,
+            vec![JsonValue::String("a".into())],
+            "2-shard Case 8 min(environment) flushed={flushed}"
+        );
+
+        let cd_env: Vec<Option<i64>> = coord_column(
+            &addr,
+            "SELECT count(DISTINCT environment) AS d FROM spans",
+            0,
+            "d",
+        )
+        .iter()
+        .map(JsonValue::as_i64)
+        .collect();
+        assert_eq!(
+            cd_env,
+            vec![Some(2)],
+            "2-shard Case 8 count(DISTINCT environment) flushed={flushed}"
+        );
+
+        let dist_proj = coord_column(
+            &addr,
+            "SELECT DISTINCT project_id FROM spans ORDER BY project_id ASC",
+            0,
+            "project_id",
+        );
+        assert_eq!(
+            dist_proj,
+            vec![
+                JsonValue::String("p1".into()),
+                JsonValue::String("p2".into()),
+            ],
+            "2-shard Case 8 SELECT DISTINCT project_id flushed={flushed}"
+        );
+
+        let lim_proj = coord_column(
+            &addr,
+            "SELECT project_id FROM spans ORDER BY project_id ASC LIMIT 1 BY project_id",
+            0,
+            "project_id",
+        );
+        assert_eq!(
+            lim_proj,
+            vec![
+                JsonValue::String("p1".into()),
+                JsonValue::String("p2".into()),
+            ],
+            "2-shard Case 8 LIMIT 1 BY project_id flushed={flushed}"
+        );
+
+        let raw_envs = coord_column(
+            &addr,
+            "SELECT attributes.environment AS raw_env, count() AS c FROM spans GROUP BY attributes.environment",
+            0,
+            "raw_env",
+        );
+        assert!(
+            raw_envs.iter().any(|v| matches!(v, JsonValue::Null)),
+            "2-shard Case 8 GROUP BY attributes.environment keeps NULL flushed={flushed}: {raw_envs:?}"
+        );
+    }
+
+    coord.stop();
+    for srv in srvs {
+        srv.stop();
+    }
+
+    // Mixed-version behavior check: shard 0 returns defaulted `'a'` while shard 1 (no default,
+    // matching v1.13.2 shard responses) returns NULL for missing rows; coordinator merges cleanly.
+    let dir_mix = TempDir::new("added_default_mixed_2shards");
+    let mut ring_mix = ConsistentHashRing::new(64);
+    let mut srvs_mix = Vec::new();
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(dir_mix.0.join(format!("shard_{sid}")));
+        cfg.node_id = format!("tdb-mix-shard-{sid}");
+        cfg.enable_query_cache = false;
+        cfg.async_secondary_indexing = false;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        if sid == 0 {
+            db.query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'a'")
+                .unwrap();
+        }
+        let tid = TraceId::new_random();
+        let base_id = u64::from(sid) * 100 + 1;
+        let s_none = llm_span(tid, base_id, "none", format!("m{sid}_0"));
+        let mut s_set = llm_span(tid, base_id + 1, "staging", format!("m{sid}_1"));
+        s_set
+            .attributes
+            .insert("environment".into(), JsonValue::String("staging".into()));
+        db.ingest_spans(vec![s_none, s_set]).unwrap();
+        db.flush().unwrap();
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).unwrap();
+        ring_mix.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        srvs_mix.push(srv);
+    }
+    let coord_mix =
+        spawn_coordinator_with_config(ring_mix, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let addr_mix = coord_mix.addr.to_string();
+    let mix_cnts: Vec<i64> = coord_column(
+        &addr_mix,
+        "SELECT environment, count() AS c FROM spans GROUP BY environment",
+        1,
+        "c",
+    )
+    .iter()
+    .map(|v| v.as_i64().unwrap())
+    .collect();
+    assert_eq!(
+        mix_cnts.iter().sum::<i64>(),
+        4,
+        "mixed-shard GROUP BY environment must succeed without error and sum all 4 spans"
+    );
+    let mix_min = coord_column(&addr_mix, "SELECT min(environment) AS m FROM spans", 0, "m");
+    assert_eq!(mix_min, vec![JsonValue::String("a".into())]);
+    coord_mix.stop();
+    for srv in srvs_mix {
+        srv.stop();
+    }
+}

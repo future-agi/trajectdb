@@ -2024,21 +2024,44 @@ fn rls_policy_on_added_default_column_preserves_isolation() {
             JsonValue::Int(0),
             "{stage}: proj_scoped WHERE environment IS NULL must be 0"
         );
+        // Role 1 (`env_scoped`) value aggregations on `environment` also stay unchanged:
+        // only the 2 explicit `prod` spans are visible.
+        let env_grp = db
+            .query_as_role(
+                "SELECT environment, count() FROM spans GROUP BY environment ORDER BY environment ASC",
+                Some("env_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            env_grp.rows,
+            vec![vec![JsonValue::String("prod".into()), JsonValue::Int(2)]],
+            "{stage}: env_scoped GROUP BY environment must see only explicit prod spans"
+        );
+        let env_cd = db
+            .query_as_role(
+                "SELECT min(environment), count(DISTINCT environment) FROM spans",
+                Some("env_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            env_cd.rows,
+            vec![vec![JsonValue::String("prod".into()), JsonValue::Int(1)]],
+            "{stage}: env_scoped min + count(DISTINCT) must see only explicit prod"
+        );
+
         let grp_all = db
             .query_as_role(
-                "SELECT environment, count() FROM spans GROUP BY environment",
+                "SELECT environment, count() FROM spans GROUP BY environment ORDER BY environment ASC",
                 Some("proj_scoped"),
             )
             .unwrap();
-        let total_all: i64 = grp_all
-            .rows
-            .iter()
-            .map(|r| r[1].as_i64().unwrap())
-            .sum();
         assert_eq!(
-            total_all, 3,
-            "{stage}: proj_scoped GROUP BY environment must count only acme's 3 spans: {:?}",
-            grp_all.rows
+            grp_all.rows,
+            vec![
+                vec![JsonValue::String("dev".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("prod".into()), JsonValue::Int(2)],
+            ],
+            "{stage}: proj_scoped GROUP BY environment must resolve DEFAULT for acme only (no beta, no NULL)"
         );
         let grp_prod = db
             .query_as_role(
@@ -2046,15 +2069,21 @@ fn rls_policy_on_added_default_column_preserves_isolation() {
                 Some("proj_scoped"),
             )
             .unwrap();
-        let total_prod: i64 = grp_prod
-            .rows
-            .iter()
-            .map(|r| r[1].as_i64().unwrap())
-            .sum();
         assert_eq!(
-            total_prod, 2,
-            "{stage}: proj_scoped WHERE environment = 'prod' GROUP BY environment must count only acme's 2 spans: {:?}",
-            grp_prod.rows
+            grp_prod.rows,
+            vec![vec![JsonValue::String("prod".into()), JsonValue::Int(2)]],
+            "{stage}: proj_scoped WHERE environment = 'prod' GROUP BY environment must return acme's 2 prod spans"
+        );
+        let proj_mc = db
+            .query_as_role(
+                "SELECT min(environment), count(DISTINCT environment) FROM spans",
+                Some("proj_scoped"),
+            )
+            .unwrap();
+        assert_eq!(
+            proj_mc.rows,
+            vec![vec![JsonValue::String("dev".into()), JsonValue::Int(2)]],
+            "{stage}: proj_scoped min + count(DISTINCT) on environment"
         );
     };
 
