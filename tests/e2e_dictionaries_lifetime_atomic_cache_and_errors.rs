@@ -1756,11 +1756,20 @@ fn multiraft_migration_split_source_and_seeded_source() {
         .and_then(|v| v.as_array())
         .expect("expected warnings array on split-source Multi-Raft migration");
     assert!(
-        warnings
+        warnings.iter().filter_map(|v| v.as_str()).any(|w| {
+            w.contains("dictionary 'acc'")
+                && w.contains("accounts")
+                && w.contains("is not complete on every shard")
+                && !w.contains("could not be compared")
+        }),
+        "warnings must state accounts is not complete on every shard (and not 'could not be compared'): {warnings:?}"
+    );
+    assert!(
+        !warnings
             .iter()
             .filter_map(|v| v.as_str())
-            .any(|w| w.contains("dictionary 'acc'") && w.contains("accounts")),
-        "warnings must name dictionary 'acc' and accounts: {warnings:?}"
+            .any(|w| w.contains("could not be compared")),
+        "Multi-Raft split-source migration must not emit 'could not be compared': {warnings:?}"
     );
 
     for addr in [&http0, &http1] {

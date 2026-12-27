@@ -1105,7 +1105,7 @@ fn is_virtual_catalog_table_lower(low: &str) -> bool {
     false
 }
 
-fn is_bare_virtual_pg_catalog_table_lower(low: &str) -> bool {
+pub(crate) fn is_bare_virtual_pg_catalog_table_lower(low: &str) -> bool {
     matches!(
         low,
         "pg_class"
@@ -15055,11 +15055,7 @@ fn execute_statement_inner_body(
             } else {
                 None
             };
-            let is_builtin_or_alias = crate::engine::is_builtin_table_name(&low)
-                || matches!(
-                    low.as_str(),
-                    "tracer_observation_span_v2" | "tracer_eval_logger_v2" | "rollout_forest"
-                );
+            let is_builtin_or_alias = crate::engine::is_builtin_table_name(&low);
             let dict_def = if custom_schema.is_none() && inc_mv.is_none() && !is_builtin_or_alias {
                 db.dictionaries()
                     .get_dictionary(&table)?

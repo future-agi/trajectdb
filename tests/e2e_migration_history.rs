@@ -841,11 +841,20 @@ fn migration_split_source() {
         .and_then(|v| v.as_array())
         .expect("expected warnings array for split-source dictionary migration");
     assert!(
-        warnings
+        warnings.iter().filter_map(|v| v.as_str()).any(|w| {
+            w.contains("dictionary 'acc'")
+                && w.contains("accounts")
+                && w.contains("is not complete on every shard")
+                && !w.contains("could not be compared")
+        }),
+        "warnings must state accounts is not complete on every shard (and not 'could not be compared'): {warnings:?}"
+    );
+    assert!(
+        !warnings
             .iter()
             .filter_map(|v| v.as_str())
-            .any(|w| w.contains("dictionary 'acc'") && w.contains("accounts")),
-        "warnings must mention dictionary 'acc' and accounts: {warnings:?}"
+            .any(|w| w.contains("could not be compared")),
+        "split-source migration must not emit 'could not be compared': {warnings:?}"
     );
 
     for ep in &c.endpoints {
@@ -1045,6 +1054,12 @@ fn migrations_001_to_040_two_shards_no_list_warn_and_succeed() {
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
                 .unwrap_or_default();
+            assert!(
+                !warnings.iter().any(|w| w.contains("could not be compared")),
+                "migration {} ({}) must not emit 'could not be compared': {warnings:?}",
+                mig.version,
+                mig.name
+            );
             if mig.version.starts_with("015") {
                 assert!(
                     warnings.is_empty(),
@@ -1053,19 +1068,25 @@ fn migrations_001_to_040_two_shards_no_list_warn_and_succeed() {
             }
             if mig.version.starts_with("017") {
                 assert!(
-                    warnings
-                        .iter()
-                        .any(|w| w.contains("end_users_dict") && w.contains("end_users")),
-                    "017 must return a warning for end_users_dict: {body}"
+                    warnings.iter().any(|w| {
+                        w.contains("end_users_dict")
+                            && w.contains("end_users")
+                            && w.contains("which is empty across shards")
+                            && !w.contains("could not be compared")
+                    }),
+                    "017 must return empty-across-shards warning for end_users_dict: {body}"
                 );
                 saw_end_users_warn = true;
             }
             if mig.version.starts_with("018") {
                 assert!(
-                    warnings
-                        .iter()
-                        .any(|w| w.contains("trace_sessions_dict") && w.contains("trace_sessions")),
-                    "018 must return a warning for trace_sessions_dict: {body}"
+                    warnings.iter().any(|w| {
+                        w.contains("trace_sessions_dict")
+                            && w.contains("trace_sessions")
+                            && w.contains("which is empty across shards")
+                            && !w.contains("could not be compared")
+                    }),
+                    "018 must return empty-across-shards warning for trace_sessions_dict: {body}"
                 );
                 saw_trace_sessions_warn = true;
             }
@@ -1075,8 +1096,10 @@ fn migrations_001_to_040_two_shards_no_list_warn_and_succeed() {
 
         let stderr_text = fs::read_to_string(&coord_log).unwrap_or_default();
         assert!(
-            stderr_text.contains("end_users_dict"),
-            "coordinator stderr must log warning for end_users_dict: {stderr_text}"
+            stderr_text.contains("end_users_dict")
+                && stderr_text.contains("which is empty across shards")
+                && !stderr_text.contains("could not be compared"),
+            "coordinator stderr must log empty-across-shards warning for end_users_dict (without 'could not be compared'): {stderr_text}"
         );
     }
 
@@ -1112,8 +1135,11 @@ fn migrations_001_to_040_two_shards_no_list_warn_and_succeed() {
             "direct CREATE DICTIONARY over missing physical end_users with spans on 1 shard must return 200: {body}"
         );
         assert!(
-            body.contains("pre_end_users_dict") && body.contains("warnings"),
-            "direct CREATE DICTIONARY over missing end_users must return warning: {body}"
+            body.contains("pre_end_users_dict")
+                && body.contains("warnings")
+                && body.contains("which is empty across shards")
+                && !body.contains("could not be compared"),
+            "direct CREATE DICTIONARY over missing end_users must return empty-across-shards warning: {body}"
         );
         let (st, body) = post_sql_url(&c.coord, "DROP DICTIONARY pre_end_users_dict");
         assert_eq!(st, 200, "drop pre_end_users_dict: {body}");
@@ -1141,8 +1167,11 @@ fn migrations_001_to_040_two_shards_no_list_warn_and_succeed() {
             "expected 40 migrations applied:\n{stdout}"
         );
         assert!(
-            stdout.contains("[WARNING]") && stdout.contains("end_users_dict"),
-            "trajectdb migrate up must print warning for end_users_dict:\n{stdout}"
+            stdout.contains("[WARNING]")
+                && stdout.contains("end_users_dict")
+                && stdout.contains("which is empty across shards")
+                && !stdout.contains("could not be compared"),
+            "trajectdb migrate up must print empty-across-shards warning for end_users_dict (without 'could not be compared'):\n{stdout}"
         );
     }
 }
