@@ -7089,6 +7089,229 @@ fn deferred_policy_value_with_case_folding(
     })
 }
 
+/// Per-query payload hydration plan for `LIMIT n BY` expressions on `spans` at apply level 3.
+/// Text / core payload columns always trigger span hydration, while attribute references hydrate
+/// only spans where the referenced attribute (or a dot/bracket prefix of it) is stored apart.
+#[derive(Default)]
+struct LimitByHydrationPlan {
+    always: bool,
+    whole_attrs: bool,
+    attr_keys: Vec<String>,
+}
+
+impl LimitByHydrationPlan {
+    fn for_select(stmt: &SelectStmt, extensions: &[BuiltinColumnExtension]) -> Self {
+        let mut plan = Self::default();
+        if crate::cluster::apply_level::legacy_derived_json_no_merge_active() {
+            return plan;
+        }
+        if let Some((_, ref by_exprs)) = stmt.limit_by {
+            for expr in by_exprs {
+                plan.collect_expr(expr, extensions);
+                if plan.always {
+                    break;
+                }
+            }
+        }
+        plan
+    }
+
+    fn push_attr_key(&mut self, key: String) {
+        if !key.is_empty() && !self.attr_keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+            self.attr_keys.push(key);
+        }
+    }
+
+    fn collect_col(&mut self, col: &str, extensions: &[BuiltinColumnExtension]) {
+        if col.ends_with(".*") {
+            self.always = true;
+            return;
+        }
+        if let Some(akey) = extract_dotted_attr_col(col) {
+            self.push_attr_key(akey);
+            return;
+        }
+        let low = col.to_ascii_lowercase();
+        let bare = low.rsplit('.').next().unwrap_or(&low);
+        if matches!(
+            bare,
+            "attributes" | "attrs_string" | "attrs_number" | "attrs_bool" | "attributes_extra"
+        ) {
+            self.whole_attrs = true;
+            return;
+        }
+        if is_core_payload_col_name(bare) {
+            self.always = true;
+            return;
+        }
+        if is_internable_promoted_span_attr(bare) {
+            self.push_attr_key(bare.to_string());
+            return;
+        }
+        if let Some(ext) = extensions.iter().find(|e| e.name.eq_ignore_ascii_case(bare)) {
+            self.push_attr_key(ext.attr_key.clone());
+            return;
+        }
+        for seg in low.split('.') {
+            if matches!(
+                seg,
+                "attributes" | "attrs_string" | "attrs_number" | "attrs_bool" | "attributes_extra"
+            ) {
+                self.whole_attrs = true;
+                return;
+            }
+            if is_core_payload_col_name(seg) {
+                self.always = true;
+                return;
+            }
+            if is_internable_promoted_span_attr(seg) {
+                self.push_attr_key(seg.to_string());
+                return;
+            }
+        }
+    }
+
+    fn collect_expr(&mut self, expr: &Expr, extensions: &[BuiltinColumnExtension]) {
+        if self.always {
+            return;
+        }
+        match expr {
+            Expr::Column(c) => self.collect_col(c, extensions),
+            Expr::JsonExtract { column, path, .. } => {
+                let col_bare = column.rsplit('.').next().unwrap_or(column);
+                if is_attr_map_col(col_bare) {
+                    let clean = path.trim().trim_start_matches("$.").trim_start_matches('.');
+                    if clean.is_empty() {
+                        self.whole_attrs = true;
+                    } else {
+                        self.push_attr_key(clean.to_string());
+                    }
+                } else {
+                    self.always = true;
+                }
+            }
+            Expr::Function { name, args } => {
+                if name == "__WILDCARD_EXCEPT__" {
+                    self.always = true;
+                    return;
+                }
+                if name == "INDEXHINT" {
+                    return;
+                }
+                if expr_needs_payload_hydration_inner(
+                    &Expr::Function {
+                        name: name.clone(),
+                        args: Vec::new(),
+                    },
+                    false,
+                ) {
+                    self.always = true;
+                    return;
+                }
+                for a in args {
+                    self.collect_expr(a, extensions);
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                self.collect_expr(left, extensions);
+                self.collect_expr(right, extensions);
+            }
+            Expr::Not(e)
+            | Expr::UnaryNeg(e)
+            | Expr::Cast { expr: e, .. }
+            | Expr::IsNull { expr: e, .. }
+            | Expr::Lambda { body: e, .. }
+            | Expr::CountDistinct(e) => self.collect_expr(e, extensions),
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                self.collect_expr(expr, extensions);
+                self.collect_expr(low, extensions);
+                self.collect_expr(high, extensions);
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                if let Some(op) = operand {
+                    self.collect_expr(op, extensions);
+                }
+                for (c, v) in branches {
+                    self.collect_expr(c, extensions);
+                    self.collect_expr(v, extensions);
+                }
+                if let Some(el) = else_expr {
+                    self.collect_expr(el, extensions);
+                }
+            }
+            Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
+                self.collect_expr(expr, extensions);
+            }
+            Expr::Window {
+                args,
+                partition_by,
+                partition_by_exprs,
+                order_by,
+                ..
+            } => {
+                for a in args {
+                    self.collect_expr(a, extensions);
+                }
+                for c in partition_by {
+                    self.collect_col(c, extensions);
+                }
+                for pe in partition_by_exprs {
+                    self.collect_expr(pe, extensions);
+                }
+                for ob in order_by {
+                    if let Some(ref oe) = ob.expr {
+                        self.collect_expr(oe, extensions);
+                    }
+                    self.collect_col(&ob.column, extensions);
+                }
+            }
+            Expr::Literal(_)
+            | Expr::Ordinal(_)
+            | Expr::Matches(_)
+            | Expr::SimilarTo { .. }
+            | Expr::Trajectory(_)
+            | Expr::QualifiedTrajectory(_)
+            | Expr::InSubquery { .. }
+            | Expr::NotInSubquery { .. }
+            | Expr::Exists(_)
+            | Expr::ScalarSubquery(_) => {}
+        }
+    }
+
+    fn needs_span_hydration(&self, sp: &Span) -> bool {
+        if self.always {
+            return true;
+        }
+        if self.whole_attrs && sp.attributes.values().any(is_cdc_attr_placeholder) {
+            return true;
+        }
+        if self.attr_keys.is_empty() {
+            return false;
+        }
+        let attr_deferred = |name: &str| {
+            let cell = sp.attributes.get(name).or_else(|| {
+                sp.attributes
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            });
+            cell.is_some_and(is_cdc_attr_placeholder)
+        };
+        self.attr_keys.iter().any(|akey| {
+            attr_deferred(akey)
+                || akey
+                    .match_indices(['.', '['])
+                    .any(|(idx, _)| idx > 0 && attr_deferred(&akey[..idx]))
+        })
+    }
+}
+
 const LIVE_VIEW_PREFIX: &str = "/*__VIEW__*/";
 pub(crate) const CH_DIALECT_VIEW_PREFIX: &str = "/*__CH__*/";
 const MAX_LIVE_VIEW_DEPTH: usize = 8;
@@ -48538,7 +48761,18 @@ fn execute_select_leaf_inner(
             || stmt
                 .group_by_exprs
                 .iter()
-                .any(expr_needs_payload_hydration);
+                .any(expr_needs_payload_hydration)
+            || (!crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+                && stmt.limit_by.as_ref().is_some_and(|(_, by_exprs)| {
+                    by_exprs.iter().any(|e| {
+                        expr_needs_payload_hydration(e)
+                            || expr_any_col(
+                                e,
+                                &mut |c| extract_dotted_attr_col(c).is_some(),
+                                &mut |_| false,
+                            )
+                    })
+                }));
         let lww_fast_agg_allowed = !(crate::engine::in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
         if is_lww_now
@@ -51655,6 +51889,8 @@ fn execute_select_leaf_inner(
                             ranking = None;
                         }
                     }
+                    let limit_by_hydration =
+                        LimitByHydrationPlan::for_select(&stmt, &span_extensions);
                     let mut rows = Vec::with_capacity(loaded_spans.len());
                     for mut sp in loaded_spans {
                         qctx.check()?;
@@ -51667,7 +51903,11 @@ fn execute_select_leaf_inner(
                             }
                         }
                         let mut hbytes = 0usize;
-                        if (need_hydrate_for_where || need_hydrate_for_output || defer_policy)
+                        let defer_limit_by = limit_by_hydration.needs_span_hydration(&sp);
+                        if (need_hydrate_for_where
+                            || need_hydrate_for_output
+                            || defer_policy
+                            || defer_limit_by)
                             && let Some(ref mh) = merkle_handle_opt
                         {
                             hbytes = crate::engine::hydrate_span_with_handle(&mut sp, mh)?;
@@ -55649,6 +55889,13 @@ fn execute_select_leaf_inner(
         || {
             let mut refs = Vec::new();
             collect_col_refs_deep_select(&stmt, &mut refs);
+            if !crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+                && let Some((_, ref by_exprs)) = stmt.limit_by
+            {
+                for e in by_exprs {
+                    collect_col_refs_deep_expr(e, &mut refs);
+                }
+            }
             refs.iter().any(|c| c.contains('.'))
         };
     let effective_from_alias: Option<String> = stmt
@@ -57852,6 +58099,9 @@ fn finish_select_with_scratch(
                 SelectItem::Wildcard => true,
                 SelectItem::Expr { expr, .. } => is_wildcard_expr(expr),
             });
+            let limit_by_join_aliases: Option<HashSet<String>> =
+                (exact_limit_by_qual && !has_agg && !stmt.joins.is_empty())
+                    .then(|| collect_stmt_table_aliases(&stmt));
             let mut kept = Vec::with_capacity(result_rows.len().min(4096));
             for (vals, pa, sa) in result_rows {
                 let key: Vec<TypedGroupKey> = by_exprs
@@ -57861,35 +58111,91 @@ fn finish_select_with_scratch(
                             && let Expr::Column(col) = e
                             && col.contains('.')
                         {
-                            let matches_select_item = stmt.projections.iter().any(|p| {
-                                matches!(p, SelectItem::Expr { expr, .. } if expr == e)
-                            });
-                            if matches_select_item {
-                                let ob = OrderByItem {
-                                    column: if limit_by_has_wildcard {
-                                        default_expr_name(e)
+                            if has_agg {
+                                let matches_select_item = stmt.projections.iter().any(|p| {
+                                    matches!(p, SelectItem::Expr { expr, .. } if expr == e)
+                                });
+                                if matches_select_item {
+                                    let ob = OrderByItem {
+                                        column: if limit_by_has_wildcard
+                                            && !crate::cluster::apply_level::order_by_wildcard_position_active()
+                                        {
+                                            default_expr_name(e)
+                                        } else {
+                                            String::new()
+                                        },
+                                        desc: false,
+                                        expr: Some(e.clone()),
+                                        nulls_first: None,
+                                    };
+                                    eval_order_key(
+                                        &ob,
+                                        None,
+                                        &vals,
+                                        &pa,
+                                        &sa,
+                                        &columns,
+                                        &stmt.projections,
+                                        ctx,
+                                    )
+                                } else if let Some(v) = sa.get(col) {
+                                    v.clone()
+                                } else if let Some((_, v)) =
+                                    sa.iter().find(|(k, _)| k.eq_ignore_ascii_case(col))
+                                {
+                                    v.clone()
+                                } else if let Some(v) = resolve_dot_path_in_row(&sa, col) {
+                                    v
+                                } else {
+                                    let short = col.rsplit('.').next().unwrap_or(col);
+                                    if let Some(v) = pa
+                                        .get(short)
+                                        .or_else(|| sa.get(short))
+                                        .or_else(|| {
+                                            pa.iter()
+                                                .find(|(k, _)| k.eq_ignore_ascii_case(short))
+                                                .map(|(_, v)| v)
+                                        })
+                                        .or_else(|| {
+                                            sa.iter()
+                                                .find(|(k, _)| k.eq_ignore_ascii_case(short))
+                                                .map(|(_, v)| v)
+                                        })
+                                    {
+                                        v.clone()
                                     } else {
-                                        String::new()
-                                    },
-                                    desc: false,
-                                    expr: Some(e.clone()),
-                                    nulls_first: None,
-                                };
-                                eval_order_key(
-                                    &ob,
-                                    None,
-                                    &vals,
-                                    &pa,
-                                    &sa,
-                                    &columns,
-                                    &stmt.projections,
-                                    ctx,
-                                )
+                                        let ob = OrderByItem {
+                                            column: short.to_string(),
+                                            desc: false,
+                                            expr: Some(e.clone()),
+                                            nulls_first: None,
+                                        };
+                                        eval_order_key(
+                                            &ob,
+                                            None,
+                                            &vals,
+                                            &pa,
+                                            &sa,
+                                            &columns,
+                                            &stmt.projections,
+                                            ctx,
+                                        )
+                                    }
+                                }
                             } else {
                                 let short = col.rsplit('.').next().unwrap_or(col);
-                                let head_is_col = col.split_once('.').is_some_and(|(h, _)| {
-                                    sa.contains_key(h) || is_derived_attr_map_name(h)
-                                });
+                                let never_short = extract_dotted_attr_col(col).is_some()
+                                    || col.match_indices('.').any(|(dot_idx, _)| {
+                                        let pfx = &col[..dot_idx];
+                                        sa.contains_key(pfx)
+                                            || sa.keys().any(|k| k.eq_ignore_ascii_case(pfx))
+                                            || is_derived_attr_map_name(pfx)
+                                    })
+                                    || limit_by_join_aliases.as_ref().is_some_and(|aliases| {
+                                        col.split_once('.').is_some_and(|(h, _)| {
+                                            aliases.contains(&h.to_ascii_lowercase())
+                                        })
+                                    });
                                 if let Some(v) = sa.get(col) {
                                     v.clone()
                                 } else if let Some((_, v)) =
@@ -57899,22 +58205,23 @@ fn finish_select_with_scratch(
                                 } else if let Some(v) = resolve_dot_path_in_row(&sa, col) {
                                     v
                                 } else if !sa.contains_key("attributes")
-                                    && let Some((head, rest)) = col.split_once('.')
-                                    && head.eq_ignore_ascii_case("attributes")
-                                    && let Some(v) = sa.get(&format!("attributes->{rest}"))
+                                    && let Some(akey) = extract_dotted_attr_col(col)
+                                    && let Some(v) = sa.get(&format!("attributes->{akey}"))
                                 {
                                     v.clone()
-                                } else if !head_is_col
-                                    && let Some(v) = sa.get(short)
-                                {
+                                } else if never_short {
+                                    let mark = eval_thread_charged();
+                                    let v = eval_expr(e, &sa, ctx);
+                                    let charged = eval_thread_charged().saturating_sub(mark);
+                                    if charged > 0 {
+                                        ctx.release_eval_memory(charged);
+                                    }
+                                    v
+                                } else if let Some(v) = sa.get(short) {
                                     v.clone()
                                 } else {
                                     let ob = OrderByItem {
-                                        column: if head_is_col {
-                                            String::new()
-                                        } else {
-                                            short.to_string()
-                                        },
+                                        column: short.to_string(),
                                         desc: false,
                                         expr: Some(e.clone()),
                                         nulls_first: None,
@@ -161710,6 +162017,78 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_with_limit_by_attribute_name_subquery_follows_apply_level() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_DERIVED_JSON_NO_MERGE,
+        };
+
+        let delete_sql = "DELETE FROM spans WHERE name IN (            SELECT s.name FROM spans s ORDER BY s.name LIMIT 1 BY s.attributes.status        )";
+
+        let run_case = |label: &str, flushed: bool, level: Option<u32>, expected_remaining: &[&str]| {
+            let dir = test_temp_dir(&format!("del_lb_attr_{label}_{flushed}"));
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let base_ns: u64 = 1_700_000_000_000_000_000;
+            for (idx, (name, attr_status)) in [("n1", "a"), ("n2", "a"), ("n3", "b")].into_iter().enumerate() {
+                let mut sp = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: name.into(),
+                    status: SpanStatus::Ok,
+                    start_ns: base_ns + (idx as u64) * 1_000_000,
+                    end_ns: base_ns + (idx as u64) * 1_000_000 + 500_000,
+                    ..Span::default()
+                };
+                sp.attributes
+                    .insert("status".into(), JsonValue::String(attr_status.into()));
+                sp.attributes
+                    .insert("team".into(), JsonValue::String(attr_status.into()));
+                db.ingest_span(sp).unwrap();
+            }
+            if flushed {
+                db.flush().unwrap();
+            }
+            match level {
+                None => {
+                    db.query(delete_sql).unwrap();
+                }
+                Some(lvl) => {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 950 + lvl as u64, || {
+                        let _lvl = ApplyLevelScope::enter(lvl);
+                        db.query(delete_sql).unwrap();
+                    });
+                }
+            }
+            let remaining: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            let want: Vec<String> = expected_remaining.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                remaining, want,
+                "{label} (flushed={flushed}): unexpected remaining spans after DELETE"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        for flushed in [false, true] {
+            // Levels 1 and 2 preserve v1.13.2 behaviour: subquery returns only n1, so DELETE
+            // removes n1 and leaves n2, n3.
+            run_case("level1", flushed, Some(APPLY_LEVEL_MIN), &["n2", "n3"]);
+            run_case("level2", flushed, Some(LEVEL_DERIVED_JSON_NO_MERGE - 1), &["n2", "n3"]);
+            // Level 3 and direct execution resolve s.attributes.status: subquery returns n1 and
+            // n3, so DELETE removes both and leaves only n2.
+            run_case("level3", flushed, Some(LEVEL_DERIVED_JSON_NO_MERGE), &["n2"]);
+            run_case("direct", flushed, None, &["n2"]);
+        }
     }
 
     #[test]

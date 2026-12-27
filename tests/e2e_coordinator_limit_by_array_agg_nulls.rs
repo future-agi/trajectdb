@@ -1288,3 +1288,193 @@ fn coordinator_distinct_flanked_wildcard_order_by_matches_single_node() {
         "ambiguous duplicate output name in LIMIT BY must fail closed (got {ambig_st}): {ambig_resp}"
     );
 }
+
+#[test]
+fn coordinator_three_shards_limit_by_attribute_name_and_qualified_keys() {
+    let dir = make_temp_dir("coord_3shard_lb_attr_name");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    // Spread spans across all 3 shards (trigger-5 spans n1, n2, n3 plus missing-attr n4 and
+    // attr='OK' n5, plus filler spans) so every shard holds live spans.
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let mut span_objs: Vec<String> = Vec::new();
+    let specs = [
+        ("n1", "m1", Some("a"), Some("a"), 0x1001),
+        ("n2", "m1", Some("a"), Some("a"), 0x2002),
+        ("n3", "m2", Some("b"), Some("b"), 0x3003),
+        ("n4", "m2", None, None, 0x4004),
+        ("n5", "m3", Some("OK"), Some("c"), 0x5005),
+    ];
+    for (idx, (name, model, attr_status, attr_team, seed)) in specs.into_iter().enumerate() {
+        let tid = format!("{seed:032x}");
+        let sid = format!("{:016x}", 0x9000 + idx as u64);
+        let start_ns = base_ns + (idx as u64) * 1_000_000;
+        let mut attrs_parts = Vec::new();
+        if let Some(st) = attr_status {
+            attrs_parts.push(format!(r#""status":"{st}""#));
+        }
+        if let Some(tm) = attr_team {
+            attrs_parts.push(format!(r#""team":"{tm}""#));
+        }
+        let attrs_json = format!("{{{}}}", attrs_parts.join(","));
+        span_objs.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"{name}","model":"{model}","status":"OK","start_ns":{start_ns},"duration_ms":5,"attributes":{attrs_json}}}"#
+        ));
+    }
+    for extra in 0..12u64 {
+        let tid = format!("{:032x}", 0x90000 + extra * 1009);
+        let sid = format!("{:016x}", 0xa000 + extra);
+        let start_ns = base_ns + (10 + extra) * 1_000_000;
+        let model = if extra % 2 == 0 { "m1" } else { "m2" };
+        let st = if extra % 3 == 0 { "a" } else { "b" };
+        span_objs.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"z_{extra:02}","model":"{model}","status":"OK","start_ns":{start_ns},"duration_ms":5,"attributes":{{"status":"{st}","team":"{st}"}}}}"#
+        ));
+    }
+    let span_batch = format!("[{}]", span_objs.join(","));
+    for target in [&coord, &single] {
+        let (st, resp) = http_request(target, "POST", "/api/v1/spans/batch", &span_batch);
+        assert!((200..300).contains(&st), "spans batch ingest to {target} failed ({st}): {resp}");
+    }
+    for (idx, shard_addr) in [&a0, &a1, &a2].iter().enumerate() {
+        let cnt = extract_rows(&run_sql_ok(shard_addr, "SELECT count(*) AS n FROM spans"), "cnt")[0]
+            [0]
+            .as_i64()
+            .unwrap_or(0);
+        assert!(cnt > 0, "shard {idx} must hold spans");
+    }
+
+    // Create custom table `events` scattered across all 3 shards.
+    let ddl = "CREATE TABLE events (trace_id String, k String, seq Int64) ENGINE = MergeTree() ORDER BY (k, seq)";
+    run_sql_ok(&coord, ddl);
+    run_sql_ok(&single, ddl);
+    let mut ev_ndjson = String::new();
+    for seq in 1..=18i64 {
+        let tid = format!("{:032x}", 0x70000 + (seq as u64) * 3571);
+        let k = format!("k{}", seq % 3);
+        let _ = writeln!(ev_ndjson, r#"{{"trace_id":"{tid}","k":"{k}","seq":{seq}}}"#);
+    }
+    post_json_each_row(&coord, "events", &ev_ndjson);
+    post_json_each_row(&single, "events", &ev_ndjson);
+    for (idx, shard_addr) in [&a0, &a1, &a2].iter().enumerate() {
+        let cnt = extract_rows(&run_sql_ok(shard_addr, "SELECT count(*) AS n FROM events"), "ev_cnt")[0]
+            [0]
+            .as_i64()
+            .unwrap_or(0);
+        assert!(cnt > 0, "shard {idx} must hold events");
+    }
+
+    // 1. Trigger 5: SELECT name, status ... LIMIT 1 BY attributes.status (plus missing attr + 'OK' attr).
+    let trig5 = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT name, status FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY attributes.status",
+        "trigger_5_attributes_status",
+    );
+    assert_eq!(
+        trig5,
+        vec![
+            vec![JsonValue::String("n1".into()), JsonValue::String("OK".into())],
+            vec![JsonValue::String("n3".into()), JsonValue::String("OK".into())],
+        ]
+    );
+
+    let missing_vs_ok = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT name, status FROM spans WHERE name IN ('n4', 'n5') ORDER BY name LIMIT 1 BY attributes.status",
+        "trigger_5_missing_vs_ok_attr",
+    );
+    assert_eq!(
+        missing_vs_ok,
+        vec![
+            vec![JsonValue::String("n4".into()), JsonValue::String("OK".into())],
+            vec![JsonValue::String("n5".into()), JsonValue::String("OK".into())],
+        ]
+    );
+
+    assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT name, status FROM spans WHERE name IN ('n1', 'n2', 'n3', 'n4', 'n5') ORDER BY name LIMIT 1 BY attrs_string.status",
+        "coord_attrs_string_status",
+    );
+
+    // 2. Qualified plain columns on spans and aliased events table (both projected and unprojected).
+    let spans_model_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT model, name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY spans.model",
+        "coord_limit_by_spans_model_projected",
+    );
+    assert_eq!(
+        spans_model_rows,
+        vec![
+            vec![JsonValue::String("m1".into()), JsonValue::String("n1".into())],
+            vec![JsonValue::String("m2".into()), JsonValue::String("n3".into())],
+        ]
+    );
+    assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY spans.model",
+        "coord_limit_by_spans_model_unprojected",
+    );
+    assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT k, seq FROM events e ORDER BY seq LIMIT 1 BY events.k",
+        "coord_limit_by_events_k_projected",
+    );
+    assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT seq FROM events e ORDER BY seq LIMIT 1 BY events.k",
+        "coord_limit_by_events_k_unprojected",
+    );
+
+    // 3. Grouped s.attributes.team AS team with LIMIT 1 BY attributes.team.
+    let grp_rows = assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT s.attributes.team AS team, count() FROM spans s WHERE s.name IN ('n1', 'n2', 'n3') GROUP BY s.attributes.team ORDER BY team LIMIT 1 BY attributes.team",
+        "coord_grouped_s_attributes_team_limit_by_attributes_team",
+    );
+    assert_eq!(
+        grp_rows,
+        vec![
+            vec![JsonValue::String("a".into()), JsonValue::Int(2)],
+            vec![JsonValue::String("b".into()), JsonValue::Int(1)],
+        ]
+    );
+
+    // 4. Plain `*` with `spans.model` stays allowed and matches single node.
+    assert_rows_parity(
+        &coord,
+        &single,
+        "SELECT * FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY spans.model",
+        "coord_star_limit_by_spans_model",
+    );
+
+    // 5. Trigger 5 with DISTINCT (and plain `*` with `attributes.status`) must return HTTP 400.
+    let (st_dist, resp_dist) = run_sql_status(
+        &coord,
+        "SELECT DISTINCT name, status FROM spans ORDER BY name LIMIT 1 BY attributes.status",
+    );
+    assert_eq!(
+        st_dist, 400,
+        "trigger 5 with DISTINCT must return 400 (got {st_dist}): {resp_dist}"
+    );
+    let (st_star, resp_star) = run_sql_status(
+        &coord,
+        "SELECT * FROM spans ORDER BY name LIMIT 1 BY attributes.status",
+    );
+    assert_eq!(
+        st_star, 400,
+        "SELECT * with LIMIT 1 BY attributes.status must return 400 (got {st_star}): {resp_star}"
+    );
+}

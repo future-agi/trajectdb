@@ -909,16 +909,22 @@ pub const LEVEL_MV_FILTER_OPERAND_CHECKS: u32 = 3;
 /// during rolling upgrades.
 pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 
-/// First level at which Multi-Raft apply uses the level-3 derived-subquery merge rules:
+/// First level at which Multi-Raft apply uses the level-3 derived-subquery merge rules and
+/// qualified `LIMIT BY` key resolution:
 /// A derived subquery is not merged when an outer clause has a JSON path or dotted reference that
 /// cannot be rewritten. Lookups and dotted names on a plain column of the derived subquery are
 /// rewritten to that column. When a merged derived column in `GROUP BY`, `HAVING`, `ORDER BY`, or
 /// `LIMIT BY` clashes with an outer `SELECT` alias, the merge rewrites shadowed projection aliases
 /// to internal output names and restores the visible column names afterwards (except for queries
 /// with window functions, `WITH ROLLUP`, wildcards, or a lookup on the shadowed alias). Qualified
-/// `LIMIT BY` columns that do not equal a select item check the full written name in the source
-/// row first.
-/// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 merge planner behaviour.
+/// `LIMIT BY` columns check the full written name first: in ungrouped queries, dotted attribute
+/// names, paths whose prefix before any dot is a row column, and join table aliases never fall
+/// back to the last segment alone (missing values evaluate to `NULL`), span queries with dotted
+/// attribute `LIMIT BY` keys load full rows and register table qualifiers, and `LIMIT BY` keys
+/// referencing text columns or stored-apart attributes hydrate span payloads; in grouped queries,
+/// keys that match a group-row full name or `SELECT` expression use it and otherwise fall back to
+/// the short name.
+/// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 behaviour.
 pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 
 /// First level at which Multi-Raft apply blocks custom-table extra-column predicate pushdown when

@@ -430,3 +430,282 @@ fn e2e_coordinator_two_shards_derived_json_paths_and_alias_filters() {
     drop(s1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_limit_by_attribute_name_and_qualified_keys() {
+    use std::collections::BTreeMap;
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::model::span::{Span, SpanStatus};
+
+    let dir = make_temp_dir("limit_by_attr_name");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let big_pad = "p".repeat(2600);
+    // Spans n1, n2, n3: built-in status=OK, attributes.status & attributes.team = a, a, b,
+    // distinct output_text groups (out_a, out_a, out_b), and a >2 KB meta object (u1, u1, u2).
+    for (idx, (name, model, attr_val, out_txt, meta_user)) in [
+        ("n1", "m1", "a", "out_a", "u1"),
+        ("n2", "m1", "a", "out_a", "u1"),
+        ("n3", "m2", "b", "out_b", "u2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.into(),
+            model: model.into(),
+            status: SpanStatus::Ok,
+            output_text: out_txt.into(),
+            start_ns: base_ns + (idx as u64) * 1_000_000,
+            end_ns: base_ns + (idx as u64) * 1_000_000 + 500_000,
+            ..Span::default()
+        };
+        sp.attributes
+            .insert("status".into(), JsonValue::String(attr_val.into()));
+        sp.attributes
+            .insert("team".into(), JsonValue::String(attr_val.into()));
+        let mut meta = BTreeMap::new();
+        meta.insert("user".into(), JsonValue::String(meta_user.into()));
+        meta.insert("pad".into(), JsonValue::String(big_pad.clone()));
+        sp.attributes.insert("meta".into(), JsonValue::Object(meta));
+        db.ingest_span(sp).expect("ingest span");
+    }
+
+    // Also add n4 (no attributes.status, built-in status=OK) and n5 (attributes.status='OK',
+    // built-in status=OK) to verify a missing attribute evaluates to NULL and stays distinct from
+    // both built-in status='OK' and attribute value 'OK'.
+    let sp_missing = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "n4".into(),
+        model: "m2".into(),
+        status: SpanStatus::Ok,
+        output_text: "out_b".into(),
+        start_ns: base_ns + 3_000_000,
+        end_ns: base_ns + 3_500_000,
+        ..Span::default()
+    };
+    db.ingest_span(sp_missing).expect("ingest n4");
+
+    let mut sp_attr_ok = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "n5".into(),
+        model: "m3".into(),
+        status: SpanStatus::Ok,
+        output_text: "out_c".into(),
+        start_ns: base_ns + 4_000_000,
+        end_ns: base_ns + 4_500_000,
+        ..Span::default()
+    };
+    sp_attr_ok
+        .attributes
+        .insert("status".into(), JsonValue::String("OK".into()));
+    sp_attr_ok
+        .attributes
+        .insert("team".into(), JsonValue::String("c".into()));
+    db.ingest_span(sp_attr_ok).expect("ingest n5");
+
+    // Join tables for trigger 3 and orders.customer_id regression.
+    db.query("CREATE TABLE customers (id Int64) ENGINE = MergeTree ORDER BY id")
+        .expect("create customers");
+    db.query("INSERT INTO customers VALUES (7), (8)")
+        .expect("insert customers");
+    db.query("CREATE TABLE orders (id Int64, customer_id Int64) ENGINE = MergeTree ORDER BY id")
+        .expect("create orders");
+    db.query("INSERT INTO orders VALUES (1, 7), (2, 7), (3, 8)")
+        .expect("insert orders");
+
+    // Database-qualified table for mydb.events.k regression.
+    db.query("CREATE DATABASE mydb").expect("create mydb");
+    db.query("CREATE TABLE mydb.events (k String, seq Int64) ENGINE = MergeTree ORDER BY seq")
+        .expect("create mydb.events");
+    db.query("INSERT INTO mydb.events VALUES ('k1', 1), ('k1', 2), ('k2', 3)")
+        .expect("insert mydb.events");
+
+    let check_all = |phase: &str| {
+        let names = |sql: &str| -> Vec<String> {
+            db.query(sql)
+                .unwrap_or_else(|e| panic!("{phase}: `{sql}` failed: {e}"))
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // Trigger 1: s.attributes.status does not fall back to built-in status.
+        assert_eq!(
+            names("SELECT s.name FROM spans s WHERE s.name IN ('n1', 'n2', 'n3') ORDER BY s.name LIMIT 1 BY s.attributes.status"),
+            vec!["n1", "n3"],
+            "{phase}: trigger 1"
+        );
+        // Trigger 2: attributes.team (and spans.attributes.team) work in memory and after FLUSH.
+        assert_eq!(
+            names("SELECT name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY attributes.team"),
+            vec!["n1", "n3"],
+            "{phase}: trigger 2"
+        );
+        assert_eq!(
+            names("SELECT name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY spans.attributes.team"),
+            vec!["n1", "n3"],
+            "{phase}: spans.attributes.team"
+        );
+        // Trigger 4: output_text and >2 KB stored-apart meta object attribute.
+        assert_eq!(
+            names("SELECT name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY output_text"),
+            vec!["n1", "n3"],
+            "{phase}: trigger 4 output_text"
+        );
+        assert_eq!(
+            names("SELECT name FROM spans s WHERE s.name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY s.attributes.meta.user"),
+            vec!["n1", "n3"],
+            "{phase}: trigger 4 s.attributes.meta.user (>2 KB meta)"
+        );
+
+        // Missing attribute with built-in status='OK' next to attribute status='OK' -> 2 rows.
+        for sql in [
+            "SELECT s.name FROM spans s WHERE s.name IN ('n4', 'n5') ORDER BY s.name LIMIT 1 BY s.attributes.status",
+            "SELECT name FROM spans WHERE name IN ('n4', 'n5') ORDER BY name LIMIT 1 BY attributes.status",
+            "SELECT name FROM spans WHERE name IN ('n4', 'n5') ORDER BY name LIMIT 1 BY attrs_string.status",
+            "SELECT s.name FROM spans s WHERE s.name IN ('n4', 'n5') ORDER BY s.name LIMIT 1 BY s.attrs_string.status",
+        ] {
+            assert_eq!(
+                names(sql),
+                vec!["n4", "n5"],
+                "{phase}: missing attr vs attr='OK' for `{sql}`"
+            );
+        }
+        // Across all 5 spans, missing attribute adds its own NULL bucket (a, b, NULL, OK -> 4 rows).
+        assert_eq!(
+            names("SELECT s.name FROM spans s ORDER BY s.name LIMIT 1 BY s.attributes.status"),
+            vec!["n1", "n3", "n4", "n5"],
+            "{phase}: span without attribute adds a row"
+        );
+        assert_eq!(
+            names("SELECT name FROM spans ORDER BY name LIMIT 1 BY attrs_string.status"),
+            vec!["n1", "n3", "n4", "n5"],
+            "{phase}: attrs_string.status returns one row per attribute value"
+        );
+        assert_eq!(
+            names("SELECT s.name FROM spans s ORDER BY s.name LIMIT 1 BY s.attrs_string.status"),
+            vec!["n1", "n3", "n4", "n5"],
+            "{phase}: s.attrs_string.status returns one row per attribute value"
+        );
+
+        // Grouped query with qualified attribute in SELECT/GROUP BY and unqualified attribute in LIMIT BY.
+        let grp_team = db
+            .query(
+                "SELECT s.attributes.team AS team, count() FROM spans s \
+                 WHERE s.name IN ('n1', 'n2', 'n3') \
+                 GROUP BY s.attributes.team ORDER BY team LIMIT 1 BY attributes.team",
+            )
+            .expect("grouped attributes.team");
+        assert_eq!(
+            grp_team.rows,
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(2)],
+                vec![JsonValue::String("b".into()), JsonValue::Int(1)],
+            ],
+            "{phase}: grouped LIMIT 1 BY attributes.team"
+        );
+
+        // Trigger 3: ungrouped and grouped join with LIMIT 1 BY c.id.
+        let j_ungrp = db
+            .query(
+                "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id \
+                 ORDER BY o.id LIMIT 1 BY c.id",
+            )
+            .expect("trigger 3 ungrouped");
+        assert_eq!(
+            j_ungrp.rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(3)]],
+            "{phase}: trigger 3 ungrouped"
+        );
+        let j_grp = db
+            .query(
+                "SELECT o.id, c.id, count(*) FROM orders o JOIN customers c ON o.customer_id = c.id \
+                 GROUP BY 1, 2 ORDER BY o.id LIMIT 1 BY c.id",
+            )
+            .expect("trigger 3 grouped");
+        assert_eq!(
+            j_grp.rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(7), JsonValue::Int(1)],
+                vec![JsonValue::Int(3), JsonValue::Int(8), JsonValue::Int(1)],
+            ],
+            "{phase}: trigger 3 grouped"
+        );
+
+        // Regressions preserved: spans.model (plain and aliased), mydb.events.k, orders.customer_id
+        // under `FROM orders o JOIN`, and `s.model` with `SELECT model, count(*) ... GROUP BY model`.
+        assert_eq!(
+            names("SELECT name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY spans.model"),
+            vec!["n1", "n3"],
+            "{phase}: LIMIT 1 BY spans.model"
+        );
+        let spans_model_alias_names: Vec<String> = db
+            .query(
+                "SELECT spans.model AS m, name FROM spans WHERE name IN ('n1', 'n2', 'n3') \
+                 ORDER BY name LIMIT 1 BY spans.model",
+            )
+            .expect("spans.model aliased")
+            .rows
+            .into_iter()
+            .map(|r| r[1].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            spans_model_alias_names,
+            vec!["n1", "n3"],
+            "{phase}: SELECT spans.model AS m ... LIMIT 1 BY spans.model"
+        );
+        let mydb_res = db
+            .query("SELECT k, seq FROM mydb.events ORDER BY seq LIMIT 1 BY mydb.events.k")
+            .expect("mydb.events.k");
+        assert_eq!(
+            mydb_res.rows,
+            vec![
+                vec![JsonValue::String("k1".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("k2".into()), JsonValue::Int(3)],
+            ],
+            "{phase}: mydb.events.k"
+        );
+        let orders_reg = db
+            .query(
+                "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id \
+                 ORDER BY o.id LIMIT 1 BY orders.customer_id",
+            )
+            .expect("orders.customer_id regression");
+        assert_eq!(
+            orders_reg.rows,
+            vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(3)]],
+            "{phase}: orders.customer_id with FROM orders o JOIN"
+        );
+        let grp_model_reg = db
+            .query(
+                "SELECT model, count(*) FROM spans s WHERE s.name IN ('n1', 'n2', 'n3') \
+                 GROUP BY model ORDER BY model LIMIT 1 BY s.model",
+            )
+            .expect("s.model grouped regression");
+        assert_eq!(
+            grp_model_reg.rows,
+            vec![
+                vec![JsonValue::String("m1".into()), JsonValue::Int(2)],
+                vec![JsonValue::String("m2".into()), JsonValue::Int(1)],
+            ],
+            "{phase}: s.model with GROUP BY model"
+        );
+    };
+
+    check_all("in_memory");
+    db.flush().expect("flush spans");
+    db.custom_tables().flush_all().expect("flush custom tables");
+    check_all("after_flush");
+
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
