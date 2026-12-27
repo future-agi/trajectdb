@@ -4797,6 +4797,11 @@ pub struct TrajectDb {
     dedup_import_lock: Arc<Mutex<()>>,
     otlp_dedup_locks: Arc<[Mutex<()>; OTLP_DEDUP_LOCK_SHARDS]>,
     rebalance_export_snaps: Arc<Mutex<ExportSnapshotMap>>,
+    /// Serializes joined snapshot span exports per database so a shared-database node with
+    /// multiple Raft shards bounds bit-table and spill-buffer memory to one export at a time.
+    /// Lock order: acquired BEFORE `ShardRaftGroup::apply_lock` and never while holding
+    /// `self.inner` or `apply_lock`.
+    snapshot_export_permit: Arc<Mutex<()>>,
     ingest_flags: IngestPrepFlags,
     oidc: Arc<OidcVerifier>,
     oidc_settings: Arc<Mutex<oidc_settings::Settings>>,
@@ -10519,6 +10524,7 @@ impl TrajectDb {
             dedup_import_lock: Arc::new(Mutex::new(())),
             otlp_dedup_locks: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             rebalance_export_snaps: Arc::new(Mutex::new(ExportSnapshotMap::new())),
+            snapshot_export_permit: Arc::new(Mutex::new(())),
             ingest_flags,
             oidc,
             oidc_settings,
@@ -43725,7 +43731,7 @@ impl TrajectDb {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let segs = db.columnar.in_write_order();
+        let segs = db.columnar.in_write_order_or_id();
         let mem = db.snapshot_all_memtable();
         let expected_live_rows = segs
             .iter()
@@ -43751,6 +43757,150 @@ impl TrajectDb {
             },
         );
         Ok(expected_live_rows)
+    }
+
+    /// Acquire the per-database joined snapshot export permit. Callers MUST acquire this before
+    /// any shard `apply_lock` so waiting shards never stall their own Raft apply loops.
+    pub(crate) fn acquire_snapshot_export_permit(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.snapshot_export_permit
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))
+    }
+
+    /// Stream spans from a snapshot previously pinned via [`Self::pin_export_snapshot`] in
+    /// hydrated batches of up to 256 spans, joining repeated span IDs via
+    /// [`visible_delete::visit_joined_rows`] without holding `self.inner` while scanning.
+    ///
+    /// Every 1,024 scanned rows and before each emitted batch, invokes `stop` and refreshes the
+    /// export pin (returning `DbError::Conflict` if the pin was invalidated or evicted).
+    pub(crate) fn export_pinned_spans_joined<S, F>(
+        &self,
+        export_id: &str,
+        owned_traces: Option<&HashSet<TraceId>>,
+        tomb_snap: Option<(&LwwTombstoneSnapshot, Option<&KeyRing>)>,
+        apply_level: u32,
+        stop: S,
+        emit: F,
+    ) -> Result<visible_delete::JoinedVisitStats>
+    where
+        S: FnMut() -> bool,
+        F: FnMut(visible_delete::JoinedSpanEvent) -> Result<()>,
+    {
+        self.export_pinned_spans_joined_with_limit(
+            export_id,
+            owned_traces,
+            tomb_snap,
+            apply_level,
+            None,
+            stop,
+            emit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn export_pinned_spans_joined_with_limit<S, F>(
+        &self,
+        export_id: &str,
+        owned_traces: Option<&HashSet<TraceId>>,
+        tomb_snap: Option<(&LwwTombstoneSnapshot, Option<&KeyRing>)>,
+        apply_level: u32,
+        max_joined_span_bytes: Option<usize>,
+        mut stop: S,
+        emit: F,
+    ) -> Result<visible_delete::JoinedVisitStats>
+    where
+        S: FnMut() -> bool,
+        F: FnMut(visible_delete::JoinedSpanEvent) -> Result<()>,
+    {
+        let key = export_id.trim();
+        if key.is_empty() {
+            return Err(DbError::InvalidArgument(
+                "export_id is required for pinned span export".into(),
+            ));
+        }
+        // Keep lock order strict (`self.inner` -> `self.rebalance_export_snaps`) and release
+        // every lock before scanning.
+        let (segments, memtable, expected_live_rows, merkle_handle, kr) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let merkle_handle = db.merkle.read_handle();
+            let kr = db.config.resolved_key_ring();
+            let mut snaps = self
+                .rebalance_export_snaps
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            snaps.evict_expired();
+            let now_ms = snaps.now_ms();
+            let (segs, mem, expected) = match snaps.entries.get_mut(key) {
+                Some(entry) => {
+                    entry.last_used_ms = now_ms;
+                    (
+                        entry.segments.clone(),
+                        entry.memtable.clone(),
+                        entry.expected_live_rows,
+                    )
+                }
+                None => {
+                    return Err(DbError::Conflict(format!(
+                        "span export snapshot pin '{key}' was invalidated or evicted before offset 0; restart export from offset 0"
+                    )));
+                }
+            };
+            (segs, mem, expected, merkle_handle, kr)
+        };
+
+        let opts = visible_delete::JoinedExportOptions {
+            spill: visible_delete::SpillOptions::default(),
+            max_joined_span_bytes: max_joined_span_bytes
+                .unwrap_or(visible_delete::MAX_JOINED_SPAN_BYTES),
+            apply_level: Some(apply_level),
+        };
+        let stats = visible_delete::visit_joined_rows(
+            &self.storage_root,
+            kr.as_ref(),
+            &segments,
+            &memtable,
+            owned_traces,
+            tomb_snap,
+            &merkle_handle,
+            opts,
+            || {
+                if stop() {
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                let mut snaps = self
+                    .rebalance_export_snaps
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                snaps.evict_expired();
+                let now_ms = snaps.now_ms();
+                match snaps.entries.get_mut(key) {
+                    Some(entry) if entry.expected_live_rows == expected_live_rows => {
+                        entry.last_used_ms = now_ms;
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    }
+                    Some(entry) => Err(DbError::Conflict(format!(
+                        "span export snapshot pin '{key}' changed row count ({expected_live_rows} -> {}); restart export from offset 0",
+                        entry.expected_live_rows
+                    ))),
+                    None => Err(DbError::Conflict(format!(
+                        "span export snapshot pin '{key}' was invalidated or evicted during joined export; restart export from offset 0"
+                    ))),
+                }
+            },
+            emit,
+        )?;
+        if !stats.stopped
+            && let Ok(mut snaps) = self.rebalance_export_snaps.lock()
+        {
+            snaps.entries.remove(key);
+        }
+        Ok(stats)
     }
 
     /// Concurrent-safe paginated hydrated span export keyed by caller-provided `export_id`.
@@ -44251,7 +44401,8 @@ impl TrajectDb {
     }
 
     /// Import rebalanced shard rows with an optional `if_erase_seq` precondition checked under
-    /// the flush gate (ignored during replicated apply).
+    /// the flush gate (ignored during replicated apply). Always runs target-side PII redaction
+    /// under the active apply level.
     pub fn import_rebalanced_spans_if_erase_seq(
         &self,
         mut spans: Vec<Span>,
@@ -45527,6 +45678,7 @@ impl TrajectDb {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_spans_lww_inner_with_options(
         &self,
         spans: Vec<Span>,
@@ -55131,6 +55283,7 @@ mod secondary_rebuild;
 mod maintenance;
 mod ivf_delta;
 mod visible_delete;
+pub(crate) use visible_delete::JoinedSpanEvent;
 
 pub(crate) use lww_tombstones::{
     LWW_TOMBSTONE_DIR, LWW_TOMBSTONE_MANIFEST, LwwTombstoneSnapshot, LwwTombstoneStore,
