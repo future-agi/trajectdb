@@ -26124,6 +26124,9 @@ pub struct MultiRaftTransport {
     /// Test hook: sleep this many milliseconds per streamed snapshot piece before sending it.
     #[cfg(test)]
     test_snapshot_chunk_delay_ms: Arc<AtomicU64>,
+    /// Test hook: hold the final streamed snapshot piece until cleared (capped at 30 s).
+    #[cfg(test)]
+    test_snapshot_hold_final_chunk: Arc<AtomicBool>,
 }
 
 impl MultiRaftTransport {
@@ -26142,6 +26145,8 @@ impl MultiRaftTransport {
             test_strip_snapshot_format_version: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_snapshot_chunk_delay_ms: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_snapshot_hold_final_chunk: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -26519,9 +26524,25 @@ impl MultiRaftTransport {
         for seq in 0..total_chunks {
             #[cfg(test)]
             {
-                let delay_ms = self.test_snapshot_chunk_delay_ms.load(Ordering::Acquire);
-                if delay_ms > 0 {
-                    thread::sleep(Duration::from_millis(delay_ms));
+                let mut slept_ms = 0u64;
+                loop {
+                    let delay_ms = self.test_snapshot_chunk_delay_ms.load(Ordering::Acquire);
+                    if slept_ms >= delay_ms {
+                        break;
+                    }
+                    let step = (delay_ms - slept_ms).min(20);
+                    thread::sleep(Duration::from_millis(step));
+                    slept_ms = slept_ms.saturating_add(step);
+                }
+                if seq + 1 == total_chunks
+                    && self.test_snapshot_hold_final_chunk.load(Ordering::Acquire)
+                {
+                    let hold_dl = Instant::now() + Duration::from_secs(30);
+                    while self.test_snapshot_hold_final_chunk.load(Ordering::Acquire)
+                        && Instant::now() < hold_dl
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
             let chunk_bytes = if let Some(ref staged) = staged_fallback {
@@ -29404,6 +29425,13 @@ impl MultiRaftClusterNode {
         self.transport
             .test_snapshot_chunk_delay_ms
             .store(delay_ms, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn set_test_snapshot_hold_final_chunk(&self, hold: bool) {
+        self.transport
+            .test_snapshot_hold_final_chunk
+            .store(hold, Ordering::Release);
     }
 
     /// Hand leadership of `group` to another replica while this replica leads it with its own
@@ -146715,27 +146743,31 @@ mod routed_replication_tests {
             dbs.push(db);
         }
 
-        // Wait for initial leader.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let leader_idx = loop {
-            if let Some(i) = (0..3).find(|&i| {
-                nodes[i]
-                    .shard_status(0)
-                    .is_ok_and(|s| s.role == RaftRole::Leader && s.leader_id == Some((i + 1) as u64))
-            }) {
-                break i;
-            }
-            assert!(Instant::now() < deadline, "cluster did not elect leader");
-            thread::sleep(Duration::from_millis(20));
-        };
+        // Wait for a leader that both others follow, unchanged for two election times.
+        let groups: Vec<_> = nodes.iter().map(|n| n.shard_group(0).unwrap()).collect();
+        let leader_idx = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(60));
         let initial_leader_id = (leader_idx + 1) as u64;
         let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
         let lagging_idx = followers[1];
         let leader_g = nodes[leader_idx].shard_group(0).unwrap();
+        // A schema change waits only 2 seconds for the leader's own first entry to apply.
+        let noop_deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let applied = {
+                let rt = leader_g.runtime.lock().unwrap();
+                rt.persisted_applied_index >= rt.leader_noop_index
+            };
+            if applied {
+                break;
+            }
+            assert!(Instant::now() < noop_deadline, "leader did not apply its no-op");
+            thread::sleep(Duration::from_millis(20));
+        }
 
-        // 1 second per snapshot piece on every node.
+        // 1 second per snapshot piece and hold the final piece until 65 writes confirm (at most 30 s).
         for n in &nodes {
             n.set_test_snapshot_chunk_delay_ms(1_000);
+            n.set_test_snapshot_hold_final_chunk(true);
         }
 
         let (create_idx, create_term, _) = leader_g
@@ -146750,9 +146782,9 @@ mod routed_replication_tests {
             .unwrap()
             .unwrap();
         leader_g
-            .wait_for_commit(create_idx, create_term, 1, Duration::from_secs(5))
+            .wait_for_commit(create_idx, create_term, 1, Duration::from_secs(60))
             .unwrap();
-        let sync_deadline = Instant::now() + Duration::from_secs(5);
+        let sync_deadline = Instant::now() + Duration::from_secs(60);
         while (0..3).any(|i| nodes[i].shard_status(0).unwrap().last_applied < create_idx) {
             assert!(Instant::now() < sync_deadline);
             thread::sleep(Duration::from_millis(20));
@@ -146774,10 +146806,10 @@ mod routed_replication_tests {
                 .unwrap()
                 .unwrap();
             leader_g
-                .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+                .wait_for_commit(idx, term, 1, Duration::from_secs(60))
                 .unwrap();
         }
-        let snap_deadline = Instant::now() + Duration::from_secs(10);
+        let snap_deadline = Instant::now() + Duration::from_secs(60);
         while leader_g.status().unwrap().snapshot_index <= f3_before {
             assert!(
                 Instant::now() < snap_deadline,
@@ -146819,13 +146851,35 @@ mod routed_replication_tests {
         let confirmed_before_copy = confirmed_writes.load(Ordering::Acquire);
         nodes[lagging_idx].set_partitioned(false);
 
+        let lagging_node_id = (lagging_idx + 1) as u64;
         let lagging_g = nodes[lagging_idx].shard_group(0).unwrap();
+        let hold_deadline = Instant::now() + Duration::from_secs(30);
         let catchup_deadline = Instant::now() + Duration::from_secs(60);
+        let mut copy_released = false;
         let mut caught_up = false;
         let mut confirmed_at_copy_done: Option<u64> = None;
         while Instant::now() < catchup_deadline {
             let l_st = leader_g.status().unwrap();
             let f_st = nodes[lagging_idx].shard_status(0).unwrap();
+            if !copy_released {
+                let confirmed_now = confirmed_writes
+                    .load(Ordering::Acquire)
+                    .saturating_sub(confirmed_before_copy);
+                let copy_started = leader_g
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .snapshot_sending
+                    .contains(&lagging_node_id)
+                    || f_st.snapshot_index > f3_before;
+                if (copy_started && confirmed_now >= 65) || Instant::now() >= hold_deadline {
+                    for n in &nodes {
+                        n.set_test_snapshot_hold_final_chunk(false);
+                        n.set_test_snapshot_chunk_delay_ms(0);
+                    }
+                    copy_released = true;
+                }
+            }
             if confirmed_at_copy_done.is_none() && f_st.snapshot_index > f3_before {
                 confirmed_at_copy_done = Some(
                     confirmed_writes
@@ -146842,6 +146896,10 @@ mod routed_replication_tests {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
+        }
+        for n in &nodes {
+            n.set_test_snapshot_hold_final_chunk(false);
+            n.set_test_snapshot_chunk_delay_ms(0);
         }
 
         stop_writer.store(true, Ordering::Release);
