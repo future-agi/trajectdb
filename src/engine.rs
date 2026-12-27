@@ -42646,7 +42646,11 @@ impl TrajectDb {
                                     base_merger.push(*cv, *cdel, *crank, csp.clone());
                                 }
                             }
-                            let (_, _, _, base_sp) = base_merger.finalize();
+                            let (_, _, _, mut base_sp) = base_merger.finalize();
+                            if base_sp.has_incomplete_partial_mask() {
+                                let copy = base_sp.clone();
+                                base_sp.merge_partial_from(&copy);
+                            }
                             let merged_imported;
                             let with_imported = if sp.has_incomplete_partial_mask() {
                                 let mut imp_merger = crate::model::span::SpanLwwMerger::new(
@@ -85809,6 +85813,68 @@ mod tests {
     }
 
     #[test]
+    fn rebalance_import_preserves_newer_duration_only_partial_update() {
+        use crate::model::span::PartialSpanMask;
+        use std::collections::BTreeSet;
+
+        for do_flush in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "trajectdb_rebalance_keep_newer_duration_{}_{}",
+                do_flush,
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let ts = 1_760_000_000_000_000_000u64;
+            let end_ts = ts + 500_000_000u64;
+
+            let mask = PartialSpanMask {
+                present: PartialSpanMask::BIT_NAME | PartialSpanMask::BIT_END_NS,
+                clear_all_attrs: false,
+                cleared_attrs: BTreeSet::new(),
+            };
+
+            let mut draft = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: "draft".into(),
+                start_ns: ts,
+                end_ns: end_ts,
+                ..Span::default()
+            };
+            draft.set_partial_mask(Some(&mask));
+
+            let mut final_sp = draft.clone();
+            final_sp.name = "final".into();
+
+            let imported1 = db.import_rebalanced_spans(vec![draft.clone()]).unwrap();
+            assert_eq!(imported1.len(), 1);
+            if do_flush {
+                db.flush().unwrap();
+            }
+            db.ingest_spans(vec![final_sp]).unwrap();
+
+            let imported2 = db.import_rebalanced_spans(vec![draft]).unwrap();
+            assert!(
+                imported2.is_empty(),
+                "do_flush={do_flush}: unchanged duration-only draft re-import must return no IDs, got {imported2:?}"
+            );
+
+            let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(
+                spans[0].name, "final",
+                "do_flush={do_flush}: expected newer duration-only update 'final' to survive re-import"
+            );
+
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn rebalance_import_preserves_newer_versioned_partial_update_and_delete_barrier() {
         use crate::model::span::PartialSpanMask;
         use std::collections::BTreeSet;
@@ -85958,8 +86024,17 @@ mod tests {
             db.ingest_spans(vec![make_v1_name(tid, sid, ts, "final")])
                 .unwrap();
 
+            let mut empty_input_v1_draft = make_v1_name(tid, sid, ts, "draft");
+            empty_input_v1_draft.set_partial_mask(Some(&PartialSpanMask {
+                present: PartialSpanMask::BIT_NAME
+                    | PartialSpanMask::BIT_INPUT
+                    | PartialSpanMask::BIT_START_NS
+                    | PartialSpanMask::BIT_END_NS,
+                clear_all_attrs: false,
+                cleared_attrs: BTreeSet::new(),
+            }));
             let reimported = db
-                .import_rebalanced_spans(vec![make_v1_name(tid, sid, ts, "draft")])
+                .import_rebalanced_spans(vec![empty_input_v1_draft])
                 .unwrap();
             assert!(
                 reimported.is_empty(),
