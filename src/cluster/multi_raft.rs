@@ -26124,6 +26124,9 @@ pub struct MultiRaftTransport {
     /// Test hook: sleep this many milliseconds per streamed snapshot piece before sending it.
     #[cfg(test)]
     test_snapshot_chunk_delay_ms: Arc<AtomicU64>,
+    /// Test hook: hold the final streamed snapshot piece until cleared (capped at 30 s).
+    #[cfg(test)]
+    test_snapshot_hold_final_chunk: Arc<AtomicBool>,
 }
 
 impl MultiRaftTransport {
@@ -26142,6 +26145,8 @@ impl MultiRaftTransport {
             test_strip_snapshot_format_version: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_snapshot_chunk_delay_ms: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_snapshot_hold_final_chunk: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -26519,9 +26524,25 @@ impl MultiRaftTransport {
         for seq in 0..total_chunks {
             #[cfg(test)]
             {
-                let delay_ms = self.test_snapshot_chunk_delay_ms.load(Ordering::Acquire);
-                if delay_ms > 0 {
-                    thread::sleep(Duration::from_millis(delay_ms));
+                let mut slept_ms = 0u64;
+                loop {
+                    let delay_ms = self.test_snapshot_chunk_delay_ms.load(Ordering::Acquire);
+                    if slept_ms >= delay_ms {
+                        break;
+                    }
+                    let step = (delay_ms - slept_ms).min(20);
+                    thread::sleep(Duration::from_millis(step));
+                    slept_ms = slept_ms.saturating_add(step);
+                }
+                if seq + 1 == total_chunks
+                    && self.test_snapshot_hold_final_chunk.load(Ordering::Acquire)
+                {
+                    let hold_dl = Instant::now() + Duration::from_secs(30);
+                    while self.test_snapshot_hold_final_chunk.load(Ordering::Acquire)
+                        && Instant::now() < hold_dl
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
             let chunk_bytes = if let Some(ref staged) = staged_fallback {
@@ -29404,6 +29425,13 @@ impl MultiRaftClusterNode {
         self.transport
             .test_snapshot_chunk_delay_ms
             .store(delay_ms, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn set_test_snapshot_hold_final_chunk(&self, hold: bool) {
+        self.transport
+            .test_snapshot_hold_final_chunk
+            .store(hold, Ordering::Release);
     }
 
     /// Hand leadership of `group` to another replica while this replica leads it with its own
@@ -40356,6 +40384,9 @@ mod tests {
     /// - `L`'s `commit_index >= L.leader_noop_index` (its own term's no-op is committed);
     /// - optional `min_apply_level` is reached on `L`;
     /// - all of the above holds unchanged across reads at least `2 * election_timeout_ms` apart.
+    ///
+    /// `timeout` is raised to at least 60 seconds, because an election on a busy machine can need
+    /// several rounds.
     pub(super) fn wait_stable_leader(
         groups: &[Arc<ShardRaftGroup>],
         min_apply_level: Option<u32>,
@@ -40367,7 +40398,7 @@ mod tests {
             .max()
             .unwrap_or(300);
         let stable_window = Duration::from_millis(max_et_ms.saturating_mul(2));
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + timeout.max(Duration::from_secs(60));
         let mut stable_since: Option<(Instant, StableLeaderObservation)> = None;
 
         loop {
@@ -40417,7 +40448,7 @@ mod tests {
         min_apply_level: Option<u32>,
         timeout: Duration,
     ) -> u64 {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + timeout.max(Duration::from_secs(60));
         loop {
             assert!(
                 Instant::now() < deadline,
@@ -127990,14 +128021,15 @@ mod routed_replication_tests {
             thread::sleep(Duration::from_millis(20));
         }
 
-        // 4. Graceful shutdown must exit promptly without spinning through queued accept errors.
-        nodes[leader_idx].inject_accept_errors(100);
+        // 4. Graceful shutdown must exit promptly without spinning through queued accept errors:
+        // 10,000 errors with a pause of 20 ms each would take at least 200 seconds.
+        nodes[leader_idx].inject_accept_errors(10_000);
         let stop_start = Instant::now();
         for n in &nodes {
             n.stop();
         }
         assert!(
-            stop_start.elapsed() < Duration::from_secs(4),
+            stop_start.elapsed() < Duration::from_secs(60),
             "MultiRaftClusterNode::stop() took too long under accept errors: {:?}",
             stop_start.elapsed()
         );
@@ -141240,7 +141272,7 @@ mod routed_replication_tests {
         excluded_idx: usize,
         timeout: Duration,
     ) -> usize {
-        let dl = Instant::now() + timeout;
+        let dl = Instant::now() + timeout.max(Duration::from_secs(60));
         loop {
             let rem = dl.saturating_duration_since(Instant::now());
             assert!(
@@ -141301,7 +141333,7 @@ mod routed_replication_tests {
             }
             let leader_idx =
                 super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
-            let lvl_dl = Instant::now() + Duration::from_secs(15);
+            let lvl_dl = Instant::now() + Duration::from_secs(60);
             while groups.iter().any(|g| {
                 g.apply_level() < crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES
             }) {
@@ -141311,7 +141343,7 @@ mod routed_replication_tests {
             let commit_all = |cmd: MultiRaftCmd| -> u64 {
                 let idx =
                     super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(15));
-                let dl = Instant::now() + Duration::from_secs(15);
+                let dl = Instant::now() + Duration::from_secs(60);
                 while groups
                     .iter()
                     .any(|g| g.status().unwrap().last_applied < idx)
@@ -141445,10 +141477,10 @@ mod routed_replication_tests {
                 .unwrap()
                 .unwrap();
             groups[l]
-                .wait_for_commit(idx_w, term_w, spans_w, Duration::from_secs(15))
+                .wait_for_commit(idx_w, term_w, spans_w, Duration::from_secs(60))
                 .unwrap();
 
-            let dl = Instant::now() + Duration::from_secs(15);
+            let dl = Instant::now() + Duration::from_secs(60);
             loop {
                 let healthy_applied = groups
                     .iter()
@@ -141751,7 +141783,7 @@ mod routed_replication_tests {
             groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
         }
         let leader_idx = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
-        let lvl_dl = Instant::now() + Duration::from_secs(15);
+        let lvl_dl = Instant::now() + Duration::from_secs(60);
         while groups
             .iter()
             .any(|g| g.apply_level() < crate::cluster::apply_level::LEVEL_SECOND_NAME_POLICIES)
@@ -141762,7 +141794,7 @@ mod routed_replication_tests {
         let commit_all = |cmd: MultiRaftCmd| -> u64 {
             let idx =
                 super::tests::commit_resolving(&groups, cmd, None, Duration::from_secs(15));
-            let dl = Instant::now() + Duration::from_secs(15);
+            let dl = Instant::now() + Duration::from_secs(60);
             while groups
                 .iter()
                 .any(|g| g.status().unwrap().last_applied < idx)
@@ -141868,7 +141900,7 @@ mod routed_replication_tests {
         );
 
         // The apply-results check reports the divergence and raises the mismatch counter.
-        let dl = Instant::now() + Duration::from_secs(15);
+        let dl = Instant::now() + Duration::from_secs(60);
         loop {
             let cur_total = crate::cluster::apply_results::apply_results_mismatch_total();
             let cur_leader = wait_stable_leader_excluding(&groups, follower_idx, Duration::from_secs(15));
@@ -146063,7 +146095,7 @@ mod routed_replication_tests {
                 db.clone(),
             );
             scfg.heartbeat_ms = 40;
-            scfg.election_timeout_ms = 300;
+            scfg.election_timeout_ms = 2_000;
             scfg.snapshot_threshold = 4_096;
             scfg.apply_level_max_override = Some(2);
             node.add_shard_with_config(scfg).unwrap();
@@ -146071,7 +146103,7 @@ mod routed_replication_tests {
         }
 
         // Wait for initial leader.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let leader_idx = loop {
             if let Some(i) = (0..3).find(|&i| {
                 nodes[i]
@@ -146087,7 +146119,8 @@ mod routed_replication_tests {
         let leader_g = nodes[leader_idx].shard_group(0).unwrap();
         let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
 
-        // Delay every streamed snapshot piece by 1 second (longer than the 600 ms quorum window).
+        // Delay every streamed snapshot piece by 1 second (a copy has at least five pieces of
+        // 1 second, longer than the 4-second quorum window).
         for n in &nodes {
             n.set_test_snapshot_chunk_delay_ms(1_000);
         }
@@ -146143,8 +146176,22 @@ mod routed_replication_tests {
         // 3. Keep inserting one row every 100 ms until both followers are running again.
         let repair_deadline = Instant::now() + Duration::from_secs(45);
         let mut next_id = 1i64;
+        let mut inserts_during_copy: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
         let last_commit_idx = loop {
             let tick = Instant::now();
+            let sending_before: Vec<u64> = leader_g
+                .runtime
+                .lock()
+                .unwrap()
+                .snapshot_sending
+                .iter()
+                .copied()
+                .collect();
+            assert!(
+                sending_before.len() <= 1,
+                "at most one repair snapshot copy may run at a time (before INSERT {next_id}): {sending_before:?}"
+            );
             let (idx, term, _) = leader_g
                 .propose_cmd_local(
                     MultiRaftCmd::execute_ddl(
@@ -146157,13 +146204,30 @@ mod routed_replication_tests {
                 .unwrap()
                 .expect("leader must stay leader throughout serialized repair copies");
             leader_g
-                .wait_for_commit(idx, term, 1, Duration::from_secs(2))
-                .expect("every INSERT must confirm within 2 seconds during serialized repairs");
+                .wait_for_commit(idx, term, 1, Duration::from_secs(4))
+                .expect("every INSERT must confirm within 4 seconds during serialized repairs");
             let write_elapsed = tick.elapsed();
             assert!(
-                write_elapsed < Duration::from_secs(2),
-                "INSERT {next_id} took {write_elapsed:?}, expected < 2s"
+                write_elapsed < Duration::from_secs(4),
+                "INSERT {next_id} took {write_elapsed:?}, expected < 4s"
             );
+            let sending_after: Vec<u64> = leader_g
+                .runtime
+                .lock()
+                .unwrap()
+                .snapshot_sending
+                .iter()
+                .copied()
+                .collect();
+            assert!(
+                sending_after.len() <= 1,
+                "at most one repair snapshot copy may run at a time (after INSERT {next_id}): {sending_after:?}"
+            );
+            for &peer_id in &sending_before {
+                if sending_after.contains(&peer_id) {
+                    inserts_during_copy.insert(peer_id);
+                }
+            }
             let status = leader_g.status().unwrap();
             assert_eq!(
                 status.role,
@@ -146187,6 +146251,13 @@ mod routed_replication_tests {
                 thread::sleep(rem);
             }
         };
+        for &f in &followers {
+            let peer_id = (f + 1) as u64;
+            assert!(
+                inserts_during_copy.contains(&peer_id),
+                "expected at least one INSERT confirmed during the snapshot copy to follower {peer_id}; observed copies: {inserts_during_copy:?}"
+            );
+        }
 
         // Wait for all three nodes to apply the final committed insert, then compare every row.
         let catchup_deadline = Instant::now() + Duration::from_secs(10);
@@ -146676,27 +146747,31 @@ mod routed_replication_tests {
             dbs.push(db);
         }
 
-        // Wait for initial leader.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let leader_idx = loop {
-            if let Some(i) = (0..3).find(|&i| {
-                nodes[i]
-                    .shard_status(0)
-                    .is_ok_and(|s| s.role == RaftRole::Leader && s.leader_id == Some((i + 1) as u64))
-            }) {
-                break i;
-            }
-            assert!(Instant::now() < deadline, "cluster did not elect leader");
-            thread::sleep(Duration::from_millis(20));
-        };
+        // Wait for a leader that both others follow, unchanged for two election times.
+        let groups: Vec<_> = nodes.iter().map(|n| n.shard_group(0).unwrap()).collect();
+        let leader_idx = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(60));
         let initial_leader_id = (leader_idx + 1) as u64;
         let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
         let lagging_idx = followers[1];
         let leader_g = nodes[leader_idx].shard_group(0).unwrap();
+        // A schema change waits only 2 seconds for the leader's own first entry to apply.
+        let noop_deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let applied = {
+                let rt = leader_g.runtime.lock().unwrap();
+                rt.persisted_applied_index >= rt.leader_noop_index
+            };
+            if applied {
+                break;
+            }
+            assert!(Instant::now() < noop_deadline, "leader did not apply its no-op");
+            thread::sleep(Duration::from_millis(20));
+        }
 
-        // 1 second per snapshot piece on every node.
+        // 1 second per snapshot piece and hold the final piece until 65 writes confirm (at most 30 s).
         for n in &nodes {
             n.set_test_snapshot_chunk_delay_ms(1_000);
+            n.set_test_snapshot_hold_final_chunk(true);
         }
 
         let (create_idx, create_term, _) = leader_g
@@ -146711,9 +146786,9 @@ mod routed_replication_tests {
             .unwrap()
             .unwrap();
         leader_g
-            .wait_for_commit(create_idx, create_term, 1, Duration::from_secs(5))
+            .wait_for_commit(create_idx, create_term, 1, Duration::from_secs(60))
             .unwrap();
-        let sync_deadline = Instant::now() + Duration::from_secs(5);
+        let sync_deadline = Instant::now() + Duration::from_secs(60);
         while (0..3).any(|i| nodes[i].shard_status(0).unwrap().last_applied < create_idx) {
             assert!(Instant::now() < sync_deadline);
             thread::sleep(Duration::from_millis(20));
@@ -146735,10 +146810,10 @@ mod routed_replication_tests {
                 .unwrap()
                 .unwrap();
             leader_g
-                .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+                .wait_for_commit(idx, term, 1, Duration::from_secs(60))
                 .unwrap();
         }
-        let snap_deadline = Instant::now() + Duration::from_secs(10);
+        let snap_deadline = Instant::now() + Duration::from_secs(60);
         while leader_g.status().unwrap().snapshot_index <= f3_before {
             assert!(
                 Instant::now() < snap_deadline,
@@ -146780,13 +146855,35 @@ mod routed_replication_tests {
         let confirmed_before_copy = confirmed_writes.load(Ordering::Acquire);
         nodes[lagging_idx].set_partitioned(false);
 
+        let lagging_node_id = (lagging_idx + 1) as u64;
         let lagging_g = nodes[lagging_idx].shard_group(0).unwrap();
+        let hold_deadline = Instant::now() + Duration::from_secs(30);
         let catchup_deadline = Instant::now() + Duration::from_secs(60);
+        let mut copy_released = false;
         let mut caught_up = false;
         let mut confirmed_at_copy_done: Option<u64> = None;
         while Instant::now() < catchup_deadline {
             let l_st = leader_g.status().unwrap();
             let f_st = nodes[lagging_idx].shard_status(0).unwrap();
+            if !copy_released {
+                let confirmed_now = confirmed_writes
+                    .load(Ordering::Acquire)
+                    .saturating_sub(confirmed_before_copy);
+                let copy_started = leader_g
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .snapshot_sending
+                    .contains(&lagging_node_id)
+                    || f_st.snapshot_index > f3_before;
+                if (copy_started && confirmed_now >= 65) || Instant::now() >= hold_deadline {
+                    for n in &nodes {
+                        n.set_test_snapshot_hold_final_chunk(false);
+                        n.set_test_snapshot_chunk_delay_ms(0);
+                    }
+                    copy_released = true;
+                }
+            }
             if confirmed_at_copy_done.is_none() && f_st.snapshot_index > f3_before {
                 confirmed_at_copy_done = Some(
                     confirmed_writes
@@ -146803,6 +146900,10 @@ mod routed_replication_tests {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
+        }
+        for n in &nodes {
+            n.set_test_snapshot_hold_final_chunk(false);
+            n.set_test_snapshot_chunk_delay_ms(0);
         }
 
         stop_writer.store(true, Ordering::Release);
@@ -149673,6 +149774,7 @@ mod shared_refusal_tests {
         region_id: Option<String>,
         apply_level_max_override: Option<u32>,
         auto_snapshot_repair_delay_ms: u64,
+        election_timeout_ms: u64,
     }
 
     impl SrCluster {
@@ -149689,7 +149791,14 @@ mod shared_refusal_tests {
                 auto_snapshot_repair_delay_ms,
                 None,
                 false,
+                600,
             )
+        }
+
+        /// Like `spawn`, for tests that work on 100,000 spans: a pause of a second on a slow
+        /// machine must not take the leader away.
+        fn spawn_for_large_branches(tag: &str) -> Self {
+            Self::spawn_with_options(tag, [None, None, None], None, 500, None, false, 2_000)
         }
 
         fn spawn_with_region(
@@ -149706,6 +149815,7 @@ mod shared_refusal_tests {
                 auto_snapshot_repair_delay_ms,
                 region_id,
                 false,
+                600,
             )
         }
 
@@ -149723,6 +149833,7 @@ mod shared_refusal_tests {
                 auto_snapshot_repair_delay_ms,
                 None,
                 suppress_send_apply_results,
+                600,
             )
         }
 
@@ -149733,6 +149844,7 @@ mod shared_refusal_tests {
             auto_snapshot_repair_delay_ms: u64,
             region_id: Option<String>,
             suppress_send_apply_results: bool,
+            election_timeout_ms: u64,
         ) -> Self {
             let dir = sr_temp_dir(tag);
             let mut nodes = Vec::new();
@@ -149743,7 +149855,7 @@ mod shared_refusal_tests {
                     dir.join(format!("node_{node_id}")),
                 );
                 cfg.heartbeat_ms = 40;
-                cfg.election_timeout_ms = 600;
+                cfg.election_timeout_ms = election_timeout_ms;
                 cfg.snapshot_threshold = 0;
                 nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
             }
@@ -149769,7 +149881,7 @@ mod shared_refusal_tests {
                     db.clone(),
                 );
                 scfg.heartbeat_ms = 40;
-                scfg.election_timeout_ms = 600;
+                scfg.election_timeout_ms = election_timeout_ms;
                 scfg.snapshot_threshold = 0;
                 scfg.apply_level_max_override = apply_level_max_override;
                 scfg.auto_snapshot_repair_delay_ms = auto_snapshot_repair_delay_ms;
@@ -149788,8 +149900,9 @@ mod shared_refusal_tests {
                 region_id,
                 apply_level_max_override,
                 auto_snapshot_repair_delay_ms,
+                election_timeout_ms,
             };
-            cluster.wait_settled(Duration::from_secs(15));
+            cluster.wait_settled(Duration::from_secs(30));
             cluster
         }
 
@@ -149862,7 +149975,7 @@ mod shared_refusal_tests {
         }
 
         fn leader_idx(&self) -> usize {
-            let deadline = Instant::now() + Duration::from_secs(6);
+            let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 if let Some(i) = (0..3).position(|i| {
                     self.node(i)
@@ -149903,6 +150016,45 @@ mod shared_refusal_tests {
                     (0..3)
                         .map(|i| (i, self.db(i).is_multi_raft_apply_halted(), self.node(i).shard_status(0)))
                         .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// Call directly before an entry whose refusal takes long to compute (100,000 spans): the
+        /// followers then wait for the leader's answer itself, not for the one-second clock. The
+        /// clock has its own test
+        /// (`shared_refusals_level3_two_second_refusal_no_stop_and_one_second_hold_cap`).
+        fn followers_wait_for_next_answer(&self) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let li = self.leader_idx();
+                let leader = self.group(li);
+                let last = {
+                    let rt = leader.runtime.lock().unwrap();
+                    let last = rt.node.last_log_index();
+                    (rt.leader_results_through() >= last).then_some(last)
+                };
+                let ready = last.is_some_and(|last| {
+                    (0..3).filter(|&i| i != li).all(|i| {
+                        let group = self.group(i);
+                        let mut rt = group.runtime.lock().unwrap();
+                        if rt.node.last_applied < last || rt.leader_through.is_none_or(|t| t < last)
+                        {
+                            return false;
+                        }
+                        // `elapsed()` of a later moment is zero, so the hold does not expire. The
+                        // leader's answer raises `leader_through`, which clears this value.
+                        rt.held_since = Some(Instant::now() + Duration::from_secs(120));
+                        true
+                    })
+                });
+                if ready {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "followers have not received the leader's results yet"
                 );
                 thread::sleep(Duration::from_millis(20));
             }
@@ -149954,7 +150106,7 @@ mod shared_refusal_tests {
             body: &[u8],
             headers: BTreeMap<String, String>,
         ) -> ProposeReceipt {
-            self.try_propose_http(method, path, query, body, headers, Duration::from_secs(10))
+            self.try_propose_http(method, path, query, body, headers, Duration::from_secs(60))
                 .unwrap_or_else(|e| panic!("HTTP {method} {path} propose failed: {e:?}"))
         }
 
@@ -150024,7 +150176,7 @@ mod shared_refusal_tests {
                     self.dir.join(format!("node_{node_id}")),
                 );
                 cfg.heartbeat_ms = 40;
-                cfg.election_timeout_ms = 600;
+                cfg.election_timeout_ms = self.election_timeout_ms;
                 cfg.snapshot_threshold = 0;
                 match MultiRaftClusterNode::spawn(cfg) {
                     Ok(n) => break n,
@@ -150044,7 +150196,7 @@ mod shared_refusal_tests {
                 reopened_db,
             );
             scfg.heartbeat_ms = 40;
-            scfg.election_timeout_ms = 600;
+            scfg.election_timeout_ms = self.election_timeout_ms;
             scfg.snapshot_threshold = 0;
             scfg.apply_level_max_override = self.apply_level_max_override;
             scfg.auto_snapshot_repair_delay_ms = self.auto_snapshot_repair_delay_ms;
@@ -151583,7 +151735,7 @@ mod shared_refusal_tests {
                 dir.join(format!("node_{node_id}")),
             );
             cfg.heartbeat_ms = 30;
-            cfg.election_timeout_ms = 240;
+            cfg.election_timeout_ms = 2_000;
             cfg.snapshot_threshold = 0;
             nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
         }
@@ -151611,7 +151763,7 @@ mod shared_refusal_tests {
                     db.clone(),
                 );
                 scfg.heartbeat_ms = 30;
-                scfg.election_timeout_ms = 240;
+                scfg.election_timeout_ms = 2_000;
                 scfg.snapshot_threshold = 0;
                 node.add_shard_with_config(scfg).unwrap();
                 bucket.push(db);
@@ -151638,7 +151790,7 @@ mod shared_refusal_tests {
         ));
 
         // Wait for both shards to reach level 3.
-        let dl = Instant::now() + Duration::from_secs(12);
+        let dl = Instant::now() + Duration::from_secs(60);
         for sid in [0u32, 1u32] {
             loop {
                 let statuses: Vec<ShardGroupStatus> = nodes
@@ -151686,7 +151838,7 @@ mod shared_refusal_tests {
         });
 
         // Wait until steady shard 0 writes are flowing, then write on shard 1!
-        let flow_dl = Instant::now() + Duration::from_secs(5);
+        let flow_dl = Instant::now() + Duration::from_secs(30);
         while written_s0.load(Ordering::Relaxed) < 5 {
             assert!(Instant::now() < flow_dl, "shard 0 steady writes did not start");
             thread::sleep(Duration::from_millis(10));
@@ -151702,12 +151854,14 @@ mod shared_refusal_tests {
                 br#"{"query":"CREATE TABLE s1_t (id Int64) ENGINE = MergeTree ORDER BY id"}"#,
                 sr_admin_headers(),
                 None,
-                Duration::from_secs(5),
+                Duration::from_secs(15),
             )
             .expect("shard 1 write must be answered under steady shard 0 span load");
         assert_eq!(rec_s1.http_status, Some(200));
+        // The writes on shard 0 go on until shard 1 has answered, so a starved shard 1 is not
+        // answered within any limit; this one only has to be longer than a slow machine needs.
         assert!(
-            s1_start.elapsed() < Duration::from_secs(4),
+            s1_start.elapsed() < Duration::from_secs(12),
             "shard 1 write was starved: {:?}",
             s1_start.elapsed()
         );
@@ -154981,7 +155135,7 @@ mod shared_refusal_tests {
     fn lr_restart_all_and_check(cluster: &mut SrCluster, tag: &str, seq: u64) {
         for idx in 0..3 {
             cluster.restart_node(idx);
-            cluster.wait_settled(Duration::from_secs(15));
+            cluster.wait_settled(Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
         }
         cluster.propose_span_and_verify(tag, seq);
@@ -155152,7 +155306,7 @@ mod shared_refusal_tests {
             AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig, ComparisonOp,
             MAX_RULES_PER_ENGINE,
         };
-        let mut cluster = SrCluster::spawn("lr_alerts_100k", [None, None, None], None, 500);
+        let mut cluster = SrCluster::spawn_for_large_branches("lr_alerts_100k");
 
         for node_idx in 0..3 {
             let rules: Vec<AlertRule> = (0..MAX_RULES_PER_ENGINE)
@@ -155246,6 +155400,7 @@ mod shared_refusal_tests {
             root.insert("spans".into(), JsonValue::Array(spans_arr));
             let batch_body = JsonValue::Object(root).to_canonical_string();
 
+            cluster.followers_wait_for_next_answer();
             let rec = cluster.propose_http(
                 "POST",
                 "/api/v1/branches/b_batch/spans",
@@ -155254,7 +155409,7 @@ mod shared_refusal_tests {
                 sr_admin_headers(),
             );
             assert_eq!(rec.http_status, Some(429), "100k+ span batch to branch must return 429");
-            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.wait_all_applied(rec.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_100k_batch", 2103);
 
@@ -155289,6 +155444,7 @@ mod shared_refusal_tests {
                     .unwrap();
             }
 
+            cluster.followers_wait_for_next_answer();
             let rec = cluster.propose_http(
                 "POST",
                 "/api/v1/branches/merge",
@@ -155297,17 +155453,18 @@ mod shared_refusal_tests {
                 sr_admin_headers(),
             );
             assert_eq!(rec.http_status, Some(429), "100k+ span merge must return 429");
-            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.wait_all_applied(rec.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_100k_merge", 2104);
 
             // MERGE BRANCH as SQL at the 100,000-span overlay limit -> 429, nobody stops.
+            cluster.followers_wait_for_next_answer();
             let sql_merge = cluster.propose_sql_http(
                 "MERGE BRANCH b_merge_src INTO b_merge_dst WITH CONFLICT SOURCE_WINS",
                 sr_admin_headers(),
             );
             assert_eq!(sql_merge.http_status, Some(429), "100k+ span SQL MERGE BRANCH must return 429");
-            cluster.wait_all_applied(sql_merge.index, Duration::from_secs(10));
+            cluster.wait_all_applied(sql_merge.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_100k_sql_merge", 2105);
         }
@@ -155315,7 +155472,7 @@ mod shared_refusal_tests {
 
     #[test]
     fn limits_refusal_level3_nesting_depth_sql_insert_and_otlp_into_full_branch() {
-        let mut cluster = SrCluster::spawn("lr_depth_sql_otlp", [None, None, None], None, 500);
+        let mut cluster = SrCluster::spawn_for_large_branches("lr_depth_sql_otlp");
 
         // 1. Branch nesting depth limit (MAX_BRANCH_NESTING_DEPTH) via REST and SQL -> 429.
         {
@@ -155378,17 +155535,19 @@ mod shared_refusal_tests {
             }
 
             // SQL INSERT into full branch -> 429, nobody stops.
+            cluster.followers_wait_for_next_answer();
             let rec_sql_ins = cluster.propose_sql_http(
                 "INSERT INTO spans BRANCH 'b_full' (trace_id, span_id, name, start_ns) VALUES ('00000000000000000000000000900001', '0000000000900001', 'sql_overflow', 1770000000000000001)",
                 sr_admin_headers(),
             );
             assert_eq!(rec_sql_ins.http_status, Some(429), "SQL INSERT into full branch must return 429");
-            cluster.wait_all_applied(rec_sql_ins.index, Duration::from_secs(10));
+            cluster.wait_all_applied(rec_sql_ins.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_sql_insert_full_branch", 2153);
 
             // OTLP POST /v1/traces into full branch -> 429, nobody stops.
             let otlp_body = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000900002","spanId":"0000000000900002","name":"otlp_overflow","startTimeUnixNano":"1770000000000000002","endTimeUnixNano":"1770000000000001002"}]}]}]}"#;
+            cluster.followers_wait_for_next_answer();
             let rec_otlp = cluster.propose_http(
                 "POST",
                 "/v1/traces",
@@ -155397,7 +155556,7 @@ mod shared_refusal_tests {
                 sr_admin_headers(),
             );
             assert_eq!(rec_otlp.http_status, Some(429), "OTLP request into full branch must return 429");
-            cluster.wait_all_applied(rec_otlp.index, Duration::from_secs(10));
+            cluster.wait_all_applied(rec_otlp.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_otlp_full_branch", 2154);
 

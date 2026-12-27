@@ -19,11 +19,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::cluster::multi_raft::{
@@ -70,27 +70,11 @@ impl Drop for DirGuard {
     }
 }
 
-struct ChildGuard(Option<Child>);
+struct ChildGuard(crate::ports::ManagedChild);
 impl ChildGuard {
     fn stop(&mut self) {
-        if let Some(mut c) = self.0.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        self.0.stop_now();
     }
-}
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn now_ns() -> u64 {
@@ -146,29 +130,6 @@ fn http_sql(addr: &str, bearer: Option<&str>, sql: &str) -> (u16, String) {
     )]))
     .to_canonical_string();
     http_req(addr, "POST", "/api/v1/query", bearer, Some(&body))
-}
-
-fn wait_ports(ports: &[u16], child: &mut ChildGuard) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if let Some(ref mut c) = child.0
-            && let Ok(Some(st)) = c.try_wait()
-        {
-            let mut err_buf = String::new();
-            if let Some(ref mut se) = c.stderr {
-                let _ = se.read_to_string(&mut err_buf);
-            }
-            panic!("trajectdb serve exited early ({st}): {err_buf}");
-        }
-        if ports
-            .iter()
-            .all(|p| TcpStream::connect(format!("127.0.0.1:{p}")).is_ok())
-        {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("timed out waiting for server ports {ports:?}");
 }
 
 fn pg_read_msg(s: &mut TcpStream) -> (u8, Vec<u8>) {
@@ -809,42 +770,47 @@ fn spawn_serve(
     data_dir: &std::path::Path,
     keys_file: Option<&std::path::Path>,
 ) -> (ChildGuard, u16, u16, u16, u16) {
-    let http_port = free_port();
-    let pg_port = free_port();
-    let ch_port = free_port();
-    let grpc_port = free_port();
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let mut cmd = Command::new(bin);
-    cmd.env_remove("TRAJECTDB_API_KEYS")
-        .env_remove("TRAJECTDB_API_KEYS_FILE")
-        .args([
-            "serve",
-            "--data",
-            data_dir.to_str().unwrap(),
-            "--bind",
-            &format!("127.0.0.1:{http_port}"),
-            "--pg-bind",
-            &format!("127.0.0.1:{pg_port}"),
-            "--clickhouse-tcp-port",
-            &format!("{ch_port}"),
-            "--grpc-bind",
-            &format!("127.0.0.1:{grpc_port}"),
-            "--workers",
-            "4",
-            "--scrub-interval-secs",
-            "0",
-        ]);
-    if let Some(kf) = keys_file {
-        cmd.args(["--api-keys-file", kf.to_str().unwrap()]);
-    }
-    let mut guard = ChildGuard(Some(
-        cmd.stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn trajectdb serve"),
-    ));
-    wait_ports(&[http_port, pg_port, ch_port, grpc_port], &mut guard);
-    (guard, http_port, pg_port, ch_port, grpc_port)
+    crate::ports::retry_on_addr_in_use(4, "role_rls serve", |attempt| {
+        let bound = crate::ports::reserve_bound_ports(4);
+        let ports: Vec<u16> = bound.iter().map(|(port, _)| *port).collect();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trajectdb"));
+        cmd.env_remove("TRAJECTDB_API_KEYS")
+            .env_remove("TRAJECTDB_API_KEYS_FILE")
+            .args([
+                "serve",
+                "--data",
+                data_dir.to_str().unwrap(),
+                "--bind",
+                &format!("127.0.0.1:{}", ports[0]),
+                "--pg-bind",
+                &format!("127.0.0.1:{}", ports[1]),
+                "--clickhouse-tcp-port",
+                &ports[2].to_string(),
+                "--grpc-bind",
+                &format!("127.0.0.1:{}", ports[3]),
+                "--workers",
+                "4",
+                "--scrub-interval-secs",
+                "0",
+            ]);
+        if let Some(kf) = keys_file {
+            cmd.args(["--api-keys-file", kf.to_str().unwrap()]);
+        }
+        let stderr_path = data_dir.join(format!("serve_try{attempt}.stderr"));
+        drop(bound);
+        let mut children = vec![
+            crate::ports::ManagedChild::spawn("role_rls serve", &mut cmd, stderr_path)
+                .expect("spawn trajectdb serve"),
+        ];
+        crate::ports::wait_ready_or_addr_in_use(
+            Duration::from_secs(60),
+            "all four server ports",
+            &mut children,
+            || ports.iter().all(|p| TcpStream::connect(("127.0.0.1", *p)).is_ok()),
+        )?;
+        let child = children.pop().unwrap();
+        Ok((ChildGuard(child), ports[0], ports[1], ports[2], ports[3]))
+    })
 }
 
 fn make_span(tid: TraceId, project: &str, name: &str, org: Option<&str>) -> Span {

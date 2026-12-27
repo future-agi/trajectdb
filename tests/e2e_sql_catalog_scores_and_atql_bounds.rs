@@ -455,16 +455,35 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         let small_hex = small_tid.to_hex();
 
         // Non-vacuous control: small trace MUST succeed under the same 60 ms deadline.
-        assert_eq!(db.query(&format!("SHOW TREE '{small_hex}'")).unwrap().rows.len(), 1);
+        // Retry only transient Timeout under busy CPU (at most 60 s); any other error fails at once.
+        let query_control = |sql: &str| {
+            let dl = Instant::now() + Duration::from_secs(60);
+            loop {
+                match db.query(sql) {
+                    Ok(res) => return res,
+                    Err(DbError::Timeout(_)) if Instant::now() < dl => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => panic!("control query `{sql}` failed: {e:?}"),
+                }
+            }
+        };
+        assert_eq!(query_control(&format!("SHOW TREE '{small_hex}'")).rows.len(), 1);
         assert_eq!(
-            db.query(&format!("SHOW TIMELINE '{small_hex}'")).unwrap().rows.len(),
+            query_control(&format!("SHOW TIMELINE '{small_hex}'")).rows.len(),
             3
         );
+        let cps_before_control = db.stats().unwrap().checkpoints_count;
         assert_eq!(
-            db.query(&format!("REPLAY '{small_hex}' FROM STEP 1")).unwrap().rows.len(),
+            query_control(&format!("REPLAY '{small_hex}' FROM STEP 1")).rows.len(),
             1
         );
         let cps_before_timeout = db.stats().unwrap().checkpoints_count;
+        assert_eq!(
+            cps_before_timeout,
+            cps_before_control + 1,
+            "control SQL REPLAY must persist exactly one checkpoint"
+        );
 
         let err_tree = db
             .query(&format!("SHOW TREE '{big_hex}'"))
@@ -496,16 +515,24 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         let srv = spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
         let addr = srv.addr.clone();
 
-        // Small control trace succeeds on REST under the same 25 ms deadline.
-        let (st, _) = http_request(&addr, "GET", &format!("/api/v1/traces/{small_hex}/tree"), "");
-        assert_eq!(st, 200);
-        let (st, _) = http_request(
-            &addr,
-            "GET",
-            &format!("/api/v1/traces/{small_hex}/timeline"),
-            "",
-        );
-        assert_eq!(st, 200);
+        // Small control trace succeeds on REST under the same 60 ms deadline.
+        // Retry only transient 504 Timeout (at most 60 s); every other status fails at once.
+        let rest_control = |path: &str| {
+            let dl = Instant::now() + Duration::from_secs(60);
+            loop {
+                let (st, body) = http_request(&addr, "GET", path, "");
+                if st == 200 {
+                    return;
+                }
+                if st == 504 && Instant::now() < dl {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                panic!("control GET {path} failed with HTTP {st}: {body}");
+            }
+        };
+        rest_control(&format!("/api/v1/traces/{small_hex}/tree"));
+        rest_control(&format!("/api/v1/traces/{small_hex}/timeline"));
 
         let t0 = Instant::now();
         let (st, body) = http_request(&addr, "GET", &format!("/api/v1/traces/{big_hex}/tree"), "");

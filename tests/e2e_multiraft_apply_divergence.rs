@@ -4034,22 +4034,15 @@ fn test_scoped_trace_purge_matches_leader_on_snapshot_restored_replica() {
             .unwrap();
     }
 
-    let snap_idx = nodes[leader_idx]
-        .force_compact_snapshot(0)
-        .expect("compact leader snapshot");
-    assert!(snap_idx >= seed.index);
-
-    // Unpartition f2 so f2 restores from the snapshot (snapshot does NOT carry branches).
-    nodes[f2_idx].set_partitioned(false);
-    let snap_dl = Instant::now() + Duration::from_secs(10);
-    loop {
-        let st = nodes[f2_idx].shard_status(0).unwrap();
-        if st.last_applied >= seed.index && st.snapshot_index >= snap_idx {
-            break;
-        }
-        assert!(Instant::now() < snap_dl, "f2 did not restore snapshot: {st:?}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    // Compact snapshots on active replicas and unpartition f2 so f2 restores from the snapshot
+    // (snapshot does NOT carry branches).
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        seed.index,
+        Duration::from_secs(10),
+        "scoped trace purge: f2 snapshot catch-up",
+    );
     assert!(
         !dbs[f2_idx].branches.has_any_overlays(),
         "snapshot-restored replica f2 has no branch overlays before purge"
@@ -5686,21 +5679,14 @@ fn test_branch_only_trace_delete_does_not_rebuild_views_across_snapshot_replica(
             .unwrap();
     }
 
-    // 3. Take a snapshot on leader and let f2 install it. View must be empty on all three.
-    let snap_idx = nodes[leader_idx]
-        .force_compact_snapshot(0)
-        .expect("compact snapshot");
-    assert!(snap_idx >= create_mv.index);
-    nodes[f2_idx].set_partitioned(false);
-    let snap_dl = Instant::now() + Duration::from_secs(10);
-    loop {
-        let st = nodes[f2_idx].shard_status(0).unwrap();
-        if st.last_applied >= create_mv.index && st.snapshot_index >= snap_idx {
-            break;
-        }
-        assert!(Instant::now() < snap_dl, "f2 did not install snapshot: {st:?}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    // 3. Take a snapshot on active replicas and let f2 install it. View must be empty on all three.
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        create_mv.index,
+        Duration::from_secs(10),
+        "branch-only delete: f2 snapshot catch-up",
+    );
     for (i, db) in dbs.iter().enumerate() {
         assert!(
             db.query("SELECT * FROM usage_mv").unwrap().rows.is_empty(),
