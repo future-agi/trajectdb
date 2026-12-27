@@ -20273,18 +20273,6 @@ fn is_deterministic_migration_analyze_permission_refusal(
     is_deterministic_rbac_or_rls && !is_local_state
 }
 
-/// Returns `true` when `e` is a `DbError::PermissionDenied` caused by a missing node-local
-/// encryption key or an unconfigured master KMS KeyRing. Inspects `e` directly rather than any
-/// formatted rollback reply that echoes caller SQL or migration version text.
-fn is_missing_encryption_key_permission_denied(e: &crate::error::DbError) -> bool {
-    matches!(
-        e,
-        crate::error::DbError::PermissionDenied(msg)
-            if msg.contains("requires encryption key")
-                || msg.contains("requires a configured master KMS KeyRing")
-    )
-}
-
 pub(crate) fn migration_stmt_error_class(
     stmt_err: &crate::error::DbError,
     is_analyze_table_stmt: bool,
@@ -21224,11 +21212,6 @@ fn handle_admin_rollback_migration(
         match run {
             Ok(_) => rolled_back_stmts += 1,
             Err(e) => {
-                let rb_is_analyze =
-                    crate::query::executor::resolve_analyze_table_stmt(db, parsed_stmt, role)
-                        .ok()
-                        .flatten()
-                        .is_some();
                 let err_msg = format!(
                     "migration '{version}' inverse statement {}/{} ({sql}) failed: {e}",
                     idx + 1,
@@ -21242,14 +21225,9 @@ fn handle_admin_rollback_migration(
                     JsonValue::Int(rolled_back_stmts as i64),
                 );
                 resp_map.insert("error".into(), JsonValue::String(err_msg.clone()));
-                let rollback_err_class = if is_missing_encryption_key_permission_denied(&e) {
-                    "node_local"
-                } else {
-                    migration_stmt_error_class(&e, rb_is_analyze)
-                };
                 let candidate_resp =
                     HttpResponse::json(500, JsonValue::Object(resp_map).to_canonical_string())
-                        .with_header("X-TrajectDB-Error-Class", rollback_err_class);
+                        .with_header("X-TrajectDB-Error-Class", migration_error_class(&e));
                 let recorded_decision =
                     crate::cluster::multi_raft::migration_reply_would_be_recorded(
                         req,
@@ -36839,11 +36817,11 @@ mod edge_sync_tests {
         }
     }
 
-    /// In the migration rollback handler, a `PermissionDenied` caused by a missing encryption key
-    /// or unconfigured master KMS KeyRing must be tagged `node_local` by inspecting the `DbError`
-    /// itself (never the formatted reply that echoes caller SQL or migration version).
+    /// In the migration rollback handler, a `PermissionDenied` (including a missing encryption key
+    /// or unconfigured master KMS KeyRing) is classified directly by `migration_error_class` as
+    /// `permission_denied`, matching v1.13.2.
     #[test]
-    fn test_migration_rollback_missing_key_class_is_node_local() {
+    fn test_migration_rollback_missing_key_class_is_permission_denied() {
         use crate::crypto::aead::KeyRing;
         use crate::error::DbError;
         use std::collections::HashSet;
@@ -36855,7 +36833,7 @@ mod edge_sync_tests {
                 .map(|(_, v)| v.clone())
         };
 
-        // 1. Missing master KMS KeyRing on rollback -> 500 tagged `node_local`.
+        // 1. Missing master KMS KeyRing on rollback -> 500 tagged `permission_denied`.
         let dir1 = std::env::temp_dir().join(format!(
             "trajectdb_rb_missing_kms_{}",
             crate::model::ids::SpanId::new_random().to_hex()
@@ -36877,11 +36855,11 @@ mod edge_sync_tests {
         assert_eq!(resp_kms.status, 500);
         assert_eq!(
             class_of(&resp_kms).as_deref(),
-            Some("node_local"),
-            "missing master KMS KeyRing on rollback must be tagged node_local; body={}",
+            Some("permission_denied"),
+            "missing master KMS KeyRing on rollback must be tagged permission_denied; body={}",
             String::from_utf8_lossy(&resp_kms.body)
         );
-        // `migration_error_class` itself keeps `permission_denied` so `/migrations/record` stays unchanged.
+        // `migration_error_class` keeps `permission_denied`.
         assert_eq!(
             migration_error_class(&DbError::PermissionDenied(
                 "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts".into(),
@@ -36895,7 +36873,7 @@ mod edge_sync_tests {
             "permission_denied"
         );
 
-        // 2. Missing named encryption key on rollback -> 500 tagged `node_local`.
+        // 2. Missing named encryption key on rollback -> 500 tagged `permission_denied`.
         let dir2 = std::env::temp_dir().join(format!(
             "trajectdb_rb_missing_named_key_{}",
             crate::model::ids::SpanId::new_random().to_hex()
@@ -36918,13 +36896,12 @@ mod edge_sync_tests {
         assert_eq!(resp_named.status, 500);
         assert_eq!(
             class_of(&resp_named).as_deref(),
-            Some("node_local"),
-            "missing named encryption key on rollback must be tagged node_local; body={}",
+            Some("permission_denied"),
+            "missing named encryption key on rollback must be tagged permission_denied; body={}",
             String::from_utf8_lossy(&resp_named.body)
         );
 
-        // 3. Key phrases echoed ONLY in caller SQL or version must NOT turn a normal RBAC
-        // `PermissionDenied` into `node_local` (must inspect `DbError` directly, not the reply).
+        // 3. Key phrases echoed in caller SQL or version also keep `permission_denied`.
         db1.create_role(crate::security::RoleDef {
             role_name: "admin_no_spans".into(),
             is_superuser: false,
@@ -36953,7 +36930,7 @@ mod edge_sync_tests {
         assert_eq!(
             class_of(&resp_echoed).as_deref(),
             Some("permission_denied"),
-            "echoed SQL/version phrases must not misclassify RBAC PermissionDenied as node_local; body={}",
+            "rollback PermissionDenied must be tagged permission_denied; body={}",
             String::from_utf8_lossy(&resp_echoed.body)
         );
 
@@ -36961,6 +36938,95 @@ mod edge_sync_tests {
         drop(db2);
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_analyze_path_text_does_not_decide() {
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::Arc;
+
+        let class_of = |resp: &HttpResponse| {
+            resp.extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-TrajectDB-Error-Class"))
+                .map(|(_, v)| v.clone())
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_rb_analyze_symlink_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lake_root = dir.join("lake_root");
+        let perm_dir = lake_root.join("permission denied");
+        std::fs::create_dir_all(&perm_dir).unwrap();
+
+        let target_path = dir.join("real.parquet");
+        {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![1i64, 2i64]))],
+            )
+            .unwrap();
+            let file = std::fs::File::create(&target_path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let link_path = perm_dir.join("x.parquet");
+        std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
+
+        let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+        db.set_external_access_policy(
+            crate::storage::external_lake::ExternalAccessPolicy::with_local_root(&lake_root),
+        )
+        .unwrap();
+
+        let uri = crate::storage::iceberg::local_file_uri(&link_path);
+        assert!(
+            uri.contains("/permission denied/x.parquet"),
+            "expected literal 'permission denied' segment in URI: {uri}"
+        );
+        db.query(&format!("CREATE VIEW v AS SELECT * FROM parquet('{uri}')"))
+            .unwrap();
+
+        for level in [
+            1u32,
+            2u32,
+            crate::cluster::apply_level::LEVEL_REFUSALS_SHARED,
+        ] {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+            let resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/rollback".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: br#"{"version":"v_rb_analyze_path","inverse_sqls":["ANALYZE TABLE v"]}"#
+                        .to_vec(),
+                },
+            );
+            let body = String::from_utf8_lossy(&resp.body);
+            assert_eq!(resp.status, 500, "level {level}: body={body}");
+            assert!(
+                body.contains("refusing symlinked external path")
+                    && body.contains("permission denied"),
+                "level {level}: expected symlink PermissionDenied echoing path text, body={body}"
+            );
+            assert_eq!(
+                class_of(&resp).as_deref(),
+                Some("permission_denied"),
+                "level {level}: path text must not decide rollback ANALYZE class; body={body}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A migration whose statement raises a query execution error answers 500 tagged
