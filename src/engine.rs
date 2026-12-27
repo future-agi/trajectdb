@@ -9553,6 +9553,7 @@ impl TrajectDb {
                     }
                 }
             }
+            let mut removed_tombstone_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
             for &(tid, sid) in &replayed_lww_tombstone_ids {
                 if !live_replayed_ids.contains(&(tid, sid)) {
                     let r_vec = remove_span_from_hnsw_parts(
@@ -9565,6 +9566,7 @@ impl TrajectDb {
                     let r_ft = fulltext.remove_document(tid, sid);
                     if r_vec || r_ft {
                         indexes_dirty = true;
+                        removed_tombstone_pairs.insert((tid, sid));
                     }
                 }
             }
@@ -9586,6 +9588,7 @@ impl TrajectDb {
                         let r_ft = fulltext.remove_document(k.trace_id, k.span_id);
                         if r_vec || r_ft {
                             indexes_dirty = true;
+                            removed_tombstone_pairs.insert(pair);
                         }
                     }
                 })?;
@@ -9616,6 +9619,7 @@ impl TrajectDb {
                         let r_ft = fulltext.remove_document(sp.trace_id, sp.span_id);
                         if r_vec || r_ft {
                             indexes_dirty = true;
+                            removed_tombstone_pairs.insert((sp.trace_id, sp.span_id));
                         }
                         continue;
                     }
@@ -9649,6 +9653,144 @@ impl TrajectDb {
                         fulltext_complete = false;
                     }
                     indexes_dirty = true;
+                }
+            }
+            // Re-index the highest living row strictly above its active LWW tombstone mark for
+            // each span ID actually pruned above (e.g. a partial higher-version span that kept
+            // an older delete barrier in `lww_tombstones`).
+            if !removed_tombstone_pairs.is_empty() && !config.disable_inmem_secondary_indexes {
+                struct TombstoneRecoveryWinner {
+                    version: u64,
+                    is_deleted: bool,
+                    source_rank: usize,
+                    row_idx: usize,
+                    span: Option<Span>,
+                }
+                let mut winners_by_key: HashMap<SpanLwwKey, TombstoneRecoveryWinner> =
+                    HashMap::new();
+                let mut observe = |sp: Span, source_rank: usize, row_idx: usize| {
+                    let key = sp.lww_key();
+                    let version = span_lww_version(&sp);
+                    let is_deleted = span_is_deleted(&sp);
+                    let rank = (version, is_deleted, source_rank, row_idx);
+                    let replace = winners_by_key.get(&key).is_none_or(|cur| {
+                        rank > (cur.version, cur.is_deleted, cur.source_rank, cur.row_idx)
+                    });
+                    if replace {
+                        winners_by_key.insert(
+                            key,
+                            TombstoneRecoveryWinner {
+                                version,
+                                is_deleted,
+                                source_rank,
+                                row_idx,
+                                span: (!is_deleted).then_some(sp),
+                            },
+                        );
+                    }
+                };
+                let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+                id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+                id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+                let recovery_segs = columnar.in_write_order_or_id();
+                for (seg_rank, seg) in recovery_segs.iter().enumerate() {
+                    if seg.is_cold_remote() || seg.live_row_count() == 0 {
+                        continue;
+                    }
+                    let may_hit = removed_tombstone_pairs.iter().any(|(tid, sid)| {
+                        seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
+                    });
+                    if !may_hit {
+                        continue;
+                    }
+                    let proj = seg.read_projected_columns(id_mask)?;
+                    if let (Some(tids), Some(sids)) = (proj.trace_ids, proj.span_ids) {
+                        let lim = (seg.zonemap.row_count as usize)
+                            .min(tids.len())
+                            .min(sids.len());
+                        let mut rows = Vec::new();
+                        for (i, (&tid, &sid)) in tids[..lim].iter().zip(sids[..lim].iter()).enumerate() {
+                            if !seg.is_row_deleted(i)
+                                && removed_tombstone_pairs.contains(&(tid, sid))
+                            {
+                                rows.push(i);
+                            }
+                        }
+                        if !rows.is_empty() {
+                            seg.visit_live_span_rows(&rows, |row_idx, sp| {
+                                observe(sp, seg_rank, row_idx);
+                            })?;
+                        }
+                    }
+                }
+                let mem_rank = recovery_segs.len();
+                for (row_idx, sp) in span_memtable.iter().enumerate() {
+                    if removed_tombstone_pairs.contains(&(sp.trace_id, sp.span_id)) {
+                        observe((**sp).clone(), mem_rank, row_idx);
+                    }
+                }
+                if !winners_by_key.is_empty() {
+                    let resolved_tombs = if use_durable_lww_at_open {
+                        lww_tombstones.lookup_many(winners_by_key.keys(), active_master_kr)?
+                    } else {
+                        HashMap::new()
+                    };
+                    let mut surviving: Vec<((u64, usize, usize), Span)> = Vec::new();
+                    for (key, winner) in winners_by_key {
+                        if winner.is_deleted {
+                            continue;
+                        }
+                        let Some(sp) = winner.span else {
+                            continue;
+                        };
+                        let shadowed = if sp.span_id.is_zero() {
+                            false
+                        } else if use_durable_lww_at_open {
+                            resolved_tombs
+                                .get(&key)
+                                .is_some_and(|&tv| winner.version <= tv)
+                        } else {
+                            legacy_lww_tombstones
+                                .get(&key)
+                                .is_some_and(|&tv| winner.version <= tv)
+                        };
+                        if !shadowed {
+                            surviving.push((
+                                (winner.version, winner.source_rank, winner.row_idx),
+                                sp,
+                            ));
+                        }
+                    }
+                    surviving.sort_by_key(|(rank, _)| *rank);
+                    if !surviving.is_empty() {
+                        let merkle_handle = merkle.read_handle();
+                        for (_, sp) in &surviving {
+                            if let Some(ref emb) = sp.embedding
+                                && (emb.len() > MAX_EXPLICIT_VECTOR_DIM
+                                    || (emb.len() != vector.dim()
+                                        && !vector_partitions.contains_key(&emb.len())
+                                        && vector_partitions.len()
+                                            >= MAX_EXPLICIT_PARTITION_DIMS))
+                            {
+                                skipped_explicit_dims.insert(emb.len());
+                            }
+                            if !index_span_with_handle_partitioned(
+                                sp,
+                                &merkle_handle,
+                                &mut fulltext,
+                                &mut vector,
+                                &mut vector_partitions,
+                                &mut vector_partition_dims,
+                                Some(&linked_vector_ids),
+                                config.compression_profile,
+                                config.auto_sketch_embeddings,
+                                initial_span_clear_epoch,
+                                false,
+                            ) {
+                                fulltext_complete = false;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -9899,11 +10041,31 @@ impl TrajectDb {
                 merged_ids.extend(replayed_ivf_excluded_ids.iter().copied());
                 if use_durable_lww_at_open {
                     lww_tombstones.for_each_active_key(active_kr, |k, _| {
-                        merged_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                        let packed = pack_ivf_id(k.trace_id, k.span_id);
+                        merged_ids.insert(packed);
+                        if hnsw_holds_span_for_dim(
+                            idx.dim(),
+                            &vector,
+                            &vector_partitions,
+                            k.trace_id,
+                            k.span_id,
+                        ) {
+                            restore_delta_candidates.insert(packed);
+                        }
                     })?;
                 } else {
                     for k in legacy_lww_tombstones.keys() {
-                        merged_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+                        let packed = pack_ivf_id(k.trace_id, k.span_id);
+                        merged_ids.insert(packed);
+                        if hnsw_holds_span_for_dim(
+                            idx.dim(),
+                            &vector,
+                            &vector_partitions,
+                            k.trace_id,
+                            k.span_id,
+                        ) {
+                            restore_delta_candidates.insert(packed);
+                        }
                     }
                 }
                 let mut merged_traces = ivf_journal.excluded_traces;
@@ -55457,6 +55619,87 @@ fn restore_ivf_delta_from_storage(
     out
 }
 
+/// Return `true` when the primary HNSW index or the matching per-dimension HNSW partition holds a
+/// vector entry for `(trace_id, span_id)` at width `dim`.
+fn hnsw_holds_span_for_dim(
+    dim: usize,
+    vector: &HnswIndex,
+    vector_partitions: &BTreeMap<usize, HnswIndex>,
+    trace_id: TraceId,
+    span_id: SpanId,
+) -> bool {
+    if dim == vector.dim() {
+        vector.contains(trace_id, span_id)
+    } else {
+        vector_partitions
+            .get(&dim)
+            .is_some_and(|part| part.contains(trace_id, span_id))
+    }
+}
+
+/// Restore IVF delta entries for LWW-marked span IDs that HNSW still holds (living higher-version
+/// spans above an active delete mark) so IVF search continues to return them after the mark
+/// excludes any older vector from `.tivf`.
+#[allow(clippy::too_many_arguments)]
+fn restore_marked_ivf_delta(
+    db: &DbInner,
+    marked_ids: &HashSet<[u8; 24]>,
+    active_kr: Option<&KeyRing>,
+    ivf: Option<&IvfVectorIndex>,
+    vector: &mut HnswIndex,
+    vector_partitions: &mut BTreeMap<usize, HnswIndex>,
+    vector_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    compression_profile: crate::codec::compress::CompressionProfile,
+    ivf_delta: &mut HashSet<[u8; 24]>,
+    ivf_delta_tenants: &mut HashMap<[u8; 24], ivf_delta::DeltaTenantHashes>,
+    ivf_delta_overflowed: bool,
+) {
+    let Some(ivf) = ivf else {
+        return;
+    };
+    if marked_ids.is_empty()
+        || ivf_delta_overflowed
+        || ivf_delta.len() >= ivf_delta::MAX_IVF_DELTA_IDS
+    {
+        return;
+    }
+    let candidates: HashSet<[u8; 24]> = marked_ids
+        .iter()
+        .copied()
+        .filter(|packed| {
+            if ivf_delta.contains(packed) {
+                return false;
+            }
+            let (tid, sid) = ivf_delta::unpack(packed);
+            hnsw_holds_span_for_dim(ivf.dim(), vector, vector_partitions, tid, sid)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let tomb_snap = db.active_lww_tombstone_snapshot();
+    let ivf_restore_segs = db.columnar.in_write_order_or_id();
+    let mem_spans = db.span_memtable.snapshot_all();
+    let restored = restore_ivf_delta_from_storage(
+        &candidates,
+        &ivf_restore_segs,
+        &mem_spans,
+        &tomb_snap,
+        active_kr,
+        ivf,
+        vector,
+        vector_partitions,
+        vector_partition_dims,
+        compression_profile,
+        ivf_delta,
+    );
+    if restored.delta.is_empty() {
+        return;
+    }
+    ivf_delta.extend(restored.delta);
+    ivf_delta_tenants.extend(restored.tenants);
+}
+
 const IVF_EXCLUSIONS_AAD: &[u8] = b"trajectdb:ivf_exclusions:v1";
 
 /// Exclusions for remote `.tivf` indexes: every ID and trace journaled while a remote index was
@@ -57147,8 +57390,11 @@ fn prune_secondary_indexes_for_erasure(
 
     let active_kr = db.config.resolved_key_ring();
     let mut ivf_excluded_ids = excluded_ids.clone();
+    let mut marked_lww_ids: HashSet<[u8; 24]> = HashSet::new();
     db.for_each_active_lww_tombstone_key(active_kr.as_ref(), |k, _| {
-        ivf_excluded_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+        let packed = pack_ivf_id(k.trace_id, k.span_id);
+        ivf_excluded_ids.insert(packed);
+        marked_lww_ids.insert(packed);
     })?;
     let mut merged_excluded_traces = excluded_traces.clone();
     if let Ok(journal) = load_ivf_exclusions(&db.config.data_dir, active_kr.as_ref()) {
@@ -57233,6 +57479,30 @@ fn prune_secondary_indexes_for_erasure(
         idx.ivf_delta = kept_delta;
         idx.ivf_delta_tenants = carried_tenants;
         idx.ivf_delta_overflowed &= idx.ivf_vector.is_some() || remote_dim.is_some();
+        let ivf_ref = idx.ivf_vector.clone();
+        let profile = idx.compression_profile;
+        let overflowed = idx.ivf_delta_overflowed;
+        let SecondaryIndexes {
+            ref mut vector,
+            ref mut vector_partitions,
+            ref mut vector_partition_dims,
+            ref mut ivf_delta,
+            ref mut ivf_delta_tenants,
+            ..
+        } = *idx;
+        restore_marked_ivf_delta(
+            db,
+            &marked_lww_ids,
+            active_kr.as_ref(),
+            ivf_ref.as_deref(),
+            vector,
+            vector_partitions,
+            vector_partition_dims,
+            profile,
+            ivf_delta,
+            ivf_delta_tenants,
+            overflowed,
+        );
         idx.ivf_delta_dirty = true;
     }
     mm_res?;
@@ -57389,9 +57659,12 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         .ok()
         .and_then(|g| g.ivf_vector.clone());
     ivf_excluded_ids.extend(explicit_excluded_ids);
+    let mut marked_lww_ids: HashSet<[u8; 24]> = HashSet::new();
     let tomb_kr = db.config.resolved_key_ring();
     db.for_each_active_lww_tombstone_key(tomb_kr.as_ref(), |k, _| {
-        ivf_excluded_ids.insert(pack_ivf_id(k.trace_id, k.span_id));
+        let packed = pack_ivf_id(k.trace_id, k.span_id);
+        ivf_excluded_ids.insert(packed);
+        marked_lww_ids.insert(packed);
     })?;
     index_multimodal_docs_into_secondary(
         &db.eval_lsm,
@@ -57497,6 +57770,30 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         idx.ivf_delta_tenants = carried_tenants;
         idx.ivf_delta_overflowed =
             carried_overflowed && (idx.ivf_vector.is_some() || remote_dim.is_some());
+        let ivf_ref = idx.ivf_vector.clone();
+        let profile = idx.compression_profile;
+        let overflowed = idx.ivf_delta_overflowed;
+        let SecondaryIndexes {
+            ref mut vector,
+            ref mut vector_partitions,
+            ref mut vector_partition_dims,
+            ref mut ivf_delta,
+            ref mut ivf_delta_tenants,
+            ..
+        } = *idx;
+        restore_marked_ivf_delta(
+            db,
+            &marked_lww_ids,
+            active_kr.as_ref(),
+            ivf_ref.as_deref(),
+            vector,
+            vector_partitions,
+            vector_partition_dims,
+            profile,
+            ivf_delta,
+            ivf_delta_tenants,
+            overflowed,
+        );
         if !db.config.read_only {
             let wm = db.columnar.flushed_lsn.max(db.wal.last_lsn());
             let _ = save_skipped_explicit_dims(
