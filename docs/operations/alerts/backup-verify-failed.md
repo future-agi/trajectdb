@@ -1,6 +1,6 @@
 # Backup verification failed
 
-The [chart rule](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/prometheusrule.yaml) uses `kube_job_status_failed`. Check that the target is still being scraped before interpreting a missing series.
+The [chart rule](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/prometheusrule.yaml) fires immediately (`for: 0m`) when the latest finished `<release>-backup-verify-*` Job failed, using four kube-state-metrics series: `kube_job_status_failed`, `kube_job_status_succeeded`, `kube_job_status_active`, and `kube_job_status_start_time`. Check that all four series are still being scraped before interpreting a missing alert.
 
 ## Diagnose
 

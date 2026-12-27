@@ -1,14 +1,15 @@
 {{- include "trajectdb.validateMeshTls" . -}}
 {{- $coordStateDir := .Values.coordinator.stateDir | default dict -}}
+{{- $coordFull := include "trajectdb.fullname" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "trajectdb.fullname" . }}-coordinator
+  name: {{ $coordFull }}-coordinator
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "trajectdb.commonLabels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.coordinator.replicas }}
+  replicas: {{ include "trajectdb.hpaReplicas" (dict "kind" "Deployment" "namespace" .Release.Namespace "name" (printf "%s-coordinator" $coordFull) "hpa" (.Values.coordinator.hpa | default dict) "replicas" .Values.coordinator.replicas) }}
   {{- if and (not .Values.raft.enabled) $coordStateDir.existingClaim }}
   # A ReadWriteOnce state-dir claim cannot attach to a surge pod during a rolling update.
   strategy:

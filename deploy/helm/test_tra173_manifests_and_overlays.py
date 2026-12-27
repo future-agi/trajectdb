@@ -62,10 +62,16 @@ class TestRawManifestsAndChartText(unittest.TestCase):
         )
         self.assertIn("pgwire.enabled", notes)
         datasource = GRAFANA_PGWIRE.read_text(encoding="utf-8")
-        url = re.search(r"(?m)^\s*url: \$\{TRAJECTDB_PGWIRE_ADDR:-([^}]+)\}", datasource)
-        self.assertIsNotNone(url, "Grafana PGwire datasource has no TRAJECTDB_PGWIRE_ADDR default")
-        # The coordinator Service of a release named trajectdb in namespace trajectdb.
-        self.assertEqual(url.group(1), "trajectdb.trajectdb.svc.cluster.local:5432")
+        dashboards = (REPO_ROOT / "deploy" / "grafana" / "provisioning" / "dashboards" / "trajectdb.yaml").read_text(
+            encoding="utf-8"
+        )
+        # Grafana provisioning supports $VAR / ${VAR} only, never shell fallback defaults.
+        self.assertNotRegex(datasource, r"(?m)^\s*[^#\n]*\$\{[^}]*:-", "Grafana provisioning does not support shell default syntax")
+        self.assertNotRegex(dashboards, r"(?m)^\s*[^#\n]*\$\{[^}]*:-", "Grafana dashboard provisioning does not support shell default syntax")
+        self.assertRegex(datasource, r"(?m)^\s*url: \$\{TRAJECTDB_PGWIRE_ADDR\}\s*$")
+        # The coordinator Service example targets a release named trajectdb in namespace trajectdb.
+        self.assertIn("trajectdb.trajectdb.svc.cluster.local:5432", datasource)
+        self.assertRegex(dashboards, r"(?m)^\s*path: /var/lib/grafana/dashboards/trajectdb\s*$")
 
     def test_backup_verify_is_described_as_a_drill_that_keeps_nothing(self):
         values = VALUES_FILE.read_text(encoding="utf-8")

@@ -243,6 +243,11 @@ helm upgrade trajectdb deploy/helm/trajectdb -n trajectdb \
 
 - **Migrating to per-pod certificates and dedicated role Secrets (required when `multiRaft.enabled=true` and `tls.enabled=true`).** Provision the new leaves and role Secrets documented in [Kubernetes secret inventory](kubernetes.md#secret-inventory) **before** running `helm upgrade`. Adding `<release>-shard-<i>.crt` and `.key` alongside the existing `tls.crt`/`tls.key` in `trajectdb-mesh-tls` keeps running v1.12.0 pods healthy during the rolling upgrade; remove the legacy `tls.crt`/`tls.key` keys only after every workload mounts the new files.
 
+### Helm and Kubernetes manifests {#helm-kubernetes}
+
+- **Raw Kubernetes coordinator manifest (`deploy/kubernetes/coordinator-deployment.yaml`).** When upgrading an existing cluster whose `kubectl.kubernetes.io/last-applied-configuration` annotation still contains `spec.replicas`, remove `spec.replicas` first with `kubectl -n trajectdb apply edit-last-applied deployment/trajectdb-coordinator` and then run a normal `kubectl apply` so the Deployment is not temporarily reset to 1 pod before the HPA scales back up.
+- **Helm Raft PDB default with reused values.** Operators who keep old values (`--reuse-values` or a copied values file) and do not run three Raft members must pass `--set raft.minAvailable=` (empty) to adopt the derived Raft `PodDisruptionBudget` default.
+
 ## Downgrade and rollback {#rollback}
 
 If validation fails, stop writes and preserve the failed state. Point clients back to a consistent old cluster or restore the pre-upgrade snapshot into an isolated directory with its matching binary and keys. Reconcile intervening writes before routing traffic. A deployment rollback alone does not reverse new storage formats.
