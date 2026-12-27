@@ -2801,4 +2801,147 @@ fn test_select_added_column_default_case_7_plan_hints() {
             1
         );
     }
+
+    // 7f. When the folded rewritten WHERE becomes literal FALSE (e.g. `is_deleted = 1 AND
+    // user_id = 'u'` with `is_deleted UInt8 DEFAULT 0`), keep the plan's original hints so only
+    // the matching file is scanned instead of scanning all 3 flushed files for 0 rows.
+    {
+        use trajectdb::query::executor::{QueryExecutionContext, execute_statement_with_ctx};
+        use trajectdb::query::parser::parse_query;
+
+        let tdb = open_no_cache_db("case7_false_keeps_hints", |cfg| {
+            cfg.auto_sketch_embeddings = false;
+        });
+        tdb.db
+            .query("ALTER TABLE spans ADD COLUMN is_deleted UInt8 DEFAULT 0")
+            .unwrap();
+        let tid = TraceId([0x76; 16]);
+        for (idx, (uid, span_name, text, emb)) in [
+            ("u", "s_u", "alpha needle", vec![1.0, 0.0, 0.0, 0.0]),
+            ("v", "s_v", "beta needle", vec![0.0, 1.0, 0.0, 0.0]),
+            ("w", "s_w", "gamma needle", vec![0.0, 0.0, 1.0, 0.0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut sp = make_default_filter_span(
+                tid,
+                (idx + 1) as u64,
+                None,
+                span_name,
+                "m_del",
+                START_LLM_NS + (idx as u64) * 1_000_000_000,
+                text,
+                &[],
+            );
+            sp.user_id = uid.to_string();
+            sp.embedding = Some(emb);
+            tdb.db.ingest_spans(vec![sp]).unwrap();
+            flush_to_segments(&tdb, &format!("case7_false_keeps_hints_seg_{idx}"));
+        }
+        assert_eq!(
+            tdb.db.stats().unwrap().columnar_segments,
+            3,
+            "7f expects 3 distinct flushed segments"
+        );
+
+        let sql_select = "SELECT name FROM spans WHERE is_deleted = 1 AND user_id = 'u'";
+        let ex_select = explain_text(&tdb.db, sql_select);
+        assert!(
+            ex_select.contains("Filter.user_id = 'u'")
+                && ex_select.contains("bloom=true")
+                && ex_select.contains("pruned_by_zonemap_or_bloom=2, scanned=1"),
+            "7f EXPLAIN SELECT must preserve user_id hint and scan 1 of 3 files: {ex_select}"
+        );
+        let res_select = tdb.db.query(sql_select).unwrap();
+        assert!(res_select.rows.is_empty(), "7f SELECT must return 0 rows");
+        assert_eq!(
+            res_select.segments_scanned, 1,
+            "7f SELECT must scan only 1 of 3 files"
+        );
+        assert_eq!(
+            res_select.segments_pruned, 2,
+            "7f SELECT must prune 2 of 3 files"
+        );
+
+        let res_count = tdb
+            .db
+            .query("SELECT count() FROM spans WHERE is_deleted = 1 AND user_id = 'u'")
+            .unwrap();
+        assert_eq!(res_count.rows[0][0].as_i64(), Some(0));
+        assert_eq!(
+            res_count.segments_scanned, 1,
+            "7f SELECT count() must scan only 1 of 3 files"
+        );
+        assert_eq!(
+            res_count.segments_pruned, 2,
+            "7f SELECT count() must prune 2 of 3 files"
+        );
+
+        let sql_vec = "SELECT name FROM spans WHERE is_deleted = 1 AND user_id = 'u' ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5";
+        let ex_vec = explain_text(&tdb.db, sql_vec);
+        assert!(
+            ex_vec.contains("Filter.user_id = 'u'")
+                && ex_vec.contains("bloom=true")
+                && ex_vec.contains("pruned_by_zonemap_or_bloom=2, scanned=1"),
+            "7f EXPLAIN vector top-k must preserve user_id hint and scan 1 of 3 files: {ex_vec}"
+        );
+        let qctx_vec = QueryExecutionContext::default();
+        let stmt_vec = parse_query(sql_vec).unwrap();
+        let res_vec =
+            execute_statement_with_ctx(&tdb.db, stmt_vec, None, "__default__", &qctx_vec).unwrap();
+        assert_eq!(
+            qctx_vec.exec_stats.vector_topk_routes(),
+            1,
+            "7f vector top-k query must take the vector_topk route"
+        );
+        assert!(res_vec.rows.is_empty(), "7f vector top-k must return 0 rows");
+        assert_eq!(
+            res_vec.segments_scanned, 1,
+            "7f vector top-k must scan only 1 of 3 files"
+        );
+        assert_eq!(
+            res_vec.segments_pruned, 2,
+            "7f vector top-k must prune 2 of 3 files"
+        );
+
+        let sql_rrf = "SELECT name FROM spans WHERE is_deleted = 1 AND user_id = 'u' ORDER BY RRF(BM25('needle'), cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0])) DESC LIMIT 5";
+        let qctx_rrf = QueryExecutionContext::default();
+        let stmt_rrf = parse_query(sql_rrf).unwrap();
+        let res_rrf =
+            execute_statement_with_ctx(&tdb.db, stmt_rrf, None, "__default__", &qctx_rrf).unwrap();
+        assert_eq!(
+            qctx_rrf.exec_stats.vector_topk_routes(),
+            1,
+            "7f hybrid RRF query must take the vector_topk route"
+        );
+        assert!(res_rrf.rows.is_empty(), "7f hybrid RRF must return 0 rows");
+        assert_eq!(
+            res_rrf.segments_scanned, 1,
+            "7f hybrid RRF must scan only 1 of 3 files"
+        );
+        assert_eq!(
+            res_rrf.segments_pruned, 2,
+            "7f hybrid RRF must prune 2 of 3 files"
+        );
+
+        // Positive control: `is_deleted = 0 AND user_id = 'u'` scans the same 1 file and returns `s_u`.
+        let res_live = tdb
+            .db
+            .query("SELECT name FROM spans WHERE is_deleted = 0 AND user_id = 'u'")
+            .unwrap();
+        assert_eq!(res_live.rows.len(), 1);
+        assert_eq!(res_live.rows[0][0].as_str(), Some("s_u"));
+        assert_eq!(res_live.segments_scanned, 1);
+        assert_eq!(res_live.segments_pruned, 2);
+
+        let res_live_vec = tdb
+            .db
+            .query("SELECT name FROM spans WHERE is_deleted = 0 AND user_id = 'u' ORDER BY cosineDistance(embedding, [1.0, 0.0, 0.0, 0.0]) ASC LIMIT 5")
+            .unwrap();
+        assert_eq!(res_live_vec.rows.len(), 1);
+        assert_eq!(res_live_vec.rows[0][0].as_str(), Some("s_u"));
+        assert_eq!(res_live_vec.segments_scanned, 1);
+        assert_eq!(res_live_vec.segments_pruned, 2);
+    }
 }
