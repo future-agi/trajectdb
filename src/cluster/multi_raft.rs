@@ -7780,9 +7780,11 @@ impl AppliedEntryError {
     /// roles or grants) so a follower with diverged RBAC state NEVER silently skips a committed write.
     /// Two exceptions follow from the replicated catalog and table state rather than a transient
     /// replica fault: the exact level-3 `CreateCustomTable` existing-table collision refusal
-    /// (`"permission denied: table '<name>' already exists"`), and row-policy write refusals
-    /// (`is_row_policy_refusal`). A replica whose row policies or rows have already diverged
-    /// records the refusal and advances, so only a comparison of results reports that drift.
+    /// (`"permission denied: table '<name>' already exists"`), and—only below
+    /// `LEVEL_REFUSALS_SHARED` or on a shared store—row-policy write refusals
+    /// (`is_row_policy_refusal`). Below `LEVEL_REFUSALS_SHARED` or on a shared store, a replica
+    /// whose row policies or rows have already diverged records that refusal and advances, so only
+    /// a comparison of results reports that drift.
     fn is_deterministic_ownership_or_privilege_conflict(
         err: &DbError,
         shared_store: bool,
@@ -8696,7 +8698,6 @@ impl ShardRaftRuntime {
         self.peer_snapshot_repair_at.clear();
         self.peer_snapshot_repair_wait_logged.clear();
         let became_leader_at = self.became_leader_at;
-        self.snapshot_sending.clear();
         self.snapshot_copies.retain(|_, slot| {
             slot.is_none_or(|at| {
                 became_leader_at.saturating_duration_since(at)
@@ -9898,9 +9899,11 @@ fn classify_local_http_write_response_with_shared(
             // follower's RBAC catalog diverged and apply MUST halt rather than silently skipping
             // committed writes. Two exceptions follow from the replicated catalog and table
             // state: the exact level-3 `CreateCustomTable` existing-table collision refusal
-            // (`is_exact_http_existing_table_create_denial`), and row-policy write refusals
-            // (`is_row_policy_403`). A replica whose row policies or rows have already diverged
-            // records the refusal and advances, so only a comparison of results reports that drift.
+            // (`is_exact_http_existing_table_create_denial`), and—only below
+            // `LEVEL_REFUSALS_SHARED` or on a shared store—row-policy write refusals
+            // (`is_row_policy_403`). Below `LEVEL_REFUSALS_SHARED` or on a shared store, a replica
+            // whose row policies or rows have already diverged records that refusal and advances,
+            // so only a comparison of results reports that drift.
             // Trade-off at apply level 3+: when a role with active span row policies reads
             // `datasets` or `generations` without an explicit `SELECT` grant, `policy_refusal`
             // maps that refusal to HTTP 400 (`deterministic_client`). A replica that has lost its
@@ -75685,8 +75688,8 @@ mod tests {
                 g.handle_append_entries_deferred(&ae).unwrap();
 
                 // Lock master KeyRing right before `ALTER TABLE t_enc ADD COLUMN extra`:
-                // Try 1 mutates in memory and hits `persist_entry` locked refusal;
-                // Try 2 enters `resuming_this` and hits `repersist_catalog_entry` locked refusal!
+                // both Try 1 and Try 2 refuse at the ALTER entry check before mutating
+                // memory or writing plaintext catalog records.
                 let kr_hook = kr.clone();
                 let locked = Arc::new(AtomicBool::new(false));
                 let locked_h = Arc::clone(&locked);
@@ -75712,7 +75715,7 @@ mod tests {
                 );
                 assert_eq!(g.last_applied_index(), 0);
 
-                // Try 2 while STILL locked (exercises `repersist_catalog_entry` locked check).
+                // Try 2 while STILL locked (refuses at the ALTER entry check without writing plaintext).
                 let r2 = g.apply_committed();
                 assert!(
                     r2.is_err(),
@@ -75720,8 +75723,18 @@ mod tests {
                 );
                 assert_eq!(g.last_applied_index(), 0);
 
-                // Unlock master KeyRing and finish!
+                // Exercise `repersist_catalog_entry` directly while the master KeyRing is locked.
+                let repersist_locked = db.custom_tables().repersist_catalog_entry("t_enc");
+                assert!(
+                    repersist_locked.is_err(),
+                    "level={level}: repersist_catalog_entry must refuse while master KeyRing is locked"
+                );
+
+                // Unlock master KeyRing, verify `repersist_catalog_entry` succeeds, and finish!
                 kr.restore_master_key(1, master_key).unwrap();
+                db.custom_tables()
+                    .repersist_catalog_entry("t_enc")
+                    .expect("repersist_catalog_entry must succeed once master KeyRing is unlocked");
                 g.apply_committed().unwrap();
                 assert_eq!(g.last_applied_index(), 1);
                 assert!(db.migrations().is_applied("v_enc_alter_locked").unwrap());
@@ -79354,8 +79367,7 @@ mod tests {
             let mgr1 = MultiRaftManager::new(1, dir.join("n1"), "127.0.0.1:19961");
             mgr1.add_shard_group(g1.clone()).unwrap();
             let is_retryable_catalog_msg = |msg: &str| {
-                msg.contains("not proposed")
-                    || msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
+                msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
                     || msg.contains("retry the write")
             };
             let propose_local_retry = |cmd: &MultiRaftCmd| {
@@ -79490,8 +79502,18 @@ mod tests {
                 let mut propose_resp =
                     MultiRaftTransport::dispatch_http_request(&mgr1, &make_propose_http(&cmd));
                 for _ in 0..20 {
-                    if propose_resp.status == 503
-                        && is_retryable_catalog_msg(&String::from_utf8_lossy(&propose_resp.body))
+                    let is_not_proposed_404 = propose_resp.status == 404
+                        && parse_json_bytes(&propose_resp.body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("error_class")
+                                    .and_then(|c| c.as_str())
+                                    .map(|s| s == PROPOSE_NOT_PROPOSED_ERROR_CLASS)
+                            })
+                            .unwrap_or(false);
+                    if (propose_resp.status == 503
+                        && is_retryable_catalog_msg(&String::from_utf8_lossy(&propose_resp.body)))
+                        || is_not_proposed_404
                     {
                         sync_three_replicas(&g1, &g2, &g3);
                         std::thread::sleep(Duration::from_millis(20));
@@ -84444,8 +84466,7 @@ mod tests {
                     match res {
                         Err(DbError::ResourceExhausted(ref msg))
                             if attempt < 19
-                                && (msg.contains("not proposed")
-                                    || msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
+                                && (msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
                                     || msg.contains("retry the write")) =>
                         {
                             let mut rt = leader.runtime.lock().unwrap();
@@ -134355,6 +134376,76 @@ mod routed_replication_tests {
         drop((leader, db));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn repair_snapshot_copies_on_became_leader_keeps_sending_and_blocks_peer3() {
+        let dir = temp_dir("repair_copies_became_leader_keeps_sending");
+        let (leader, db) = open_no_network_leader_group(&dir, "leader", &[1, 2, 3], 0, 20);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            rt.on_became_leader().unwrap();
+        }
+        leader.record_peer_supported_ops(2, test_modern_peer_caps());
+        leader.record_peer_supported_ops(3, test_modern_peer_caps());
+        let tip = append_commit_and_apply_noops(&leader, 12);
+        let snap = leader.force_compact_snapshot().unwrap();
+        assert!(snap >= tip);
+
+        let t1 = Instant::now();
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.snapshot_copies.insert(2, Some(t1));
+            rt.node.next_index.insert(2, 1);
+            rt.node.match_index.insert(2, 0);
+        }
+
+        let rpc = leader.next_peer_rpc(2);
+        assert!(
+            matches!(rpc, Some(PeerGroupRpc::Snapshot(_))),
+            "peer 2 must receive snapshot RPC"
+        );
+        assert!(leader.runtime.lock().unwrap().snapshot_sending.contains(&2));
+
+        // Same server loses and regains leadership while peer 2's snapshot send is still active.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Follower;
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 3;
+            rt.on_became_leader().unwrap();
+            assert!(
+                rt.snapshot_sending.contains(&2),
+                "on_became_leader must keep in-flight snapshot_sending entries"
+            );
+        }
+
+        let t_past_10m = t1 + Duration::from_secs(601);
+        let t_after_grace = t_past_10m + Duration::from_millis(50);
+        assert!(!leader.observe_peer_apply_halted_with_mode_at(3, Some(tip), false, t_past_10m));
+        assert!(
+            !leader.observe_peer_apply_halted_with_mode_at(3, Some(tip), false, t_after_grace),
+            "peer 3 must still be refused after re-election while peer 2's copy is still sending"
+        );
+
+        let _ = leader.on_snapshot_send_outcome(
+            2,
+            2,
+            snap,
+            Instant::now(),
+            Err(DbError::Http("transient send error".into())),
+        );
+        assert!(!leader.runtime.lock().unwrap().snapshot_sending.contains(&2));
+        assert!(
+            leader.observe_peer_apply_halted_with_mode_at(3, Some(tip), false, t_after_grace),
+            "peer 3 must be allowed once peer 2's snapshot send finishes"
+        );
+
+        drop((leader, db));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn level3_delete_and_part_redaction_default_deny_follower_applies() -> Result<()> {
         use crate::cluster::apply_level::LEVEL_SPAN_DELETE_BEFORE_PART;

@@ -24269,8 +24269,13 @@ impl TrajectDb {
                     .as_deref()
                     .map(str::to_string)
                     .unwrap_or_else(|| seg.path.display().to_string());
+                let detail = if action == "skipping" {
+                    "hidden on this server only, not due"
+                } else {
+                    "hidden rows that are not due leave the shared list with this file"
+                };
                 eprintln!(
-                    "[trajectdb] warning: retention {action} shared-manifest segment '{file_label}' ({hidden_count} hidden rows): hidden on this server only, not due"
+                    "[trajectdb] warning: retention {action} shared-manifest segment '{file_label}' ({hidden_count} hidden rows): {detail}"
                 );
             };
 
