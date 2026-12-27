@@ -4001,3 +4001,320 @@ fn test_select_added_column_default_case_8_fast_values_and_light_rows() {
         );
     }
 }
+
+#[test]
+fn test_select_added_column_default_alias_shadowing_having_group_order() {
+    use std::collections::BTreeMap;
+    use trajectdb::{Span, SpanId, TraceId};
+
+    for flush in [false, true] {
+        let tag = if flush { "flushed" } else { "unflushed" };
+
+        // 1. HAVING max(environment) = 'a' with `max(environment) AS environment`
+        {
+            let tdb = open_no_cache_db("alias_having_max_env", |cfg| {
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+            });
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'a'")
+                .unwrap();
+            tdb.db
+                .ingest_spans(vec![Span {
+                    trace_id: TraceId([0xA1; 16]),
+                    span_id: SpanId(1u64.to_be_bytes()),
+                    name: "s1".into(),
+                    model: "m1".into(),
+                    start_ns: 1_700_000_000_000_000_000,
+                    end_ns: 1_700_000_001_000_000_000,
+                    ..Default::default()
+                }])
+                .unwrap();
+            if flush {
+                tdb.db.flush().unwrap();
+            }
+            let expected = vec![vec![
+                JsonValue::String("m1".into()),
+                JsonValue::String("a".into()),
+            ]];
+            assert_eq!(
+                tdb.db
+                    .query("SELECT model, max(environment) AS environment FROM spans GROUP BY model HAVING max(environment) = 'a'")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: HAVING max(environment) = 'a' without alias"
+            );
+            assert_eq!(
+                tdb.db
+                    .query("SELECT s.model, max(s.environment) AS environment FROM spans AS s GROUP BY s.model HAVING max(s.environment) = 'a'")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: HAVING max(environment) = 'a' with alias"
+            );
+            assert_eq!(
+                tdb.db
+                    .query("SELECT model, max(environment) AS environment FROM spans GROUP BY model HAVING environment = 'a'")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: bare alias in HAVING still wins outside aggregates"
+            );
+        }
+
+        // 2. GROUP BY upper(project_id) with `upper(project_id) AS project_id`
+        {
+            let tdb = open_no_cache_db("alias_group_by_upper_proj", |cfg| {
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+            });
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+                .unwrap();
+            let mut a_set = BTreeMap::new();
+            a_set.insert("project_id".into(), JsonValue::String("p1".into()));
+            tdb.db
+                .ingest_spans(vec![
+                    Span {
+                        trace_id: TraceId([0xA2; 16]),
+                        span_id: SpanId(1u64.to_be_bytes()),
+                        name: "s_missing".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_000_000_000_000,
+                        end_ns: 1_700_000_001_000_000_000,
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: TraceId([0xA2; 16]),
+                        span_id: SpanId(2u64.to_be_bytes()),
+                        name: "s_p1".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_003_000_000_000,
+                        attributes: a_set,
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+            if flush {
+                tdb.db.flush().unwrap();
+            }
+            let expected = vec![vec![JsonValue::String("P1".into()), JsonValue::Int(2)]];
+            assert_eq!(
+                tdb.db
+                    .query("SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY upper(project_id)")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: GROUP BY upper(project_id) must collapse into one group of 2"
+            );
+            assert_eq!(
+                tdb.db
+                    .query("SELECT upper(project_id) AS project_id, count() FROM spans GROUP BY project_id")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: bare alias in GROUP BY still wins"
+            );
+        }
+
+        // 3. HAVING count(DISTINCT environment) > 1 with `count(DISTINCT environment) AS environment`
+        {
+            let tdb = open_no_cache_db("alias_having_count_distinct", |cfg| {
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+            });
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN environment String DEFAULT 'a'")
+                .unwrap();
+            let mut a_b = BTreeMap::new();
+            a_b.insert("environment".into(), JsonValue::String("b".into()));
+            tdb.db
+                .ingest_spans(vec![
+                    Span {
+                        trace_id: TraceId([0xA3; 16]),
+                        span_id: SpanId(1u64.to_be_bytes()),
+                        name: "s_missing".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_000_000_000_000,
+                        end_ns: 1_700_000_001_000_000_000,
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: TraceId([0xA3; 16]),
+                        span_id: SpanId(2u64.to_be_bytes()),
+                        name: "s_b".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_003_000_000_000,
+                        attributes: a_b,
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+            if flush {
+                tdb.db.flush().unwrap();
+            }
+            let expected = vec![vec![JsonValue::String("m1".into()), JsonValue::Int(2)]];
+            assert_eq!(
+                tdb.db
+                    .query("SELECT model, count(DISTINCT environment) AS environment FROM spans GROUP BY model HAVING count(DISTINCT environment) > 1")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: HAVING count(DISTINCT environment) > 1"
+            );
+            assert_eq!(
+                tdb.db
+                    .query("SELECT model, count(DISTINCT environment) AS environment FROM spans GROUP BY model ORDER BY count(DISTINCT environment) DESC")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: ORDER BY count(DISTINCT environment) with alias"
+            );
+        }
+
+        // 4. ORDER BY coalesce(project_id, 'zz') LIMIT 1 with `coalesce(project_id, 'zz') AS project_id`
+        {
+            let tdb = open_no_cache_db("alias_order_by_coalesce", |cfg| {
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+            });
+            tdb.db
+                .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+                .unwrap();
+            let mut a_p2 = BTreeMap::new();
+            a_p2.insert("project_id".into(), JsonValue::String("p2".into()));
+            tdb.db
+                .ingest_spans(vec![
+                    Span {
+                        trace_id: TraceId([0xA4; 16]),
+                        span_id: SpanId(1u64.to_be_bytes()),
+                        name: "s_p2".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_000_000_000_000,
+                        end_ns: 1_700_000_001_000_000_000,
+                        attributes: a_p2,
+                        ..Default::default()
+                    },
+                    Span {
+                        trace_id: TraceId([0xA4; 16]),
+                        span_id: SpanId(2u64.to_be_bytes()),
+                        name: "s_missing".into(),
+                        model: "m1".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_003_000_000_000,
+                        ..Default::default()
+                    },
+                ])
+                .unwrap();
+            if flush {
+                tdb.db.flush().unwrap();
+            }
+            let expected = vec![vec![JsonValue::String("p1".into())]];
+            assert_eq!(
+                tdb.db
+                    .query("SELECT coalesce(project_id, 'zz') AS project_id FROM spans ORDER BY coalesce(project_id, 'zz') LIMIT 1")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: ORDER BY coalesce(project_id, 'zz') LIMIT 1 must sort default 'p1' before 'p2'"
+            );
+            assert_eq!(
+                tdb.db
+                    .query("SELECT coalesce(project_id, 'zz') AS project_id FROM spans ORDER BY project_id LIMIT 1")
+                    .unwrap()
+                    .rows,
+                expected,
+                "{tag}: bare alias in ORDER BY still wins"
+            );
+            assert_eq!(
+                tdb.db
+                    .query("SELECT coalesce(project_id, 'zz') AS project_id FROM spans ORDER BY coalesce(project_id, 'zz') LIMIT 1 BY coalesce(project_id, 'zz')")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::String("p1".into())],
+                    vec![JsonValue::String("p2".into())],
+                ],
+                "{tag}: LIMIT 1 BY coalesce(project_id, 'zz') with shadowing alias"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_select_added_column_default_scan_branch2_large_segment_small_limit() {
+    use std::collections::BTreeMap;
+    use trajectdb::{Span, SpanId, TraceId};
+
+    let tdb = open_no_cache_db("scan_b2_large_seg_default", |cfg| {
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+    });
+    tdb.db
+        .query("ALTER TABLE spans ADD COLUMN project_id String DEFAULT 'p1'")
+        .unwrap();
+
+    let tid = TraceId([0xA5; 16]);
+    let mut spans = Vec::with_capacity(1_200);
+    for i in 0u64..1_200 {
+        let mut attrs = BTreeMap::new();
+        if i.is_multiple_of(3) {
+            attrs.insert("project_id".into(), JsonValue::String("p2".into()));
+        }
+        spans.push(Span {
+            trace_id: tid,
+            span_id: SpanId((i + 1).to_be_bytes()),
+            name: format!("sp_{i}"),
+            model: if i >= 1_195 {
+                "tail_hit".into()
+            } else {
+                "bulk".into()
+            },
+            start_ns: 1_700_000_000_000_000_000 + i * 1_000,
+            end_ns: 1_700_000_000_000_000_500 + i * 1_000,
+            attributes: attrs,
+            ..Default::default()
+        });
+    }
+    tdb.db.ingest_spans(spans).unwrap();
+    tdb.db.flush().unwrap();
+
+    // Unordered scan with small LIMIT over n=1200 (>1024) exercises branch 2 row-subset read.
+    let res_head = tdb
+        .db
+        .query("SELECT name, project_id FROM spans LIMIT 5")
+        .unwrap();
+    assert_eq!(res_head.rows.len(), 5);
+    for row in &res_head.rows {
+        let name = row[0].as_str().unwrap();
+        let idx: u64 = name.strip_prefix("sp_").unwrap().parse().unwrap();
+        let expected = if idx.is_multiple_of(3) { "p2" } else { "p1" };
+        assert_eq!(row[1].as_str(), Some(expected), "head row {name}");
+    }
+
+    // Filtered unordered scan hitting rows at the tail (1195..1200) -> 5 winners <= 256, n=1200.
+    let res_tail = tdb
+        .db
+        .query("SELECT name, project_id FROM spans WHERE model = 'tail_hit' LIMIT 10")
+        .unwrap();
+    assert_eq!(res_tail.rows.len(), 5);
+    for row in &res_tail.rows {
+        let name = row[0].as_str().unwrap();
+        let idx: u64 = name.strip_prefix("sp_").unwrap().parse().unwrap();
+        let expected = if idx.is_multiple_of(3) { "p2" } else { "p1" };
+        assert_eq!(row[1].as_str(), Some(expected), "tail row {name}");
+    }
+
+    // Raw attributes.project_id IS NULL must remain untouched (800 missing rows).
+    assert_eq!(
+        tdb.db
+            .query("SELECT count() FROM spans WHERE attributes.project_id IS NULL")
+            .unwrap()
+            .rows[0][0]
+            .as_i64(),
+        Some(800)
+    );
+}

@@ -4496,3 +4496,64 @@ fn attr_map_default_all_three_maps_stored_vs_missing_and_join() {
         });
     }
 }
+
+#[test]
+fn attr_map_default_bare_column_no_alias_vs_alias_and_delete() {
+    for mode in SPAN_STORAGE_MODES {
+        for (col, ddl, keyed_pred) in [
+            (
+                "attrs_string",
+                "ALTER TABLE spans ADD COLUMN attrs_string Map(String, String) DEFAULT map('region','eu')",
+                "attrs_string.region = 'eu'",
+            ),
+            (
+                "attrs_number",
+                "ALTER TABLE spans ADD COLUMN attrs_number Map(String, Float64) DEFAULT map('score', 9.5)",
+                "attrs_number.score = 9.5",
+            ),
+            (
+                "attrs_bool",
+                "ALTER TABLE spans ADD COLUMN attrs_bool Map(String, Bool) DEFAULT map('ok', true)",
+                "attrs_bool.ok = true",
+            ),
+        ] {
+            with_uncached_db(|db| {
+                db.query_as_role_clickhouse_dialect(ddl, None).unwrap();
+                let sp = make_attr_span("no_map", 1_790_000_000_000_000_000, vec![]);
+                ingest_mode(db, &[sp], 0, mode);
+
+                assert_eq!(
+                    rows(db, &format!("SELECT count() FROM spans WHERE {col} IS NOT NULL")),
+                    vec![vec![Int(1)]],
+                    "no-alias count() for bare {col} IS NOT NULL (mode={mode:?})"
+                );
+                assert_eq!(
+                    rows(
+                        db,
+                        &format!("SELECT count() FROM spans AS s WHERE s.{col} IS NOT NULL"),
+                    ),
+                    vec![vec![Int(1)]],
+                    "aliased count() for bare {col} IS NOT NULL (mode={mode:?})"
+                );
+                assert_eq!(
+                    rows(db, &format!("SELECT count() FROM spans WHERE {keyed_pred}")),
+                    vec![vec![Int(0)]],
+                    "keyed read {keyed_pred} must remain 0 (mode={mode:?})"
+                );
+
+                let del = db
+                    .query(&format!("DELETE FROM spans WHERE {col} IS NOT NULL"))
+                    .unwrap()
+                    .rows[0][1]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(del, 1, "DELETE for bare {col} IS NOT NULL (mode={mode:?})");
+                assert_eq!(
+                    rows(db, "SELECT count() FROM spans"),
+                    vec![vec![Int(0)]],
+                    "span must be deleted (mode={mode:?})"
+                );
+            });
+        }
+    }
+}
