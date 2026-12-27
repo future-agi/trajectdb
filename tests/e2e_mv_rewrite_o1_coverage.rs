@@ -809,3 +809,132 @@ fn mv_high_cardinality_loaded_ingest_tail_no_checkpoint_stall_and_exact_reopen()
         assert_eq!(rows[0].values["ac"].as_f64(), Some(1.0));
     }
 }
+
+#[test]
+fn mv_rewrite_skips_dotted_attr_paths_and_preserves_controls() {
+    let dir = TempDirGuard::new("tdb_mv_dotted_attrs");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW by_status ENGINE = AggregatingMergeTree() ORDER BY status \
+         AS SELECT status, countState() AS c, sumState(cost_usd) AS s FROM spans GROUP BY status",
+    )
+    .expect("create by_status");
+
+    db.query(
+        "CREATE MATERIALIZED VIEW by_attr_status ENGINE = AggregatingMergeTree() ORDER BY st \
+         AS SELECT attributes['status'] AS st, countState() AS c FROM spans GROUP BY attributes['status']",
+    )
+    .expect("create by_attr_status");
+
+    let mut spans = Vec::with_capacity(2);
+    for i in 0..2u64 {
+        let mut sp = make_span(i + 1, 0, false, &format!("s-{i}"));
+        sp.status = SpanStatus::Ok;
+        sp.cost_usd = 0.01;
+        sp.attributes
+            .insert("status".into(), JsonValue::String("gold".into()));
+        sp.attributes.insert("cost".into(), JsonValue::Int(5));
+        spans.push(sp);
+    }
+    db.ingest_spans(spans).expect("ingest two spans");
+
+    for flush in [false, true] {
+        if flush {
+            db.flush().expect("flush spans");
+        }
+
+        // Controls: built-in status columns still rewrite through `by_status`.
+        for sql in [
+            "SELECT status, count() FROM spans GROUP BY status",
+            "SELECT spans.status, count() FROM spans GROUP BY spans.status",
+        ] {
+            let qr = db.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(
+                qr.rows,
+                vec![vec![JsonValue::String("OK".into()), JsonValue::Int(2)]],
+                "{sql} (flushed={flush})"
+            );
+            assert_eq!(
+                mv_rewrite_of(&qr.extra_json),
+                Some(JsonValue::String("by_status".into())),
+                "{sql} must still use by_status (flushed={flush})"
+            );
+        }
+
+        // Control: plain `attributes.status` still rewrites through the attribute-keyed view.
+        let qr_attr_mv = db
+            .query("SELECT attributes.status, count() FROM spans GROUP BY attributes.status")
+            .expect("attributes.status query");
+        assert_eq!(
+            qr_attr_mv.rows,
+            vec![vec![JsonValue::String("gold".into()), JsonValue::Int(2)]],
+            "attributes.status rows (flushed={flush})"
+        );
+        assert_eq!(
+            mv_rewrite_of(&qr_attr_mv.extra_json),
+            Some(JsonValue::String("by_attr_status".into())),
+            "attributes.status must still use by_attr_status (flushed={flush})"
+        );
+
+        // Dotted attribute paths must scan spans and never rewrite through built-in views.
+        let mut failures = Vec::new();
+
+        let q1 = "SELECT attrs_string.status, count() FROM spans GROUP BY attrs_string.status";
+        let r1 = db.query(q1).expect("q1");
+        if r1.rows != vec![vec![JsonValue::String("gold".into()), JsonValue::Int(2)]]
+            || mv_rewrite_of(&r1.extra_json).is_some()
+        {
+            failures.push(format!(
+                "Q1 ({q1}) flushed={flush}: rows={:?}, mv_rewrite={:?}",
+                r1.rows,
+                mv_rewrite_of(&r1.extra_json)
+            ));
+        }
+
+        let q2 = "SELECT count() FROM spans WHERE attrs_string.status = 'gold'";
+        let r2 = db.query(q2).expect("q2");
+        if r2.rows != vec![vec![JsonValue::Int(2)]] || mv_rewrite_of(&r2.extra_json).is_some() {
+            failures.push(format!(
+                "Q2 ({q2}) flushed={flush}: rows={:?}, mv_rewrite={:?}",
+                r2.rows,
+                mv_rewrite_of(&r2.extra_json)
+            ));
+        }
+
+        let q3 = "SELECT sum(attrs_number.cost) FROM spans";
+        let r3 = db.query(q3).expect("q3");
+        let r3_ok = r3.rows.len() == 1
+            && r3.rows[0].len() == 1
+            && r3.rows[0][0]
+                .as_f64()
+                .is_some_and(|v| (v - 10.0).abs() < 1e-9);
+        if !r3_ok || mv_rewrite_of(&r3.extra_json).is_some() {
+            failures.push(format!(
+                "Q3 ({q3}) flushed={flush}: rows={:?}, mv_rewrite={:?}",
+                r3.rows,
+                mv_rewrite_of(&r3.extra_json)
+            ));
+        }
+
+        let q4 = "SELECT spans.attributes.status, count() FROM spans GROUP BY spans.attributes.status";
+        let r4 = db.query(q4).expect("q4");
+        if r4.rows != vec![vec![JsonValue::String("gold".into()), JsonValue::Int(2)]]
+            || mv_rewrite_of(&r4.extra_json).is_some()
+        {
+            failures.push(format!(
+                "Q4 ({q4}) flushed={flush}: rows={:?}, mv_rewrite={:?}",
+                r4.rows,
+                mv_rewrite_of(&r4.extra_json)
+            ));
+        }
+
+        assert!(
+            failures.is_empty(),
+            "dotted attribute MV rewrite failures (flushed={flush}):\n{}",
+            failures.join("\n")
+        );
+    }
+}

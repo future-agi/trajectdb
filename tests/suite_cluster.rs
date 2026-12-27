@@ -18,6 +18,8 @@ mod dst_fault_injection;
 mod e2e_apply_level_2_adoption;
 #[path = "e2e_apply_level_3_rolling_upgrade.rs"]
 mod e2e_apply_level_3_rolling_upgrade;
+#[path = "e2e_client_input_4xx_and_apply_permits.rs"]
+mod e2e_client_input_4xx_and_apply_permits;
 #[path = "e2e_compaction_limits_and_apply_parity.rs"]
 mod e2e_compaction_limits_and_apply_parity;
 #[path = "e2e_multiraft_legacy_alter_action_index.rs"]
@@ -58,6 +60,8 @@ mod e2e_multiraft_analyze_table_rls;
 mod e2e_multiraft_apply_hydration_and_cold_halt;
 #[path = "e2e_multiraft_shard_snapshot_keyed_scope.rs"]
 mod e2e_multiraft_shard_snapshot_keyed_scope;
+#[path = "e2e_multiraft_statement_rights.rs"]
+mod e2e_multiraft_statement_rights;
 #[path = "e2e_pg_mirror_metadata_column_collision.rs"]
 mod e2e_pg_mirror_metadata_column_collision;
 #[path = "e2e_pg_mirror_pub_filters_and_ddl_recovery.rs"]

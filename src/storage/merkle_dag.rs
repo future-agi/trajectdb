@@ -6286,10 +6286,34 @@ impl MerkleReadHandle {
         head: Hash256,
         max_bytes: usize,
     ) -> Result<Option<Vec<ChatMessage>>> {
+        self.reconstruct_messages_bounded_inner(head, max_bytes, 0, false)
+    }
+
+    /// Variant of [`Self::reconstruct_messages_bounded`] that charges `per_msg_overhead` bytes
+    /// per message against `max_bytes` while walking the DAG (stopping before loading chunks for
+    /// huge counts of tiny turns) and returns `Err(DbError::NotFound)` when a local message chunk
+    /// is missing so callers can distinguish unreadable DAG chains from size-limit refusals.
+    pub(crate) fn reconstruct_messages_bounded_with_overhead(
+        &self,
+        head: Hash256,
+        max_bytes: usize,
+        per_msg_overhead: usize,
+    ) -> Result<Option<Vec<ChatMessage>>> {
+        self.reconstruct_messages_bounded_inner(head, max_bytes, per_msg_overhead, true)
+    }
+
+    fn reconstruct_messages_bounded_inner(
+        &self,
+        head: Hash256,
+        max_bytes: usize,
+        per_msg_overhead: usize,
+        error_on_missing_local: bool,
+    ) -> Result<Option<Vec<ChatMessage>>> {
         let mut chain = Vec::new();
         let mut cur = Some(head);
         let mut total = 0usize;
         let mut seen = HashSet::new();
+        let min_per_node = per_msg_overhead.saturating_add(2);
         while let Some(h) = cur {
             if !seen.insert(h) {
                 return Err(DbError::Corruption("cycle detected in Merkle-DAG".into()));
@@ -6297,18 +6321,27 @@ impl MerkleReadHandle {
             let Some(node) = self.resolve_dag_node(h)? else {
                 return Err(DbError::NotFound(format!("DAG node {}", h.to_hex())));
             };
-            // Every stored message chunk is a JSON object (>= 2 bytes `{}`), so if the
-            // remaining chain depth alone exceeds `max_bytes`, bail out without walking
-            // tens of thousands of ancestors.
+            // Every stored message chunk is a JSON object (>= 2 bytes `{}`), plus any
+            // per-message memory overhead, so if the remaining chain depth alone exceeds
+            // `max_bytes`, bail out without walking tens of thousands of ancestors.
             if node.depth > 0
-                && total.saturating_add((node.depth as usize).saturating_mul(2)) > max_bytes
+                && total.saturating_add((node.depth as usize).saturating_mul(min_per_node))
+                    > max_bytes
             {
                 return Ok(None);
             }
             let Some(rl) = self.blob_raw_len(node.chunk_hash)? else {
+                if error_on_missing_local && self.remote_store.is_none() {
+                    return Err(DbError::NotFound(format!(
+                        "message chunk {}",
+                        node.chunk_hash.to_hex()
+                    )));
+                }
                 return Ok(None);
             };
-            total = total.saturating_add(rl as usize);
+            total = total
+                .saturating_add(rl as usize)
+                .saturating_add(per_msg_overhead);
             if total > max_bytes {
                 return Ok(None);
             }

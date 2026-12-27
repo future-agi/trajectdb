@@ -1367,9 +1367,42 @@ fn decode_hex_32(hex: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
+/// Maximum number of `last_change` entries retained for tenants that currently have no active
+/// geo-residency policy (drop watermarks). Active policies are never evicted from `last_change`.
+const MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES: usize = 10_000;
+
+/// Snapshot payload for tenant geo-residency state carried by Multi-Raft snapshots:
+/// active policies plus per-tenant `(raft_log_index, updated_unix_ns)` change watermarks
+/// (including dropped tenants).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GeoResidencySnapshot {
+    pub(crate) policies: Vec<GeoResidencyPolicy>,
+    pub(crate) last_change: BTreeMap<String, (Option<u64>, u64)>,
+}
+
+impl GeoResidencySnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.policies.is_empty() && self.last_change.is_empty()
+    }
+}
+
+/// Summary returned by [`GeoResidencyRegistry::merge_snapshot_persisting`] describing the merged
+/// policy set and any differences between the local merged view and the incoming snapshot copy.
+#[derive(Debug, Clone)]
+pub(crate) struct GeoSnapshotMergeOutcome {
+    pub(crate) merged_policies: Vec<GeoResidencyPolicy>,
+    pub(crate) has_last_change: bool,
+    pub(crate) changed_or_removed: Vec<String>,
+    pub(crate) local_kept_diff: Vec<String>,
+    pub(crate) kept_diff_from_copy: bool,
+}
+
 #[derive(Clone)]
 struct GeoRegistryInner {
     policies: BTreeMap<String, GeoResidencyPolicy>,
+    /// Per-tenant latest mutation watermark: `tenant_id -> (raft_log_index, unix_ns)`.
+    /// Populated by every SET and DROP (including DROP of an absent tenant).
+    last_change: BTreeMap<String, (Option<u64>, u64)>,
     violations: VecDeque<GeoViolationEvent>,
     chain_anchor_hash: [u8; 32],
     last_audit_hash: [u8; 32],
@@ -1378,15 +1411,211 @@ struct GeoRegistryInner {
     key_ring: Option<KeyRing>,
 }
 
-fn serialize_geo_registry_with_eviction(
+pub(crate) fn encode_geo_last_change_json(
+    last_change: &BTreeMap<String, (Option<u64>, u64)>,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    for (tenant, &(raft_idx, ts_ns)) in last_change {
+        let mut entry = BTreeMap::new();
+        if let Some(idx) = raft_idx {
+            entry.insert("raft_index".into(), u64_to_json_int(idx));
+        }
+        entry.insert("ts_ns".into(), u64_to_json_int(ts_ns));
+        m.insert(tenant.clone(), JsonValue::Object(entry));
+    }
+    JsonValue::Object(m)
+}
+
+pub(crate) fn decode_geo_last_change_json(
+    raw: &JsonValue,
+    what: &str,
+) -> Result<BTreeMap<String, (Option<u64>, u64)>> {
+    let obj = raw.as_object().ok_or_else(|| {
+        DbError::Corruption(format!("{what} field 'last_change' is not an object"))
+    })?;
+    let mut out = BTreeMap::new();
+    for (raw_tenant, val) in obj {
+        let tenant = validate_tenant_id(raw_tenant)?;
+        let entry = val.as_object().ok_or_else(|| {
+            DbError::Corruption(format!(
+                "{what} last_change entry for tenant '{tenant}' is not an object"
+            ))
+        })?;
+        let raft_index = match entry.get("raft_index") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "{what} last_change raft_index for tenant '{tenant}' must be a non-negative integer"
+                ))
+            })?),
+        };
+        let ts_ns = entry
+            .get("ts_ns")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "{what} last_change ts_ns for tenant '{tenant}' must be a non-negative integer"
+                ))
+            })?;
+        if out.insert(tenant.clone(), (raft_index, ts_ns)).is_some() {
+            return Err(DbError::Corruption(format!(
+                "{what} carries duplicate last_change entry for tenant '{tenant}'"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_geo_policy_map(
+    policies: Vec<GeoResidencyPolicy>,
+) -> Result<BTreeMap<String, GeoResidencyPolicy>> {
+    let mut next_policies = BTreeMap::new();
+    for mut policy in policies {
+        policy.tenant_id = validate_tenant_id(&policy.tenant_id)?;
+        policy.mode = policy.mode.normalize()?;
+        if policy.policy_version == 0 {
+            policy.policy_version = 1;
+        }
+        if next_policies.contains_key(&policy.tenant_id) {
+            return Err(DbError::Corruption(format!(
+                "duplicate geo-residency policy for tenant '{}'",
+                policy.tenant_id
+            )));
+        }
+        next_policies.insert(policy.tenant_id.clone(), policy);
+    }
+    Ok(next_policies)
+}
+
+fn normalize_geo_last_change_map(
+    last_change: BTreeMap<String, (Option<u64>, u64)>,
+) -> Result<BTreeMap<String, (Option<u64>, u64)>> {
+    let mut out = BTreeMap::new();
+    for (raw_tenant, val) in last_change {
+        let tenant = validate_tenant_id(&raw_tenant)?;
+        if out.insert(tenant.clone(), val).is_some() {
+            return Err(DbError::Corruption(format!(
+                "duplicate geo-residency last_change entry for tenant '{tenant}'"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// Compare two normalized geo-residency policies by their effective rule only:
+/// `mode` (including regions), `require_tls`, and sorted `compliance_tags` (ignoring
+/// `created_ns`, `updated_ns`, and `policy_version`).
+fn geo_policy_rule_eq(a: &GeoResidencyPolicy, b: &GeoResidencyPolicy) -> bool {
+    if a.mode != b.mode || a.require_tls != b.require_tls {
+        return false;
+    }
+    if a.compliance_tags.len() != b.compliance_tags.len() {
+        return false;
+    }
+    if a.compliance_tags == b.compliance_tags {
+        return true;
+    }
+    let mut a_tags = a.compliance_tags.clone();
+    let mut b_tags = b.compliance_tags.clone();
+    a_tags.sort();
+    b_tags.sort();
+    a_tags == b_tags
+}
+
+fn geo_policy_opt_rule_eq(
+    a: Option<&GeoResidencyPolicy>,
+    b: Option<&GeoResidencyPolicy>,
+) -> bool {
+    match (a, b) {
+        (Some(pa), Some(pb)) => geo_policy_rule_eq(pa, pb),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Retain at most `max_dropped` `last_change` entries for tenants that have no active policy,
+/// dropping the oldest timestamps first and keeping `keep_last` (the mark just written) last.
+fn enforce_dropped_last_change_cap(
+    state: &mut GeoRegistryInner,
+    max_dropped: usize,
+    keep_last: Option<&str>,
+) {
+    let mut dropped: Vec<(bool, u64, Option<u64>, String)> = state
+        .last_change
+        .iter()
+        .filter(|(k, _)| !state.policies.contains_key(*k))
+        .map(|(k, &(idx, ts))| (keep_last == Some(k.as_str()), ts, idx, k.clone()))
+        .collect();
+    if dropped.len() <= max_dropped {
+        return;
+    }
+    dropped.sort();
+    let to_remove = dropped.len() - max_dropped;
+    for (_, _, _, tenant) in dropped.into_iter().take(to_remove) {
+        state.last_change.remove(&tenant);
+    }
+}
+
+/// Evict the oldest quarter (at least one) by timestamp of `last_change` marks matching
+/// `has_policy`, excluding `keep_last`. Returns `true` if at least one entry was removed.
+fn evict_oldest_last_change_group(
+    state: &mut GeoRegistryInner,
+    has_policy: bool,
+    keep_last: Option<&str>,
+) -> bool {
+    let mut entries: Vec<(u64, Option<u64>, String)> = state
+        .last_change
+        .iter()
+        .filter(|(k, _)| {
+            keep_last != Some(k.as_str()) && state.policies.contains_key(*k) == has_policy
+        })
+        .map(|(k, &(idx, ts))| (ts, idx, k.clone()))
+        .collect();
+    if entries.is_empty() {
+        return false;
+    }
+    entries.sort();
+    let evict_count = (entries.len() / 4).max(1);
+    for (_, _, tenant) in entries.into_iter().take(evict_count) {
+        state.last_change.remove(&tenant);
+    }
+    true
+}
+
+/// Evict `last_change` marks when `TGEO01` exceeds `max_bytes`:
+/// 1. marks of tenants with an active policy (oldest timestamp first, excluding `keep_last`);
+/// 2. DROP marks of tenants without a policy (oldest timestamp first, excluding `keep_last`);
+/// 3. `keep_last` (the mark just written), last of all.
+fn evict_last_change_marks_for_size(
+    state: &mut GeoRegistryInner,
+    keep_last: Option<&str>,
+) -> bool {
+    if evict_oldest_last_change_group(state, true, keep_last) {
+        return true;
+    }
+    if evict_oldest_last_change_group(state, false, keep_last) {
+        return true;
+    }
+    if let Some(tenant) = keep_last
+        && state.last_change.remove(tenant).is_some()
+    {
+        return true;
+    }
+    false
+}
+
+fn serialize_geo_registry_with_eviction_max_bytes(
     state: &mut GeoRegistryInner,
     violations_blocked: u64,
+    max_bytes: usize,
+    keep_last: Option<&str>,
 ) -> Result<Vec<u8>> {
     while state.violations.len() > MAX_VIOLATION_AUDIT_ENTRIES {
         if let Some(evicted) = state.violations.pop_front() {
             state.chain_anchor_hash = evicted.entry_hash;
         }
     }
+    enforce_dropped_last_change_cap(state, MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES, keep_last);
     loop {
         let mut root = BTreeMap::new();
         root.insert("format".into(), JsonValue::String("TGEO01".into()));
@@ -1407,6 +1636,12 @@ fn serialize_geo_registry_with_eviction(
             "policies".into(),
             JsonValue::Array(state.policies.values().map(|p| p.to_json()).collect()),
         );
+        if !state.last_change.is_empty() {
+            root.insert(
+                "last_change".into(),
+                encode_geo_last_change_json(&state.last_change),
+            );
+        }
         root.insert(
             "violations".into(),
             JsonValue::Array(state.violations.iter().map(|v| v.to_json()).collect()),
@@ -1417,11 +1652,13 @@ fn serialize_geo_registry_with_eviction(
             TGEO_AEAD_AAD,
             &plaintext,
             state.key_ring.as_ref(),
-            MAX_GEO_CATALOG_BYTES,
+            max_bytes,
         );
         zeroize_bytes(&mut plaintext);
         match sealed_res {
             Ok(sealed) => return Ok(sealed),
+            Err(DbError::PayloadTooLarge(_))
+                if evict_last_change_marks_for_size(state, keep_last) => {}
             Err(DbError::PayloadTooLarge(_)) if !state.violations.is_empty() => {
                 // Evict oldest audit entries and advance chain_anchor_hash so TGEO01 stays bounded
                 // without ever breaking cryptographic hash-chain continuity!
@@ -1444,6 +1681,7 @@ pub struct GeoResidencyRegistry {
     catalog_path: Option<PathBuf>,
     violations_blocked: AtomicU64,
     policy_gen: AtomicU64,
+    max_catalog_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl fmt::Debug for GeoResidencyRegistry {
@@ -1476,6 +1714,7 @@ impl GeoResidencyRegistry {
         Self {
             inner: RwLock::new(GeoRegistryInner {
                 policies: BTreeMap::new(),
+                last_change: BTreeMap::new(),
                 violations: VecDeque::new(),
                 chain_anchor_hash: GEO_AUDIT_GENESIS_HASH,
                 last_audit_hash: GEO_AUDIT_GENESIS_HASH,
@@ -1486,7 +1725,27 @@ impl GeoResidencyRegistry {
             catalog_path: None,
             violations_blocked: AtomicU64::new(0),
             policy_gen: AtomicU64::new(1),
+            max_catalog_bytes: std::sync::atomic::AtomicUsize::new(MAX_GEO_CATALOG_BYTES),
         }
+    }
+
+    fn serialize_with_eviction(
+        &self,
+        state: &mut GeoRegistryInner,
+        keep_last: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        serialize_geo_registry_with_eviction_max_bytes(
+            state,
+            self.violations_blocked.load(AtomicOrdering::Relaxed),
+            self.max_catalog_bytes.load(AtomicOrdering::Relaxed),
+            keep_last,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_catalog_bytes_for_test(&self, max_bytes: usize) {
+        self.max_catalog_bytes
+            .store(max_bytes, AtomicOrdering::Relaxed);
     }
 
     /// Open or create a durable `TGEO01` residency catalog at `catalog_path` with optional KMS
@@ -1524,6 +1783,10 @@ impl GeoResidencyRegistry {
                     policies.insert(pol.tenant_id.clone(), pol);
                 }
             }
+            let last_change = match root.get("last_change") {
+                Some(raw) => decode_geo_last_change_json(raw, "TGEO01")?,
+                None => BTreeMap::new(),
+            };
             let mut violations = VecDeque::new();
             let mut expected_prev = chain_anchor_hash;
             let mut max_seq = 0u64;
@@ -1558,24 +1821,33 @@ impl GeoResidencyRegistry {
                 .unwrap_or(max_seq.saturating_add(1))
                 .max(max_seq.saturating_add(1));
 
+            let mut loaded = GeoRegistryInner {
+                policies,
+                last_change,
+                violations,
+                chain_anchor_hash,
+                last_audit_hash: expected_prev,
+                next_audit_seq,
+                default_deny_unregistered: default_deny,
+                key_ring,
+            };
+            enforce_dropped_last_change_cap(
+                &mut loaded,
+                MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+                None,
+            );
             Ok(Self {
-                inner: RwLock::new(GeoRegistryInner {
-                    policies,
-                    violations,
-                    chain_anchor_hash,
-                    last_audit_hash: expected_prev,
-                    next_audit_seq,
-                    default_deny_unregistered: default_deny,
-                    key_ring,
-                }),
+                inner: RwLock::new(loaded),
                 catalog_path: Some(path),
                 violations_blocked: AtomicU64::new(total_blocked),
                 policy_gen: AtomicU64::new(1),
+                max_catalog_bytes: std::sync::atomic::AtomicUsize::new(MAX_GEO_CATALOG_BYTES),
             })
         } else {
             let reg = Self {
                 inner: RwLock::new(GeoRegistryInner {
                     policies: BTreeMap::new(),
+                    last_change: BTreeMap::new(),
                     violations: VecDeque::new(),
                     chain_anchor_hash: GEO_AUDIT_GENESIS_HASH,
                     last_audit_hash: GEO_AUDIT_GENESIS_HASH,
@@ -1586,6 +1858,7 @@ impl GeoResidencyRegistry {
                 catalog_path: Some(path),
                 violations_blocked: AtomicU64::new(0),
                 policy_gen: AtomicU64::new(1),
+                max_catalog_bytes: std::sync::atomic::AtomicUsize::new(MAX_GEO_CATALOG_BYTES),
             };
             reg.save()?;
             Ok(reg)
@@ -1604,10 +1877,7 @@ impl GeoResidencyRegistry {
         let mut staged = g.clone();
         staged.key_ring = Some(key_ring);
         if let Some(ref path) = self.catalog_path {
-            let sealed = serialize_geo_registry_with_eviction(
-                &mut staged,
-                self.violations_blocked.load(AtomicOrdering::Relaxed),
-            )?;
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
             atomic_write_file_0600(path, &sealed)?;
         }
         *g = staged;
@@ -1635,6 +1905,27 @@ impl GeoResidencyRegistry {
             .unwrap_or(true)
     }
 
+    /// Return whether at least one `last_change` watermark is recorded.
+    pub(crate) fn has_last_change(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| !g.last_change.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// Export active policies (sorted by `tenant_id`) and the `last_change` watermark map
+    /// atomically under one read lock for Multi-Raft snapshot replication.
+    pub(crate) fn export_snapshot(&self) -> Result<GeoResidencySnapshot> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(GeoResidencySnapshot {
+            policies: g.policies.values().cloned().collect(),
+            last_change: g.last_change.clone(),
+        })
+    }
+
     /// Configure whether tenants without an explicit registered policy are denied (default `true`).
     /// Validates and persists `TGEO01` BEFORE mutating in-memory state.
     pub fn set_default_deny_unregistered(&self, deny: bool) -> Result<()> {
@@ -1645,10 +1936,7 @@ impl GeoResidencyRegistry {
         let mut staged = g.clone();
         staged.default_deny_unregistered = deny;
         if let Some(ref path) = self.catalog_path {
-            let sealed = serialize_geo_registry_with_eviction(
-                &mut staged,
-                self.violations_blocked.load(AtomicOrdering::Relaxed),
-            )?;
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
             atomic_write_file_0600(path, &sealed)?;
         }
         *g = staged;
@@ -1662,6 +1950,7 @@ impl GeoResidencyRegistry {
         policy.tenant_id = validate_tenant_id(&policy.tenant_id)?;
         policy.mode = policy.mode.normalize()?;
         let now = now_unix_nanos();
+        let raft_index = crate::cluster::multi_raft::current_raft_apply_entry().map(|(_, idx)| idx);
         let mut g = self
             .inner
             .write()
@@ -1680,11 +1969,11 @@ impl GeoResidencyRegistry {
         }
         policy.updated_ns = now;
         staged.policies.insert(policy.tenant_id.clone(), policy.clone());
+        staged
+            .last_change
+            .insert(policy.tenant_id.clone(), (raft_index, now));
         if let Some(ref path) = self.catalog_path {
-            let sealed = serialize_geo_registry_with_eviction(
-                &mut staged,
-                self.violations_blocked.load(AtomicOrdering::Relaxed),
-            )?;
+            let sealed = self.serialize_with_eviction(&mut staged, Some(&policy.tenant_id))?;
             atomic_write_file_0600(path, &sealed)?;
         }
         *g = staged;
@@ -1692,28 +1981,331 @@ impl GeoResidencyRegistry {
         Ok(policy)
     }
 
-    /// Remove a tenant's geo-residency policy and persist `TGEO01` BEFORE mutating in-memory state.
+    /// Remove a tenant's geo-residency policy, record the `last_change` drop watermark when the
+    /// registry is disk-backed (even when no policy existed, keeping return value `false`), and
+    /// persist `TGEO01` BEFORE mutating in-memory state.
     pub fn remove_policy(&self, tenant_id: &str) -> Result<bool> {
         let canonical = tenant_id.trim().to_ascii_lowercase();
+        let now = now_unix_nanos();
+        let raft_index = crate::cluster::multi_raft::current_raft_apply_entry().map(|(_, idx)| idx);
         let mut g = self
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if !g.policies.contains_key(&canonical) {
-            return Ok(false);
+        let existed = g.policies.contains_key(&canonical);
+        if !existed {
+            if self.catalog_path.is_none() || validate_tenant_id(&canonical).is_err() {
+                return Ok(false);
+            }
+            if raft_index.is_some()
+                && g.last_change
+                    .get(&canonical)
+                    .is_some_and(|(idx, _)| *idx == raft_index)
+            {
+                return Ok(false);
+            }
         }
         let mut staged = g.clone();
         staged.policies.remove(&canonical);
+        staged.last_change.insert(canonical.clone(), (raft_index, now));
+        enforce_dropped_last_change_cap(
+            &mut staged,
+            MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+            Some(&canonical),
+        );
         if let Some(ref path) = self.catalog_path {
-            let sealed = serialize_geo_registry_with_eviction(
-                &mut staged,
-                self.violations_blocked.load(AtomicOrdering::Relaxed),
-            )?;
+            let sealed = self.serialize_with_eviction(&mut staged, Some(&canonical))?;
+            atomic_write_file_0600(path, &sealed)?;
+        }
+        *g = staged;
+        if existed {
+            self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        }
+        Ok(existed)
+    }
+
+    /// Remove a tenant's geo-residency policy and record its `last_change` watermark, optionally
+    /// attaching a durable `TGEO01` path and KMS [`KeyRing`] in one atomic write.
+    pub(crate) fn remove_policy_persisting(
+        &mut self,
+        tenant_id: &str,
+        override_default_deny: Option<bool>,
+        attach_disk: Option<(PathBuf, Option<KeyRing>)>,
+    ) -> Result<(bool, bool)> {
+        let canonical = tenant_id.trim().to_ascii_lowercase();
+        let now = now_unix_nanos();
+        let raft_index = crate::cluster::multi_raft::current_raft_apply_entry().map(|(_, idx)| idx);
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let existed = g.policies.contains_key(&canonical);
+        if !existed {
+            if validate_tenant_id(&canonical).is_err() {
+                return Ok((false, false));
+            }
+            if raft_index.is_some()
+                && g.last_change
+                    .get(&canonical)
+                    .is_some_and(|(idx, _)| *idx == raft_index)
+            {
+                return Ok((false, false));
+            }
+        }
+        let mut staged = g.clone();
+        if let Some(deny) = override_default_deny {
+            staged.default_deny_unregistered = deny;
+        }
+        staged.policies.remove(&canonical);
+        staged.last_change.insert(canonical.clone(), (raft_index, now));
+        enforce_dropped_last_change_cap(
+            &mut staged,
+            MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+            Some(&canonical),
+        );
+        let mut attached = false;
+        if let Some(ref path) = self.catalog_path {
+            let sealed = self.serialize_with_eviction(&mut staged, Some(&canonical))?;
+            atomic_write_file_0600(path, &sealed)?;
+        } else if let Some((path, key_ring)) = attach_disk {
+            staged.key_ring = key_ring;
+            let sealed = self.serialize_with_eviction(&mut staged, Some(&canonical))?;
+            atomic_write_file_0600(&path, &sealed)?;
+            self.catalog_path = Some(path);
+            attached = true;
+        }
+        let gen_changed = existed || staged.default_deny_unregistered != g.default_deny_unregistered;
+        *g = staged;
+        if gen_changed {
+            self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        }
+        Ok((existed, attached))
+    }
+
+    /// Atomically replace the full set of tenant geo-residency policies, preserving
+    /// `default_deny_unregistered`, violation audit chain continuity, and counters.
+    /// Validates and persists `TGEO01` BEFORE mutating in-memory state.
+    pub fn replace_policies(&self, policies: Vec<GeoResidencyPolicy>) -> Result<()> {
+        let next_policies = normalize_geo_policy_map(policies)?;
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut staged = g.clone();
+        staged.policies = next_policies;
+        if let Some(ref path) = self.catalog_path {
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
             atomic_write_file_0600(path, &sealed)?;
         }
         *g = staged;
         self.policy_gen.fetch_add(1, AtomicOrdering::Release);
-        Ok(true)
+        Ok(())
+    }
+
+    /// Merge a Multi-Raft snapshot's geo-residency policies and `last_change` watermarks into this
+    /// registry per tenant and persist `TGEO01` atomically before mutating in-memory state.
+    ///
+    /// Merge rule per tenant named by the copy (either in `snapshot.policies` or in
+    /// `snapshot.last_change`), with `applied_index_before` (`a`) being this server's applied Raft
+    /// log index before the snapshot install:
+    /// - when the effective rule is identical on both sides, take the copy's entry except when the
+    ///   local Raft log index is `<= a` and higher than the copy's index (or the copy has none);
+    /// - otherwise:
+    ///   1. copy index `> a` -> copy wins (this server has not applied that change yet);
+    ///   2. both sides have a Raft log index -> higher wins (tie goes to the copy);
+    ///   3. else later timestamp wins (tie goes to the copy);
+    /// - tenants not named by the copy remain untouched (including their stored watermarks).
+    pub(crate) fn merge_snapshot_persisting(
+        &mut self,
+        snapshot: GeoResidencySnapshot,
+        applied_index_before: u64,
+        override_default_deny: Option<bool>,
+        attach_disk_if_non_empty: Option<(PathBuf, Option<KeyRing>)>,
+    ) -> Result<(GeoSnapshotMergeOutcome, bool)> {
+        let copy_policies = normalize_geo_policy_map(snapshot.policies)?;
+        let copy_last_change = normalize_geo_last_change_map(snapshot.last_change)?;
+
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut staged = g.clone();
+        if let Some(deny) = override_default_deny {
+            staged.default_deny_unregistered = deny;
+        }
+        let before_policies = staged.policies.clone();
+
+        let named_tenants: BTreeSet<String> = copy_policies
+            .keys()
+            .chain(copy_last_change.keys())
+            .cloned()
+            .collect();
+
+        for tenant in &named_tenants {
+            let copy_pol = copy_policies.get(tenant);
+            let copy_lc = copy_last_change.get(tenant).copied();
+            let (copy_idx, copy_ts) = match (copy_lc, copy_pol) {
+                (Some((idx, ts)), _) => (idx, ts),
+                (None, Some(p)) => (None, p.updated_ns),
+                (None, None) => unreachable!("tenant in named_tenants must appear in copy"),
+            };
+
+            let local_pol = staged.policies.get(tenant);
+            let local_lc = staged.last_change.get(tenant).copied();
+            let (local_idx, local_ts) = match (local_lc, local_pol) {
+                (Some((idx, ts)), _) => (idx, ts),
+                (None, Some(p)) => (None, p.updated_ns),
+                (None, None) => (None, 0),
+            };
+
+            let copy_wins = if local_lc.is_none() && local_pol.is_none() {
+                true
+            } else if geo_policy_opt_rule_eq(local_pol, copy_pol) {
+                !local_idx.is_some_and(|li| {
+                    li <= applied_index_before && copy_idx.is_none_or(|ci| li > ci)
+                })
+            } else if copy_idx.is_some_and(|ci| ci > applied_index_before) {
+                true
+            } else {
+                match (local_idx, copy_idx) {
+                    (Some(li), Some(ci)) => ci >= li,
+                    _ => copy_ts >= local_ts,
+                }
+            };
+
+            if copy_wins {
+                match copy_pol {
+                    Some(p) => {
+                        staged.policies.insert(tenant.clone(), p.clone());
+                    }
+                    None => {
+                        staged.policies.remove(tenant);
+                    }
+                }
+                match copy_lc {
+                    Some(lc) => {
+                        staged.last_change.insert(tenant.clone(), lc);
+                    }
+                    None => {
+                        staged.last_change.remove(tenant);
+                    }
+                }
+            }
+        }
+
+        enforce_dropped_last_change_cap(
+            &mut staged,
+            MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+            None,
+        );
+
+        let all_policy_tenants: BTreeSet<&String> = before_policies
+            .keys()
+            .chain(staged.policies.keys())
+            .chain(copy_policies.keys())
+            .collect();
+        let mut changed_or_removed = Vec::new();
+        let mut local_kept_diff = Vec::new();
+        for tenant in all_policy_tenants {
+            let before = before_policies.get(tenant);
+            let after = staged.policies.get(tenant);
+            let copy = copy_policies.get(tenant);
+            if !geo_policy_opt_rule_eq(after, before) {
+                changed_or_removed.push(tenant.clone());
+            }
+            if !geo_policy_opt_rule_eq(after, copy) {
+                local_kept_diff.push(tenant.clone());
+            }
+        }
+        let kept_diff_from_copy = !local_kept_diff.is_empty()
+            || staged.policies != copy_policies
+            || staged.last_change != copy_last_change;
+
+        let state_changed = staged.policies != g.policies
+            || staged.last_change != g.last_change
+            || staged.default_deny_unregistered != g.default_deny_unregistered;
+        let has_any_state = !staged.policies.is_empty() || !staged.last_change.is_empty();
+
+        let mut attached = false;
+        if let Some(ref path) = self.catalog_path {
+            if state_changed || override_default_deny.is_some() {
+                let sealed = self.serialize_with_eviction(&mut staged, None)?;
+                atomic_write_file_0600(path, &sealed)?;
+            }
+        } else if has_any_state
+            && let Some((path, key_ring)) = attach_disk_if_non_empty
+        {
+            staged.key_ring = key_ring;
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
+            atomic_write_file_0600(&path, &sealed)?;
+            self.catalog_path = Some(path);
+            attached = true;
+        }
+
+        let merged_policies: Vec<GeoResidencyPolicy> = staged.policies.values().cloned().collect();
+        let has_last_change = !staged.last_change.is_empty();
+        let gen_changed = staged.policies != g.policies
+            || staged.default_deny_unregistered != g.default_deny_unregistered;
+        *g = staged;
+        if gen_changed {
+            self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        }
+        Ok((
+            GeoSnapshotMergeOutcome {
+                merged_policies,
+                has_last_change,
+                changed_or_removed,
+                local_kept_diff,
+                kept_diff_from_copy,
+            },
+            attached,
+        ))
+    }
+
+    /// Test helper: inspect the current `last_change` map.
+    #[cfg(test)]
+    pub(crate) fn last_change_for_test(&self) -> BTreeMap<String, (Option<u64>, u64)> {
+        self.inner
+            .read()
+            .map(|g| g.last_change.clone())
+            .unwrap_or_default()
+    }
+
+    /// Test helper: seed fixed policy and `last_change` entries directly (and persist if
+    /// disk-backed) without depending on wall-clock timestamps.
+    #[cfg(test)]
+    pub(crate) fn seed_snapshot_state_for_test(
+        &mut self,
+        policies: Vec<GeoResidencyPolicy>,
+        last_change: BTreeMap<String, (Option<u64>, u64)>,
+        attach_disk: Option<(PathBuf, Option<KeyRing>)>,
+    ) -> Result<()> {
+        let next_policies = normalize_geo_policy_map(policies)?;
+        let next_lc = normalize_geo_last_change_map(last_change)?;
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut staged = g.clone();
+        staged.policies = next_policies;
+        staged.last_change = next_lc;
+        enforce_dropped_last_change_cap(
+            &mut staged,
+            MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+            None,
+        );
+        if let Some(ref path) = self.catalog_path {
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
+            atomic_write_file_0600(path, &sealed)?;
+        } else if let Some((path, key_ring)) = attach_disk {
+            staged.key_ring = key_ring;
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
+            atomic_write_file_0600(&path, &sealed)?;
+            self.catalog_path = Some(path);
+        }
+        *g = staged;
+        self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        Ok(())
     }
 
     /// Lookup a tenant's registered geo-residency policy (canonical case-insensitive lookup).
@@ -2286,10 +2878,7 @@ impl GeoResidencyRegistry {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let sealed = serialize_geo_registry_with_eviction(
-            &mut g,
-            self.violations_blocked.load(AtomicOrdering::Relaxed),
-        )?;
+        let sealed = self.serialize_with_eviction(&mut g, None)?;
         atomic_write_file_0600(path, &sealed)
     }
 }
@@ -2671,7 +3260,8 @@ pub(crate) struct WanSpanDeleteTarget {
     pub(crate) tenant_id: String,
     pub(crate) lww_key: SpanLwwKey,
     /// Compact payload-free tombstone preserved when the erased span carried a scoped identity
-    /// (`rls_tenant_scope` or `raw_span_id`). Unscoped spans travel as `WanRecordOp::SpanDelete`.
+    /// (`rls_tenant_scope` or `raw_span_id`) or a tenant spelling that differs from the
+    /// lower-case `tenant_id`. Lower-case unscoped spans travel as `WanRecordOp::SpanDelete`.
     pub(crate) scoped_tombstone: Option<Span>,
 }
 
@@ -2765,33 +3355,36 @@ impl WanSpanDeleteTarget {
     fn build_std_target(span: &Span, tenant_id: String) -> Option<Self> {
         let tenant_id = validate_tenant_id(&tenant_id).ok()?;
         let lww_key = span.lww_key();
-        let scoped_tombstone =
-            if span.rls_tenant_scope().is_some() || span.raw_span_id().is_some() {
-                let mut attrs = BTreeMap::new();
-                attrs.insert("tenant_id".into(), JsonValue::String(tenant_id.clone()));
-                for k in [
-                    ATTR_RAW_TRACE_ID,
-                    ATTR_RAW_SPAN_ID,
-                    ATTR_RAW_PARENT_SPAN_ID,
-                    ATTR_RLS_TENANT_SCOPE,
-                ] {
-                    if let Some(v) = span.attributes.get(k) {
-                        attrs.insert(k.to_string(), v.clone());
-                    }
+        let tenant_scope = span.tenant_scope();
+        let scoped_tombstone = if span.rls_tenant_scope().is_some()
+            || span.raw_span_id().is_some()
+            || tenant_scope != tenant_id
+        {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("tenant_id".into(), JsonValue::String(tenant_scope));
+            for k in [
+                ATTR_RAW_TRACE_ID,
+                ATTR_RAW_SPAN_ID,
+                ATTR_RAW_PARENT_SPAN_ID,
+                ATTR_RLS_TENANT_SCOPE,
+            ] {
+                if let Some(v) = span.attributes.get(k) {
+                    attrs.insert(k.to_string(), v.clone());
                 }
-                attrs.insert("is_deleted".into(), JsonValue::Bool(true));
-                Some(Span {
-                    trace_id: span.trace_id,
-                    span_id: span.span_id,
-                    parent_span_id: span.parent_span_id,
-                    start_ns: span.start_ns,
-                    end_ns: span.end_ns,
-                    attributes: attrs,
-                    ..Span::default()
-                })
-            } else {
-                None
-            };
+            }
+            attrs.insert("is_deleted".into(), JsonValue::Bool(true));
+            Some(Span {
+                trace_id: span.trace_id,
+                span_id: span.span_id,
+                parent_span_id: span.parent_span_id,
+                start_ns: span.start_ns,
+                end_ns: span.end_ns,
+                attributes: attrs,
+                ..Span::default()
+            })
+        } else {
+            None
+        };
         Some(Self {
             trace_id: span.trace_id,
             span_id: span.span_id,
@@ -4786,6 +5379,36 @@ impl HeldRecordStore {
         Ok((frame, json_len))
     }
 
+    fn encode_record_frame_if_fits(
+        &self,
+        kind: HeldKind,
+        rec: &WanWalRecord,
+        max_json_bytes: u64,
+    ) -> Option<(Vec<u8>, usize)> {
+        let json_bytes = rec.to_json().to_canonical_string().into_bytes();
+        let json_len = json_bytes.len();
+        if (json_len as u64) > max_json_bytes {
+            return None;
+        }
+        let mut inner = Vec::with_capacity(2 + json_len);
+        inner.push(HELD_FRAME_RECORD);
+        inner.push(kind as u8);
+        inner.extend_from_slice(&json_bytes);
+        let sealed = seal_state_file(
+            TWLH_HELD_MAGIC,
+            TWLH_AEAD_AAD,
+            &inner,
+            self.key_ring.as_ref(),
+            self.max_sealed_frame_bytes(),
+        )
+        .ok()?;
+        let len_u32 = u32::try_from(sealed.len()).ok()?;
+        let mut frame = Vec::with_capacity(4 + sealed.len());
+        frame.extend_from_slice(&len_u32.to_le_bytes());
+        frame.extend_from_slice(&sealed);
+        Some((frame, json_len))
+    }
+
     fn encode_overflow_frame(&self, overflow_total: u64) -> Result<Vec<u8>> {
         let mut inner = [0u8; 9];
         inner[0] = HELD_FRAME_OVERFLOW;
@@ -5047,13 +5670,14 @@ impl HeldRecordStore {
         Ok(out)
     }
 
-    fn append_records(&mut self, items: &[(HeldKind, WanWalRecord)]) -> Result<(usize, u64)> {
+    fn append_records(&mut self, items: &[(HeldKind, WanWalRecord)]) -> Result<(usize, u64, u64)> {
         if items.is_empty() {
-            return Ok((0, 0));
+            return Ok((0, 0, 0));
         }
         let now_ns = now_unix_nanos().max(1);
         let mut added = 0usize;
         let mut overflow_added = 0u64;
+        let mut texts_not_sent = 0u64;
         let mut staged_frames: Vec<u8> = Vec::new();
         let mut staged_mem: Vec<(HeldKind, WanWalRecord, usize)> = Vec::new();
 
@@ -5062,28 +5686,43 @@ impl HeldRecordStore {
             if self.seen_keys.contains(&key) {
                 continue;
             }
-            let (frame, json_len) = match self.encode_record_frame(*kind, rec) {
-                Ok(pair) => pair,
-                Err(_) => {
-                    self.overflow_dropped = self.overflow_dropped.saturating_add(1);
-                    overflow_added = overflow_added.saturating_add(1);
-                    continue;
-                }
-            };
-            if self.record_count >= self.max_records
-                || self.data_bytes.saturating_add(json_len as u64) > self.max_bytes
-            {
+            if self.record_count >= self.max_records {
                 self.overflow_dropped = self.overflow_dropped.saturating_add(1);
                 overflow_added = overflow_added.saturating_add(1);
                 continue;
             }
-            self.record_meta(*kind, rec, json_len, now_ns);
-            if self.path.is_some() {
-                staged_frames.extend_from_slice(&frame);
-            } else {
-                staged_mem.push((*kind, rec.clone(), json_len));
+            let remaining_bytes = self.max_bytes.saturating_sub(self.data_bytes);
+            if let Some((frame, json_len)) =
+                self.encode_record_frame_if_fits(*kind, rec, remaining_bytes)
+            {
+                self.record_meta(*kind, rec, json_len, now_ns);
+                if self.path.is_some() {
+                    staged_frames.extend_from_slice(&frame);
+                } else {
+                    staged_mem.push((*kind, rec.clone(), json_len));
+                }
+                added += 1;
+                continue;
             }
-            added += 1;
+            // When a span record with loaded texts does not fit in the holding store, drop only
+            // its four text payloads, clear their bits in the partial mask, and hold the small
+            // metadata record instead of dropping the entire span.
+            if let Some((stripped_rec, stripped_count)) = strip_wan_record_texts(rec)
+                && let Some((frame, json_len)) =
+                    self.encode_record_frame_if_fits(*kind, &stripped_rec, remaining_bytes)
+            {
+                self.record_meta(*kind, &stripped_rec, json_len, now_ns);
+                if self.path.is_some() {
+                    staged_frames.extend_from_slice(&frame);
+                } else {
+                    staged_mem.push((*kind, stripped_rec, json_len));
+                }
+                added += 1;
+                texts_not_sent = texts_not_sent.saturating_add(stripped_count);
+                continue;
+            }
+            self.overflow_dropped = self.overflow_dropped.saturating_add(1);
+            overflow_added = overflow_added.saturating_add(1);
         }
 
         if let Some(ref path) = self.path {
@@ -5110,7 +5749,7 @@ impl HeldRecordStore {
         } else {
             self.in_mem.extend(staged_mem);
         }
-        Ok((added, overflow_added))
+        Ok((added, overflow_added, texts_not_sent))
     }
 
     fn replace_retained(&mut self, kept: Vec<(HeldKind, WanWalRecord)>) -> Result<()> {
@@ -5407,6 +6046,62 @@ impl PeerOutboundState {
     }
 }
 
+/// Remove the four text payloads from a `SpanUpsert` record, clear their corresponding bits in
+/// the span's partial mask, and return the compact record along with the count of non-empty texts
+/// removed. Returns `None` when the record is not a span upsert or carries none of the four texts.
+fn strip_wan_record_texts(rec: &WanWalRecord) -> Option<(WanWalRecord, u64)> {
+    let WanRecordOp::SpanUpsert { span } = &rec.op else {
+        return None;
+    };
+    let has_input = !span.input_messages.is_empty();
+    let has_output = !span.output_text.is_empty();
+    let has_tool_args = !span.tool_args.is_empty();
+    let has_tool_result = !span.tool_result.is_empty();
+    if !(has_input || has_output || has_tool_args || has_tool_result) {
+        return None;
+    }
+    let mut stripped = rec.clone();
+    let WanRecordOp::SpanUpsert { ref mut span } = stripped.op else {
+        unreachable!();
+    };
+    let mut cleared_bits: u64 = 0;
+    let mut stripped_count: u64 = 0;
+    if has_input {
+        span.input_messages = Vec::new();
+        cleared_bits |= crate::model::span::PartialSpanMask::BIT_INPUT;
+        stripped_count += 1;
+    }
+    if has_output {
+        span.output_text = String::new();
+        cleared_bits |= crate::model::span::PartialSpanMask::BIT_OUTPUT_TEXT;
+        stripped_count += 1;
+    }
+    if has_tool_args {
+        span.tool_args = String::new();
+        cleared_bits |= crate::model::span::PartialSpanMask::BIT_TOOL_ARGS;
+        stripped_count += 1;
+    }
+    if has_tool_result {
+        span.tool_result = String::new();
+        cleared_bits |= crate::model::span::PartialSpanMask::BIT_TOOL_RESULT;
+        stripped_count += 1;
+    }
+    let mut mask = span
+        .partial_mask()
+        .unwrap_or_else(crate::model::span::PartialSpanMask::full);
+    let orig = mask.present;
+    mask.present &= !cleared_bits;
+    if mask.present != orig {
+        span.set_partial_mask(Some(&mask));
+    }
+    Some((stripped, stripped_count))
+}
+
+fn sync_has_peers(has_peers: &AtomicBool, st: &WanStreamState) {
+    let any_streaming = st.peers.values().any(|p| !p.needs_resync);
+    has_peers.store(any_streaming, AtomicOrdering::Release);
+}
+
 fn peer_retention_floor_seq(p: &PeerOutboundState, durable: bool) -> u64 {
     if durable {
         p.acked_seq.saturating_add(1)
@@ -5458,7 +6153,11 @@ struct WanStreamState {
 /// queued frame then holds the only copy that matters. A peer that would hold more than
 /// `max_retained_bytes` is marked as needing a full resync and stops holding log space. With
 /// no peer left to hold records, the log is trimmed to the cap.
-fn release_outbound_log(st: &mut WanStreamState, max_retained_bytes: u64) {
+fn release_outbound_log(
+    st: &mut WanStreamState,
+    max_retained_bytes: u64,
+    has_peers: &AtomicBool,
+) {
     let durable = st.log.is_durable();
     let end = st.log.end_offset();
     let mut changed: Vec<RegionId> = Vec::new();
@@ -5504,6 +6203,7 @@ fn release_outbound_log(st: &mut WanStreamState, max_retained_bytes: u64) {
     if let Err(e) = res {
         eprintln!("[trajectdb] WAN outbound log release error: {e}");
     }
+    sync_has_peers(has_peers, st);
 }
 
 /// Append the record of a local span write to the outbound log. When the write is already
@@ -5615,9 +6315,14 @@ pub struct WanReplicationStream {
     /// by the engine while it holds an engine write/flush gate (which must not wait on `state`)
     /// and drained under `state` by [`WanReplicationStream::flush_staged_local_spans`].
     staged: Mutex<Vec<StagedLocalWanEvent>>,
+    /// Whether at least one peer region has been registered on this stream.
+    has_peers: AtomicBool,
     /// Count of local spans dropped before entering the outbound WAN log (missing/invalid tenant
     /// attributes or local write residency denial).
     enqueue_dropped_records: AtomicU64,
+    /// Count of edge-pushed span texts omitted from outbound WAN records (exceeded per-span/push
+    /// size budget or could not be read from local storage).
+    texts_not_sent: AtomicU64,
     /// Count of inbound records quarantined/skipped due to span tenant mismatch/ambiguity.
     inbound_records_quarantined: AtomicU64,
 }
@@ -5757,7 +6462,9 @@ impl WanReplicationStream {
                 residency_block_dedup: HashMap::new(),
             }),
             staged: Mutex::new(Vec::new()),
+            has_peers: AtomicBool::new(false),
             enqueue_dropped_records: AtomicU64::new(0),
+            texts_not_sent: AtomicU64::new(0),
             inbound_records_quarantined: AtomicU64::new(0),
         })
     }
@@ -5766,9 +6473,32 @@ impl WanReplicationStream {
         &self.local_region
     }
 
+    /// Returns `true` when at least one registered remote peer region is streaming
+    /// (peers marked `needs_resync` are treated like no peer).
+    pub fn has_peers(&self) -> bool {
+        self.has_peers.load(AtomicOrdering::Acquire)
+    }
+
+    /// Configured per-peer outbound log retention cap in bytes (`0` means uncapped).
+    pub fn max_retained_bytes(&self) -> u64 {
+        self.max_retained_bytes
+    }
+
     /// Cumulative count of local spans dropped before entering the outbound WAN log.
     pub fn enqueue_dropped_records(&self) -> u64 {
         self.enqueue_dropped_records.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Cumulative count of edge-pushed span texts omitted from outbound WAN records.
+    pub fn texts_not_sent(&self) -> u64 {
+        self.texts_not_sent.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn record_texts_not_sent(&self, count: u64) {
+        if count > 0 {
+            self.texts_not_sent
+                .fetch_add(count, AtomicOrdering::Relaxed);
+        }
     }
 
     /// Cumulative count of inbound records quarantined/skipped on tenant mismatch or invalidity.
@@ -5783,17 +6513,23 @@ impl WanReplicationStream {
     /// marker is queued as a tombstone, so the peer deletes the row instead of storing it.
     /// With a durable outbound log the records are synced to disk before this returns.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
+        let mut cleaned: Vec<Span> = spans.to_vec();
+        for sp in &mut cleaned {
+            sp.clear_loaded_text_pointers();
+        }
         let mut st = self
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.drain_staged_events_locked(&mut st)?;
-        self.enqueue_local_spans_locked(&mut st, spans)
+        self.enqueue_local_spans_locked(&mut st, &cleaned)
     }
 
     /// Hold committed local span changes (live versions and tombstones) for
     /// [`Self::flush_staged_local_spans`]. Never waits on the stream state, so the engine can
     /// call it while holding its write or flush gates; the staging order is the commit order.
+    /// Takes only rows the engine has just committed; callers should use
+    /// [`Self::enqueue_local_spans`].
     pub fn stage_local_spans(&self, spans: Vec<Span>) {
         if spans.is_empty() {
             return;
@@ -6121,7 +6857,7 @@ impl WanReplicationStream {
         }
         self.bound_conflict_table(st);
         if !records.is_empty() || scrubbed_any {
-            release_outbound_log(st, self.max_retained_bytes);
+            release_outbound_log(st, self.max_retained_bytes, &self.has_peers);
         }
         Ok(records.len())
     }
@@ -6214,6 +6950,7 @@ impl WanReplicationStream {
             }
             let stored_ver = raw_span.lww_version();
             let mut span = raw_span.clone();
+            span.unmark_unloaded_texts();
             span.attributes.remove(ATTR_GEO_TENANT_COL);
             span.attributes.remove(ATTR_WAN_TENANT_PROVENANCE);
             if is_custom_oidc_only
@@ -6302,22 +7039,19 @@ impl WanReplicationStream {
             return Err(err);
         }
         if !records.is_empty() {
-            release_outbound_log(st, self.max_retained_bytes);
+            release_outbound_log(st, self.max_retained_bytes, &self.has_peers);
         }
         Ok(records.len())
     }
 
-    /// When span entries were evicted from the conflict table and `rec`'s key is missing,
-    /// re-read the winning stamp stored on the span (its `_geo_*` attributes) into `staged`.
+    /// When `rec`'s key is missing from the conflict table, re-read the winning stamp and
+    /// version stored on the matching span (its `_geo_*` attributes and `_version`) into `staged`.
     fn hydrate_span_conflict_entry(
         &self,
         st: &WanStreamState,
         staged: &mut HashMap<ConflictKey, ResolvedEntry>,
         rec: &WanWalRecord,
     ) {
-        if st.conflict_evictions == 0 && !rec.stamp.is_deleted {
-            return;
-        }
         let key = rec.conflict_key();
         if matches!(key, ConflictKey::TableRow { .. })
             || staged.contains_key(&key)
@@ -6325,25 +7059,21 @@ impl WanReplicationStream {
         {
             return;
         }
-        let trace_id = match &key {
-            ConflictKey::Span { trace_id, .. } => *trace_id,
-            ConflictKey::ScopedSpan { key: k, .. } => k.trace_id,
-            ConflictKey::TableRow { .. } => return,
+        let target_lww_key = match &rec.op {
+            WanRecordOp::SpanUpsert { span } => span.lww_key(),
+            WanRecordOp::SpanDelete { trace_id, span_id } => SpanLwwKey {
+                tenant_scope: rec.tenant_id.trim().to_ascii_lowercase(),
+                trace_id: *trace_id,
+                span_id: *span_id,
+                raw_span_id: None,
+            },
+            _ => return,
         };
-        let Ok(spans) = self.db.get_trace_spans(&trace_id) else {
+        let Ok(spans) = self.db.get_trace_spans(&target_lww_key.trace_id) else {
             return;
         };
         for sp in &spans {
-            let matches_key = match &key {
-                ConflictKey::Span { span_id, .. } => {
-                    sp.span_id == *span_id
-                        && sp.rls_tenant_scope().is_none()
-                        && sp.raw_span_id().is_none()
-                }
-                ConflictKey::ScopedSpan { key: k, .. } => sp.lww_key() == *k,
-                ConflictKey::TableRow { .. } => false,
-            };
-            if !matches_key {
+            if sp.lww_key() != target_lww_key {
                 continue;
             }
             if let Some(stamp) = stored_span_stamp(sp) {
@@ -6485,6 +7215,7 @@ impl WanReplicationStream {
             eprintln!("[trajectdb] WAN peer '{peer_region}' needs a full resync but the cursor could not be persisted: {e}");
         }
         st.peers.insert(peer_region, p);
+        sync_has_peers(&self.has_peers, &st);
         Ok(())
     }
 
@@ -6858,7 +7589,7 @@ impl WanReplicationStream {
         p.acked_seq = next.saturating_sub(1);
         p.acked_offset = end;
         self.persist_outbound_cursor(&mut st, peer)?;
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok(())
     }
 
@@ -7085,8 +7816,8 @@ impl WanReplicationStream {
         let mut staged_conflicts = HashMap::new();
         let mut staged_stats = st.conflict_stats.clone();
         // A fresh tick is above every stamp this node has observed, so only an explicit
-        // timestamp can lose to an evicted entry and needs the stamp stored on the span.
-        if explicit_hlc_ts_ns.is_some() {
+        // timestamp can lose to an evicted entry or need the stored version for a local delete.
+        if explicit_hlc_ts_ns.is_some() && (st.conflict_evictions > 0 || record.stamp.is_deleted) {
             self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, &record);
         }
         let db_span = resolve_and_prepare_span_staged(
@@ -7110,7 +7841,7 @@ impl WanReplicationStream {
             st.conflict_table.insert(k, v);
         }
         self.bound_conflict_table(&mut st);
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok((stamp, record))
     }
 
@@ -7195,7 +7926,7 @@ impl WanReplicationStream {
             st.conflict_table.insert(k, v);
         }
         self.bound_conflict_table(&mut st);
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok((stamp, record))
     }
 
@@ -7255,7 +7986,7 @@ impl WanReplicationStream {
         };
         apply_table_row_record(&mut st, &record);
         st.log.append(std::slice::from_ref(&record))?;
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok((stamp, record))
     }
 
@@ -7313,7 +8044,7 @@ impl WanReplicationStream {
         };
         apply_table_row_record(&mut st, &record);
         st.log.append(std::slice::from_ref(&record))?;
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok((stamp, record))
     }
 
@@ -7602,8 +8333,9 @@ impl WanReplicationStream {
                 let mut overflow_added = 0u64;
                 if !new_held.is_empty() {
                     let p = st.peers.get_mut(peer_region).unwrap();
-                    let (_added, ov) = p.held.append_records(&new_held)?;
+                    let (_added, ov, held_texts_not_sent) = p.held.append_records(&new_held)?;
                     overflow_added = ov;
+                    self.record_texts_not_sent(held_texts_not_sent);
                 }
 
                 if batch_records.is_empty()
@@ -7688,7 +8420,7 @@ impl WanReplicationStream {
             return Err(e);
         }
         // Release the outbound records no registered peer still needs.
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         if any_violation_audit {
             let _ = self.registry.save();
         }
@@ -7769,8 +8501,9 @@ impl WanReplicationStream {
             let mut overflow_added = 0u64;
             if !to_hold.is_empty() {
                 let p = st.peers.get_mut(peer_region).unwrap();
-                let (_added, ov) = p.held.append_records(&to_hold)?;
+                let (_added, ov, held_texts_not_sent) = p.held.append_records(&to_hold)?;
                 overflow_added = ov;
+                self.record_texts_not_sent(held_texts_not_sent);
             }
             let p = st.peers.get_mut(peer_region).unwrap();
             p.records_filtered_residency = p
@@ -7949,7 +8682,7 @@ impl WanReplicationStream {
                 p.last_error = Some(format!("outbound cursor could not be persisted: {e}"));
             }
         }
-        release_outbound_log(&mut st, self.max_retained_bytes);
+        release_outbound_log(&mut st, self.max_retained_bytes, &self.has_peers);
         Ok(())
     }
 
@@ -8899,9 +9632,18 @@ impl WanReplicationStream {
         let mut staged_table_ops: Vec<StagedTableOp> = Vec::new();
         let mut staged_stats = st.conflict_stats.clone();
 
+        let frame_delete_keys: HashSet<ConflictKey> = allowed_records
+            .iter()
+            .filter(|(rec, _)| {
+                matches!(&rec.op, WanRecordOp::SpanDelete { .. })
+                    || (matches!(&rec.op, WanRecordOp::SpanUpsert { .. }) && rec.stamp.is_deleted)
+            })
+            .map(|(rec, _)| rec.conflict_key())
+            .collect();
         let mut spans_to_ingest: Vec<Span> = Vec::new();
         let mut span_wan_tenants: Vec<String> = Vec::new();
         let mut proven_winners: HashSet<SpanLwwKey> = HashSet::new();
+        let mut seen_span_keys: HashSet<SpanLwwKey> = HashSet::new();
         let mut span_conflict_keys: Vec<(SpanLwwKey, ConflictKey)> = Vec::new();
         let mut applied_records = 0u64;
         let mut conflicts_resolved = 0u64;
@@ -8928,7 +9670,11 @@ impl WanReplicationStream {
             let prev_lost = staged_stats.conflicts_lost;
             match &rec.op {
                 WanRecordOp::SpanUpsert { .. } | WanRecordOp::SpanDelete { .. } => {
-                    self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, rec);
+                    let ck = rec.conflict_key();
+                    let has_delete_in_frame = frame_delete_keys.contains(&ck);
+                    if has_delete_in_frame || st.conflict_evictions > 0 {
+                        self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, rec);
+                    }
                     let (sp_opt, was_proven_winner) = resolve_and_prepare_span_staged_ex(
                         &st.conflict_table,
                         &mut staged_conflicts,
@@ -8937,10 +9683,19 @@ impl WanReplicationStream {
                     )?;
                     if let Some(sp) = sp_opt {
                         let lww_key = sp.lww_key();
-                        if was_proven_winner {
+                        if has_delete_in_frame {
+                            // For a span that has a delete in this frame, only treat it as a
+                            // proven winner when its first kept record beat an existing
+                            // conflict-table entry so a later record beating an earlier record
+                            // from the same frame does not override a newer local row after
+                            // restart.
+                            if seen_span_keys.insert(lww_key.clone()) && was_proven_winner {
+                                proven_winners.insert(lww_key.clone());
+                            }
+                        } else if was_proven_winner {
                             proven_winners.insert(lww_key.clone());
                         }
-                        span_conflict_keys.push((lww_key, rec.conflict_key()));
+                        span_conflict_keys.push((lww_key, ck));
                         spans_to_ingest.push(sp);
                         span_wan_tenants.push(rec_tenant.clone());
                         applied_records += 1;
@@ -10100,6 +10855,17 @@ impl WanReplicationMesh {
         &self.stream
     }
 
+    /// Returns `true` when at least one registered remote peer region is streaming
+    /// (peers marked `needs_resync` are treated like no peer).
+    pub fn has_peers(&self) -> bool {
+        self.stream.has_peers()
+    }
+
+    /// Configured per-peer outbound log retention cap in bytes (`0` means uncapped).
+    pub fn max_retained_bytes(&self) -> u64 {
+        self.stream.max_retained_bytes()
+    }
+
     /// Add a remote active-active peer region endpoint.
     pub fn add_peer(
         &self,
@@ -10149,6 +10915,8 @@ impl WanReplicationMesh {
     }
 
     /// Hold committed local span changes for [`Self::flush_staged_local_spans`].
+    /// Takes only rows the engine has just committed; callers should use
+    /// [`Self::enqueue_local_spans`].
     pub fn stage_local_spans(&self, spans: Vec<Span>) {
         self.stream.stage_local_spans(spans);
     }
@@ -13153,6 +13921,266 @@ mod tests {
     }
 
     #[test]
+    fn wan_delete_under_tombstone_notifies_peer_iff_no_visible_version_survives() {
+        let parse_span = |raw: &str| {
+            Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap()
+        };
+        let open_pair = |tag: &str| {
+            let dir_a = tra85_dir(&format!("{tag}_a"));
+            let dir_b = tra85_dir(&format!("{tag}_b"));
+            let us = RegionId::new("us-east-1").unwrap();
+            let eu = RegionId::new("eu-west-1").unwrap();
+            let make_cfg = |dir: &Path| {
+                let mut cfg = crate::DbConfig::new(dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg
+            };
+            let db_a = Arc::new(TrajectDb::open(make_cfg(&dir_a)).unwrap());
+            let db_b = Arc::new(TrajectDb::open(make_cfg(&dir_b)).unwrap());
+            let make_reg = || {
+                let reg = Arc::new(GeoResidencyRegistry::new());
+                reg.upsert_policy(
+                    GeoResidencyPolicy::active_active(
+                        "global-saas",
+                        us.clone(),
+                        vec![eu.clone()],
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                reg
+            };
+            let mesh_a = Arc::new(
+                WanReplicationMesh::start(
+                    "127.0.0.1:0",
+                    Arc::clone(&db_a),
+                    make_reg(),
+                    WanStreamConfig::new(us.clone())
+                        .with_outbound_log_dir(dir_a.join("wan_outbound")),
+                    WanAuthConfig::default(),
+                )
+                .unwrap(),
+            );
+            let mesh_b = Arc::new(
+                WanReplicationMesh::start(
+                    "127.0.0.1:0",
+                    Arc::clone(&db_b),
+                    make_reg(),
+                    WanStreamConfig::new(eu.clone())
+                        .with_outbound_log_dir(dir_b.join("wan_outbound")),
+                    WanAuthConfig::default(),
+                )
+                .unwrap(),
+            );
+            mesh_a
+                .add_peer(
+                    eu.clone(),
+                    mesh_b.local_addr().unwrap().to_string(),
+                    WanAuthConfig::default(),
+                )
+                .unwrap();
+            db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+            db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+            (dir_a, dir_b, eu, db_a, db_b, mesh_a, mesh_b)
+        };
+        let count_where = |db: &TrajectDb, pred: &str| -> i64 {
+            db.query(&format!("SELECT COUNT(*) FROM spans WHERE {pred}"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+
+        // Case 1a (`hidden_multi_keys`, `visible_survives == false`):
+        // v1 -> is_deleted v2 -> resend without `_version` -> DELETE on region A must notify
+        // region B so BOTH regions show 0 rows.
+        {
+            let (dir_a, dir_b, eu, db_a, db_b, mesh_a, mesh_b) = open_pair("wan_hidden_multi");
+            let tid = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+            let sid = "a1a1a1a1a1a1a1a1";
+
+            let v1 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_ghost_multi","status":"OK","start_ns":1700000001000000000,"_version":1,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let del_v2 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let resent_v0 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_ghost_multi","status":"OK","start_ns":1700000001200000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+
+            db_a.ingest_spans(vec![v1]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            db_a.ingest_spans(vec![del_v2]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            // VACUUM region B so B compacts away v1+v2 (leaving durable tombstone tv=2 with
+            // lww_read_dedup_needed=false); keep v1+v2 on region A so A takes hidden_multi_keys.
+            db_b.query("VACUUM").unwrap();
+
+            db_a.ingest_spans(vec![resent_v0]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_ghost_multi'"), 0);
+            assert_eq!(
+                count_where(&db_b, "name = 'wan_ghost_multi'"),
+                1,
+                "region B shows the versionless resend until region A replicates the DELETE"
+            );
+
+            db_a.query("DELETE FROM spans WHERE name = 'wan_ghost_multi'")
+                .unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_ghost_multi'"), 0);
+            assert_eq!(
+                count_where(&db_b, "name = 'wan_ghost_multi'"),
+                0,
+                "region B must show nothing after region A deletes hidden span with no surviving visible version"
+            );
+
+            drop(mesh_a);
+            drop(mesh_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir_a);
+            let _ = fs::remove_dir_all(&dir_b);
+        }
+
+        // Case 1b (`hidden_unique_ids`):
+        // Both regions VACUUM after v1 + is_deleted v2; region A has an unrelated duplicate span
+        // so `lww_read_dedup_needed` stays true while the resent versionless span occurs once.
+        // DELETE on region A must still notify region B so BOTH regions show 0 rows.
+        {
+            let (dir_a, dir_b, eu, db_a, db_b, mesh_a, mesh_b) = open_pair("wan_hidden_unique");
+            let tid = "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2";
+            let sid = "a2a2a2a2a2a2a2a2";
+            let dup_tid = "a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9";
+            let dup_sid = "a9a9a9a9a9a9a9a9";
+
+            let v1 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_ghost_unique","status":"OK","start_ns":1700000001000000000,"_version":1,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let del_v2 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let resent_v0 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_ghost_unique","status":"OK","start_ns":1700000001200000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+
+            db_a.ingest_spans(vec![v1]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            db_a.ingest_spans(vec![del_v2]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            db_a.query("VACUUM").unwrap();
+            db_b.query("VACUUM").unwrap();
+
+            // Unrelated 2-part span keeps `lww_read_dedup_needed` enabled on region A while
+            // `resent_v0` has only 1 stored row (routing through `hidden_unique_ids`).
+            let dup_p1 = parse_span(&format!(
+                r#"{{"trace_id":"{dup_tid}","span_id":"{dup_sid}","name":"dup_keeper","status":"OK","start_ns":1700000001000000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let dup_p2 = parse_span(&format!(
+                r#"{{"trace_id":"{dup_tid}","span_id":"{dup_sid}","status":"ERROR","start_ns":1700000001050000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            db_a.ingest_spans(vec![dup_p1]).unwrap();
+            db_a.flush().unwrap();
+            db_a.ingest_spans(vec![dup_p2]).unwrap();
+            db_a.flush().unwrap();
+
+            db_a.ingest_spans(vec![resent_v0]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_ghost_unique'"), 0);
+            assert_eq!(count_where(&db_b, "name = 'wan_ghost_unique'"), 1);
+
+            db_a.query("DELETE FROM spans WHERE name = 'wan_ghost_unique'")
+                .unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_ghost_unique'"), 0);
+            assert_eq!(
+                count_where(&db_b, "name = 'wan_ghost_unique'"),
+                0,
+                "region B must show nothing after region A deletes hidden_unique_ids span"
+            );
+
+            drop(mesh_a);
+            drop(mesh_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir_a);
+            let _ = fs::remove_dir_all(&dir_b);
+        }
+
+        // Case 2 (`hidden_multi_keys`, `visible_survives == true`):
+        // v1 (`name = 'wan_old_hidden'`) -> is_deleted v2 -> visible v3 (`name = 'wan_live_keep'`).
+        // DELETE matching hidden v1 on region A must NOT delete v3 on region B.
+        {
+            let (dir_a, dir_b, eu, db_a, db_b, mesh_a, mesh_b) = open_pair("wan_hidden_survive");
+            let tid = "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3";
+            let sid = "a3a3a3a3a3a3a3a3";
+
+            let v1 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_old_hidden","status":"OK","start_ns":1700000001000000000,"_version":1,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let del_v2 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let live_v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_live_keep","status":"ERROR","start_ns":1700000001200000000,"_version":3,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+
+            db_a.ingest_spans(vec![v1]).unwrap();
+            db_a.flush().unwrap();
+            db_a.ingest_spans(vec![del_v2]).unwrap();
+            db_a.flush().unwrap();
+            db_a.ingest_spans(vec![live_v3]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_live_keep'"), 1);
+            assert_eq!(count_where(&db_b, "name = 'wan_live_keep'"), 1);
+
+            db_a.query("DELETE FROM spans WHERE name = 'wan_old_hidden'")
+                .unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_live_keep'"), 1);
+            assert_eq!(
+                count_where(&db_b, "name = 'wan_live_keep'"),
+                1,
+                "region B must keep the surviving visible v3 span when region A cleans up hidden v1"
+            );
+
+            drop(mesh_a);
+            drop(mesh_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir_a);
+            let _ = fs::remove_dir_all(&dir_b);
+        }
+    }
+
+    #[test]
     fn wan_erasure_scrubs_queued_spans_for_offline_peer_and_survives_sender_restart() {
         let dir_a = tra85_dir("wan_erase_offline_a");
         let dir_b = tra85_dir("wan_erase_offline_b");
@@ -14107,6 +15135,1246 @@ mod tests {
         db_b.detach_wan_mesh();
         drop(mesh_a);
         drop(mesh_b);
+        drop(db_a);
+        drop(db_b);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn geo_registry_last_change_drop_absent_cap_eviction_and_v1132_roundtrip() {
+        let dir = tra85_dir("geo_last_change_v1132");
+        let path = dir.join("geo_residency.tgeo");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+
+        // 1. SET records Raft index when inside Raft apply and None outside.
+        //    DROP of an absent tenant records last_change and still returns Ok(false).
+        {
+            let reg = GeoResidencyRegistry::open(&path, None).unwrap();
+            let p_acme = GeoResidencyPolicy::strict_pinned("acme", us.clone(), vec![us.clone()]).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+                reg.upsert_policy(p_acme.clone()).unwrap();
+            });
+            let p_beta = GeoResidencyPolicy::strict_pinned("beta", eu.clone(), vec![eu.clone()]).unwrap();
+            reg.upsert_policy(p_beta.clone()).unwrap();
+
+            let removed = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 12, || {
+                reg.remove_policy("never_existed").unwrap()
+            });
+            assert!(!removed, "remove_policy on absent tenant must still return false");
+
+            let lc = reg.last_change_for_test();
+            assert_eq!(lc.get("acme").map(|v| v.0), Some(Some(11)));
+            assert_eq!(lc.get("beta").map(|v| v.0), Some(None));
+            assert_eq!(lc.get("never_existed").map(|v| v.0), Some(Some(12)));
+        }
+
+        // Reopen from disk and confirm last_change persisted cleanly.
+        {
+            let reg = GeoResidencyRegistry::open(&path, None).unwrap();
+            let lc = reg.last_change_for_test();
+            assert_eq!(lc.get("acme").map(|v| v.0), Some(Some(11)));
+            assert_eq!(lc.get("beta").map(|v| v.0), Some(None));
+            assert_eq!(lc.get("never_existed").map(|v| v.0), Some(Some(12)));
+        }
+
+        // 2. v1.13.2 roundtrip: a TGEO01 file with "last_change", opened by v1.13.2 code
+        //    (which reads known keys by name and ignores "last_change") and written again
+        //    without "last_change": the policies stay intact on reopen.
+        {
+            let raw = fs::read(&path).unwrap();
+            let pt = unseal_state_file(
+                TGEO_CATALOG_MAGIC,
+                TGEO_AEAD_AAD,
+                &raw,
+                None,
+                MAX_GEO_CATALOG_BYTES,
+            )
+            .unwrap();
+            let parsed = json::parse(std::str::from_utf8(&pt).unwrap()).unwrap();
+            assert!(
+                parsed.get("last_change").is_some(),
+                "new build must persist last_change key in TGEO01"
+            );
+            // Re-serialize exactly as v1.13.2 does (without "last_change").
+            let mut v1132_root = BTreeMap::new();
+            for key in [
+                "format",
+                "default_deny_unregistered",
+                "chain_anchor_hash",
+                "next_audit_seq",
+                "violations_blocked",
+                "policies",
+                "violations",
+            ] {
+                if let Some(val) = parsed.get(key) {
+                    v1132_root.insert(key.to_string(), val.clone());
+                }
+            }
+            let v1132_pt = JsonValue::Object(v1132_root)
+                .to_canonical_string()
+                .into_bytes();
+            let v1132_sealed = seal_state_file(
+                TGEO_CATALOG_MAGIC,
+                TGEO_AEAD_AAD,
+                &v1132_pt,
+                None,
+                MAX_GEO_CATALOG_BYTES,
+            )
+            .unwrap();
+            atomic_write_file_0600(&path, &v1132_sealed).unwrap();
+
+            let reopened = GeoResidencyRegistry::open(&path, None).unwrap();
+            let pols = reopened.list_policies().unwrap();
+            assert_eq!(pols.len(), 2, "policies must stay after v1.13.2 rewrite");
+            assert!(reopened.get_policy("acme").unwrap().is_some());
+            assert!(reopened.get_policy("beta").unwrap().is_some());
+            assert!(
+                reopened.last_change_for_test().is_empty(),
+                "rewritten v1.13.2 file has no last_change key"
+            );
+        }
+
+        // 3. 10,000 cap on dropped last_change entries keeps the newest 10,000 while never
+        //    evicting active policies' last_change entries.
+        {
+            let cap_path = dir.join("geo_cap.tgeo");
+            let mut reg = GeoResidencyRegistry::open(&cap_path, None).unwrap();
+            let active_a =
+                GeoResidencyPolicy::strict_pinned("active_a", us.clone(), vec![us.clone()]).unwrap();
+            let active_b =
+                GeoResidencyPolicy::strict_pinned("active_b", eu.clone(), vec![eu.clone()]).unwrap();
+            let mut lc = BTreeMap::new();
+            lc.insert("active_a".to_string(), (Some(1), 100));
+            lc.insert("active_b".to_string(), (Some(2), 200));
+            for i in 1u64..=10_050u64 {
+                lc.insert(format!("drop_{i:05}"), (Some(i), 1_000 + i));
+            }
+            reg.seed_snapshot_state_for_test(vec![active_a, active_b], lc, None)
+                .unwrap();
+
+            let reopened = GeoResidencyRegistry::open(&cap_path, None).unwrap();
+            let kept = reopened.last_change_for_test();
+            assert_eq!(kept.get("active_a"), Some(&(Some(1), 100)));
+            assert_eq!(kept.get("active_b"), Some(&(Some(2), 200)));
+            let dropped_kept = kept
+                .keys()
+                .filter(|k| k.starts_with("drop_"))
+                .count();
+            assert_eq!(dropped_kept, MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES);
+            assert!(
+                !kept.contains_key("drop_00001") && !kept.contains_key("drop_00050"),
+                "oldest 50 dropped entries must be evicted"
+            );
+            assert!(
+                kept.contains_key("drop_00051") && kept.contains_key("drop_10050"),
+                "newest 10,000 dropped entries must be retained"
+            );
+        }
+
+        // 4. serialize_geo_registry_with_eviction_max_bytes drops marks in order:
+        //    (a) active-policy marks (oldest time first), (b) DROP marks (oldest time first),
+        //    (c) keep_last last of all, and ONLY THEN audit violations.
+        {
+            let active =
+                GeoResidencyPolicy::strict_pinned("active_keep", us.clone(), vec![us.clone()])
+                    .unwrap();
+            let mut state = GeoRegistryInner {
+                policies: BTreeMap::from([("active_keep".to_string(), active)]),
+                last_change: BTreeMap::from([("active_keep".to_string(), (Some(1), 100))]),
+                violations: VecDeque::new(),
+                chain_anchor_hash: GEO_AUDIT_GENESIS_HASH,
+                last_audit_hash: GEO_AUDIT_GENESIS_HASH,
+                next_audit_seq: 1,
+                default_deny_unregistered: false,
+                key_ring: None,
+            };
+            for i in 1u64..=200u64 {
+                state
+                    .last_change
+                    .insert(format!("evict_{i:04}"), (Some(i), 1_000 + i));
+            }
+            let full_size = serialize_geo_registry_with_eviction_max_bytes(
+                &mut state.clone(),
+                0,
+                MAX_GEO_CATALOG_BYTES,
+                None,
+            )
+            .unwrap()
+            .len();
+            let tight_cap = full_size / 2;
+            let sealed = serialize_geo_registry_with_eviction_max_bytes(
+                &mut state,
+                0,
+                tight_cap,
+                None,
+            )
+            .unwrap();
+            assert!(sealed.len() <= tight_cap);
+            assert!(state.policies.contains_key("active_keep"));
+            assert!(
+                !state.last_change.contains_key("active_keep"),
+                "active-policy mark must be evicted before DROP marks under tight cap"
+            );
+            assert!(
+                !state.last_change.contains_key("evict_0001"),
+                "oldest dropped entry must be evicted under tight cap"
+            );
+            assert!(
+                state.last_change.contains_key("evict_0200"),
+                "newest dropped entry must survive eviction"
+            );
+            // If even without marks and violations it exceeds the cap, it gives up with PayloadTooLarge.
+            assert!(matches!(
+                serialize_geo_registry_with_eviction_max_bytes(&mut state, 0, 32, None),
+                Err(DbError::PayloadTooLarge(_))
+            ));
+        }
+
+        // 5. 10,000-entry dropped cap sorts by timestamp (not Raft index) and preserves keep_last.
+        {
+            let mut state = GeoRegistryInner {
+                policies: BTreeMap::new(),
+                last_change: BTreeMap::new(),
+                violations: VecDeque::new(),
+                chain_anchor_hash: GEO_AUDIT_GENESIS_HASH,
+                last_audit_hash: GEO_AUDIT_GENESIS_HASH,
+                next_audit_seq: 1,
+                default_deny_unregistered: false,
+                key_ring: None,
+            };
+            // High index but oldest timestamp: must be evicted.
+            state
+                .last_change
+                .insert("high_idx_old_time".into(), (Some(999_999), 50));
+            // Just-written mark with earliest timestamp: must be kept.
+            state
+                .last_change
+                .insert("just_written".into(), (None, 1));
+            for i in 1u64..=MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES as u64 {
+                state
+                    .last_change
+                    .insert(format!("d_{i:05}"), (None, 10_000 + i));
+            }
+            enforce_dropped_last_change_cap(
+                &mut state,
+                MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+                Some("just_written"),
+            );
+            assert_eq!(state.last_change.len(), MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES);
+            assert!(
+                !state.last_change.contains_key("high_idx_old_time"),
+                "oldest-time entry must be evicted regardless of higher Raft index"
+            );
+            assert!(
+                state.last_change.contains_key("just_written"),
+                "just-written mark must survive 10,000 cap even with earliest timestamp"
+            );
+        }
+
+        // 6. Small max_bytes equal to the size without marks: SET is stored (preserving audit
+        //    violations) and DROP IF EXISTS returns Ok(false) without an error.
+        {
+            let tight_path = dir.join("geo_tight_no_marks.tgeo");
+            let reg = GeoResidencyRegistry::open(&tight_path, None).unwrap();
+            let p1 = GeoResidencyPolicy::strict_pinned("tenant_one", us.clone(), vec![us.clone()])
+                .unwrap();
+            reg.upsert_policy(p1.clone()).unwrap();
+            // Record one violation so we also prove marks are dropped before audit records.
+            let _ = reg.authorize_write("tenant_one", &eu);
+            assert_eq!(reg.inner.read().unwrap().violations.len(), 1);
+
+            let p2 = GeoResidencyPolicy::strict_pinned("tenant_two", eu.clone(), vec![eu.clone()])
+                .unwrap();
+            // Compute the exact sealed size of `{p1, p2}` with its violation and ZERO last_change
+            // marks, accounting for upsert_policy's updated_ns/created_ns decimal digit length.
+            let exact_no_marks_size = {
+                let mut probe = reg.inner.read().unwrap().clone();
+                let mut p2_sized = p2.clone();
+                let ts_sample = now_unix_nanos();
+                p2_sized.created_ns = ts_sample;
+                p2_sized.updated_ns = ts_sample;
+                p2_sized.policy_version = 1;
+                probe.policies.insert(p2_sized.tenant_id.clone(), p2_sized);
+                probe.last_change.clear();
+                serialize_geo_registry_with_eviction_max_bytes(
+                    &mut probe,
+                    reg.violations_blocked.load(AtomicOrdering::Relaxed),
+                    MAX_GEO_CATALOG_BYTES,
+                    None,
+                )
+                .unwrap()
+                .len()
+            };
+
+            reg.set_max_catalog_bytes_for_test(exact_no_marks_size);
+            let stored = reg.upsert_policy(p2.clone()).expect(
+                "SET must succeed at exact size without marks by dropping all last_change marks",
+            );
+            assert_eq!(stored.tenant_id, "tenant_two");
+            assert!(reg.get_policy("tenant_two").unwrap().is_some());
+            assert!(
+                reg.last_change_for_test().is_empty(),
+                "marks must be dropped when even the last mark does not fit"
+            );
+            assert_eq!(
+                reg.inner.read().unwrap().violations.len(),
+                1,
+                "audit records must not be dropped before marks"
+            );
+
+            // DROP IF EXISTS on absent tenant at exact size without marks returns Ok(false).
+            let dropped = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                reg.remove_policy("never_existed")
+                    .expect("DROP IF EXISTS must return Ok(false) without error under tight cap")
+            });
+            assert!(!dropped);
+            assert!(reg.get_policy("tenant_one").unwrap().is_some());
+            assert!(reg.get_policy("tenant_two").unwrap().is_some());
+            assert_eq!(reg.inner.read().unwrap().violations.len(), 1);
+        }
+
+        // 7. Identical rule with differing timestamps/versions/tag order produces empty
+        //    changed_or_removed and local_kept_diff lists in GeoSnapshotMergeOutcome.
+        {
+            let mut reg = GeoResidencyRegistry::new();
+            let mut p_local =
+                GeoResidencyPolicy::strict_pinned("acme", eu.clone(), vec![eu.clone()])
+                    .unwrap()
+                    .with_require_tls(true)
+                    .with_compliance_tags(vec!["HIPAA".into(), "GDPR".into()]);
+            p_local.created_ns = 100;
+            p_local.updated_ns = 5_000;
+            p_local.policy_version = 1;
+            let mut p_copy =
+                GeoResidencyPolicy::strict_pinned("acme", eu.clone(), vec![eu.clone()])
+                    .unwrap()
+                    .with_require_tls(true)
+                    .with_compliance_tags(vec!["GDPR".into(), "HIPAA".into()]);
+            p_copy.created_ns = 200;
+            p_copy.updated_ns = 9_000;
+            p_copy.policy_version = 3;
+            reg.seed_snapshot_state_for_test(
+                vec![p_local],
+                BTreeMap::from([("acme".into(), (Some(10), 5_000))]),
+                None,
+            )
+            .unwrap();
+            let (outcome, _) = reg
+                .merge_snapshot_persisting(
+                    GeoResidencySnapshot {
+                        policies: vec![p_copy],
+                        last_change: BTreeMap::from([("acme".into(), (Some(10), 9_000))]),
+                    },
+                    10,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(outcome.changed_or_removed.is_empty());
+            assert!(outcome.local_kept_diff.is_empty());
+            assert!(!outcome.kept_diff_from_copy);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_registry_drop_same_index_is_idempotent_without_write() {
+        let dir = tra85_dir("geo_drop_same_index_idempotent");
+        let path = dir.join("geo_residency.tgeo");
+        let reg = GeoResidencyRegistry::open(&path, None).unwrap();
+
+        let removed1 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 50, || {
+            reg.remove_policy("acme").unwrap()
+        });
+        assert!(!removed1);
+        let lc1 = reg.last_change_for_test();
+        assert_eq!(lc1.get("acme").map(|v| v.0), Some(Some(50)));
+        let bytes1 = fs::read(&path).unwrap();
+        let mtime1 = fs::metadata(&path).unwrap().modified().unwrap();
+
+        std::thread::sleep(Duration::from_millis(15));
+        let removed2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 50, || {
+            reg.remove_policy("acme").unwrap()
+        });
+        assert!(!removed2);
+        assert_eq!(
+            reg.last_change_for_test(),
+            lc1,
+            "repeating the same DROP log index must leave last_change map unchanged"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes1,
+            "repeating the same DROP log index must leave file bytes unchanged"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            mtime1,
+            "repeating the same DROP log index must not rewrite the file"
+        );
+
+        // Same idempotence for remove_policy_persisting.
+        let path2 = dir.join("geo_residency_persisting.tgeo");
+        let mut reg2 = GeoResidencyRegistry::new();
+        let (r1, attached1) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 55, || {
+                reg2.remove_policy_persisting("beta", Some(false), Some((path2.clone(), None)))
+                    .unwrap()
+            });
+        assert!(!r1 && attached1);
+        let lc2_1 = reg2.last_change_for_test();
+        let bytes2_1 = fs::read(&path2).unwrap();
+        let mtime2_1 = fs::metadata(&path2).unwrap().modified().unwrap();
+
+        std::thread::sleep(Duration::from_millis(15));
+        let (r2, attached2) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 55, || {
+                reg2.remove_policy_persisting("beta", Some(false), None)
+                    .unwrap()
+            });
+        assert!(!r2 && !attached2);
+        assert_eq!(reg2.last_change_for_test(), lc2_1);
+        assert_eq!(fs::read(&path2).unwrap(), bytes2_1);
+        assert_eq!(fs::metadata(&path2).unwrap().modified().unwrap(), mtime2_1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn held_record_store_strips_texts_before_dropping_in_memory_and_durable() {
+        use crate::model::span::{ChatMessage, PartialSpanMask};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_held_strip_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let us = RegionId::new("us-east-1").unwrap();
+
+        let make_rec = |lsn: u64, output_len: usize, with_prompt: bool, big_attr_len: usize| {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("span_{lsn}"),
+                model: "gpt-5-mini".into(),
+                input_tokens: 10 + lsn,
+                output_tokens: 20 + lsn,
+                output_text: "O".repeat(output_len),
+                tool_args: if output_len > 0 { r#"{"k":1}"#.into() } else { String::new() },
+                tool_result: String::new(),
+                input_messages: if with_prompt {
+                    vec![ChatMessage::new("user", "hello")]
+                } else {
+                    Vec::new()
+                },
+                ..Span::default()
+            };
+            if big_attr_len > 0 {
+                sp.attributes.insert(
+                    "huge_attr".into(),
+                    JsonValue::String("X".repeat(big_attr_len)),
+                );
+            }
+            WanWalRecord {
+                lsn,
+                tenant_id: "default".into(),
+                stamp: LwwStamp {
+                    hlc_ts_ns: 1_000 + lsn,
+                    hlc_logical: 0,
+                    region_id: us.clone(),
+                    lsn,
+                    is_deleted: false,
+                },
+                vector_clock: RegionVectorClock::new(),
+                op: WanRecordOp::SpanUpsert {
+                    span: Box::new(sp),
+                },
+            }
+        };
+
+        // Test both in-memory and durable TWLH01 holding stores with a 4 KiB byte cap.
+        for durable in [false, true] {
+            let held_path = dir.join("held.twlh");
+            let _ = fs::remove_file(&held_path);
+            let mut store = if durable {
+                HeldRecordStore::open(held_path.clone(), None, 8, 4096).unwrap()
+            } else {
+                HeldRecordStore::in_memory(8, 4096)
+            };
+
+            // Rec 1 (~2.5 KiB): fits with its texts intact.
+            let r1 = make_rec(1, 2000, true, 0);
+            // Rec 2 (~2.5 KiB): exceeds remaining ~1.5 KiB -> strips 3 non-empty texts
+            // (input_messages, output_text, tool_args) and holds the compact ~400 B record.
+            let r2 = make_rec(2, 2000, true, 0);
+            // Rec 3 (~5 KiB non-text attribute): even stripped does not fit -> overflow drop,
+            // must NOT increment texts_not_sent.
+            let r3 = make_rec(3, 500, false, 5000);
+
+            let (added, ov, tns) = store
+                .append_records(&[
+                    (HeldKind::ExtendedTenantDeferred, r1),
+                    (HeldKind::ExtendedTenantDeferred, r2),
+                    (HeldKind::ExtendedTenantDeferred, r3),
+                ])
+                .unwrap();
+            assert_eq!(added, 2, "durable={durable}: r1 and stripped r2 must both be held");
+            assert_eq!(ov, 1, "durable={durable}: only r3 should overflow-drop");
+            assert_eq!(
+                tns, 3,
+                "durable={durable}: r2 stripped input_messages, output_text, tool_args (3 texts)"
+            );
+
+            let mut reloaded = if durable {
+                HeldRecordStore::open(held_path.clone(), None, 8, 4096).unwrap()
+            } else {
+                store
+            };
+            let entries = reloaded.read_all_entries().unwrap();
+            assert_eq!(entries.len(), 2, "durable={durable}");
+
+            let WanRecordOp::SpanUpsert { span: s1 } = &entries[0].1.op else {
+                panic!("expected SpanUpsert");
+            };
+            assert_eq!(s1.name, "span_1");
+            assert_eq!(s1.output_text.len(), 2000);
+            assert_eq!(s1.input_messages.len(), 1);
+            assert_eq!(s1.tool_args, r#"{"k":1}"#);
+
+            let WanRecordOp::SpanUpsert { span: s2 } = &entries[1].1.op else {
+                panic!("expected SpanUpsert");
+            };
+            assert_eq!(s2.name, "span_2");
+            assert_eq!(s2.model, "gpt-5-mini");
+            assert_eq!(s2.input_tokens, 12);
+            assert_eq!(s2.output_tokens, 22);
+            assert!(s2.input_messages.is_empty());
+            assert!(s2.output_text.is_empty());
+            assert!(s2.tool_args.is_empty());
+            assert!(s2.tool_result.is_empty());
+            let m2 = s2.partial_mask().expect("stripped span must carry partial mask");
+            assert!(!m2.has(PartialSpanMask::BIT_INPUT));
+            assert!(!m2.has(PartialSpanMask::BIT_OUTPUT_TEXT));
+            assert!(!m2.has(PartialSpanMask::BIT_TOOL_ARGS));
+            assert!(m2.has(PartialSpanMask::BIT_NAME));
+            assert!(m2.has(PartialSpanMask::BIT_MODEL));
+            assert!(m2.has(PartialSpanMask::BIT_INPUT_TOKENS));
+            assert!(m2.has(PartialSpanMask::BIT_OUTPUT_TOKENS));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_peers_ignores_needs_resync_peers_and_recovers_after_rebuild() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_has_peers_resync_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let ap = RegionId::new("ap-south-1").unwrap();
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        reg.set_default_deny_unregistered(false).unwrap();
+        let ckpt = dir.join("wan_checkpoint.twnc");
+        let log_dir = dir.join("wan_outbound");
+
+        let cfg = WanStreamConfig::new(us.clone())
+            .with_checkpoint(&ckpt, None)
+            .with_outbound_log_dir(&log_dir)
+            .with_max_retained_bytes(1);
+        let stream = WanReplicationStream::new(Arc::clone(&db), Arc::clone(&reg), cfg).unwrap();
+        assert!(!stream.has_peers(), "no peers registered yet");
+
+        stream.register_peer(eu.clone()).unwrap();
+        assert!(stream.has_peers(), "streaming peer registered");
+
+        // Enqueue one span exceeding the 1-byte cap -> eu enters needs_resync -> has_peers() is false.
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "trigger_resync".into(),
+            ..Span::default()
+        };
+        assert_eq!(stream.enqueue_local_spans(&[sp]).unwrap(), 1);
+        assert!(stream.peer_resync_reason(&eu).unwrap().is_some());
+        assert!(
+            !stream.has_peers(),
+            "sole peer in needs_resync must be treated like no peer"
+        );
+
+        // Restarting with a persisted needs_resync peer keeps has_peers() == false.
+        drop(stream);
+        let cfg2 = WanStreamConfig::new(us)
+            .with_checkpoint(&ckpt, None)
+            .with_outbound_log_dir(&log_dir)
+            .with_max_retained_bytes(1);
+        let stream2 = WanReplicationStream::new(Arc::clone(&db), Arc::clone(&reg), cfg2).unwrap();
+        stream2.register_peer(eu.clone()).unwrap();
+        assert!(stream2.peer_resync_reason(&eu).unwrap().is_some());
+        assert!(
+            !stream2.has_peers(),
+            "persisted needs_resync peer must keep has_peers() == false after restart"
+        );
+
+        // Adding a second streaming peer flips has_peers() to true while eu is still needs_resync.
+        stream2.register_peer(ap).unwrap();
+        assert!(stream2.has_peers(), "second streaming peer makes has_peers() == true");
+
+        // Resetting eu after rebuild clears needs_resync and keeps has_peers() == true.
+        stream2.reset_peer_after_rebuild(&eu).unwrap();
+        assert!(stream2.peer_resync_reason(&eu).unwrap().is_none());
+        assert!(stream2.has_peers());
+
+        drop(stream2);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_erasure_preserves_mixed_case_tenant_tombstone_and_keeps_lowercase_span_delete() {
+        let dir = tra85_dir("erasure_tenant_case");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir)).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+
+        let mut sp_mixed = tra85_span(1, false);
+        sp_mixed.user_id = "alice".into();
+        sp_mixed.name = "chat_mixed".into();
+        sp_mixed
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("Tra85-Tenant".into()));
+
+        let mut sp_lower = tra85_span(1, false);
+        sp_lower.user_id = "bob".into();
+        sp_lower.name = "chat_lower".into();
+        sp_lower
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("tra85-tenant".into()));
+
+        db.ingest_spans(vec![sp_mixed.clone(), sp_lower.clone()])
+            .unwrap();
+        db.delete_user_data("alice").unwrap();
+        db.delete_user_data("bob").unwrap();
+
+        assert_eq!(
+            mesh.stream().enqueue_batches_for_peer(&eu, true).unwrap(),
+            1
+        );
+        let recs = queued_records(mesh.stream(), &eu);
+        assert_eq!(
+            recs.len(),
+            2,
+            "expected one tombstone record per erased span"
+        );
+
+        let mixed_rec = recs
+            .iter()
+            .find(|r| match &r.op {
+                WanRecordOp::SpanUpsert { span } => {
+                    span.trace_id == sp_mixed.trace_id && span.span_id == sp_mixed.span_id
+                }
+                WanRecordOp::SpanDelete { trace_id, span_id } => {
+                    *trace_id == sp_mixed.trace_id && *span_id == sp_mixed.span_id
+                }
+                _ => false,
+            })
+            .expect("queued record for Tra85-Tenant erasure");
+        assert_eq!(mixed_rec.tenant_id, "tra85-tenant");
+        assert!(mixed_rec.stamp.is_deleted);
+        match &mixed_rec.op {
+            WanRecordOp::SpanUpsert { span } => {
+                assert!(span.is_lww_deleted(), "tombstone must carry is_deleted");
+                assert_eq!(
+                    span.attributes.get("tenant_id"),
+                    Some(&JsonValue::String("Tra85-Tenant".into())),
+                    "tombstone must preserve original tenant spelling"
+                );
+                assert!(
+                    span.user_id.is_empty() && span.name.is_empty(),
+                    "tombstone must remain payload-free"
+                );
+            }
+            other => panic!(
+                "expected deleted SpanUpsert for mixed-case tenant Tra85-Tenant, got {other:?}"
+            ),
+        }
+
+        let lower_rec = recs
+            .iter()
+            .find(|r| match &r.op {
+                WanRecordOp::SpanUpsert { span } => {
+                    span.trace_id == sp_lower.trace_id && span.span_id == sp_lower.span_id
+                }
+                WanRecordOp::SpanDelete { trace_id, span_id } => {
+                    *trace_id == sp_lower.trace_id && *span_id == sp_lower.span_id
+                }
+                _ => false,
+            })
+            .expect("queued record for tra85-tenant erasure");
+        assert_eq!(lower_rec.tenant_id, "tra85-tenant");
+        assert!(lower_rec.stamp.is_deleted);
+        assert!(
+            matches!(
+                lower_rec.op,
+                WanRecordOp::SpanDelete { trace_id, span_id }
+                    if trace_id == sp_lower.trace_id && span_id == sp_lower.span_id
+            ),
+            "lowercase unscoped tenant must still emit SpanDelete, got {:?}",
+            lower_rec.op
+        );
+
+        db.detach_wan_mesh();
+        drop(mesh);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_stream_delete_and_part_frame_does_not_override_newer_local_row() {
+        let dir = tra85_dir("fresh_stream_del_part_newer_local");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let now_ns = now_unix_nanos();
+        let future_ver = now_ns.saturating_add(60_000_000_000);
+
+        let local_row = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","output":"local_keep","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{future_ver}}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        db.ingest_spans_lww(vec![local_row]).unwrap();
+
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let stream = WanReplicationStream::new(
+            Arc::clone(&db),
+            tra85_registry(&us, &eu),
+            WanStreamConfig::new(us.clone()),
+        )
+        .unwrap();
+
+        let d = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2,"is_deleted":true}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let p = Span::from_json(
+            &crate::codec::json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","attributes":{{"tenant_id":"tra85-tenant"}},"_version":3,"is_deleted":false}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let rec_d = peer_upsert(&eu, 1, now_ns, d);
+        let rec_p = peer_upsert(&eu, 2, now_ns.saturating_add(1_000), p.clone());
+        let wire = peer_frame(&eu, &us, 1, &[rec_d, rec_p]);
+        stream.apply_incoming_frame(&wire, true).unwrap();
+
+        let res = db
+            .query(&format!(
+                "SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'"
+            ))
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "newer local row must remain present");
+        assert_eq!(res.rows[0][0].as_str(), Some("chat"));
+        assert_eq!(res.rows[0][1].as_str(), Some("alice"));
+        assert_eq!(res.rows[0][2].as_str(), Some("local_keep"));
+
+        // Also verify a fresh stream receiving SpanDelete + partial SpanUpsert in one frame.
+        let stream2 = WanReplicationStream::new(
+            Arc::clone(&db),
+            tra85_registry(&us, &eu),
+            WanStreamConfig::new(us.clone()),
+        )
+        .unwrap();
+        let rec_span_del = WanWalRecord {
+            lsn: 1,
+            tenant_id: "tra85-tenant".into(),
+            stamp: LwwStamp {
+                hlc_ts_ns: now_ns,
+                hlc_logical: 0,
+                region_id: eu.clone(),
+                lsn: 1,
+                is_deleted: true,
+            },
+            vector_clock: RegionVectorClock::new(),
+            op: WanRecordOp::SpanDelete {
+                trace_id: TraceId::parse_flexible(tid).unwrap(),
+                span_id: SpanId::parse_flexible(sid).unwrap(),
+            },
+        };
+        let rec_p2 = peer_upsert(&eu, 2, now_ns.saturating_add(1_000), p);
+        let wire2 = peer_frame(&eu, &us, 1, &[rec_span_del, rec_p2]);
+        stream2.apply_incoming_frame(&wire2, true).unwrap();
+
+        let res2 = db
+            .query(&format!(
+                "SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid}'"
+            ))
+            .unwrap();
+        assert_eq!(res2.rows.len(), 1, "newer local row must remain present after SpanDelete frame");
+        assert_eq!(res2.rows[0][0].as_str(), Some("chat"));
+        assert_eq!(res2.rows[0][1].as_str(), Some("alice"));
+        assert_eq!(res2.rows[0][2].as_str(), Some("local_keep"));
+        drop(stream2);
+
+        drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_stream_part_delete_part_and_no_delete_frames_on_local_and_s3() {
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let sid_nodel = "00f067aa0ba902b8";
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let now_ns = now_unix_nanos();
+        let future_ver = now_ns.saturating_add(60_000_000_000) as i64;
+        let base_ts = now_ns.saturating_sub(10_000_000);
+
+        let parse_sp = |raw: &str| {
+            Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap()
+        };
+
+        for use_s3 in [false, true] {
+            let label = if use_s3 { "s3" } else { "local" };
+            let dir = tra85_dir(&format!("pdp_and_nodel_{label}"));
+            let s3_store: Option<Arc<dyn crate::storage::object_store::ObjectStore>> = if use_s3 {
+                Some(Arc::new(crate::storage::object_store::InMemoryObjectStore::new()))
+            } else {
+                None
+            };
+            let db = if let Some(ref store) = s3_store {
+                let cfg = crate::storage::stateless_ingest::StatelessS3Config::new(
+                    format!("wan-pdp-{label}"),
+                    dir.join("writer"),
+                )
+                .with_manifest_poll_ttl_ms(0);
+                Arc::new(TrajectDb::open_stateless_s3(Arc::clone(store), cfg, None).unwrap())
+            } else {
+                Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap())
+            };
+
+            // Seed stored row from Region A (eu-west-1) with `_version = now + 60s`.
+            let other_future_ver = future_ver.saturating_add(10_000_000_000);
+            let mut v = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{future_ver}}}"#
+            ));
+            v.start_ns = base_ts;
+            v.end_ns = base_ts;
+            apply_geo_attrs_to_span(
+                &mut v,
+                &LwwStamp {
+                    hlc_ts_ns: base_ts,
+                    hlc_logical: 0,
+                    region_id: eu.clone(),
+                    lsn: 1,
+                    is_deleted: false,
+                },
+            );
+            // Also seed another tenant's row with the SAME (trace_id, span_id), an earlier
+            // start_ns (so it sorts first in get_trace_spans), a strictly newer `_version`,
+            // and a newer stamp so hydrate_span_conflict_entry genuinely exercises lww_key().
+            let mut other_tenant = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"other","user_id":"bob","attributes":{{"tenant_id":"other-tenant"}},"_version":{other_future_ver}}}"#
+            ));
+            other_tenant.start_ns = base_ts.saturating_sub(1_000);
+            other_tenant.end_ns = other_tenant.start_ns;
+            apply_geo_attrs_to_span(
+                &mut other_tenant,
+                &LwwStamp {
+                    hlc_ts_ns: now_ns.saturating_add(30_000_000_000),
+                    hlc_logical: 0,
+                    region_id: eu.clone(),
+                    lsn: 99,
+                    is_deleted: false,
+                },
+            );
+            // Seed a deleted span (tombstone at `_version = now + 60s`) for the no-delete [P1, P2] test.
+            let deleted_seed = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_nodel}","name":"old","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let deleted_tomb = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_nodel}","output":"","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{future_ver},"is_deleted":true}}"#
+            ));
+            db.ingest_spans_lww(vec![other_tenant, v, deleted_seed])
+                .unwrap();
+            db.ingest_spans_lww(vec![deleted_tomb]).unwrap();
+            db.flush().unwrap();
+
+            let seeded_sid: Vec<String> = db
+                .get_trace_spans(&TraceId::parse_flexible(tid).unwrap())
+                .unwrap()
+                .into_iter()
+                .filter(|sp| sp.span_id == SpanId::parse_flexible(sid).unwrap())
+                .map(|sp| sp.tenant_scope())
+                .collect();
+            assert_eq!(
+                seeded_sid,
+                vec!["other-tenant".to_string(), "tra85-tenant".to_string()],
+                "{label}: other-tenant must precede tra85-tenant in get_trace_spans"
+            );
+
+            // Fresh stream in Region B (empty conflict table, zero evictions).
+            let stream = WanReplicationStream::new(
+                Arc::clone(&db),
+                tra85_registry(&us, &eu),
+                WanStreamConfig::new(us.clone()),
+            )
+            .unwrap();
+
+            // 1. Frame [P1, D, P2] over stored row from A with _version = now + 60s -> '', '', 4.
+            let p1 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","model":"m1","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let d = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2,"is_deleted":true}}"#
+            ));
+            let p2 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","attributes":{{"tenant_id":"tra85-tenant"}},"_version":3,"is_deleted":false}}"#
+            ));
+            let rec_p1 = peer_upsert(&eu, 2, base_ts.saturating_add(1_000), p1);
+            let rec_d = peer_upsert(&eu, 3, base_ts.saturating_add(2_000), d);
+            let rec_p2 = peer_upsert(&eu, 4, base_ts.saturating_add(3_000), p2);
+            let wire_pdp = peer_frame(&eu, &us, 1, &[rec_p1, rec_d, rec_p2]);
+            stream.apply_incoming_frame(&wire_pdp, true).unwrap();
+
+            // 2. Frame [P1, P2] WITHOUT a delete over a deleted span -> both parts are present.
+            let nd_p1 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_nodel}","name":"chat","user_id":"alice","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+            ));
+            let nd_p2 = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_nodel}","output":"4","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2}}"#
+            ));
+            let rec_nd1 = peer_upsert(&eu, 5, base_ts.saturating_add(4_000), nd_p1);
+            let rec_nd2 = peer_upsert(&eu, 6, base_ts.saturating_add(5_000), nd_p2);
+            let wire_nd = peer_frame(&eu, &us, 2, &[rec_nd1, rec_nd2]);
+            stream.apply_incoming_frame(&wire_nd, true).unwrap();
+            db.flush().unwrap();
+
+            let read_db = if let Some(ref store) = s3_store {
+                let reader_cfg = crate::DbConfig::new(dir.join("reader_db"))
+                    .with_stateless_s3(
+                        Arc::clone(store),
+                        crate::storage::stateless_ingest::StatelessS3Config::new(
+                            format!("wan-pdp-{label}"),
+                            dir.join("reader"),
+                        )
+                        .with_manifest_poll_ttl_ms(0),
+                    )
+                    .with_read_only(true);
+                Arc::new(TrajectDb::open(reader_cfg).unwrap())
+            } else {
+                Arc::clone(&db)
+            };
+
+            let res_pdp = read_db
+                .query(&format!(
+                    "SELECT name, user_id, output_text, model FROM spans WHERE span_id = '{sid}' AND attributes->'tenant_id' = 'tra85-tenant'"
+                ))
+                .unwrap();
+            assert_eq!(
+                res_pdp.rows.len(),
+                1,
+                "{label}: expected 1 row for [P1, D, P2], got {:?}",
+                res_pdp.rows
+            );
+            assert_eq!(res_pdp.rows[0][0].as_str(), Some(""), "{label}: name");
+            assert_eq!(res_pdp.rows[0][1].as_str(), Some(""), "{label}: user_id");
+            assert_eq!(res_pdp.rows[0][2].as_str(), Some("4"), "{label}: output_text");
+            assert_eq!(res_pdp.rows[0][3].as_str(), Some(""), "{label}: model from P1 must stay cleared");
+
+            let res_other = read_db
+                .query(&format!(
+                    "SELECT name, user_id FROM spans WHERE span_id = '{sid}' AND attributes->'tenant_id' = 'other-tenant'"
+                ))
+                .unwrap();
+            assert_eq!(
+                res_other.rows.len(),
+                1,
+                "{label}: other-tenant row must remain intact"
+            );
+            assert_eq!(
+                res_other.rows[0][0].as_str(),
+                Some("other"),
+                "{label}: other-tenant name"
+            );
+            assert_eq!(
+                res_other.rows[0][1].as_str(),
+                Some("bob"),
+                "{label}: other-tenant user_id"
+            );
+
+            let final_sid: Vec<(String, u64)> = read_db
+                .get_trace_spans(&TraceId::parse_flexible(tid).unwrap())
+                .unwrap()
+                .into_iter()
+                .filter(|sp| sp.span_id == SpanId::parse_flexible(sid).unwrap())
+                .map(|sp| (sp.tenant_scope(), sp.lww_version()))
+                .collect();
+            assert!(
+                final_sid.contains(&("tra85-tenant".to_string(), (future_ver as u64) + 3)),
+                "{label}: tra85-tenant version must advance from its own stored version, got {final_sid:?}"
+            );
+            assert!(
+                final_sid.contains(&("other-tenant".to_string(), other_future_ver as u64)),
+                "{label}: other-tenant must keep its newer stored version, got {final_sid:?}"
+            );
+
+            let res_nd = read_db
+                .query(&format!(
+                    "SELECT name, user_id, output_text FROM spans WHERE span_id = '{sid_nodel}'"
+                ))
+                .unwrap();
+            assert_eq!(
+                res_nd.rows.len(),
+                1,
+                "{label}: [P1, P2] without delete over deleted span must store both parts, got {:?}",
+                res_nd.rows
+            );
+            assert_eq!(res_nd.rows[0][0].as_str(), Some("chat"), "{label}: nd name");
+            assert_eq!(res_nd.rows[0][1].as_str(), Some("alice"), "{label}: nd user_id");
+            assert_eq!(res_nd.rows[0][2].as_str(), Some("4"), "{label}: nd output_text");
+
+            drop(read_db);
+            drop(stream);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn newer_local_part_over_peer_row_survives_older_two_part_frame_from_third_region() {
+        let dir = tra85_dir("local_part_over_peer_row_third_region_two_parts");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let region_b = RegionId::new("us-east-1").unwrap();
+        let region_a = RegionId::new("eu-west-1").unwrap();
+        let region_c = RegionId::new("ap-south-1").unwrap();
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let now_ns = now_unix_nanos();
+        let peer_a_ts = now_ns.saturating_sub(30_000_000_000);
+        let local_future_ver = now_ns.saturating_add(60_000_000_000) as i64;
+
+        let parse_sp =
+            |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
+
+        // 1. Region B holds a stored row replicated from Region A with A's `_geo_*` stamp.
+        let mut from_a = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","output":"from_a","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{peer_a_ts}}}"#
+        ));
+        apply_geo_attrs_to_span(
+            &mut from_a,
+            &LwwStamp {
+                hlc_ts_ns: peer_a_ts,
+                hlc_logical: 0,
+                region_id: region_a.clone(),
+                lsn: 1,
+                is_deleted: false,
+            },
+        );
+        db.ingest_spans_lww(vec![from_a]).unwrap();
+
+        // 2. Region B writes a newer local partial span over Region A's row.
+        let local_part = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"local_keep","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{local_future_ver}}}"#
+        ));
+        db.ingest_spans_lww(vec![local_part]).unwrap();
+
+        // 3. Region B opens a fresh WAN stream (e.g. after restart) with active-active peers A & C.
+        let registry = Arc::new(GeoResidencyRegistry::new());
+        registry
+            .upsert_policy(
+                GeoResidencyPolicy::active_active(
+                    "tra85-tenant",
+                    region_b.clone(),
+                    vec![region_a.clone(), region_c.clone()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let stream = WanReplicationStream::new(
+            Arc::clone(&db),
+            registry,
+            WanStreamConfig::new(region_b.clone()),
+        )
+        .unwrap();
+
+        // 4. Third region C sends one frame [C1, C2] with NO delete, both older than Region A's row.
+        let c1 = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","model":"stale_c_model","output":"stale_c1","attributes":{{"tenant_id":"tra85-tenant"}},"_version":1}}"#
+        ));
+        let c2 = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"stale_c2","attributes":{{"tenant_id":"tra85-tenant"}},"_version":2}}"#
+        ));
+        let rec_c1 = peer_upsert(&region_c, 1, peer_a_ts.saturating_sub(2_000), c1);
+        let rec_c2 = peer_upsert(&region_c, 2, peer_a_ts.saturating_sub(1_000), c2);
+        let wire = peer_frame(&region_c, &region_b, 1, &[rec_c1, rec_c2]);
+        stream.apply_incoming_frame(&wire, true).unwrap();
+
+        // 5. Region B's newer local values must stay intact.
+        let res = db
+            .query(&format!(
+                "SELECT name, user_id, output_text, model FROM spans WHERE span_id = '{sid}'"
+            ))
+            .unwrap();
+        assert_eq!(res.rows.len(), 1, "newer local row must remain present");
+        assert_eq!(res.rows[0][0].as_str(), Some("chat"));
+        assert_eq!(res.rows[0][1].as_str(), Some("alice"));
+        assert_eq!(
+            res.rows[0][2].as_str(),
+            Some("local_keep"),
+            "older two-part frame [C1, C2] from third region must not overwrite newer local part"
+        );
+        assert_eq!(
+            res.rows[0][3].as_str(),
+            Some(""),
+            "older part C1 must not inject stale model over newer local part"
+        );
+
+        drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_write_span_delete_with_explicit_hlc_loads_stored_version_after_restart() {
+        let dir_a = tra85_dir("explicit_hlc_local_del_a");
+        let dir_b = tra85_dir("explicit_hlc_local_del_b");
+        let db_a = Arc::new(TrajectDb::open(crate::DbConfig::new(dir_a.join("db"))).unwrap());
+        let db_b = Arc::new(TrajectDb::open(crate::DbConfig::new(dir_b.join("db"))).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid_newer = "00f067aa0ba902c1";
+        let sid_older = "00f067aa0ba902c2";
+        let now_ns = now_unix_nanos();
+        let base_ts = now_ns.saturating_sub(10_000_000);
+        let future_ver = now_ns.saturating_add(60_000_000_000) as i64;
+
+        let parse_sp =
+            |raw: &str| Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap();
+
+        // Seed both regions with identical rows originating from Region A with `_version = now + 60s`.
+        for sid in [sid_newer, sid_older] {
+            let mut sp = parse_sp(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","attributes":{{"tenant_id":"tra85-tenant"}},"_version":{future_ver}}}"#
+            ));
+            apply_geo_attrs_to_span(
+                &mut sp,
+                &LwwStamp {
+                    hlc_ts_ns: base_ts,
+                    hlc_logical: 0,
+                    region_id: eu.clone(),
+                    lsn: 1,
+                    is_deleted: false,
+                },
+            );
+            db_a.ingest_spans_lww(vec![sp.clone()]).unwrap();
+            db_b.ingest_spans_lww(vec![sp]).unwrap();
+        }
+
+        // Open fresh streams (empty conflict table, zero evictions).
+        let stream_a = WanReplicationStream::new(
+            Arc::clone(&db_a),
+            tra85_registry(&eu, &us),
+            WanStreamConfig::new(eu.clone()),
+        )
+        .unwrap();
+        let stream_b = WanReplicationStream::new(
+            Arc::clone(&db_b),
+            tra85_registry(&us, &eu),
+            WanStreamConfig::new(us.clone()),
+        )
+        .unwrap();
+
+        // 1. Local delete with a newer explicit HLC timestamp (still below stored `_version = now + 60s`)
+        //    must load the stored version so Region B deletes the span alongside Region A.
+        let newer_del = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_newer}","output":"","attributes":{{"tenant_id":"tra85-tenant"}},"is_deleted":true}}"#
+        ));
+        let (_, rec_newer) = stream_b
+            .local_write_span(newer_del, Some(base_ts.saturating_add(1_000)))
+            .unwrap();
+        let wire_newer = peer_frame(&us, &eu, 1, &[rec_newer]);
+        stream_a.apply_incoming_frame(&wire_newer, true).unwrap();
+
+        let rows_a_newer = db_a
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE span_id = '{sid_newer}'"
+            ))
+            .unwrap()
+            .rows;
+        let rows_b_newer = db_b
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE span_id = '{sid_newer}'"
+            ))
+            .unwrap()
+            .rows;
+        assert!(
+            rows_a_newer.is_empty(),
+            "peer Region A must delete span for newer explicit-HLC local delete"
+        );
+        assert!(
+            rows_b_newer.is_empty(),
+            "local Region B must also delete span by hydrating stored version for explicit-HLC delete"
+        );
+
+        // 2. Local delete with an older explicit HLC timestamp must hydrate the stored stamp,
+        //    lose to the stored row, and leave both regions with the live row intact.
+        let older_del = parse_sp(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_older}","output":"","attributes":{{"tenant_id":"tra85-tenant"}},"is_deleted":true}}"#
+        ));
+        let (_, rec_older) = stream_b
+            .local_write_span(older_del, Some(base_ts.saturating_sub(1_000)))
+            .unwrap();
+        let wire_older = peer_frame(&us, &eu, 2, &[rec_older]);
+        stream_a.apply_incoming_frame(&wire_older, true).unwrap();
+
+        let rows_a_older = db_a
+            .query(&format!(
+                "SELECT name FROM spans WHERE span_id = '{sid_older}'"
+            ))
+            .unwrap()
+            .rows;
+        let rows_b_older = db_b
+            .query(&format!(
+                "SELECT name FROM spans WHERE span_id = '{sid_older}'"
+            ))
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows_a_older.len(),
+            1,
+            "peer Region A must keep span on older explicit-HLC delete"
+        );
+        assert_eq!(
+            rows_b_older.len(),
+            1,
+            "local Region B must keep span on older explicit-HLC delete"
+        );
+
+        drop(stream_a);
+        drop(stream_b);
         drop(db_a);
         drop(db_b);
         let _ = fs::remove_dir_all(&dir_a);

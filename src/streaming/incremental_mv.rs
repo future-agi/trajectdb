@@ -4141,6 +4141,27 @@ impl IncrementalRollupEngine {
         Ok(removed)
     }
 
+    /// Return `true` when `(tenant_id, view_name)` is registered in memory.
+    pub fn has_view(&self, view_name: &str, tenant_id: &str) -> Result<bool> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg
+            .views
+            .contains_key(&(tenant_id.to_string(), view_name.to_string())))
+    }
+
+    /// Fallible sorted listing of `(tenant_id, view_name)` keys directly from the engine registry
+    /// (does not hold counters or fail while a rebuild is pending).
+    pub(crate) fn list_all_view_keys(&self) -> Result<Vec<(String, String)>> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(reg.views.keys().cloned().collect())
+    }
+
     /// List view definitions visible to `tenant_id`.
     pub fn list_views(&self, tenant_id: &str) -> Result<Vec<RollupViewDef>> {
         let reg = self

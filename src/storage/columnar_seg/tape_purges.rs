@@ -381,7 +381,9 @@ impl TapePurges {
         Ok(Some(log))
     }
 
-    pub(super) fn apply(&self, seg: &mut ColumnarSegment) -> Result<()> {
+    /// Return the sorted, deduplicated row indices of `seg` that this purge ledger hides,
+    /// without writing or mutating any `.tdv` file on disk.
+    pub(super) fn matching_rows(&self, seg: &ColumnarSegment) -> Result<Vec<u32>> {
         let zm = &seg.zonemap;
         let min_lsn = zm.min_lsn;
         let count = zm.row_count as usize;
@@ -397,7 +399,7 @@ impl TapePurges {
                 && self.users.matches(b"", min_lsn));
         let traces = self.traces.may_match(&zm.trace_bloom, min_lsn, count);
         if !users && !traces {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut mask = ColMask::default();
         if users {
@@ -463,12 +465,26 @@ impl TapePurges {
             rows.sort_unstable();
             rows.dedup();
         }
+        Ok(rows)
+    }
+
+    pub(super) fn apply(&self, seg: &mut ColumnarSegment) -> Result<()> {
+        let rows = self.matching_rows(seg)?;
         seg.mark_deleted_rows(&rows)?;
         Ok(())
     }
 }
 
 impl ColumnarStore {
+    /// Return the sorted row indices of `seg` hidden by the persisted tape purge ledger without
+    /// modifying the segment or its `.tdv` file.
+    pub(crate) fn tape_purge_hidden_rows(&self, seg: &ColumnarSegment) -> Result<Vec<u32>> {
+        match &self.tape_purges {
+            Some(purges) => purges.matching_rows(seg),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Only writable local databases initialize a ledger. A missing file needs WAL migration.
     pub(crate) fn init_tape_purges(&mut self) -> bool {
         if self.tape_purges.is_some() {

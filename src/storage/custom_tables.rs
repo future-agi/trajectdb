@@ -9605,7 +9605,10 @@ fn validate_enum_value_for_type_inner(
                             .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
                 }
                 _ => false,
-            };
+            } || matches!(
+                coerce_enum_i8(val, entries),
+                JsonValue::String(ref coerced) if entries.iter().any(|(k, _)| k == coerced)
+            );
             if !valid {
                 return Err(DbError::InvalidArgument(format!(
                     "column '{col_name}' Enum8 does not declare value '{}'",
@@ -9633,7 +9636,10 @@ fn validate_enum_value_for_type_inner(
                             .is_some_and(|c| entries.iter().any(|(_, ec)| *ec == c))
                 }
                 _ => false,
-            };
+            } || matches!(
+                coerce_enum_i16(val, entries),
+                JsonValue::String(ref coerced) if entries.iter().any(|(k, _)| k == coerced)
+            );
             if !valid {
                 return Err(DbError::InvalidArgument(format!(
                     "column '{col_name}' Enum16 does not declare value '{}'",
@@ -13029,6 +13035,10 @@ pub struct CustomTableSchema {
     /// Per-`col_id` `write_seq` cutoffs recorded by `CLEAR COLUMN`: rows with
     /// `write_seq < cleared_seq` read as default/null.
     pub col_cleared_before_seq: BTreeMap<u32, u64>,
+    /// `col_id`s of columns modified from `JSON` (including `Nullable(JSON)`) to a
+    /// non-`JSON` type at or above [`crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE`],
+    /// so readers and filters still reconstruct shredded sub-columns from older segments.
+    pub json_fields_col_ids: BTreeSet<u32>,
     /// When `true` (default), undeclared top-level keys on `insert_rows` are
     /// preserved in the row & stored in `EXTRA_COL_ID` in `.ctseg`, and can be
     /// promoted into typed columns via `ADD COLUMN`.
@@ -13073,6 +13083,7 @@ impl CustomTableSchema {
             next_col_id: 1,
             dropped_col_ids: Vec::new(),
             col_cleared_before_seq: BTreeMap::new(),
+            json_fields_col_ids: BTreeSet::new(),
             allow_extra_columns: true,
             database: "default".to_string(),
             partition_by: None,
@@ -13171,6 +13182,11 @@ impl CustomTableSchema {
             }
         }
         for &id in self.col_cleared_before_seq.keys() {
+            if id > max_id && id < WRITE_SEQ_COL_ID {
+                max_id = id;
+            }
+        }
+        for &id in &self.json_fields_col_ids {
             if id > max_id && id < WRITE_SEQ_COL_ID {
                 max_id = id;
             }
@@ -13577,6 +13593,17 @@ impl CustomTableSchema {
             }
             m.insert("col_cleared_before_seq".into(), JsonValue::Object(cleared));
         }
+        if !self.json_fields_col_ids.is_empty() {
+            m.insert(
+                "json_fields_col_ids".into(),
+                JsonValue::Array(
+                    self.json_fields_col_ids
+                        .iter()
+                        .map(|&id| JsonValue::Int(id as i64))
+                        .collect(),
+                ),
+            );
+        }
         m.insert(
             "allow_extra_columns".into(),
             JsonValue::Bool(self.allow_extra_columns),
@@ -13694,6 +13721,15 @@ impl CustomTableSchema {
                 }
             }
         }
+        let json_fields_col_ids: BTreeSet<u32> = v
+            .get("json_fields_col_ids")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let allow_extra_columns = v
             .get("allow_extra_columns")
             .and_then(|x| x.as_bool())
@@ -13773,6 +13809,7 @@ impl CustomTableSchema {
             next_col_id,
             dropped_col_ids,
             col_cleared_before_seq,
+            json_fields_col_ids,
             allow_extra_columns,
             database,
             partition_by,
@@ -13810,6 +13847,11 @@ pub struct CustomTableCompactionReport {
     pub ttl_expired: usize,
     /// `true` when the table has a TTL that this compaction did not apply.
     pub ttl_skipped: bool,
+    /// `true` when a node-local compaction on a Multi-Raft replica left the table untouched
+    /// because its engine (`SummingMergeTree`, `CollapsingMergeTree`, or
+    /// `VersionedCollapsingMergeTree`) must compact through the Raft log so replicas keep the
+    /// same row order and files.
+    pub merge_left_to_log: bool,
 }
 
 impl CustomTableCompactionReport {
@@ -13824,6 +13866,7 @@ impl CustomTableCompactionReport {
             delete_rows_kept: 0,
             ttl_expired: 0,
             ttl_skipped: false,
+            merge_left_to_log: false,
         }
     }
 }
@@ -15637,9 +15680,9 @@ impl CustomTableTtlPlan {
             }) {
                 let cond_ok = match rule.where_expr.as_ref() {
                     None => true,
-                    Some(e) => {
-                        crate::query::executor::eval_standalone_where_expr_checked(e, &row.data)?
-                    }
+                    Some(e) => crate::query::executor::with_stored_ttl_allow_non_utc_tz(|| {
+                        crate::query::executor::eval_standalone_where_expr_checked(e, &row.data)
+                    })?,
                 };
                 if cond_ok {
                     return Ok(true);
@@ -15944,7 +15987,20 @@ fn parse_ttl_where_expr(
     validate_ttl_where_expr_ast(&expr, schema, &[], &mut where_cols)?;
     crate::query::executor::validate_ttl_where_expr_functions(&expr)?;
     crate::query::executor::validate_constant_regexes_in_expr_pub(&expr)?;
+    crate::query::executor::validate_new_ttl_where_expr_tz(&expr)?;
     Ok((expr, where_cols))
+}
+
+/// Parse an already-persisted custom-table `TTL` rule from catalog metadata with the dedicated
+/// stored-TTL timezone compatibility flag enabled so rules saved by earlier releases keep working
+/// across compaction, VACUUM, catalog reload, and column DROP/RENAME checks.
+fn parse_stored_custom_table_ttl(
+    ttl_expr: &str,
+    schema: &CustomTableSchema,
+) -> Result<CustomTableTtlPlan> {
+    crate::query::executor::with_stored_ttl_allow_non_utc_tz(|| {
+        parse_and_validate_custom_table_ttl(ttl_expr, schema)
+    })
 }
 
 /// Strictly parse and validate a ClickHouse-style custom-table `TTL` clause into a
@@ -17688,7 +17744,6 @@ impl CustomTableStore {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_retired_named_key(&self, key_name: &str) -> bool {
         self.retired_named_keys
             .read()
@@ -18152,6 +18207,11 @@ impl CustomTableStore {
             .is_some_and(|st| st.schema.database_name().eq_ignore_ascii_case(database)))
     }
 
+    /// Return `true` if a custom table with the exact name `name` already exists in any database.
+    pub(crate) fn has_table_exact(&self, name: &str) -> Result<bool> {
+        Ok(self.tables.lookup(name, false)?.is_some())
+    }
+
     /// Pre-check ownership rules for `CREATE TABLE [IF NOT EXISTS]` without mutating
     /// the catalog (used by Multi-Raft leaders before proposing `ExecuteDdl`).
     pub(crate) fn check_create_owner_precheck(
@@ -18413,6 +18473,36 @@ impl CustomTableStore {
         Ok(out)
     }
 
+    /// Return `(name, table_uuid)` for every custom table, sorted by `(name, table_uuid)`,
+    /// without cloning full schemas.
+    pub(crate) fn table_name_uuids(&self) -> Result<Vec<(String, String)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<(String, String)> = guard
+            .values()
+            .map(|s| (s.schema.name.clone(), s.schema.table_uuid.clone()))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Return `(table_uuid, schema_version)` for the already-resolved exact custom table name,
+    /// or `Ok(None)` if not registered.
+    pub(crate) fn table_uuid_and_schema_version_exact(
+        &self,
+        actual_name: &str,
+    ) -> Result<Option<(String, u64)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard
+            .get(actual_name)
+            .map(|st| (st.schema.table_uuid.clone(), st.schema.schema_version)))
+    }
+
     /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
     /// name. Used to authorize dictionary reads (source-table ownership and `ON spans` RLS
     /// column applicability) without re-entering registry locks during DML row mutation.
@@ -18581,12 +18671,11 @@ impl CustomTableStore {
         &self,
         table: &str,
         rows: &[CustomRow],
-        apply_level: u32,
+        _apply_level: u32,
     ) -> Result<()> {
         let Some(state) = self.tables.lookup(table, true)? else {
             return Ok(());
         };
-        let check_enum = apply_level >= crate::cluster::apply_level::LEVEL_STRICT_ENUM_VALUES;
         for row in rows {
             for col in &state.schema.columns {
                 if let Some(value) = row.get(&col.name) {
@@ -18595,9 +18684,6 @@ impl CustomTableStore {
                         crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_VALUES,
                     ) {
                         col.reject_invalid_temporal_value(value)?;
-                    }
-                    if check_enum {
-                        validate_enum_value_for_type(&col.name, &col.col_type, value)?;
                     }
                 }
             }
@@ -35304,6 +35390,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&col.name)?;
         let kr = self.key_ring_clone();
         if self
@@ -35384,6 +35471,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -35448,7 +35536,7 @@ impl CustomTableStore {
             _ => {}
         }
         if let Some(ref ttl_expr) = state.schema.ttl {
-            match parse_and_validate_custom_table_ttl(ttl_expr, &state.schema) {
+            match parse_stored_custom_table_ttl(ttl_expr, &state.schema) {
                 Ok(plan) if plan.references_column(col_name) => {
                     return Err(DbError::InvalidArgument(format!(
                         "cannot drop column '{col_name}' of table '{table}' because it is referenced by table TTL '{ttl_expr}' (alter or remove TTL first)"
@@ -35509,6 +35597,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -35534,10 +35623,19 @@ impl CustomTableStore {
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
         let type_changed = col.col_type != new_type;
+        let mark_json_fields =
+            matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json)
+                && !matches!(unwrap_custom_col_type_ct(&new_type), CustomColType::Json)
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE,
+                );
         col.col_type = new_type;
         if new_default.is_some() || new_default_expr.is_some() {
             col.default_value = new_default;
             col.default_expr = new_default_expr;
+        }
+        if mark_json_fields {
+            state.schema.json_fields_col_ids.insert(col_id);
         }
         if type_changed {
             let new_col_type = &state.schema.columns[idx].col_type;
@@ -35585,6 +35683,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(new_name)?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
@@ -35614,7 +35713,7 @@ impl CustomTableStore {
             )));
         }
         if let Some(ref ttl_expr) = state.schema.ttl {
-            match parse_and_validate_custom_table_ttl(ttl_expr, &state.schema) {
+            match parse_stored_custom_table_ttl(ttl_expr, &state.schema) {
                 Ok(plan) if plan.references_column(old_name) => {
                     return Err(DbError::InvalidArgument(format!(
                         "cannot rename column '{old_name}' of table '{table}' because it is referenced by table TTL '{ttl_expr}' (alter or remove TTL first)"
@@ -35709,6 +35808,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -36373,6 +36473,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(old_name)?;
         validate_identifier(new_name)?;
         self.ensure_not_unavailable(old_name, "RENAME TABLE")?;
@@ -36780,8 +36881,10 @@ impl CustomTableStore {
     /// Mark this store as a Multi-Raft replica's (set together with the engine's replica write
     /// guard, and by offline CLI commands opened on a directory that holds `multi_raft/`).
     /// While set, a compaction that runs outside a Raft log entry is layout-only
-    /// ([`CompactionOptions::layout_only`]): it applies no TTL and keeps delete rows, since only
-    /// compactions applied through the log remove the same rows on every replica.
+    /// ([`CompactionOptions::layout_only`]) for `MergeTree`, `AggregatingMergeTree`, and
+    /// `ReplacingMergeTree`, and leaves `SummingMergeTree`, `CollapsingMergeTree`, and
+    /// `VersionedCollapsingMergeTree` untouched (`merge_left_to_log: true`), since only
+    /// compactions applied through the log run the same rewrite on every replica.
     pub fn set_multi_raft_member(&self, enabled: bool) {
         self.multi_raft_member
             .store(enabled, std::sync::atomic::Ordering::Release);
@@ -37004,8 +37107,10 @@ impl CustomTableStore {
     /// entry after a restart cannot expire or collapse rows written by later entries.
     ///
     /// On a store marked with [`Self::set_multi_raft_member`], a call outside a Raft log entry
-    /// runs as [`CompactionOptions::layout_only`] whatever `opts` asks for. Calls inside an
-    /// entry are unaffected, so apply stays the same on every replica.
+    /// runs as [`CompactionOptions::layout_only`] whatever `opts` asks for, and leaves
+    /// `SummingMergeTree`, `CollapsingMergeTree`, and `VersionedCollapsingMergeTree` untouched
+    /// (`merge_left_to_log: true`). Calls inside an entry are unaffected, so apply stays the same
+    /// on every replica.
     pub fn compact_table_with(
         &self,
         table: &str,
@@ -37021,14 +37126,32 @@ impl CustomTableStore {
         shutdown_cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<CustomTableCompactionReport> {
         let _v2_guard = self.enter_compact_v2_write_guard();
-        let opts = if self.is_multi_raft_member()
-            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
-        {
+        let node_local = self.is_multi_raft_member()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
+        let opts = if node_local {
             CompactionOptions::layout_only()
         } else {
             opts
         };
         let lease = self.tables.lease(table, false)?;
+        if node_local {
+            let state = lease.current()?;
+            if matches!(
+                state.schema.engine,
+                CustomTableEngine::SummingMergeTree { .. }
+                    | CustomTableEngine::CollapsingMergeTree { .. }
+                    | CustomTableEngine::VersionedCollapsingMergeTree { .. }
+            ) {
+                return Ok(CustomTableCompactionReport {
+                    ttl_skipped: state.schema.ttl.is_some(),
+                    merge_left_to_log: true,
+                    ..CustomTableCompactionReport::unchanged(
+                        state.schema.name.clone(),
+                        state.total_row_count(),
+                    )
+                });
+            }
+        }
         let _publish_guard = self
             .publish_gate
             .read()
@@ -37159,7 +37282,7 @@ impl CustomTableStore {
         let ttl_skipped = opts.ttl_cutoff_ns.is_none() && state.schema.ttl.is_some();
         let ttl_spec = match (opts.ttl_cutoff_ns, state.schema.ttl.as_deref()) {
             (Some(_), Some(expr)) => {
-                let plan = parse_and_validate_custom_table_ttl(expr, &state.schema).map_err(|e| {
+                let plan = parse_stored_custom_table_ttl(expr, &state.schema).map_err(|e| {
                     DbError::InvalidArgument(format!(
                         "table '{}' has invalid persisted TTL '{}': {e} (fix via ALTER TABLE {} MODIFY TTL ... or REMOVE TTL)",
                         state.schema.name, expr, state.schema.name
@@ -37416,6 +37539,7 @@ impl CustomTableStore {
             delete_rows_kept,
             ttl_expired,
             ttl_skipped,
+            merge_left_to_log: false,
         })
     }
 
@@ -38971,6 +39095,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&index.name)?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
@@ -39006,6 +39131,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39061,6 +39187,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -39150,6 +39277,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&projection.name)?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
@@ -39190,6 +39318,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39228,6 +39357,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -39312,6 +39442,7 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
         clickhouse: bool,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let trimmed = ttl_expr.trim();
         if trimmed.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -39342,6 +39473,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39367,6 +39499,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let key_trimmed = key.trim();
         if key_trimmed.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -39404,6 +39537,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -40346,6 +40480,22 @@ impl CustomTableStore {
         bytes: &[u8],
         use_internal_floats: bool,
     ) -> Result<Option<HashMap<String, String>>> {
+        self.import_snapshot_chunk_bytes_with_id_remap_and_retired_keys(
+            bytes,
+            use_internal_floats,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::import_snapshot_chunk_bytes_with_id_remap_and_internal_floats`] that
+    /// merges `extra_retired_keys` (all names in the local retirement ledger, including pending
+    /// records) into the retired-key set checked while writing imported `.ctseg` files.
+    pub(crate) fn import_snapshot_chunk_bytes_with_id_remap_and_retired_keys(
+        &self,
+        bytes: &[u8],
+        use_internal_floats: bool,
+        extra_retired_keys: Option<&HashSet<String>>,
+    ) -> Result<Option<HashMap<String, String>>> {
         let _v2_guard = self.enter_compact_v2_write_guard();
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = if use_internal_floats {
@@ -40606,13 +40756,19 @@ impl CustomTableStore {
             let next_seg_id = seg_id.saturating_add(1);
             let next_seq = state.next_seq.max(max_seq.saturating_add(1));
             let seg_path = ctseg_path_in(&table_dir, seg_id);
-            let meta = write_ctseg_file(
+            let mut retired_keys = self.retired_named_keys_snapshot();
+            if let Some(extra) = extra_retired_keys {
+                retired_keys.extend(extra.iter().cloned());
+            }
+            let meta = write_ctseg_file_with_profile_and_retired_keys(
                 &seg_path,
                 seg_id,
                 &state.schema,
                 &rows,
                 next_seq,
                 kr.as_ref(),
+                CompressionProfile::Balanced,
+                &retired_keys,
             )?;
             let clean_snap =
                 !state.schema.engine.has_final_merge_semantics() && state.schema.order_by.is_empty();
@@ -41480,6 +41636,45 @@ impl CustomTableStore {
         self.persist_entry_with_staging(state, Some(previous), staging_id)
     }
 
+    /// Re-persist the current in-memory catalog entry of `table` after an interrupted migration
+    /// `ALTER TABLE` action finishes on retry. Refuses when a configured master `KeyRing` is
+    /// locked so a plaintext catalog record is never written into an encrypted store.
+    pub(crate) fn repersist_catalog_entry(&self, table: &str) -> Result<()> {
+        let lease = self.tables.lease(table, false)?;
+        let guard = lease.edit(table)?;
+        if self
+            .key_ring_clone()
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            guard.discard();
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
+        let res = self.persist_entry(&guard, None);
+        guard.discard();
+        res?;
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
+    }
+
+    /// Fail closed before taking a table lease or mutating in-memory schema state when the
+    /// configured master KeyRing is locked so catalog-writing ALTER operations never leave an
+    /// unpersisted schema change in memory on retry.
+    fn ensure_master_unlocked_for_catalog_persist(&self) -> Result<()> {
+        if self
+            .key_ring_clone()
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn persist_entry_with_staging(
         &self,
         state: &TableState,
@@ -41490,6 +41685,11 @@ impl CustomTableStore {
         item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
         let path = self.root_dir.join("catalog.json");
         let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
         if !path.try_exists()? {
             let mut root = BTreeMap::new();
             root.insert("version".into(), JsonValue::Int(2));
@@ -41571,11 +41771,17 @@ impl CustomTableStore {
                 }
             }
         }
+        let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to checkpoint custom table catalog".into(),
+            ));
+        }
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(2));
         root.insert("tables".into(), JsonValue::Array(entries));
         self.catalog_log.checkpoint(
-            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", self.key_ring_clone().as_ref(),
+            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", kr.as_ref(),
         )
     }
 }
@@ -43977,6 +44183,49 @@ fn finish_staged_rename_in(
     Ok(())
 }
 
+/// Returns `true` when `dir` folds ASCII letter case on path lookup (for example Windows NTFS
+/// without per-directory case sensitivity, or default macOS APFS). Performs no writes and works on
+/// read-only directories.
+fn dir_is_case_folding(dir: &Path) -> Result<bool> {
+    let mut names: Vec<String> = Vec::new();
+    let mut folded: HashSet<String> = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // Two distinct directory entries with the same ASCII-lowercase spelling can only coexist
+        // in a case-sensitive directory.
+        if !folded.insert(name.to_ascii_lowercase()) {
+            return Ok(false);
+        }
+        names.push(name);
+    }
+    // Every entry has a unique ASCII-lowercase spelling, so toggling the first ASCII letter of any
+    // alphabetic entry produces a name absent from `read_dir`; if path lookup still finds it, the
+    // directory folds ASCII case.
+    for name in &names {
+        let mut alt = String::with_capacity(name.len());
+        let mut toggled = false;
+        for ch in name.chars() {
+            if !toggled && ch.is_ascii_alphabetic() {
+                alt.push(if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+                toggled = true;
+            } else {
+                alt.push(ch);
+            }
+        }
+        if toggled {
+            return Ok(dir.join(alt).try_exists()?);
+        }
+    }
+    Ok(false)
+}
+
 /// Finish, at open and before any table loads, the file work of renames whose catalog record
 /// committed before a crash. `pairs` are the rename records above the catalog checkpoint in
 /// log order, so a chain `a -> b`, `b -> c` is redone step by step.
@@ -44010,13 +44259,44 @@ fn recover_interrupted_renames(
     entries: &mut Vec<(CustomTableSchema, u64)>,
     unavailable: &mut HashMap<String, (String, JsonValue)>,
 ) -> Result<HashMap<String, String>> {
+    let case_folding = dir_is_case_folding(root_dir)?;
+    recover_interrupted_renames_with_case_folding(
+        root_dir,
+        pairs,
+        entries,
+        unavailable,
+        case_folding,
+    )
+}
+
+fn recover_interrupted_renames_with_case_folding(
+    root_dir: &Path,
+    pairs: &[super::catalog_log::ReplayedRename],
+    entries: &mut Vec<(CustomTableSchema, u64)>,
+    unavailable: &mut HashMap<String, (String, JsonValue)>,
+    case_folding: bool,
+) -> Result<HashMap<String, String>> {
+    let same_path_name = |a: &str, b: &str| {
+        if case_folding {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let path_key = |name: &str| -> String {
+        if case_folding {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_owned()
+        }
+    };
     let mut held: HashSet<String> = HashSet::new();
     let mut reserved: HashMap<String, String> = HashMap::new();
     let mut preserved_staging: HashSet<String> = HashSet::new();
     for (idx, rename) in pairs.iter().enumerate() {
         let from = rename.from.as_str();
         let to = rename.to.as_str();
-        if !rename.live || held.contains(from) || held.contains(to) {
+        if !rename.live || held.contains(&path_key(from)) || held.contains(&path_key(to)) {
             continue;
         }
         let later = &pairs[idx + 1..];
@@ -44026,19 +44306,23 @@ fn recover_interrupted_renames(
                 last = next.to.as_str();
             }
         }
-        let listed = |name: &str| {
-            entries.iter().any(|(s, _)| s.name == name)
-                || unavailable.contains_key(&name.to_ascii_lowercase())
-        };
-        if !listed(last) {
+        let last_listed = entries.iter().any(|(s, _)| s.name == last)
+            || unavailable.contains_key(&last.to_ascii_lowercase());
+        if !last_listed {
             // No catalog entry reaches these files any more; leave them alone.
             continue;
         }
-        let from_listed =
-            listed(from) || later.iter().any(|next| next.from == from || next.to == from);
+        // On a case-folding volume, a later table or rename whose name differs from `from` only in
+        // ASCII letter case aliases `from`'s on-disk paths and therefore owns them (the earlier
+        // rename had already moved its files before that later table could be created or renamed).
+        let from_listed = entries.iter().any(|(s, _)| same_path_name(&s.name, from))
+            || unavailable.contains_key(&from.to_ascii_lowercase())
+            || later
+                .iter()
+                .any(|next| same_path_name(&next.from, from) || same_path_name(&next.to, from));
         let mut keep_staging_on_conflict = false;
         let res = if let Some(expected_token) = rename.staging_id.as_deref() {
-            let later_onto_to = later.iter().any(|next| next.to == to);
+            let later_onto_to = later.iter().any(|next| same_path_name(&next.to, to));
             let staging_dir = rename_staging_dir_in(root_dir, to);
             let token_matches = !later_onto_to
                 && staging_dir.try_exists()?
@@ -44081,7 +44365,8 @@ fn recover_interrupted_renames(
                 }
             }
         } else if from_listed {
-            // A later table named `from` owns those paths.
+            // A later table named `from` (or aliasing `from` on a case-folding volume) owns those
+            // paths.
             continue;
         } else {
             // In-place (plaintext) renames never stage `.rename-<to>`.
@@ -44101,15 +44386,15 @@ fn recover_interrupted_renames(
                     unavailable.insert(last.to_ascii_lowercase(), (reason, JsonValue::Object(item)));
                 }
                 if keep_staging_on_conflict {
-                    preserved_staging.insert(to.to_owned());
+                    preserved_staging.insert(path_key(to));
                 }
-                held.insert(from.to_owned());
-                held.insert(to.to_owned());
-                held.insert(last.to_owned());
+                held.insert(path_key(from));
+                held.insert(path_key(to));
+                held.insert(path_key(last));
                 // The paths of `from` (and of `to`, inside a chain) can hold the rows of `last`,
                 // and no catalog entry names them: reserve them against CREATE and RENAME.
                 for name in [from, to] {
-                    let catalogued = entries.iter().any(|(s, _)| s.name == name)
+                    let catalogued = entries.iter().any(|(s, _)| same_path_name(&s.name, name))
                         || unavailable.contains_key(&name.to_ascii_lowercase());
                     if !catalogued {
                         reserved.insert(name.to_ascii_lowercase(), last.to_owned());
@@ -44125,7 +44410,7 @@ fn recover_interrupted_renames(
         let Some(target) = file_name.to_str().and_then(|n| n.strip_prefix(".rename-")) else {
             continue;
         };
-        if preserved_staging.contains(target) || !entry.file_type()?.is_dir() {
+        if preserved_staging.contains(&path_key(target)) || !entry.file_type()?.is_dir() {
             continue;
         }
         // Any remaining `.rename-<target>` directory has no matching committed rename holding
@@ -44476,6 +44761,143 @@ mod rename_recovery_tests {
         assert_eq!(fs::read(ct_dir.join("a.wal")).unwrap(), b"rows of b");
         store.create_table(table("fresh").0, false).unwrap();
         drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `RENAME TABLE Events TO events_v2`, then `CREATE TABLE events`: on a case-folding volume,
+    /// `events` aliases `Events`'s on-disk paths, so reopening before a catalog checkpoint must
+    /// keep `events_v2` available rather than treating `events`'s files as an interrupted rename.
+    /// On a case-sensitive volume, `Events` and `events` are distinct paths so an interrupted
+    /// `Events -> events_v2` still moves `Events` when `events` is a separate table.
+    #[test]
+    fn case_folding_reused_source_name_keeps_renamed_table_available() {
+        // Case-folding volume: `Events` on disk aliases live catalog table `events`.
+        let root_cf = scratch("case_fold_reuse");
+        write_table_files(&root_cf, "Events", b"rows of events");
+        write_table_files(&root_cf, "events_v2", b"rows of events_v2");
+        let pairs = [pair("Events", "events_v2")];
+        let mut entries = vec![table("events"), table("events_v2")];
+        let mut unavailable = HashMap::new();
+        let reserved = recover_interrupted_renames_with_case_folding(
+            &root_cf,
+            &pairs,
+            &mut entries,
+            &mut unavailable,
+            true,
+        )
+        .unwrap();
+        assert!(reserved.is_empty(), "{reserved:?}");
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(fs::read(root_cf.join("Events").join("seg.bin")).unwrap(), b"rows of events");
+        assert_eq!(
+            fs::read(root_cf.join("events_v2").join("seg.bin")).unwrap(),
+            b"rows of events_v2"
+        );
+        let _ = fs::remove_dir_all(&root_cf);
+
+        // Case-sensitive volume: `Events` and `events` are separate directories; interrupted
+        // `Events -> events_v2` must still move `Events` to `events_v2` without touching `events`.
+        let root_cs = scratch("case_sens_reuse");
+        write_table_files(&root_cs, "Events", b"rows of events_v2");
+        if !dir_is_case_folding(&root_cs).unwrap() {
+            write_table_files(&root_cs, "events", b"rows of events");
+            let mut entries_cs = vec![table("events"), table("events_v2")];
+            let mut unavail_cs = HashMap::new();
+            let res_cs = recover_interrupted_renames_with_case_folding(
+                &root_cs,
+                &pairs,
+                &mut entries_cs,
+                &mut unavail_cs,
+                false,
+            )
+            .unwrap();
+            assert!(res_cs.is_empty(), "{res_cs:?}");
+            assert!(unavail_cs.is_empty(), "{unavail_cs:?}");
+            assert!(!root_cs.join("Events").exists());
+            assert_eq!(
+                fs::read(root_cs.join("events_v2").join("seg.bin")).unwrap(),
+                b"rows of events_v2"
+            );
+            assert_eq!(
+                fs::read(root_cs.join("events").join("seg.bin")).unwrap(),
+                b"rows of events"
+            );
+        }
+        let _ = fs::remove_dir_all(&root_cs);
+    }
+
+    /// Two-hop case change (`events -> events_tmp -> Events`) and chained case-reused rename
+    /// (`Events -> events_v2`, `CREATE TABLE events`, `events -> events_v3`) recover cleanly on
+    /// case-folding volumes for both plaintext and encrypted renames.
+    #[test]
+    fn case_folding_two_hop_case_rename_and_chained_reuse_recover_cleanly() {
+        // 1. Completed plaintext + encrypted two-hop rename `events -> events_tmp -> Events`:
+        //    `events` on disk is actually the final `Events` directory and must not be moved back
+        //    to `events_tmp`.
+        let root_2hop = scratch("case_fold_2hop");
+        write_table_files(&root_2hop, "events", b"final Events rows");
+        let pairs_2hop = [
+            pair("events", "events_tmp"),
+            staged_pair("events_tmp", "Events", "tok-2hop"),
+        ];
+        let mut entries = vec![table("Events")];
+        let mut unavailable = HashMap::new();
+        let reserved = recover_interrupted_renames_with_case_folding(
+            &root_2hop,
+            &pairs_2hop,
+            &mut entries,
+            &mut unavailable,
+            true,
+        )
+        .unwrap();
+        assert!(reserved.is_empty(), "{reserved:?}");
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            fs::read(root_2hop.join("events").join("seg.bin")).unwrap(),
+            b"final Events rows"
+        );
+        assert!(!root_2hop.join("events_tmp").exists());
+        let _ = fs::remove_dir_all(&root_2hop);
+
+        // 2. `Events -> events_v2`, `CREATE TABLE events`, `events -> events_v3` interrupted
+        //    before moving `events` to `events_v3`: first pair skips, second pair moves `events`.
+        let root_chain = scratch("case_fold_chain_reuse");
+        write_table_files(&root_chain, "events", b"rows of events_v3");
+        write_table_files(&root_chain, "events_v2", b"rows of events_v2");
+        let pairs_chain = [pair("Events", "events_v2"), pair("events", "events_v3")];
+        let mut entries_c = vec![table("events_v2"), table("events_v3")];
+        let mut unavailable_c = HashMap::new();
+        let reserved_c = recover_interrupted_renames_with_case_folding(
+            &root_chain,
+            &pairs_chain,
+            &mut entries_c,
+            &mut unavailable_c,
+            true,
+        )
+        .unwrap();
+        assert!(reserved_c.is_empty(), "{reserved_c:?}");
+        assert!(unavailable_c.is_empty(), "{unavailable_c:?}");
+        assert_eq!(entries_c.len(), 2);
+        assert!(!root_chain.join("events").exists());
+        assert_eq!(
+            fs::read(root_chain.join("events_v2").join("seg.bin")).unwrap(),
+            b"rows of events_v2"
+        );
+        assert_eq!(
+            fs::read(root_chain.join("events_v3").join("seg.bin")).unwrap(),
+            b"rows of events_v3"
+        );
+        let _ = fs::remove_dir_all(&root_chain);
+    }
+
+    #[test]
+    fn dir_is_case_folding_matches_filesystem_probe() {
+        let root = scratch("case_fold_probe");
+        fs::write(root.join("Probe"), b"1").unwrap();
+        let expected = root.join("probe").exists();
+        assert_eq!(dir_is_case_folding(&root).unwrap(), expected);
         let _ = fs::remove_dir_all(&root);
     }
 }
@@ -45106,7 +45528,7 @@ fn load_catalog_entries(
         let schema = match CustomTableSchema::from_json(item) {
             Ok(s) => {
                 if let Some(ref ttl_expr) = s.ttl
-                    && let Err(ttl_err) = parse_and_validate_custom_table_ttl(ttl_expr, &s)
+                    && let Err(ttl_err) = parse_stored_custom_table_ttl(ttl_expr, &s)
                 {
                     eprintln!(
                         "[trajectdb] WARN: custom table '{}' has invalid persisted TTL '{}' in catalog (compaction will refuse to run until fixed with ALTER TABLE MODIFY/REMOVE TTL): {ttl_err}",
@@ -71441,6 +71863,36 @@ fn filter_segment_surviving_rows(
                         if active_indices.is_empty() {
                             return Ok(Vec::new());
                         }
+                        if schema.json_fields_col_ids.contains(&col_def.col_id)
+                            && seg.json_subcols.keys().any(|(pid, _)| *pid == col_def.col_id)
+                        {
+                            let mut req_names = HashSet::with_capacity(1);
+                            req_names.insert(col_def.name.clone());
+                            let mut local_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+                            let rows = read_segment_rows_selected(
+                                file,
+                                seg,
+                                schema,
+                                &active_indices,
+                                Some(&req_names),
+                                false,
+                                &mut local_cache,
+                                key_ring,
+                                block_cache,
+                            )?;
+                            let mut next = Vec::with_capacity(active_indices.len());
+                            for ((_, row), row_idx) in rows.into_iter().zip(active_indices) {
+                                let effective = row.get(&col_def.name).unwrap_or(&JsonValue::Null);
+                                if group.ops.iter().all(|op| op.matches_json(effective)) {
+                                    next.push(row_idx);
+                                    if group_limit == Some(next.len()) {
+                                        break;
+                                    }
+                                }
+                            }
+                            surviving = Some(next);
+                            continue;
+                        }
                         if !raw_cache.contains_key(&col_def.col_id)
                             && let Some(loaded) = read_ctseg_single_raw_block(
                                 file,
@@ -75815,14 +76267,12 @@ fn read_segment_rows_selected_ctx(
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             need_extra = true;
@@ -126742,14 +127192,12 @@ fn read_segment_rows_evolved_opts(
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             // Newly added column might promote a matching key from `__extra`!
@@ -126970,14 +127418,12 @@ where
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             need_extra = true;
@@ -131152,11 +131598,13 @@ pub(crate) fn scrub_custom_tables_dir(
         corruptions_found,
         &mut ignored_shredded,
         cancel,
+        None,
     )
 }
 
 /// Scrub every custom table under `data_dir/custom_tables/`, recognizing columns whose named
 /// encryption key is recorded as retired in the authenticated erasure ledger.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scrub_custom_tables_dir_with_shredded(
     data_dir: &Path,
     key_ring: Option<&KeyRing>,
@@ -131165,7 +131613,15 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     corruptions_found: &mut Vec<String>,
     shredded_columns: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
+    deadline: Option<std::time::Instant>,
 ) -> bool {
+    let is_stopped = || {
+        cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire))
+            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+    };
+    if is_stopped() {
+        return true;
+    }
     let custom_root = data_dir.join("custom_tables");
     let entries = match fs::read_dir(&custom_root) {
         Ok(rd) => rd,
@@ -131214,7 +131670,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     root_items.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (fname, path) in root_items {
-        if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+        if is_stopped() {
             return true;
         }
         if fname.contains(".corrupt.") {
@@ -131307,7 +131763,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
 
         let schema_opt = schemas_by_table.get(&table_name);
         for (seg_id, seg_path) in ctsegs {
-            if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+            if is_stopped() {
                 return true;
             }
             *segments_checked += 1;
@@ -131383,12 +131839,20 @@ fn atomic_write_bytes_with_sync_dir(path: &Path, bytes: &[u8], do_sync_dir: bool
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-    {
+    let write_res: std::io::Result<()> = (|| {
         let mut f = File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     if do_sync_dir && let Some(parent) = path.parent() {
         let _ = crate::storage::kernel_io::sync_dir(parent);
     }
@@ -147893,6 +148357,473 @@ mod compaction_rules_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// On a Multi-Raft replica store, a node-local compaction outside a Raft log entry leaves
+    /// `SummingMergeTree`, `CollapsingMergeTree`, and `VersionedCollapsingMergeTree` untouched
+    /// (both with rows in memory and after flushing, and even when already `clean_deduped`):
+    /// segment ids and order, `next_seg_id`, `next_seq`, `clean_deduped`, both WAL numbers, WAL
+    /// file bytes, and `manifest.json` bytes are unchanged. An unknown table still fails with
+    /// "not found", a table with a TTL reports `ttl_skipped: true`, and a standalone server still
+    /// merges all three engines.
+    #[test]
+    fn member_store_local_compaction_leaves_summing_and_collapsing_untouched() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct TableSnap {
+            seg_ids: Vec<u64>,
+            next_seg_id: u64,
+            next_seq: u64,
+            clean_deduped: bool,
+            clean_deduped_level2: bool,
+            wal_frames: usize,
+            wal_bytes: u64,
+            wal_file: Option<Vec<u8>>,
+            manifest_file: Option<Vec<u8>>,
+        }
+
+        let snap = |store: &CustomTableStore, table: &str| -> TableSnap {
+            let guard = store.tables.read().unwrap();
+            let st = guard.get(table).unwrap();
+            TableSnap {
+                seg_ids: st.segments.iter().map(|s| s.seg_id).collect(),
+                next_seg_id: st.next_seg_id,
+                next_seq: st.next_seq,
+                clean_deduped: st.clean_deduped,
+                clean_deduped_level2: st.clean_deduped_level2,
+                wal_frames: st.wal_frames,
+                wal_bytes: st.wal_bytes,
+                wal_file: fs::read(store.wal_path(table)).ok(),
+                manifest_file: fs::read(store.table_dir(table).join("manifest.json")).ok(),
+            }
+        };
+
+        let make_schema = |name: &str, engine: CustomTableEngine, with_ttl: bool| {
+            let mut cols = vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("ts", CustomColType::Int64),
+                CustomColDef::new("v", CustomColType::Int64),
+                CustomColDef::new("sign", CustomColType::Int8),
+                CustomColDef::new("ver", CustomColType::UInt64),
+            ];
+            if !with_ttl {
+                cols.retain(|c| c.name != "ts");
+            }
+            let mut schema = CustomTableSchema::new(name, cols, engine, vec!["id".into()]);
+            if with_ttl {
+                schema.ttl = Some("ts + INTERVAL 1 DAY DELETE".into());
+            }
+            schema
+        };
+
+        let make_row = |id: i64, ts: Option<i64>, v: i64, sign: i64, ver: i64| -> CustomRow {
+            let mut row = CustomRow::from([
+                ("id".into(), JsonValue::Int(id)),
+                ("v".into(), JsonValue::Int(v)),
+                ("sign".into(), JsonValue::Int(sign)),
+                ("ver".into(), JsonValue::Int(ver)),
+            ]);
+            if let Some(ts) = ts {
+                row.insert("ts".into(), JsonValue::Int(ts));
+            }
+            row
+        };
+
+        let dir = temp_dir("member_leave_three_engines_untouched");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_multi_raft_member(true);
+
+        let engines: [(&str, CustomTableEngine); 3] = [
+            ("smt", CustomTableEngine::SummingMergeTree { cols: vec!["v".into()] }),
+            ("cmt", CustomTableEngine::CollapsingMergeTree { sign_col: "sign".into() }),
+            (
+                "vcmt",
+                CustomTableEngine::VersionedCollapsingMergeTree {
+                    sign_col: "sign".into(),
+                    version_col: "ver".into(),
+                },
+            ),
+        ];
+
+        let old_ts = now_secs() - 5 * DAY_SECS;
+        let fresh_ts = now_secs();
+
+        for (tag, engine) in &engines {
+            // 1. With rows in memory (unflushed).
+            let mem_tbl = format!("{tag}_mem");
+            store.create_table(make_schema(&mem_tbl, engine.clone(), false), false).unwrap();
+            store
+                .insert_rows(&mem_tbl, vec![make_row(1, None, 10, 1, 1), make_row(1, None, 20, 1, 1)])
+                .unwrap();
+            let before = snap(&store, &mem_tbl);
+            assert!(before.wal_frames > 0 && before.wal_bytes > 0);
+            assert!(before.wal_file.is_some());
+            let rep = store.compact_table(&mem_tbl).unwrap();
+            let after = snap(&store, &mem_tbl);
+            assert_eq!(before, after, "{mem_tbl}: in-memory state/WAL/manifest must not change");
+            assert_eq!(
+                rep,
+                CustomTableCompactionReport {
+                    table: mem_tbl.clone(),
+                    rows_before: 2,
+                    rows_after: 2,
+                    tombstones_purged: 0,
+                    versions_collapsed: 0,
+                    delete_rows_purged: 0,
+                    delete_rows_kept: 0,
+                    ttl_expired: 0,
+                    ttl_skipped: false,
+                    merge_left_to_log: true,
+                }
+            );
+
+            // 2. After flushing two segments (manifest.json + segments on disk).
+            let flush_tbl = format!("{tag}_flushed");
+            store
+                .create_table(make_schema(&flush_tbl, engine.clone(), false), false)
+                .unwrap();
+            store.insert_rows(&flush_tbl, vec![make_row(1, None, 10, 1, 1)]).unwrap();
+            store.flush_table(&flush_tbl).unwrap();
+            store.insert_rows(&flush_tbl, vec![make_row(1, None, 20, 1, 1)]).unwrap();
+            store.flush_table(&flush_tbl).unwrap();
+            let before = snap(&store, &flush_tbl);
+            assert_eq!(before.seg_ids.len(), 2);
+            assert!(before.manifest_file.is_some());
+            let rep = store.compact_table(&flush_tbl).unwrap();
+            let after = snap(&store, &flush_tbl);
+            assert_eq!(before, after, "{flush_tbl}: flushed state/WAL/manifest must not change");
+            assert!(rep.merge_left_to_log && !rep.ttl_skipped);
+            assert_eq!((rep.rows_before, rep.rows_after, rep.versions_collapsed), (2, 2, 0));
+
+            // 3. After a replicated compaction set `clean_deduped = true`, a local compaction
+            //    must leave `clean_deduped` and every on-disk/in-memory field untouched too.
+            let cutoff = secs_to_ns(fresh_ts);
+            let repl = with_raft_apply_compaction_entry_for_test(0, 50, cutoff, true, || {
+                store.compact_table(&flush_tbl).unwrap()
+            });
+            assert!(!repl.merge_left_to_log);
+            let before_clean = snap(&store, &flush_tbl);
+            assert!(before_clean.clean_deduped);
+            let local_after_clean = store.compact_table(&flush_tbl).unwrap();
+            let after_clean = snap(&store, &flush_tbl);
+            assert_eq!(
+                before_clean, after_clean,
+                "{flush_tbl}: clean_deduped table must remain untouched on local compact"
+            );
+            assert!(local_after_clean.merge_left_to_log);
+
+            // 4. Table with a TTL: report must set both `ttl_skipped: true` and
+            //    `merge_left_to_log: true`, and still leave everything untouched.
+            let ttl_tbl = format!("{tag}_ttl");
+            store.create_table(make_schema(&ttl_tbl, engine.clone(), true), false).unwrap();
+            store
+                .insert_rows(
+                    &ttl_tbl,
+                    vec![
+                        make_row(1, Some(old_ts), 10, 1, 1),
+                        make_row(2, Some(fresh_ts), 20, 1, 1),
+                    ],
+                )
+                .unwrap();
+            store.flush_table(&ttl_tbl).unwrap();
+            let before_ttl = snap(&store, &ttl_tbl);
+            let rep_ttl = store.compact_table(&ttl_tbl).unwrap();
+            let after_ttl = snap(&store, &ttl_tbl);
+            assert_eq!(before_ttl, after_ttl, "{ttl_tbl}: TTL table must remain untouched");
+            assert!(rep_ttl.ttl_skipped);
+            assert!(rep_ttl.merge_left_to_log);
+            assert_eq!((rep_ttl.rows_before, rep_ttl.rows_after, rep_ttl.ttl_expired), (2, 2, 0));
+        }
+
+        // Unknown table must still fail with "not found".
+        let err = store.compact_table("no_such_table").unwrap_err();
+        assert!(
+            matches!(err, DbError::NotFound(_)) && err.to_string().contains("not found"),
+            "unknown table must fail with not found, got {err:?}"
+        );
+
+        // Single server (not a Multi-Raft member) still merges all three engines and applies TTL.
+        store.set_multi_raft_member(false);
+        for (tag, _) in &engines {
+            let mem_tbl = format!("{tag}_mem");
+            let rep = store.compact_table(&mem_tbl).unwrap();
+            assert!(!rep.merge_left_to_log);
+            assert!(!rep.ttl_skipped);
+            assert_eq!((rep.rows_before, rep.rows_after, rep.versions_collapsed), (2, 1, 1));
+            if *tag == "smt" {
+                let rows = store.scan_rows(&mem_tbl, false).unwrap();
+                assert_eq!(rows[0]["v"], JsonValue::Int(30));
+            }
+
+            let ttl_tbl = format!("{tag}_ttl");
+            let rep_ttl = store.compact_table(&ttl_tbl).unwrap();
+            assert!(!rep_ttl.merge_left_to_log);
+            assert!(!rep_ttl.ttl_skipped);
+            assert_eq!(rep_ttl.rows_after, 1);
+        }
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two Multi-Raft member stores with `SummingMergeTree(v) PARTITION BY toYYYYMM(ts) ORDER BY k`,
+    /// flushed after each insert at the exact same points, where only replica A runs a node-local
+    /// compaction: `FINAL`, stored rows after a replicated `OPTIMIZE` inside a Raft entry at apply
+    /// levels 1 and 2, and rows after `DELETE` must stay identical on both A and B.
+    #[test]
+    fn partitioned_summing_local_compact_on_replica_a_matches_peer_b() {
+        let dir = temp_dir("partitioned_summing_a_vs_b");
+        let dir_a = dir.join("server_a");
+        let dir_b = dir.join("server_b");
+
+        let make_schema = |name: &str| {
+            let mut schema = CustomTableSchema::new(
+                name,
+                vec![
+                    CustomColDef::new("k", CustomColType::Int64),
+                    CustomColDef::new("ts", CustomColType::String),
+                    CustomColDef::new("v", CustomColType::Int64),
+                ],
+                CustomTableEngine::SummingMergeTree { cols: vec!["v".into()] },
+                vec!["k".into()],
+            );
+            schema.partition_by = Some("toYYYYMM(ts)".into());
+            schema
+        };
+        let row = |k: i64, ts: &str, v: i64| -> CustomRow {
+            CustomRow::from([
+                ("k".into(), JsonValue::Int(k)),
+                ("ts".into(), JsonValue::String(ts.into())),
+                ("v".into(), JsonValue::Int(v)),
+            ])
+        };
+
+        // Confirm `toYYYYMM(ts)` actually maps January before February so a rewrite would reorder.
+        let check_schema = make_schema("check");
+        let part_spec = parse_time_partition_spec(&check_schema)
+            .expect("PARTITION BY toYYYYMM(ts) must parse as a time partition spec");
+        assert!(
+            part_spec.bucket_for_json(&JsonValue::String("2026-01-05".into()))
+                < part_spec.bucket_for_json(&JsonValue::String("2026-02-10".into())),
+            "January bucket must sort before February bucket"
+        );
+
+        let store_a = CustomTableStore::open(&dir_a).unwrap();
+        let store_b = CustomTableStore::open(&dir_b).unwrap();
+        store_a.set_multi_raft_member(true);
+        store_b.set_multi_raft_member(true);
+
+        let tables = ["t_final", "t_opt_l1", "t_opt_l2", "t_del"];
+        for tbl in tables {
+            for store in [&store_a, &store_b] {
+                store.create_table(make_schema(tbl), false).unwrap();
+                store.insert_rows(tbl, vec![row(1, "2026-02-10", 5)]).unwrap();
+                store.flush_table(tbl).unwrap();
+                store.insert_rows(tbl, vec![row(1, "2026-01-05", 5)]).unwrap();
+                store.flush_table(tbl).unwrap();
+            }
+            // Compact on server A only.
+            let rep_a = store_a.compact_table(tbl).unwrap();
+            assert!(rep_a.merge_left_to_log);
+            assert_eq!((rep_a.rows_before, rep_a.rows_after), (2, 2));
+        }
+
+        // 1. FINAL read agrees on both A and B (keeps February from the first-inserted row).
+        let final_a = store_a.scan_rows("t_final", true).unwrap();
+        let final_b = store_b.scan_rows("t_final", true).unwrap();
+        assert_eq!(final_a, vec![row(1, "2026-02-10", 10)]);
+        assert_eq!(final_a, final_b);
+
+        // 2. Stored rows after replicated OPTIMIZE inside an entry at apply level 1 agree.
+        let cutoff = secs_to_ns(now_secs());
+        {
+            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            let rep_a = with_raft_apply_compaction_entry_for_test(0, 11, cutoff, true, || {
+                store_a.compact_table("t_opt_l1").unwrap()
+            });
+            let rep_b = with_raft_apply_compaction_entry_for_test(0, 11, cutoff, true, || {
+                store_b.compact_table("t_opt_l1").unwrap()
+            });
+            assert!(!rep_a.merge_left_to_log && !rep_b.merge_left_to_log);
+        }
+        let stored_l1_a = store_a.scan_rows("t_opt_l1", false).unwrap();
+        let stored_l1_b = store_b.scan_rows("t_opt_l1", false).unwrap();
+        assert_eq!(stored_l1_a, vec![row(1, "2026-02-10", 10)]);
+        assert_eq!(stored_l1_a, stored_l1_b);
+
+        // 3. Stored rows after replicated OPTIMIZE inside an entry at apply level 2 agree.
+        {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let rep_a = with_raft_apply_compaction_entry_for_test(0, 12, cutoff, true, || {
+                store_a.compact_table("t_opt_l2").unwrap()
+            });
+            let rep_b = with_raft_apply_compaction_entry_for_test(0, 12, cutoff, true, || {
+                store_b.compact_table("t_opt_l2").unwrap()
+            });
+            assert!(!rep_a.merge_left_to_log && !rep_b.merge_left_to_log);
+        }
+        let stored_l2_a = store_a.scan_rows("t_opt_l2", false).unwrap();
+        let stored_l2_b = store_b.scan_rows("t_opt_l2", false).unwrap();
+        assert_eq!(stored_l2_a, vec![row(1, "2026-02-10", 10)]);
+        assert_eq!(stored_l2_a, stored_l2_b);
+
+        // 4. Rows after a DELETE agree on both A and B (raw and FINAL).
+        for store in [&store_a, &store_b] {
+            let deleted = store
+                .delete_where("t_del", |r| r.get("ts") == Some(&JsonValue::String("2026-02-10".into())))
+                .unwrap();
+            assert_eq!(deleted, 1);
+        }
+        let del_raw_a = store_a.scan_rows("t_del", false).unwrap();
+        let del_raw_b = store_b.scan_rows("t_del", false).unwrap();
+        assert_eq!(del_raw_a, vec![row(1, "2026-01-05", 5)]);
+        assert_eq!(del_raw_a, del_raw_b);
+        assert_eq!(
+            store_a.scan_rows("t_del", true).unwrap(),
+            store_b.scan_rows("t_del", true).unwrap()
+        );
+
+        drop(store_a);
+        drop(store_b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Replicated `OPTIMIZE TABLE ... FINAL` applied inside a Raft log entry MUST still merge
+    /// rows for merging engines even when the entry carries no leader TTL timestamp (where
+    /// `ttl_cutoff_ns` is `None` and `keep_delete_rows` is `true`). `ReplacingMergeTree` also
+    /// continues to deduplicate superseded versions during node-local layout-only compaction.
+    #[test]
+    fn replicated_optimize_inside_raft_entry_without_leader_time_still_merges_rows() {
+        let dir = temp_dir("raft_entry_no_leader_time_merge");
+        let store = CustomTableStore::open(&dir).unwrap();
+        store.set_multi_raft_member(true);
+
+        // 1. Seed CollapsingMergeTree, VersionedCollapsingMergeTree, SummingMergeTree, and RMT.
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "cmt",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("sign", CustomColType::Int8),
+                    ],
+                    CustomTableEngine::CollapsingMergeTree { sign_col: "sign".into() },
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .insert_rows(
+                "cmt",
+                vec![
+                    CustomRow::from([("id".into(), JsonValue::Int(1)), ("sign".into(), JsonValue::Int(1))]),
+                    CustomRow::from([("id".into(), JsonValue::Int(1)), ("sign".into(), JsonValue::Int(1))]),
+                ],
+            )
+            .unwrap();
+
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "vcmt",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("ver", CustomColType::UInt64),
+                        CustomColDef::new("sign", CustomColType::Int8),
+                    ],
+                    CustomTableEngine::VersionedCollapsingMergeTree {
+                        sign_col: "sign".into(),
+                        version_col: "ver".into(),
+                    },
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .insert_rows(
+                "vcmt",
+                vec![
+                    CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("ver".into(), JsonValue::Int(1)),
+                        ("sign".into(), JsonValue::Int(1)),
+                    ]),
+                    CustomRow::from([
+                        ("id".into(), JsonValue::Int(1)),
+                        ("ver".into(), JsonValue::Int(1)),
+                        ("sign".into(), JsonValue::Int(1)),
+                    ]),
+                ],
+            )
+            .unwrap();
+
+        store
+            .create_table(
+                CustomTableSchema::new(
+                    "smt",
+                    vec![
+                        CustomColDef::new("id", CustomColType::Int64),
+                        CustomColDef::new("amount", CustomColType::Int64),
+                    ],
+                    CustomTableEngine::SummingMergeTree { cols: vec!["amount".into()] },
+                    vec!["id".into()],
+                ),
+                false,
+            )
+            .unwrap();
+        store
+            .insert_rows(
+                "smt",
+                vec![
+                    CustomRow::from([("id".into(), JsonValue::Int(1)), ("amount".into(), JsonValue::Int(10))]),
+                    CustomRow::from([("id".into(), JsonValue::Int(1)), ("amount".into(), JsonValue::Int(25))]),
+                ],
+            )
+            .unwrap();
+
+        // ReplacingMergeTree outside a Raft entry remains untouched: collapses superseded versions.
+        store.create_table(rmt_schema("rmt_live", false), false).unwrap();
+        store
+            .insert_rows("rmt_live", vec![rmt_row(1, 1, false), rmt_row(1, 2, false)])
+            .unwrap();
+        let rep_rmt = store.compact_table("rmt_live").unwrap();
+        assert!(!rep_rmt.merge_left_to_log);
+        assert_eq!((rep_rmt.rows_before, rep_rmt.rows_after, rep_rmt.versions_collapsed), (2, 1, 1));
+        assert!(
+            store.tables.read().unwrap().get("rmt_live").unwrap().clean_deduped,
+            "ReplacingMergeTree without delete rows remains clean_deduped=true after layout-only compaction"
+        );
+
+        // 2. Inside a stamped Raft entry WITHOUT leader timestamp (`floor_ns = 0`):
+        //    `for_current_context(false)` has `ttl_cutoff_ns: None, keep_delete_rows: true`,
+        //    and all three merge engines still merge rows cleanly.
+        with_raft_apply_compaction_entry_for_test(0, 10, 0, true, || {
+            let opts = CompactionOptions::for_current_context(false);
+            assert_eq!(opts.ttl_cutoff_ns, None);
+            assert!(opts.keep_delete_rows);
+
+            let rc = store.compact_table("cmt").unwrap();
+            assert!(!rc.merge_left_to_log);
+            assert_eq!((rc.rows_before, rc.rows_after, rc.versions_collapsed), (2, 1, 1));
+            assert!(store.tables.read().unwrap().get("cmt").unwrap().clean_deduped);
+
+            let rvc = store.compact_table("vcmt").unwrap();
+            assert!(!rvc.merge_left_to_log);
+            assert_eq!((rvc.rows_before, rvc.rows_after, rvc.versions_collapsed), (2, 1, 1));
+            assert!(store.tables.read().unwrap().get("vcmt").unwrap().clean_deduped);
+
+            let rs = store.compact_table("smt").unwrap();
+            assert!(!rs.merge_left_to_log);
+            assert_eq!((rs.rows_before, rs.rows_after, rs.versions_collapsed), (2, 1, 1));
+            assert!(store.tables.read().unwrap().get("smt").unwrap().clean_deduped);
+            let stored = store.scan_rows("smt", false).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0]["amount"], JsonValue::Int(35));
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
 
 /// Two tables, `a_tbl` and `b_tbl`, each holding rows 1 and 2, in a new store under `dir/src`.
@@ -158947,6 +159878,191 @@ mod fdbp_storage_compact_tests {
             )
             .is_err()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_modify_column_below_level3_and_single_statement_recovery() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JSON_TYPE_CHANGE};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        for level in [1u32, 2u32] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_json_mod_lvl{level}_recover_{}",
+                crate::SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+                    .unwrap();
+                db.query(
+                    r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+                )
+                .unwrap();
+
+                // ALTER below level 3 must not mark json_fields_col_ids and must omit the key.
+                with_raft_apply_entry_for_test(1, 10, || {
+                    let _scope = ApplyLevelScope::enter(level);
+                    db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+                });
+                let schema = db.custom_tables().describe_table("t").unwrap();
+                assert!(
+                    schema.json_fields_col_ids.is_empty(),
+                    "level {level} ALTER must leave json_fields_col_ids empty"
+                );
+                assert!(
+                    schema.to_json().get("json_fields_col_ids").is_none(),
+                    "empty json_fields_col_ids must be omitted from schema JSON"
+                );
+
+                // Reading at level 3 keeps v1.13.2 unmarked behavior (residual only).
+                with_raft_apply_entry_for_test(1, 11, || {
+                    let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                    let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(rows[0][1], JsonValue::String(r#"{"list":[1,2]}"#.into()));
+                    assert_eq!(rows[1][1], JsonValue::String("{}".into()));
+                    let cnt = db
+                        .query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                        .unwrap()
+                        .rows;
+                    assert_eq!(cnt, vec![vec![JsonValue::Int(0)]]);
+                });
+
+                // Insert a newer row with non-canonical spacing while column is String.
+                db.query(r#"INSERT INTO t VALUES (3, '{"b": 2}')"#).unwrap();
+
+                // Single-statement recovery at level 3 marks the column without re-parsing newer text.
+                with_raft_apply_entry_for_test(1, 12, || {
+                    let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                    db.query("ALTER TABLE t MODIFY COLUMN j JSON, MODIFY COLUMN j String")
+                        .unwrap();
+                });
+                let recovered_schema = db.custom_tables().describe_table("t").unwrap();
+                let j_col_id = recovered_schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == "j")
+                    .unwrap()
+                    .col_id;
+                assert!(recovered_schema.json_fields_col_ids.contains(&j_col_id));
+
+                let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    rows[0][1],
+                    JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+                );
+                assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+                assert_eq!(
+                    rows[2][1],
+                    JsonValue::String(r#"{"b": 2}"#.into()),
+                    "newer String row must keep its exact text"
+                );
+                assert_eq!(
+                    db.query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                        .unwrap()
+                        .rows,
+                    vec![vec![JsonValue::Int(2)]]
+                );
+            }
+
+            // Reopen from disk and confirm recovered fields and newer text persist.
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    rows[0][1],
+                    JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+                );
+                assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+                assert_eq!(rows[2][1], JsonValue::String(r#"{"b": 2}"#.into()));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn json_modify_column_level3_replay_and_batched_scan_reader() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JSON_TYPE_CHANGE};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_json_mod_lvl3_replay_batched_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(
+                r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+            )
+            .unwrap();
+
+            // Run the same level-3 ALTER twice (simulating crash replay where the second run
+            // already sees String): json_fields_col_ids must retain the column mark.
+            with_raft_apply_entry_for_test(1, 20, || {
+                let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+                db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+            });
+            let schema = db.custom_tables().describe_table("t").unwrap();
+            let j_col_id = schema.columns.iter().find(|c| c.name == "j").unwrap().col_id;
+            assert!(schema.json_fields_col_ids.contains(&j_col_id));
+        }
+
+        // Restart and verify both normal queries and the third reader (`scan_rows_after_write_seq_batched`).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0][1],
+                JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+            );
+            assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+            assert_eq!(
+                db.query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(2)]]
+            );
+
+            let mut collected: Vec<(i64, JsonValue)> = Vec::new();
+            let mut batch_count = 0usize;
+            db.custom_tables()
+                .scan_rows_after_write_seq_batched("t", 0, None, 1, |batch| {
+                    batch_count += 1;
+                    assert_eq!(batch.len(), 1);
+                    let row = &batch[0].1;
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap();
+                    let j = row.get("j").cloned().unwrap_or(JsonValue::Null);
+                    collected.push((id, j));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(batch_count, 2);
+            collected.sort_by_key(|(id, _)| *id);
+            assert_eq!(
+                collected,
+                vec![
+                    (
+                        1,
+                        JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into()),
+                    ),
+                    (2, JsonValue::String(r#"{"n":2}"#.into())),
+                ]
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

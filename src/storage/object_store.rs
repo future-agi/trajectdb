@@ -3963,26 +3963,9 @@ mod tests {
                     }
                     Err(error) => panic!("accept failed: {error}"),
                 };
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 1024];
-                loop {
-                    let n = sock.read(&mut buf).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let first_line = String::from_utf8_lossy(&raw)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let mut fields = first_line.split_whitespace();
-                let method = fields.next().unwrap_or("");
-                let target = fields.next().unwrap_or("");
+                let req = read_mock_http_request(&mut sock);
+                let method = req.method.as_str();
+                let target = req.target.as_str();
                 match request_no {
                     0 => {
                         assert_eq!(method, "POST");
