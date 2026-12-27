@@ -8877,8 +8877,11 @@ mod record_store_tests {
             let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
             loaded.set_shard_apply_level(shard_level);
             loaded
-                .rebuild_from_spans(&erasure_dir.snapshot(), None, |emit, _| {
-                    emit(std::slice::from_ref(&sp_kept))
+                .rebuild_from_spans(&erasure_dir.snapshot(), None, false, |emit, _| {
+                    emit(crate::engine::lww_tombstones::SpanRebuildInput::Spans {
+                        spans: std::slice::from_ref(&sp_kept),
+                        prior_marks: None,
+                    })
                 })
                 .unwrap();
             assert!(

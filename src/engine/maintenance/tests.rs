@@ -1659,6 +1659,7 @@ fn log_retention_delete_for_spans(
         current: vec![DELETE_ROWS_RETENTION],
         local_actions: Vec::new(),
         prev_journal_snap: None,
+        wal_written: false,
     };
     let seg = db
         .columnar
@@ -6046,6 +6047,7 @@ fn span_delete_replay_segments_matches_duplicate_id_by_path() {
                 current: vec![DELETE_ROWS_RETENTION],
                 local_actions: Vec::new(),
                 prev_journal_snap: None,
+                wal_written: false,
             };
             old_seg
                 .visit_live_span_bytes(|_, row| {
@@ -11079,7 +11081,6 @@ fn restore_from_tape_during_running_query_case2_resend_b_after_offload() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
 // Waiting erasures on object-store-primary mount (Tests 2 through 10)
 // ============================================================================
 
@@ -16327,7 +16328,7 @@ fn vacuum_leftovers_keeps_remote_ivf_attached_for_tape_and_unstored_voice() {
                     .any(|h| h.trace_id == voice_tid && h.span_id == unstored_sid && h.similarity > 0.99),
                 "voice pass {pass}: voice turn naming unstored span must still be found by its vector (hits={voice_hits:?})"
             );
-            let (tenant_hits, _) = db
+            let (tenant_hits, _, _) = db
                 .search_vector_hnsw_fallback(&v_voice, 5, Some("t_voice"))
                 .unwrap();
             assert!(

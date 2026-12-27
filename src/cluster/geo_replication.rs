@@ -16979,86 +16979,69 @@ mod tests {
             drop(db);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
 
-        #[test]
-        fn enqueue_local_spans_advances_stream_hlc_past_ahead_local_lsn0_stamp() {
-            let dir = std::env::temp_dir().join(format!(
-                "tdb_wan_enqueue_ahead_lsn0_{}_{}",
-                std::process::id(),
-                SpanId::new_random().to_hex()
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            let us = RegionId::new("us-east-1").unwrap();
-            let eu = RegionId::new("eu-west-1").unwrap();
+    #[test]
+    fn enqueue_local_spans_advances_stream_hlc_past_ahead_local_lsn0_stamp() {
+        let dir = tra85_dir("enqueue_ahead_lsn0");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
 
-            let db = Arc::new(TrajectDb::open(DbConfig::new(&dir)).unwrap());
-            let mut mesh_cfg = WanMeshConfig::new(us.clone(), "127.0.0.1:0");
-            mesh_cfg.data_dir = Some(dir.clone());
-            mesh_cfg.peers.push(WanPeerEndpoint {
-                region_id: eu.clone(),
-                endpoint: "127.0.0.1:1".into(),
-            });
-            let mesh = WanMeshServer::spawn(mesh_cfg, db.clone()).unwrap();
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
 
-            let mut policy = GeoResidencyPolicy::new(
-                "ahead-tenant",
-                us.clone(),
-                vec![us.clone(), eu.clone()],
-                DataClassification::Public,
-            );
-            policy.enforcement = GeoEnforcement::Block;
-            mesh.stream().set_policy(policy).unwrap();
+        // Simulate a joined local row whose LSN-0 local-region stamp sits 5s ahead of
+        // the stream's current HLC (e.g., wall clock stepped back between store and send).
+        let ahead_ns = now_unix_nanos().saturating_add(5_000_000_000);
+        let stored = LwwStamp {
+            hlc_ts_ns: ahead_ns,
+            hlc_logical: 3,
+            region_id: us.clone(),
+            lsn: 0,
+            is_deleted: false,
+        };
+        let mut sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "joined_ahead".into(),
+            start_ns: now_unix_nanos(),
+            end_ns: now_unix_nanos() + 1_000,
+            ..Span::default()
+        };
+        sp.attributes
+            .insert("tenant_id".into(), JsonValue::String("tra85-tenant".into()));
+        apply_geo_attrs_to_span(&mut sp, &stored);
 
-            // Simulate a joined local row whose LSN-0 local-region stamp sits 5s ahead of
-            // the stream's current HLC (e.g., wall clock stepped back between store and send).
-            let ahead_ns = now_unix_nanos().saturating_add(5_000_000_000);
-            let stored = LwwStamp {
-                hlc_ts_ns: ahead_ns,
-                hlc_logical: 3,
-                region_id: us.clone(),
-                lsn: 0,
-                is_deleted: false,
-            };
-            let mut sp = Span {
-                trace_id: TraceId::new_random(),
-                span_id: SpanId::new_random(),
-                name: "joined_ahead".into(),
-                start_ns: now_unix_nanos(),
-                end_ns: now_unix_nanos() + 1_000,
-                ..Span::default()
-            };
-            sp.attributes
-                .insert("tenant_id".into(), JsonValue::String("ahead-tenant".into()));
-            apply_geo_attrs_to_span(&mut sp, &stored);
+        let queued = mesh.stream().enqueue_local_spans(&[sp]).unwrap();
+        assert_eq!(queued, 1);
 
-            let queued = mesh.stream().enqueue_local_spans(&[sp]).unwrap();
-            assert_eq!(queued, 1);
+        let _ = mesh.stream().enqueue_batches_for_peer(&eu, true).unwrap();
+        let batch = mesh
+            .stream()
+            .peek_pending_batch(&eu)
+            .unwrap()
+            .expect("outbound batch for peer");
+        let (_hdr, raw_payload) = decode_wan_frame(&batch.wire_frame, None, false).unwrap();
+        let records = deserialize_wal_batch_payload(&raw_payload).unwrap();
+        assert_eq!(records.len(), 1);
+        let sent = &records[0].stamp;
+        assert!(
+            sent.hlc() > stored.hlc(),
+            "sent HLC {:?} must be strictly higher than stored LSN-0 HLC {:?}",
+            sent.hlc(),
+            stored.hlc()
+        );
+        assert!(
+            sent > &stored,
+            "sent stamp {:?} must be strictly higher than stored stamp {:?}",
+            sent,
+            stored
+        );
 
-            let frame = mesh
-                .stream()
-                .next_peer_batch(&eu, 16)
-                .unwrap()
-                .expect("outbound batch for peer");
-            assert_eq!(frame.records.len(), 1);
-            let sent = &frame.records[0].stamp;
-            assert!(
-                sent.hlc() > stored.hlc(),
-                "sent HLC {:?} must be strictly higher than stored LSN-0 HLC {:?}",
-                sent.hlc(),
-                stored.hlc()
-            );
-            assert!(
-                sent > &stored,
-                "sent stamp {:?} must be strictly higher than stored stamp {:?}",
-                sent,
-                stored
-            );
-
-            drop(mesh);
-            drop(db);
-            let _ = fs::remove_dir_all(&dir);
-        }
+        db.detach_wan_mesh();
+        drop(mesh);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

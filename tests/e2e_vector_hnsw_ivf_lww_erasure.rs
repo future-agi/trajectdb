@@ -22,6 +22,48 @@ use trajectdb::storage::vector::{DistanceMetric, embed_text_sketch};
 use trajectdb::storage::wal::{WalEntry, WalRecordType};
 use trajectdb::{DbConfig, TrajectDb};
 
+
+use trajectdb::storage::object_store::LocalFsObjectStore;
+
+struct FaultyColdStore {
+    inner: LocalFsObjectStore,
+    fail_reads: AtomicBool,
+}
+
+impl trajectdb::storage::object_store::ObjectStore for FaultyColdStore {
+    fn put(&self, key: &str, data: &[u8]) -> trajectdb::Result<()> {
+        self.inner.put(key, data)
+    }
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> trajectdb::Result<bool> {
+        self.inner.put_if_none_match(key, data)
+    }
+    fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+        if self.fail_reads.load(Ordering::Acquire) {
+            return Err(trajectdb::DbError::Storage(format!(
+                "injected read failure on {key}"
+            )));
+        }
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> trajectdb::Result<Vec<u8>> {
+        if self.fail_reads.load(Ordering::Acquire) {
+            return Err(trajectdb::DbError::Storage(format!(
+                "injected range failure on {key}"
+            )));
+        }
+        self.inner.get_range(key, start, end_inclusive)
+    }
+    fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+        self.inner.exists(key)
+    }
+    fn delete(&self, key: &str) -> trajectdb::Result<()> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {

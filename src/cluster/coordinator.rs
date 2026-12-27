@@ -52795,6 +52795,7 @@ fn find_stateless_source_with_options(
                 None,
                 timeout,
                 record_timeout_failure,
+                None,
             )
             .map_err(|e| {
                 (
@@ -77682,7 +77683,7 @@ mod erase_seq_backfill_tests {
         assert!(plan.map_sql.contains(&fixed_now.to_string()), "map_sql={}", plan.map_sql);
         assert_eq!(plan.final_specs[1].name(), "NOW()");
         assert!(matches!(plan.map_kinds[2], DremelAggKind::AnyVal));
-        assert!(plan.clock_cmp_allowed);
+        assert!(plan.builtin_ns_tables);
 
         // 2. GROUP BY now() parenthesizes the folded positive integer literal so shards do not
         //    interpret it as a positional GROUP BY ordinal.
@@ -77735,7 +77736,7 @@ mod erase_seq_backfill_tests {
         )
         .expect("post plan");
         assert_eq!(post_plan.query_now_ns, fixed_now);
-        assert!(post_plan.clock_cmp_allowed);
+        assert!(post_plan.builtin_ns_tables);
 
         let mut active = std::collections::HashSet::new();
         let day_ns: i64 = 86_400_000_000_000;
@@ -77791,7 +77792,7 @@ mod erase_seq_backfill_tests {
                 fixed_now,
             )
             .expect("table plan");
-            assert_eq!(p.clock_cmp_allowed, expected, "table {tbl}");
+            assert_eq!(p.builtin_ns_tables, expected, "table {tbl}");
         }
     }
 
@@ -79812,7 +79813,7 @@ tb_writer:KB:project_id=tb
             "localhost",
         ));
         let cfg = CoordinatorConfig::new("127.0.0.1:0")
-            .with_api_keys(vec![key_plain.to_string()])
+            .with_api_keys(&[key_plain.to_string()])
             .with_multi_raft_router(router);
         let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
 

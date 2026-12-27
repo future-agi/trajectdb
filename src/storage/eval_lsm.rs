@@ -1947,7 +1947,7 @@ impl EvalLsmLinkedSnapshot {
             .collect())
     }
 
-    fn scan_media_chunk_rows(&self, track_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    pub(crate) fn scan_media_chunk_rows(&self, track_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let prefix = format!("{track_id}:");
         let mut rows = self.scan_prefix(LsmNamespace::MediaChunk, &prefix)?;
         rows.retain(|(k, _)| {
@@ -8284,7 +8284,7 @@ impl EvalLsmStore {
     /// `<track_id>:` prefix scan would also return the rows of a longer id such as
     /// `<track_id>:agent`. Keep only keys whose remainder after the prefix is exactly ten ASCII
     /// digits; this is unambiguous for keys already on disk.
-    fn scan_media_chunk_rows(&self, track_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    pub(crate) fn scan_media_chunk_rows(&self, track_id: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let prefix = format!("{track_id}:");
         let mut rows = self.scan_prefix(LsmNamespace::MediaChunk, &prefix)?;
         rows.retain(|(k, _)| {

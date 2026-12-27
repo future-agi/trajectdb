@@ -7430,6 +7430,8 @@ mod tests {
             None,
             crate::codec::compress::CompressionProfile::Balanced,
             true,
+            None,
+            None,
             || {
                 let id = next_id;
                 next_id += 1;
@@ -7457,6 +7459,8 @@ mod tests {
             None,
             crate::codec::compress::CompressionProfile::Balanced,
             true,
+            None,
+            None,
             || {
                 let id = next_id;
                 next_id += 1;
@@ -7484,6 +7488,8 @@ mod tests {
             None,
             crate::codec::compress::CompressionProfile::Balanced,
             false,
+            None,
+            None,
             || {
                 let id = next_id;
                 next_id += 1;
@@ -7508,6 +7514,8 @@ mod tests {
             None,
             crate::codec::compress::CompressionProfile::Balanced,
             true,
+            None,
+            None,
             || {
                 let id = next_id;
                 next_id += 1;

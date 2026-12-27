@@ -1548,14 +1548,31 @@ fn follower_rebalance_prune_aux_clears_multimodal_vector_tenants_across_batches(
 
     // Batch 2: media asset (kind 2)
     leader
-        .put_media_asset(crate::multimodal::MediaAsset {
-            asset_id: "asset_prune_2".into(),
-            trace_id: t_media,
-            span_id: None,
-            user_id: "u1".into(),
-            caption: Some("pruneable screenshot frame".into()),
-            ..crate::multimodal::MediaAsset::default()
-        })
+        .put_media_blob(
+            b"png",
+            MediaAsset {
+                asset_id: "asset_prune_2".into(),
+                trace_id: t_media,
+                span_id: None,
+                user_id: "u1".into(),
+                step_index: 0,
+                timestamp_ns: 1_700_000_000_000_000_000,
+                modality: MediaModality::Screenshot,
+                mime_type: "image/png".into(),
+                blob_hash: Hash256::ZERO,
+                byte_len: 0,
+                width: Some(8),
+                height: Some(8),
+                duration_ms: None,
+                sample_rate_hz: None,
+                fps: None,
+                codec: "png".into(),
+                transcript: String::new(),
+                caption: "pruneable screenshot frame".into(),
+                storage_tier: "HOT".into(),
+                attributes: BTreeMap::new(),
+            },
+        )
         .unwrap();
     let batch2 = leader.wal_entries_since(lsn1, 1000).unwrap();
     let lsn2 = batch2.last().map(|e| e.lsn).unwrap_or(lsn1);

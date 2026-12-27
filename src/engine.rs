@@ -59369,6 +59369,7 @@ fn rebuild_secondary_indexes_inner_with_options(
         vector: mut new_vec,
         vector_partitions: mut new_parts,
         vector_partition_dims: mut new_part_dims,
+        multimodal_vector_tenants: _,
         skipped_explicit_dims: new_skipped_dims,
         excluded: mut ivf_excluded_ids,
     } = sources.build()?;
@@ -59405,7 +59406,7 @@ fn rebuild_secondary_indexes_inner_with_options(
         dim,
     )?;
     let mut new_mm_tenants: HashMap<(TraceId, SpanId), Vec<String>> = HashMap::new();
-    collect_multimodal_vector_tenants(&db.eval_lsm, &mut new_mm_tenants)?;
+    collect_multimodal_vector_tenants(&db.eval_lsm, &mut new_mm_tenants);
 
     // Reconcile `.tivf` IVF-RaBitQ vector index in place by excluding ONLY deleted/purged span
     // IDs and traces (preserving admin-built vectors without the old 50k cutoff).

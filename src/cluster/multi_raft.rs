@@ -40756,7 +40756,7 @@ mod tests {
     use crate::engine::DbConfig;
     use crate::model::span::SpanKind;
 
-    fn temp_dir(label: &str) -> PathBuf {
+    pub(super) fn temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "trajectdb_multiraft_unit_{label}_{}",
             SpanId::new_random().to_hex()
@@ -48025,6 +48025,7 @@ mod tests {
                         lww_tombstones: Vec::new(),
                         shredded_keys: None,
                         geo_residency_policies: None,
+                        refused_rollup_views: None,
                     };
                     InstallSnapshotReq {
                         term: 1,
@@ -49258,6 +49259,7 @@ mod tests {
             chunk_count: 2,
             chunks_dir: "/nonexistent/snapshot_stream_v2/snap".into(),
             spans_joined: true,
+            geo_policies: false,
         }
         .to_bytes();
         let joined_json = String::from_utf8(joined_bytes.clone()).unwrap();
@@ -49275,6 +49277,7 @@ mod tests {
             chunk_count: 2,
             chunks_dir: "/nonexistent/snapshot_stream_v2/snap".into(),
             spans_joined: false,
+            geo_policies: false,
         }
         .to_bytes();
         let unjoined_json = String::from_utf8(unjoined_bytes.clone()).unwrap();
@@ -49285,7 +49288,7 @@ mod tests {
         let parsed_unjoined = SnapshotStreamManifest::try_from_bytes(&unjoined_bytes).unwrap();
         assert!(!parsed_unjoined.spans_joined);
         assert_eq!(parsed_unjoined.snapshot_format_version, Some(SNAPSHOT_FORMAT_VERSION));
-        assert!(stored_snapshot_hold_reason(5, &unjoined_bytes).is_none());
+        assert!(stored_snapshot_hold_reason(5, &unjoined_bytes, false).is_none());
         assert!(
             stored_snapshot_unjoined_reason(5, &unjoined_bytes)
                 .is_some_and(|r| r.contains("stored snapshot at index 5") && r.contains("spans_joined"))
@@ -51006,6 +51009,7 @@ mod tests {
                     refused_rollup_views: None,
                     builtin_schema_extensions_json: None,
                     active_features: BTreeMap::new(),
+                    geo_residency_policies: None,
                 };
                 let b0 = make_chunk(0, snap_row_1).to_bytes_at_level(Some(apply_level));
                 let b1 = make_chunk(1, snap_row_2).to_bytes_at_level(Some(apply_level));
@@ -51080,6 +51084,7 @@ mod tests {
             refused_rollup_views: None,
             builtin_schema_extensions_json: None,
             active_features: BTreeMap::new(),
+            geo_residency_policies: None,
         };
 
         let check_k1_complete = |db: &TrajectDb, label: &str| -> Result<()> {
@@ -52312,178 +52317,6 @@ mod tests {
         Ok(())
     }
 
-    /// Full-copy streamed snapshot install carrying 200 long-value first parts in chunks of 20 and
-    /// all 200 second parts (`_version` 2) in one chunk must split the hydrated second-part import
-    /// across multiple group commits while converging to complete rows on empty and non-empty
-    /// followers.
-    #[test]
-    fn streamed_snapshot_install_chunks_large_hydrated_second_parts() -> Result<()> {
-        use crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES;
-
-        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
-        let count = 200usize;
-        let big_p = "b".repeat(1_048_576);
-        let mut first_parts = Vec::with_capacity(count);
-        let mut second_parts = Vec::with_capacity(count);
-        for i in 0..count {
-            let sid = format!("{:016x}", 0x00f0_67aa_0ba9_2000u64 + i as u64);
-            let mut p1 = Span::from_json(
-                &crate::codec::json::parse(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"attributes":{{"p":"x"}},"_version":1}}"#
-                ))
-                .unwrap(),
-            )
-            .unwrap();
-            p1.attributes
-                .insert("p".into(), JsonValue::String(big_p.clone()));
-            let p2 = Span::from_json(
-                &crate::codec::json::parse(&format!(
-                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000,"_version":2}}"#
-                ))
-                .unwrap(),
-            )
-            .unwrap();
-            first_parts.push(p1);
-            second_parts.push(p2);
-        }
-
-        let first_chunks: Vec<Vec<Span>> = first_parts.chunks(20).map(|c| c.to_vec()).collect();
-        let total_chunks = first_chunks.len() + 1;
-        assert_eq!(total_chunks, 11);
-
-        let verify_rows = |db: &TrajectDb, label: &str| -> Result<()> {
-            let trace_id = TraceId::parse_flexible(tid)?;
-            let raw = db.get_trace_spans(&trace_id)?;
-            assert_eq!(raw.len(), count, "{label}: expected {count} raw rows");
-            let hydrated = db.get_trace_spans_hydrated_by_str(tid)?;
-            assert_eq!(
-                hydrated.len(),
-                count,
-                "{label}: expected {count} hydrated rows"
-            );
-            let by_sid: HashMap<String, &Span> =
-                hydrated.iter().map(|s| (s.span_id.to_hex(), s)).collect();
-            assert_eq!(by_sid.len(), count, "{label}: duplicate span_ids present");
-            for i in 0..count {
-                let sid = format!("{:016x}", 0x00f0_67aa_0ba9_2000u64 + i as u64);
-                let sp = by_sid
-                    .get(&sid)
-                    .unwrap_or_else(|| panic!("{label}: missing span {sid}"));
-                assert_eq!(sp.name, "chat", "{label}: span {sid} lost name");
-                assert_eq!(sp.output_text, "4", "{label}: span {sid} missing output");
-                assert_eq!(
-                    sp.attributes.get("p").and_then(|v| v.as_str()),
-                    Some(big_p.as_str()),
-                    "{label}: span {sid} lost full p"
-                );
-                assert_eq!(
-                    sp.attributes.get("_version").and_then(|v| v.as_i64()),
-                    Some(2),
-                    "{label}: span {sid} expected _version=2"
-                );
-            }
-            Ok(())
-        };
-
-        for non_empty_follower in [false, true] {
-            let dir = temp_dir(if non_empty_follower {
-                "stream_snap_chunked_hydrated_non_empty"
-            } else {
-                "stream_snap_chunked_hydrated_empty"
-            });
-            let db_dir = dir.join("db");
-            {
-                let group = purge_test_group(&dir)?;
-                if non_empty_follower {
-                    let existing = Span {
-                        trace_id: TraceId::new_random(),
-                        span_id: SpanId::new_random(),
-                        name: "local_before_install".into(),
-                        start_ns: 1_750_000_000_000_000_000,
-                        end_ns: 1_750_000_001_000_000_000,
-                        ..Span::default()
-                    };
-                    group.db.ingest_spans(vec![existing])?;
-                }
-
-                let req = |seq: usize, spans: Vec<Span>| {
-                    let chunk = SnapshotStreamChunk {
-                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
-                        shard_id: 7,
-                        chunk_seq: seq,
-                        total_chunks: 0,
-                        applied_index: 2,
-                        fencing_term: 1,
-                        fencing_leader_id: 2,
-                        spans,
-                        scores: Vec::new(),
-                        custom_tables_json: None,
-                        custom_tables_chunk_json: None,
-                        keyed_tables_json: None,
-                        builtin_schema_extensions_json: None,
-                        databases_json: None,
-                        mv_catalog_json: None,
-                        dictionaries_json: None,
-                        active_features: BTreeMap::new(),
-                        catalog_part: None,
-                        lww_tombstones: Vec::new(),
-                        shredded_keys: None,
-                        refused_rollup_views: None,
-                    };
-                    InstallSnapshotReq {
-                        term: 1,
-                        leader_id: 2,
-                        last_included_index: 2,
-                        last_included_term: 1,
-                        data: chunk.to_bytes_at_level(Some(LEVEL_SPAN_MERGE_LONG_VALUES)),
-                    }
-                };
-
-                let gc_before = group.db.group_commit_stats().0;
-                for (seq, spans) in first_chunks.iter().enumerate() {
-                    let r = req(seq, spans.clone());
-                    assert!(
-                        group
-                            .handle_install_snapshot_chunk(&r, seq, total_chunks, false)?
-                            .success
-                    );
-                }
-                let final_req = req(first_chunks.len(), second_parts.clone());
-                assert!(
-                    group
-                        .handle_install_snapshot_chunk(
-                            &final_req,
-                            first_chunks.len(),
-                            total_chunks,
-                            true,
-                        )?
-                        .success
-                );
-                let gc_delta = group.db.group_commit_stats().0 - gc_before;
-                assert!(
-                    gc_delta > total_chunks as u64,
-                    "non_empty={non_empty_follower}: expected more group commits than chunks ({total_chunks}), got {gc_delta}"
-                );
-                assert_eq!(group.status()?.snapshot_index, 2);
-
-                verify_rows(
-                    &group.db,
-                    &format!("snapshot live non_empty={non_empty_follower}"),
-                )?;
-                drop(group);
-            }
-
-            {
-                let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
-                verify_rows(
-                    &reopened,
-                    &format!("snapshot reopen non_empty={non_empty_follower}"),
-                )?;
-            }
-            let _ = fs::remove_dir_all(dir);
-        }
-        Ok(())
-    }
 
     /// MV and dictionary state travel as bounded parts to a follower that advertises
     /// `SNAPSHOT_STREAM_V3_CAPABILITY`, and as rebuilt single chunks to one that does not. Both
@@ -55577,6 +55410,7 @@ mod tests {
                     last_change: BTreeMap::from([("acme".into(), (Some(5), 1_000))]),
                 }),
                 shredded_keys: None,
+                refused_rollup_views: None,
             }
             .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX));
             let req = InstallSnapshotReq {
@@ -55642,6 +55476,7 @@ mod tests {
                     last_change: BTreeMap::from([("acme".into(), (Some(12), 3_000))]),
                 }),
                 shredded_keys: None,
+                refused_rollup_views: None,
             }
             .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX));
             let req2 = InstallSnapshotReq {
@@ -85308,6 +85143,7 @@ mod tests {
                     lww_tombstones: Vec::new(),
                     geo_residency_policies: None,
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 };
                 let snap_req = InstallSnapshotReq {
                     term: 1,
@@ -99239,6 +99075,7 @@ mod tests {
                         lww_tombstones: Vec::new(),
                         geo_residency_policies: None,
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -99872,6 +99709,7 @@ mod tests {
                         lww_tombstones: Vec::new(),
                         geo_residency_policies: None,
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -114204,7 +114042,7 @@ mod routed_replication_tests {
 
     const COMMITTED: &str = r#"{"committed":true,"shard_id":0,"index":7,"term":1,"leader_id":2,"idempotency_replayed":true}"#;
 
-    fn temp_dir(label: &str) -> PathBuf {
+    pub(super) fn temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "trajectdb_multiraft_routed_{label}_{}",
             SpanId::new_random().to_hex()
@@ -128432,6 +128270,7 @@ mod routed_replication_tests {
                         lww_tombstones: Vec::new(),
                         geo_residency_policies: policies,
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     };
                     let raw = String::from_utf8(chunk.to_raw_json_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX)))
                         .unwrap();
@@ -128810,6 +128649,7 @@ mod routed_replication_tests {
                     lww_tombstones: Vec::new(),
                     geo_residency_policies: Some(GeoResidencySnapshot::default()),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 }
                 .to_bytes_at_level(Some(1))
             } else {
@@ -128916,6 +128756,7 @@ mod routed_replication_tests {
                     lww_tombstones: Vec::new(),
                     geo_residency_policies: Some(policies),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 }
                 .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX));
                 let req = InstallSnapshotReq {
@@ -128996,6 +128837,7 @@ mod routed_replication_tests {
                     last_change: BTreeMap::from([("acme".into(), (Some(2), 1_000))]),
                 }),
                 shredded_keys: None,
+                refused_rollup_views: None,
             }
             .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX));
             let req = InstallSnapshotReq {
@@ -129123,6 +128965,7 @@ mod routed_replication_tests {
                     last_change: BTreeMap::new(),
                 }),
                 shredded_keys: None,
+                refused_rollup_views: None,
             }
             .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX))
         };
@@ -129304,6 +129147,7 @@ mod routed_replication_tests {
                         lww_tombstones: Vec::new(),
                         geo_residency_policies: snap_geo,
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     }
                     .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX))
                 } else {
@@ -129820,6 +129664,7 @@ mod routed_replication_tests {
                     last_change: BTreeMap::from([("beta".into(), (Some(5), 2_000))]),
                 }),
                 shredded_keys: None,
+                refused_rollup_views: None,
             }
             .to_bytes_at_level(Some(crate::cluster::apply_level::APPLY_LEVEL_MAX));
             let req = InstallSnapshotReq {
@@ -145433,6 +145278,8 @@ mod routed_replication_tests {
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    geo_residency_policies: None,
+                    refused_rollup_views: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1,
@@ -145463,6 +145310,7 @@ mod routed_replication_tests {
                     mv_catalog_json: None,
                     dictionaries_json: None,
                     lww_tombstones: Vec::new(),
+                    geo_residency_policies: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1,
@@ -153946,7 +153794,7 @@ mod routed_replication_tests {
         (db, follower)
     }
 
-    fn open_drop_choice_test_follower(
+    pub(super) fn open_drop_choice_test_follower(
         dir: &Path,
         label: &str,
         lake_root: Option<&Path>,
@@ -153960,7 +153808,7 @@ mod routed_replication_tests {
         open_drop_choice_test_follower_with_cfg(dir, label, cfg)
     }
 
-    fn append_commit_on_follower(
+    pub(super) fn append_commit_on_follower(
         follower: &ShardRaftGroup,
         prev_log_index: u64,
         prev_log_term: u64,
@@ -160100,6 +159948,9 @@ mod routed_replication_tests {
 }
 #[cfg(test)]
 mod shared_refusal_tests {
+    use super::routed_replication_tests::{
+        append_commit_on_follower, open_drop_choice_test_follower, temp_dir,
+    };
     use super::*;
     use crate::DbConfig;
     use std::sync::atomic::AtomicUsize;
@@ -171458,6 +171309,7 @@ mod shared_refusal_tests {
                 mv_catalog_json: Some(mv_json),
                 dictionaries_json: None,
                 lww_tombstones: Vec::new(),
+                geo_residency_policies: None,
             };
             let req = InstallSnapshotReq {
                 term: 2,

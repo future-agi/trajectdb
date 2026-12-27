@@ -1989,7 +1989,6 @@ pub(super) fn visit_joined_rows(
 /// with [`SpanLwwMerger`] ONLY when all their stored rows are live with `_version == 0`,
 /// `!span_id.is_zero()`, and no delete mark exists in `tomb_snap`, otherwise handing over the
 /// winning (last) row unchanged.
-#[allow(clippy::too_many_arguments)]
 fn view_batch_ready(
     batch_len: usize,
     max_rows: usize,
@@ -2011,6 +2010,7 @@ fn view_batch_ready(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_view_span_rows(
     storage_root: &Path,
     kr: Option<&KeyRing>,

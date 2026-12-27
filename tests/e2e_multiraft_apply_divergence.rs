@@ -10912,6 +10912,7 @@ fn test_multiraft_coordinator_sql_insert_ch_mcp_and_empty_url_branch_land_on_mai
     use std::net::TcpStream;
     use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
     use trajectdb::cluster::multi_raft::ShardRaftConfig;
+    use trajectdb::cluster::sharding::ConsistentHashRing;
     use trajectdb::server::http::spawn_server;
 
     let raw_http = |addr: &str,
@@ -11009,11 +11010,17 @@ fn test_multiraft_coordinator_sql_insert_ch_mcp_and_empty_url_branch_land_on_mai
         servers.push(srv);
     }
 
-    let _leader = wait_leader(&nodes, Duration::from_secs(10));
-    let mut ccfg = CoordinatorConfig::new("127.0.0.1:0", vec![(0, http_eps)]);
-    let router = Arc::new(MultiRaftRouter::with_replicas(mr_reps));
+    let _leader = wait_for_shard_leader(&nodes, 0, Duration::from_secs(10));
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, http_eps);
+    let mut ccfg = CoordinatorConfig::new("127.0.0.1:0");
+    let router = Arc::new(ShardLeaderRouter::with_replicas(
+        HashMap::from([(0u32, mr_reps)]),
+        None,
+        "localhost",
+    ));
     ccfg.multi_raft_router = Some(router.clone());
-    let coord = spawn_coordinator_with_config(ccfg).expect("spawn coordinator");
+    let coord = spawn_coordinator_with_config(ring, ccfg).expect("spawn coordinator");
     let caddr = coord.addr.to_string();
 
     // Create branch `exp` on the cluster.
@@ -11109,7 +11116,7 @@ fn test_multiraft_coordinator_sql_insert_ch_mcp_and_empty_url_branch_land_on_mai
             "replica {idx}: all 4 rows must land on main"
         );
         let exp_rows: Vec<String> = db
-            .query_on_branch("SELECT name FROM spans ORDER BY name", "exp")
+            .query_as_role_on_branch("SELECT name FROM spans ORDER BY name", Some("exp"), None)
             .unwrap()
             .rows
             .into_iter()
