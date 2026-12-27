@@ -13388,7 +13388,7 @@ fn execute_statement_inner_body(
                             coerce_numeric_predicates(&mut where_clause, &|c| numeric_builtin_column(&TableRef::Spans, c))?;
                             validate_constant_regexes_in_expr(&where_clause)?;
                             ctx.clear_dml_subquery_cache();
-                            precompute_dml_subqueries(
+                            precompute_dml_subqueries_with_retry_cache(
                                 db,
                                 "spans",
                                 &where_clause,
@@ -13397,6 +13397,7 @@ fn execute_statement_inner_body(
                                 active_role,
                                 session_id,
                                 action_qctx,
+                                true,
                             )?;
                             let deleted = db.delete_spans_where_with_ctx_and_qctx(
                                 Some(&where_clause),
@@ -14611,7 +14612,7 @@ fn execute_statement_inner_body(
                 custom_target.as_deref().unwrap_or(&table)
             };
             if let Some(ref wc) = where_clause {
-                precompute_dml_subqueries(
+                precompute_dml_subqueries_with_retry_cache(
                     db,
                     outer_target,
                     wc,
@@ -14620,6 +14621,7 @@ fn execute_statement_inner_body(
                     active_role,
                     session_id,
                     qctx,
+                    is_spans,
                 )?;
             }
             if is_spans {
@@ -33220,6 +33222,31 @@ fn precompute_dml_subqueries(
     session_id: &str,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
+    precompute_dml_subqueries_with_retry_cache(
+        db,
+        outer_table,
+        expr,
+        ctx,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn precompute_dml_subqueries_with_retry_cache(
+    db: &TrajectDb,
+    outer_table: &str,
+    expr: &Expr,
+    ctx: &mut EvalContext,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    cache_for_raft_span_delete: bool,
+) -> Result<()> {
     ctx.extras
         .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
         .force_numeric_in_index = true;
@@ -33235,7 +33262,32 @@ fn precompute_dml_subqueries(
         ));
     }
     ctx.has_correlated_subqueries = false;
-    precompute_subqueries(db, expr, &empty_ctes, ctx, start, active_role, session_id, qctx, 0)?;
+    let mut retry_cache = if cache_for_raft_span_delete
+        && expr_has_dml_subquery(expr)
+        && crate::cluster::multi_raft::raft_apply_delete_subquery_cache_active()
+    {
+        // Detached cold segments are invisible to SELECT; skip caching so once the cold store
+        // attaches, the retried span DELETE re-evaluates against the complete span set.
+        if db.has_pending_cold_segments()? {
+            None
+        } else {
+            crate::cluster::multi_raft::begin_span_delete_subquery_call()
+        }
+    } else {
+        None
+    };
+    precompute_subqueries_with_retry_cache(
+        db,
+        expr,
+        &empty_ctes,
+        ctx,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        0,
+        retry_cache.as_mut(),
+    )?;
     if !in_replicated_apply_context() {
         if crate::query::regex::is_tripped() {
             return Err(regex_abort_error(qctx));
@@ -33965,6 +34017,58 @@ fn subquery_projection_scale(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn eval_or_load_precomputed_subquery(
+    db: &TrajectDb,
+    subquery: &SelectStmt,
+    subquery_key: &str,
+    ctes: &CteMap,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+    retry_cache: Option<&mut crate::cluster::multi_raft::SpanDeleteSubqueryCall>,
+) -> Result<(usize, Vec<Vec<JsonValue>>)> {
+    if let Some(call) = retry_cache {
+        let sql_text_hash = crate::crypto::blake3::sha256(subquery_key.as_bytes());
+        let cache_key = call.next_key(sql_text_hash);
+        if let Some(cached) = call.get(&cache_key) {
+            return Ok((cached.columns_len, cached.rows));
+        }
+        let res = execute_select_with_ctes_depth(
+            db,
+            Box::new(subquery.clone()),
+            ctes,
+            start,
+            active_role,
+            session_id,
+            qctx,
+            depth + 1,
+        )?;
+        let columns_len = res.columns.len();
+        call.insert(
+            cache_key,
+            crate::cluster::multi_raft::CachedSpanDeleteSubquery {
+                columns_len,
+                rows: res.rows.clone(),
+            },
+        );
+        return Ok((columns_len, res.rows));
+    }
+    let res = execute_select_with_ctes_depth(
+        db,
+        Box::new(subquery.clone()),
+        ctes,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth + 1,
+    )?;
+    Ok((res.columns.len(), res.rows))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn precompute_subqueries(
     db: &TrajectDb,
     expr: &Expr,
@@ -33975,6 +34079,33 @@ fn precompute_subqueries(
     session_id: &str,
     qctx: &QueryExecutionContext,
     depth: usize,
+) -> Result<()> {
+    precompute_subqueries_with_retry_cache(
+        db,
+        expr,
+        ctes,
+        ctx,
+        start,
+        active_role,
+        session_id,
+        qctx,
+        depth,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn precompute_subqueries_with_retry_cache(
+    db: &TrajectDb,
+    expr: &Expr,
+    ctes: &CteMap,
+    ctx: &mut EvalContext,
+    start: Instant,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    depth: usize,
+    mut retry_cache: Option<&mut crate::cluster::multi_raft::SpanDeleteSubqueryCall>,
 ) -> Result<()> {
     qctx.check()?;
     let _ct_budget_guard = if crate::storage::custom_tables::current_ct_query_budget().is_none() {
@@ -33991,7 +34122,7 @@ fn precompute_subqueries(
     }
     match expr {
         Expr::InSubquery { expr: lhs, subquery } | Expr::NotInSubquery { expr: lhs, subquery } => {
-            precompute_subqueries(
+            precompute_subqueries_with_retry_cache(
                 db,
                 lhs,
                 ctes,
@@ -34001,6 +34132,7 @@ fn precompute_subqueries(
                 session_id,
                 qctx,
                 depth,
+                retry_cache.as_deref_mut(),
             )?;
             if subquery_is_correlated(db, subquery, ctes) {
                 ctx.has_correlated_subqueries = true;
@@ -34010,33 +34142,35 @@ fn precompute_subqueries(
             let already_cached = ctx.in_subqueries.contains_key(&key)
                 || ctx.tuple_in_subqueries.contains_key(&key);
             if !already_cached {
-                let res = execute_select_with_ctes_depth(
+                let (columns_len, rows) = eval_or_load_precomputed_subquery(
                     db,
-                    subquery.clone(),
+                    subquery,
+                    &key,
                     ctes,
                     start,
                     active_role,
                     session_id,
                     qctx,
-                    depth + 1,
+                    depth,
+                    retry_cache,
                 )?;
                 let is_multi_col = !legacy_tuple_in_apply()
-                    && (res.columns.len() > 1
-                        || res.rows.iter().any(|r| r.len() > 1)
+                    && (columns_len > 1
+                        || rows.iter().any(|r| r.len() > 1)
                         || is_tuple_expr(lhs));
                 if is_multi_col {
                     let tid_pos = tuple_trace_id_positions(lhs, ctx);
                     ctx.tuple_in_subqueries.insert(
                         key.clone(),
                         Arc::new(TupleSubquerySet::from_rows_with_arity(
-                            res.rows,
+                            rows,
                             tuple_expr_arity(lhs),
                             tid_pos,
                         )),
                     );
                 } else {
                     let mut set = HashSet::new();
-                    for r in res.rows {
+                    for r in rows {
                         if r.len() == 1 {
                             set.insert(to_group_key(&r[0]));
                         } else if r.len() > 1 {
@@ -34139,18 +34273,21 @@ fn precompute_subqueries(
                 return Ok(());
             }
             let key = format!("{subquery:?}");
-            if let std::collections::hash_map::Entry::Vacant(e) = ctx.exists_flags.entry(key) {
-                let res = execute_select_with_ctes_depth(
+            if let std::collections::hash_map::Entry::Vacant(e) = ctx.exists_flags.entry(key.clone())
+            {
+                let (_, rows) = eval_or_load_precomputed_subquery(
                     db,
-                    subquery.clone(),
+                    subquery,
+                    &key,
                     ctes,
                     start,
                     active_role,
                     session_id,
                     qctx,
-                    depth + 1,
+                    depth,
+                    retry_cache,
                 )?;
-                e.insert(!res.rows.is_empty());
+                e.insert(!rows.is_empty());
             }
         }
         Expr::ScalarSubquery(subquery) => {
@@ -34166,21 +34303,25 @@ fn precompute_subqueries(
                 ctx.has_correlated_subqueries = true;
                 return Ok(());
             }
-            if let std::collections::hash_map::Entry::Vacant(e) = ctx.scalar_subqueries.entry(key) {
-                let res = execute_select_with_ctes_depth(
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                ctx.scalar_subqueries.entry(key.clone())
+            {
+                let (_, rows) = eval_or_load_precomputed_subquery(
                     db,
-                    subquery.clone(),
+                    subquery,
+                    &key,
                     ctes,
                     start,
                     active_role,
                     session_id,
                     qctx,
-                    depth + 1,
+                    depth,
+                    retry_cache,
                 )?;
-                let val = if res.rows.is_empty() {
+                let val = if rows.is_empty() {
                     Ok(JsonValue::Null)
-                } else if res.rows.len() == 1 {
-                    Ok(res.rows[0].first().cloned().unwrap_or(JsonValue::Null))
+                } else if rows.len() == 1 {
+                    Ok(rows[0].first().cloned().unwrap_or(JsonValue::Null))
                 } else {
                     Err("scalar subquery returned more than one row".to_string())
                 };
@@ -34188,7 +34329,7 @@ fn precompute_subqueries(
             }
         }
         Expr::Binary { left, right, .. } => {
-            precompute_subqueries(
+            precompute_subqueries_with_retry_cache(
                 db,
                 left,
                 ctes,
@@ -34198,8 +34339,9 @@ fn precompute_subqueries(
                 session_id,
                 qctx,
                 depth,
+                retry_cache.as_deref_mut(),
             )?;
-            precompute_subqueries(
+            precompute_subqueries_with_retry_cache(
                 db,
                 right,
                 ctes,
@@ -34209,6 +34351,7 @@ fn precompute_subqueries(
                 session_id,
                 qctx,
                 depth,
+                retry_cache,
             )?;
         }
         Expr::Not(e)
@@ -34218,7 +34361,7 @@ fn precompute_subqueries(
         | Expr::InList { expr: e, .. }
         | Expr::NotInList { expr: e, .. }
         | Expr::Lambda { body: e, .. } => {
-            precompute_subqueries(
+            precompute_subqueries_with_retry_cache(
                 db,
                 e,
                 ctes,
@@ -34228,11 +34371,12 @@ fn precompute_subqueries(
                 session_id,
                 qctx,
                 depth,
+                retry_cache,
             )?;
         }
         Expr::Function { args, .. } => {
             for a in args {
-                precompute_subqueries(
+                precompute_subqueries_with_retry_cache(
                     db,
                     a,
                     ctes,
@@ -34242,6 +34386,7 @@ fn precompute_subqueries(
                     session_id,
                     qctx,
                     depth,
+                    retry_cache.as_deref_mut(),
                 )?;
             }
         }
@@ -34252,7 +34397,7 @@ fn precompute_subqueries(
             ..
         } => {
             for a in args {
-                precompute_subqueries(
+                precompute_subqueries_with_retry_cache(
                     db,
                     a,
                     ctes,
@@ -34262,10 +34407,11 @@ fn precompute_subqueries(
                     session_id,
                     qctx,
                     depth,
+                    retry_cache.as_deref_mut(),
                 )?;
             }
             for pe in partition_by_exprs {
-                precompute_subqueries(
+                precompute_subqueries_with_retry_cache(
                     db,
                     pe,
                     ctes,
@@ -34275,11 +34421,12 @@ fn precompute_subqueries(
                     session_id,
                     qctx,
                     depth,
+                    retry_cache.as_deref_mut(),
                 )?;
             }
             for ob in order_by {
                 if let Some(ref oe) = ob.expr {
-                    precompute_subqueries(
+                    precompute_subqueries_with_retry_cache(
                         db,
                         oe,
                         ctes,
@@ -34289,12 +34436,13 @@ fn precompute_subqueries(
                         session_id,
                         qctx,
                         depth,
+                        retry_cache.as_deref_mut(),
                     )?;
                 }
             }
         }
         Expr::Between { expr, low, high, .. } => {
-            precompute_subqueries(
+            precompute_subqueries_with_retry_cache(
                 db,
                 expr,
                 ctes,
@@ -34304,8 +34452,9 @@ fn precompute_subqueries(
                 session_id,
                 qctx,
                 depth,
+                retry_cache.as_deref_mut(),
             )?;
-            precompute_subqueries(
+            precompute_subqueries_with_retry_cache(
                 db,
                 low,
                 ctes,
@@ -34315,8 +34464,9 @@ fn precompute_subqueries(
                 session_id,
                 qctx,
                 depth,
+                retry_cache.as_deref_mut(),
             )?;
-            precompute_subqueries(
+            precompute_subqueries_with_retry_cache(
                 db,
                 high,
                 ctes,
@@ -34326,6 +34476,7 @@ fn precompute_subqueries(
                 session_id,
                 qctx,
                 depth,
+                retry_cache,
             )?;
         }
         Expr::Case {
@@ -34334,7 +34485,7 @@ fn precompute_subqueries(
             else_expr,
         } => {
             if let Some(op) = operand {
-                precompute_subqueries(
+                precompute_subqueries_with_retry_cache(
                     db,
                     op,
                     ctes,
@@ -34344,10 +34495,11 @@ fn precompute_subqueries(
                     session_id,
                     qctx,
                     depth,
+                    retry_cache.as_deref_mut(),
                 )?;
             }
             for (c, v) in branches {
-                precompute_subqueries(
+                precompute_subqueries_with_retry_cache(
                     db,
                     c,
                     ctes,
@@ -34357,8 +34509,9 @@ fn precompute_subqueries(
                     session_id,
                     qctx,
                     depth,
+                    retry_cache.as_deref_mut(),
                 )?;
-                precompute_subqueries(
+                precompute_subqueries_with_retry_cache(
                     db,
                     v,
                     ctes,
@@ -34368,10 +34521,11 @@ fn precompute_subqueries(
                     session_id,
                     qctx,
                     depth,
+                    retry_cache.as_deref_mut(),
                 )?;
             }
             if let Some(e) = else_expr {
-                precompute_subqueries(
+                precompute_subqueries_with_retry_cache(
                     db,
                     e,
                     ctes,
@@ -34381,6 +34535,7 @@ fn precompute_subqueries(
                     session_id,
                     qctx,
                     depth,
+                    retry_cache,
                 )?;
             }
         }
