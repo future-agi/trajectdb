@@ -28829,7 +28829,7 @@ fn expr_references_raw_id_cols(expr: &Expr) -> bool {
     }
 }
 
-fn extract_dotted_attr_col(col: &str) -> Option<String> {
+pub(crate) fn extract_dotted_attr_col(col: &str) -> Option<String> {
     let low = col.to_ascii_lowercase();
     for pfx in [
         "attributes.",
@@ -142940,6 +142940,351 @@ mod tests {
             assert_pool_select([1, 2], "standalone_migration_pool");
         }
         assert_pool_select([1, 2], "direct_pool_after_legacy");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dotted_attr_planner_hints_follow_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let dir = test_temp_dir("dotted_attr_planner_hints_lvl");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = true;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let builtin_tid = TraceId::from_hex("00000000000000000000000000000001").unwrap();
+        let attr_tid = TraceId::from_hex("00000000000000000000000000000002").unwrap();
+        let mut sp = Span {
+            trace_id: builtin_tid,
+            span_id: SpanId::new_random(),
+            name: "llm.call".into(),
+            model: "gpt-4o".into(),
+            cost_usd: 1.0,
+            start_ns: 1_790_000_000_000_000_000,
+            end_ns: 1_790_000_000_001_000_000,
+            ..Default::default()
+        };
+        sp.attributes
+            .insert("model".into(), JsonValue::String("claude-x".into()));
+        sp.attributes.insert(
+            "gen_ai.request.model".into(),
+            JsonValue::String("claude-x".into()),
+        );
+        sp.attributes.insert("cost".into(), JsonValue::Int(9));
+        sp.attributes
+            .insert("trace_id".into(), JsonValue::String(attr_tid.to_hex()));
+        sp.attributes
+            .insert("project_id".into(), JsonValue::String("proj-real".into()));
+        sp.attributes.insert(
+            "gcp.project_id".into(),
+            JsonValue::String("proj-nested".into()),
+        );
+        sp.attributes
+            .insert("Project_ID".into(), JsonValue::String("proj-upper".into()));
+        db.ingest_spans(vec![sp]).unwrap();
+        db.flush().unwrap();
+
+        db.query("CREATE TABLE res_t (id INT PRIMARY KEY, c BIGINT)")
+            .unwrap();
+        db.query("INSERT INTO res_t VALUES (1, -1)").unwrap();
+
+        let q_model = "SELECT count() FROM spans WHERE attrs_string.model = 'claude-x'";
+        let q_qual_model =
+            "SELECT count() FROM spans WHERE spans.attrs_string.model = 'claude-x'";
+        let q_attrs_model = "SELECT count() FROM spans WHERE attributes.model = 'claude-x'";
+        let q_nested_model =
+            "SELECT count() FROM spans WHERE attributes.gen_ai.request.model = 'claude-x'";
+        let q_cost = "SELECT count() FROM spans WHERE attrs_number.cost > 5";
+        let q_tid = format!(
+            "SELECT count() FROM spans WHERE attrs_string.trace_id IN ('{}')",
+            attr_tid.to_hex()
+        );
+        let q_model_like = "SELECT count() FROM spans WHERE attrs_string.model LIKE '%claude%'";
+        let q_exact_proj = "SELECT count() FROM spans WHERE attributes.project_id = 'proj-real'";
+        let q_nested_proj =
+            "SELECT count() FROM spans WHERE attributes.gcp.project_id = 'proj-nested'";
+        let q_case_proj = "SELECT count() FROM spans WHERE attributes.Project_ID = 'proj-upper'";
+        let q_update = "UPDATE res_t SET c = (SELECT count() FROM spans WHERE spans.attrs_string.model = 'claude-x') WHERE id = 1";
+
+        let count_of = |sql: &str| -> i64 {
+            db.query(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+
+        let caller_tid = std::thread::current().id();
+        let assert_selects = |expected: i64, label: &str| {
+            for (name, sql) in [
+                ("model", q_model),
+                ("spans.model", q_qual_model),
+                ("attributes.model", q_attrs_model),
+                ("attributes.gen_ai.request.model", q_nested_model),
+                ("cost", q_cost),
+                ("trace_id IN", q_tid.as_str()),
+                ("model LIKE", q_model_like),
+                ("attributes.gcp.project_id", q_nested_proj),
+                ("attributes.Project_ID", q_case_proj),
+            ] {
+                assert_eq!(count_of(sql), expected, "{label} ({name}) main thread");
+            }
+            // Exact `project_id` keeps its hint at every apply level and still matches.
+            assert_eq!(
+                count_of(q_exact_proj),
+                1,
+                "{label} (attributes.project_id) main thread"
+            );
+            let barrier = std::sync::Barrier::new(2);
+            let pool_res = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                (
+                    std::thread::current().id(),
+                    count_of(q_model),
+                    count_of(q_cost),
+                    count_of(&q_tid),
+                )
+            });
+            assert!(
+                pool_res.iter().any(|&(tid, _, _, _)| tid != caller_tid),
+                "{label}: expected at least one task on a distinct pool worker thread"
+            );
+            for (tid, m, c, t) in pool_res {
+                assert_eq!(m, expected, "{label}: pool worker {tid:?} model mismatch");
+                assert_eq!(c, expected, "{label}: pool worker {tid:?} cost mismatch");
+                assert_eq!(t, expected, "{label}: pool worker {tid:?} trace_id mismatch");
+            }
+        };
+
+        let assert_update = |expected: i64, label: &str| {
+            db.query(q_update).unwrap();
+            let stored = db
+                .query("SELECT c FROM res_t WHERE id = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(stored, expected, "{label}: UPDATE subquery mismatch");
+        };
+
+        // Round 1 (SELECT-only, no DML clearing the cache): prime the query cache with direct
+        // level-3 SELECTs, verify cache hits on repeat direct SELECTs, then confirm legacy levels
+        // never reuse those cached results.
+        assert_selects(1, "direct_prime");
+        let hits_before = db.stats().unwrap().query_cache_hits;
+        assert_selects(1, "direct_cached");
+        assert!(
+            db.stats().unwrap().query_cache_hits > hits_before,
+            "expected direct SELECTs to hit the warm query cache"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 910, || {
+            assert_selects(0, "unstamped_select");
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert_selects(0, "level_1_select");
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                assert_selects(0, "level_2_select");
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                assert_selects(1, "level_3_select");
+            }
+        });
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_selects(1, "standalone_migration_select");
+        }
+        assert_selects(1, "direct_after_legacy_select");
+
+        // Round 2: verify UPDATE subqueries follow the same apply-level rules.
+        assert_update(1, "direct_update");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 911, || {
+            assert_update(0, "unstamped_update");
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert_update(0, "level_1_update");
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                assert_update(0, "level_2_update");
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                assert_update(1, "level_3_update");
+            }
+        });
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_update(1, "standalone_migration_update");
+        }
+        assert_update(1, "direct_after_legacy_update");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dotted_attr_mv_rewrite_follows_apply_level() {
+        use std::sync::{Barrier, Mutex};
+
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let dir = test_temp_dir("dotted_attr_mv_rewrite_lvl");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = true;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE MATERIALIZED VIEW by_status ENGINE = AggregatingMergeTree() ORDER BY status \
+             AS SELECT status, countState() AS c, sumState(cost_usd) AS s FROM spans GROUP BY status",
+        )
+        .unwrap();
+
+        let mut spans = Vec::with_capacity(2);
+        for i in 0..2u64 {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("llm.call.{i}"),
+                status: SpanStatus::Ok,
+                model: "gpt-4o".into(),
+                cost_usd: 0.01,
+                start_ns: 1_790_000_000_000_000_000 + i * 1_000,
+                end_ns: 1_790_000_000_001_000_000 + i * 1_000,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("status".into(), JsonValue::String("gold".into()));
+            sp.attributes.insert("cost".into(), JsonValue::Int(5));
+            spans.push(sp);
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        db.query("CREATE TABLE t (id INT PRIMARY KEY, c BIGINT)")
+            .unwrap();
+        db.query("INSERT INTO t VALUES (1, -1)").unwrap();
+
+        let q2 = "SELECT count() FROM spans WHERE attrs_string.status = 'gold'";
+        let q_update = "UPDATE t SET c = (SELECT count() FROM spans WHERE spans.attrs_string.status = 'gold') WHERE id = 1";
+
+        let mv_rewrite_of = |extra: &Option<JsonValue>| -> Option<String> {
+            extra
+                .as_ref()
+                .and_then(|v| v.get("mv_rewrite"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+
+        let caller_tid = std::thread::current().id();
+        let assert_q2 = |expected: i64, expect_mv: Option<&str>, label: &str| {
+            let main_res = db.query(q2).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(
+                main_res.rows[0][0].as_i64(),
+                Some(expected),
+                "{label}: main thread count mismatch"
+            );
+            assert_eq!(
+                mv_rewrite_of(&main_res.extra_json).as_deref(),
+                expect_mv,
+                "{label}: main thread mv_rewrite mismatch"
+            );
+
+            let barrier = Barrier::new(2);
+            let pool_res = Mutex::new(Vec::with_capacity(2));
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                let res = db.query(q2).unwrap_or_else(|e| panic!("{label}: {e}"));
+                let cnt = res.rows[0][0].as_i64().unwrap();
+                let mv = mv_rewrite_of(&res.extra_json);
+                pool_res
+                    .lock()
+                    .unwrap()
+                    .push((std::thread::current().id(), cnt, mv));
+            });
+            let results = pool_res.into_inner().unwrap();
+            assert_eq!(results.len(), 2, "{label}: expected 2 pool results");
+            assert!(
+                results.iter().any(|(tid, _, _)| *tid != caller_tid),
+                "{label}: expected at least one task on a distinct pool worker thread"
+            );
+            for (tid, cnt, mv) in results {
+                assert_eq!(cnt, expected, "{label}: pool worker {tid:?} count mismatch");
+                assert_eq!(
+                    mv.as_deref(),
+                    expect_mv,
+                    "{label}: pool worker {tid:?} mv_rewrite mismatch"
+                );
+            }
+        };
+
+        let assert_update = |expected: i64, label: &str| {
+            db.query(q_update).unwrap();
+            let stored = db
+                .query("SELECT c FROM t WHERE id = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(stored, expected, "{label}: UPDATE subquery mismatch");
+        };
+
+        // Round 1 (SELECT-only): verify direct/level-3 vs legacy levels and cache isolation across
+        // both main thread and `morsel::run_scoped_limited` worker threads.
+        assert_q2(2, None, "direct_prime");
+        let hits_before = db.stats().unwrap().query_cache_hits;
+        assert_q2(2, None, "direct_cached");
+        assert!(
+            db.stats().unwrap().query_cache_hits > hits_before,
+            "expected direct SELECT to hit the warm query cache"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 920, || {
+            assert_q2(0, Some("by_status"), "unstamped_select");
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert_q2(0, Some("by_status"), "level_1_select");
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                assert_q2(0, Some("by_status"), "level_2_select");
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                assert_q2(2, None, "level_3_select");
+            }
+        });
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_q2(2, None, "standalone_migration_select");
+        }
+        assert_q2(2, None, "direct_after_legacy_select");
+
+        // Round 2: verify UPDATE subquery follows the same apply-level rules.
+        assert_update(2, "direct_update");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 921, || {
+            assert_update(0, "unstamped_update");
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert_update(0, "level_1_update");
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                assert_update(0, "level_2_update");
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                assert_update(2, "level_3_update");
+            }
+        });
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_update(2, "standalone_migration_update");
+        }
+        assert_update(2, "direct_after_legacy_update");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

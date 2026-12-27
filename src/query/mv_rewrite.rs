@@ -106,6 +106,10 @@ fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
                 } else {
                     Some(CanonKey::Attr(rest.trim().to_string()))
                 }
+            } else if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+                && crate::query::executor::extract_dotted_attr_col(c).is_some()
+            {
+                None
             } else {
                 Some(CanonKey::Col(canonical_col_name(c)))
             }
@@ -1400,5 +1404,105 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_canonical_expr_key_dotted_attr_apply_level_gate() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+
+        let dotted_skip_cases = [
+            ("attrs_string.status", "status"),
+            ("spans.attrs_string.status", "status"),
+            ("attrs_number.cost", "cost_usd"),
+            ("spans.attrs_number.cost", "cost_usd"),
+            ("attrs_bool.ok", "ok"),
+            ("spans.attributes.status", "status"),
+            ("ATTRIBUTES.status", "status"),
+        ];
+
+        let assert_controls = |ctx: &str| {
+            assert_eq!(
+                canonical_expr_key(&Expr::Column("attributes.status".into())),
+                Some(CanonKey::Attr("status".into())),
+                "{ctx}: attributes.status"
+            );
+            assert_eq!(
+                canonical_expr_key(&Expr::Column("attrs.status".into())),
+                Some(CanonKey::Attr("status".into())),
+                "{ctx}: attrs.status"
+            );
+            assert_eq!(
+                canonical_expr_key(&Expr::Column("attributes.org_id".into())),
+                Some(CanonKey::Col("org_id".into())),
+                "{ctx}: attributes.org_id"
+            );
+            assert_eq!(
+                canonical_expr_key(&Expr::Column("status".into())),
+                Some(CanonKey::Col("status".into())),
+                "{ctx}: status"
+            );
+            assert_eq!(
+                canonical_expr_key(&Expr::Column("spans.status".into())),
+                Some(CanonKey::Col("status".into())),
+                "{ctx}: spans.status"
+            );
+            assert_eq!(
+                canonical_expr_key(&Expr::Column("cost".into())),
+                Some(CanonKey::Col("cost_usd".into())),
+                "{ctx}: cost"
+            );
+            assert_eq!(
+                canonical_expr_key(&Expr::JsonExtract {
+                    column: "attrs_string".into(),
+                    path: "status".into(),
+                    source_column: crate::query::ast::SubscriptSource::default(),
+                }),
+                Some(CanonKey::Attr("status".into())),
+                "{ctx}: attrs_string['status']"
+            );
+        };
+
+        let assert_level3 = |ctx: &str| {
+            assert_controls(ctx);
+            for (col, _) in dotted_skip_cases {
+                assert_eq!(
+                    canonical_expr_key(&Expr::Column(col.into())),
+                    None,
+                    "{ctx}: {col} must skip MV rewrite at level 3"
+                );
+            }
+        };
+
+        let assert_legacy = |ctx: &str| {
+            assert_controls(ctx);
+            for (col, legacy_col) in dotted_skip_cases {
+                assert_eq!(
+                    canonical_expr_key(&Expr::Column(col.into())),
+                    Some(CanonKey::Col(legacy_col.into())),
+                    "{ctx}: {col} must keep legacy canonical_col_name below level 3"
+                );
+            }
+        };
+
+        assert_level3("direct");
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 930, || {
+            assert_legacy("unstamped");
+            {
+                let _lvl1 = ApplyLevelScope::enter(1);
+                assert_legacy("level_1");
+            }
+            {
+                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                assert_legacy("level_2");
+            }
+            {
+                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                assert_level3("level_3");
+            }
+        });
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_level3("standalone_migration");
+        }
     }
 }
