@@ -4561,7 +4561,9 @@ fn attr_map_join() {
 
 #[test]
 fn attr_map_join_extended_matrix() {
+    use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
     use trajectdb::model::eval::{EvalScore, ScoreSource};
+    use trajectdb::model::span::SpanStatus;
 
     let open_db = |spill: bool| {
         let dir = std::env::temp_dir().join(format!(
@@ -4604,16 +4606,17 @@ fn attr_map_join_extended_matrix() {
         let mut upper_right_cnt = Vec::new();
         let mut upper_right_star = Vec::new();
 
-        for dedup in [false, true] {
-            let (dir, db) = open_db(false);
+        for (dedup, spill) in [(false, false), (true, false), (false, true)] {
+            let (dir, db) = open_db(spill);
             let t1 = TraceId::new_random();
             let t2 = TraceId::new_random();
             let t3 = TraceId::new_random();
             let t_unmatched = TraceId::new_random();
+            let sid1 = SpanId::new_random();
 
             let mut s1 = Span {
                 trace_id: t1,
-                span_id: SpanId::new_random(),
+                span_id: sid1,
                 name: "s1".into(),
                 start_ns: 1_790_400_000_000_000_000,
                 end_ns: 1_790_400_000_001_000_000,
@@ -4625,6 +4628,7 @@ fn attr_map_join_extended_matrix() {
             let mut s2 = Span {
                 trace_id: t2,
                 span_id: SpanId::new_random(),
+                parent_span_id: Some(sid1),
                 name: "s2".into(),
                 start_ns: 1_790_400_001_000_000_000,
                 end_ns: 1_790_400_001_001_000_000,
@@ -4655,6 +4659,11 @@ fn attr_map_join_extended_matrix() {
             db.query("CREATE TABLE dst_ins (id Int64, c Int64) ENGINE = MergeTree ORDER BY id")
                 .unwrap();
             db.query(
+                "CREATE TABLE r (region String, pid String) ENGINE = MergeTree ORDER BY region",
+            )
+            .unwrap();
+            db.query("INSERT INTO r VALUES ('eu', 'p1')").unwrap();
+            db.query(
                 "CREATE TABLE ev (trace_id String, attributes JSON) ENGINE = MergeTree ORDER BY trace_id",
             )
             .unwrap();
@@ -4666,6 +4675,13 @@ fn attr_map_join_extended_matrix() {
                         (
                             "attributes".to_string(),
                             JsonValue::Object(BTreeMap::from([("region".to_string(), string("us"))])),
+                        ),
+                    ]),
+                    BTreeMap::from([
+                        ("trace_id".to_string(), string(&t2.to_hex())),
+                        (
+                            "attributes".to_string(),
+                            JsonValue::Object(BTreeMap::from([("region".to_string(), string("eu"))])),
                         ),
                     ]),
                     BTreeMap::from([
@@ -4687,6 +4703,285 @@ fn attr_map_join_extended_matrix() {
             if flushed {
                 db.flush().unwrap();
                 db.custom_tables().flush_table("ev").unwrap();
+                db.custom_tables().flush_table("r").unwrap();
+            }
+
+            // Attribute map keys and built-in span column aliases as equi-join keys.
+            for (attr_key, r_col) in [("region", "region"), ("project_id", "pid")] {
+                for map_name in ["attributes", "attrs_string"] {
+                    let ctx_lbl = format!(
+                        "flushed={flushed}, dedup={dedup}, spill={spill}, map={map_name}, key={attr_key}"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count() FROM spans AS c JOIN spans AS p ON c.{map_name}.{attr_key} = p.{map_name}.{attr_key}"
+                            ),
+                        ),
+                        vec![vec![Int(4)]],
+                        "self-join count() ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count(*) FROM spans AS c JOIN spans AS p ON c.{map_name}.{attr_key} = p.{map_name}.{attr_key}"
+                            ),
+                        ),
+                        vec![vec![Int(4)]],
+                        "self-join count(*) ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count() FROM spans AS c JOIN spans AS p ON p.{map_name}.{attr_key} = c.{map_name}.{attr_key}"
+                            ),
+                        ),
+                        vec![vec![Int(4)]],
+                        "self-join swapped count() ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count(*) FROM spans AS c JOIN spans AS p ON p.{map_name}.{attr_key} = c.{map_name}.{attr_key}"
+                            ),
+                        ),
+                        vec![vec![Int(4)]],
+                        "self-join swapped count(*) ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count(), count(p.span_id) FROM spans AS c LEFT JOIN spans AS p ON c.{map_name}.{attr_key} = p.{map_name}.{attr_key}"
+                            ),
+                        ),
+                        vec![vec![Int(5), Int(4)]],
+                        "self LEFT JOIN ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count() FROM spans AS sp JOIN r ON sp.{map_name}.{attr_key} = r.{r_col}"
+                            ),
+                        ),
+                        vec![vec![Int(2)]],
+                        "spans JOIN r count() ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count(*) FROM spans AS sp JOIN r ON sp.{map_name}.{attr_key} = r.{r_col}"
+                            ),
+                        ),
+                        vec![vec![Int(2)]],
+                        "spans JOIN r count(*) ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count(), count(r.region) FROM spans AS sp LEFT JOIN r ON sp.{map_name}.{attr_key} = r.{r_col}"
+                            ),
+                        ),
+                        vec![vec![Int(3), Int(2)]],
+                        "spans LEFT JOIN r ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count() FROM r JOIN spans AS sp ON sp.{map_name}.{attr_key} = r.{r_col}"
+                            ),
+                        ),
+                        vec![vec![Int(2)]],
+                        "r JOIN spans count() ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count(*) FROM r JOIN spans AS sp ON sp.{map_name}.{attr_key} = r.{r_col}"
+                            ),
+                        ),
+                        vec![vec![Int(2)]],
+                        "r JOIN spans count(*) ({ctx_lbl})"
+                    );
+                    assert_eq!(
+                        rows(
+                            &db,
+                            &format!(
+                                "SELECT count(), count(sp.span_id) FROM r LEFT JOIN spans AS sp ON sp.{map_name}.{attr_key} = r.{r_col}"
+                            ),
+                        ),
+                        vec![vec![Int(2), Int(2)]],
+                        "r LEFT JOIN spans ({ctx_lbl})"
+                    );
+                }
+            }
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT count() FROM spans AS c JOIN spans AS p ON attributes.region = p.attributes.region",
+                ),
+                vec![vec![Int(4)]],
+                "bare attributes.region join key (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT p.name, c.name FROM spans AS p JOIN spans AS c ON c.parent_span_id = p.id",
+                ),
+                vec![vec![string("s1"), string("s2")]],
+                "built-in alias p.id join key on left (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT p.name, c.name FROM spans AS c JOIN spans AS p ON c.parent_span_id = p.id",
+                ),
+                vec![vec![string("s1"), string("s2")]],
+                "built-in alias p.id join key on right (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT count() FROM spans AS c JOIN spans AS p ON c.start_time = p.start_time",
+                ),
+                vec![vec![Int(3)]],
+                "built-in alias start_time join key (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+            let star_res = db
+                .query("SELECT * FROM spans AS c JOIN spans AS p ON c.attributes.region = p.attributes.region")
+                .unwrap();
+            assert_eq!(
+                star_res.rows.len(),
+                4,
+                "SELECT * on attribute join key row count (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+            assert!(
+                star_res
+                    .columns
+                    .iter()
+                    .all(|col| !col.contains("attributes.region")),
+                "SELECT * must not expose synthesized attribute join keys: {:?} (flushed={flushed}, dedup={dedup}, spill={spill})",
+                star_res.columns
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT count() FROM spans AS sp JOIN ev ON ev.trace_id = sp.trace_id JOIN r ON ev.attributes.region = r.region",
+                ),
+                vec![vec![Int(0)]],
+                "custom-table ev.attributes.region join key remains unchanged (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+
+            // Bare attributes.<key> in WHERE on JOIN: direct SELECT and level-3 UPDATE.
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE attributes.region = 'eu'",
+                ),
+                vec![vec![Int(2)]],
+                "plain SELECT bare attributes.region in JOIN (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                db.query(
+                    "UPDATE dst SET c = (SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE attributes.region = 'eu') WHERE id = 1",
+                )
+                .unwrap();
+                assert_eq!(
+                    rows(&db, "SELECT c FROM dst WHERE id = 1"),
+                    vec![vec![Int(2)]],
+                    "level-3 UPDATE bare attributes.region in JOIN (flushed={flushed}, dedup={dedup}, spill={spill})"
+                );
+                db.query(
+                    "UPDATE dst SET c = (SELECT count() FROM spans AS c JOIN spans AS p ON c.attributes.project_id = p.attributes.project_id) WHERE id = 1",
+                )
+                .unwrap();
+                assert_eq!(
+                    rows(&db, "SELECT c FROM dst WHERE id = 1"),
+                    vec![vec![Int(4)]],
+                    "level-3 UPDATE attribute join key (flushed={flushed}, dedup={dedup}, spill={spill})"
+                );
+            }
+            {
+                let _l2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                db.query(
+                    "UPDATE dst SET c = (SELECT count() FROM spans AS c JOIN spans AS p ON c.attributes.project_id = p.attributes.project_id) WHERE id = 1",
+                )
+                .unwrap();
+                let l2_stored = rows(&db, "SELECT c FROM dst WHERE id = 1")[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    l2_stored, 0,
+                    "level-2 UPDATE attribute join key (flushed={flushed}, dedup={dedup}, spill={spill})"
+                );
+            }
+            db.query("UPDATE dst SET c = -1 WHERE id = 1").unwrap();
+
+            // JOIN ... USING (trace_id) retains the USING key across narrow/full scan paths.
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT count() FROM spans AS sp JOIN scores AS s USING (trace_id) WHERE sp.attrs_string.project_id = 'p1'",
+                ),
+                vec![vec![Int(2)]],
+                "JOIN USING with promoted attr filter (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT sp.name FROM spans AS sp JOIN scores AS s USING (trace_id) ORDER BY sp.name",
+                ),
+                vec![vec![string("s1")], vec![string("s2")], vec![string("s3")]],
+                "JOIN USING selecting sp.name (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT sp.trace_id, sp.name FROM spans AS sp JOIN scores AS s USING (trace_id) ORDER BY sp.name",
+                ),
+                vec![
+                    vec![string(&t1.to_hex()), string("s1")],
+                    vec![string(&t2.to_hex()), string("s2")],
+                    vec![string(&t3.to_hex()), string("s3")],
+                ],
+                "JOIN USING selecting sp.trace_id and sp.name (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+
+            // RIGHT ANTI / RIGHT SEMI JOIN with custom table having `attributes` -> NULL for bare span attrs_string.
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT trace_id, attrs_string.region FROM spans AS sp RIGHT ANTI JOIN ev USING (trace_id)",
+                ),
+                vec![vec![string(&t_unmatched.to_hex()), Null]],
+                "RIGHT ANTI JOIN ev bare attrs_string.region must be NULL (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT trace_id, attrs_string.region FROM spans AS sp RIGHT SEMI JOIN ev USING (trace_id) ORDER BY trace_id",
+                )
+                .into_iter()
+                .map(|r| r[1].clone())
+                .collect::<Vec<_>>(),
+                vec![Null, Null],
+                "RIGHT SEMI JOIN ev bare attrs_string.region must be NULL (flushed={flushed}, dedup={dedup}, spill={spill})"
+            );
+
+            if spill {
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
             }
 
             // Point 1: bare attrs_string.region in SELECT, promoted key, INSERT ... SELECT, view in UPDATE
@@ -4985,6 +5280,46 @@ fn attr_map_join_extended_matrix() {
                     vec![vec![string("real_col"), string("real_col")]],
                     "custom table real column attributes.x (flushed={flushed}, dedup={dedup}, spill={spill})"
                 );
+                // Bare `attributes.region = 'us'` in ON stays classified on the left side.
+                assert_eq!(
+                    rows(
+                        &db,
+                        "SELECT c.name, p.attributes.region FROM spans AS c JOIN spans AS p ON c.parent_span_id = p.span_id AND attributes.region = 'us'",
+                    ),
+                    vec![vec![string("c"), string("eu")]],
+                    "INNER self-join ON bare attributes.region (flushed={flushed}, dedup={dedup}, spill={spill})"
+                );
+                assert_eq!(
+                    rows(
+                        &db,
+                        "SELECT c.name, p.attributes.region FROM spans AS c LEFT JOIN spans AS p ON c.parent_span_id = p.span_id AND attributes.region = 'us' ORDER BY c.name",
+                    ),
+                    vec![
+                        vec![string("c"), string("eu")],
+                        vec![string("o"), Null],
+                        vec![string("p"), Null],
+                    ],
+                    "LEFT self-join ON bare attributes.region (flushed={flushed}, dedup={dedup}, spill={spill})"
+                );
+                assert_eq!(
+                    rows(
+                        &db,
+                        "SELECT ev.trace_id, p.attributes.region FROM ev JOIN spans AS p ON p.trace_id = ev.trace_id AND p.name = 'p' AND attributes.region = 'us'",
+                    ),
+                    vec![vec![string(&tp.to_hex()), string("eu")]],
+                    "ev INNER JOIN spans ON bare attributes.region (flushed={flushed}, dedup={dedup}, spill={spill})"
+                );
+                assert_eq!(
+                    rows(
+                        &db,
+                        "SELECT attributes.region, p.attributes.region FROM ev LEFT JOIN spans AS p ON p.trace_id = ev.trace_id AND p.name = 'p' AND attributes.region = 'us' ORDER BY attributes.region",
+                    ),
+                    vec![
+                        vec![string("ap"), Null],
+                        vec![string("us"), string("eu")],
+                    ],
+                    "ev LEFT JOIN spans ON bare attributes.region (flushed={flushed}, dedup={dedup}, spill={spill})"
+                );
 
                 drop(db);
                 let _ = std::fs::remove_dir_all(&dir);
@@ -5112,6 +5447,40 @@ fn attr_map_join_extended_matrix() {
                 ),
                 vec![vec![Int(1)]],
                 "ASOF JOIN spans on right (flushed={flushed}, dedup={dedup})"
+            );
+            db.query(
+                "CREATE TABLE ev_asof (trace_id String, attributes JSON) ENGINE = MergeTree ORDER BY trace_id",
+            )
+            .unwrap();
+            db.insert_custom_rows(
+                "ev_asof",
+                vec![BTreeMap::from([
+                    ("trace_id".to_string(), string(&t1.to_hex())),
+                    (
+                        "attributes".to_string(),
+                        JsonValue::Object(BTreeMap::from([("ts".to_string(), Int(20))])),
+                    ),
+                ])],
+            )
+            .unwrap();
+            if flushed {
+                db.custom_tables().flush_table("ev_asof").unwrap();
+            }
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT ev_asof.trace_id, p.name FROM ev_asof ASOF LEFT JOIN spans AS p ON p.trace_id = ev_asof.trace_id AND attributes.ts >= p.attributes.ts",
+                ),
+                vec![vec![string(&t1.to_hex()), string("s1")]],
+                "ev ASOF LEFT JOIN spans with bare attributes.ts >= p.attributes.ts (flushed={flushed}, dedup={dedup})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT count(*) FROM ev_attrs ASOF LEFT JOIN spans AS p ON p.trace_id = ev_attrs.trace_id AND attributes.ts >= p.attributes.ts",
+                ),
+                vec![vec![Int(1)]],
+                "ev_attrs ASOF LEFT JOIN spans with bare attributes.ts >= p.attributes.ts (flushed={flushed}, dedup={dedup})"
             );
 
             drop(db);
@@ -5267,5 +5636,110 @@ fn attr_map_join_extended_matrix() {
             vec![1, 1],
             "self-join messages.0.role count (flushed={flushed})"
         );
+
+        // Arrow JSON extraction on `sp.attributes.<key>->'...'` (single-table, JOIN left/right,
+        // DELETE NOT IN) and nested non-attribute dotted path `sp.tool_args.status`.
+        for dedup in [false, true] {
+            let (dir, db) = open_db(false);
+            let t_gold = TraceId::new_random();
+            let t_other = TraceId::new_random();
+            let mut sp_gold = Span {
+                trace_id: t_gold,
+                span_id: SpanId::new_random(),
+                name: "gold_span".into(),
+                status: SpanStatus::Ok,
+                tool_args: r#"{"status":"x"}"#.into(),
+                start_ns: 1_790_440_000_000_000_000,
+                end_ns: 1_790_440_000_001_000_000,
+                ..Default::default()
+            };
+            sp_gold.attributes.insert(
+                "meta".into(),
+                JsonValue::Object(BTreeMap::from([("tier".into(), string("gold"))])),
+            );
+            let mut sp_other = Span {
+                trace_id: t_other,
+                span_id: SpanId::new_random(),
+                name: "silver_span".into(),
+                status: SpanStatus::Ok,
+                tool_args: r#"{"status":"y"}"#.into(),
+                start_ns: 1_790_440_001_000_000_000,
+                end_ns: 1_790_440_001_001_000_000,
+                ..Default::default()
+            };
+            sp_other.attributes.insert(
+                "meta".into(),
+                JsonValue::Object(BTreeMap::from([("tier".into(), string("silver"))])),
+            );
+
+            db.ingest_spans(vec![sp_gold.clone(), sp_other]).unwrap();
+            db.put_scores(vec![
+                make_score("sc-gold", t_gold, 1_790_440_000_000_000_000),
+                make_score("sc-other", t_other, 1_790_440_001_000_000_000),
+            ])
+            .unwrap();
+            if dedup {
+                if flushed {
+                    db.flush().unwrap();
+                }
+                db.ingest_spans(vec![sp_gold]).unwrap();
+            }
+            if flushed {
+                db.flush().unwrap();
+            }
+
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT name FROM spans AS sp WHERE sp.attributes.meta->'tier' = 'gold'",
+                ),
+                vec![vec![string("gold_span")]],
+                "aliased arrow extract SELECT (flushed={flushed}, dedup={dedup})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT name FROM spans WHERE spans.attributes.meta->'tier' = 'gold'",
+                ),
+                vec![vec![string("gold_span")]],
+                "unaliased spans.attributes arrow extract SELECT (flushed={flushed}, dedup={dedup})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.attributes.meta->'tier' = 'gold'",
+                ),
+                vec![vec![Int(1)]],
+                "JOIN left spans arrow extract (flushed={flushed}, dedup={dedup})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT count() FROM scores AS s JOIN spans AS sp ON sp.trace_id = s.trace_id WHERE sp.attributes.meta->'tier' = 'gold'",
+                ),
+                vec![vec![Int(1)]],
+                "JOIN right spans arrow extract (flushed={flushed}, dedup={dedup})"
+            );
+            assert_eq!(
+                rows(
+                    &db,
+                    "SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.tool_args.status = 'x'",
+                ),
+                vec![vec![Int(1)]],
+                "JOIN spans tool_args.status nested JSON path (flushed={flushed}, dedup={dedup})"
+            );
+            db.query(
+                "DELETE FROM spans WHERE trace_id NOT IN (SELECT sp.trace_id FROM spans AS sp WHERE sp.attributes.meta->'tier' = 'gold')",
+            )
+            .unwrap();
+            assert_eq!(
+                rows(&db, "SELECT name FROM spans"),
+                vec![vec![string("gold_span")]],
+                "DELETE NOT IN arrow extract keeps gold span (flushed={flushed}, dedup={dedup})"
+            );
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
