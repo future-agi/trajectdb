@@ -6943,17 +6943,17 @@ fn collect_attrs_string_keep_keys(
     if crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
         return None;
     }
-    let keys = raw_json
-        .as_object()
-        .and_then(|m| m.get("attrs_string"))
-        .and_then(|v| v.as_object())
-        .map(|obj| {
-            obj.iter()
-                .filter(|(_, v)| !matches!(v, JsonValue::Null))
-                .map(|(k, _)| k.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let keys = crate::model::span::attr_map_json_object(
+        raw_json.as_object().and_then(|m| m.get("attrs_string")),
+        true,
+    )
+    .map(|obj| {
+        obj.iter()
+            .filter(|(_, v)| !matches!(v, JsonValue::Null))
+            .map(|(k, _)| k.clone())
+            .collect()
+    })
+    .unwrap_or_default();
     Some(keys)
 }
 
@@ -12610,8 +12610,12 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
         }
     }
 
-    // Leader-side extraction is only called below level 2; run span extension pruning under
-    // `APPLY_LEVEL_MIN` so extracted spans match level-1 apply and identical retries succeed.
+    // Leader-side extraction is only called below level 2; run JSON-text attr-map parsing and
+    // span extension pruning under level-1 rules so extracted spans match level-1 apply and
+    // identical retries succeed while preserving strict timestamp validation on the leader.
+    let parse_l1_span = |raw: &JsonValue| -> crate::error::Result<Span> {
+        crate::cluster::apply_level::with_legacy_dotted_attr_row_path(true, || Span::from_json(raw))
+    };
     let apply_l1_span_exts = |exts: &[crate::engine::BuiltinColumnExtension],
                               raw: &JsonValue,
                               sp: &mut Span| {
@@ -12671,7 +12675,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
         let mut spans = Vec::with_capacity(arr.len());
         for item in arr {
             let norm = normalize_edge_sync_span_json(item);
-            let mut sp = Span::from_json(&norm)?;
+            let mut sp = parse_l1_span(&norm)?;
             crate::model::span::normalize_omitted_start_for_lww_gate(&norm, &mut sp);
             apply_l1_span_exts(&span_exts, &norm, &mut sp);
             spans.push(sp);
@@ -12715,7 +12719,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
             spans.reserve(arr.len());
             for item in arr.iter_mut() {
                 strip_spoofed_internal_raw_id_attrs(item);
-                let mut sp = Span::from_json(item)?;
+                let mut sp = parse_l1_span(item)?;
                 crate::model::span::normalize_omitted_start_for_lww_gate(item, &mut sp);
                 apply_l1_span_exts(&span_exts, item, &mut sp);
                 spans.push(sp);
@@ -12726,14 +12730,14 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
             spans.reserve(arr.len());
             for item in arr.iter_mut() {
                 strip_spoofed_internal_raw_id_attrs(item);
-                let mut sp = Span::from_json(item)?;
+                let mut sp = parse_l1_span(item)?;
                 crate::model::span::normalize_omitted_start_for_lww_gate(item, &mut sp);
                 apply_l1_span_exts(&span_exts, item, &mut sp);
                 spans.push(sp);
             }
         } else {
             strip_spoofed_internal_raw_id_attrs(&mut val);
-            let mut sp = Span::from_json(&val)?;
+            let mut sp = parse_l1_span(&val)?;
             crate::model::span::normalize_omitted_start_for_lww_gate(&val, &mut sp);
             apply_l1_span_exts(&span_exts, &val, &mut sp);
             spans.push(sp);
@@ -12795,7 +12799,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
             for mut row_map in decoded_rows {
                 strip_spoofed_internal_raw_id_attrs_map(&mut row_map);
                 let v = JsonValue::Object(row_map);
-                let mut sp = Span::from_json(&v)?;
+                let mut sp = parse_l1_span(&v)?;
                 crate::model::span::normalize_omitted_start_for_lww_gate(&v, &mut sp);
                 apply_l1_span_exts(&span_exts, &v, &mut sp);
                 spans.push(sp);
@@ -12824,7 +12828,7 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
                 }
                 let mut v = json::parse(l)?;
                 strip_spoofed_internal_raw_id_attrs(&mut v);
-                let mut sp = Span::from_json(&v)?;
+                let mut sp = parse_l1_span(&v)?;
                 crate::model::span::normalize_omitted_start_for_lww_gate(&v, &mut sp);
                 apply_l1_span_exts(&span_exts, &v, &mut sp);
                 spans.push(sp);
@@ -41019,5 +41023,112 @@ mod erase_seq_http_tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attr_map_json_text_ingest_respects_apply_levels_rest_and_jsoneachrow() {
+        for col_kind in ["String", "Map"] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_routes_attr_map_json_text_{col_kind}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let ddl = if col_kind == "String" {
+                "ALTER TABLE spans                  ADD COLUMN attrs_string String DEFAULT '{}',                  ADD COLUMN attrs_number String DEFAULT '{}',                  ADD COLUMN attrs_bool String DEFAULT '{}',                  ADD COLUMN metadata String DEFAULT '{}'"
+            } else {
+                "ALTER TABLE spans                  ADD COLUMN attrs_string Map(String, String),                  ADD COLUMN attrs_number Map(String, Float64),                  ADD COLUMN attrs_bool Map(String, Bool),                  ADD COLUMN metadata String DEFAULT '{}'"
+            };
+            db.query(ddl).unwrap();
+
+            let long_note = "q".repeat(3000);
+            let long_meta = "m".repeat(3000);
+            let run_case = |label: &str, level: Option<u32>, expect_expanded: bool| {
+                for is_jer in [false, true] {
+                    let tid = TraceId::new_random();
+                    let sid = SpanId::new_random();
+                    let row = format!(
+                        r#"{{"trace_id":"{}","span_id":"{}","name":"jt","start_ns":1764000000000000000,"attrs_string":"{{\"region\":\"eu\",\"note\":\"{long_note}\"}}","attrs_number":"{{\"size\":5}}","attrs_bool":"{{\"ok\":true}}","metadata":{{"note":"{long_meta}"}}}}"#,
+                        tid.to_hex(),
+                        sid.to_hex(),
+                    );
+                    let req = if is_jer {
+                        HttpRequest {
+                            method: "POST".into(),
+                            path: "/".into(),
+                            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+                            headers: HashMap::new(),
+                            body: format!("{row}\n").into_bytes(),
+                        }
+                    } else {
+                        let mut headers = HashMap::new();
+                        headers.insert("content-type".into(), "application/json".into());
+                        HttpRequest {
+                            method: "POST".into(),
+                            path: "/api/v1/spans".into(),
+                            query: String::new(),
+                            headers,
+                            body: format!("[{row}]").into_bytes(),
+                        }
+                    };
+                    let resp = match level {
+                        Some(lvl) => {
+                            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+                            handle_request(&db, &req)
+                        }
+                        None => handle_request(&db, &req),
+                    };
+                    assert!(
+                        resp.status == 200 || resp.status == 201,
+                        "{col_kind}/{label}/jer={is_jer}: status {}: {}",
+                        resp.status,
+                        String::from_utf8_lossy(&resp.body)
+                    );
+                    let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+                    assert_eq!(spans.len(), 1);
+                    let sp = &spans[0];
+                    if expect_expanded {
+                        assert_eq!(
+                            sp.attributes.get("region"),
+                            Some(&JsonValue::String("eu".into())),
+                            "{col_kind}/{label}/jer={is_jer}: attrs_string text key must exist"
+                        );
+                        assert_eq!(
+                            sp.attributes.get("note"),
+                            Some(&JsonValue::String(long_note.clone())),
+                            "{col_kind}/{label}/jer={is_jer}: long attrs_string text key must survive metadata"
+                        );
+                        assert_eq!(
+                            sp.attributes.get("size"),
+                            Some(&JsonValue::Int(5)),
+                            "{col_kind}/{label}/jer={is_jer}: attrs_number text key must exist"
+                        );
+                        assert_eq!(
+                            sp.attributes.get("ok"),
+                            Some(&JsonValue::Bool(true)),
+                            "{col_kind}/{label}/jer={is_jer}: attrs_bool text key must exist"
+                        );
+                    } else {
+                        assert!(!sp.attributes.contains_key("region"));
+                        assert!(!sp.attributes.contains_key("note"));
+                        assert!(!sp.attributes.contains_key("size"));
+                        assert!(!sp.attributes.contains_key("ok"));
+                    }
+                }
+            };
+
+            run_case("level_1", Some(1), false);
+            run_case("level_2", Some(2), false);
+            run_case(
+                "level_3",
+                Some(crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH),
+                true,
+            );
+            run_case("direct", None, true);
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

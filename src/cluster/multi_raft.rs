@@ -59835,6 +59835,67 @@ mod tests {
             .expect_err("changed JSONEachRow payload at _version 1 must still be refused");
         assert_refused(ch_err, "JSONEachRow changed attrs_string");
 
+        // 3. Level-1 retry with JSON-text `attrs_string`: both REST and JSONEachRow retries must
+        //    match the level-1 stored span (where JSON-text attr maps are not expanded).
+        let text_rest_sid = SpanId::new_random();
+        let text_rest_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"rest_text","start_ns":1764000002000000000,"_version":1,"attrs_string":"{{\"region\":\"eu\"}}"}}"#,
+            tid.to_hex(),
+            text_rest_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", text_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("initial REST JSON-text attrs_string write commits");
+        group.apply_committed()?;
+        let text_rest_stored = db
+            .get_trace_spans(&tid)?
+            .into_iter()
+            .find(|s| s.span_id == text_rest_sid)
+            .expect("REST JSON-text span must be stored after apply");
+        assert!(
+            !text_rest_stored.attributes.contains_key("region"),
+            "level-1 apply must not expand JSON-text attrs_string"
+        );
+        group
+            .propose_cmd_local(
+                http_cmd("/api/v1/spans", "dedup_span_id=1", text_rest_body.as_bytes()),
+                None,
+            )?
+            .expect("identical REST JSON-text retry at level 1 must be accepted");
+        group.apply_committed()?;
+
+        let text_ch_sid = SpanId::new_random();
+        let text_ch_body = format!(
+            r#"{{"trace_id":"{}","span_id":"{}","name":"ch_text","start_ns":1764000003000000000,"_version":1,"is_deleted":0,"attrs_string":"{{\"region\":\"eu\"}}"}}"#,
+            tid.to_hex(),
+            text_ch_sid.to_hex(),
+        );
+        group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    text_ch_body.as_bytes(),
+                ),
+                None,
+            )?
+            .expect("initial JSONEachRow JSON-text attrs_string write commits");
+        group.apply_committed()?;
+        group
+            .propose_cmd_local(
+                http_cmd(
+                    "/",
+                    "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                    text_ch_body.as_bytes(),
+                ),
+                None,
+            )?
+            .expect("identical JSONEachRow JSON-text retry at level 1 must be accepted");
+        group.apply_committed()?;
+
         drop(group);
         drop(mgr);
         drop(db);

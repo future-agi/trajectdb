@@ -1141,7 +1141,10 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    while keeping `attr_maps` and metadata-map copies, deleting only if both checks agree.
 /// 7. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
 ///    objects, and lists, as well as keys also present in `metadata`, `resource_attrs`, or
-///    `attributes_extra`) in span `attributes` alongside the added `attrs_string` column.
+///    `attributes_extra`) in span `attributes` alongside the added `attrs_string` column, and
+///    parses JSON-object text sent in `attrs_string`, `attrs_number`, or `attrs_bool` into span
+///    `attributes` in `Span::from_json` and `Span::from_json_owned_fast` by the same rules as
+///    object values.
 ///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
 /// the v1.13.2 planner hint, materialized view rewrite, fast-path, segment-prefilter,
@@ -1809,6 +1812,20 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 pub(crate) fn legacy_dotted_attr_row_path_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_DOTTED_ATTR_ROW_PATH)
         || WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(Cell::get)
+}
+
+/// Run `f` with this thread's [`WORKER_LEGACY_DOTTED_ATTR_ROW_PATH`] flag set to `legacy`,
+/// restoring the previous value afterwards (including on unwind).
+pub(crate) fn with_legacy_dotted_attr_row_path<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.set(prev));
+        }
+    }
+    let _restore = Restore(WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.replace(legacy)));
+    f()
 }
 
 /// Returns `true` when span fallback pre-filtering must keep pre-level-3 (`v1.13.2`) evaluation

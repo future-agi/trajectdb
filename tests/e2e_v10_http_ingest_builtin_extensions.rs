@@ -1542,3 +1542,93 @@ fn test_json_route_attrs_string_note_survives_long_metadata_note() {
 fn test_jsoneachrow_route_attrs_string_note_survives_long_metadata_note() {
     run_attrs_string_metadata_coexistence_test(Route::JsonEachRow, "jer_attrs_string_meta");
 }
+
+fn run_attr_map_json_text_http_test(route: Route, as_map: bool, flush_first: bool, label: &str) {
+    let tdb = TempDb::open(label);
+    let db = &tdb.db;
+    let ddl = if as_map {
+        "ALTER TABLE spans          ADD COLUMN attrs_string Map(String, String),          ADD COLUMN attrs_number Map(String, Float64),          ADD COLUMN attrs_bool Map(String, Bool)"
+    } else {
+        "ALTER TABLE spans          ADD COLUMN attrs_string String DEFAULT '{}',          ADD COLUMN attrs_number String DEFAULT '{}',          ADD COLUMN attrs_bool String DEFAULT '{}'"
+    };
+    db.query(ddl).expect("add typed attr map columns");
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let long_note = "v".repeat(2500);
+    let rows = vec![
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_LLM}","name":"jt_str","start_ns":{START_LLM_NS},"attrs_string":"{{\"region\":\"eu\",\"note\":\"{long_note}\"}}"}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_RERANK}","name":"jt_num","start_ns":{START_RERANK_NS},"attrs_number":"{{\"size\":5,\"score\":\"3.5\"}}"}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_GEN}","name":"jt_bool","start_ns":{START_GEN_NS},"attrs_bool":"{{\"ok\":true,\"cached\":\"1\"}}"}}"#
+        ),
+    ];
+
+    route.post(&http.addr, &rows);
+    if flush_first {
+        flush_to_segments(&tdb, label);
+    }
+
+    let ctx = format!("{label} (route={}, as_map={as_map}, flushed={flush_first})", route.label());
+    for (pred, desc) in [
+        ("attrs_string['region'] = 'eu'", "attrs_string subscript"),
+        ("attrs_string.region = 'eu'", "attrs_string dotted"),
+        (&format!("attrs_string['note'] = '{long_note}'"), "attrs_string long text"),
+        ("attrs_number['size'] = 5", "attrs_number subscript int"),
+        ("attrs_number.score = 3.5", "attrs_number dotted float"),
+        ("attrs_bool['ok'] = true", "attrs_bool subscript"),
+        ("attrs_bool.cached = true", "attrs_bool dotted"),
+    ] {
+        assert_eq!(
+            count(db, &format!("SELECT count() FROM spans WHERE {pred}")),
+            Some(1),
+            "{ctx}: count() must be 1 for {desc} ({pred})"
+        );
+    }
+
+    assert_eq!(
+        delete_count(db, "DELETE FROM spans WHERE attrs_string['region'] = 'eu'"),
+        1,
+        "{ctx}: DELETE by attrs_string value must remove 1"
+    );
+    assert_eq!(
+        delete_count(db, "DELETE FROM spans WHERE attrs_number['size'] = 5"),
+        1,
+        "{ctx}: DELETE by attrs_number value must remove 1"
+    );
+    assert_eq!(
+        delete_count(db, "DELETE FROM spans WHERE attrs_bool['ok'] = true"),
+        1,
+        "{ctx}: DELETE by attrs_bool value must remove 1"
+    );
+    assert_eq!(
+        count(db, "SELECT count() FROM spans"),
+        Some(0),
+        "{ctx}: all 3 spans must be deleted"
+    );
+
+    http.stop();
+}
+
+#[test]
+fn test_json_route_attr_map_json_text_string_and_map_cols() {
+    for as_map in [false, true] {
+        for flush_first in [false, true] {
+            let tag = format!("json_jt_m{}_f{}", usize::from(as_map), usize::from(flush_first));
+            run_attr_map_json_text_http_test(Route::Json, as_map, flush_first, &tag);
+        }
+    }
+}
+
+#[test]
+fn test_jsoneachrow_route_attr_map_json_text_string_and_map_cols() {
+    for as_map in [false, true] {
+        for flush_first in [false, true] {
+            let tag = format!("jer_jt_m{}_f{}", usize::from(as_map), usize::from(flush_first));
+            run_attr_map_json_text_http_test(Route::JsonEachRow, as_map, flush_first, &tag);
+        }
+    }
+}
