@@ -4262,3 +4262,305 @@ fn test_17_dict_get_score_during_hold_prune_survives_prune() {
     drop(s0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_18_dict_get_span_generate_uuid_and_past_end_ns_during_move() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("rebal_dict_uuid_end_ns");
+    let s0_addr = format!("127.0.0.1:{}", free_port());
+    let s1_addr = format!("127.0.0.1:{}", free_port());
+    let s2_addr = format!("127.0.0.1:{}", free_port());
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let coord_state = dir.join("coord_state");
+
+    let s0 = spawn_plain_shard(bin, &dir.join("s0"), "s0", &s0_addr);
+    let s1 = spawn_plain_shard(bin, &dir.join("s1"), "s1", &s1_addr);
+    let s2 = spawn_plain_shard(bin, &dir.join("s2"), "s2", &s2_addr);
+    wait_until(Duration::from_secs(10), "3 shards healthy", || {
+        [&s0_addr, &s1_addr, &s2_addr]
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+    });
+
+    let proxy0 = FaultProxy::spawn(s0_addr.clone());
+    let coord = spawn_rebalance_coordinator(
+        bin,
+        &coord_addr,
+        &format!("0=http://{},1=http://{s1_addr}", proxy0.listen_addr),
+        &coord_state,
+        None,
+    );
+    wait_until(Duration::from_secs(10), "coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    let mut ring2 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
+    ring2.add_shard(0, vec![format!("http://{}", proxy0.listen_addr)]);
+    ring2.add_shard(1, vec![format!("http://{s1_addr}")]);
+    let mut ring3 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
+    ring3.add_shard(0, vec![format!("http://{}", proxy0.listen_addr)]);
+    ring3.add_shard(1, vec![format!("http://{s1_addr}")]);
+    ring3.add_shard(2, vec![format!("http://{s2_addr}")]);
+    let seed_tid = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7e00_0000_0000_0000u128 + i))
+        .find(|tid| {
+            let key = trajectdb::cluster::sharding::canonical_shard_key(tid);
+            ring2.route(&key).map(|s| s.shard_id) == Some(0)
+                && ring3.route(&key).map(|s| s.shard_id) == Some(2)
+        })
+        .expect("find seed trace moving 0 -> 2");
+
+    let seed = format!(
+        r#"[{{"trace_id":"{seed_tid}","span_id":"0000000000000001","name":"seed","start_ns":1700000000000000000,"end_ns":1700000000000001000}}]"#
+    );
+    let (st, b) = http_req(&coord_addr, "POST", "/api/v1/spans/batch", &[], Some(seed.as_bytes()))
+        .expect("seed span");
+    assert!((200..300).contains(&st), "seed span: {st} {b}");
+
+    let (st, b) = sql_exec(
+        &coord_addr,
+        &[],
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY: {b}");
+    let (st, b) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        &[],
+        Some(br#"{"rows":[{"key":"a","value":"good"}]}"#),
+    )
+    .expect("dict rows");
+    assert!((200..300).contains(&st), "dict rows: {st} {b}");
+
+    let parse_rows = |body: &str| -> Vec<Vec<String>> {
+        let v = trajectdb::codec::json::parse(body)
+            .unwrap_or_else(|e| panic!("invalid JSON ({e}): {body}"));
+        let cols: Vec<String> = v
+            .get("columns")
+            .and_then(|c| c.as_array())
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap_or("").to_string())
+            .collect();
+        v.get("rows")
+            .and_then(|r| r.as_array())
+            .unwrap()
+            .iter()
+            .map(|r| {
+                cols.iter()
+                    .map(|c| {
+                        let cell = r.get(c).unwrap();
+                        cell.as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| cell.to_canonical_string())
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    // Pause rebalance in BACKFILLING so dual-write to both old owner and shard 2 is active.
+    proxy0.cfg.lock().unwrap().hold_export = true;
+    let ca_bg = coord_addr.clone();
+    let s2_bg = s2_addr.clone();
+    let rebal_thread = thread::spawn(move || {
+        let body = format!(r#"{{"shard_id":2,"endpoints":["http://{s2_bg}"]}}"#);
+        http_req(&ca_bg, "POST", "/api/v1/cluster/rebalance", &[], Some(body.as_bytes()))
+            .expect("POST rebalance")
+    });
+    wait_until(Duration::from_secs(15), "rebalance held in BACKFILLING", || {
+        proxy0.held_export_waiting.load(Ordering::Acquire) >= 1
+            && rebalance_status_phase_and_id(&coord_addr).0 == "BACKFILLING"
+    });
+
+    // Case A: generateUUIDv4() as trace_id during move, omitting start_ns and end_ns.
+    let mut moving_no_start: Option<(String, String, u32, String)> = None;
+    for i in 0..64usize {
+        let sid = format!("00000000000008{i:02}");
+        let (st, b) = sql_exec(
+            &coord_addr,
+            &[],
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name) VALUES (generateUUIDv4(), '{sid}', dictGet('labels', 'value', 'a'))"
+            ),
+        );
+        assert_eq!(st, 200, "generateUUIDv4 dictGet INSERT during move #{i}: {b}");
+        let (st, qb) = sql_exec(
+            &s2_addr,
+            &[],
+            &format!("SELECT trace_id, start_ns, name FROM spans WHERE span_id = '{sid}'"),
+        );
+        assert_eq!(st, 200, "query shard 2 for {sid}: {qb}");
+        let rows = parse_rows(&qb);
+        if !rows.is_empty() {
+            assert_eq!(rows.len(), 1, "shard 2 must have 1 row for {sid}: {qb}");
+            let tid = rows[0][0].clone();
+            let s2_start = rows[0][1].clone();
+            assert_eq!(rows[0][2], "good");
+            let old_owner = ring2
+                .route(&trajectdb::cluster::sharding::canonical_shard_key(&tid))
+                .map(|sg| sg.shard_id)
+                .unwrap();
+            let old_addr = if old_owner == 0 { &s0_addr } else { &s1_addr };
+            let (st, ob) = sql_exec(
+                old_addr,
+                &[],
+                &format!("SELECT start_ns FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"),
+            );
+            assert_eq!(st, 200, "query old owner shard {old_owner}: {ob}");
+            let orows = parse_rows(&ob);
+            assert_eq!(
+                orows,
+                vec![vec![s2_start.clone()]],
+                "both shards must store the exact same shared start_ns during move"
+            );
+            moving_no_start = Some((tid, sid, old_owner, s2_start));
+            break;
+        }
+    }
+    let (tid_a, sid_a, _old_a, start_a) =
+        moving_no_start.expect("expected at least one generateUUIDv4 trace moving to shard 2");
+
+    // Case B: generateUUIDv4() as trace_id during move, with ONLY a past end_ns (no start_ns).
+    let past_end_ns = "1700000000000000000";
+    let mut moving_past_end: Option<(String, String)> = None;
+    for i in 0..64usize {
+        let sid = format!("00000000000009{i:02}");
+        let (st, b) = sql_exec(
+            &coord_addr,
+            &[],
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name, end_ns) VALUES (generateUUIDv4(), '{sid}', dictGet('labels', 'value', 'a'), {past_end_ns})"
+            ),
+        );
+        assert_eq!(st, 200, "generateUUIDv4 past end_ns INSERT during move #{i}: {b}");
+        let (st, qb) = sql_exec(
+            &s2_addr,
+            &[],
+            &format!("SELECT trace_id, start_ns, end_ns, name FROM spans WHERE span_id = '{sid}'"),
+        );
+        assert_eq!(st, 200, "query shard 2 for past end_ns {sid}: {qb}");
+        let rows = parse_rows(&qb);
+        if !rows.is_empty() {
+            assert_eq!(rows.len(), 1, "shard 2 must have 1 row for {sid}: {qb}");
+            let tid = rows[0][0].clone();
+            assert_eq!(
+                rows[0][1], past_end_ns,
+                "shared start_ns on shard 2 must equal past end_ns (not now): {qb}"
+            );
+            assert_eq!(
+                rows[0][2], past_end_ns,
+                "past end_ns must be preserved on shard 2: {qb}"
+            );
+            assert_eq!(rows[0][3], "good");
+            let old_owner = ring2
+                .route(&trajectdb::cluster::sharding::canonical_shard_key(&tid))
+                .map(|sg| sg.shard_id)
+                .unwrap();
+            let old_addr = if old_owner == 0 { &s0_addr } else { &s1_addr };
+            let (st, ob) = sql_exec(
+                old_addr,
+                &[],
+                &format!(
+                    "SELECT start_ns, end_ns FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ),
+            );
+            assert_eq!(st, 200, "query old owner for past end_ns: {ob}");
+            assert_eq!(
+                parse_rows(&ob),
+                vec![vec![past_end_ns.to_string(), past_end_ns.to_string()]],
+                "old owner must also store start_ns == end_ns == past_end_ns: {ob}"
+            );
+            moving_past_end = Some((tid, sid));
+            break;
+        }
+    }
+    let (tid_b, sid_b) = moving_past_end
+        .expect("expected at least one past-end_ns generateUUIDv4 trace moving to shard 2");
+
+    // Finish rebalance.
+    proxy0.release_held_export.store(true, Ordering::Release);
+    proxy0.cfg.lock().unwrap().hold_export = false;
+    let (rc, rb) = rebal_thread.join().expect("rebalance join");
+    assert_eq!(rc, 200, "rebalance failed: {rb}");
+    assert!(rb.contains(r#""phase":"COMMITTED""#), "{rb}");
+
+    // Verify 1 span for Case A on shard 2 only (0 on shard 0/1) with matching start_ns.
+    assert_eq!(
+        sql_query_count(
+            &coord_addr,
+            &[],
+            &format!("SELECT count() FROM spans WHERE trace_id = '{tid_a}'")
+        )
+        .unwrap(),
+        1,
+        "Case A must have exactly 1 span after move"
+    );
+    assert_eq!(
+        sql_query_count(&s2_addr, &[], &format!("SELECT count() FROM spans WHERE trace_id = '{tid_a}'")).unwrap(),
+        1
+    );
+    assert_eq!(
+        sql_query_count(&s0_addr, &[], &format!("SELECT count() FROM spans WHERE trace_id = '{tid_a}'")).unwrap(),
+        0
+    );
+    assert_eq!(
+        sql_query_count(&s1_addr, &[], &format!("SELECT count() FROM spans WHERE trace_id = '{tid_a}'")).unwrap(),
+        0
+    );
+    let (st, qb) = sql_exec(
+        &coord_addr,
+        &[],
+        &format!("SELECT start_ns, name FROM spans WHERE trace_id = '{tid_a}' AND span_id = '{sid_a}'"),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(parse_rows(&qb), vec![vec![start_a, "good".to_string()]]);
+
+    // Verify 1 span for Case B on shard 2 only with past end_ns preserved.
+    assert_eq!(
+        sql_query_count(
+            &coord_addr,
+            &[],
+            &format!("SELECT count() FROM spans WHERE trace_id = '{tid_b}'")
+        )
+        .unwrap(),
+        1,
+        "Case B (past end_ns) must have exactly 1 span after move"
+    );
+    assert_eq!(
+        sql_query_count(&s2_addr, &[], &format!("SELECT count() FROM spans WHERE trace_id = '{tid_b}'")).unwrap(),
+        1
+    );
+    assert_eq!(
+        sql_query_count(&s0_addr, &[], &format!("SELECT count() FROM spans WHERE trace_id = '{tid_b}'")).unwrap(),
+        0
+    );
+    assert_eq!(
+        sql_query_count(&s1_addr, &[], &format!("SELECT count() FROM spans WHERE trace_id = '{tid_b}'")).unwrap(),
+        0
+    );
+    let (st, qb) = sql_exec(
+        &coord_addr,
+        &[],
+        &format!(
+            "SELECT start_ns, end_ns, name FROM spans WHERE trace_id = '{tid_b}' AND span_id = '{sid_b}'"
+        ),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        parse_rows(&qb),
+        vec![vec![
+            past_end_ns.to_string(),
+            past_end_ns.to_string(),
+            "good".to_string(),
+        ]]
+    );
+
+    drop(coord);
+    drop(proxy0);
+    drop(s2);
+    drop(s1);
+    drop(s0);
+    let _ = fs::remove_dir_all(&dir);
+}

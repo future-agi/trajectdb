@@ -20986,8 +20986,13 @@ impl MultiRaftTransport {
         }
         let mut tcp_opt = None;
         let mut last_err = None;
+        let connect_timeout = if io_timeout.is_zero() {
+            self.connect_timeout
+        } else {
+            self.connect_timeout.min(io_timeout)
+        };
         for sa in addrs {
-            match TcpStream::connect_timeout(&sa, self.connect_timeout) {
+            match TcpStream::connect_timeout(&sa, connect_timeout) {
                 Ok(s) => {
                     tcp_opt = Some(s);
                     break;
@@ -21050,16 +21055,29 @@ impl MultiRaftTransport {
         io_timeout: Duration,
     ) -> Result<(u16, Vec<u8>)> {
         let allow_keep_alive = !path.ends_with("/propose");
+        let overall_deadline = Instant::now() + io_timeout;
         for attempt in 0..2 {
+            let attempt_timeout = if attempt == 0 {
+                io_timeout
+            } else {
+                let rem = overall_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(DbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "raft RPC timed out",
+                    )));
+                }
+                rem
+            };
             let (from_pool, mut stream, host_port) = if attempt == 0
                 && allow_keep_alive
                 && let Some((s, hp)) = self.checkout_pooled_stream(raft_addr)
             {
-                let _ = s.set_read_timeout(Some(io_timeout));
-                let _ = s.set_write_timeout(Some(io_timeout));
+                let _ = s.set_read_timeout(Some(attempt_timeout));
+                let _ = s.set_write_timeout(Some(attempt_timeout));
                 (true, s, hp)
             } else {
-                let (s, hp) = self.dial(raft_addr, io_timeout)?;
+                let (s, hp) = self.dial(raft_addr, attempt_timeout)?;
                 (false, s, hp)
             };
 
@@ -21095,7 +21113,7 @@ impl MultiRaftTransport {
                 return Err(DbError::Io(e));
             }
 
-            let deadline = Instant::now() + io_timeout;
+            let deadline = overall_deadline;
             let mut reader = BufReader::new(stream);
             let status_line = match read_bounded_line(&mut reader, 4096, deadline) {
                 Ok(line) if !line.is_empty() => line,
@@ -24268,9 +24286,78 @@ impl ShardLeaderRouter {
         best
     }
 
+    /// Probe replicas of `shard_id` via `/status` within `deadline` to discover the active leader.
+    pub(crate) fn discover_leader_with_deadline(
+        &self,
+        shard_id: u32,
+        deadline: Instant,
+    ) -> Option<(ShardReplicaEndpoint, ShardGroupStatus)> {
+        let replicas = self.tracker.candidate_replicas(shard_id);
+        let mut best: Option<(ShardReplicaEndpoint, ShardGroupStatus)> = None;
+        for ep in replicas {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let timeout = remaining.min(self.transport.rpc_timeout());
+            match self
+                .transport
+                .send_status_with_timeout(&ep.raft_addr, shard_id, timeout)
+            {
+                Ok(st) => {
+                    self.tracker.record_success(&ep.raft_addr);
+                    self.tracker.update_replica_supported_ops(
+                        shard_id,
+                        &ep.raft_addr,
+                        status_gate_ops(&st),
+                    );
+                    if st.role == RaftRole::Leader {
+                        let replace = best
+                            .as_ref()
+                            .is_none_or(|(_, prev)| st.current_term > prev.current_term);
+                        if replace {
+                            best = Some((ep.clone(), st));
+                        }
+                    } else if let Some(ref hint_addr) = st.leader_addr {
+                        self.tracker.apply_not_leader_hint(
+                            shard_id,
+                            &NotLeader {
+                                shard_id,
+                                leader_id: st.leader_id,
+                                leader_hint: Some(hint_addr.clone()),
+                                current_term: st.current_term,
+                            },
+                        );
+                    }
+                }
+                Err(_) => {
+                    self.tracker.record_failure(&ep.raft_addr);
+                    self.tracker.invalidate_leader(shard_id, &ep.raft_addr);
+                }
+            }
+        }
+        if let Some((ref ep, ref st)) = best {
+            self.tracker
+                .update_leader(shard_id, st.node_id, &ep.raft_addr, st.current_term);
+        }
+        best
+    }
+
     /// Fetch live `ShardGroupStatus` from a specific replica.
     pub fn shard_status(&self, shard_id: u32, raft_addr: &str) -> Result<ShardGroupStatus> {
         self.transport.send_status(raft_addr, shard_id)
+    }
+
+    /// Fetch live `ShardGroupStatus` from a specific replica bounded by `timeout`.
+    pub(crate) fn shard_status_with_timeout(
+        &self,
+        shard_id: u32,
+        raft_addr: &str,
+        timeout: Duration,
+    ) -> Result<ShardGroupStatus> {
+        let eff = timeout.min(self.transport.rpc_timeout());
+        self.transport
+            .send_status_with_timeout(raft_addr, shard_id, eff)
     }
 
     /// Route a batch of `Span`s to `shard_id`'s Raft leader, automatically following `NotLeader`
@@ -26099,7 +26186,7 @@ fn count_sql_promotes_for_dataset(sql_text: &str, target_name: &str) -> usize {
 /// `None` when `i` does not start one of these.
 ///
 /// [`SqlDialect::ClickHouse`]: crate::query::lexer::SqlDialect::ClickHouse
-fn sql_quoted_span_end(
+pub(crate) fn sql_quoted_span_end(
     s: &str,
     i: usize,
     dialect: crate::query::lexer::SqlDialect,
