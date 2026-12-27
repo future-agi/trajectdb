@@ -128021,14 +128021,15 @@ mod routed_replication_tests {
             thread::sleep(Duration::from_millis(20));
         }
 
-        // 4. Graceful shutdown must exit promptly without spinning through queued accept errors.
-        nodes[leader_idx].inject_accept_errors(100);
+        // 4. Graceful shutdown must exit promptly without spinning through queued accept errors:
+        // 10,000 errors with a pause of 20 ms each would take at least 200 seconds.
+        nodes[leader_idx].inject_accept_errors(10_000);
         let stop_start = Instant::now();
         for n in &nodes {
             n.stop();
         }
         assert!(
-            stop_start.elapsed() < Duration::from_secs(4),
+            stop_start.elapsed() < Duration::from_secs(60),
             "MultiRaftClusterNode::stop() took too long under accept errors: {:?}",
             stop_start.elapsed()
         );
