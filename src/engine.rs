@@ -31351,6 +31351,9 @@ impl TrajectDb {
             .map(|(principal, _)| principal)
     }
 
+    /// Same as [`Self::authenticate_http_bearer`], also returning the caller's OIDC role/policy
+    /// values captured from the same auth-cache read that ended OIDC sign-in (when applicable),
+    /// with optional success audit recording.
     pub(crate) fn authenticate_http_bearer_with_oidc_and_audit(
         &self,
         supplied: Option<&str>,

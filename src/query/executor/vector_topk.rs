@@ -1123,6 +1123,7 @@ impl Snapshot {
         let mut replicated_qctx;
         let qctx = if crate::cluster::apply_level::forwarded_apply_level()
             .is_some_and(|l| l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS)
+            && crate::engine::active_leader_trial().is_none()
             && qctx.deadline.is_some()
         {
             replicated_qctx = qctx.clone();

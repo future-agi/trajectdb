@@ -6400,6 +6400,12 @@ fn test_12_create_role_over_signin_role_level2_and_step5_upgrade() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// E2E test for leader pre-append query trial at apply level 2:
+/// three `trajectdb serve` replicas pinned at apply level 2 with `--max-query-memory-mb 1` behind
+/// a `trajectdb coordinator`. A heavy replicated `DELETE` whose subquery exceeds 1 MiB is refused
+/// by the shard leader before appending to the Raft log (coordinator returns HTTP 429), all three
+/// servers stay ready (`/readyz` 200, zero apply errors), and a subsequent `INSERT` applies across
+/// all three replicas.
 #[test]
 fn e2e_leader_trial_refuses_heavy_delete_at_level_2_and_servers_stay_ready() {
     let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

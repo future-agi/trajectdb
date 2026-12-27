@@ -21347,7 +21347,7 @@ impl ShardRaftGroup {
                     // scans only newly added items.
                     pre_scanned_promote =
                         self.run_promote_scan(&mut promote_checker, &req, scan_deadline)?;
-                    cur_catalog_deadline = catalog_deadline
+                    cur_catalog_deadline = cur_catalog_deadline
                         .max(Instant::now() + Duration::from_millis(250))
                         .min(propose_deadline);
                     cur_cmd = next_cmd;
@@ -22955,8 +22955,9 @@ impl ShardRaftGroup {
                                             branch,
                                             effective_tenant,
                                         } => {
-                                            // Enforce deterministic geo-residency AND leader-once PII
-                                            // redaction on materialized spans (matching `IngestSpanBatch`).
+                                            // Enforce deterministic geo-residency, leader-once PII redaction
+                                            // (using `with_legacy_chat_input` below level 3), and branch
+                                            // reserved-prefix checks on materialized spans.
                                             pre_check_apply_level = Some(effective_level);
                                             geo_pre_checked_level = Some(effective_level);
                                             {
@@ -141299,15 +141300,16 @@ mod routed_replication_tests {
             .propose_cmd_local(
                 MultiRaftCmd::execute_ddl(
                     0,
-                    "EXECUTE p_lim USING ('not_an_int')".into(),
+                    "EXECUTE p_lim ('not_an_int')".into(),
                     Some("tenant_b".into()),
                 ),
                 None,
             )
             .expect_err("bound text that fails to parse must fail");
         assert!(
-            !matches!(parse_err, DbError::PermissionDenied(_)),
-            "expected parse error (not 403 PermissionDenied), got {parse_err:?}"
+            !matches!(parse_err, DbError::PermissionDenied(_))
+                && parse_err.to_string().contains("invalid LIMIT"),
+            "expected invalid LIMIT parse error (not 403 PermissionDenied), got {parse_err:?}"
         );
         assert_eq!(leader.runtime.lock().unwrap().node.log.len(), log_before_r4);
 
@@ -155140,7 +155142,8 @@ mod routed_replication_tests {
     /// Across apply levels 1, 2, and 3, an MCP `trajectdb_query_sql` read (`SELECT * FROM spans`)
     /// under a small local `max_query_memory_bytes` never halts Multi-Raft apply; apply advances
     /// through the following `Noop`. At levels 1 and 2 the configured 4 KiB budget triggers a normal
-    /// MCP tool error reply, whereas at level 3 (`LEVEL_ENTRY_MEMORY_LIMIT`) the 1 GiB replicated
+    /// MCP tool error reply, whereas at level 3 (`LEVEL_ENTRY_MEMORY_LIMIT`) the replicated entry
+    /// limit (four times the larger of `--max-query-memory-mb` and 1 GiB)
     /// entry floor allows the query to succeed and return rows.
     #[test]
     fn drop_choice_mcp_query_memory_limit_does_not_halt_apply_at_all_levels() {
@@ -155201,7 +155204,7 @@ mod routed_replication_tests {
             } else {
                 assert!(
                     !body_str.contains(r#""isError":true"#) && body_str.contains("mem_span_0"),
-                    "level {level}: expected MCP tool rows under level-3 1 GiB entry floor, got {body_str}"
+                    "level {level}: expected MCP tool rows under level-3 entry memory limit (4x max(setting, 1 GiB)), got {body_str}"
                 );
             }
 

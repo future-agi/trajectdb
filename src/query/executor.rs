@@ -41277,17 +41277,28 @@ fn is_span_meta_map_first_arg_fn(name: &str) -> bool {
 ///
 /// Keys stay as written, nested paths (e.g. `tool_args.metadata.region`) stay untouched, and
 /// subqueries remain unchanged.
+#[cfg(test)]
 fn rewrite_span_meta_maps_in_expr(
     expr: &Expr,
     targets: &[&str; 3],
     seen: &mut [bool; 3],
 ) -> Expr {
-    rewrite_span_meta_maps_inner(expr, targets, [false; 3], seen)
+    rewrite_span_meta_maps_in_expr_with_exts(expr, targets, &[], seen)
+}
+
+fn rewrite_span_meta_maps_in_expr_with_exts(
+    expr: &Expr,
+    targets: &[&str; 3],
+    exts: &[BuiltinColumnExtension],
+    seen: &mut [bool; 3],
+) -> Expr {
+    rewrite_span_meta_maps_inner(expr, targets, exts,  exts, [false; 3], seen)
 }
 
 fn rewrite_span_meta_maps_inner(
     expr: &Expr,
     targets: &[&str; 3],
+    exts: &[BuiltinColumnExtension],
     shadowed: [bool; 3],
     seen: &mut [bool; 3],
 ) -> Expr {
@@ -41301,7 +41312,8 @@ fn rewrite_span_meta_maps_inner(
         | Expr::Trajectory(_)
         | Expr::QualifiedTrajectory(_) => expr.clone(),
         Expr::Column(c) => {
-            if let Some((idx, key)) = match_span_meta_map_dotted(c)
+            if !exts.iter().any(|e| col_ref_matches_builtin_ext_name(c, &e.name))
+                && let Some((idx, key)) = match_span_meta_map_dotted(c)
                 && !shadowed[idx]
             {
                 seen[idx] = true;
@@ -41364,7 +41376,7 @@ fn rewrite_span_meta_maps_inner(
                     seen[idx] = true;
                     new_args.push(Expr::Column(targets[idx].to_string()));
                 } else {
-                    new_args.push(rewrite_span_meta_maps_inner(a, targets, shadowed, seen));
+                    new_args.push(rewrite_span_meta_maps_inner(a, targets, exts, shadowed, seen));
                 }
             }
             Expr::Function {
@@ -41382,24 +41394,22 @@ fn rewrite_span_meta_maps_inner(
             Expr::Lambda {
                 params: params.clone(),
                 body: Box::new(rewrite_span_meta_maps_inner(
-                    body,
-                    targets,
-                    next_shadowed,
+                    body, targets, exts, next_shadowed,
                     seen,
                 )),
             }
         }
         Expr::CountDistinct(e) => Expr::CountDistinct(Box::new(rewrite_span_meta_maps_inner(
-            e, targets, shadowed, seen,
+            e, targets, exts, shadowed, seen,
         ))),
         Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(rewrite_span_meta_maps_inner(
-            e, targets, shadowed, seen,
+            e, targets, exts, shadowed, seen,
         ))),
         Expr::Cast {
             expr: e,
             target_type,
         } => Expr::Cast {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             target_type: target_type.clone(),
         },
         Expr::Window {
@@ -41413,12 +41423,12 @@ fn rewrite_span_meta_maps_inner(
             func: func.clone(),
             args: args
                 .iter()
-                .map(|a| rewrite_span_meta_maps_inner(a, targets, shadowed, seen))
+                .map(|a| rewrite_span_meta_maps_inner(a, targets, exts, shadowed, seen))
                 .collect(),
             partition_by: partition_by.clone(),
             partition_by_exprs: partition_by_exprs
                 .iter()
-                .map(|p| rewrite_span_meta_maps_inner(p, targets, shadowed, seen))
+                .map(|p| rewrite_span_meta_maps_inner(p, targets, exts, shadowed, seen))
                 .collect(),
             order_by: order_by
                 .iter()
@@ -41428,24 +41438,24 @@ fn rewrite_span_meta_maps_inner(
                     expr: ob
                         .expr
                         .as_ref()
-                        .map(|e| rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+                        .map(|e| rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
                     nulls_first: ob.nulls_first,
                 })
                 .collect(),
             frame: frame.clone(),
         },
         Expr::InSubquery { expr: e, subquery } => Expr::InSubquery {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             subquery: subquery.clone(),
         },
         Expr::NotInSubquery { expr: e, subquery } => Expr::NotInSubquery {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             subquery: subquery.clone(),
         },
         Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(rewrite_span_meta_maps_inner(left, targets, shadowed, seen)),
+            left: Box::new(rewrite_span_meta_maps_inner(left, targets, exts, shadowed, seen)),
             op: *op,
-            right: Box::new(rewrite_span_meta_maps_inner(right, targets, shadowed, seen)),
+            right: Box::new(rewrite_span_meta_maps_inner(right, targets, exts, shadowed, seen)),
         },
         Expr::Between {
             expr: e,
@@ -41453,9 +41463,9 @@ fn rewrite_span_meta_maps_inner(
             high,
             negated,
         } => Expr::Between {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
-            low: Box::new(rewrite_span_meta_maps_inner(low, targets, shadowed, seen)),
-            high: Box::new(rewrite_span_meta_maps_inner(high, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
+            low: Box::new(rewrite_span_meta_maps_inner(low, targets, exts, shadowed, seen)),
+            high: Box::new(rewrite_span_meta_maps_inner(high, targets, exts, shadowed, seen)),
             negated: *negated,
         },
         Expr::Case {
@@ -41465,33 +41475,33 @@ fn rewrite_span_meta_maps_inner(
         } => Expr::Case {
             operand: operand
                 .as_deref()
-                .map(|o| Box::new(rewrite_span_meta_maps_inner(o, targets, shadowed, seen))),
+                .map(|o| Box::new(rewrite_span_meta_maps_inner(o, targets, exts, shadowed, seen))),
             branches: branches
                 .iter()
                 .map(|(c, v)| {
                     (
-                        rewrite_span_meta_maps_inner(c, targets, shadowed, seen),
-                        rewrite_span_meta_maps_inner(v, targets, shadowed, seen),
+                        rewrite_span_meta_maps_inner(c, targets, exts, shadowed, seen),
+                        rewrite_span_meta_maps_inner(v, targets, exts, shadowed, seen),
                     )
                 })
                 .collect(),
             else_expr: else_expr
                 .as_deref()
-                .map(|e| Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen))),
+                .map(|e| Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen))),
         },
         Expr::Not(e) => Expr::Not(Box::new(rewrite_span_meta_maps_inner(
-            e, targets, shadowed, seen,
+            e, targets, exts, shadowed, seen,
         ))),
         Expr::InList { expr: e, list } => Expr::InList {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             list: list.clone(),
         },
         Expr::NotInList { expr: e, list } => Expr::NotInList {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             list: list.clone(),
         },
         Expr::IsNull { expr: e, negated } => Expr::IsNull {
-            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, shadowed, seen)),
+            expr: Box::new(rewrite_span_meta_maps_inner(e, targets, exts, shadowed, seen)),
             negated: *negated,
         },
     }
@@ -113321,9 +113331,10 @@ pub(crate) fn prepare_span_delete<'a>(
     let mut built_meta_maps = false;
     if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
         let mut seen = [false; 3];
-        let all_attrs_copy = rewrite_span_meta_maps_in_expr(
+        let all_attrs_copy = rewrite_span_meta_maps_in_expr_with_exts(
             wc,
             &["attributes", "attributes", "attributes"],
+            &span_exts,
             &mut seen,
         );
         if seen.iter().any(|&b| b) {
@@ -113376,9 +113387,10 @@ pub(crate) fn prepare_span_delete<'a>(
                     }
                 }
                 let mut unused_seen = [false; 3];
-                copies.push(rewrite_span_meta_maps_in_expr(
+                copies.push(rewrite_span_meta_maps_in_expr_with_exts(
                     wc,
                     &targets,
+                    &span_exts,
                     &mut unused_seen,
                 ));
             }
