@@ -1175,12 +1175,11 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    `attrs_bool.<key>`, and qualified `spans.attributes.<key>`) so those queries scan spans
 ///    instead of matching built-in column views, takes the first attribute map prefix in
 ///    `extract_dotted_attr_col` (so e.g. `attrs_string.http.attributes.method` resolves to key
-///    `http.attributes.method` instead of matching `.attributes.` first as `method`), retains
-///    spans refused by compiled dotted attribute map scan predicates (`attrs_string.<key>`,
-///    `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`)
-///    during span `DELETE` and `ALTER TABLE ... DELETE WHERE` (only spans refused by the scan
-///    predicate are kept, so `DELETE ... WHERE attrs_string.region = 'eu'` still removes
-///    nothing until whole-row evaluation is added), and evaluates rewritten `WHERE` copies for
+///    `http.attributes.method` instead of matching `.attributes.` first as `method`), evaluates
+///    dotted attribute map names (`attrs_string.<key>`, `attrs_number.<key>`, `attrs_bool.<key>`,
+///    and qualified `<table>.attributes.<key>`) consistently across span `DELETE`,
+///    `ALTER TABLE ... DELETE WHERE`, and whole-row `SELECT`/`UPDATE`/comparison/sorting/
+///    aggregation/window/single-node migration paths, and evaluates rewritten `WHERE` copies for
 ///    `metadata`, `resource_attrs`, and `attributes_extra` (dotted, arrow, subscript,
 ///    `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and `JSONExtract*` forms, targeting a
 ///    stored added column of the same name when present on the span and `attributes` otherwise)
@@ -1195,6 +1194,19 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    segments yet (keeping unfiltered streaming array aggregates on the fast path). Flat scalar
 ///    keys and split plain objects keep their shredded columnar prefilter, while a `JOIN` of
 ///    `spans` on a real array and `LIKE` on a whole array element remain exceptions.
+/// 4. Takes the first attribute map prefix in `extract_dotted_attr_col` (so e.g.
+///    `attrs_string.http.attributes.method` resolves to key `http.attributes.method` instead of
+///    matching `.attributes.` first as `method`), evaluates dotted attribute map names
+///    (`attrs_string.<key>`, `attrs_number.<key>`, `attrs_bool.<key>`, and qualified
+///    `<table>.attributes.<key>`) consistently across span `DELETE`, `ALTER TABLE ... DELETE
+///    WHERE`, and whole-row `SELECT` / `UPDATE` / aggregation / window / top-N sorting paths
+///    (reading `span_attr_value` of `attributes` first before any added `attrs_*` column,
+///    deciding single-row comparisons via compiled scan predicates while keeping array paths out
+///    of single-row compilation, returning `NULL` without error on non-numeric range/text `CAST`
+///    over those names, matching `= true` for bare text truthiness, answering grouped key
+///    expressions from the first row, using `span_attr_value` on unflushed spans, leaving the
+///    fast path on segments with `incomplete_attr_index()` for dotted/`$` keys, hydrating
+///    non-inline keys in top-N `ORDER BY` and single-node migrations).
 ///
 /// 3. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
 ///    objects, and lists, as well as keys also present in `metadata`, `resource_attrs`, or
@@ -1202,9 +1214,9 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
 /// the v1.13.2 planner hint, fast-path, segment-prefilter, materialized view rewrite,
-/// prefix-priority dotted attribute extraction, row-only span `DELETE`, and HTTP span extension
-/// pruning behaviour so entries committed under earlier builds produce identical results across
-/// mixed-version replicas.
+/// prefix-priority dotted attribute extraction, whole-row span evaluation / `DELETE`, and HTTP
+/// span extension pruning behaviour so entries committed under earlier builds produce identical
+/// results across mixed-version replicas.
 /// Standalone single-node migrations use level-3 behaviour.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
@@ -1871,8 +1883,9 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 /// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) and
 /// HTTP-ingested `attrs_string` extension pruning must preserve pre-level-3 (`v1.13.2`)
 /// planner hint, flushed-segment prefilter, materialized view auto-rewrite, prefix-priority
-/// dotted attribute extraction, span `DELETE` / `ALTER TABLE ... DELETE WHERE` row-only, and
-/// extension pruning behaviour on this thread or on a scoped worker executing on its behalf.
+/// dotted attribute extraction, whole-row evaluation / comparison / sorting / aggregation / span
+/// `DELETE` / `ALTER TABLE ... DELETE WHERE`, and extension pruning behaviour on this thread or
+/// on a scoped worker executing on its behalf.
 ///
 /// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
 /// and Multi-Raft entries at or above [`LEVEL_DOTTED_ATTR_ROW_PATH`].
