@@ -22423,13 +22423,6 @@ impl EvalContext {
         probe
     }
 
-    #[inline]
-    fn is_span_delete_extension_key(&self, key: &str) -> bool {
-        self.span_delete_extensions
-            .as_deref()
-            .is_some_and(|exts| exts.iter().any(|e| e.name == key))
-    }
-
     /// Build a lightweight isolated probe context for span pre-filtering with fresh error slots,
     /// empty subquery maps, and O(1) shared search-hit maps so `MATCHES`, `SIMILAR TO`, and
     /// `TRAJECTORY` conjuncts keep exact match visibility while probe errors stay isolated.
@@ -26964,7 +26957,12 @@ fn canonical_span_alias(bare: &str) -> Option<&'static str> {
     }
 }
 
-fn apply_span_extensions(row: &mut RowMap, sp: &Span, exts: &[BuiltinColumnExtension]) {
+fn apply_span_extensions_tracking(
+    row: &mut RowMap,
+    sp: &Span,
+    exts: &[BuiltinColumnExtension],
+    mut applied_ext_keys: Option<&mut Vec<String>>,
+) {
     if exts.is_empty() {
         return;
     }
@@ -26991,12 +26989,22 @@ fn apply_span_extensions(row: &mut RowMap, sp: &Span, exts: &[BuiltinColumnExten
                 && !matches!(v, JsonValue::Null)
             {
                 row.insert(ext.name.clone(), v);
+                if let Some(keys) = applied_ext_keys.as_deref_mut() {
+                    keys.push(ext.name.clone());
+                }
                 continue;
             }
         }
         let val = resolve_builtin_ext_value(ext, raw, row_ts, write_epoch);
         row.insert(ext.name.clone(), val);
+        if let Some(keys) = applied_ext_keys.as_deref_mut() {
+            keys.push(ext.name.clone());
+        }
     }
+}
+
+fn apply_span_extensions(row: &mut RowMap, sp: &Span, exts: &[BuiltinColumnExtension]) {
+    apply_span_extensions_tracking(row, sp, exts, None);
 }
 
 fn span_to_row_with_exts(sp: &Span, exts: &[BuiltinColumnExtension]) -> RowMap {
@@ -60440,13 +60448,14 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 // event names and event attributes are already projected into `__tdb_search_extras`.
                 // A row whose `input_text` reads message `parts` carries the stored message
                 // contents under `SPAN_ROW_SEARCH_INPUT_TEXT`, searched in its place.
-                // Skip added span extension columns materialized for span DELETE so DEFAULT values
-                // never synthesize text-search hits that SELECT would not find.
+                // Skip added span extension column values materialized for span DELETE (sent
+                // attribute values or DEFAULTs) so DEFAULTs never synthesize text-search hits
+                // that SELECT would not find, while keeping built-in column values searchable.
                 let stored_input = row.contains_key(SPAN_ROW_SEARCH_INPUT_TEXT);
                 let hit = row.iter().any(|(k, v)| {
                     k != "events"
                         && !(stored_input && k == "input_text")
-                        && !ctx.is_span_delete_extension_key(k)
+                        && !is_span_delete_search_skip_key(ctx, row, k)
                         && json_contains_substring_ci(v, &needle)
                 });
                 JsonValue::Bool(hit)
@@ -69917,7 +69926,7 @@ fn row_matches_phrase(row: &RowMap, phrase: &str, ctx: &EvalContext) -> bool {
     row.iter().any(|(k, v)| {
         k != "events"
             && k != SPAN_ROW_SEARCH_INPUT_TEXT
-            && !ctx.is_span_delete_extension_key(k)
+            && !is_span_delete_search_skip_key(ctx, row, k)
             && json_matches_phrase(v, &p_toks)
     })
 }
@@ -70836,7 +70845,7 @@ fn row_matches_fuzzy(
     }
     let mut doc_toks = Vec::with_capacity(64);
     for (k, v) in row {
-        if k != SPAN_ROW_SEARCH_INPUT_TEXT && !ctx.is_span_delete_extension_key(k) {
+        if k != SPAN_ROW_SEARCH_INPUT_TEXT && !is_span_delete_search_skip_key(ctx, row, k) {
             collect_json_phrase_tokens(v, &mut doc_toks);
         }
     }
@@ -104240,14 +104249,9 @@ fn expr_any_col(
 }
 
 /// Match a collected column reference against an added built-in column name: whole name or
-/// prefix up to the first dot, case-insensitive.
+/// any dot-terminated prefix, case-insensitive.
 fn col_ref_matches_builtin_ext_name(col_ref: &str, ext_name: &str) -> bool {
-    if col_ref.eq_ignore_ascii_case(ext_name) {
-        return true;
-    }
-    col_ref
-        .split_once('.')
-        .is_some_and(|(head, _)| head.eq_ignore_ascii_case(ext_name))
+    name_starts_with_key_ci(col_ref, ext_name)
 }
 
 fn conjunct_names_defaulted_builtin_ext(expr: &Expr, exts: &[BuiltinColumnExtension]) -> bool {
@@ -104631,6 +104635,51 @@ fn eval_where_all_ext_combinations(
     Ok(true)
 }
 
+thread_local! {
+    /// Per-row added-column keys materialized for span `DELETE` that whole-row text searches
+    /// (`SEARCH_TEXT`, `TEXT_SEARCH`, 1-arg `PHRASE_SEARCH`, 1-arg `FUZZY_SEARCH`) must skip on
+    /// the exact `RowMap` being evaluated. Keys whose built-in span value was kept are excluded so
+    /// built-in text remains searchable. Keyed by the `RowMap` pointer address so nested/correlated
+    /// subqueries evaluating other rows never inherit the outer span's skip list.
+    static SPAN_DELETE_SEARCH_SKIP_KEYS: std::cell::RefCell<Vec<(usize, Vec<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct SpanDeleteSearchSkipGuard;
+
+impl SpanDeleteSearchSkipGuard {
+    fn enter(row: &RowMap, keys: Vec<String>) -> Self {
+        let row_ptr = row as *const RowMap as usize;
+        SPAN_DELETE_SEARCH_SKIP_KEYS.with(|cell| {
+            cell.borrow_mut().push((row_ptr, keys));
+        });
+        Self
+    }
+}
+
+impl Drop for SpanDeleteSearchSkipGuard {
+    fn drop(&mut self) {
+        SPAN_DELETE_SEARCH_SKIP_KEYS.with(|cell| {
+            cell.borrow_mut().pop();
+        });
+    }
+}
+
+#[inline]
+fn is_span_delete_search_skip_key(ctx: &EvalContext, row: &RowMap, key: &str) -> bool {
+    if !ctx.has_span_delete_extensions() {
+        return false;
+    }
+    let row_ptr = row as *const RowMap as usize;
+    SPAN_DELETE_SEARCH_SKIP_KEYS.with(|cell| {
+        let stack = cell.borrow();
+        let Some((active_ptr, keys)) = stack.last() else {
+            return false;
+        };
+        *active_ptr == row_ptr && keys.iter().any(|k| k == key)
+    })
+}
+
 /// Fallible span `WHERE` evaluator propagating runtime evaluation errors.
 pub(crate) fn eval_where_on_span_with_ctx_checked(
     expr: &Expr,
@@ -104653,16 +104702,17 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
         .as_deref()
         .map(|meta| (meta.copy_for_span(sp), meta));
     let mut row = span_to_row(sp);
+    let mut skipped_search_keys: Vec<String> = Vec::new();
+    let mut branching: Vec<(&str, Vec<JsonValue>)> = Vec::new();
     if let Some(exts) = ctx.span_delete_extensions.as_deref()
         && !exts.is_empty()
     {
         let in_log_entry = crate::cluster::multi_raft::current_raft_apply_entry().is_some()
             || crate::cluster::apply_level::forwarded_apply_level().is_some();
         if !in_log_entry {
-            apply_span_extensions(&mut row, sp, exts);
+            apply_span_extensions_tracking(&mut row, sp, exts, Some(&mut skipped_search_keys));
         } else {
             let write_epoch = sp.write_epoch();
-            let mut branching: Vec<(&str, Vec<JsonValue>)> = Vec::new();
             for ext in exts {
                 let raw = sp
                     .attributes
@@ -104680,6 +104730,7 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
                         && !matches!(v, JsonValue::Null)
                     {
                         row.insert(ext.name.clone(), v);
+                        skipped_search_keys.push(ext.name.clone());
                         continue;
                     }
                 }
@@ -104698,14 +104749,18 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
                 }
                 if candidates.len() == 1 {
                     row.insert(ext.name.clone(), candidates.pop().unwrap());
+                    skipped_search_keys.push(ext.name.clone());
                 } else if !candidates.is_empty() {
+                    skipped_search_keys.push(ext.name.clone());
                     branching.push((ext.name.as_str(), candidates));
                 }
             }
-            if !branching.is_empty() {
-                return eval_where_all_ext_combinations(expr, meta_copy, &mut row, ctx, &branching);
-            }
         }
+    }
+    let _skip_guard = (!skipped_search_keys.is_empty())
+        .then(|| SpanDeleteSearchSkipGuard::enter(&row, skipped_search_keys));
+    if !branching.is_empty() {
+        return eval_where_all_ext_combinations(expr, meta_copy, &mut row, ctx, &branching);
     }
     eval_span_where_and_meta_copy_on_row(expr, meta_copy, &row, ctx)
 }
@@ -145847,6 +145902,196 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn added_column_dotted_json_path_and_builtin_text_search_delete() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_DELETE_ADDED_COLUMNS};
+
+        assert!(col_ref_matches_builtin_ext_name("app.team", "app.team"));
+        assert!(col_ref_matches_builtin_ext_name(
+            "app.team.region",
+            "app.team"
+        ));
+        assert!(col_ref_matches_builtin_ext_name(
+            "APP.TEAM.nested.region",
+            "app.team"
+        ));
+        assert!(!col_ref_matches_builtin_ext_name(
+            "app.teammate.region",
+            "app.team"
+        ));
+        assert!(!col_ref_matches_builtin_ext_name("app", "app.team"));
+
+        for flushed in [false, true] {
+            for in_log_entry in [false, true] {
+                // 1. Dotted JSON added column with path below it (`app.team.region IS NULL`).
+                for sql in [
+                    "DELETE FROM spans WHERE app.team.region IS NULL",
+                    "ALTER TABLE spans DELETE WHERE app.team.region IS NULL",
+                ] {
+                    let dir = test_temp_dir("added_col_dotted_json");
+                    let mut cfg = DbConfig::new(&dir);
+                    cfg.enable_query_cache = false;
+                    let db = TrajectDb::open(cfg).unwrap();
+                    db.query("ALTER TABLE spans ADD COLUMN `app.team` JSON")
+                        .unwrap();
+
+                    let tid = TraceId::new_random();
+                    let mut s1 = Span {
+                        trace_id: tid,
+                        span_id: SpanId::new_random(),
+                        name: "has_region".into(),
+                        start_ns: 1_700_000_001_000_000_000,
+                        end_ns: 1_700_000_001_000_001_000,
+                        ..Default::default()
+                    };
+                    let mut obj1 = BTreeMap::new();
+                    obj1.insert("region".into(), JsonValue::String("eu".into()));
+                    s1.attributes
+                        .insert("app.team".into(), JsonValue::Object(obj1));
+
+                    let mut s2 = Span {
+                        trace_id: tid,
+                        span_id: SpanId::new_random(),
+                        name: "no_region".into(),
+                        start_ns: 1_700_000_002_000_000_000,
+                        end_ns: 1_700_000_002_000_001_000,
+                        ..Default::default()
+                    };
+                    let mut obj2 = BTreeMap::new();
+                    obj2.insert("owner".into(), JsonValue::String("ops".into()));
+                    s2.attributes
+                        .insert("app.team".into(), JsonValue::Object(obj2));
+
+                    let s3 = Span {
+                        trace_id: tid,
+                        span_id: SpanId::new_random(),
+                        name: "no_team".into(),
+                        start_ns: 1_700_000_003_000_000_000,
+                        end_ns: 1_700_000_003_000_001_000,
+                        ..Default::default()
+                    };
+                    db.ingest_spans(vec![s1, s2, s3]).unwrap();
+                    if flushed {
+                        db.flush().unwrap();
+                    }
+
+                    let deleted = if in_log_entry {
+                        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 962, || {
+                            let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_DELETE_ADDED_COLUMNS);
+                            db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                        })
+                    } else {
+                        db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                    };
+                    assert_eq!(
+                        deleted, 2,
+                        "flushed={flushed} in_log_entry={in_log_entry} sql={sql}: expected 2 deleted"
+                    );
+                    let remaining: Vec<String> = db
+                        .query("SELECT name FROM spans ORDER BY start_ns")
+                        .unwrap()
+                        .rows
+                        .into_iter()
+                        .map(|r| r[0].as_str().unwrap().to_string())
+                        .collect();
+                    assert_eq!(
+                        remaining,
+                        vec!["has_region"],
+                        "flushed={flushed} in_log_entry={in_log_entry} sql={sql}: wrong survivor"
+                    );
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+
+                // 2. Added column named `input_text` with kept built-in `input_messages` value,
+                //    alongside defaulted `tier` whose DEFAULT must stay skipped by text search.
+                for (pred, expected_deleted, expected_remaining) in [
+                    (
+                        "input_text != '' AND NOT SEARCH_TEXT('keep')",
+                        0i64,
+                        1i64,
+                    ),
+                    (
+                        "input_text != '' AND NOT PHRASE_SEARCH('please keep')",
+                        0i64,
+                        1i64,
+                    ),
+                    (
+                        "input_text != '' AND NOT FUZZY_SEARCH('please')",
+                        0i64,
+                        1i64,
+                    ),
+                    ("tier = 'free' AND SEARCH_TEXT('free')", 0i64, 1i64),
+                    ("tier = 'free' AND PHRASE_SEARCH('free')", 0i64, 1i64),
+                    ("tier = 'free' AND FUZZY_SEARCH('free')", 0i64, 1i64),
+                ] {
+                    for sql in [
+                        format!("DELETE FROM spans WHERE {pred}"),
+                        format!("ALTER TABLE spans DELETE WHERE {pred}"),
+                    ] {
+                        let dir = test_temp_dir("added_col_builtin_text_search");
+                        let mut cfg = DbConfig::new(&dir);
+                        cfg.enable_query_cache = false;
+                        let db = TrajectDb::open(cfg).unwrap();
+                        db.query("ALTER TABLE spans ADD COLUMN input_text String")
+                            .unwrap();
+                        db.query("ALTER TABLE spans ADD COLUMN tier String DEFAULT 'free'")
+                            .unwrap();
+
+                        let tid = TraceId::new_random();
+                        let s1 = Span {
+                            trace_id: tid,
+                            span_id: SpanId::new_random(),
+                            name: "keep_builtin_input".into(),
+                            input_messages: vec![crate::model::span::ChatMessage::new(
+                                "user",
+                                "please keep",
+                            )],
+                            start_ns: 1_700_000_001_000_000_000,
+                            end_ns: 1_700_000_001_000_001_000,
+                            ..Default::default()
+                        };
+                        db.ingest_spans(vec![s1]).unwrap();
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+
+                        let deleted = if in_log_entry {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                                0,
+                                963,
+                                || {
+                                    let _lvl =
+                                        ApplyLevelScope::enter(LEVEL_SPAN_DELETE_ADDED_COLUMNS);
+                                    db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                                },
+                            )
+                        } else {
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        };
+                        assert_eq!(
+                            deleted, expected_deleted,
+                            "flushed={flushed} in_log_entry={in_log_entry} sql={sql}: deleted mismatch"
+                        );
+                        let remaining = db
+                            .query("SELECT count() FROM spans")
+                            .unwrap()
+                            .rows[0][0]
+                            .as_i64()
+                            .unwrap();
+                        assert_eq!(
+                            remaining, expected_remaining,
+                            "flushed={flushed} in_log_entry={in_log_entry} sql={sql}: remaining mismatch"
+                        );
+                        drop(db);
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn attr_map_key_and_span_attr_value_rules() {
         let base_row = span_to_row(&Span::default());
