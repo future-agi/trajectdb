@@ -174,9 +174,10 @@ use crate::storage::relations::{
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
 use crate::storage::tiering::{
-    restore_tape_archive_checked_with_keyring_and_merge, write_tape_archive_from_files_with_hashes,
-    RetentionPolicy,
-    SegmentTierRecord, StorageTier, TapeArchiveReport, TierManager,
+    format_tape_sibling_name, is_tape_sibling_name_for, put_aside_tape_file,
+    restore_tape_archive_checked_with_keyring_and_merge, spelled_sibling, tape_segment_entries,
+    write_tape_archive_from_files_with_hashes, RetentionPolicy, SegmentTierRecord, StorageTier,
+    TapeArchiveReport, TierManager, MAX_TAPE_SIBLING_NAME_BYTES,
 };
 use crate::storage::trajectory::{TraceTree, TrajectoryPattern};
 use crate::storage::ivf_vector::{
@@ -2796,6 +2797,14 @@ pub(crate) fn replicated_apply_floor_ns() -> Option<u64> {
     REPLICATED_PURGE_FLOOR.get()
 }
 
+/// Replicated apply position `[shard, index, step, leader_time_ns]` for tape offload tracking,
+/// or `None` outside a Multi-Raft log entry.
+pub(crate) fn current_tape_apply_stamp() -> Option<[u64; 4]> {
+    let (shard, index, step) = crate::cluster::multi_raft::peek_raft_apply_step()?;
+    let leader_time = replicated_apply_floor_ns().unwrap_or(0);
+    Some([u64::from(shard), index, u64::from(step), leader_time])
+}
+
 /// The error a writer receives when its WAL group commit failed. Every request was validated
 /// and encoded before it joined the group, so whatever fails inside the shared commit (Merkle
 /// pack write, WAL append or fsync, a locked KMS key ring reported as `Corruption`) is a fault
@@ -4321,6 +4330,7 @@ pub struct TrajectDb {
     /// Shared/exclusive flush barrier coordinating parallel off-`DbInner` memtable appends with
     /// exclusive flush/drain/purge operations.
     /// When nesting these locks, acquire them in this order:
+    /// `retention_run_lock` (outermost, taken only by `apply_retention`) ->
     /// `otlp_dedup_locks[ascending]` (never nested with `dedup_import_lock`) ->
     /// `dedup_import_lock` -> `tde_transition_lock` -> `s3_publish_lock` -> `mv_erasure_gate` ->
     /// the materialized-view source gate of the table written (`mv_catalog.source_write`, which
@@ -4365,6 +4375,9 @@ pub struct TrajectDb {
     s3_publish_lock: Arc<Mutex<()>>,
     /// Serializes use of the private local repack directory, not ordinary flushes.
     repack_lock: Arc<Mutex<()>>,
+    /// Serializes full `apply_retention` runs (from initial flush through deferred bucket deletes)
+    /// so concurrent retention calls never upload and delete the same cold object key.
+    retention_run_lock: Arc<Mutex<()>>,
     /// Fingerprint of `(has_pending_cold, has_pending_remote_ssts, pitr_base/backups metadata)`
     /// for the most recent failed legacy-upload migration attempt, avoiding repeated full scans
     /// on every `VACUUM` while a persistently unreadable backup remains unchanged.
@@ -5665,7 +5678,7 @@ impl TrajectDb {
                 rollup_engine.seed_saved_snapshot_hash(saved)?;
             }
         }
-        let (mut initial_rollup_index, rollup_rebuild_marks): (RollupViewKeys, RollupViewKeys) =
+        let (_meta_rollup_index, rollup_rebuild_marks): (RollupViewKeys, RollupViewKeys) =
             if rollup_meta_path.exists() {
                 load_rollup_view_index(&rollup_meta_path, key_ring.as_ref())?
             } else {
@@ -5673,17 +5686,14 @@ impl TrajectDb {
             };
         // A view whose `CREATE ROLLUP VIEW` never finished is gone; a view whose saved totals
         // miss pruned write-ahead log refuses reads until the rebuild at the end of open.
-        for key in rollup_engine.take_abandoned_backfills() {
-            initial_rollup_index.remove(&key);
-        }
+        let _ = rollup_engine.take_abandoned_backfills();
         for (tenant, name) in &rollup_rebuild_marks {
             rollup_engine.mark_needs_rebuild(tenant, name);
         }
-        if let Ok(global_views) = rollup_engine.list_views("") {
-            for v in global_views {
-                initial_rollup_index.insert((v.tenant_id, v.name));
-            }
-        }
+        // Build the live index from the views `rollup_engine` actually loaded across all tenants
+        // so a stop between `.timv` and `.meta` never leaves a tenant view unindexed or stale.
+        let initial_rollup_index: RollupViewKeys =
+            rollup_engine.list_all_view_keys()?.into_iter().collect();
         let has_rollup_views = Arc::new(AtomicBool::new(!initial_rollup_index.is_empty()));
         let has_global_rollup_views = Arc::new(AtomicBool::new(
             initial_rollup_index.iter().any(|(t, _)| t.is_empty()),
@@ -6133,6 +6143,7 @@ impl TrajectDb {
             {
                 record.tier = if seg.is_cold_remote() { StorageTier::Cold } else { StorageTier::Hot };
                 tier_manager.tape_hashes.remove(&sid);
+                tier_manager.tape_apply_steps.remove(&sid);
                 repaired_tiers = true;
             }
             if let Some(fname) = seg.path.file_name().and_then(|n| n.to_str()) {
@@ -9889,6 +9900,7 @@ impl TrajectDb {
             auth_cache: Arc::new(RwLock::new(initial_auth_cache)),
             s3_publish_lock,
             repack_lock: Arc::new(Mutex::new(())),
+            retention_run_lock: Arc::new(Mutex::new(())),
             legacy_migration_failed_fp: Arc::new(AtomicU64::new(0)),
             span_chunk_health_cache: Arc::new(Mutex::new(None)),
             span_chunk_health_flight: Arc::new(Mutex::new(())),
@@ -10730,8 +10742,14 @@ impl TrajectDb {
                     "database '{clean}' already exists"
                 )));
             }
-            guard.insert(clean);
-            persist_databases_file(&self.storage_root, &guard)?
+            guard.insert(clean.clone());
+            match persist_databases_file(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    guard.remove(&clean);
+                    return Err(err);
+                }
+            }
         };
         if let Some(s3_eng) = self.stateless_s3() {
             s3_eng.put_state_object(DATABASES_FILE, &persisted_bytes)?;
@@ -10785,6 +10803,8 @@ impl TrajectDb {
             };
             // Keep the database registered locally and on S3 until cleanup succeeds.
             // A partial table drop is not transactional, but DROP DATABASE can be retried.
+            #[cfg(test)]
+            let mut dropped_count = 0usize;
             for schema in self.custom_tables.list_tables()? {
                 if schema.database.eq_ignore_ascii_case(&clean) {
                     let dropped = self.custom_tables.drop_table_checked_in(
@@ -10795,6 +10815,15 @@ impl TrajectDb {
                     if dropped? {
                         self.dictionaries.invalidate_table_source(&schema.name);
                         let _ = self.mv_catalog.reset_custom_source_seq(&schema.name);
+                        #[cfg(test)]
+                        {
+                            dropped_count += 1;
+                            crate::cluster::multi_raft::fire_migration_test_hook(
+                                crate::cluster::multi_raft::MigrationTestHookPoint::AfterDropDatabaseTable {
+                                    dropped_count,
+                                },
+                            )?;
+                        }
                     }
                 }
             }
@@ -11700,7 +11729,15 @@ impl TrajectDb {
                 }
             }
             cols.push(col);
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical) {
+                        cols.pop();
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -11745,8 +11782,16 @@ impl TrajectDb {
                     "extension column '{target}' not found on table '{canonical}'"
                 )));
             };
-            cols.remove(pos);
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            let removed = cols.remove(pos);
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical) {
+                        cols.insert(pos, removed);
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -11784,9 +11829,9 @@ impl TrajectDb {
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let cols = guard.tables.entry(canonical.to_string()).or_default();
-            let Some(ext) = cols
-                .iter_mut()
-                .find(|existing| existing.name.eq_ignore_ascii_case(target))
+            let Some(pos) = cols
+                .iter()
+                .position(|existing| existing.name.eq_ignore_ascii_case(target))
             else {
                 if if_exists {
                     return Ok(());
@@ -11795,13 +11840,24 @@ impl TrajectDb {
                     "extension column '{target}' not found on table '{canonical}'"
                 )));
             };
-            ext.nullable = matches!(new_type, CustomColType::Nullable(_));
-            ext.col_type = new_type;
+            let prev = cols[pos].clone();
+            cols[pos].nullable = matches!(new_type, CustomColType::Nullable(_));
+            cols[pos].col_type = new_type;
             if new_default.is_some() || new_default_expr.is_some() {
-                ext.default_value = new_default;
-                ext.default_expr = new_default_expr;
+                cols[pos].default_value = new_default;
+                cols[pos].default_expr = new_default_expr;
             }
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical)
+                        && let Some(slot) = cols.get_mut(pos)
+                    {
+                        *slot = prev;
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -11866,8 +11922,18 @@ impl TrajectDb {
                     "extension column '{new_trimmed}' already exists on table '{canonical}'"
                 )));
             }
-            cols[pos].name = new_trimmed.to_string();
-            persist_builtin_schema_extensions(&self.storage_root, &guard)?
+            let prev_name = std::mem::replace(&mut cols[pos].name, new_trimmed.to_string());
+            match persist_builtin_schema_extensions(&self.storage_root, &guard) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if let Some(cols) = guard.tables.get_mut(canonical)
+                        && let Some(slot) = cols.get_mut(pos)
+                    {
+                        slot.name = prev_name;
+                    }
+                    return Err(err);
+                }
+            }
         };
         self.sync_stateless_builtin_extensions_bytes(&persisted_bytes)?;
         self.sync_stateless_catalog_state()?;
@@ -22279,6 +22345,22 @@ impl TrajectDb {
         before_ns: Option<u64>,
         offload_local: bool,
     ) -> Result<TapeArchiveReport> {
+        let display_owned = tape_path.as_ref().to_string_lossy().into_owned();
+        self.archive_to_tape_with_display(
+            tape_path.as_ref(),
+            &display_owned,
+            before_ns,
+            offload_local,
+        )
+    }
+
+    pub(crate) fn archive_to_tape_with_display(
+        &self,
+        tape_path: impl AsRef<Path>,
+        display_path: &str,
+        before_ns: Option<u64>,
+        offload_local: bool,
+    ) -> Result<TapeArchiveReport> {
         self.ensure_writable()?;
         if self.is_stateless_s3() {
             return Err(DbError::InvalidArgument(
@@ -22288,6 +22370,8 @@ impl TrajectDb {
         let validated_tape =
             self.validate_local_admin_path(&tape_path.as_ref().to_string_lossy(), true)?;
         self.flush()?;
+        let mut deferred_reclaim_remotes = Vec::new();
+        let archive_res: Result<TapeArchiveReport> = (|| {
         let mut db = self
             .inner
             .write()
@@ -22298,16 +22382,18 @@ impl TrajectDb {
         let selected = |s: &ColumnarSegment| {
             before_ns.is_none_or(|cutoff| s.zonemap.max_start_ns <= cutoff)
         };
-        let reclaimed = reclaim_tdv_segments_matching(&mut db, |s| {
-            selected(s) && !self.branches.is_segment_pinned(s.zonemap.segment_id)
-        })?;
+        let reclaimed = reclaim_tdv_segments_matching(
+            &mut db,
+            |s| selected(s) && !self.branches.is_segment_pinned(s.zonemap.segment_id),
+            &mut deferred_reclaim_remotes,
+        )?;
         if reclaimed > 0 {
             db.data_generation.fetch_add(1, Ordering::Relaxed);
             db.tier_manager.save()?;
         }
 
         let mut sources: Vec<(String, PathBuf)> = Vec::new();
-        let mut archived_seg_ids = Vec::new();
+        let mut archived_segs: Vec<(u64, String)> = Vec::new();
 
         for seg in &db.columnar.segments {
             if !selected(seg.as_ref()) {
@@ -22327,7 +22413,7 @@ impl TrajectDb {
             }
             if let Some(fname) = seg.path.file_name().and_then(|n| n.to_str()) {
                 sources.push((format!("segments/{fname}"), seg.path.clone()));
-                archived_seg_ids.push(seg.zonemap.segment_id);
+                archived_segs.push((seg.zonemap.segment_id, fname.to_owned()));
             }
         }
 
@@ -22347,27 +22433,67 @@ impl TrajectDb {
             sources.extend(chunk_sources);
         }
 
-        let (report, hashes) =
-            write_tape_archive_from_files_with_hashes(&validated_tape, &sources)?;
-        if !report.healthy || report.blake3_verified != sources.len() {
-            return Err(DbError::Corruption(
-                "tape archive failed read-back verification; preserving local segments".into(),
-            ));
-        }
-        let tp_str = validated_tape.to_string_lossy().into_owned();
+
         let now = now_unix_nanos();
+        let orig_fname = validated_tape
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| DbError::InvalidArgument("tape path has no valid file name".into()))?;
+        let prepared = prepare_tape_target(
+            &mut db,
+            &validated_tape,
+            display_path,
+            "ARCHIVE TO TAPE",
+            !archived_segs.is_empty(),
+        )?;
+        let (write_path, write_name, is_again_replay, previous_tape_path) = match prepared {
+            PreparedTapeTarget::AlreadyFinished { previous_tape_path } => {
+                return Ok(TapeArchiveReport {
+                    tape_path: validated_tape.to_string_lossy().into_owned(),
+                    entries_count: 0,
+                    total_raw_bytes: 0,
+                    total_tape_bytes: 0,
+                    blake3_verified: 0,
+                    healthy: true,
+                    entry_names: Vec::new(),
+                    previous_tape_path,
+                });
+            }
+            PreparedTapeTarget::Write {
+                write_path,
+                write_name,
+                is_again_replay,
+                previous_tape_path,
+            } => (write_path, write_name, is_again_replay, previous_tape_path),
+        };
+
+        let (mut report, hashes) = write_tape_archive_from_files_with_hashes(&write_path, &sources)?;
+        if is_again_replay {
+            let side_spelled = spelled_sibling(display_path, orig_fname, &write_name);
+            eprintln!(
+                "[trajectdb] ARCHIVE TO TAPE replay wrote '{}' ({} bytes): all spans in this file are also in {}; keep it, do not restore it",
+                side_spelled, report.total_tape_bytes, display_path
+            );
+        }
+        let tp_str = write_path.to_string_lossy().into_owned();
 
         let mut offloaded = Vec::new();
         let mut staged = Vec::new();
         // Segment entries precede the chunk files in the archive.
-        for (&sid, hash) in archived_seg_ids.iter().zip(hashes) {
-            if offload_local && !self.branches.is_segment_pinned(sid) {
+        for (&(sid, _), hash) in archived_segs.iter().zip(hashes) {
+            if offload_local
+                && !self.branches.is_segment_pinned(sid)
+                && db.columnar.segment_id_mounted_once(sid)
+            {
                 staged.push((db.stage_tape_offload(sid, hash, &tp_str, now)?, hash));
                 offloaded.push(sid);
             }
         }
-        for sid in archived_seg_ids {
-            if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
+        for (sid, fname) in &archived_segs {
+            if (!offload_local || db.columnar.segment_id_mounted_once(*sid))
+                && let Some(rec) = db.tier_manager.records.get_mut(sid)
+                && rec.file_name == *fname
+            {
                 rec.tape_path = Some(tp_str.clone());
                 rec.updated_ns = now;
             }
@@ -22377,9 +22503,16 @@ impl TrajectDb {
         db.tier_manager.save()?;
         for sid in offloaded {
             let _ = db.columnar.remove_segment_by_id(sid)?;
+            #[cfg(test)]
+            fire_after_tape_offload_remove_hook(sid)?;
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
+        report.tape_path = validated_tape.to_string_lossy().into_owned();
+        report.previous_tape_path = previous_tape_path;
         Ok(report)
+        })();
+        delete_deferred_reclaimed_remotes(deferred_reclaim_remotes);
+        archive_res
     }
 
     /// Return the current highest local WAL LSN (`wal.last_lsn()`), useful for open-time LSN
@@ -22723,6 +22856,7 @@ impl TrajectDb {
         db.tier_manager.save()?;
         for sid in restored_tape_ids {
             db.tier_manager.tape_hashes.remove(&sid);
+            db.tier_manager.tape_apply_steps.remove(&sid);
             db.merkle.release_tape_roots(sid);
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -22740,17 +22874,25 @@ impl TrajectDb {
         now_ns: Option<u64>,
     ) -> Result<JsonValue> {
         self.ensure_writable()?;
+        let _retention_guard = self
+            .retention_run_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.flush()?;
         let now = now_ns.unwrap_or_else(now_unix_nanos);
 
         let legacy_branch_pinned_retention = crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
         );
+        let expiry_by_file = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_EXPIRY_BY_FILE,
+        );
         // Phase 0 (Audit #8b): Reclaim `.tdv` soft-deleted rows BEFORE Cold S3 offload or
         // `.ttape` archival so GDPR/TTL-deleted rows can NEVER resurrect in Cold/ArchiveTape!
         // Zero-live segments are dropped directly; partially-deleted Cold/Tape segments are
         // materialized into fresh live-only `.tseg` files (preserving tier metadata).
-        {
+        let mut phase0_deferred_remotes = Vec::new();
+        let phase0_res: Result<()> = (|| {
             let mut db = self
                 .inner
                 .write()
@@ -22763,42 +22905,82 @@ impl TrajectDb {
                     now.saturating_sub(expire_secs.saturating_mul(1_000_000_000)),
                 );
             }
-            let mut reclaimed = reclaim_tdv_segments_matching(&mut db, |s| {
-                if self.branches.is_segment_pinned(s.zonemap.segment_id) {
-                    return false;
-                }
-                if s.live_row_count() == 0 {
-                    return true;
-                }
-                let age_secs = now.saturating_sub(s.zonemap.max_start_ns) / 1_000_000_000;
-                matches!(
-                    policy.evaluate_tier(age_secs),
-                    StorageTier::Cold | StorageTier::ArchiveTape
-                )
-            })?;
+            let mut reclaimed = reclaim_tdv_segments_matching(
+                &mut db,
+                |s| {
+                    if self.branches.is_segment_pinned(s.zonemap.segment_id) {
+                        return false;
+                    }
+                    if s.live_row_count() == 0 {
+                        return true;
+                    }
+                    let age_secs = now.saturating_sub(s.zonemap.max_start_ns) / 1_000_000_000;
+                    matches!(
+                        policy.evaluate_tier(age_secs),
+                        StorageTier::Cold | StorageTier::ArchiveTape
+                    )
+                },
+                &mut phase0_deferred_remotes,
+            )?;
             if !legacy_branch_pinned_retention {
-                let zero_live_cold: Vec<u64> = db
-                    .columnar
-                    .segments
-                    .iter()
-                    .filter(|s| {
-                        s.is_cold_remote()
-                            && s.live_row_count() == 0
-                            && !self.branches.is_segment_pinned(s.zonemap.segment_id)
-                    })
-                    .map(|s| s.zonemap.segment_id)
-                    .collect();
-                for sid in zero_live_cold {
-                    let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
-                    db.tier_manager.records.remove(&sid);
-                    reclaimed += 1;
+                if expiry_by_file {
+                    let zero_live_cold: Vec<(u64, PathBuf)> = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter(|s| {
+                            s.is_cold_remote()
+                                && s.live_row_count() == 0
+                                && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                        })
+                        .map(|s| (s.zonemap.segment_id, s.path.clone()))
+                        .collect();
+                    for (sid, seg_path) in zero_live_cold {
+                        let (removed, remote_opt) = db
+                            .columnar
+                            .remove_segment_by_id_and_path_returning_remote(sid, &seg_path)?;
+                        if removed {
+                            if !db
+                                .columnar
+                                .segments
+                                .iter()
+                                .any(|s| s.zonemap.segment_id == sid)
+                            {
+                                db.tier_manager.records.remove(&sid);
+                            }
+                            if let Some(remote) = remote_opt {
+                                phase0_deferred_remotes.push(remote);
+                            }
+                            reclaimed += 1;
+                        }
+                    }
+                } else {
+                    let zero_live_cold: Vec<u64> = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter(|s| {
+                            s.is_cold_remote()
+                                && s.live_row_count() == 0
+                                && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                        })
+                        .map(|s| s.zonemap.segment_id)
+                        .collect();
+                    for sid in zero_live_cold {
+                        let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
+                        db.tier_manager.records.remove(&sid);
+                        reclaimed += 1;
+                    }
                 }
             }
             if reclaimed > 0 {
                 db.tier_manager.save()?;
                 db.data_generation.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            Ok(())
+        })();
+        delete_deferred_reclaimed_remotes(phase0_deferred_remotes);
+        phase0_res?;
 
         // Phase 1: Snapshot candidate segments under brief READ lock (never hold write lock over network I/O!)
         let (policy, node_id, default_tape_dir, attached_cold, seg_meta) = {
@@ -22806,7 +22988,13 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let meta: Vec<(u64, PathBuf, String, u64, bool, u64)> = db
+            let mut phase1_sid_counts: HashMap<u64, u32> =
+                HashMap::with_capacity(db.columnar.segments.len());
+            for s in &db.columnar.segments {
+                let count = phase1_sid_counts.entry(s.zonemap.segment_id).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            let meta: Vec<(u64, PathBuf, String, u64, bool, u64, bool)> = db
                 .columnar
                 .segments
                 .iter()
@@ -22818,13 +23006,15 @@ impl TrajectDb {
                         .and_then(|n| n.to_str())
                         .unwrap_or("seg.tseg")
                         .to_string();
+                    let sid = s.zonemap.segment_id;
                     (
-                        s.zonemap.segment_id,
+                        sid,
                         s.path.clone(),
                         fname,
                         s.zonemap.max_start_ns,
                         s.is_cold_remote(),
                         s.deleted_row_count(),
+                        phase1_sid_counts.get(&sid) == Some(&1),
                     )
                 })
                 .collect();
@@ -22844,10 +23034,10 @@ impl TrajectDb {
         let mut cold_meta_only: Vec<u64> = Vec::new();
         let mut tape_sources: Vec<(String, PathBuf)> = Vec::new();
         let mut tape_sids = Vec::new();
-        let mut expire_sids = Vec::new();
-        let mut rule_eval_expire_sids = Vec::new();
+        let mut expire_sids: Vec<(u64, PathBuf)> = Vec::new();
+        let mut rule_eval_expire_sids: Vec<(u64, PathBuf)> = Vec::new();
 
-        for (sid, path, fname, max_start, is_cold_remote, del_cnt) in seg_meta {
+        for (sid, path, fname, max_start, is_cold_remote, del_cnt, mounted_once) in seg_meta {
             let age_secs = now.saturating_sub(max_start) / 1_000_000_000;
             let target_tier = policy.evaluate_tier(age_secs);
             let is_pinned = self.branches.is_segment_pinned(sid);
@@ -22859,8 +23049,8 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::Cold => {
-                    if is_cold_remote || del_cnt > 0 {
-                        continue; // already offloaded, or needs `.tdv` reclamation first
+                    if is_cold_remote || del_cnt > 0 || !mounted_once {
+                        continue; // already offloaded, needs `.tdv` reclamation first, or shares a numeric segment_id
                     }
                     let cold_key = format!("cold/{node_id}/segments/{fname}");
                     if let Some(store) = cold_store {
@@ -22889,7 +23079,7 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::ArchiveTape => {
-                    if !is_pinned && del_cnt == 0 && path.exists() {
+                    if !is_pinned && del_cnt == 0 && mounted_once && path.exists() {
                         tape_sources.push((format!("segments/{fname}"), path));
                         tape_sids.push(sid);
                     }
@@ -22897,9 +23087,9 @@ impl TrajectDb {
                 StorageTier::Expired => {
                     if !legacy_branch_pinned_retention || !is_pinned {
                         if policy.rules.is_empty() {
-                            expire_sids.push(sid);
+                            expire_sids.push((sid, path));
                         } else {
-                            rule_eval_expire_sids.push(sid);
+                            rule_eval_expire_sids.push((sid, path));
                         }
                     }
                 }
@@ -22910,26 +23100,60 @@ impl TrajectDb {
             let tdir = tape_dir
                 .map(|p| p.to_path_buf())
                 .unwrap_or(default_tape_dir);
-            let tpath = tdir.join(format!("retention_{now}.ttape"));
-            let (report, hashes) =
-                write_tape_archive_from_files_with_hashes(&tpath, &tape_sources)?;
-            if !report.healthy || report.blake3_verified != tape_sources.len() {
-                return Err(DbError::Corruption(
-                    "retention tape archive failed read-back verification; preserving local segments"
-                        .into(),
-                ));
+            let primary_tpath = tdir.join(format!("retention_{now}.ttape"));
+            let primary_display = primary_tpath.to_string_lossy().into_owned();
+            let prepared = {
+                let mut db = self
+                    .inner
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                prepare_tape_target(
+                    &mut db,
+                    &primary_tpath,
+                    &primary_display,
+                    "APPLY RETENTION",
+                    true,
+                )?
+            };
+            match prepared {
+                PreparedTapeTarget::AlreadyFinished { .. } => (None, Vec::new()),
+                PreparedTapeTarget::Write {
+                    write_path,
+                    is_again_replay,
+                    ..
+                } => {
+                    let (rep, hashes) =
+                        write_tape_archive_from_files_with_hashes(&write_path, &tape_sources)?;
+                    if is_again_replay {
+                        eprintln!(
+                            "[trajectdb] APPLY RETENTION replay wrote '{}' ({} bytes): all spans in this file are also in {}; keep it, do not restore it",
+                            write_path.display(),
+                            rep.total_tape_bytes,
+                            primary_display
+                        );
+                    }
+                    (Some(write_path.to_string_lossy().into_owned()), hashes)
+                }
             }
-            (Some(tpath.to_string_lossy().into_owned()), hashes)
         } else {
             (None, Vec::new())
         };
 
         // Phase 3: Atomically commit metadata & manifests under brief WRITE lock
         // (TierManager persisted BEFORE unlinking any hot local segment!).
+        #[cfg(test)]
+        self.pause_maintenance("retention_before_phase3");
         let mut db = self
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        let mut phase3_sid_counts: HashMap<u64, u32> =
+            HashMap::with_capacity(db.columnar.segments.len());
+        for s in &db.columnar.segments {
+            let count = phase3_sid_counts.entry(s.zonemap.segment_id).or_insert(0);
+            *count = count.saturating_add(1);
+        }
 
         let mut moved_warm = 0usize;
         let mut moved_cold = 0usize;
@@ -22944,6 +23168,7 @@ impl TrajectDb {
         for (sid, cold_key, use_attached) in cold_uploaded {
             let pinned_unattached = !use_attached && self.branches.is_segment_pinned(sid);
             let still_present = !pinned_unattached
+                && phase3_sid_counts.get(&sid) == Some(&1)
                 && db.columnar.segments.iter().any(|s| {
                     s.zonemap.segment_id == sid
                         && !s.is_cold_remote()
@@ -22955,9 +23180,11 @@ impl TrajectDb {
                 stale_cold_keys.push((cold_key, use_attached));
             }
         }
+        cold_meta_only.retain(|&sid| phase3_sid_counts.get(&sid) == Some(&1));
         let tape_all_clean = tape_path_written.is_some()
             && tape_sids.iter().all(|&sid| {
                 !self.branches.is_segment_pinned(sid)
+                    && phase3_sid_counts.get(&sid) == Some(&1)
                     && db.columnar.segments.iter().any(|s| {
                         s.zonemap.segment_id == sid
                             && !s.is_cold_remote()
@@ -22969,6 +23196,7 @@ impl TrajectDb {
         let mut rule_protected_sids: Vec<(u64, StorageTier)> = Vec::new();
         struct MixedRetentionRewrite {
             old_sid: u64,
+            old_path: PathBuf,
             keep_spans: Vec<Span>,
             kept_tier: StorageTier,
             drop_ids: Vec<[u8; 24]>,
@@ -22976,7 +23204,13 @@ impl TrajectDb {
             max_lsn: u64,
         }
         let mut mixed_rewrites: Vec<MixedRetentionRewrite> = Vec::new();
-        let mut mixed_pinned_soft_deletes: Vec<(u64, Vec<u32>, Vec<[u8; 24]>)> = Vec::new();
+        struct MixedPinnedSoftDelete {
+            sid: u64,
+            path: PathBuf,
+            drop_rows: Vec<u32>,
+            drop_ids: Vec<[u8; 24]>,
+        }
+        let mut mixed_pinned_soft_deletes: Vec<MixedPinnedSoftDelete> = Vec::new();
 
         // Precompute trace-wide matching retention rules and trace max timestamp across all
         // live segments and active memtable so a rule matching one span protects its entire trace
@@ -23037,7 +23271,7 @@ impl TrajectDb {
             }
         }
 
-        for sid in rule_eval_expire_sids {
+        for (sid, seg_path) in rule_eval_expire_sids {
             let is_pinned = self.branches.is_segment_pinned(sid);
             if legacy_branch_pinned_retention && is_pinned {
                 continue;
@@ -23046,11 +23280,14 @@ impl TrajectDb {
                 .columnar
                 .segments
                 .iter()
-                .find(|s| s.zonemap.segment_id == sid)
+                .find(|s| {
+                    s.zonemap.segment_id == sid && (!expiry_by_file || s.path == seg_path)
+                })
                 .cloned()
             else {
                 continue;
             };
+            let matched_path = seg.path.clone();
             let max_start_seg = seg.zonemap.max_start_ns;
             let min_lsn = seg.zonemap.min_lsn;
             let max_lsn = seg.zonemap.max_lsn;
@@ -23096,45 +23333,57 @@ impl TrajectDb {
                 if halt_on_rule_read {
                     return Err(map_replicated_retention_read_error(err));
                 }
-                expire_sids.push(sid);
+                expire_sids.push((sid, matched_path));
                 continue;
             }
             if keep_spans.is_empty() {
-                expire_sids.push(sid);
+                expire_sids.push((sid, matched_path));
             } else if drop_ids.is_empty() {
                 protected_spans_count += keep_spans.len();
                 rule_protected_sids.push((sid, warmest_keep));
             } else if is_pinned {
                 protected_spans_count += keep_spans.len();
-                mixed_pinned_soft_deletes.push((sid, drop_row_indices, drop_ids));
+                mixed_pinned_soft_deletes.push(MixedPinnedSoftDelete {
+                    sid,
+                    path: matched_path,
+                    drop_rows: drop_row_indices,
+                    drop_ids,
+                });
             } else {
                 protected_spans_count += keep_spans.len();
-                mixed_rewrites.push(MixedRetentionRewrite { old_sid: sid, keep_spans, kept_tier: warmest_keep, drop_ids, min_lsn, max_lsn });
+                mixed_rewrites.push(MixedRetentionRewrite {
+                    old_sid: sid,
+                    old_path: matched_path,
+                    keep_spans,
+                    kept_tier: warmest_keep,
+                    drop_ids,
+                    min_lsn,
+                    max_lsn,
+                });
             }
         }
-        let mut expire_unlink_sids = Vec::new();
-        let mut expire_soft_sids = Vec::new();
-        for sid in expire_sids {
-            if !db
-                .columnar
-                .segments
-                .iter()
-                .any(|s| s.zonemap.segment_id == sid && s.live_row_count() > 0)
-            {
+        let mut expire_unlink_sids: Vec<(u64, PathBuf)> = Vec::new();
+        let mut expire_soft_sids: Vec<(u64, PathBuf)> = Vec::new();
+        for (sid, seg_path) in expire_sids {
+            if !db.columnar.segments.iter().any(|s| {
+                s.zonemap.segment_id == sid
+                    && (!expiry_by_file || s.path == seg_path)
+                    && s.live_row_count() > 0
+            }) {
                 continue;
             }
             if self.branches.is_segment_pinned(sid) {
                 if !legacy_branch_pinned_retention {
-                    expire_soft_sids.push(sid);
+                    expire_soft_sids.push((sid, seg_path));
                 }
             } else {
-                expire_unlink_sids.push(sid);
+                expire_unlink_sids.push((sid, seg_path));
             }
         }
-        let all_expire_sids: Vec<u64> = expire_unlink_sids
+        let all_expire_sids: Vec<(u64, PathBuf)> = expire_unlink_sids
             .iter()
             .chain(expire_soft_sids.iter())
-            .copied()
+            .cloned()
             .collect();
         let stale_tape_path = if !tape_all_clean {
             tape_path_written.clone()
@@ -23153,6 +23402,7 @@ impl TrajectDb {
         // soft-deleted on main via `.tdv`), and persist both durable `SpanDelete` WAL records
         // and `ivf_exclusions.bin` BEFORE mutating tier/segment state!
         let mut expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut full_expire_drop_ids: HashMap<(u64, PathBuf), Vec<[u8; 24]>> = HashMap::new();
         let ret_kr = db.config.resolved_key_ring();
         let mut prev_ivf_journal_snap: Option<IvfExclusionSnapshot> = None;
         if !all_expire_sids.is_empty()
@@ -23161,13 +23411,45 @@ impl TrajectDb {
         {
             let need_ivf_ids = db.config.data_dir.join("indexes").join("vectors.tivf").exists()
                 || ivf_exclusions_path(&db.config.data_dir).exists();
-            let expire_set: HashSet<u64> = all_expire_sids.iter().copied().collect();
-            let mut mixed_drop_map: HashMap<u64, HashSet<[u8; 24]>> = mixed_rewrites
-                .iter()
-                .map(|mr| (mr.old_sid, mr.drop_ids.iter().copied().collect()))
-                .collect();
-            for (sid, _, drop_ids) in &mixed_pinned_soft_deletes {
-                mixed_drop_map.insert(*sid, drop_ids.iter().copied().collect());
+            let expire_set_by_path: HashSet<(u64, PathBuf)> = if expiry_by_file {
+                all_expire_sids.iter().cloned().collect()
+            } else {
+                HashSet::new()
+            };
+            let expire_set_by_id: HashSet<u64> = if expiry_by_file {
+                HashSet::new()
+            } else {
+                all_expire_sids.iter().map(|(sid, _)| *sid).collect()
+            };
+            let mut mixed_drop_map_by_path: HashMap<(u64, PathBuf), HashSet<[u8; 24]>> =
+                HashMap::new();
+            let mut mixed_drop_map_by_id: HashMap<u64, HashSet<[u8; 24]>> = HashMap::new();
+            if expiry_by_file {
+                for mr in &mixed_rewrites {
+                    mixed_drop_map_by_path
+                        .entry((mr.old_sid, mr.old_path.clone()))
+                        .or_default()
+                        .extend(mr.drop_ids.iter().copied());
+                }
+                for mp in &mixed_pinned_soft_deletes {
+                    mixed_drop_map_by_path
+                        .entry((mp.sid, mp.path.clone()))
+                        .or_default()
+                        .extend(mp.drop_ids.iter().copied());
+                }
+            } else {
+                for mr in &mixed_rewrites {
+                    mixed_drop_map_by_id
+                        .entry(mr.old_sid)
+                        .or_default()
+                        .extend(mr.drop_ids.iter().copied());
+                }
+                for mp in &mixed_pinned_soft_deletes {
+                    mixed_drop_map_by_id
+                        .entry(mp.sid)
+                        .or_default()
+                        .extend(mp.drop_ids.iter().copied());
+                }
             }
             let mut expire_plan = SpanDeletePlan {
                 ids: &mut expired_ivf_ids,
@@ -23178,8 +23460,18 @@ impl TrajectDb {
             };
             for seg in &db.columnar.segments {
                 let sid = seg.zonemap.segment_id;
-                let is_full = expire_set.contains(&sid);
-                let mixed_set = mixed_drop_map.get(&sid);
+                let seg_key = (sid, seg.path.clone());
+                let (is_full, mixed_set) = if expiry_by_file {
+                    (
+                        expire_set_by_path.contains(&seg_key),
+                        mixed_drop_map_by_path.get(&seg_key),
+                    )
+                } else {
+                    (
+                        expire_set_by_id.contains(&sid),
+                        mixed_drop_map_by_id.get(&sid),
+                    )
+                };
                 if !is_full && mixed_set.is_none() {
                     continue;
                 }
@@ -23187,10 +23479,14 @@ impl TrajectDb {
                 if n == 0 || seg.live_row_count() == 0 {
                     continue;
                 }
+                let mut seg_full_ids = Vec::new();
                 let visit_res = seg.visit_live_span_bytes(|_, row| {
                     let row_key = *span_row_id(row)?;
                     if is_full || mixed_set.is_some_and(|set| set.contains(&row_key)) {
                         expire_plan.add_row(row_key, row);
+                        if is_full {
+                            seg_full_ids.push(row_key);
+                        }
                     }
                     Ok(())
                 });
@@ -23204,6 +23500,9 @@ impl TrajectDb {
                     visit_res?;
                 } else if visit_res.is_err() {
                     continue;
+                }
+                if is_full && !seg_full_ids.is_empty() {
+                    full_expire_drop_ids.insert(seg_key, seg_full_ids);
                 }
             }
             expired_spans_count = expire_plan.ids.len();
@@ -23245,40 +23544,33 @@ impl TrajectDb {
                 rec.updated_ns = now;
             }
         }
-        let mut mixed_segment_swaps: Vec<(u64, u64, StorageTier)> = Vec::new();
-        for mr in mixed_rewrites {
-            let (old_sid, keep_spans, kept_tier, min_lsn, max_lsn) = (mr.old_sid, mr.keep_spans, mr.kept_tier, mr.min_lsn, mr.max_lsn);
-            let db_ref = &mut *db;
-            let (new_sid, fname, min_s, max_s, fsz, rcnt) = {
-                let new_seg = db_ref.columnar.flush_spans_with_merkle(
-                    &keep_spans,
-                    min_lsn,
-                    max_lsn,
-                    Some(&db_ref.merkle),
-                )?;
-                let fname = new_seg
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("seg.tseg")
-                    .to_string();
-                (
-                    new_seg.zonemap.segment_id,
-                    fname,
-                    new_seg.zonemap.min_start_ns,
-                    new_seg.zonemap.max_start_ns,
-                    new_seg.file_size_bytes,
-                    new_seg.zonemap.row_count,
+        let retiring_by_path: HashSet<(u64, &Path)> = if expiry_by_file {
+            all_expire_sids
+                .iter()
+                .map(|(sid, path)| (*sid, path.as_path()))
+                .chain(
+                    mixed_rewrites
+                        .iter()
+                        .map(|mr| (mr.old_sid, mr.old_path.as_path())),
                 )
-            };
-            db_ref.tier_manager.register_hot_segment(new_sid, fname, min_s, max_s, fsz, rcnt);
-            if let Some(rec) = db_ref.tier_manager.records.get_mut(&new_sid) {
-                rec.tier = kept_tier;
-                rec.updated_ns = now;
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        for (sid, _) in &all_expire_sids {
+            if expiry_by_file
+                && !db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| s.zonemap.segment_id == *sid)
+                    .all(|s| {
+                        s.live_row_count() == 0
+                            || retiring_by_path.contains(&(*sid, s.path.as_path()))
+                    })
+            {
+                continue;
             }
-            mixed_segment_swaps.push((old_sid, new_sid, kept_tier));
-        }
-        for sid in &all_expire_sids {
             if let Some(rec) = db.tier_manager.records.get_mut(sid) {
                 rec.tier = StorageTier::Expired;
                 rec.updated_ns = now;
@@ -23288,65 +23580,233 @@ impl TrajectDb {
             if let Some(snap) = prev_ivf_journal_snap {
                 let _ = restore_ivf_exclusions_snapshot(&db.config.data_dir, snap, ret_kr.as_ref());
             }
+            drop(db);
+            cleanup_stale_retention_artifacts(
+                stale_tape_path,
+                stale_cold_keys,
+                attached_cold.as_ref(),
+                cold_store,
+            );
             return Err(e);
         }
 
         // Now safely transition columnar manifest & unlink local hot copies!
-        for (sid, cold_key, use_attached) in live_cold_uploaded {
-            if use_attached {
-                if let Some(ref arc_store) = attached_cold {
-                    let _ = db
-                        .columnar
-                        .mark_segment_cold(sid, cold_key, arc_store.clone())?;
+        // Bucket deletes for retired cold segments are collected here and executed AFTER dropping
+        // the write lock so slow or failing object-store deletes never block readers/writers or
+        // abort remaining segment transitions.
+        let mut mixed_replaced = false;
+        let mut committed_expired_ivf_ids: HashSet<[u8; 24]> = HashSet::new();
+        let mut pending_cold_deletes: Vec<(String, Arc<dyn ObjectStore>)> = Vec::new();
+        let transition_res: Result<()> = (|| {
+            for (sid, cold_key, use_attached) in live_cold_uploaded {
+                if use_attached {
+                    if let Some(ref arc_store) = attached_cold {
+                        let _ = db
+                            .columnar
+                            .mark_segment_cold(sid, cold_key, arc_store.clone())?;
+                    }
+                } else {
+                    let _ = db.columnar.remove_segment_by_id(sid)?;
                 }
-            } else {
-                let _ = db.columnar.remove_segment_by_id(sid)?;
+                moved_cold += 1;
             }
-            moved_cold += 1;
-        }
-        if tape_all_clean {
-            for sid in tape_sids {
-                let _ = db.columnar.remove_segment_by_id(sid)?;
-                moved_tape += 1;
+            if tape_all_clean {
+                for sid in tape_sids {
+                    let _ = db.columnar.remove_segment_by_id(sid)?;
+                    moved_tape += 1;
+                    #[cfg(test)]
+                    fire_after_tape_offload_remove_hook(sid)?;
+                }
             }
-        }
-        for (old_sid, new_sid, _kept_tier) in mixed_segment_swaps {
-            let _ = db.columnar.remove_segment_by_id_ex(old_sid, true)?;
-            db.tier_manager.records.remove(&old_sid);
-            propagate_ivf_coverage_across_compaction(&db, &[old_sid], &[new_sid]);
-            expired += 1;
-        }
-        for (sid, drop_rows, _) in mixed_pinned_soft_deletes {
-            if !drop_rows.is_empty() {
-                db.columnar.soft_delete_rows_in_segment(sid, &drop_rows)?;
+            for mr in mixed_rewrites {
+                let MixedRetentionRewrite {
+                    old_sid,
+                    old_path,
+                    keep_spans,
+                    kept_tier,
+                    drop_ids,
+                    min_lsn,
+                    max_lsn,
+                } = mr;
+                let db_ref = &mut *db;
+                let Some(replaced) = db_ref.columnar.replace_segment_by_path(
+                    old_sid,
+                    &old_path,
+                    &keep_spans,
+                    min_lsn,
+                    max_lsn,
+                    Some(&db_ref.merkle),
+                )?
+                else {
+                    // Already replaced or removed earlier in this cycle (two files may share an ID).
+                    continue;
+                };
+                let new_seg = &replaced.segment;
+                let new_sid = new_seg.zonemap.segment_id;
+                let fname = new_seg
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("seg.tseg")
+                    .to_string();
+                db_ref.tier_manager.register_hot_segment(
+                    new_sid,
+                    fname,
+                    new_seg.zonemap.min_start_ns,
+                    new_seg.zonemap.max_start_ns,
+                    new_seg.file_size_bytes,
+                    new_seg.zonemap.row_count,
+                );
+                if let Some(rec) = db_ref.tier_manager.records.get_mut(&new_sid) {
+                    rec.tier = kept_tier;
+                    rec.updated_ns = now;
+                }
+                if !db_ref
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.zonemap.segment_id == old_sid)
+                {
+                    db_ref.tier_manager.records.remove(&old_sid);
+                }
+                propagate_ivf_coverage_across_compaction(db_ref, &[old_sid], &[new_sid]);
+                committed_expired_ivf_ids.extend(drop_ids);
+                mixed_replaced = true;
                 expired += 1;
+                if let Some(remote) = replaced.old_remote {
+                    pending_cold_deletes.push(remote);
+                }
             }
-        }
-        for sid in expire_unlink_sids {
-            // Expiring a cold remote segment deletes its S3 object too AFTER manifest commit!
-            let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
-            expired += 1;
-        }
-        for sid in expire_soft_sids {
-            // Pinned segment: keep immutable `.tseg` file intact for CoW branches while hiding
-            // all expired rows on main via a durable `.tdv` deletion vector.
-            let live_rows: Vec<u32> = db
-                .columnar
-                .segments
-                .iter()
-                .find(|s| s.zonemap.segment_id == sid)
-                .map(|seg| {
-                    let n = seg.zonemap.row_count as usize;
-                    (0..n)
-                        .filter(|&i| !seg.is_row_deleted(i))
-                        .map(|i| i as u32)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !live_rows.is_empty() {
-                db.columnar.soft_delete_rows_in_segment(sid, &live_rows)?;
-                expired += 1;
+            for mp in mixed_pinned_soft_deletes {
+                if !mp.drop_rows.is_empty() {
+                    let newly = if expiry_by_file {
+                        db.columnar.soft_delete_rows_in_segment_by_path(
+                            mp.sid,
+                            &mp.path,
+                            &mp.drop_rows,
+                        )?
+                    } else {
+                        db.columnar.soft_delete_rows_in_segment(mp.sid, &mp.drop_rows)?
+                    };
+                    if !expiry_by_file || newly > 0 {
+                        committed_expired_ivf_ids.extend(mp.drop_ids);
+                        expired += 1;
+                    }
+                }
             }
+            for (sid, seg_path) in expire_unlink_sids {
+                let (removed_path, remote_opt) = if expiry_by_file {
+                    let (removed, remote_opt) = db
+                        .columnar
+                        .remove_segment_by_id_and_path_returning_remote(sid, &seg_path)?;
+                    (removed.then_some(seg_path), remote_opt)
+                } else {
+                    db.columnar.remove_segment_by_id_returning_remote(sid)?
+                };
+                if let Some(removed_path) = removed_path {
+                    if let Some(ids) = full_expire_drop_ids.remove(&(sid, removed_path)) {
+                        committed_expired_ivf_ids.extend(ids);
+                    }
+                    expired += 1;
+                    if let Some(remote) = remote_opt {
+                        pending_cold_deletes.push(remote);
+                    }
+                }
+            }
+            for (sid, seg_path) in expire_soft_sids {
+                // Pinned segment: keep immutable `.tseg` file intact for CoW branches while hiding
+                // all expired rows on main via a durable `.tdv` deletion vector.
+                let matched = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .find(|s| {
+                        s.zonemap.segment_id == sid && (!expiry_by_file || s.path == seg_path)
+                    })
+                    .map(|seg| {
+                        let n = seg.zonemap.row_count as usize;
+                        let live_rows: Vec<u32> = (0..n)
+                            .filter(|&i| !seg.is_row_deleted(i))
+                            .map(|i| i as u32)
+                            .collect();
+                        (seg.path.clone(), live_rows)
+                    });
+                if let Some((matched_path, live_rows)) = matched
+                    && !live_rows.is_empty()
+                {
+                    let newly = if expiry_by_file {
+                        db.columnar.soft_delete_rows_in_segment_by_path(
+                            sid,
+                            &matched_path,
+                            &live_rows,
+                        )?
+                    } else {
+                        db.columnar.soft_delete_rows_in_segment(sid, &live_rows)?
+                    };
+                    if !expiry_by_file || newly > 0 {
+                        if let Some(ids) = full_expire_drop_ids.remove(&(sid, matched_path)) {
+                            committed_expired_ivf_ids.extend(ids);
+                        }
+                        expired += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if mixed_replaced
+            && let Err(err) = db.tier_manager.save()
+        {
+            eprintln!(
+                "[trajectdb] warning: failed to save tier manifest after retention rewrite: {err}"
+            );
+        }
+
+        if let Err(transition_err) = transition_res {
+            if expired > 0 && !committed_expired_ivf_ids.is_empty() {
+                if let Err(rebuild_err) = rebuild_secondary_indexes_inner_with_ivf_exclusions(
+                    &mut db,
+                    &committed_expired_ivf_ids,
+                    &HashSet::new(),
+                ) {
+                    eprintln!(
+                        "[trajectdb] warning: secondary index rebuild after partial retention failed: {rebuild_err}"
+                    );
+                }
+            } else if expired == 0
+                && let Some(snap) = prev_ivf_journal_snap
+            {
+                let _ = restore_ivf_exclusions_snapshot(
+                    &db.config.data_dir,
+                    snap,
+                    ret_kr.as_ref(),
+                );
+            }
+            if moved_warm > 0 || moved_cold > 0 || moved_tape > 0 || expired > 0 {
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+            }
+            if expired > 0 {
+                self.mv_catalog.invalidate_span_coverage();
+            }
+            drop(db);
+            cleanup_stale_retention_artifacts(
+                stale_tape_path,
+                stale_cold_keys,
+                attached_cold.as_ref(),
+                cold_store,
+            );
+            for (rkey, store) in pending_cold_deletes {
+                if let Err(del_err) = store.delete(&rkey) {
+                    eprintln!(
+                        "[trajectdb] warning: failed to delete expired remote segment '{rkey}': {del_err}"
+                    );
+                } else {
+                    let _ = store.delete(
+                        &crate::storage::fst_index::tidx_key_for_segment_key(&rkey),
+                    );
+                }
+            }
+            return Err(transition_err);
         }
 
         let mut pinned_expired_segments = 0usize;
@@ -23384,21 +23844,45 @@ impl TrajectDb {
             self.mv_catalog.invalidate_span_coverage();
         }
         drop(db);
-        retention_rebuild_res?;
 
-        // Clean up any stale cold objects or tape archives whose segments were purged/compacted mid-flight!
-        if let Some(stale_tp) = stale_tape_path {
-            let _ = fs::remove_file(stale_tp);
-        }
-        for (stale_key, use_attached) in stale_cold_keys {
-            if use_attached {
-                if let Some(ref arc_store) = attached_cold {
-                    let _ = arc_store.delete(&stale_key);
+        // Clean up any stale cold objects or tape archives whose segments were purged/compacted mid-flight,
+        // then delete retired cold segment objects outside the DB write lock.
+        cleanup_stale_retention_artifacts(
+            stale_tape_path,
+            stale_cold_keys,
+            attached_cold.as_ref(),
+            cold_store,
+        );
+
+        let mut cold_delete_err: Option<DbError> = None;
+        for (rkey, store) in pending_cold_deletes {
+            if let Err(err) = store.delete(&rkey) {
+                if cold_delete_err.is_none() {
+                    cold_delete_err = Some(err);
+                } else {
+                    eprintln!(
+                        "[trajectdb] warning: failed to delete expired remote segment '{rkey}': {err}"
+                    );
                 }
-            } else if let Some(store) = cold_store {
-                let _ = store.delete(&stale_key);
+            } else {
+                let _ = store.delete(
+                    &crate::storage::fst_index::tidx_key_for_segment_key(&rkey),
+                );
             }
         }
+
+        let final_res = match (retention_rebuild_res, cold_delete_err) {
+            (Err(rebuild_err), Some(del_err)) => {
+                eprintln!(
+                    "[trajectdb] warning: expired remote segment delete also failed: {del_err}"
+                );
+                Err(rebuild_err)
+            }
+            (Err(rebuild_err), None) => Err(rebuild_err),
+            (Ok(()), Some(del_err)) => Err(del_err),
+            (Ok(()), None) => Ok(()),
+        };
+        final_res?;
 
         let mut m = BTreeMap::new();
         m.insert("policy_id".into(), JsonValue::String(policy.policy_id));
@@ -26646,6 +27130,49 @@ impl TrajectDb {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.eval_lsm.raft_entry_progress(shard_id, raft_index)
+    }
+
+    /// Sync pending local Merkle and WAL buffers before writing a migration checkpoint file
+    /// when `wal_sync_mode` is not `Always`. Checks `wal_sync_mode` under `self.inner.read()`
+    /// first so `SyncMode::Always` never takes the exclusive lock, and otherwise takes
+    /// `self.inner.write()` alone (never `memtable_flush_gate`) so lock ordering is preserved.
+    pub(crate) fn sync_for_migration_checkpoint(&self) -> Result<()> {
+        {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if db.config.wal_sync_mode == crate::storage::wal::SyncMode::Always {
+                return Ok(());
+            }
+        }
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if db.config.wal_sync_mode != crate::storage::wal::SyncMode::Always {
+            db.merkle.sync_local_only()?;
+            db.wal.sync_pending()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_wal_write_for_test(
+        &self,
+        kind: std::io::ErrorKind,
+        after_partial: bool,
+    ) {
+        self.inner
+            .write()
+            .unwrap()
+            .wal
+            .fail_next_write_for_test(kind, after_partial);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_writes_since_sync_for_test(&self) -> u64 {
+        self.inner.read().unwrap().wal.writes_since_sync()
     }
 
     /// O(1) schema-only lookup for a single relational user table (never clones rows).
@@ -30725,6 +31252,80 @@ impl TrajectDb {
             .prepared_stmts
             .get(&key)
             .map(|e| (e.sql_template.clone(), e.sql_dialect)))
+    }
+
+    /// Point lookup of a stored view by lowercase name for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_stored_view(
+        &self,
+        name: &str,
+    ) -> Result<Option<MaterializedView>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.eval_lsm.get_materialized_view(&name.to_ascii_lowercase())
+    }
+
+    /// Fallible sorted listing of persisted database names for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_databases(&self) -> Result<Vec<String>> {
+        let g = self
+            .databases
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<String> = g.iter().cloned().collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Fallible read of built-in table extension columns for an already-normalized canonical
+    /// built-in table name (`"spans"`, `"scores"`, or `"annotations"`).
+    pub(crate) fn migration_catalog_builtin_extensions_exact(
+        &self,
+        canonical: &str,
+    ) -> Result<Vec<BuiltinColumnExtension>> {
+        let g = self
+            .builtin_extensions
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut cols = g.tables.get(canonical).cloned().unwrap_or_default();
+        cols.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(cols)
+    }
+
+    /// Fallible sorted listing of `(tenant_id, view_name)` from `rollup_view_index` (never calls
+    /// `list_rollup_views`, which holds counters and fails while a rebuild waits).
+    pub(crate) fn migration_catalog_rollup_views(&self) -> Result<Vec<(String, String)>> {
+        let idx = self
+            .rollup_view_index
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(idx.iter().cloned().collect())
+    }
+
+    /// Fallible listing of all geo-residency policies for migration checkpoint hashing.
+    pub(crate) fn migration_catalog_geo_policies(&self) -> Result<Vec<GeoResidencyPolicy>> {
+        let reg = self
+            .geo_residency
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        reg.list_policies()
+    }
+
+    /// Fallible listing of all external lake tables without tenant filtering.
+    pub(crate) fn migration_catalog_external_lake_tables(
+        &self,
+    ) -> Result<Vec<ExternalTableEntry>> {
+        self.external_lake_catalog()?.list_all_tables()
+    }
+
+    /// Fallible sorted listing of `(tenant_id, name, branch_id)` for all branches.
+    pub(crate) fn migration_catalog_branches(&self) -> Result<Vec<(String, String, [u8; 16])>> {
+        self.branches.try_list_all_branch_keys()
+    }
+
+    /// Fallible listing of all continuous alert rules without tenant filtering.
+    pub(crate) fn migration_catalog_alerts(&self) -> Result<Vec<AlertRule>> {
+        self.streaming_alerts.try_list_all_rules()
     }
 
     pub fn execute_prepared(&self, name: &str, params: &[String]) -> Result<QueryResult> {
@@ -44123,6 +44724,565 @@ fn canonicalize_best_effort(p: &Path) -> PathBuf {
     base
 }
 
+struct UnmountedTapeRecord {
+    segment_id: u64,
+    file_name: String,
+    tape_path: String,
+    saved_hash: Option<Hash256>,
+    apply_stamp: Option<[u64; 4]>,
+}
+
+struct TapeOwners {
+    records: Vec<(u64, Option<String>)>,
+    unsure: bool,
+}
+
+enum PreparedTapeTarget {
+    AlreadyFinished {
+        previous_tape_path: Option<String>,
+    },
+    Write {
+        write_path: PathBuf,
+        write_name: String,
+        is_again_replay: bool,
+        previous_tape_path: Option<String>,
+    },
+}
+
+fn collect_unmounted_tape_records(db: &DbInner) -> Vec<UnmountedTapeRecord> {
+    let mounted: HashSet<(u64, String)> = db
+        .columnar
+        .segments
+        .iter()
+        .filter_map(|s| {
+            s.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|fname| (s.zonemap.segment_id, fname.to_owned()))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for rec in db.tier_manager.records.values() {
+        if rec.tier != StorageTier::ArchiveTape {
+            continue;
+        }
+        if !rec.file_name.is_empty()
+            && mounted.contains(&(rec.segment_id, rec.file_name.clone()))
+        {
+            continue;
+        }
+        let Some(ref tp) = rec.tape_path else {
+            continue;
+        };
+        if tp.is_empty() {
+            continue;
+        }
+        out.push(UnmountedTapeRecord {
+            segment_id: rec.segment_id,
+            file_name: rec.file_name.clone(),
+            tape_path: tp.clone(),
+            saved_hash: db.tier_manager.tape_hashes.get(&rec.segment_id).copied(),
+            apply_stamp: db
+                .tier_manager
+                .tape_apply_steps
+                .get(&rec.segment_id)
+                .copied(),
+        });
+    }
+    out
+}
+
+fn tape_entries_hold_segment(
+    entries: &HashMap<String, Hash256>,
+    file_name: &str,
+    saved_hash: Hash256,
+) -> bool {
+    !file_name.is_empty() && entries.get(file_name) == Some(&saved_hash)
+}
+
+fn tape_entries_have_name(entries: &HashMap<String, Hash256>, file_name: &str) -> bool {
+    !file_name.is_empty() && entries.contains_key(file_name)
+}
+
+/// Content-based ownership classifier for an existing file at `file`.
+/// Uses `target_entries` when the caller already scanned `file` via `tape_segment_entries`.
+/// Memoizes both `is_this` and `own_ok` tape reads per recorded path text; records naming
+/// `file` directly are always owners, and `own_ok` is only consulted for other records.
+fn tape_owners<'a>(
+    db: &DbInner,
+    file: &Path,
+    candidates: &'a [UnmountedTapeRecord],
+    target_entries: Option<&HashMap<String, Hash256>>,
+) -> TapeOwners {
+    if candidates.is_empty() {
+        return TapeOwners {
+            records: Vec::new(),
+            unsure: false,
+        };
+    }
+
+    let data_dir = &db.config.data_dir;
+    let data_dir_canon = canonicalize_best_effort(data_dir);
+    let target_canon = canonicalize_best_effort(file);
+    let target_rel: Option<PathBuf> = target_canon
+        .strip_prefix(&data_dir_canon)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    let mut is_this_cache: HashMap<&'a str, bool> = HashMap::new();
+    let mut own_entries_cache: HashMap<&'a str, Option<HashMap<String, Hash256>>> = HashMap::new();
+
+    let mut check_is_this = |tp: &'a str| -> bool {
+        if let Some(&cached) = is_this_cache.get(tp) {
+            return cached;
+        }
+        let rec_path = Path::new(tp);
+        let ans = rec_path == file
+            || crate::storage::backup::same_file(file, rec_path).unwrap_or(false)
+            || (rec_path.is_relative()
+                && crate::storage::backup::same_file(file, &data_dir.join(rec_path))
+                    .unwrap_or(false));
+        is_this_cache.insert(tp, ans);
+        ans
+    };
+
+    let mut check_own_ok = |rec: &'a UnmountedTapeRecord| -> bool {
+        let tp = rec.tape_path.as_str();
+        let cached = own_entries_cache.entry(tp).or_insert_with(|| {
+            let rec_path = Path::new(tp);
+            let resolved = if rec_path.is_relative() {
+                let local = data_dir.join(rec_path);
+                if local.try_exists().unwrap_or(false) {
+                    local
+                } else {
+                    rec_path.to_path_buf()
+                }
+            } else {
+                rec_path.to_path_buf()
+            };
+            if let Some(ref rel) = target_rel {
+                let rec_canon = canonicalize_best_effort(&resolved);
+                let rec_in_data_dir = rec_canon.starts_with(&data_dir_canon);
+                if !rec_in_data_dir && (rec_path.ends_with(rel) || rec_canon.ends_with(rel)) {
+                    return None;
+                }
+            }
+            tape_segment_entries(&resolved)
+                .ok()
+                .map(|entries| entries.into_iter().collect())
+        });
+        let Some(own_entries) = cached.as_ref() else {
+            return false;
+        };
+        match rec.saved_hash {
+            Some(h) => tape_entries_hold_segment(own_entries, &rec.file_name, h),
+            None => tape_entries_have_name(own_entries, &rec.file_name),
+        }
+    };
+
+    let mut records = Vec::new();
+    let mut unsure = false;
+
+    if let Some(entries) = target_entries {
+        for rec in candidates {
+            if check_is_this(&rec.tape_path) {
+                records.push((rec.segment_id, Some(rec.tape_path.clone())));
+                continue;
+            }
+            match rec.saved_hash {
+                Some(h) => {
+                    if tape_entries_hold_segment(entries, &rec.file_name, h) && !check_own_ok(rec) {
+                        records.push((rec.segment_id, Some(rec.tape_path.clone())));
+                    }
+                }
+                None => {
+                    if !unsure
+                        && tape_entries_have_name(entries, &rec.file_name)
+                        && !check_own_ok(rec)
+                    {
+                        unsure = true;
+                    }
+                }
+            }
+        }
+    } else {
+        for rec in candidates {
+            if check_is_this(&rec.tape_path) {
+                records.push((rec.segment_id, Some(rec.tape_path.clone())));
+            } else if !unsure && !check_own_ok(rec) {
+                unsure = true;
+            }
+        }
+    }
+
+    TapeOwners { records, unsure }
+}
+
+fn tape_mtime_tag_value(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn find_recorded_put_aside_for_step(
+    db: &DbInner,
+    primary_target: &Path,
+    display_path: &str,
+    orig_fname: &str,
+    index: u64,
+    step: u64,
+) -> Option<String> {
+    let tag = format!(".before-{index}-{step}");
+    let primary_parent = primary_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let data_dir_canon = canonicalize_best_effort(&db.config.data_dir);
+    let primary_parent_canon = canonicalize_best_effort(primary_parent);
+    let primary_rel_dir = primary_parent_canon
+        .strip_prefix(&data_dir_canon)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty());
+
+    for rec in db.tier_manager.records.values() {
+        if rec.tier != StorageTier::ArchiveTape {
+            continue;
+        }
+        let Some(ref tp) = rec.tape_path else {
+            continue;
+        };
+        let rec_path = Path::new(tp);
+        let Some(rec_fname) = rec_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_tape_sibling_name_for(orig_fname, &tag, rec_fname) {
+            continue;
+        }
+        let resolved = if rec_path.is_relative() {
+            let local = db.config.data_dir.join(rec_path);
+            if local.try_exists().unwrap_or(false) {
+                local
+            } else {
+                rec_path.to_path_buf()
+            }
+        } else {
+            rec_path.to_path_buf()
+        };
+        let rec_parent = resolved
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let same_parent = rec_parent == primary_parent
+            || crate::storage::backup::same_file(rec_parent, primary_parent).unwrap_or(false)
+            || primary_rel_dir.is_some_and(|rd| rec_parent.ends_with(rd));
+        if same_parent {
+            return Some(spelled_sibling(display_path, orig_fname, rec_fname));
+        }
+    }
+    None
+}
+
+/// Unified target preparation under the engine write lock for `ARCHIVE TO TAPE`, `APPLY RETENTION`,
+/// and `.again-` replay side files:
+///   (a) If any unmounted record whose segment the target holds carries this statement's stamp
+///       (same shard, index, leader time, step >= current; without asking `own_ok`), keep the
+///       finished tape untouched, update its records to the target path, and route any remaining
+///       mounted segments to `<stem>.again-<index>-<step>.<ext>` through this same function.
+///   (b) Else if `tape_owners` returns records or `unsure`, put the existing file aside, update
+///       all returned records to the put-aside path, and persist `TierManager::save`.
+///   (c) Else overwrite the target as in v1.13.2.
+fn prepare_tape_target(
+    db: &mut DbInner,
+    primary_target: &Path,
+    display_path: &str,
+    op_name: &str,
+    has_remaining_segments: bool,
+) -> Result<PreparedTapeTarget> {
+    let current_apply = current_tape_apply_stamp();
+    let orig_fname = primary_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| DbError::InvalidArgument("tape path has no valid file name".into()))?;
+    let parent = primary_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut candidate = primary_target.to_path_buf();
+    let mut candidate_name = orig_fname.to_owned();
+    let mut again_counter: Option<u64> = None;
+    let mut put_aside_spelled: Option<String> = None;
+
+    loop {
+        let meta = match fs::metadata(&candidate) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
+        };
+
+        let candidates = collect_unmounted_tape_records(db);
+        if candidates.is_empty() {
+            break;
+        }
+
+        let target_entries: Option<HashMap<String, Hash256>> = tape_segment_entries(&candidate)
+            .ok()
+            .map(|entries| entries.into_iter().collect());
+
+        // (a) Same-statement replay check (do NOT ask own_ok here).
+        if let Some([cur_shard, cur_index, cur_step, cur_time]) = current_apply
+            && let Some(ref entries) = target_entries
+        {
+            let held_records: Vec<&UnmountedTapeRecord> = candidates
+                .iter()
+                .filter(|rec| {
+                    rec.saved_hash
+                        .is_some_and(|h| tape_entries_hold_segment(entries, &rec.file_name, h))
+                })
+                .collect();
+            let has_matching_stamp = held_records.iter().any(|rec| {
+                rec.apply_stamp
+                    .is_some_and(|[s_shard, s_index, s_step, s_time]| {
+                        s_shard == cur_shard
+                            && s_index == cur_index
+                            && s_time == cur_time
+                            && s_step >= cur_step
+                    })
+            });
+
+            if has_matching_stamp {
+                let target_str = candidate.to_string_lossy().into_owned();
+                let mut changed: Vec<(u64, Option<String>)> = Vec::new();
+                for rec in held_records {
+                    let sid = rec.segment_id;
+                    let old_tp = Some(rec.tape_path.clone());
+                    if old_tp.as_deref() != Some(target_str.as_str())
+                        && let Some(rec) = db.tier_manager.records.get_mut(&sid)
+                    {
+                        rec.tape_path = Some(target_str.clone());
+                        changed.push((sid, old_tp));
+                    }
+                }
+                if !changed.is_empty()
+                    && let Err(err) = db.tier_manager.save()
+                {
+                    for (sid, old_tp) in changed {
+                        if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
+                            rec.tape_path = old_tp;
+                        }
+                    }
+                    return Err(err);
+                }
+
+                if !has_remaining_segments {
+                    let previous_tape_path = put_aside_spelled.or_else(|| {
+                        find_recorded_put_aside_for_step(
+                            db,
+                            primary_target,
+                            display_path,
+                            orig_fname,
+                            cur_index,
+                            cur_step,
+                        )
+                    });
+                    return Ok(PreparedTapeTarget::AlreadyFinished { previous_tape_path });
+                }
+
+                let next_counter = match again_counter {
+                    None => 0,
+                    Some(c) => c.saturating_add(1),
+                };
+                again_counter = Some(next_counter);
+                let again_tag = format!(".again-{cur_index}-{cur_step}");
+                candidate_name = format_tape_sibling_name(
+                    orig_fname,
+                    &again_tag,
+                    next_counter,
+                    MAX_TAPE_SIBLING_NAME_BYTES,
+                );
+                candidate = parent.join(&candidate_name);
+                continue;
+            }
+        }
+
+        // (b) Content-based ownership check: put aside if any record belongs or we are unsure.
+        let owners = tape_owners(db, &candidate, &candidates, target_entries.as_ref());
+        if !owners.records.is_empty() || owners.unsure {
+            let tag = match current_apply {
+                Some([_, index, step, _]) => format!(".before-{index}-{step}"),
+                None => format!(".before-{}", tape_mtime_tag_value(&meta)),
+            };
+            let old_len = meta.len();
+            let (put_aside_path, put_aside_name) =
+                put_aside_tape_file(&candidate, old_len, &tag)?;
+            #[cfg(test)]
+            fire_after_tape_put_aside_link_hook(&put_aside_path)?;
+
+            if !owners.records.is_empty() {
+                let put_aside_str = put_aside_path.to_string_lossy().into_owned();
+                for (sid, _) in &owners.records {
+                    if let Some(rec) = db.tier_manager.records.get_mut(sid) {
+                        rec.tape_path = Some(put_aside_str.clone());
+                    }
+                }
+                if let Err(err) = db.tier_manager.save() {
+                    for (sid, old_tp) in owners.records {
+                        if let Some(rec) = db.tier_manager.records.get_mut(&sid) {
+                            rec.tape_path = old_tp;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+            #[cfg(test)]
+            fire_after_tape_put_aside_save_hook(&put_aside_path)?;
+
+            let target_display = if again_counter.is_none() {
+                display_path.to_owned()
+            } else {
+                spelled_sibling(display_path, orig_fname, &candidate_name)
+            };
+            let spelled = spelled_sibling(display_path, orig_fname, &put_aside_name);
+            if owners.unsure {
+                eprintln!(
+                    "[trajectdb] {op_name} put aside previous tape '{target_display}' as '{spelled}' ({old_len} bytes): belongs to no known record, keep it"
+                );
+            } else {
+                eprintln!(
+                    "[trajectdb] {op_name} put aside previous tape '{target_display}' as '{spelled}' ({old_len} bytes)"
+                );
+            }
+            if again_counter.is_none() {
+                put_aside_spelled = Some(spelled);
+            }
+        }
+
+        // (c) Overwrite `candidate` as in v1.13.2.
+        break;
+    }
+
+    if put_aside_spelled.is_none()
+        && let Some([_, index, step, _]) = current_apply
+    {
+        put_aside_spelled = find_recorded_put_aside_for_step(
+            db,
+            primary_target,
+            display_path,
+            orig_fname,
+            index,
+            step,
+        );
+    }
+
+    Ok(PreparedTapeTarget::Write {
+        write_path: candidate,
+        write_name: candidate_name,
+        is_again_replay: again_counter.is_some(),
+        previous_tape_path: put_aside_spelled,
+    })
+}
+
+#[cfg(test)]
+type AfterTapeOffloadRemoveHook = Box<dyn FnMut(u64) -> Result<()>>;
+
+#[cfg(test)]
+type AfterTapePutAsideHook = Box<dyn FnMut(&Path) -> Result<()>>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_TAPE_OFFLOAD_REMOVE_HOOK: std::cell::RefCell<Option<AfterTapeOffloadRemoveHook>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_TAPE_PUT_ASIDE_LINK_HOOK: std::cell::RefCell<Option<AfterTapePutAsideHook>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_TAPE_PUT_ASIDE_SAVE_HOOK: std::cell::RefCell<Option<AfterTapePutAsideHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_after_tape_offload_remove_hook(sid: u64) -> Result<()> {
+    AFTER_TAPE_OFFLOAD_REMOVE_HOOK.with(|slot| {
+        if let Some(ref mut cb) = *slot.borrow_mut() {
+            cb(sid)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+fn fire_after_tape_put_aside_link_hook(path: &Path) -> Result<()> {
+    AFTER_TAPE_PUT_ASIDE_LINK_HOOK.with(|slot| {
+        if let Some(ref mut cb) = *slot.borrow_mut() {
+            cb(path)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+fn fire_after_tape_put_aside_save_hook(path: &Path) -> Result<()> {
+    AFTER_TAPE_PUT_ASIDE_SAVE_HOOK.with(|slot| {
+        if let Some(ref mut cb) = *slot.borrow_mut() {
+            cb(path)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_after_tape_offload_remove_hook_for_test<R>(
+    hook: impl FnMut(u64) -> Result<()> + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<AfterTapeOffloadRemoveHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_TAPE_OFFLOAD_REMOVE_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = AFTER_TAPE_OFFLOAD_REMOVE_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_after_tape_put_aside_link_hook_for_test<R>(
+    hook: impl FnMut(&Path) -> Result<()> + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<AfterTapePutAsideHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_TAPE_PUT_ASIDE_LINK_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = AFTER_TAPE_PUT_ASIDE_LINK_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_after_tape_put_aside_save_hook_for_test<R>(
+    hook: impl FnMut(&Path) -> Result<()> + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<AfterTapePutAsideHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_TAPE_PUT_ASIDE_SAVE_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = AFTER_TAPE_PUT_ASIDE_SAVE_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(prev);
+    f()
+}
+
 fn validate_local_admin_path_with_bounds(
     raw_path: &str,
     allowed_dir: Option<&Path>,
@@ -53801,7 +54961,7 @@ struct ShreddedKeyRecord {
 impl ShreddedKeyRecord {
     fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        // Completed records use the original v1 shape.
+        // Completed records outside a cluster entry use the original v1 shape.
         if self.pending {
             m.insert("pending".into(), JsonValue::Bool(true));
         }
@@ -63341,7 +64501,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))
     }
 
-    fn persist_rollup_state(&self) -> Result<()> {
+    pub(crate) fn persist_rollup_state(&self) -> Result<()> {
         self.persist_rollup_state_locked(&self.rollup_ingest_guard()?)
     }
 
@@ -68101,9 +69261,51 @@ fn filter_analytical_projection_by_mask(proj: &mut AnalyticalProjection, live_ma
     retain_by_mask(&mut proj.step_indices, live_mask);
 }
 
+fn cleanup_stale_retention_artifacts(
+    stale_tape_path: Option<String>,
+    stale_cold_keys: Vec<(String, bool)>,
+    attached_cold: Option<&Arc<dyn ObjectStore>>,
+    cold_store: Option<&dyn ObjectStore>,
+) {
+    if let Some(stale_tp) = stale_tape_path {
+        let _ = fs::remove_file(stale_tp);
+    }
+    for (stale_key, use_attached) in stale_cold_keys {
+        if use_attached {
+            if let Some(arc_store) = attached_cold {
+                let _ = arc_store.delete(&stale_key);
+            }
+        } else if let Some(store) = cold_store {
+            let _ = store.delete(&stale_key);
+        }
+    }
+}
+
+fn delete_deferred_reclaimed_remotes(remotes: Vec<(String, Arc<dyn ObjectStore>)>) {
+    for (rkey, store) in remotes {
+        if let Err(err) = store.delete(&rkey) {
+            eprintln!(
+                "[trajectdb] warning: failed to delete replaced remote segment '{rkey}': {err}"
+            );
+        }
+        let tidx_key = crate::storage::fst_index::tidx_key_for_segment_key(&rkey);
+        if let Err(err) = store.delete(&tidx_key) {
+            eprintln!(
+                "[trajectdb] warning: failed to delete replaced remote segment index '{tidx_key}': {err}"
+            );
+        }
+    }
+}
+
 /// Physically reclaim `.tdv` soft-deleted rows for local segments satisfying `predicate`,
-/// registering fresh live-only segments in `db.tier_manager` and dropping 0-live segments.
-fn reclaim_tdv_segments_matching<F>(db: &mut DbInner, predicate: F) -> Result<usize>
+/// registering fresh live-only segments in `db.tier_manager`, dropping 0-live segments, and
+/// appending any retired remote `(key, store)` handles to `deferred_remotes` (when
+/// `!db.columnar.follows_remote_manifest()`) so callers execute bucket deletes outside the write lock.
+fn reclaim_tdv_segments_matching<F>(
+    db: &mut DbInner,
+    predicate: F,
+    deferred_remotes: &mut Vec<(String, Arc<dyn ObjectStore>)>,
+) -> Result<usize>
 where
     F: Fn(&crate::storage::columnar_seg::ColumnarSegment) -> bool,
 {
@@ -68121,21 +69323,28 @@ where
     let mut reclaimed = 0usize;
     for seg in targets {
         let old_id = seg.zonemap.segment_id;
+        let old_path = seg.path.clone();
         let old_tier = db.tier_manager.records.get(&old_id).map(|r| r.tier);
         let min_lsn = seg.zonemap.min_lsn;
         let max_lsn = seg.zonemap.max_lsn;
         let live_spans = seg.read_all_spans()?;
-        // Crash-safe ordering: write the clean compacted segment FIRST before removing the old one!
-        let mut new_seg_id_opt: Option<u64> = None;
-        if !live_spans.is_empty() {
-            let new_seg = db.columnar.flush_spans_with_merkle(
+        // Drop our local Arc clone BEFORE replacing or removing `old_id` so `mark_unlink_on_drop()`
+        // unlinks both the old `.tseg` and old `.tdv` immediately on drop.
+        drop(seg);
+        let (new_seg_id_opt, old_remote) = if !live_spans.is_empty() {
+            let Some(replaced) = db.columnar.replace_segment_by_path(
+                old_id,
+                &old_path,
                 &live_spans,
                 min_lsn,
                 max_lsn,
                 Some(&db.merkle),
-            )?;
+            )?
+            else {
+                continue;
+            };
+            let new_seg = &replaced.segment;
             let new_id = new_seg.zonemap.segment_id;
-            new_seg_id_opt = Some(new_id);
             let fname = new_seg
                 .path
                 .file_name()
@@ -68155,14 +69364,31 @@ where
             {
                 rec.tier = prev_tier;
             }
+            (Some(new_id), replaced.old_remote)
+        } else {
+            let (removed, seg_remote) = db
+                .columnar
+                .remove_segment_by_id_and_path_returning_remote(old_id, &old_path)?;
+            if !removed {
+                continue;
+            }
+            (None, seg_remote)
+        };
+        if !db
+            .columnar
+            .segments
+            .iter()
+            .any(|s| s.zonemap.segment_id == old_id)
+        {
+            db.tier_manager.records.remove(&old_id);
         }
-        // Drop our local Arc clone BEFORE `remove_segment_by_id` so `mark_unlink_on_drop()` unlinks
-        // both the old `.tseg` and old `.tdv` immediately on drop!
-        drop(seg);
-        db.columnar.remove_segment_by_id(old_id)?;
-        db.tier_manager.records.remove(&old_id);
         let added_slice = new_seg_id_opt.as_slice();
         propagate_ivf_coverage_across_compaction(db, &[old_id], added_slice);
+        if !db.columnar.follows_remote_manifest()
+            && let Some(remote) = old_remote
+        {
+            deferred_remotes.push(remote);
+        }
         reclaimed += 1;
     }
     Ok(reclaimed)

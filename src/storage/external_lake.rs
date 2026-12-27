@@ -8153,6 +8153,15 @@ impl ExternalTableCatalog {
             .cloned()
             .collect())
     }
+
+    /// Return all registered external lake tables without tenant filtering or identifier checks.
+    pub(crate) fn list_all_tables(&self) -> Result<Vec<ExternalTableEntry>> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DbError::LockPoisoned("ExternalTableCatalog lock poisoned".into()))?;
+        Ok(guard.entries.values().cloned().collect())
+    }
 }
 
 fn encode_text01_catalog(

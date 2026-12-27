@@ -531,6 +531,9 @@ pub struct TierManager {
     // Unlike the legacy tier label, this identifies an actual offload and
     // binds it to the exact segment bytes, independently of the pin file.
     pub(crate) tape_hashes: BTreeMap<u64, Hash256>,
+    // Replicated apply position `[shard, index, step, leader_time_ns]` that
+    // wrote the tape for each offloaded segment; ignored by earlier builds.
+    pub(crate) tape_apply_steps: BTreeMap<u64, [u64; 4]>,
 }
 
 impl TierManager {
@@ -541,6 +544,7 @@ impl TierManager {
         let mut policy = RetentionPolicy::default();
         let mut records = BTreeMap::new();
         let mut tape_hashes = BTreeMap::new();
+        let mut tape_apply_steps = BTreeMap::new();
 
         if manifest_path.exists() {
             let txt = fs::read_to_string(&manifest_path).map_err(|e| {
@@ -566,6 +570,18 @@ impl TierManager {
                     {
                         tape_hashes.insert(rec.segment_id, Hash256::from_hex(hash)?);
                     }
+                    if rec.tier == StorageTier::ArchiveTape
+                        && let Some(arr) = item.get("offload_apply").and_then(JsonValue::as_array)
+                        && arr.len() == 4
+                        && let (Some(shard), Some(index), Some(step), Some(leader_time)) = (
+                            arr[0].as_u64(),
+                            arr[1].as_u64(),
+                            arr[2].as_u64(),
+                            arr[3].as_u64(),
+                        )
+                    {
+                        tape_apply_steps.insert(rec.segment_id, [shard, index, step, leader_time]);
+                    }
                     records.insert(rec.segment_id, rec);
                 }
             }
@@ -576,6 +592,7 @@ impl TierManager {
             policy,
             records,
             tape_hashes,
+            tape_apply_steps,
         })
     }
 
@@ -587,10 +604,26 @@ impl TierManager {
             JsonValue::Array(self.records.values().map(|r| {
                 let mut value = r.to_json();
                 if r.tier == StorageTier::ArchiveTape
-                    && let Some(hash) = self.tape_hashes.get(&r.segment_id)
                     && let JsonValue::Object(fields) = &mut value
                 {
-                    fields.insert("offload_hash".into(), JsonValue::String(hash.to_hex()));
+                    if let Some(hash) = self.tape_hashes.get(&r.segment_id) {
+                        fields.insert("offload_hash".into(), JsonValue::String(hash.to_hex()));
+                    }
+                    if let Some(apply) = self.tape_apply_steps.get(&r.segment_id) {
+                        fields.insert(
+                            "offload_apply".into(),
+                            JsonValue::Array(
+                                apply
+                                    .iter()
+                                    .map(|&n| {
+                                        i64::try_from(n)
+                                            .map(JsonValue::Int)
+                                            .unwrap_or_else(|_| JsonValue::String(n.to_string()))
+                                    })
+                                    .collect(),
+                            ),
+                        );
+                    }
                 }
                 value
             }).collect()),
@@ -643,6 +676,7 @@ pub struct TapeArchiveReport {
     pub blake3_verified: usize,
     pub healthy: bool,
     pub entry_names: Vec<String>,
+    pub previous_tape_path: Option<String>,
 }
 
 impl TapeArchiveReport {
@@ -676,8 +710,490 @@ impl TapeArchiveReport {
                     .collect(),
             ),
         );
+        if let Some(ref prev) = self.previous_tape_path {
+            m.insert("previous_tape_path".into(), JsonValue::String(prev.clone()));
+        }
         JsonValue::Object(m)
     }
+}
+
+pub(crate) const MAX_TAPE_SIBLING_NAME_BYTES: usize = 235;
+const MAX_TAPE_ENTRY_NAME_BYTES: u64 = 4096;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn split_tape_name(orig_name: &str) -> (&str, Option<&str>) {
+    let p = Path::new(orig_name);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty());
+    let stem = if ext.is_some() {
+        p.file_stem().and_then(|s| s.to_str()).unwrap_or(orig_name)
+    } else {
+        orig_name.trim_end_matches('.')
+    };
+    (stem, ext)
+}
+
+/// Format a sibling tape file name `<stem><tag>[.<counter>][.<ext>]`, shortening `<stem>` on a
+/// UTF-8 boundary so the total file name never exceeds `max_bytes`. Strips any trailing dot from
+/// the shortened stem so `..` can never appear (which would refuse `BACKUP TO`), and emits no
+/// trailing dot when the original file name has no extension.
+pub(crate) fn format_tape_sibling_name(
+    orig_name: &str,
+    tag: &str,
+    counter: u64,
+    max_bytes: usize,
+) -> String {
+    let (stem, ext) = split_tape_name(orig_name);
+    let counter_part = if counter == 0 {
+        String::new()
+    } else {
+        format!(".{counter}")
+    };
+    let ext_part = match ext {
+        Some(e) => format!(".{e}"),
+        None => String::new(),
+    };
+    let suffix = format!("{tag}{counter_part}{ext_part}");
+    if suffix.len() >= max_bytes {
+        let trimmed = if orig_name.starts_with('.') {
+            suffix.as_str()
+        } else {
+            suffix.trim_start_matches('.')
+        };
+        return truncate_utf8_bytes(trimmed, max_bytes).to_owned();
+    }
+    let max_stem = max_bytes - suffix.len();
+    let short_stem = truncate_utf8_bytes(stem, max_stem).trim_end_matches('.');
+    if short_stem.is_empty() && !orig_name.starts_with('.') {
+        return suffix.trim_start_matches('.').to_owned();
+    }
+    format!("{short_stem}{suffix}")
+}
+
+/// Return `true` when `candidate_name` is a sibling name produced by [`format_tape_sibling_name`]
+/// for `(orig_name, tag)` at counter 0 or any positive counter.
+pub(crate) fn is_tape_sibling_name_for(
+    orig_name: &str,
+    tag: &str,
+    candidate_name: &str,
+) -> bool {
+    if candidate_name == format_tape_sibling_name(orig_name, tag, 0, MAX_TAPE_SIBLING_NAME_BYTES) {
+        return true;
+    }
+    let (_, ext) = split_tape_name(orig_name);
+    let ext_part = match ext {
+        Some(e) => format!(".{e}"),
+        None => String::new(),
+    };
+    let Some(before_ext) = candidate_name.strip_suffix(&ext_part) else {
+        return false;
+    };
+    let Some(tag_pos) = before_ext.rfind(tag) else {
+        return false;
+    };
+    let after_tag = &before_ext[tag_pos + tag.len()..];
+    let Some(digits) = after_tag.strip_prefix('.') else {
+        return false;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(counter) = digits.parse::<u64>() else {
+        return false;
+    };
+    counter > 0
+        && candidate_name
+            == format_tape_sibling_name(orig_name, tag, counter, MAX_TAPE_SIBLING_NAME_BYTES)
+}
+
+/// Replace the final occurrence of `orig_file_name` in `spelled` with `sibling_file_name`,
+/// preserving the caller's exact relative or absolute prefix (including handling trailing slashes
+/// such as `a.ttape/`).
+pub(crate) fn spelled_sibling(
+    spelled: &str,
+    orig_file_name: &str,
+    sibling_file_name: &str,
+) -> String {
+    if !orig_file_name.is_empty()
+        && let Some(pos) = spelled.rfind(orig_file_name)
+    {
+        return format!("{}{}", &spelled[..pos], sibling_file_name);
+    }
+    match spelled.trim_end_matches(['/', '\\']).rfind(['/', '\\']) {
+        Some(pos) => format!("{}{}", &spelled[..=pos], sibling_file_name),
+        None => sibling_file_name.to_owned(),
+    }
+}
+
+fn read_varint_u64_from<R: Read>(reader: &mut R, max_bytes: u64) -> Result<(u64, u64)> {
+    let mut result: u64 = 0;
+    let mut shift: u32 = 0;
+    let mut read_bytes: u64 = 0;
+    let limit = max_bytes.min(10);
+    while read_bytes < limit {
+        let mut b = [0u8; 1];
+        reader.read_exact(&mut b)?;
+        read_bytes += 1;
+        let byte = b[0];
+        if shift >= 64 || (shift == 63 && byte > 1) {
+            return Err(DbError::Corruption("tape entry varint overflow".into()));
+        }
+        result |= ((byte & 0x7F) as u64) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok((result, read_bytes));
+        }
+        shift += 7;
+    }
+    Err(DbError::Corruption("truncated .ttape entry varint".into()))
+}
+
+/// Read segment entry headers `(file_name, blake3_hash)` from a `.ttape` archive without
+/// decompressing payloads. Reads from byte 16 per entry (varint name length <= 4096, name,
+/// 32-byte hash, 8+4 byte lengths, jumping over compressed payload and 4-byte CRC).
+/// Returns `Ok` only when the next entry name begins with `chunks/`, or when all entries were
+/// read and the file position equals `file_len - 8`; every other input returns `Err`.
+pub(crate) fn tape_segment_entries(path: impl AsRef<Path>) -> Result<Vec<(String, Hash256)>> {
+    let mut file = File::open(path.as_ref())?;
+    let file_len = file.metadata()?.len();
+    if file_len < 24 {
+        return Err(DbError::Corruption("truncated .ttape archive".into()));
+    }
+    let mut hdr = [0u8; 16];
+    file.read_exact(&mut hdr)?;
+    if &hdr[0..4] != TTAPE_MAGIC {
+        return Err(DbError::Corruption("invalid .ttape magic header".into()));
+    }
+    let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    if ver != TTAPE_VERSION_V1 {
+        return Err(DbError::Corruption(format!("unsupported .ttape version {ver}")));
+    }
+    let entry_count = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    if entry_count > 1_000_000 {
+        return Err(DbError::Corruption("excessive .ttape entry count".into()));
+    }
+
+    let mut tail_magic = [0u8; 4];
+    file.seek(SeekFrom::Start(file_len - 4))?;
+    file.read_exact(&mut tail_magic)?;
+    if &tail_magic != TTAPE_MAGIC {
+        return Err(DbError::Corruption("invalid .ttape magic footer".into()));
+    }
+    file.seek(SeekFrom::Start(16))?;
+
+    let payload_end = file_len - 8;
+    let mut reader = BufReader::new(file);
+    let mut pos: u64 = 16;
+    let mut segments = Vec::new();
+
+    for _ in 0..entry_count {
+        let (name_len, varint_bytes) =
+            read_varint_u64_from(&mut reader, payload_end.saturating_sub(pos))?;
+        pos += varint_bytes;
+        if name_len == 0 || name_len > MAX_TAPE_ENTRY_NAME_BYTES {
+            return Err(DbError::Corruption(format!(
+                "invalid .ttape entry name length {name_len}"
+            )));
+        }
+        let name_end = pos
+            .checked_add(name_len)
+            .ok_or_else(|| DbError::Corruption("tape entry name overflow".into()))?;
+        if name_end > payload_end {
+            return Err(DbError::Corruption("truncated .ttape entry name".into()));
+        }
+        let mut name_buf = vec![0u8; name_len as usize];
+        reader.read_exact(&mut name_buf)?;
+        pos = name_end;
+        let name = String::from_utf8(name_buf)
+            .map_err(|e| DbError::Corruption(format!("non-UTF-8 .ttape entry name: {e}")))?;
+
+        let meta_end = pos
+            .checked_add(32 + 8 + 4)
+            .ok_or_else(|| DbError::Corruption("tape entry header overflow".into()))?;
+        if meta_end > payload_end {
+            return Err(DbError::Corruption("truncated .ttape entry header".into()));
+        }
+        let mut meta = [0u8; 44];
+        reader.read_exact(&mut meta)?;
+        pos = meta_end;
+
+        let comp_len = u32::from_le_bytes(meta[40..44].try_into().unwrap()) as u64;
+        let skip = comp_len
+            .checked_add(4)
+            .ok_or_else(|| DbError::Corruption("tape entry length overflow".into()))?;
+        let next_pos = pos
+            .checked_add(skip)
+            .ok_or_else(|| DbError::Corruption("tape entry position overflow".into()))?;
+        if next_pos > payload_end {
+            return Err(DbError::Corruption("truncated .ttape entry payload".into()));
+        }
+
+        if name.starts_with("chunks/") {
+            return Ok(segments);
+        }
+        let Some(seg_fname) = name.strip_prefix("segments/") else {
+            return Err(DbError::Corruption(format!(
+                "unexpected .ttape entry '{name}'"
+            )));
+        };
+        if seg_fname.is_empty()
+            || seg_fname.contains('/')
+            || seg_fname.contains('\\')
+            || seg_fname.contains('\0')
+            || !seg_fname.ends_with(".tseg")
+        {
+            return Err(DbError::Corruption(format!(
+                "invalid .ttape segment entry '{name}'"
+            )));
+        }
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&meta[0..32]);
+        segments.push((seg_fname.to_owned(), Hash256(hash)));
+
+        reader.seek_relative(skip as i64)?;
+        pos = next_pos;
+    }
+
+    if pos != payload_end {
+        return Err(DbError::Corruption(format!(
+            "unexpected .ttape end offset {pos} (expected {payload_end})"
+        )));
+    }
+    Ok(segments)
+}
+
+#[cfg(test)]
+type AfterTapeAtomicSyncHook = Box<dyn FnMut(&Path, &Path) -> Result<()>>;
+
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_TAPE_HARD_LINK_ERROR: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+    static AFTER_TAPE_ATOMIC_SYNC_HOOK: std::cell::RefCell<Option<AfterTapeAtomicSyncHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_forced_tape_hard_link_error_for_test<R>(
+    kind: std::io::ErrorKind,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<std::io::ErrorKind>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_TAPE_HARD_LINK_ERROR.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = FORCE_TAPE_HARD_LINK_ERROR.with(|slot| slot.replace(Some(kind)));
+    let _restore = Restore(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_after_tape_atomic_sync_hook_for_test<R>(
+    hook: impl FnMut(&Path, &Path) -> Result<()> + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<AfterTapeAtomicSyncHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_TAPE_ATOMIC_SYNC_HOOK.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = AFTER_TAPE_ATOMIC_SYNC_HOOK.with(|slot| slot.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(prev);
+    f()
+}
+
+#[cfg(test)]
+fn fire_after_tape_atomic_sync_hook(dest: &Path, tmp: &Path) -> Result<()> {
+    AFTER_TAPE_ATOMIC_SYNC_HOOK.with(|slot| {
+        if let Some(ref mut cb) = *slot.borrow_mut() {
+            cb(dest, tmp)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn try_hard_link_tape(source: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = FORCE_TAPE_HARD_LINK_ERROR.with(|slot| slot.get()) {
+        return Err(std::io::Error::new(kind, "injected tape hard_link failure"));
+    }
+    fs::hard_link(source, dest)
+}
+
+/// Shared atomic tape-file writer used by both `write_tape_archive_with_hashes` and the
+/// no-hard-link put-aside copy path: creates `.tape-<16 hex of BLAKE3(file_name)>.tmp` with
+/// `File::create`, syncs its data, renames it into place, and syncs the parent directory.
+pub(crate) fn write_tape_file_atomically(
+    dest: &Path,
+    write_body: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let fname = dest
+        .file_name()
+        .ok_or_else(|| DbError::InvalidArgument("tape path has no valid file name".into()))?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let digest = blake3::hash(fname.as_encoded_bytes());
+    let mut hex16 = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex16, "{b:02x}");
+    }
+    let tmp = parent.join(format!(".tape-{hex16}.tmp"));
+    let write_res = (|| -> Result<()> {
+        let mut f = File::create(&tmp)?;
+        write_body(&mut f)?;
+        f.sync_data()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(test)]
+    fire_after_tape_atomic_sync_hook(dest, &tmp)?;
+    fs::rename(&tmp, dest)?;
+    if let Ok(d) = crate::storage::kernel_io::DirSync::open(parent) {
+        d.sync_all()?;
+    }
+    Ok(())
+}
+
+fn files_equal_bytes(a: &Path, b: &Path, expected_len: u64) -> std::io::Result<bool> {
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let mut buf_b = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let na = fa.read(&mut buf_a)?;
+        if na == 0 {
+            let nb = fb.read(&mut buf_b[..1])?;
+            return Ok(nb == 0 && total == expected_len);
+        }
+        let mut filled = 0;
+        while filled < na {
+            let nb = fb.read(&mut buf_b[filled..na])?;
+            if nb == 0 {
+                return Ok(false);
+            }
+            filled += nb;
+        }
+        if buf_a[..na] != buf_b[..na] {
+            return Ok(false);
+        }
+        total = total.saturating_add(na as u64);
+    }
+}
+
+fn same_tape_file_or_content(source: &Path, orig_len: u64, candidate: &Path) -> bool {
+    if crate::storage::backup::same_file(source, candidate).unwrap_or(false) {
+        return true;
+    }
+    let Ok(cmeta) = fs::metadata(candidate) else {
+        return false;
+    };
+    if !cmeta.is_file() || cmeta.len() != orig_len {
+        return false;
+    }
+    match (tape_segment_entries(source), tape_segment_entries(candidate)) {
+        (Ok(src_entries), Ok(cand_entries)) => {
+            if src_entries.is_empty() && cand_entries.is_empty() {
+                files_equal_bytes(source, candidate, orig_len).unwrap_or(false)
+            } else {
+                src_entries == cand_entries
+            }
+        }
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+        (Err(_), Err(_)) => files_equal_bytes(source, candidate, orig_len).unwrap_or(false),
+    }
+}
+
+/// Put an existing tape file aside in the same folder under `<stem><tag>[.<n>][.<ext>]` via
+/// hard link (or an atomic synced copy via `.tape-<16hex>.tmp` when hard links are unavailable),
+/// reusing an existing candidate when it is the same file or has equal length and matching
+/// content (same `tape_segment_entries` when both are readable, else byte-for-byte equal), then
+/// sync the folder.
+pub(crate) fn put_aside_tape_file(
+    source: &Path,
+    orig_len: u64,
+    tag: &str,
+) -> Result<(PathBuf, String)> {
+    let orig_fname = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| DbError::InvalidArgument("tape path has no valid file name".into()))?;
+    let parent = source
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    for counter in 0u64.. {
+        let candidate_name =
+            format_tape_sibling_name(orig_fname, tag, counter, MAX_TAPE_SIBLING_NAME_BYTES);
+        let candidate_path = parent.join(&candidate_name);
+        match try_hard_link_tape(source, &candidate_path) {
+            Ok(()) => {
+                crate::storage::kernel_io::sync_dir(parent)?;
+                return Ok((candidate_path, candidate_name));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if same_tape_file_or_content(source, orig_len, &candidate_path) {
+                    crate::storage::kernel_io::sync_dir(parent)?;
+                    return Ok((candidate_path, candidate_name));
+                }
+            }
+            Err(_) => {
+                match fs::metadata(&candidate_path) {
+                    Ok(_) => {
+                        if same_tape_file_or_content(source, orig_len, &candidate_path) {
+                            crate::storage::kernel_io::sync_dir(parent)?;
+                            return Ok((candidate_path, candidate_name));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        write_tape_file_atomically(&candidate_path, |dst| {
+                            let mut src = File::open(source)?;
+                            let copied = std::io::copy(&mut src, dst)?;
+                            if copied != orig_len {
+                                return Err(DbError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "short tape copy for '{}': copied {copied} of {orig_len} bytes",
+                                        source.display()
+                                    ),
+                                )));
+                            }
+                            Ok(())
+                        })?;
+                        crate::storage::kernel_io::sync_dir(parent)?;
+                        return Ok((candidate_path, candidate_name));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    Err(DbError::Storage(
+        "exhausted put-aside tape file name counters".into(),
+    ))
 }
 
 /// Write a WORM sequential `.ttape` cold-archive container from `(relative_path, raw_bytes)` entries.
@@ -1433,6 +1949,7 @@ fn scan_and_verify_tape_entries<V: TapeEntryVisitor>(
         blake3_verified: metas.len(),
         healthy: true,
         entry_names: names,
+        previous_tape_path: None,
     };
     Ok((report, metas))
 }
@@ -2453,6 +2970,388 @@ mod tests {
 
         assert!(verify_tape_archive(&tape).is_err());
         assert!(read_and_verify_tape_archive(&tape).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier_manager_round_trips_tape_apply_steps_and_clears_non_tape() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tier_apply_steps_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut tm = TierManager::open(&dir).unwrap();
+        let rec = SegmentTierRecord {
+            segment_id: 7,
+            file_name: "seg_00000007.tseg".into(),
+            tier: StorageTier::ArchiveTape,
+            min_start_ns: 100,
+            max_start_ns: 200,
+            size_bytes: 512,
+            row_count: 3,
+            cold_key: None,
+            tape_path: Some(dir.join("a.ttape").to_string_lossy().into_owned()),
+            updated_ns: 300,
+        };
+        tm.records.insert(7, rec);
+        tm.tape_hashes.insert(7, Hash256([0xAB; 32]));
+        tm.tape_apply_steps
+            .insert(7, [2, 42, 1025, 1_750_000_000_000_000_000]);
+        tm.save().unwrap();
+
+        let raw_json = fs::read_to_string(dir.join("TIER_MANIFEST.json")).unwrap();
+        assert!(raw_json.contains("\"offload_apply\""));
+
+        let reopened = TierManager::open(&dir).unwrap();
+        assert_eq!(
+            reopened.tape_apply_steps.get(&7),
+            Some(&[2, 42, 1025, 1_750_000_000_000_000_000])
+        );
+        assert_eq!(reopened.tape_hashes.get(&7), Some(&Hash256([0xAB; 32])));
+
+        // Changing tier back to Hot omits offload_apply on next save.
+        let mut tm2 = reopened;
+        tm2.records.get_mut(&7).unwrap().tier = StorageTier::Hot;
+        tm2.save().unwrap();
+        let reopened2 = TierManager::open(&dir).unwrap();
+        assert!(!reopened2.tape_apply_steps.contains_key(&7));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_tape_sibling_name_caps_235_bytes_avoids_dot_dot_and_fixes_spelling() {
+        // 249-byte .ttape name -> shortened stem stays <= 235 bytes with extension intact.
+        let long_ttape = format!("{}.ttape", "x".repeat(243));
+        assert_eq!(long_ttape.len(), 249);
+        let n0 = format_tape_sibling_name(
+            &long_ttape,
+            ".before-1750000000000000000",
+            0,
+            MAX_TAPE_SIBLING_NAME_BYTES,
+        );
+        assert!(n0.len() <= 235, "len={}", n0.len());
+        assert!(n0.ends_with(".before-1750000000000000000.ttape"));
+        assert!(!n0.contains(".."));
+
+        let n1 = format_tape_sibling_name(
+            &long_ttape,
+            ".before-1750000000000000000",
+            1,
+            MAX_TAPE_SIBLING_NAME_BYTES,
+        );
+        assert!(n1.len() <= 235, "len={}", n1.len());
+        assert!(n1.ends_with(".before-1750000000000000000.1.ttape"));
+        assert!(!n1.contains(".."));
+
+        let again = format_tape_sibling_name(
+            &long_ttape,
+            ".again-99-1025",
+            0,
+            MAX_TAPE_SIBLING_NAME_BYTES,
+        );
+        assert!(again.len() <= 235, "len={}", again.len());
+        assert!(again.ends_with(".again-99-1025.ttape"));
+        assert!(!again.contains(".."));
+
+        // Dot right at the truncation cut must be stripped so `..` never appears.
+        // Tag ".before-11-1025" (15) + ".ttape" (6) = 21 -> max_stem = 214 -> byte 213 is '.'.
+        let dot_cut = format!("{}.{}.ttape", "b".repeat(213), "c".repeat(20));
+        let cut_out = format_tape_sibling_name(
+            &dot_cut,
+            ".before-11-1025",
+            0,
+            MAX_TAPE_SIBLING_NAME_BYTES,
+        );
+        assert!(cut_out.len() <= 235);
+        assert!(!cut_out.contains(".."), "must not contain ..: {cut_out}");
+        assert!(is_tape_sibling_name_for(&dot_cut, ".before-11-1025", &cut_out));
+
+        // No extension -> no trailing dot.
+        let no_ext = format_tape_sibling_name(
+            "archive",
+            ".before-5-1025",
+            0,
+            MAX_TAPE_SIBLING_NAME_BYTES,
+        );
+        assert_eq!(no_ext, "archive.before-5-1025");
+        assert!(!no_ext.ends_with('.'));
+        let no_ext_1 = format_tape_sibling_name(
+            "archive",
+            ".before-5-1025",
+            1,
+            MAX_TAPE_SIBLING_NAME_BYTES,
+        );
+        assert_eq!(no_ext_1, "archive.before-5-1025.1");
+        assert!(is_tape_sibling_name_for("archive", ".before-5-1025", &no_ext));
+        assert!(is_tape_sibling_name_for("archive", ".before-5-1025", &no_ext_1));
+        assert!(!is_tape_sibling_name_for("archive", ".before-5-1025", "archive.before-6-1025"));
+
+        // Multi-byte UTF-8 stem truncation never splits a code point.
+        let utf8_name = format!("{}.ttape", "\u{00e9}".repeat(125));
+        let utf8_out = format_tape_sibling_name(
+            &utf8_name,
+            ".before-10-1025",
+            0,
+            MAX_TAPE_SIBLING_NAME_BYTES,
+        );
+        assert!(utf8_out.len() <= 235);
+        assert!(utf8_out.ends_with(".before-10-1025.ttape"));
+
+        // Spelled sibling replaces the last occurrence of the file name (including trailing `/`).
+        assert_eq!(
+            spelled_sibling("a.ttape", "a.ttape", "a.before-1.ttape"),
+            "a.before-1.ttape"
+        );
+        assert_eq!(
+            spelled_sibling("a.ttape/", "a.ttape", "a.before-1.ttape"),
+            "a.before-1.ttape"
+        );
+        assert_eq!(
+            spelled_sibling("dir/a.ttape/", "a.ttape", "a.before-1.ttape"),
+            "dir/a.before-1.ttape"
+        );
+        assert_eq!(
+            spelled_sibling("a.ttape/a.ttape", "a.ttape", "a.before-1.ttape"),
+            "a.ttape/a.before-1.ttape"
+        );
+        assert_eq!(
+            spelled_sibling("nov/spans.ttape", "spans.ttape", "spans.before-1.ttape"),
+            "nov/spans.before-1.ttape"
+        );
+        assert_eq!(
+            spelled_sibling("sub/./alt.ttape", "alt.ttape", "alt.before-1.ttape"),
+            "sub/./alt.before-1.ttape"
+        );
+    }
+
+    #[test]
+    fn tape_segment_entries_reads_segments_and_rejects_corrupt_headers() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tape_entries_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Archive with segments + chunks stops at chunks/.
+        let t_with_chunks = dir.join("with_chunks.ttape");
+        let seg1 = b"segment-one-bytes".to_vec();
+        let seg2 = b"segment-two-bytes".to_vec();
+        write_tape_archive(
+            &t_with_chunks,
+            &[
+                ("segments/seg_00000001.tseg".into(), seg1.clone()),
+                ("segments/seg_00000002.tseg".into(), seg2.clone()),
+                ("chunks/pack_00000001.pak".into(), b"pack-bytes".to_vec()),
+            ],
+        )
+        .unwrap();
+        let got = tape_segment_entries(&t_with_chunks).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ("seg_00000001.tseg".into(), Hash256(blake3::hash(&seg1))),
+                ("seg_00000002.tseg".into(), Hash256(blake3::hash(&seg2))),
+            ]
+        );
+
+        // 2. Retention-style archive with segments only reaches file_len - 8.
+        let t_ret = dir.join("ret.ttape");
+        write_tape_archive(
+            &t_ret,
+            &[("segments/seg_00000003.tseg".into(), seg1.clone())],
+        )
+        .unwrap();
+        assert_eq!(
+            tape_segment_entries(&t_ret).unwrap(),
+            vec![("seg_00000003.tseg".into(), Hash256(blake3::hash(&seg1)))]
+        );
+
+        // 3. Chunks-only archive (0 segments) returns Ok(empty).
+        let t_chunks_only = dir.join("chunks_only.ttape");
+        write_tape_archive(
+            &t_chunks_only,
+            &[("chunks/pack_00000001.pak".into(), b"pack".to_vec())],
+        )
+        .unwrap();
+        assert!(tape_segment_entries(&t_chunks_only).unwrap().is_empty());
+
+        // 4. Empty archive (0 entries) returns Ok(empty).
+        let t_empty = dir.join("empty.ttape");
+        write_tape_archive(&t_empty, &[]).unwrap();
+        assert!(tape_segment_entries(&t_empty).unwrap().is_empty());
+
+        // 5. Flipping byte 16 or byte 17 returns Err.
+        let orig = fs::read(&t_with_chunks).unwrap();
+        for pos in [16usize, 17usize] {
+            let mut flipped = orig.clone();
+            flipped[pos] ^= 0x01;
+            let p = dir.join(format!("flip_{pos}.ttape"));
+            fs::write(&p, &flipped).unwrap();
+            assert!(
+                tape_segment_entries(&p).is_err(),
+                "flipping byte {pos} must make tape unreadable"
+            );
+        }
+
+        // 6. Entry name length > 4096 returns the length-limit error (archive carries all 4,097
+        //    entry-name bytes so it would succeed without the cap).
+        let long_entry = format!(
+            "segments/{}.tseg",
+            "a".repeat(4097 - "segments/".len() - ".tseg".len())
+        );
+        assert_eq!(long_entry.len(), 4097);
+        let p_long = dir.join("varint_over_4096.ttape");
+        write_tape_archive(&p_long, &[(long_entry, b"seg".to_vec())]).unwrap();
+        let err = tape_segment_entries(&p_long).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid .ttape entry name length 4097"),
+            "expected entry name length-limit error, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_aside_tape_file_reuses_same_file_or_content_and_copies_atomically_on_link_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_put_aside_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.ttape");
+        let payload = b"opaque-tape-bytes-12345";
+        fs::write(&src, payload).unwrap();
+
+        // 1. First hard link creates a.before-3-1025.ttape.
+        let (p1, n1) = put_aside_tape_file(&src, payload.len() as u64, ".before-3-1025").unwrap();
+        assert_eq!(n1, "a.before-3-1025.ttape");
+        assert!(crate::storage::backup::same_file(&src, &p1).unwrap());
+
+        // 2. Calling again with the same source + tag sees same_file and reuses it without .1.
+        let (p2, n2) = put_aside_tape_file(&src, payload.len() as u64, ".before-3-1025").unwrap();
+        assert_eq!(p2, p1);
+        assert_eq!(n2, n1);
+        assert!(!dir.join("a.before-3-1025.1.ttape").exists());
+
+        // 3. Replacing src with a new file (different content) advances to .1.
+        let src_tmp = dir.join("a.new.tmp");
+        let payload2 = b"different-tape-bytes-67890";
+        fs::write(&src_tmp, payload2).unwrap();
+        fs::rename(&src_tmp, &src).unwrap();
+        let (p3, n3) = put_aside_tape_file(&src, payload2.len() as u64, ".before-3-1025").unwrap();
+        assert_eq!(n3, "a.before-3-1025.1.ttape");
+        assert_eq!(fs::read(&p3).unwrap(), payload2);
+        assert_eq!(fs::read(&p1).unwrap(), payload);
+
+        // 4. When hard_link fails (e.g. Unsupported), atomic temp copy creates candidate cleanly,
+        //    and a second call reuses it via equal length + matching content without creating .1.
+        let (p4, n4) = with_forced_tape_hard_link_error_for_test(
+            std::io::ErrorKind::Unsupported,
+            || put_aside_tape_file(&src, payload2.len() as u64, ".before-4-1025"),
+        )
+        .unwrap();
+        assert_eq!(n4, "a.before-4-1025.ttape");
+        assert_eq!(fs::read(&p4).unwrap(), payload2);
+        assert!(!crate::storage::backup::same_file(&src, &p4).unwrap());
+
+        let (p5, n5) = with_forced_tape_hard_link_error_for_test(
+            std::io::ErrorKind::Unsupported,
+            || put_aside_tape_file(&src, payload2.len() as u64, ".before-4-1025"),
+        )
+        .unwrap();
+        assert_eq!(p5, p4);
+        assert_eq!(n5, n4);
+        assert!(!dir.join("a.before-4-1025.1.ttape").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_aside_tape_file_equal_length_single_segment_tapes_get_dot_1() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_put_aside_eq_len_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let t1 = dir.join("t1.ttape");
+        let t2 = dir.join("t2.ttape");
+        let t3 = dir.join("t3.ttape");
+        let payload1 = vec![b'A'; 128];
+        let payload2 = vec![b'B'; 128];
+        write_tape_archive(&t1, &[("segments/seg_00000001.tseg".into(), payload1)]).unwrap();
+        write_tape_archive(&t2, &[("segments/seg_00000002.tseg".into(), payload2.clone())]).unwrap();
+        write_tape_archive(&t3, &[("segments/seg_00000001.tseg".into(), payload2)]).unwrap();
+
+        let bytes1 = fs::read(&t1).unwrap();
+        let bytes2 = fs::read(&t2).unwrap();
+        let bytes3 = fs::read(&t3).unwrap();
+        assert_eq!(bytes1.len(), bytes2.len(), "tapes must have equal length");
+        assert_eq!(bytes1.len(), bytes3.len(), "tapes must have equal length");
+        assert_eq!(
+            &bytes1[bytes1.len() - 8..],
+            &bytes2[bytes2.len() - 8..],
+            "single-segment equal-length tapes share identical trailing 8 bytes"
+        );
+        assert_eq!(
+            &bytes1[bytes1.len() - 8..],
+            &bytes3[bytes3.len() - 8..],
+            "single-segment equal-length tapes share identical trailing 8 bytes"
+        );
+
+        let src = dir.join("reuse.ttape");
+        fs::write(&src, &bytes1).unwrap();
+        let (p1, n1) = put_aside_tape_file(&src, bytes1.len() as u64, ".before-7-1025").unwrap();
+        assert_eq!(n1, "reuse.before-7-1025.ttape");
+        assert_eq!(fs::read(&p1).unwrap(), bytes1);
+
+        // Replace reuse.ttape with a different tape of identical length and trailing 8 bytes:
+        // .before-7-1025 is already taken by tape 1, so tape 2 must get .1.
+        let src_tmp = dir.join("reuse.new.tmp");
+        fs::write(&src_tmp, &bytes2).unwrap();
+        fs::rename(&src_tmp, &src).unwrap();
+        let (p2, n2) = put_aside_tape_file(&src, bytes2.len() as u64, ".before-7-1025").unwrap();
+        assert_eq!(n2, "reuse.before-7-1025.1.ttape");
+        assert_eq!(fs::read(&p2).unwrap(), bytes2);
+        assert_eq!(fs::read(&p1).unwrap(), bytes1);
+
+        // Same segment name as tape 1 with a different hash must also advance to .2.
+        fs::write(&src_tmp, &bytes3).unwrap();
+        fs::rename(&src_tmp, &src).unwrap();
+        let (p3, n3) = put_aside_tape_file(&src, bytes3.len() as u64, ".before-7-1025").unwrap();
+        assert_eq!(n3, "reuse.before-7-1025.2.ttape");
+        assert_eq!(fs::read(&p3).unwrap(), bytes3);
+
+        // Retrying tape 3 via forced copy reuses .2 without creating .3.
+        let (p4, n4) = with_forced_tape_hard_link_error_for_test(
+            std::io::ErrorKind::Unsupported,
+            || put_aside_tape_file(&src, bytes3.len() as u64, ".before-7-1025"),
+        )
+        .unwrap();
+        assert_eq!(p4, p3);
+        assert_eq!(n4, n3);
+        assert!(!dir.join("reuse.before-7-1025.3.ttape").exists());
+
+        // Two different non-.ttape files of equal length and identical trailing 8 bytes must also
+        // advance to .1 via byte-for-byte comparison.
+        let opaque = dir.join("opaque.ttape");
+        let o1 = b"alpha-body-SAME-TAIL";
+        let o2 = b"bravo-body-SAME-TAIL";
+        assert_eq!(o1.len(), o2.len());
+        assert_eq!(&o1[o1.len() - 8..], &o2[o2.len() - 8..]);
+        fs::write(&opaque, o1).unwrap();
+        let (op1, on1) = put_aside_tape_file(&opaque, o1.len() as u64, ".before-8-1025").unwrap();
+        assert_eq!(on1, "opaque.before-8-1025.ttape");
+        let opaque_tmp = dir.join("opaque.new.tmp");
+        fs::write(&opaque_tmp, o2).unwrap();
+        fs::rename(&opaque_tmp, &opaque).unwrap();
+        let (op2, on2) = put_aside_tape_file(&opaque, o2.len() as u64, ".before-8-1025").unwrap();
+        assert_eq!(on2, "opaque.before-8-1025.1.ttape");
+        assert_eq!(fs::read(&op1).unwrap(), o1);
+        assert_eq!(fs::read(&op2).unwrap(), o2);
 
         let _ = fs::remove_dir_all(&dir);
     }

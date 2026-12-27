@@ -2712,6 +2712,21 @@ impl BranchCatalog {
             .collect()
     }
 
+    /// Fallible listing of `(tenant_id, name, branch_id)` for all branches, sorted.
+    pub(crate) fn try_list_all_branch_keys(&self) -> Result<Vec<(String, String, [u8; 16])>> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<(String, String, [u8; 16])> = g
+            .branches
+            .values()
+            .map(|m| (m.tenant_id.clone(), m.name.clone(), m.branch_id))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
     /// List active branches belonging to an ordered list of tenant keys (deduplicated by branch
     /// name, with earlier tenant keys taking precedence over later legacy fallback keys).
     pub fn list_branches_for_tenants(&self, tenants: &[&str]) -> Vec<BranchSummary> {
