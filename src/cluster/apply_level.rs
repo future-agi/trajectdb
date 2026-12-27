@@ -1032,7 +1032,15 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    over those names, matching `= true` for bare text truthiness, answering grouped key
 ///    expressions from the first row, using `span_attr_value` on unflushed spans, leaving the
 ///    fast path on segments with `incomplete_attr_index()` for dotted/`$` keys, hydrating
-///    non-inline keys in top-N `ORDER BY` and single-node migrations).
+///    non-inline keys in top-N `ORDER BY` and single-node migrations), and resolves dotted span
+///    attribute map names in `JOIN`s involving `spans` (reading `<prefix>.attributes` for span
+///    aliases in `ComparisonSources::span_names` and plain `attributes` when `FROM` is `spans`,
+///    gating `<prefix>.attrs_*` added-column fallback on `allow_added_col_fallback`, scoping
+///    left-side prefilters, evaluating right-only `ON` attribute-map conditions uncut on merged
+///    right rows, preserving written dotted attribute column names with case-sensitive
+///    deduplication on pushed right `spans` projections, and falling back from narrow left
+///    `spans` join scans for non-promoted dotted attribute names while reading promoted keys in
+///    `compact_span_row_for_join_cols`).
 ///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
 /// the v1.13.2 planner hint, materialized view rewrite, fast-path, segment-prefilter,
@@ -1683,9 +1691,9 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 /// Returns `true` when dotted span attribute names (`attributes.<key>`, `attrs_string.<key>`,
 /// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) must
 /// preserve pre-level-3 (`v1.13.2`) planner hint, materialized view auto-rewrite, flushed-segment
-/// prefilter, prefix-priority dotted attribute extraction, and whole-row evaluation / comparison /
-/// sorting / aggregation / span `DELETE` behaviour on this thread or on a scoped worker executing
-/// on its behalf.
+/// prefilter, prefix-priority dotted attribute extraction, and whole-row / `JOIN` evaluation /
+/// comparison / sorting / aggregation / span `DELETE` behaviour on this thread or on a scoped
+/// worker executing on its behalf.
 ///
 /// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
 /// and Multi-Raft entries at or above [`LEVEL_DOTTED_ATTR_ROW_PATH`].

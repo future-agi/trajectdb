@@ -22210,6 +22210,15 @@ thread_local! {
 }
 
 #[derive(Clone)]
+struct JoinAttrMapScope {
+    /// Table names / aliases of `spans` participants in the `JOIN` (`ComparisonSources::span_names`).
+    span_names: Vec<String>,
+    /// Whether `FROM` is `spans` (`ComparisonSources::bare_spans`), allowing unqualified map names
+    /// to read the left table's plain `attributes` column.
+    bare_spans: bool,
+}
+
+#[derive(Clone)]
 #[cfg_attr(not(test), derive(Default))]
 struct AttrMapEvalState {
     delete_preds: Vec<VecPred>,
@@ -22222,6 +22231,9 @@ struct AttrMapEvalState {
     /// the map's name. Always `true` for span `DELETE`; `true` for `SELECT` only outside a
     /// cluster log entry (`forwarded_apply_level().is_none()`).
     allow_added_col_fallback: bool,
+    /// `Some(...)` during a `SELECT` with a `JOIN` in which `spans` takes part, restricting
+    /// prefixed attr-map lookup to `span_names` and unqualified lookup to `bare_spans`.
+    join_scope: Option<JoinAttrMapScope>,
     /// Cached `(pred, opposite_pred)` pairs for single-row attr-map comparisons.
     cmp_cache: AttrMapCmpCache,
     #[cfg(test)]
@@ -22236,6 +22248,7 @@ impl Default for AttrMapEvalState {
             delete_row_expr: None,
             group_keys: Vec::new(),
             allow_added_col_fallback: false,
+            join_scope: None,
             cmp_cache: AttrMapCmpCache::default(),
             #[cfg(test)]
             compile_counter: ATTR_MAP_CMP_COMPILE_COUNTER.with(|slot| slot.borrow().clone()),
@@ -29618,10 +29631,9 @@ fn is_heavy_span_col(col: &str) -> bool {
 
 /// Canonical multi-tenant / prompt / gateway attribute keys promoted to first-class virtual SQL columns
 /// on BOTH the fast columnar path (`ShreddedAttrBlock`) AND the full-row path (`span_to_row`)!
-fn is_promoted_span_attr(col: &str) -> bool {
-    let bare = col.rsplit('.').next().unwrap_or(col);
+fn is_exact_promoted_span_attr(key: &str) -> bool {
     matches!(
-        bare.to_ascii_lowercase().as_str(),
+        key,
         "project_id"
             | "org_id"
             | "workspace_id"
@@ -29636,6 +29648,11 @@ fn is_promoted_span_attr(col: &str) -> bool {
             | "cache_hit"
             | "fallback_used"
     )
+}
+
+fn is_promoted_span_attr(col: &str) -> bool {
+    let bare = col.rsplit('.').next().unwrap_or(col);
+    is_exact_promoted_span_attr(&bare.to_ascii_lowercase())
 }
 
 fn inspect_expr_for_fast_path(
@@ -32348,10 +32365,11 @@ fn name_starts_with_key_ci(name: &str, key: &str) -> bool {
         && name[..key.len()].eq_ignore_ascii_case(key)
 }
 
-fn attr_map_key_parts_with(
-    name: &str,
+fn attr_map_key_parts_in_scope<'a>(
+    name: &'a str,
+    join_scope: Option<&JoinAttrMapScope>,
     mut starts_with_row_key: impl FnMut(&str) -> bool,
-) -> Option<(&str, &str)> {
+) -> Option<(&'a str, &'a str, &'a str)> {
     if !name.contains('.') {
         return None;
     }
@@ -32374,20 +32392,34 @@ fn attr_map_key_parts_with(
             } else {
                 &name[..seg_start - 1]
             };
-            let prefix_ok = if is_virtual_map && prefix.is_empty() {
-                true
-            } else if prefix.is_empty() {
-                false
-            } else if !prefix.contains('.') {
-                true
-            } else {
-                prefix.split('.').all(|p| !p.is_empty())
-                    && prefix.rsplit('.').next().is_some_and(is_spans_table_alias)
+            let prefix_ok = match join_scope {
+                Some(scope) => {
+                    if prefix.is_empty() {
+                        is_virtual_map && scope.bare_spans
+                    } else {
+                        scope
+                            .span_names
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(prefix))
+                    }
+                }
+                None => {
+                    if is_virtual_map && prefix.is_empty() {
+                        true
+                    } else if prefix.is_empty() {
+                        false
+                    } else if !prefix.contains('.') {
+                        true
+                    } else {
+                        prefix.split('.').all(|p| !p.is_empty())
+                            && prefix.rsplit('.').next().is_some_and(is_spans_table_alias)
+                    }
+                }
             };
             if prefix_ok {
                 let key = &name[dot_idx + 1..];
                 if !key.is_empty() && key != "*" {
-                    return Some((seg, key));
+                    return Some((prefix, seg, key));
                 }
             }
             return None;
@@ -32395,6 +32427,13 @@ fn attr_map_key_parts_with(
         seg_start = dot_idx + 1;
     }
     None
+}
+
+fn attr_map_key_parts_with(
+    name: &str,
+    starts_with_row_key: impl FnMut(&str) -> bool,
+) -> Option<(&str, &str)> {
+    attr_map_key_parts_in_scope(name, None, starts_with_row_key).map(|(_, seg, key)| (seg, key))
 }
 
 fn attr_map_key_with(
@@ -32416,8 +32455,13 @@ fn is_valid_attr_map_prefix(prefix: &str) -> bool {
     }
 }
 
+fn is_attr_map_segment_or_projected(rest: &str, allow_attributes: bool) -> bool {
+    let head = rest.split_once('.').map_or(rest, |(h, _)| h);
+    is_virtual_attr_map_name(head) || (allow_attributes && head.eq_ignore_ascii_case("attributes"))
+}
+
 fn is_ignored_attr_map_row_key(key: &str, row: &RowMap) -> bool {
-    if is_virtual_attr_map_name(key) {
+    if is_attr_map_segment_or_projected(key, false) {
         return true;
     }
     let Some((prefix, last)) = key.rsplit_once('.') else {
@@ -32430,6 +32474,30 @@ fn is_ignored_attr_map_row_key(key: &str, row: &RowMap) -> bool {
         let qual_sid = format!("{prefix}.span_id");
         return row.contains_key(&qual_sid)
             || row.keys().any(|k| k.eq_ignore_ascii_case(&qual_sid));
+    }
+    false
+}
+
+fn is_ignored_attr_map_row_key_in_scope(
+    key: &str,
+    row: &RowMap,
+    join_scope: Option<&JoinAttrMapScope>,
+) -> bool {
+    let Some(scope) = join_scope else {
+        return is_ignored_attr_map_row_key(key, row);
+    };
+    if scope.bare_spans && is_attr_map_segment_or_projected(key, false) {
+        return true;
+    }
+    for sn in &scope.span_names {
+        if key.len() > sn.len()
+            && key.is_char_boundary(sn.len())
+            && key.as_bytes()[sn.len()] == b'.'
+            && key[..sn.len()].eq_ignore_ascii_case(sn)
+            && is_attr_map_segment_or_projected(&key[sn.len() + 1..], true)
+        {
+            return true;
+        }
     }
     false
 }
@@ -32451,6 +32519,40 @@ fn attr_map_key<'a>(name: &'a str, row: &RowMap) -> Option<&'a str> {
     attr_map_key_parts(name, row).map(|(_, key)| key)
 }
 
+/// Like [`attr_map_key_parts`], honoring `attr_maps.join_scope` when evaluating a `JOIN` row.
+/// Returns `(lookup_prefix, map_seg, key)` where `lookup_prefix` is `Some(<span_prefix>)` for
+/// qualified names in a `JOIN` and `None` for single-table span queries or bare names in a
+/// `JOIN` when `FROM` is `spans`.
+fn attr_map_key_parts_in_state<'a>(
+    name: &'a str,
+    row: &RowMap,
+    attr_maps: &AttrMapEvalState,
+) -> Option<(Option<&'a str>, &'a str, &'a str)> {
+    let scope = attr_maps.join_scope.as_ref();
+    let (prefix, map_seg, key) = attr_map_key_parts_in_scope(name, scope, |n| {
+        row.keys().any(|k| {
+            !is_ignored_attr_map_row_key_in_scope(k, row, scope) && name_starts_with_key_ci(n, k)
+        })
+    })?;
+    // In a single-table span query (`join_scope` is `None`), rows store span attributes under
+    // plain `attributes` regardless of table/schema prefix; in a `JOIN`, prefixed names read
+    // `<prefix>.attributes` while bare names (`bare_spans`) read plain `attributes`.
+    let lookup_prefix = if scope.is_some() && !prefix.is_empty() {
+        Some(prefix)
+    } else {
+        None
+    };
+    Some((lookup_prefix, map_seg, key))
+}
+
+fn attr_map_key_in_state<'a>(
+    name: &'a str,
+    row: &RowMap,
+    attr_maps: &AttrMapEvalState,
+) -> Option<(Option<&'a str>, &'a str)> {
+    attr_map_key_parts_in_state(name, row, attr_maps).map(|(pfx, _, key)| (pfx, key))
+}
+
 fn lookup_attr_map_value<'a>(row: &'a RowMap, key: &str) -> Option<&'a JsonValue> {
     if let Some(JsonValue::Object(attrs)) = row.get("attributes")
         && let Some(v) = span_attr_value(attrs, key)
@@ -32459,6 +32561,45 @@ fn lookup_attr_map_value<'a>(row: &'a RowMap, key: &str) -> Option<&'a JsonValue
     }
     let flat_key = format!("attributes->{key}");
     row.get(&flat_key)
+}
+
+fn lookup_attr_map_value_prefixed<'a>(
+    row: &'a RowMap,
+    prefix: Option<&str>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    let Some(pfx) = prefix.filter(|p| !p.is_empty()) else {
+        return lookup_attr_map_value(row, key);
+    };
+    let lookup_in_attrs_col = |attrs_col: &str| -> Option<&'a JsonValue> {
+        let attrs_val = row.get(attrs_col).or_else(|| {
+            row.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(attrs_col))
+                .map(|(_, v)| v)
+        });
+        if let Some(JsonValue::Object(attrs)) = attrs_val
+            && let Some(v) = span_attr_value(attrs, key)
+        {
+            return Some(v);
+        }
+        let flat_key = format!("{attrs_col}->{key}");
+        row.get(&flat_key).or_else(|| {
+            row.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&flat_key))
+                .map(|(_, v)| v)
+        })
+    };
+    let qual_attrs = format!("{pfx}.attributes");
+    if let Some(v) = lookup_in_attrs_col(&qual_attrs) {
+        return Some(v);
+    }
+    if pfx.contains('.') {
+        let short_attrs = format!("{}.attributes", implicit_alias(pfx));
+        if let Some(v) = lookup_in_attrs_col(&short_attrs) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 /// Extract `key` from a single added virtual attribute map cell (`attrs_string`, `attrs_number`,
@@ -32501,14 +32642,56 @@ fn lookup_added_attr_map_value(row: &RowMap, map_name: &str, key: &str) -> JsonV
     cell.map_or(JsonValue::Null, |v| lookup_added_attr_map_cell(v, key))
 }
 
-fn expr_reads_attr_map(expr: &Expr, row: Option<&RowMap>) -> bool {
+/// Look up `key` from an added `<prefix>.attrs_string`, `<prefix>.attrs_number`, or
+/// `<prefix>.attrs_bool` column in a `JOIN` row (or the bare column when `prefix` is `None`),
+/// matched case-insensitively via [`lookup_added_attr_map_cell`].
+fn lookup_added_attr_map_value_prefixed(
+    row: &RowMap,
+    prefix: Option<&str>,
+    map_name: &str,
+    key: &str,
+) -> JsonValue {
+    if !is_virtual_attr_map_name(map_name) {
+        return JsonValue::Null;
+    }
+    let Some(pfx) = prefix.filter(|p| !p.is_empty()) else {
+        return lookup_added_attr_map_value(row, map_name, key);
+    };
+    let lookup_cell = |col_name: &str| -> Option<&JsonValue> {
+        row.get(col_name).or_else(|| {
+            row.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
+                .map(|(_, v)| v)
+        })
+    };
+    let qual_col = format!("{pfx}.{map_name}");
+    if let Some(cell) = lookup_cell(&qual_col) {
+        return lookup_added_attr_map_cell(cell, key);
+    }
+    if pfx.contains('.') {
+        let short_col = format!("{}.{map_name}", implicit_alias(pfx));
+        if let Some(cell) = lookup_cell(&short_col) {
+            return lookup_added_attr_map_cell(cell, key);
+        }
+    }
+    JsonValue::Null
+}
+
+fn expr_reads_attr_map(
+    expr: &Expr,
+    row: Option<&RowMap>,
+    attr_maps: Option<&AttrMapEvalState>,
+) -> bool {
     let r = match row {
         Some(r) => r,
         None => span_default_row(),
     };
     expr_any_col(
         expr,
-        &mut |c| attr_map_key(c, r).is_some(),
+        &mut |c| match attr_maps {
+            Some(am) => attr_map_key_in_state(c, r, am).is_some(),
+            None => attr_map_key(c, r).is_some(),
+        },
         &mut |_| false,
     )
 }
@@ -46575,13 +46758,21 @@ fn execute_select_leaf_inner(
     }
     // Pass C: Convert comma joins to INNER JOIN and auto-qualify uniquely owned columns!
     normalize_comma_joins_and_qualify(db, &mut stmt, ctes);
-    if matches!(stmt.from, TableRef::Spans)
-        && stmt.joins.is_empty()
+    if !ctx.comparison_sources.span_names.is_empty()
         && !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
     {
+        let join_scope = if stmt.joins.is_empty() {
+            None
+        } else {
+            Some(JoinAttrMapScope {
+                span_names: ctx.comparison_sources.span_names.clone(),
+                bare_spans: ctx.comparison_sources.bare_spans,
+            })
+        };
         ctx.attr_maps = Some(Arc::new(AttrMapEvalState {
             allow_added_col_fallback: crate::cluster::apply_level::forwarded_apply_level()
                 .is_none(),
+            join_scope,
             ..AttrMapEvalState::default()
         }));
     }
@@ -55097,7 +55288,26 @@ fn execute_select_leaf_inner(
         && let Some(ref l_alias) = stmt.from_alias
         && let Some(left_where) = extract_alias_only_where(stmt.where_clause.as_ref(), l_alias)
     {
-        source_rows.retain(|row| eval_bool(&left_where, row, &ctx));
+        // `left_where` has had its table prefix stripped: on a `spans` left source, evaluate with
+        // single-table `attr_maps` (`join_scope: None`, preserving `allow_added_col_fallback`);
+        // on a non-`spans` left source, drop `attr_maps` so custom tables keep their exact
+        // column semantics.
+        let left_ctx_owned;
+        let left_ctx = if let Some(am) = ctx.attr_maps.as_deref() {
+            let mut cloned = ctx.clone();
+            if matches!(stmt.from, TableRef::Spans) {
+                let mut next_am = am.clone();
+                next_am.join_scope = None;
+                cloned.attr_maps = Some(Arc::new(next_am));
+            } else {
+                cloned.attr_maps = None;
+            }
+            left_ctx_owned = cloned;
+            &left_ctx_owned
+        } else {
+            &ctx
+        };
+        source_rows.retain(|row| eval_bool(&left_where, row, left_ctx));
     }
 
     // Cost-Based Multi-Table INNER JOIN Reordering (DPccp <= 12 tables, greedy fallback > 12)
@@ -55640,9 +55850,11 @@ fn execute_select_leaf_inner(
                     right_sources.already_ns_scalar_subqueries =
                         ctx.comparison_sources.already_ns_scalar_subqueries.clone();
                 }
+                let saved_attr_maps = ctx.attr_maps.take();
                 std::mem::swap(&mut ctx.comparison_sources, &mut right_sources);
                 r_rows.retain(|row| eval_bool(rw, row, &ctx));
                 std::mem::swap(&mut ctx.comparison_sources, &mut right_sources);
+                ctx.attr_maps = saved_attr_maps;
                 if let Some(err) = ctx.take_eval_error() {
                     return Err(err);
                 }
@@ -55764,22 +55976,29 @@ fn execute_select_leaf_inner(
         }
 
         // 1. Projection pushdown: request ONLY columns referenced on `jc.alias` instead of `*`!
-        let pushed_projections: Vec<SelectItem> = if !jc.using_cols.is_empty() {
-            vec![SelectItem::Wildcard]
+        let pushed_cols: Option<Vec<String>> = if !jc.using_cols.is_empty() {
+            None
         } else {
             jc.alias
                 .as_deref()
-                .and_then(|ral| collect_alias_referenced_cols(&stmt, ral))
-                .filter(|cols| !cols.is_empty())
-                .map(|cols| {
-                    cols.into_iter()
-                        .map(|c| SelectItem::Expr {
-                            expr: Expr::Column(c),
-                            alias: None,
-                        })
-                        .collect()
+                .and_then(|ral| {
+                    if matches!(jc.table, TableRef::Spans) {
+                        collect_alias_referenced_cols_for_spans(&stmt, ral)
+                    } else {
+                        collect_alias_referenced_cols(&stmt, ral)
+                    }
                 })
-                .unwrap_or_else(|| vec![SelectItem::Wildcard])
+                .filter(|cols| !cols.is_empty())
+        };
+        let pushed_projections: Vec<SelectItem> = match pushed_cols {
+            Some(ref cols) => cols
+                .iter()
+                .map(|c| SelectItem::Expr {
+                    expr: Expr::Column(c.clone()),
+                    alias: None,
+                })
+                .collect(),
+            None => vec![SelectItem::Wildcard],
         };
 
         // 2. Right-side WHERE predicate pushdown (INNER JOIN) + Trace/ID Semi-Join pushdown!
@@ -56030,7 +56249,19 @@ fn execute_select_leaf_inner(
             );
             ctx.bind_wide_sort_types_map(&right_sort_types, r_qualifier.as_deref());
         }
-        let r_cols = r_res.columns;
+        let mut r_cols = r_res.columns;
+        if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+            && matches!(jc.table, TableRef::Spans)
+            && jc.column_aliases.is_empty()
+            && let Some(ref pcols) = pushed_cols
+            && pcols.len() == r_cols.len()
+        {
+            for (out_col, written) in r_cols.iter_mut().zip(pcols.iter()) {
+                if extract_dotted_attr_col(written).is_some() {
+                    *out_col = written.clone();
+                }
+            }
+        }
         let r_rows: Vec<RowMap> = r_res
             .rows
             .into_iter()
@@ -58622,7 +58853,8 @@ fn compare_sql_pred_exprs_in_row(
     }
     let suppress_range_err = !is_equality
         && ctx.attr_maps.is_some()
-        && (expr_reads_attr_map(left, row) || expr_reads_attr_map(right, row));
+        && (expr_reads_attr_map(left, row, ctx.attr_maps.as_deref())
+            || expr_reads_attr_map(right, row, ctx.attr_maps.as_deref()));
     compare_sql_pred_exprs_in_row_inner(
         lv,
         rv,
@@ -59946,9 +60178,10 @@ fn eval_between(
     row: Option<&RowMap>,
     ctx: &EvalContext,
 ) -> JsonValue {
-    let expr_attr = ctx.attr_maps.is_some() && expr_reads_attr_map(expr, row);
-    let low_attr = ctx.attr_maps.is_some() && expr_reads_attr_map(low_expr, row);
-    let high_attr = ctx.attr_maps.is_some() && expr_reads_attr_map(high_expr, row);
+    let am_ref = ctx.attr_maps.as_deref();
+    let expr_attr = am_ref.is_some() && expr_reads_attr_map(expr, row, am_ref);
+    let low_attr = am_ref.is_some() && expr_reads_attr_map(low_expr, row, am_ref);
+    let high_attr = am_ref.is_some() && expr_reads_attr_map(high_expr, row, am_ref);
     let keep_row = expr_attr || low_attr || high_attr;
     let sup_lo = keep_row && (expr_attr || low_attr);
     let sup_hi = keep_row && (expr_attr || high_attr);
@@ -60282,14 +60515,14 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 return clone_row_value_checked(v, ctx);
             }
             if let Some(attr_maps) = ctx.attr_maps.as_deref()
-                && let Some((map_name, akey)) = attr_map_key_parts(c, row)
+                && let Some((pfx, map_name, akey)) = attr_map_key_parts_in_state(c, row, attr_maps)
             {
-                if let Some(v) = lookup_attr_map_value(row, akey) {
+                if let Some(v) = lookup_attr_map_value_prefixed(row, pfx, akey) {
                     return clone_row_value_checked(v, ctx);
                 }
                 if is_virtual_attr_map_name(map_name) {
                     return if attr_maps.allow_added_col_fallback {
-                        lookup_added_attr_map_value(row, map_name, akey)
+                        lookup_added_attr_map_value_prefixed(row, pfx, map_name, akey)
                     } else {
                         JsonValue::Null
                     };
@@ -60371,7 +60604,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             if !matches!(val, JsonValue::Null)
                 && let Some(attr_maps) = ctx.attr_maps.as_deref()
                 && let Expr::Column(c) = lhs.as_ref()
-                && attr_map_key(c, row).is_some()
+                && attr_map_key_in_state(c, row, attr_maps).is_some()
                 && let Some(res) = eval_attr_map_in_list(c, lhs, list, negated, &val, attr_maps, ctx)
             {
                 return res;
@@ -60605,7 +60838,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             if !matches!(v, JsonValue::Null)
                 && let Some(attr_maps) = ctx.attr_maps.as_deref()
                 && let Expr::Column(c) = expr.as_ref()
-                && attr_map_key(c, row).is_some()
+                && attr_map_key_in_state(c, row, attr_maps).is_some()
             {
                 let lo = eval_expr(low, row, ctx);
                 let hi = eval_expr(high, row, ctx);
@@ -60731,7 +60964,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     Err(err) => {
                         if !(is_text
                             && ctx.attr_maps.is_some()
-                            && expr_reads_attr_map(expr, Some(row)))
+                            && expr_reads_attr_map(expr, Some(row), ctx.attr_maps.as_deref()))
                         {
                             ctx.record_eval_error(err);
                         }
@@ -69842,9 +70075,9 @@ pub(crate) fn numeric_int_str_is_nonzero(s: &str) -> bool {
 #[inline]
 fn expr_val_truthy(expr: &Expr, v: &JsonValue, row: &RowMap, ctx: &EvalContext) -> bool {
     if let JsonValue::String(s) = v {
-        if ctx.attr_maps.is_some()
+        if let Some(attr_maps) = ctx.attr_maps.as_deref()
             && let Expr::Column(c) = expr
-            && attr_map_key(c, row).is_some()
+            && attr_map_key_in_state(c, row, attr_maps).is_some()
         {
             return s.eq_ignore_ascii_case("true");
         }
@@ -75461,14 +75694,14 @@ fn lookup_group_col(row: &RowMap, col: &str, ctx: &EvalContext) -> JsonValue {
             .unwrap_or(JsonValue::Null);
     }
     if let Some(attr_maps) = ctx.attr_maps.as_deref()
-        && let Some((map_name, akey)) = attr_map_key_parts(col, row)
+        && let Some((pfx, map_name, akey)) = attr_map_key_parts_in_state(col, row, attr_maps)
     {
-        if let Some(v) = lookup_attr_map_value(row, akey) {
+        if let Some(v) = lookup_attr_map_value_prefixed(row, pfx, akey) {
             return v.clone();
         }
         if is_virtual_attr_map_name(map_name) {
             return if attr_maps.allow_added_col_fallback {
-                lookup_added_attr_map_value(row, map_name, akey)
+                lookup_added_attr_map_value_prefixed(row, pfx, map_name, akey)
             } else {
                 JsonValue::Null
             };
@@ -76145,13 +76378,14 @@ fn execute_aggregation(
                 let rollup_passes_having = match &stmt.having {
                     Some(hav) => {
                         let having_row_owned;
-                        let having_row: &RowMap = if rollup_having_ctx.attr_maps.is_some()
+                        let having_row: &RowMap = if let Some(am) =
+                            rollup_having_ctx.attr_maps.as_deref()
                             && let Some(first) = sub_rows.first()
                         {
                             let mut patched: Option<RowMap> = None;
                             for ge in &resolved_gb[k..] {
                                 if let Expr::Column(c) = ge
-                                    && attr_map_key(c, first).is_some()
+                                    && attr_map_key_in_state(c, first, am).is_some()
                                     && !sub_row.contains_key(c)
                                 {
                                     patched
@@ -77497,7 +77731,11 @@ fn eval_agg_expr(
                 Err(err) => {
                     if !(is_text
                         && ctx.attr_maps.is_some()
-                        && expr_reads_attr_map(inner, group.first().copied()))
+                        && expr_reads_attr_map(
+                            inner,
+                            group.first().copied(),
+                            ctx.attr_maps.as_deref(),
+                        ))
                     {
                         ctx.record_eval_error(err);
                     }
@@ -77560,7 +77798,10 @@ fn eval_agg_expr(
             if let Some(r) = group.first()
                 && (r.contains_key(c)
                     || c.contains("->")
-                    || (ctx.attr_maps.is_some() && attr_map_key(c, r).is_some())
+                    || ctx
+                        .attr_maps
+                        .as_deref()
+                        .is_some_and(|am| attr_map_key_in_state(c, r, am).is_some())
                     || r.keys().any(|k| k.eq_ignore_ascii_case(c)))
             {
                 return Ok(lookup_group_col(r, c, ctx));
@@ -80582,14 +80823,14 @@ fn eval_order_key(
         return v_proj;
     }
     if let Some(attr_maps) = ctx.attr_maps.as_deref()
-        && let Some((map_name, akey)) = attr_map_key_parts(&ob.column, source)
+        && let Some((pfx, map_name, akey)) = attr_map_key_parts_in_state(&ob.column, source, attr_maps)
     {
-        if let Some(v) = lookup_attr_map_value(source, akey) {
+        if let Some(v) = lookup_attr_map_value_prefixed(source, pfx, akey) {
             return v.clone();
         }
         if is_virtual_attr_map_name(map_name) {
             return if attr_maps.allow_added_col_fallback {
-                lookup_added_attr_map_value(source, map_name, akey)
+                lookup_added_attr_map_value_prefixed(source, pfx, map_name, akey)
             } else {
                 JsonValue::Null
             };
@@ -111779,12 +112020,14 @@ fn eval_attr_map_binary(
     let opp_op = opposite_cmp_binop(op)?;
     let (col_name, other_expr, attr_val, flipped) = match (left, right) {
         (Expr::Column(c), other)
-            if attr_map_key(c, row).is_some() && unwrap_vec_pred_lit(other).is_some() =>
+            if attr_map_key_in_state(c, row, attr_maps).is_some()
+                && unwrap_vec_pred_lit(other).is_some() =>
         {
             (c.as_str(), other, lv, false)
         }
         (other, Expr::Column(c))
-            if attr_map_key(c, row).is_some() && unwrap_vec_pred_lit(other).is_some() =>
+            if attr_map_key_in_state(c, row, attr_maps).is_some()
+                && unwrap_vec_pred_lit(other).is_some() =>
         {
             (c.as_str(), other, rv, true)
         }
@@ -128291,13 +128534,29 @@ fn extract_alias_only_where(where_clause: Option<&Expr>, alias: &str) -> Option<
 }
 
 fn collect_alias_referenced_cols(stmt: &SelectStmt, alias: &str) -> Option<Vec<String>> {
-    collect_alias_referenced_cols_with_on_override(stmt, alias, None)
+    collect_alias_referenced_cols_inner(stmt, alias, None, false)
+}
+
+fn collect_alias_referenced_cols_for_spans(
+    stmt: &SelectStmt,
+    alias: &str,
+) -> Option<Vec<String>> {
+    collect_alias_referenced_cols_inner(stmt, alias, None, true)
 }
 
 fn collect_alias_referenced_cols_with_on_override(
     stmt: &SelectStmt,
     alias: &str,
     join_on_override: Option<(usize, Option<&Expr>)>,
+) -> Option<Vec<String>> {
+    collect_alias_referenced_cols_inner(stmt, alias, join_on_override, false)
+}
+
+fn collect_alias_referenced_cols_inner(
+    stmt: &SelectStmt,
+    alias: &str,
+    join_on_override: Option<(usize, Option<&Expr>)>,
+    exact_spans_dotted_attrs: bool,
 ) -> Option<Vec<String>> {
     let mut table_cols = Vec::new();
     let mut alias_allowed_cols = Vec::new();
@@ -128375,11 +128634,18 @@ fn collect_alias_referenced_cols_with_on_override(
         }
     }
     let pfx = format!("{}.", alias.to_ascii_lowercase());
+    let exact_dotted_active = exact_spans_dotted_attrs
+        && !crate::cluster::apply_level::legacy_dotted_attr_row_path_active();
     let mut cols: Vec<String> = Vec::new();
     for c in table_cols.into_iter().chain(alias_allowed_cols) {
         if let Some(rest) = c.to_ascii_lowercase().strip_prefix(&pfx) {
             let bare = c[pfx.len()..].to_string();
-            if !cols.iter().any(|x| x.eq_ignore_ascii_case(rest)) {
+            let dup = if exact_dotted_active && extract_dotted_attr_col(&bare).is_some() {
+                cols.iter().any(|x| x == &bare)
+            } else {
+                cols.iter().any(|x| x.eq_ignore_ascii_case(rest))
+            };
+            if !dup {
                 cols.push(bare);
             }
         }
@@ -128416,7 +128682,15 @@ fn compact_span_row_for_join_cols(
     exts: &[BuiltinColumnExtension],
 ) -> RowMap {
     let mut r = BTreeMap::new();
+    let dotted_attr_row_path = !crate::cluster::apply_level::legacy_dotted_attr_row_path_active();
     for c in cols {
+        if dotted_attr_row_path && let Some(akey) = extract_dotted_attr_col(c) {
+            let val = span_attr_value(&sp.attributes, &akey)
+                .cloned()
+                .unwrap_or(JsonValue::Null);
+            r.insert(c.clone(), val);
+            continue;
+        }
         let low = c.to_ascii_lowercase();
         let val = match low.as_str() {
             "trace_id" => JsonValue::String(sp.display_trace_id().into_owned()),
@@ -129605,7 +129879,7 @@ fn try_fast_span_self_join_agg(
             qctx.check()?;
             let ok_p = parent_pred
                 .as_ref()
-                .is_none_or(|p| eval_vec_pred_span(p, sp));
+                .is_none_or(|p| eval_vec_pred_span_for_ctx(p, sp, ctx));
             if ok_p {
                 all_parent_ids.push((sp.trace_id, sp.span_id));
                 for &kc in &parent_key_cols {
@@ -129618,7 +129892,9 @@ fn try_fast_span_self_join_agg(
             let ok_c = if same_filter {
                 ok_p
             } else {
-                child_pred.as_ref().is_none_or(|p| eval_vec_pred_span(p, sp))
+                child_pred
+                    .as_ref()
+                    .is_none_or(|p| eval_vec_pred_span_for_ctx(p, sp, ctx))
             };
             if ok_c && let Some(psid) = sp.parent_span_id {
                 let key_off = child_keys_flat.len() as u32;
@@ -130237,10 +130513,17 @@ fn try_scan_spans_left_for_join(
     let Some(ref left_alias) = stmt.from_alias else {
         return Ok(None);
     };
-    let Some(left_cols) = collect_alias_referenced_cols(stmt, left_alias) else {
+    let Some(left_cols) = collect_alias_referenced_cols_for_spans(stmt, left_alias) else {
         return Ok(None);
     };
     if left_cols.is_empty() {
+        return Ok(None);
+    }
+    if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+        && left_cols.iter().any(|c| {
+            extract_dotted_attr_col(c).is_some_and(|key| !is_exact_promoted_span_attr(&key))
+        })
+    {
         return Ok(None);
     }
     // Bail to full decode if left side references Merkle-offloaded payloads or raw attributes map
@@ -130602,7 +130885,7 @@ fn try_scan_spans_left_for_join(
 
     for sp in memtable_snap {
         if let Some(ref p) = compiled_pred
-            && !eval_vec_pred_span(p, sp)
+            && !eval_vec_pred_span_for_ctx(p, sp, ctx)
         {
             continue;
         }
@@ -131534,7 +131817,11 @@ fn execute_join(
             && !right_rows.is_empty()
         {
             let mut right_only_res: Vec<Expr> = Vec::new();
+            let mut right_only_uncut_res: Vec<Expr> = Vec::new();
             let mut cross_res: Vec<Expr> = Vec::with_capacity(residuals.len());
+            let check_uncut_attr_map =
+                !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+                    && ctx.attr_maps.is_some();
             for r_pred in residuals {
                 if expr_contains_subquery_or_volatile(&r_pred) {
                     cross_res.push(r_pred);
@@ -131550,24 +131837,41 @@ fn execute_join(
                         !is_l && is_r
                     });
                 if is_right_only {
-                    let stripped = match eff_r_alias.as_deref() {
-                        Some(al) => strip_alias_prefix_expr(&r_pred, al),
-                        None => r_pred,
-                    };
-                    right_only_res.push(stripped);
+                    let has_attr_map = check_uncut_attr_map
+                        && ctx.attr_maps.as_deref().is_some_and(|am| {
+                            let empty = RowMap::new();
+                            refs.iter()
+                                .any(|c| attr_map_key_in_state(c, &empty, am).is_some())
+                        });
+                    if has_attr_map {
+                        right_only_uncut_res.push(r_pred);
+                    } else {
+                        let stripped = match eff_r_alias.as_deref() {
+                            Some(al) => strip_alias_prefix_expr(&r_pred, al),
+                            None => r_pred,
+                        };
+                        right_only_res.push(stripped);
+                    }
                 } else {
                     cross_res.push(r_pred);
                 }
             }
-            if !right_only_res.is_empty() {
+            if !right_only_res.is_empty() || !right_only_uncut_res.is_empty() {
                 let mut filtered = Vec::with_capacity(right_rows.len());
                 for (ri, rr) in right_rows.into_iter().enumerate() {
                     if (ri & 1023) == 0 {
                         mem.check()?;
                     }
-                    if right_only_res.iter().all(|p| eval_bool(p, &rr, ctx)) {
-                        filtered.push(rr);
+                    if !right_only_res.iter().all(|p| eval_bool(p, &rr, ctx)) {
+                        continue;
                     }
+                    if !right_only_uncut_res.is_empty() {
+                        let merged = merge_into_left(RowMap::new(), &rr);
+                        if !right_only_uncut_res.iter().all(|p| eval_bool(p, &merged, ctx)) {
+                            continue;
+                        }
+                    }
+                    filtered.push(rr);
                 }
                 right_rows = filtered;
             }
@@ -148996,6 +149300,402 @@ mod tests {
     }
 
     #[test]
+    fn attr_map_join_follow_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+        use crate::model::eval::{EvalScore, ScoreSource};
+
+        let make_fixture = || {
+            let t1 = TraceId::new_random();
+            let t2 = TraceId::new_random();
+            let t3 = TraceId::new_random();
+            let sid1 = SpanId::new_random();
+
+            let mut s1 = Span {
+                trace_id: t1,
+                span_id: sid1,
+                name: "s1".into(),
+                model: "gpt-4o".into(),
+                start_ns: 1_790_100_000_000_000_000,
+                end_ns: 1_790_100_000_001_000_000,
+                ..Default::default()
+            };
+            s1.attributes.insert("region".into(), JsonValue::String("eu".into()));
+            s1.attributes.insert("project_id".into(), JsonValue::String("p1".into()));
+            s1.attributes.insert("ok".into(), JsonValue::Bool(true));
+            s1.attributes.insert("model".into(), JsonValue::String("claude-x".into()));
+
+            let mut s2 = Span {
+                trace_id: t2,
+                span_id: SpanId::new_random(),
+                parent_span_id: Some(sid1),
+                name: "s2".into(),
+                start_ns: 1_790_100_001_000_000_000,
+                end_ns: 1_790_100_001_001_000_000,
+                ..Default::default()
+            };
+            s2.attributes.insert("region".into(), JsonValue::String("eu".into()));
+
+            let mut s3 = Span {
+                trace_id: t3,
+                span_id: SpanId::new_random(),
+                name: "s3".into(),
+                start_ns: 1_790_100_002_000_000_000,
+                end_ns: 1_790_100_002_001_000_000,
+                ..Default::default()
+            };
+            s3.attributes.insert("project_id".into(), JsonValue::String("p1".into()));
+
+            let scores = [t1, t2, t3]
+                .into_iter()
+                .enumerate()
+                .map(|(i, tid)| EvalScore {
+                    score_id: format!("sc-join-lvl-{i}"),
+                    trace_id: tid,
+                    span_id: None,
+                    name: "quality".into(),
+                    value_num: Some(1.0),
+                    value_bool: None,
+                    value_cat: None,
+                    source: ScoreSource::Heuristic,
+                    evaluator_version: String::new(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    rationale: String::new(),
+                    created_ns: 1_790_100_000_000_000_000 + i as u64 * 1_000,
+                    version_ns: 0,
+                })
+                .collect::<Vec<_>>();
+
+            (vec![s1, s2, s3], scores)
+        };
+
+        let open_fixture_db = |tag: &str, flushed: bool, dedup: bool| {
+            let dir = test_temp_dir(tag);
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE TABLE dst (id Int64, c Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO dst VALUES (1, -1)").unwrap();
+            let (spans, scores) = make_fixture();
+            db.ingest_spans(spans.clone()).unwrap();
+            db.put_scores(scores).unwrap();
+            if dedup {
+                if flushed {
+                    db.flush().unwrap();
+                }
+                db.ingest_spans(vec![spans[0].clone()]).unwrap();
+            }
+            if flushed {
+                db.flush().unwrap();
+            }
+            (dir, db)
+        };
+
+        let q3_sql = "UPDATE dst SET c = (SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.attrs_string.project_id = 'p1') WHERE id = 1";
+        let q2_sql = "DELETE FROM spans WHERE trace_id IN (SELECT sp.trace_id FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.attrs_string.region IS NULL)";
+        let lj_sql = "UPDATE dst SET c = (SELECT count(sp.trace_id) FROM scores AS s LEFT JOIN spans AS sp ON sp.trace_id = s.trace_id AND sp.attrs_string.region = 'eu') WHERE id = 1";
+
+        let assert_all_three = |label: &str, flushed: bool, dedup: bool, level: u32| {
+            let exp_q3 = if level >= LEVEL_DOTTED_ATTR_ROW_PATH || (flushed && !dedup) {
+                2i64
+            } else {
+                0i64
+            };
+            let exp_q2 = if level >= LEVEL_DOTTED_ATTR_ROW_PATH || (flushed && !dedup) {
+                1i64
+            } else {
+                3i64
+            };
+            let exp_lj = if level >= LEVEL_DOTTED_ATTR_ROW_PATH {
+                2i64
+            } else {
+                0i64
+            };
+
+            // Query 3: UPDATE ... JOIN ... WHERE sp.attrs_string.project_id = 'p1'
+            {
+                let (dir, db) = open_fixture_db("attr_map_join_q3", flushed, dedup);
+                db.query(q3_sql).unwrap();
+                let stored = db.query("SELECT c FROM dst WHERE id = 1").unwrap().rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    stored, exp_q3,
+                    "{label} q3 (flushed={flushed}, dedup={dedup}, level={level})"
+                );
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // Query 2: DELETE ... IN (SELECT sp.trace_id ... WHERE sp.attrs_string.region IS NULL)
+            {
+                let (dir, db) = open_fixture_db("attr_map_join_q2", flushed, dedup);
+                let deleted = db.query(q2_sql).unwrap().rows[0][1].as_i64().unwrap();
+                if exp_q2 == 1 {
+                    assert_eq!(
+                        deleted, 1,
+                        "{label} q2 deleted (flushed={flushed}, dedup={dedup}, level={level})"
+                    );
+                } else {
+                    assert!(
+                        deleted >= 3,
+                        "{label} q2 deleted expected >= 3, got {deleted} (flushed={flushed}, dedup={dedup}, level={level})"
+                    );
+                }
+                let remaining = db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    remaining,
+                    3 - exp_q2,
+                    "{label} q2 remaining (flushed={flushed}, dedup={dedup}, level={level})"
+                );
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // LEFT JOIN count(sp.trace_id) with right-only ON sp.attrs_string.region = 'eu'
+            {
+                let (dir, db) = open_fixture_db("attr_map_join_lj", flushed, dedup);
+                db.query(lj_sql).unwrap();
+                let stored = db.query("SELECT c FROM dst WHERE id = 1").unwrap().rows[0][0]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(
+                    stored, exp_lj,
+                    "{label} left_join (flushed={flushed}, dedup={dedup}, level={level})"
+                );
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        };
+
+        for level in [LEVEL_DOTTED_ATTR_ROW_PATH, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+            for flushed in [false, true] {
+                for dedup in [false, true] {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        980 + u64::from(level),
+                        || {
+                            let _lvl = ApplyLevelScope::enter(level);
+                            assert_all_three("apply_thread", flushed, dedup, level);
+                        },
+                    );
+                }
+            }
+        }
+
+        // Verify all three log-entry statements also match on a distinct scoped pool worker thread
+        // for both levels 2 and 3, flushed/unflushed, dedup off/on.
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+        for level in [LEVEL_DOTTED_ATTR_ROW_PATH, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+            let helper_ran = std::sync::atomic::AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                990 + u64::from(level),
+                || {
+                    let _lvl = ApplyLevelScope::enter(level);
+                    let barrier = std::sync::Barrier::new(2);
+                    pool.run_scoped_limited(2, 2, |_| {
+                        barrier.wait();
+                        if std::thread::current().id() != caller_tid {
+                            helper_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                            for flushed in [false, true] {
+                                for dedup in [false, true] {
+                                    assert_all_three("pool_worker", flushed, dedup, level);
+                                }
+                            }
+                        }
+                    });
+                },
+            );
+            assert!(
+                helper_ran.load(std::sync::atomic::Ordering::SeqCst),
+                "attr_map_join_follow_apply_level worker level={level}: expected distinct pool worker"
+            );
+        }
+    }
+
+    #[test]
+    fn attr_map_join_log_entry_ignores_added_col_long_text() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
+        use crate::model::eval::{EvalScore, ScoreSource};
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        fn http_post_spans(addr: &str, rows_json: &[String]) {
+            let body = format!("[{}]", rows_json.join(","));
+            let mut stream = TcpStream::connect(addr).expect("tcp connect");
+            let req = format!(
+                "POST /api/v1/spans HTTP/1.1
+Host: {addr}
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).expect("http write");
+            stream.flush().expect("http flush");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).expect("http read");
+            let text = String::from_utf8_lossy(&raw);
+            let status: u16 = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            assert!(
+                status == 200 || status == 201,
+                "POST /api/v1/spans failed: status={status} resp={text}"
+            );
+        }
+
+        let ddl = include_str!("../../tests/fixtures/clickhouse_v2_schema_40/002_spans_v2.sql");
+        let long_note = "a".repeat(3_000);
+        let trace = "4a5b6c7d8e9f40a1b2c3d4e5f6a7b8c9";
+        let tid = TraceId::from_hex(trace).unwrap();
+        let span_row = format!(
+            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f600aa","name":"long_note_join","start_ns":1790000030000000000,"end_ns":1790000030001000000,"attrs_string":{{"note":"{long_note}"}}}}"#
+        );
+
+        let mut stored_left = Vec::new();
+        let mut stored_right = Vec::new();
+        for dedup in [false, true] {
+            let dir = test_temp_dir("attr_map_join_log_entry_long_text");
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            for stmt in crate::storage::migrations::split_sql_statements(ddl) {
+                db.query_as_role_clickhouse_dialect(&stmt, None)
+                    .unwrap_or_else(|e| panic!("002_spans_v2.sql failed: {e}
+SQL: {stmt}"));
+            }
+            db.query("CREATE TABLE res (id Int64, n Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO res VALUES (1, -1), (2, -1)").unwrap();
+
+            let http = crate::server::http::spawn_server(db.clone(), "127.0.0.1:0", 2)
+                .expect("spawn http");
+            http_post_spans(&http.addr, std::slice::from_ref(&span_row));
+            db.put_scores(vec![EvalScore {
+                score_id: "sc-join-long-note".into(),
+                trace_id: tid,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(1.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::Heuristic,
+                evaluator_version: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                rationale: String::new(),
+                created_ns: 1_790_000_030_000_000_000,
+                version_ns: 0,
+            }])
+            .unwrap();
+            db.flush().unwrap();
+            if dedup {
+                http_post_spans(&http.addr, std::slice::from_ref(&span_row));
+                db.flush().unwrap();
+            }
+            http.stop();
+
+            // Level-3 cluster log entry: both dedup-off and dedup-on must store the exact same
+            // count for `sp.attrs_string.note IS NULL` in a JOIN (both in the left filter and
+            // in final row evaluation, and when spans is on the right).
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 995, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                db.query(
+                    "UPDATE res SET n = (SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.attrs_string.note IS NULL) WHERE id = 1",
+                )
+                .unwrap();
+                db.query(
+                    "UPDATE res SET n = (SELECT count(*) FROM scores AS s JOIN spans AS sp ON sp.trace_id = s.trace_id WHERE sp.attrs_string.note IS NULL) WHERE id = 2",
+                )
+                .unwrap();
+            });
+            let n1 = db.query("SELECT n FROM res WHERE id = 1").unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            let n2 = db.query("SELECT n FROM res WHERE id = 2").unwrap().rows[0][0]
+                .as_i64()
+                .unwrap();
+            stored_left.push(n1);
+            stored_right.push(n2);
+
+            // Direct SELECT outside a log entry reads `<prefix>.attrs_string` via the unified
+            // added-column helper (case-insensitive map name, preserving `$` without stripping).
+            let direct = db
+                .query(
+                    "SELECT sp.attrs_string.note FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id",
+                )
+                .unwrap()
+                .rows[0][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(direct, long_note, "direct JOIN attrs_string.note (dedup={dedup})");
+
+            let direct_ci = db
+                .query(
+                    "SELECT sp.Attrs_String.note FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id",
+                )
+                .unwrap()
+                .rows[0][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(direct_ci, long_note, "direct JOIN Attrs_String.note (dedup={dedup})");
+
+            let direct_dollar = db
+                .query(
+                    r#"SELECT sp.attrs_string."$note" FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id"#,
+                )
+                .unwrap()
+                .rows[0][0]
+                .clone();
+            assert_eq!(
+                direct_dollar,
+                JsonValue::Null,
+                "direct JOIN attrs_string.'$note' must not strip '$' (dedup={dedup})"
+            );
+
+            let direct_is_null = db
+                .query(
+                    "SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.attrs_string.note IS NULL",
+                )
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                direct_is_null, 0,
+                "direct JOIN WHERE sp.attrs_string.note IS NULL (dedup={dedup})"
+            );
+
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        assert_eq!(
+            stored_left[0], stored_left[1],
+            "level-3 JOIN log entry dedup-off vs dedup-on (spans left) must match: {stored_left:?}"
+        );
+        assert_eq!(
+            stored_right[0], stored_right[1],
+            "level-3 JOIN log entry dedup-off vs dedup-on (spans right) must match: {stored_right:?}"
+        );
+        assert_eq!(stored_left[0], 1, "expected 1 when added column fallback is disabled in log entry");
+        assert_eq!(stored_right[0], 1, "expected 1 when added column fallback is disabled in log entry");
+    }
+
+    #[test]
     fn added_column_delete_follows_apply_level_and_level1_clear() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SPAN_DELETE_ADDED_COLUMNS};
 
@@ -149739,6 +150439,83 @@ mod tests {
         );
         assert_eq!(span_attr_value(&attrs, "$missing.0"), None);
         assert_eq!(span_attr_value(&attrs, "a.b.c"), Some(&JsonValue::Int(2)));
+
+        // JOIN scope rules: prefixed names only match `span_names`, bare names require
+        // `bare_spans`, added `<prefix>.attrs_*` / `<prefix>.attributes` row keys do not
+        // block resolution, and prefixed added-column lookup honors scan semantics without `$`
+        // stripping.
+        let join_left_spans = AttrMapEvalState {
+            join_scope: Some(JoinAttrMapScope {
+                span_names: vec!["sp".into()],
+                bare_spans: true,
+            }),
+            ..AttrMapEvalState::default()
+        };
+        let join_right_spans = AttrMapEvalState {
+            join_scope: Some(JoinAttrMapScope {
+                span_names: vec!["sp".into()],
+                bare_spans: false,
+            }),
+            ..AttrMapEvalState::default()
+        };
+        let mut join_row = BTreeMap::new();
+        join_row.insert(
+            "attributes".into(),
+            JsonValue::Object(BTreeMap::from([("region".into(), JsonValue::String("left".into()))])),
+        );
+        join_row.insert(
+            "sp.attributes".into(),
+            JsonValue::Object(BTreeMap::from([("region".into(), JsonValue::String("eu".into()))])),
+        );
+        join_row.insert(
+            "sp.attrs_string".into(),
+            JsonValue::Object(BTreeMap::from([("note".into(), JsonValue::String("long".into()))])),
+        );
+        join_row.insert(
+            "ev.attributes".into(),
+            JsonValue::Object(BTreeMap::from([("region".into(), JsonValue::String("us".into()))])),
+        );
+
+        assert_eq!(
+            attr_map_key_in_state("sp.attrs_string.region", &join_row, &join_left_spans),
+            Some((Some("sp"), "region"))
+        );
+        assert_eq!(
+            attr_map_key_in_state("sp.attributes.region", &join_row, &join_left_spans),
+            Some((Some("sp"), "region"))
+        );
+        assert_eq!(
+            attr_map_key_in_state("ev.attrs_string.region", &join_row, &join_left_spans),
+            None
+        );
+        assert_eq!(
+            attr_map_key_in_state("ev.attributes.region", &join_row, &join_left_spans),
+            None
+        );
+        assert_eq!(
+            attr_map_key_in_state("attrs_string.region", &join_row, &join_left_spans),
+            Some((None, "region"))
+        );
+        assert_eq!(
+            attr_map_key_in_state("attrs_string.region", &join_row, &join_right_spans),
+            None
+        );
+        assert_eq!(
+            lookup_attr_map_value_prefixed(&join_row, Some("sp"), "region"),
+            Some(&JsonValue::String("eu".into()))
+        );
+        assert_eq!(
+            lookup_attr_map_value_prefixed(&join_row, None, "region"),
+            Some(&JsonValue::String("left".into()))
+        );
+        assert_eq!(
+            lookup_added_attr_map_value_prefixed(&join_row, Some("sp"), "Attrs_String", "note"),
+            JsonValue::String("long".into())
+        );
+        assert_eq!(
+            lookup_added_attr_map_value_prefixed(&join_row, Some("sp"), "attrs_string", "$note"),
+            JsonValue::Null
+        );
     }
 
     #[test]
