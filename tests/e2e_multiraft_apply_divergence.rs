@@ -8974,3 +8974,620 @@ fn test_multiraft_iceberg_create_table_unwritable_folder_level1_succeeds() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn iceberg_folder_http_req_with_headers(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    api_key: &str,
+    extra_headers: &[(&str, &str)],
+) -> (u16, String) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(addr).expect("connect coordinator http");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(35)))
+        .unwrap();
+    let mut extra = String::new();
+    for (k, v) in extra_headers {
+        extra.push_str(k);
+        extra.push_str(": ");
+        extra.push_str(v);
+        extra.push_str("\r\n");
+    }
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-API-Key: {api_key}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).unwrap();
+    }
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header separator");
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let resp_body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+    (status, resp_body)
+}
+
+fn iceberg_add_snapshots_commit_body(snaps: &[(i64, &str)]) -> String {
+    let mut updates = Vec::with_capacity(snaps.len());
+    for &(sid, manifest_list) in snaps {
+        let mut snap = BTreeMap::new();
+        snap.insert("snapshot-id".into(), JsonValue::Int(sid));
+        snap.insert(
+            "manifest-list".into(),
+            JsonValue::String(manifest_list.into()),
+        );
+        let mut upd = BTreeMap::new();
+        upd.insert("action".into(), JsonValue::String("add-snapshot".into()));
+        upd.insert("snapshot".into(), JsonValue::Object(snap));
+        updates.push(JsonValue::Object(upd));
+    }
+    let mut root = BTreeMap::new();
+    root.insert("updates".into(), JsonValue::Array(updates));
+    JsonValue::Object(root).to_canonical_string()
+}
+
+fn has_any_check_file(root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if has_any_check_file(&path) {
+                return true;
+            }
+        } else if entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".check")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn test_multiraft_iceberg_commit_and_refs_unwritable_folder_refused_before_log() {
+    const ADMIN_KEY: &str = "key_admin_iceberg_folder";
+    const WRITER_KEY: &str = "key_writer_iceberg_folder";
+
+    let run_at_level = |target_level: u32| {
+        let dir = make_temp_dir(&format!("iceberg_commit_folder_precheck_l{target_level}"));
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        let ThreeNodeCoordCluster {
+            nodes,
+            dbs,
+            router,
+            coord,
+        } = spawn_three_node_shard_with_coord_at_level(&dir, target_level);
+
+        let wait_quorum_settled = |nodes: &[Arc<MultiRaftClusterNode>]| {
+            let max_commit = nodes
+                .iter()
+                .map(|n| n.shard_status(0).unwrap().commit_index)
+                .max()
+                .unwrap();
+            wait_all_replicas_applied(nodes, max_commit, Duration::from_secs(5));
+        };
+
+        // 1. Create namespace `n`.
+        let (st, body) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces",
+            br#"{"namespace":["n"]}"#,
+            ADMIN_KEY,
+        );
+        assert_eq!(st, 200, "level {target_level}: create namespace n: {body}");
+        wait_quorum_settled(&nodes);
+
+        // 2. Create table `t` at external folder `<dir>/lake/t` (writes v0.metadata.json).
+        let lake_t = dir.join("lake").join("t");
+        let create_body = iceberg_create_table_body("t", &lake_t.to_string_lossy());
+        let (st, body) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables",
+            create_body.as_bytes(),
+            ADMIN_KEY,
+        );
+        assert_eq!(st, 200, "level {target_level}: create table t: {body}");
+        wait_quorum_settled(&nodes);
+
+        // 3. Commit snapshot 1 (writes v1.metadata.json).
+        let m1 = lake_t
+            .join("metadata")
+            .join("m1.avro")
+            .to_string_lossy()
+            .into_owned();
+        let snap1_body = iceberg_add_snapshots_commit_body(&[(1, &m1)]);
+        let (st, body) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables/t",
+            snap1_body.as_bytes(),
+            ADMIN_KEY,
+        );
+        assert_eq!(st, 200, "level {target_level}: commit snapshot 1: {body}");
+        wait_quorum_settled(&nodes);
+
+        // 4. Create ref `b` pointing to snapshot 1 with Idempotency-Key (writes v2.metadata.json).
+        let ref_b_body = br#"{"ref_name":"b","snapshot_id":1}"#;
+        let (st, body) = iceberg_folder_http_req_with_headers(
+            &coord.addr,
+            "POST",
+            "/api/v1/iceberg/v1/namespaces/n/tables/t/refs",
+            ref_b_body,
+            ADMIN_KEY,
+            &[("Idempotency-Key", "idem-ref-b")],
+        );
+        assert_eq!(st, 200, "level {target_level}: create ref b: {body}");
+        wait_quorum_settled(&nodes);
+
+        let mut span_seq: u64 = 1;
+        let assert_refused = |nodes: &[Arc<MultiRaftClusterNode>],
+                              dbs: &[Arc<TrajectDb>],
+                              router: &ShardLeaderRouter,
+                              coord_addr: &str,
+                              method: &str,
+                              path: &str,
+                              req_body: &[u8],
+                              api_key: &str,
+                              expect_iceberg_err: bool,
+                              label: &str,
+                              span_seq: &mut u64| {
+            wait_quorum_settled(nodes);
+            let commit_before: Vec<u64> = nodes
+                .iter()
+                .map(|n| n.shard_status(0).unwrap().commit_index)
+                .collect();
+            let (status, resp_body) =
+                iceberg_folder_http_req(coord_addr, method, path, req_body, api_key);
+            assert_eq!(
+                status, 400,
+                "level {target_level} {label}: expected HTTP 400, got {status} body={resp_body}"
+            );
+            assert!(
+                !resp_body.contains(&dir_str),
+                "level {target_level} {label}: error body must not expose filesystem path: {resp_body}"
+            );
+            let parsed = trajectdb::codec::json::parse(&resp_body).unwrap_or_else(|e| {
+                panic!("level {target_level} {label}: expected JSON body, got {resp_body:?}: {e}")
+            });
+            if expect_iceberg_err {
+                let err_obj = parsed
+                    .get("error")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "level {target_level} {label}: expected Iceberg error object, got {resp_body}"
+                        )
+                    });
+                assert_eq!(
+                    err_obj.get("code"),
+                    Some(&JsonValue::Int(400)),
+                    "level {target_level} {label}: error.code must be 400: {resp_body}"
+                );
+                assert_eq!(
+                    err_obj.get("type").and_then(|v| v.as_str()),
+                    Some("BadRequestException"),
+                    "level {target_level} {label}: error.type must be BadRequestException: {resp_body}"
+                );
+                let msg = err_obj.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                assert!(
+                    !msg.is_empty(),
+                    "level {target_level} {label}: error.message must be non-empty: {resp_body}"
+                );
+            } else {
+                let err_str = parsed
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "level {target_level} {label}: expected plain {{\"error\":\"...\"}} string, got {resp_body}"
+                        )
+                    });
+                assert!(
+                    !err_str.is_empty(),
+                    "level {target_level} {label}: plain error must be non-empty: {resp_body}"
+                );
+            }
+            let commit_after: Vec<u64> = nodes
+                .iter()
+                .map(|n| n.shard_status(0).unwrap().commit_index)
+                .collect();
+            assert_eq!(
+                commit_after, commit_before,
+                "level {target_level} {label}: refused write must not advance commit_index"
+            );
+            for (i, db) in dbs.iter().enumerate() {
+                assert!(
+                    !db.is_multi_raft_apply_halted(),
+                    "level {target_level} {label}: replica {i} must not halt"
+                );
+            }
+            let seq = *span_seq;
+            *span_seq += 1;
+            let trace_id = format!("{:032x}", 0x9900u64 + (target_level as u64) * 100 + seq);
+            let span_id = format!("{:016x}", 0x9900u64 + (target_level as u64) * 100 + seq);
+            propose_span_and_verify_all_three(
+                nodes,
+                dbs,
+                router,
+                &trace_id,
+                &span_id,
+                &format!("iceberg_commit_folder_next_span_{target_level}_{seq}"),
+            );
+        };
+
+        // Block `v3.metadata.json` with a directory.
+        let v3_dir = lake_t.join("metadata").join("v3.metadata.json");
+        std::fs::create_dir_all(&v3_dir).expect("create blocking v3.metadata.json dir");
+
+        let set_props_body = br#"{"updates":[{"action":"set-properties","updates":{"a":"b"}}]}"#;
+
+        // Commit as admin -> 400 Iceberg error object.
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables/t",
+            set_props_body,
+            ADMIN_KEY,
+            true,
+            "v3_dir_commit_admin",
+            &mut span_seq,
+        );
+        // Commit as writer of namespace `n` -> 400 Iceberg error object.
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables/t",
+            set_props_body,
+            WRITER_KEY,
+            true,
+            "v3_dir_commit_writer",
+            &mut span_seq,
+        );
+        // Prefixed commit as admin -> 400 Iceberg error object.
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "POST",
+            "/v1/trajectdb/namespaces/n/tables/t",
+            set_props_body,
+            ADMIN_KEY,
+            true,
+            "v3_dir_commit_prefixed_admin",
+            &mut span_seq,
+        );
+        // Refs POST -> 400 plain {"error":"..."}.
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "POST",
+            "/api/v1/iceberg/v1/namespaces/n/tables/t/refs",
+            br#"{"ref_name":"c","snapshot_id":1}"#,
+            ADMIN_KEY,
+            false,
+            "v3_dir_refs_post",
+            &mut span_seq,
+        );
+        // Refs DELETE -> 400 plain {"error":"..."}.
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "DELETE",
+            "/api/v1/iceberg/v1/namespaces/n/tables/t/refs/b",
+            b"",
+            ADMIN_KEY,
+            false,
+            "v3_dir_refs_delete",
+            &mut span_seq,
+        );
+
+        // Controls while `v3.metadata.json` is still blocked:
+        // - Empty `"updates":[]` -> 200.
+        let (st_empty, body_empty) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables/t",
+            br#"{"updates":[]}"#,
+            ADMIN_KEY,
+        );
+        assert_eq!(
+            st_empty, 200,
+            "level {target_level}: empty updates must still return 200 on blocked folder: {body_empty}"
+        );
+        wait_quorum_settled(&nodes);
+
+        // - Repeated refs POST with its Idempotency-Key -> stored 200 replay without advancing commit_index.
+        let commit_before_replay: Vec<u64> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).unwrap().commit_index)
+            .collect();
+        let (st_rep, body_rep) = iceberg_folder_http_req_with_headers(
+            &coord.addr,
+            "POST",
+            "/api/v1/iceberg/v1/namespaces/n/tables/t/refs",
+            ref_b_body,
+            ADMIN_KEY,
+            &[("Idempotency-Key", "idem-ref-b")],
+        );
+        assert_eq!(
+            st_rep, 200,
+            "level {target_level}: repeated refs POST with same Idempotency-Key must replay 200: {body_rep}"
+        );
+        let commit_after_replay: Vec<u64> = nodes
+            .iter()
+            .map(|n| n.shard_status(0).unwrap().commit_index)
+            .collect();
+        assert_eq!(
+            commit_after_replay, commit_before_replay,
+            "level {target_level}: idempotency replay must not append a new Raft entry"
+        );
+
+        // Replace `version-hint.text` with a directory (removing `v3.metadata.json` dir first):
+        std::fs::remove_dir_all(&v3_dir).expect("remove v3 dir");
+        let hint_path = lake_t.join("metadata").join("version-hint.text");
+        std::fs::remove_file(&hint_path).expect("remove version-hint.text file");
+        std::fs::create_dir_all(&hint_path).expect("create blocking version-hint.text dir");
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables/t",
+            set_props_body,
+            ADMIN_KEY,
+            true,
+            "version_hint_dir_commit",
+            &mut span_seq,
+        );
+        // Restore `version-hint.text` file so later raw-log test blocks cleanly on `v3.metadata.json`.
+        std::fs::remove_dir_all(&hint_path).expect("remove blocking version-hint.text dir");
+        std::fs::write(&hint_path, b"2").expect("restore version-hint.text");
+
+        // After step 3 (v1.metadata.json), a folder at `v3.metadata.json`:
+        // - commit with TWO more snapshots -> 400 (needs v3.metadata.json)
+        // - commit with ONE more snapshot -> 200 (writes v2.metadata.json)
+        let lake_t2 = dir.join("lake").join("t_two");
+        let create_t2 = iceberg_create_table_body("t_two", &lake_t2.to_string_lossy());
+        let (st, body) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables",
+            create_t2.as_bytes(),
+            ADMIN_KEY,
+        );
+        assert_eq!(st, 200, "level {target_level}: create t_two: {body}");
+        wait_quorum_settled(&nodes);
+
+        let t2_m1 = lake_t2
+            .join("metadata")
+            .join("m1.avro")
+            .to_string_lossy()
+            .into_owned();
+        let t2_m2 = lake_t2
+            .join("metadata")
+            .join("m2.avro")
+            .to_string_lossy()
+            .into_owned();
+        let t2_m3 = lake_t2
+            .join("metadata")
+            .join("m3.avro")
+            .to_string_lossy()
+            .into_owned();
+        let t2_snap1 = iceberg_add_snapshots_commit_body(&[(1, &t2_m1)]);
+        let (st, body) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables/t_two",
+            t2_snap1.as_bytes(),
+            ADMIN_KEY,
+        );
+        assert_eq!(st, 200, "level {target_level}: t_two snap 1: {body}");
+        wait_quorum_settled(&nodes);
+
+        std::fs::create_dir_all(lake_t2.join("metadata").join("v3.metadata.json"))
+            .expect("create blocking v3.metadata.json dir on t_two");
+
+        let two_more_body = iceberg_add_snapshots_commit_body(&[(2, &t2_m2), (3, &t2_m3)]);
+        assert_refused(
+            &nodes,
+            &dbs,
+            &router,
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables/t_two",
+            two_more_body.as_bytes(),
+            ADMIN_KEY,
+            true,
+            "v3_dir_two_more_snapshots",
+            &mut span_seq,
+        );
+
+        let one_more_body = iceberg_add_snapshots_commit_body(&[(2, &t2_m2)]);
+        let (st_one, body_one) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables/t_two",
+            one_more_body.as_bytes(),
+            ADMIN_KEY,
+        );
+        assert_eq!(
+            st_one, 200,
+            "level {target_level}: commit with one more snapshot must succeed (writes v2): {body_one}"
+        );
+        wait_quorum_settled(&nodes);
+        assert!(
+            lake_t2.join("metadata").join("v2.metadata.json").is_file(),
+            "level {target_level}: v2.metadata.json must be written for single-snapshot commit"
+        );
+
+        // `metadata` folder deleted: 200, no trial file remains.
+        let lake_del = dir.join("lake").join("t_del");
+        let create_del = iceberg_create_table_body("t_del", &lake_del.to_string_lossy());
+        let (st, body) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables",
+            create_del.as_bytes(),
+            ADMIN_KEY,
+        );
+        assert_eq!(st, 200, "level {target_level}: create t_del: {body}");
+        wait_quorum_settled(&nodes);
+        std::fs::remove_dir_all(lake_del.join("metadata")).expect("delete metadata dir");
+        let (st_del, body_del) = iceberg_folder_http_req(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/n/tables/t_del",
+            set_props_body,
+            ADMIN_KEY,
+        );
+        assert_eq!(
+            st_del, 200,
+            "level {target_level}: commit after deleting metadata dir must return 200: {body_del}"
+        );
+        wait_quorum_settled(&nodes);
+        assert!(
+            !lake_del.join("metadata").exists(),
+            "level {target_level}: deleted metadata dir must not be recreated by trial"
+        );
+        assert!(
+            !has_any_check_file(&dir),
+            "level {target_level}: no .check trial file may remain anywhere under test dir"
+        );
+
+        // Raw log entry (proposed without `x-trajectdb-iceberg-try-folder`, straight into the
+        // Raft log) still stops servers until the blocking folder is removed, then recovers.
+        std::fs::create_dir_all(&v3_dir).expect("recreate blocking v3.metadata.json dir");
+        let raw_props = br#"{"updates":[{"action":"set-properties","updates":{"raw":"ok"}}]}"#;
+        let commit_before_raw = nodes
+            .iter()
+            .map(|n| n.shard_status(0).unwrap().commit_index)
+            .max()
+            .unwrap();
+        let raw_res = router.propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/v1/namespaces/n/tables/t".into(),
+            String::new(),
+            raw_props,
+            BTreeMap::new(),
+            Some(ADMIN_KEY.into()),
+            Duration::from_secs(2),
+        );
+        assert!(
+            raw_res.is_err(),
+            "level {target_level}: raw log entry into blocked folder must not complete cleanly: {raw_res:?}"
+        );
+        let halt_dl = Instant::now() + Duration::from_secs(6);
+        while !dbs.iter().all(|db| db.is_multi_raft_apply_halted()) {
+            assert!(
+                Instant::now() < halt_dl,
+                "level {target_level}: expected all replicas to halt on raw log entry, halted={:?}",
+                dbs.iter()
+                    .map(|db| db.is_multi_raft_apply_halted())
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let commit_during_halt = nodes
+            .iter()
+            .map(|n| n.shard_status(0).unwrap().commit_index)
+            .max()
+            .unwrap();
+        assert!(
+            commit_during_halt > commit_before_raw,
+            "level {target_level}: raw log entry must have been appended to Raft log"
+        );
+
+        // Free the folder: all three replicas must recover automatically and apply the entry.
+        std::fs::remove_dir_all(&v3_dir).expect("remove blocking v3 dir for recovery");
+        let recover_dl = Instant::now() + Duration::from_secs(10);
+        while !dbs.iter().all(|db| !db.is_multi_raft_apply_halted())
+            || !nodes
+                .iter()
+                .all(|n| n.shard_status(0).unwrap().last_applied >= commit_during_halt)
+        {
+            assert!(
+                Instant::now() < recover_dl,
+                "level {target_level}: replicas did not recover after folder became writable: {:?}",
+                nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i, dbs[i].is_multi_raft_apply_halted(), n.shard_status(0)))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        for (i, db) in dbs.iter().enumerate() {
+            let (load_st, load_val) = db.iceberg_catalog().load_table("n", "t");
+            assert_eq!(load_st, 200, "level {target_level}: replica {i} load_table failed");
+            let raw_prop = load_val
+                .get("metadata")
+                .and_then(|m| m.get("properties"))
+                .and_then(|p| p.get("raw"))
+                .and_then(|v| v.as_str());
+            assert_eq!(
+                raw_prop,
+                Some("ok"),
+                "level {target_level}: replica {i} missing recovered property raw=ok: {load_val:?}"
+            );
+        }
+        propose_span_and_verify_all_three(
+            &nodes,
+            &dbs,
+            &router,
+            &format!("{:032x}", 0x9990u64 + target_level as u64),
+            &format!("{:016x}", 0x9990u64 + target_level as u64),
+            &format!("iceberg_commit_folder_after_recovery_{target_level}"),
+        );
+
+        drop(coord);
+        for n in &nodes {
+            n.stop();
+        }
+        drop(nodes);
+        drop(router);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+
+    run_at_level(2);
+    run_at_level(3);
+}

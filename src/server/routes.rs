@@ -4853,6 +4853,92 @@ pub(crate) fn pre_check_local_http_write_iceberg_create_table_folder(
     Ok(true)
 }
 
+/// Leader-side pre-check for replicated Iceberg REST `commit_table`
+/// (`POST /v1/[trajectdb/]namespaces/{ns}/tables/{table}`) and snapshot `refs`
+/// (`POST|DELETE /api/v1/iceberg/v1/namespaces/{ns}/tables/{table}/refs[/{ref...}]`) writes.
+///
+/// Runs for every caller that passes `principal_can_write_globally` and `namespace_allowed`
+/// (not only admins). Skips empty commit `updates`, counts `add-snapshot` updates as `added`
+/// (or `1` for refs), probes the table's external metadata directory from apply level 2
+/// (`LEVEL_ICEBERG_CATALOG_V2`) onward, and returns `Ok(true)` at every apply level so the
+/// leader pins `pre_check_apply_level` across level 1 -> 2 upgrades.
+///
+/// Commit refusals carry the Iceberg `BadRequestException` JSON object; refs refusals carry
+/// plain text so the coordinator formats them as `{"error":"..."}`.
+pub(crate) fn pre_check_local_http_write_iceberg_table_folder(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    apply_level: u32,
+) -> crate::error::Result<bool> {
+    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    let (raw_ns, raw_tbl, is_refs) = match segs.as_slice() {
+        ["v1", "namespaces", ns, "tables", tbl]
+        | ["v1", "trajectdb", "namespaces", ns, "tables", tbl]
+            if req.method.eq_ignore_ascii_case("POST") =>
+        {
+            (*ns, *tbl, false)
+        }
+        ["api", "v1", "iceberg", "v1", "namespaces", ns, "tables", tbl, "refs", rest @ ..]
+            if (req.method.eq_ignore_ascii_case("POST") && rest.is_empty())
+                || req.method.eq_ignore_ascii_case("DELETE") =>
+        {
+            (*ns, *tbl, true)
+        }
+        _ => return Ok(false),
+    };
+    if !principal_can_write_globally(db, principal) {
+        return Ok(false);
+    }
+    let ns = url_decode_path_segment(raw_ns);
+    if !crate::storage::iceberg_catalog::IcebergRestCatalog::namespace_allowed(
+        &ns,
+        principal.is_admin,
+        &principal.tenant_scopes,
+    ) {
+        return Ok(false);
+    }
+    let added = if is_refs {
+        1usize
+    } else {
+        let Ok(body_str) = std::str::from_utf8(&req.body) else {
+            return Ok(false);
+        };
+        let Ok(parsed) = json::parse(body_str) else {
+            return Ok(false);
+        };
+        let Some(JsonValue::Array(updates)) = parsed.get("updates") else {
+            return Ok(false);
+        };
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        updates
+            .iter()
+            .filter(|u| u.get("action").and_then(|v| v.as_str()) == Some("add-snapshot"))
+            .count()
+    };
+    if apply_level >= crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2 {
+        let table = url_decode_path_segment(raw_tbl);
+        let res = db.iceberg_catalog().check_table_folder(&ns, &table, added);
+        if is_refs {
+            res.map_err(|err| match err {
+                crate::error::DbError::InvalidArgument(_) => {
+                    crate::error::DbError::InvalidArgument(
+                        crate::storage::iceberg_catalog::ICEBERG_TABLE_FOLDER_UNWRITABLE_MSG
+                            .into(),
+                    )
+                }
+                other => other,
+            })?;
+        } else {
+            res?;
+        }
+    }
+    Ok(true)
+}
+
 /// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` write routes at
 /// apply level 2+. Structured routes use cache-free deterministic tenant extraction matching
 /// level-2 replicated apply, while `/api/v1/edge/sync` push memories (along with `/api/v1/memories`,

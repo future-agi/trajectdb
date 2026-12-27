@@ -13482,6 +13482,7 @@ fn broadcast_write_all_shards(
     let mut broadcast_hdrs: Vec<(String, String)> = fwd_hdrs.to_vec();
     broadcast_hdrs.retain(|(k, _)| {
         !k.eq_ignore_ascii_case(crate::cluster::multi_raft::ICEBERG_COMMIT_RULES_HEADER)
+            && !k.eq_ignore_ascii_case(crate::cluster::multi_raft::ICEBERG_TRY_FOLDER_HEADER)
     });
     if crate::cluster::multi_raft::is_iceberg_commit_table_http_write(&req.method, &req.path)
         && crate::cluster::multi_raft::iceberg_commit_needs_level3_parity(&req.body)
@@ -13538,9 +13539,18 @@ fn broadcast_write_all_shards(
             table_uuid,
         ));
     }
+    let try_iceberg_folder =
+        crate::cluster::multi_raft::is_iceberg_commit_table_http_write(&req.method, &req.path)
+            || crate::cluster::multi_raft::is_iceberg_refs_http_write(&req.method, &req.path);
     let mut first_ok: Option<(u16, Vec<u8>)> = None;
-    for (sid, eps) in shards {
-        let sh_hdrs = derive_shard_headers(&broadcast_hdrs, sid);
+    for (shard_idx, (sid, eps)) in shards.into_iter().enumerate() {
+        let mut sh_hdrs = derive_shard_headers(&broadcast_hdrs, sid);
+        if try_iceberg_folder && shard_idx == 0 {
+            sh_hdrs.push((
+                crate::cluster::multi_raft::ICEBERG_TRY_FOLDER_HEADER.to_string(),
+                "1".to_string(),
+            ));
+        }
         match send_shard_write(
             state,
             sid,
@@ -57927,6 +57937,140 @@ mod tests {
                 "{sql} must not trigger spans CLEAR COLUMN migration gate"
             );
         }
+    }
+
+    #[test]
+    fn test_iceberg_try_folder_header_sent_only_to_first_shard() {
+        use crate::cluster::multi_raft::ICEBERG_TRY_FOLDER_HEADER;
+
+        let status_json = |shard: u32, node: u64| {
+            format!(
+                r#"{{"shard_id":{shard},"node_id":{node},"role":"LEADER","current_term":1,"protocol_version":3,"binary_version":"1.13.2","apply_level":3,"supported_ops":["apply_local_http_write"],"committed":true,"index":1,"term":1,"leader_id":{node},"applied_index":1,"http_status":200,"http_body_b64":"e30=","ok":true}}"#
+            )
+        };
+
+        let send_http =
+            |addr: &str, method: &str, path: &str, extra_hdr: Option<(&str, &str)>, body: &str| {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let extra = match extra_hdr {
+                    Some((k, v)) => format!("{k}: {v}
+"),
+                    None => String::new(),
+                };
+                let raw = format!(
+                    "{method} {path} HTTP/1.1
+Host: {addr}
+Connection: close
+{extra}Content-Type: application/json
+Content-Length: {}
+
+{body}",
+                    body.len()
+                );
+                s.write_all(raw.as_bytes()).unwrap();
+                s.flush().unwrap();
+                let mut buf = Vec::new();
+                s.read_to_end(&mut buf).unwrap();
+                String::from_utf8_lossy(&buf).into_owned()
+            };
+
+        let last_propose = |seen: &Arc<Mutex<Vec<String>>>| -> String {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|r| r.contains("/propose"))
+                .cloned()
+                .expect("expected propose RPC")
+        };
+
+        let (s0_addr, s0_seen) = spawn_recording_json_http(status_json(0, 1));
+        let (s1_addr, s1_seen) = spawn_recording_json_http(status_json(1, 2));
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{s0_addr}"), s0_addr.clone())],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(2, 1, format!("http://{s1_addr}"), s1_addr.clone())],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let commit_body = r#"{"updates":[{"action":"set-properties","updates":{"a":"b"}}]}"#;
+        let ref_body = r#"{"ref_name":"c","snapshot_id":1}"#;
+
+        for (label, method, path, extra, body) in [
+            (
+                "commit_v1",
+                "POST",
+                "/v1/namespaces/acme/tables/t",
+                Some((ICEBERG_TRY_FOLDER_HEADER, "1")),
+                commit_body,
+            ),
+            (
+                "commit_prefixed",
+                "POST",
+                "/v1/trajectdb/namespaces/acme/tables/t",
+                None,
+                commit_body,
+            ),
+            (
+                "refs_post",
+                "POST",
+                "/api/v1/iceberg/v1/namespaces/acme/tables/t/refs",
+                None,
+                ref_body,
+            ),
+            (
+                "refs_delete",
+                "DELETE",
+                "/api/v1/iceberg/v1/namespaces/acme/tables/t/refs/b",
+                None,
+                "",
+            ),
+        ] {
+            s0_seen.lock().unwrap().clear();
+            s1_seen.lock().unwrap().clear();
+            let _ = send_http(&coord.addr, method, path, extra, body);
+            let p0 = last_propose(&s0_seen);
+            let p1 = last_propose(&s1_seen);
+            assert!(
+                p0.contains(ICEBERG_TRY_FOLDER_HEADER),
+                "{label}: first shard (shard 0) must receive {ICEBERG_TRY_FOLDER_HEADER}: {p0}"
+            );
+            assert!(
+                !p1.contains(ICEBERG_TRY_FOLDER_HEADER),
+                "{label}: later shard (shard 1) must NOT receive {ICEBERG_TRY_FOLDER_HEADER}: {p1}"
+            );
+        }
+
+        // Non-commit/non-refs Iceberg writes (e.g. create_table) never receive the header on any shard.
+        s0_seen.lock().unwrap().clear();
+        s1_seen.lock().unwrap().clear();
+        let _ = send_http(
+            &coord.addr,
+            "POST",
+            "/v1/namespaces/acme/tables",
+            Some((ICEBERG_TRY_FOLDER_HEADER, "1")),
+            r#"{"name":"t2"}"#,
+        );
+        for (label, seen) in [("shard0_create", &s0_seen), ("shard1_create", &s1_seen)] {
+            let p = last_propose(seen);
+            assert!(
+                !p.contains(ICEBERG_TRY_FOLDER_HEADER),
+                "{label}: create_table must not receive {ICEBERG_TRY_FOLDER_HEADER}: {p}"
+            );
+        }
+
+        drop(coord);
     }
 
     #[test]

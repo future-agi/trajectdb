@@ -574,6 +574,12 @@ pub(crate) const ICEBERG_TABLE_UUID_HEADER: &str = "x-trajectdb-iceberg-table-uu
 /// only when the entry is at level 3+ AND carries this header parsed as an integer `>= 3`.
 pub(crate) const ICEBERG_COMMIT_RULES_HEADER: &str = "x-trajectdb-iceberg-commit-rules";
 
+/// Internal coordinator-to-shard header sent only to the first shard of a cross-shard Iceberg
+/// REST `commit_table` or snapshot `refs` broadcast, instructing that shard leader to probe an
+/// external local metadata directory before appending to the Multi-Raft log. Stripped before
+/// the command enters the Raft log.
+pub(crate) const ICEBERG_TRY_FOLDER_HEADER: &str = "x-trajectdb-iceberg-try-folder";
+
 /// Strict RFC 4122 lowercase UUID v4 validator (`8-4-4-4-12` hex with version `4` and variant 1).
 pub(crate) fn is_valid_iceberg_table_uuid(s: &str) -> bool {
     let b = s.as_bytes();
@@ -615,6 +621,24 @@ pub(crate) fn is_iceberg_commit_table_http_write(method: &str, path: &str) -> bo
         ["v1", "namespaces", _, "tables", _]
             | ["v1", "trajectdb", "namespaces", _, "tables", _]
     )
+}
+
+pub(crate) fn is_iceberg_refs_http_write(method: &str, path: &str) -> bool {
+    let path_only = path.split('?').next().unwrap_or(path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    if segs.len() < 9
+        || segs[0] != "api"
+        || segs[1] != "v1"
+        || segs[2] != "iceberg"
+        || segs[3] != "v1"
+        || segs[4] != "namespaces"
+        || segs[6] != "tables"
+        || segs[8] != "refs"
+    {
+        return false;
+    }
+    (method.eq_ignore_ascii_case("POST") && segs.len() == 9)
+        || method.eq_ignore_ascii_case("DELETE")
 }
 
 /// Returns `true` when an Iceberg REST `commit_table` payload contains an update whose effect
@@ -19604,6 +19628,36 @@ impl ShardRaftGroup {
                         pre_check_apply_level = Some(effective_level);
                     }
                 }
+                let try_iceberg_folder_hdr = auth_req.headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case(ICEBERG_TRY_FOLDER_HEADER) && !v.trim().is_empty()
+                });
+                let is_iceberg_commit =
+                    is_iceberg_commit_table_http_write(&auth_req.method, &auth_req.path);
+                let is_iceberg_refs =
+                    is_iceberg_refs_http_write(&auth_req.method, &auth_req.path);
+                if try_iceberg_folder_hdr && (is_iceberg_commit || is_iceberg_refs) {
+                    if is_iceberg_refs
+                        && auth_req.method.eq_ignore_ascii_case("POST")
+                        && let Some(ref ck) = http_idemp_key
+                        && let Some(replayed) =
+                            self.try_replay_proposer_http_idemp(ck, expected_fencing_term)?
+                    {
+                        return Ok(replayed);
+                    }
+                    let run_check = effective_level
+                        < crate::cluster::apply_level::LEVEL_ICEBERG_CATALOG_V2
+                        || self.leader_ready_for_catalog_check()?;
+                    if run_check
+                        && crate::server::routes::pre_check_local_http_write_iceberg_table_folder(
+                            &self.db,
+                            &auth_req,
+                            &verified,
+                            effective_level,
+                        )?
+                    {
+                        pre_check_apply_level = Some(effective_level);
+                    }
+                }
                 let mut materialized_builtin_insert_body: Option<Vec<u8>> = None;
                 if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/admin/migrations/record"
@@ -19990,6 +20044,7 @@ impl ShardRaftGroup {
                             | "x-clickhouse-key"
                             | "x-clickhouse-user"
                             | "x-trajectdb-coord-verified-admin"
+                            | ICEBERG_TRY_FOLDER_HEADER
                     ) && (keep_iceberg_commit_rules || low != ICEBERG_COMMIT_RULES_HEADER)
                 });
                 *principal = Some(ReplicatedPrincipal::from_principal(&verified));
@@ -118835,6 +118890,371 @@ mod routed_replication_tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iceberg_commit_and_refs_folder_precheck_pins_level_checks_writer_and_strips_header() {
+        let dir = temp_dir("iceberg_commit_refs_level_pin");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        assert_eq!(
+            db.iceberg_catalog().create_namespace("n", BTreeMap::new()).0,
+            200
+        );
+        let ext_loc = dir.join("lake").join("t");
+        assert_eq!(
+            db.iceberg_catalog()
+                .create_table_from_spec(
+                    "n",
+                    "t",
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    Some(ext_loc.to_string_lossy().into_owned()),
+                )
+                .0,
+            200
+        );
+        fs::create_dir_all(ext_loc.join("metadata").join("v1.metadata.json")).unwrap();
+
+        let admin = crate::engine::AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        let writer_n = crate::engine::AuthenticatedPrincipal {
+            actor: "writer_n".into(),
+            resolved_role: None,
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: vec!["n".into()],
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        let writer_other = crate::engine::AuthenticatedPrincipal {
+            actor: "writer_other".into(),
+            resolved_role: None,
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: vec!["other".into()],
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+        let reader_n = crate::engine::AuthenticatedPrincipal {
+            actor: "reader_n".into(),
+            resolved_role: None,
+            is_admin: false,
+            is_superuser: false,
+            can_write: false,
+            tenant_scopes: vec!["n".into()],
+            unscoped_single_tenant: false,
+            auth_method: "api_key",
+            forwarding_credential: None,
+        };
+
+        let make_req = |method: &str, path: &str, body: &str| crate::server::http::HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+        let commit_body = r#"{"updates":[{"action":"set-properties","updates":{"a":"b"}}]}"#;
+        let empty_commit_body = r#"{"updates":[]}"#;
+        let ref_body = r#"{"ref_name":"b","snapshot_id":1}"#;
+
+        // Level 1: pins apply level without running folder check.
+        assert!(
+            crate::server::routes::pre_check_local_http_write_iceberg_table_folder(
+                &db,
+                &make_req("POST", "/v1/namespaces/n/tables/t", commit_body),
+                &writer_n,
+                1,
+            )
+            .unwrap()
+        );
+        assert!(
+            crate::server::routes::pre_check_local_http_write_iceberg_table_folder(
+                &db,
+                &make_req("POST", "/api/v1/iceberg/v1/namespaces/n/tables/t/refs", ref_body),
+                &writer_n,
+                1,
+            )
+            .unwrap()
+        );
+
+        // Levels 2 & 3: both admin and permitted writer get 400 (Iceberg JSON for commit, plain text for refs).
+        for lvl in [2u32, 3u32] {
+            for p in [&admin, &writer_n] {
+                let err = crate::server::routes::pre_check_local_http_write_iceberg_table_folder(
+                    &db,
+                    &make_req("POST", "/v1/namespaces/n/tables/t", commit_body),
+                    p,
+                    lvl,
+                )
+                .expect_err("blocked commit must fail at level 2+");
+                match err {
+                    DbError::InvalidArgument(msg) => {
+                        let parsed = json::parse(&msg).expect("commit error must be Iceberg JSON");
+                        assert_eq!(
+                            parsed.get("error").and_then(|e| e.get("code")),
+                            Some(&JsonValue::Int(400))
+                        );
+                    }
+                    other => panic!("expected InvalidArgument, got {other:?}"),
+                }
+
+                for (method, path, body) in [
+                    ("POST", "/api/v1/iceberg/v1/namespaces/n/tables/t/refs", ref_body),
+                    ("DELETE", "/api/v1/iceberg/v1/namespaces/n/tables/t/refs/b", ""),
+                ] {
+                    let err =
+                        crate::server::routes::pre_check_local_http_write_iceberg_table_folder(
+                            &db,
+                            &make_req(method, path, body),
+                            p,
+                            lvl,
+                        )
+                        .expect_err("blocked refs write must fail at level 2+");
+                    match err {
+                        DbError::InvalidArgument(msg) => {
+                            assert!(
+                                !msg.trim_start().starts_with('{'),
+                                "refs error must be plain text, got {msg}"
+                            );
+                        }
+                        other => panic!("expected InvalidArgument, got {other:?}"),
+                    }
+                }
+            }
+        }
+
+        // Empty updates, out-of-scope writer, and read-only caller skip check (Ok(false)).
+        assert!(
+            !crate::server::routes::pre_check_local_http_write_iceberg_table_folder(
+                &db,
+                &make_req("POST", "/v1/namespaces/n/tables/t", empty_commit_body),
+                &admin,
+                3,
+            )
+            .unwrap()
+        );
+        assert!(
+            !crate::server::routes::pre_check_local_http_write_iceberg_table_folder(
+                &db,
+                &make_req("POST", "/v1/namespaces/n/tables/t", commit_body),
+                &writer_other,
+                3,
+            )
+            .unwrap()
+        );
+        assert!(
+            !crate::server::routes::pre_check_local_http_write_iceberg_table_folder(
+                &db,
+                &make_req("POST", "/api/v1/iceberg/v1/namespaces/n/tables/t/refs", ref_body),
+                &reader_n,
+                3,
+            )
+            .unwrap()
+        );
+
+        // Single-node leader at level 3: verify header gates the folder check and is stripped
+        // before entering the Raft log.
+        let mut gcfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        );
+        gcfg.apply_level_max_override = Some(3);
+        let group = ShardRaftGroup::open(gcfg).unwrap();
+        let _ = group.trigger_election().unwrap();
+        group.apply_committed().unwrap();
+        let _ = group.maybe_propose_apply_level_adoption().unwrap();
+        group.apply_committed().unwrap();
+        assert_eq!(group.apply_level(), 3);
+
+        // With header present on blocked v1 dir -> refused before log.
+        let mut try_hdrs = BTreeMap::new();
+        try_hdrs.insert(ICEBERG_TRY_FOLDER_HEADER.to_string(), "1".to_string());
+        let mut reached_log = false;
+        let blocked_res = group.propose_cmd_local_within_with_hints(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/v1/namespaces/n/tables/t".into(),
+                query: String::new(),
+                body_b64: base64_encode(commit_body.as_bytes()),
+                headers: try_hdrs.clone(),
+                auth_token: None,
+                principal: None,
+            },
+            None,
+            None,
+            None,
+            &[],
+            Duration::from_secs(2),
+            &mut reached_log,
+            true,
+        );
+        assert!(
+            matches!(blocked_res, Err(DbError::InvalidArgument(_))) && !reached_log,
+            "with {ICEBERG_TRY_FOLDER_HEADER}, blocked commit must fail before log: {blocked_res:?}"
+        );
+
+        // Unblock v1 dir -> commit with header succeeds and strips the header before the log entry.
+        fs::remove_dir_all(ext_loc.join("metadata").join("v1.metadata.json")).unwrap();
+        let mut reached_log = false;
+        let res = group
+            .propose_cmd_local_within_with_hints(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/v1/namespaces/n/tables/t".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(commit_body.as_bytes()),
+                    headers: try_hdrs,
+                    auth_token: None,
+                    principal: None,
+                },
+                None,
+                None,
+                None,
+                &[],
+                Duration::from_secs(2),
+                &mut reached_log,
+                true,
+            )
+            .unwrap();
+        assert!(reached_log, "writable commit must reach log: {res:?}");
+        let log_entries = group.runtime.lock().unwrap().node.log.clone();
+        let last_entry = log_entries.last().expect("committed entry");
+        match MultiRaftCmd::from_log_bytes(&last_entry.command).unwrap().0 {
+            MultiRaftCmd::ApplyLocalHttpWrite { headers, .. } => {
+                assert!(
+                    !headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case(ICEBERG_TRY_FOLDER_HEADER)),
+                    "{ICEBERG_TRY_FOLDER_HEADER} must be stripped before Raft log entry: {headers:?}"
+                );
+            }
+            other => panic!("expected ApplyLocalHttpWrite, got {other:?}"),
+        }
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iceberg_commit_and_refs_raw_log_entry_halts_until_blocker_removed() {
+        for level in [2u32, 3u32] {
+            let dir = temp_dir(&format!("iceberg_commit_raw_log_halt_l{level}"));
+            let admin_rp = ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+                auth_method: "api_key".into(),
+            };
+
+            let db_dir = dir.join("node");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
+            assert_eq!(
+                db.iceberg_catalog().create_namespace("n", BTreeMap::new()).0,
+                200
+            );
+            let lake_t = dir.join("lake").join("t");
+            assert_eq!(
+                db.iceberg_catalog()
+                    .create_table_from_spec(
+                        "n",
+                        "t",
+                        None,
+                        None,
+                        None,
+                        BTreeMap::new(),
+                        Some(lake_t.to_string_lossy().into_owned()),
+                    )
+                    .0,
+                200
+            );
+
+            let group = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:19995".to_string())]),
+                dir.join("raft"),
+                db.clone(),
+            ))
+            .unwrap();
+
+            // Block v1.metadata.json with a directory so raw commit log entry halts apply.
+            let v1_dir = lake_t.join("metadata").join("v1.metadata.json");
+            fs::create_dir_all(&v1_dir).unwrap();
+            let commit_body = r#"{"updates":[{"action":"set-properties","updates":{"a":"b"}}]}"#;
+            let entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/v1/namespaces/n/tables/t".into(),
+                    query: String::new(),
+                    body_b64: base64_encode(commit_body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp),
+                }
+                .to_log_bytes(level),
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![entry],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success && should_apply);
+
+            let apply_err = group
+                .apply_committed()
+                .expect_err("raw commit log entry targeting blocked folder must halt server");
+            assert!(
+                db.is_multi_raft_apply_halted(),
+                "level {level}: replica must halt on unwritable commit folder: {apply_err:?}"
+            );
+            assert_eq!(group.runtime.lock().unwrap().node.last_applied, 0);
+
+            fs::remove_dir_all(&v1_dir).unwrap();
+            group
+                .apply_committed()
+                .expect("apply_committed must recover once blocker directory is removed");
+            assert!(!db.is_multi_raft_apply_halted());
+            assert_eq!(group.runtime.lock().unwrap().node.last_applied, 1);
+
+            drop(group);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
