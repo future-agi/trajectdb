@@ -93,6 +93,14 @@ pub const LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES: u32 = 3;
 /// `v1.13.2` default `[0; 7]` / `50.0 Hz` semantics.
 pub const LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ: u32 = 3;
 
+/// First level at which Multi-Raft apply resolves wildcard-preceded `SELECT` expressions in
+/// `ORDER BY` and `LIMIT BY` by projected row width (falling back to direct expression evaluation
+/// when wildcards appear on both sides), matching direct queries and standalone migrations. Below
+/// this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps the
+/// pre-level-3 cursor-counting loop so materialized views and DML subqueries store identical rows
+/// across mixed-version replicas.
+pub const LEVEL_ORDER_BY_WILDCARD_POSITION: u32 = 3;
+
 /// First level at which Multi-Raft apply clamps Iceberg `last-updated-ms` and server-generated
 /// `snapshot-log` timestamps to remain monotonic with existing log entries and derives server
 /// timestamps from the replicated Raft log entry (`purge_floor_ns`) rather than each replica's
@@ -1831,6 +1839,17 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 pub(crate) fn legacy_dotted_attr_row_path_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_DOTTED_ATTR_ROW_PATH)
         || WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(Cell::get)
+}
+
+/// Returns `true` when `ORDER BY` and `LIMIT BY` projection matching resolves wildcard-preceded
+/// `SELECT` items by projected row width on this thread or on a scoped pool worker executing on
+/// its behalf.
+///
+/// Returns `true` for direct statements, standalone single-node migrations outside Multi-Raft,
+/// and Multi-Raft entries at or above [`LEVEL_ORDER_BY_WILDCARD_POSITION`].
+#[inline]
+pub(crate) fn order_by_wildcard_position_active() -> bool {
+    apply_semantics_at_least_forwarded(LEVEL_ORDER_BY_WILDCARD_POSITION)
 }
 
 /// Returns `true` when span fallback pre-filtering must keep pre-level-3 (`v1.13.2`) evaluation
@@ -4630,6 +4649,29 @@ mod tests {
             });
         });
         assert!(helper_checked_l3.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn order_by_wildcard_position_gate_uses_level_3() {
+        assert_eq!(LEVEL_ORDER_BY_WILDCARD_POSITION, 3);
+        assert!(order_by_wildcard_position_active());
+        for legacy_lvl in [1u32, LEVEL_ORDER_BY_WILDCARD_POSITION - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!order_by_wildcard_position_active());
+            with_forwarded_apply_level(Some(legacy_lvl), || {
+                assert!(!order_by_wildcard_position_active());
+            });
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION);
+            assert!(order_by_wildcard_position_active());
+        }
+        with_forwarded_apply_level(Some(LEVEL_ORDER_BY_WILDCARD_POSITION - 1), || {
+            assert!(!order_by_wildcard_position_active());
+        });
+        with_forwarded_apply_level(Some(LEVEL_ORDER_BY_WILDCARD_POSITION), || {
+            assert!(order_by_wildcard_position_active());
+        });
     }
 
     #[test]
