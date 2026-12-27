@@ -29021,6 +29021,78 @@ fn clickhouse_escapes_differ_at_apply(text: &str) -> Option<bool> {
     }
 }
 
+/// Replace unattached `$<digits>` prepared-statement placeholders with ` 0 ` (with no cap on
+/// placeholder count) so a `PREPARE` template can be lexed and parsed for escape checking.
+/// Skips any `$` immediately following an ASCII alphanumeric byte, `_`, `$`, or a non-ASCII
+/// byte, matching `src/security/mod.rs`.
+fn replace_prepared_placeholders_with_zero(template: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = template.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_is_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'$'
+                || bytes[i - 1] >= 0x80);
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && !prev_is_ident
+        {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            let buf = out.get_or_insert_with(|| String::with_capacity(template.len() + 16));
+            buf.push_str(&template[last..i]);
+            buf.push_str(" 0 ");
+            last = end;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&template[last..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(template),
+    }
+}
+
+/// Check a single ClickHouse SQL statement for escape-decoding differences between the current
+/// rules and the earlier rules replicas use while applying a log entry. For a `PREPARE`
+/// statement, whose template the parser preserves verbatim, inspect the template once with `$N`
+/// placeholders replaced by ` 0 `; if neither rule set parses the substituted template as one
+/// statement, refuse when the earlier rules can tokenize it (equal tokens already returned
+/// `Some(false)`).
+fn clickhouse_statement_escapes_differ_at_apply(text: &str) -> Option<bool> {
+    use crate::query::lexer::{LegacyClickHouseEscapes, SqlDialect};
+    if !text.contains('\\') {
+        return Some(false);
+    }
+    if let Ok(crate::query::ast::Statement::PrepareStmt { sql_template, .. }) =
+        crate::query::parser::parse_query_with_dialect(text, SqlDialect::ClickHouse)
+    {
+        let probe = replace_prepared_placeholders_with_zero(&sql_template);
+        return match clickhouse_escapes_differ_at_apply(&probe) {
+            Some(differs) => Some(differs),
+            None => {
+                let legacy_tokenizes = {
+                    let _legacy = LegacyClickHouseEscapes::enter();
+                    crate::query::lexer::tokenize_query_with_dialect(&probe, SqlDialect::ClickHouse)
+                        .is_ok()
+                };
+                Some(legacy_tokenizes)
+            }
+        };
+    }
+    clickhouse_escapes_differ_at_apply(text)
+}
+
 /// refuse a replicated ClickHouse-dialect SQL write whose string literals decode
 /// differently under the escape rules replicas apply with. Replicas lex ClickHouse literals with
 /// the earlier rules while applying the log (`\/`, `\=`, a backslash before a backtick or an ASCII
@@ -29040,11 +29112,11 @@ fn pre_check_http_write_clickhouse_escapes(req: &HttpRequest) -> Result<()> {
     let Some(sql) = sql else {
         return Ok(());
     };
-    let differs = match clickhouse_escapes_differ_at_apply(&sql) {
+    let differs = match clickhouse_statement_escapes_differ_at_apply(&sql) {
         Some(differs) => differs,
         None => crate::storage::migrations::split_sql_statements(&sql)
             .iter()
-            .any(|piece| clickhouse_escapes_differ_at_apply(piece) == Some(true)),
+            .any(|piece| clickhouse_statement_escapes_differ_at_apply(piece) == Some(true)),
     };
     if differs {
         return Err(DbError::InvalidArgument(
@@ -46461,6 +46533,90 @@ mod tests {
             "5\tit's a\\/b\\N\n",
         ))
         .expect("a data body is not SQL");
+        let json_query = |sql: &str| {
+            let mut body = BTreeMap::new();
+            body.insert("query".to_string(), JsonValue::String(sql.to_string()));
+            JsonValue::Object(body).to_canonical_string()
+        };
+        let many_rows = (1..=1025)
+            .map(|i| format!(r"(${i}, 'a\/b')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let prepared_many = format!("PREPARE p AS INSERT INTO esc VALUES {many_rows}");
+        let prepared_refused = [
+            r"PREPARE p AS INSERT INTO esc VALUES (1, 'a\/b')",
+            r"PREPARE p AS EXPLAIN ANALYZE INSERT INTO esc VALUES (1, 'a\/b')",
+            r"PREPARE p AS INSERT INTO esc VALUES ($1, 'a\Nb')",
+            prepared_many.as_str(),
+            r"PREPARE p AS INSERT INTO esc VALUES (1, 'a\x4')",
+            r"PREPARE p AS DELETE FROM $1 WHERE s = 'x\=y'",
+            r"PREPARE p AS SELECT id FROM esc WHERE s = 'a\/b'",
+            r"SELECT 1; PREPARE p AS INSERT INTO esc VALUES (1, 'a\/b')",
+        ];
+        for sql in prepared_refused {
+            refused(
+                pre_check_http_write_clickhouse_escapes(&post_req("/", "", &[], sql)),
+                &format!("ClickHouse HTTP / `{sql}`"),
+            );
+            let body = json_query(sql);
+            refused(
+                pre_check_http_write_clickhouse_escapes(&post_req(
+                    "/api/v1/query",
+                    "",
+                    &ch_header,
+                    &body,
+                )),
+                &format!("ClickHouse-dialect /api/v1/query `{sql}`"),
+            );
+        }
+        let prep_slash = prepared_refused[0];
+        let log_before = leader.runtime.lock().unwrap().node.last_log_index();
+        let err = leader
+            .propose_cmd_local(admin_http_post(token, "/", prep_slash), None)
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(ref m) if m.contains("decode differently")),
+            "a prepared ClickHouse statement with `\\/` must be refused before the log: {err:?}"
+        );
+        assert_eq!(
+            leader.runtime.lock().unwrap().node.last_log_index(),
+            log_before,
+            "a refused prepared ClickHouse statement must not advance the Raft log"
+        );
+
+        let prepared_accepted = [
+            r"PREPARE p AS INSERT INTO esc VALUES (1, 'it\'s a\\b\n\_')",
+            r"PREPARE p AS INSERT INTO esc VALUES ($1, 'a/b')",
+            r"PREPARE p AS CREATE VIEW v AS SELECT 'a\/b' AS s",
+            r"PREPARE p AS CREATE VIEW v AS SELECT foo$1, 'a\/b' AS s",
+        ];
+        for sql in prepared_accepted {
+            pre_check_http_write_clickhouse_escapes(&post_req("/", "", &[], sql))
+                .unwrap_or_else(|e| panic!("ClickHouse HTTP / `{sql}` must be accepted: {e}"));
+            let body = json_query(sql);
+            pre_check_http_write_clickhouse_escapes(&post_req(
+                "/api/v1/query",
+                "",
+                &ch_header,
+                &body,
+            ))
+            .unwrap_or_else(|e| {
+                panic!("ClickHouse-dialect /api/v1/query `{sql}` must be accepted: {e}")
+            });
+        }
+        assert_eq!(
+            replace_prepared_placeholders_with_zero("$1, a$2, 1$3, _$4, $$5, café$6, ($1025)"),
+            " 0 , a$2, 1$3, _$4, $$5, café$6, ( 0 )"
+        );
+        let prep_slash_body = json_query(prep_slash);
+        pre_check_http_write_clickhouse_escapes(&post_req(
+            "/api/v1/query",
+            "",
+            &[],
+            &prep_slash_body,
+        ))
+        .expect("Standard SQL PREPARE keeps every backslash and is not checked");
+
         let plain = "INSERT INTO esc VALUES (3, 'plain')";
         leader
             .propose_cmd_local(admin_http_post(token, "/", plain), None)
