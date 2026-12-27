@@ -791,3 +791,373 @@ fn automatic_split_refuses_stateless_shards() {
     run_scenario("stateless_source", true, false, 0);
     run_scenario("stateless_spare", false, true, 2);
 }
+
+#[test]
+fn automatic_split_idle_cluster_sends_no_stateless_queries_across_ten_ticks() {
+    use std::io::BufRead;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let tmp = temp_dir("idle_no_sql_queries");
+    let dbs: Vec<TrajectDb> = (0..3)
+        .map(|i| {
+            TrajectDb::open(DbConfig::new(tmp.0.join(format!("shard_{i}")))).expect("open shard")
+        })
+        .collect();
+    // Seed a handful of spans directly on shard 0, well below max_spans so no split is needed.
+    dbs[0]
+        .ingest_spans((0..10).map(span).collect())
+        .expect("seed spans");
+    let servers: Vec<_> = dbs
+        .iter()
+        .map(|db| spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn shard"))
+        .collect();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stats_hits = Arc::new(AtomicUsize::new(0));
+    let query_hits = Arc::new(AtomicUsize::new(0));
+    let mut proxy_addrs = Vec::with_capacity(3);
+    let mut proxy_threads = Vec::with_capacity(3);
+
+    for (idx, srv) in servers.iter().enumerate() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy addr").to_string();
+        listener.set_nonblocking(true).expect("nonblocking");
+        proxy_addrs.push(addr);
+        let backend = srv.addr.to_string();
+        let stop_bg = Arc::clone(&stop);
+        let stats_bg = Arc::clone(&stats_hits);
+        let query_bg = Arc::clone(&query_hits);
+        proxy_threads.push(thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut client, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let backend = backend.clone();
+                let stats_c = Arc::clone(&stats_bg);
+                let query_c = Arc::clone(&query_bg);
+                thread::spawn(move || {
+                    let _ = client.set_nonblocking(false);
+                    let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+                    let mut reader = std::io::BufReader::new(match client.try_clone() {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    });
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut headers = Vec::new();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                        headers.push(line);
+                    }
+                    let mut body = vec![0u8; content_len];
+                    if content_len > 0 && std::io::Read::read_exact(&mut reader, &mut body).is_err() {
+                        return;
+                    }
+                    if idx == 0 && req_line.contains("/api/v1/stats") {
+                        stats_c.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if req_line.contains("/api/v1/query") {
+                        query_c.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let Ok(mut up) = TcpStream::connect(&backend) else {
+                        return;
+                    };
+                    let _ = up.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = up.write_all(req_line.as_bytes());
+                    for h in &headers {
+                        if h.to_ascii_lowercase().starts_with("connection:") {
+                            continue;
+                        }
+                        let _ = up.write_all(h.as_bytes());
+                    }
+                    let _ = up.write_all(b"Connection: close\r\n\r\n");
+                    if !body.is_empty() {
+                        let _ = up.write_all(&body);
+                    }
+                    let mut resp = Vec::new();
+                    let _ = up.read_to_end(&mut resp);
+                    let _ = client.write_all(&resp);
+                });
+            }
+        }));
+    }
+
+    let seed = parse_shard_spec(&format!(
+        "0=http://{},1=http://{}",
+        proxy_addrs[0], proxy_addrs[1]
+    ))
+    .expect("seed ring");
+    let spare = format!("http://{}", proxy_addrs[2]);
+    let state = tmp.0.join("coord_state");
+    let mut cfg = CoordinatorConfig::new("127.0.0.1:0").with_state_dir(&state);
+    cfg.health_probe_interval_ms = 50;
+    let (cfg, ring) = cfg
+        .configure_automatic_split(seed, Some(&spare), Some(10_000), None)
+        .expect("configure automatic split");
+    let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while stats_hits.load(Ordering::Acquire) < 10 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let observed_ticks = stats_hits.load(Ordering::Acquire);
+    let observed_queries = query_hits.load(Ordering::Acquire);
+    assert!(
+        observed_ticks >= 10,
+        "expected at least 10 automatic-split stats ticks, saw {observed_ticks}"
+    );
+    assert_eq!(
+        observed_queries, 0,
+        "healthy cluster without a split must send zero /api/v1/query requests across {observed_ticks} ticks"
+    );
+    assert_eq!(topology_shards(&coord.addr), 2);
+
+    stop.store(true, Ordering::Release);
+    coord.stop();
+    for t in proxy_threads {
+        let _ = t.join();
+    }
+    for s in servers {
+        s.stop();
+    }
+}
+
+#[test]
+fn automatic_split_manual_refusal_for_stateless_spare_does_not_pause_traffic() {
+    use std::io::BufRead;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+    use trajectdb::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
+
+    let tmp = temp_dir("manual_stateless_no_pause");
+    let db0 = TrajectDb::open(DbConfig::new(tmp.0.join("src0_local"))).expect("open src0");
+    let db1 = TrajectDb::open(DbConfig::new(tmp.0.join("src1_local"))).expect("open src1");
+    let mut db2 = TrajectDb::open(DbConfig::new(tmp.0.join("spare_stateless"))).expect("open spare");
+    let store2 = Arc::new(InMemoryObjectStore::new());
+    let cfg2 = StatelessS3Config::new("spare_stateless", tmp.0.join("spare_stateless_cache"));
+    let eng2 = Arc::new(StatelessS3ServerEngine::new(store2, cfg2, None).expect("s3 engine"));
+    db2.attach_stateless_s3(eng2);
+
+    let srv0 = spawn_server(db0, "127.0.0.1:0", 4).expect("spawn src0");
+    let srv1 = spawn_server(db1, "127.0.0.1:0", 4).expect("spawn src1");
+    let srv2 = spawn_server(db2, "127.0.0.1:0", 4).expect("spawn spare");
+
+    // Front shard 0 with a proxy that holds the tagged long query until released, while letting
+    // every other request (stats, stateless_s3 check, reads, writes) pass through immediately.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr").to_string();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let backend0 = srv0.addr.to_string();
+    let stop_proxy = Arc::new(AtomicBool::new(false));
+    let long_query_entered = Arc::new(AtomicBool::new(false));
+    let release_long_query = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_proxy);
+    let entered_bg = Arc::clone(&long_query_entered);
+    let release_bg = Arc::clone(&release_long_query);
+
+    let proxy_thread = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            let Ok((mut client, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let backend = backend0.clone();
+            let entered = Arc::clone(&entered_bg);
+            let release = Arc::clone(&release_bg);
+            let stop_c = Arc::clone(&stop_bg);
+            thread::spawn(move || {
+                let _ = client.set_nonblocking(false);
+                let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
+                let mut reader = std::io::BufReader::new(match client.try_clone() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                });
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut headers = Vec::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                    headers.push(line);
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 && std::io::Read::read_exact(&mut reader, &mut body).is_err() {
+                    return;
+                }
+                if req_line.contains("/api/v1/query")
+                    && String::from_utf8_lossy(&body).contains("long_query_hold_marker")
+                {
+                    entered.store(true, Ordering::Release);
+                    let hold_deadline = Instant::now() + Duration::from_secs(15);
+                    while !release.load(Ordering::Acquire)
+                        && !stop_c.load(Ordering::Acquire)
+                        && Instant::now() < hold_deadline
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let Ok(mut up) = TcpStream::connect(&backend) else {
+                    return;
+                };
+                let _ = up.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = up.write_all(req_line.as_bytes());
+                for h in &headers {
+                    if h.to_ascii_lowercase().starts_with("connection:") {
+                        continue;
+                    }
+                    let _ = up.write_all(h.as_bytes());
+                }
+                let _ = up.write_all(b"Connection: close\r\n\r\n");
+                if !body.is_empty() {
+                    let _ = up.write_all(&body);
+                }
+                let mut resp = Vec::new();
+                let _ = up.read_to_end(&mut resp);
+                let _ = client.write_all(&resp);
+            });
+        }
+    });
+
+    let seed = parse_shard_spec(&format!("0=http://{proxy_addr},1=http://{}", srv1.addr))
+        .expect("seed ring");
+    let spare = format!("http://{}", srv2.addr);
+    let state = tmp.0.join("coord_state");
+    let (cfg, ring) = configured(&state, &seed, &spare, Some(10_000));
+    let coord = spawn_coordinator_with_config(ring, cfg).expect("spawn coordinator");
+
+    // Seed 20 spans through the coordinator.
+    let items: Vec<String> = (0u64..20)
+        .map(|i| {
+            format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"live-op-{i}","start_ns":{},"end_ns":{}}}"#,
+                TraceId::new_random().to_hex(),
+                SpanId::new_random().to_hex(),
+                1_786_000_000_000_000_000u64 + i,
+                1_786_000_000_000_000_100u64 + i,
+            )
+        })
+        .collect();
+    let (st_ing, resp_ing) = http(
+        &coord.addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &format!(r#"{{"spans":[{}]}}"#, items.join(",")),
+    );
+    assert!((200..300).contains(&st_ing), "seed batch failed {st_ing}: {resp_ing}");
+
+    // Launch a long-running query that holds the coordinator traffic read guard.
+    let coord_addr = coord.addr.to_string();
+    let long_query_handle = thread::spawn(move || {
+        http(
+            &coord_addr,
+            "POST",
+            "/api/v1/query",
+            r#"{"query":"SELECT count() AS c FROM spans WHERE name = 'long_query_hold_marker'"}"#,
+        )
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !long_query_entered.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        long_query_entered.load(Ordering::Acquire),
+        "long query must reach shard 0 proxy before manual split request"
+    );
+
+    // While the long query is still in flight, send a manual split request for the stateless spare.
+    // It must refuse immediately with HTTP 400 without pausing coordinator traffic or waiting for
+    // the long query to drain.
+    let manual_body = format!(r#"{{"shard_id":2,"endpoints":["{spare}"],"prune_source":true}}"#);
+    let manual_start = Instant::now();
+    let (m_st, m_body) = http(&coord.addr, "POST", "/api/v1/cluster/rebalance", &manual_body);
+    assert_eq!(
+        m_st, 400,
+        "manual split for stateless spare must refuse with HTTP 400 while long query runs, got {m_st}: {m_body}"
+    );
+    assert!(
+        m_body.contains("--stateless-s3") && m_body.contains("shard 2"),
+        "refusal must mention --stateless-s3 and shard 2: {m_body}"
+    );
+    assert!(
+        manual_start.elapsed() < Duration::from_secs(5),
+        "manual refusal must not block on the in-flight long query (took {:?})",
+        manual_start.elapsed()
+    );
+
+    // Other reads and writes must continue without receiving 503 while the long query is still held.
+    assert_eq!(
+        coordinator_count(&coord.addr),
+        Some(20),
+        "reads must continue without pausing during manual stateless refusal"
+    );
+    let extra_span = format!(
+        r#"{{"spans":[{{"trace_id":"{}","span_id":"{}","name":"concurrent-write","start_ns":1786000000000001000,"end_ns":1786000000000001100}}]}}"#,
+        TraceId::new_random().to_hex(),
+        SpanId::new_random().to_hex(),
+    );
+    let (w_st, w_body) = http(&coord.addr, "POST", "/api/v1/spans/batch", &extra_span);
+    assert!(
+        (200..300).contains(&w_st),
+        "writes must continue without pausing while long query runs: {w_st}: {w_body}"
+    );
+    assert_eq!(
+        coordinator_count(&coord.addr),
+        Some(21),
+        "count must reflect concurrent write without pausing"
+    );
+
+    // Release the long query and verify it completes cleanly with HTTP 200.
+    release_long_query.store(true, Ordering::Release);
+    let (lq_st, lq_body) = long_query_handle.join().expect("join long query");
+    assert_eq!(
+        lq_st, 200,
+        "in-flight long query must complete cleanly with HTTP 200: {lq_body}"
+    );
+    assert_eq!(topology_shards(&coord.addr), 2);
+    let status = get_json(&coord.addr, "/api/v1/cluster/rebalance/status");
+    assert_eq!(
+        status.get("phase").and_then(|p| p.as_str()),
+        Some("IDLE"),
+        "status must remain IDLE: {status:?}"
+    );
+
+    stop_proxy.store(true, Ordering::Release);
+    coord.stop();
+    let _ = proxy_thread.join();
+    srv0.stop();
+    srv1.stop();
+    srv2.stop();
+}

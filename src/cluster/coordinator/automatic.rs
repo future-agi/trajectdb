@@ -205,7 +205,7 @@ impl AutomaticSplit {
             && self.controller.in_flight_record().is_none()
     }
 
-    fn stats(&self, id: u32, endpoints: &[String]) -> Result<ShardLoadSample> {
+    fn check_shard_not_stateless(&self, id: u32, endpoints: &[String]) -> Result<()> {
         let (setting_status, setting_body) = self.controller.transport().request_any_endpoint(
             endpoints,
             "POST",
@@ -220,18 +220,24 @@ impl AutomaticSplit {
             )));
         }
         match parse_stateless_s3_setting(&setting_body) {
-            Ok(true) => {
-                return Err(DbError::InvalidArgument(format!(
-                    "automatic split is refused: shard {id} runs --stateless-s3; its spans are in the object store and cannot be exported for a split"
-                )));
-            }
-            Ok(false) => {}
-            Err(reason) => {
-                return Err(DbError::Http(format!(
-                    "shard {id} stateless_s3 check returned unexpected answer: {reason}"
-                )));
-            }
+            Ok(true) => Err(DbError::InvalidArgument(format!(
+                "automatic split is refused: shard {id} runs --stateless-s3; its spans are in the object store and cannot be exported for a split"
+            ))),
+            Ok(false) => Ok(()),
+            Err(reason) => Err(DbError::Http(format!(
+                "shard {id} stateless_s3 check returned unexpected answer: {reason}"
+            ))),
         }
+    }
+
+    fn check_no_stateless_shards(&self) -> Result<()> {
+        for shard in self.controller.active_ring().all_shards() {
+            self.check_shard_not_stateless(shard.shard_id, &shard.endpoints)?;
+        }
+        self.check_shard_not_stateless(self.target_id, std::slice::from_ref(&self.target))
+    }
+
+    fn stats(&self, id: u32, endpoints: &[String]) -> Result<ShardLoadSample> {
         let (status, body) = self.controller.transport().request_any_endpoint(
             endpoints,
             "GET",
@@ -323,6 +329,7 @@ impl AutomaticSplit {
         }
         let samples = self.samples()?;
         self.require_empty_spare()?;
+        self.check_no_stateless_shards()?;
         self.check_spare_inventory()?;
         let endpoints = vec![self.target.clone()];
         if manual {
@@ -360,8 +367,9 @@ impl AutomaticSplit {
         result
     }
 
-    /// One background evaluation. The skew check and the spare check run before traffic is
-    /// paused, so an unsuitable spare does not pause the cluster on every probe interval.
+    /// One background evaluation. The skew, spare, and stateless-mode checks run before traffic
+    /// is paused, so a healthy cluster issues no SQL queries and an unsuitable shard or spare does
+    /// not pause the cluster on every probe interval.
     fn tick(&self, state: &CoordinatorState) -> Result<Option<MigrationReport>> {
         if self.controller.in_flight_record().is_none() {
             if self
@@ -373,6 +381,7 @@ impl AutomaticSplit {
                 return Ok(None);
             }
             self.require_empty_spare()?;
+            self.check_no_stateless_shards()?;
             self.check_spare_inventory()?;
         }
         self.run(state, false)
@@ -392,7 +401,13 @@ impl AutomaticSplit {
             );
         }
         if !self.complete() && self.controller.in_flight_record().is_none() {
+            if let Err(e) = self.samples() {
+                return HttpResponse::error_json(e.http_status(), &e.to_string());
+            }
             if let Err(e) = self.require_empty_spare() {
+                return HttpResponse::error_json(e.http_status(), &e.to_string());
+            }
+            if let Err(e) = self.check_no_stateless_shards() {
                 return HttpResponse::error_json(e.http_status(), &e.to_string());
             }
             if let Err(e) = self.check_spare_inventory() {

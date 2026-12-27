@@ -44153,68 +44153,153 @@ fn stateless_source_rebalance_error(src_sid: u32) -> String {
     )
 }
 
-/// Check whether any source shard runs in `--stateless-s3` mode by querying `system.settings`
-/// through [`send_with_safe_failover`] so endpoint ordering and failover match the rebalance
-/// export path.
+const STATELESS_S3_CHECK_MAX_ATTEMPTS: usize = 4;
+const STATELESS_S3_DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(200);
+const STATELESS_S3_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+const STATELESS_S3_REGISTER_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Compute the wait duration before retrying a `stateless_s3` check after HTTP 429 or 503.
 ///
-/// Returns `Ok(None)` when `multi_raft_router` is attached (Multi-Raft replicas cannot run in
-/// stateless mode) or every source answers `"false"`, `Ok(Some(shard_id))` on the first source
-/// that answers `"true"`, passes through HTTP 401/403 from a shard, and fails closed with HTTP
-/// 502 on any other status, transport error, or missing/unexpected response.
+/// Prefers the `Retry-After` response header (delta-seconds), falls back to JSON `retry_after_ms`,
+/// and otherwise uses bounded exponential backoff, capped at `max_delay`.
+fn stateless_check_retry_delay(
+    resp_hdrs: &HashMap<String, String>,
+    body: &[u8],
+    attempt: usize,
+    max_delay: Duration,
+) -> Duration {
+    if let Some((_, raw)) = resp_hdrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        && let Ok(secs) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_secs(secs).min(max_delay);
+    }
+    if let Ok(text) = std::str::from_utf8(body)
+        && let Ok(val) = json::parse(text)
+        && let Some(ms) = val.get("retry_after_ms").and_then(|v| v.as_u64())
+    {
+        return Duration::from_millis(ms).min(max_delay);
+    }
+    let factor = 1u32.checked_shl((attempt as u32).min(4)).unwrap_or(16);
+    STATELESS_S3_DEFAULT_RETRY_DELAY
+        .saturating_mul(factor)
+        .min(max_delay)
+}
+
+fn sleep_unless_draining(state: &CoordinatorState, delay: Duration) -> bool {
+    if delay.is_zero() {
+        return !state.draining.load(Ordering::Acquire);
+    }
+    let wake_at = Instant::now() + delay;
+    while !state.draining.load(Ordering::Acquire) {
+        let Some(rem) = wake_at.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if rem.is_zero() {
+            return true;
+        }
+        std::thread::sleep(rem.min(Duration::from_millis(50)));
+    }
+    false
+}
+
+/// Check whether any source shard runs in `--stateless-s3` mode by querying `system.settings`
+/// through [`send_with_safe_failover_budgeted_with_headers_timeout_opts`] so endpoint ordering
+/// and failover match the rebalance export path.
+///
+/// Retries HTTP 429 and 503 responses a few times respecting `Retry-After` so a momentarily busy
+/// shard does not abort a rebalance. Returns `Ok(None)` when `multi_raft_router` is attached
+/// (Multi-Raft replicas cannot run in stateless mode) or every source answers `"false"`,
+/// `Ok(Some(shard_id))` on the first source that answers `"true"`, passes through HTTP 401/403
+/// from a shard, and fails closed with HTTP 502 on any other status, transport error, or
+/// missing/unexpected response.
 fn find_stateless_source(
     state: &CoordinatorState,
     sources: &[(u32, Vec<String>)],
     hdrs: &[(String, String)],
 ) -> std::result::Result<Option<u32>, (u16, String)> {
+    find_stateless_source_with_options(
+        state,
+        sources,
+        hdrs,
+        SHARD_RPC_TIMEOUT,
+        true,
+        STATELESS_S3_CHECK_MAX_ATTEMPTS,
+        STATELESS_S3_MAX_RETRY_DELAY,
+    )
+}
+
+fn find_stateless_source_with_options(
+    state: &CoordinatorState,
+    sources: &[(u32, Vec<String>)],
+    hdrs: &[(String, String)],
+    timeout: Duration,
+    record_timeout_failure: bool,
+    max_attempts: usize,
+    max_retry_delay: Duration,
+) -> std::result::Result<Option<u32>, (u16, String)> {
     if state.multi_raft_router.is_some() {
         return Ok(None);
     }
+    let attempts = max_attempts.max(1);
     for (src_sid, src_eps) in sources {
-        let (code, body) = send_with_safe_failover(
-            state,
-            src_eps,
-            "POST",
-            "/api/v1/query",
-            STATELESS_S3_SETTING_QUERY,
-            hdrs,
-            true,
-            state.max_fanin_bytes,
-        )
-        .map_err(|e| {
-            (
-                502,
-                format!("failed to check stateless_s3 setting on source shard {src_sid}: {e}"),
+        for attempt in 0..attempts {
+            let (code, resp_hdrs, body) = send_with_safe_failover_budgeted_with_headers_timeout_opts(
+                state,
+                src_eps,
+                "POST",
+                "/api/v1/query",
+                STATELESS_S3_SETTING_QUERY,
+                hdrs,
+                true,
+                state.max_fanin_bytes,
+                None,
+                timeout,
+                record_timeout_failure,
             )
-        })?;
-        if matches!(code, 401 | 403) {
-            return Err((
-                code,
-                format!(
-                    "source shard {src_sid} refused stateless_s3 check (HTTP {code}): {}",
-                    String::from_utf8_lossy(&body)
-                ),
-            ));
-        }
-        if !(200..300).contains(&code) {
-            return Err((
-                502,
-                format!(
-                    "source shard {src_sid} stateless_s3 check returned HTTP {code}: {}",
-                    String::from_utf8_lossy(&body)
-                ),
-            ));
-        }
-        match parse_stateless_s3_setting(&body) {
-            Ok(true) => return Ok(Some(*src_sid)),
-            Ok(false) => {}
-            Err(reason) => {
-                return Err((
+            .map_err(|e| {
+                (
                     502,
+                    format!("failed to check stateless_s3 setting on source shard {src_sid}: {e}"),
+                )
+            })?;
+            if matches!(code, 401 | 403) {
+                return Err((
+                    code,
                     format!(
-                        "source shard {src_sid} stateless_s3 check returned unexpected answer ({reason}): {}",
+                        "source shard {src_sid} refused stateless_s3 check (HTTP {code}): {}",
                         String::from_utf8_lossy(&body)
                     ),
                 ));
+            }
+            if matches!(code, 429 | 503) && attempt + 1 < attempts {
+                let delay = stateless_check_retry_delay(&resp_hdrs, &body, attempt, max_retry_delay);
+                if sleep_unless_draining(state, delay) {
+                    continue;
+                }
+            }
+            if !(200..300).contains(&code) {
+                return Err((
+                    502,
+                    format!(
+                        "source shard {src_sid} stateless_s3 check returned HTTP {code}: {}",
+                        String::from_utf8_lossy(&body)
+                    ),
+                ));
+            }
+            match parse_stateless_s3_setting(&body) {
+                Ok(true) => return Ok(Some(*src_sid)),
+                Ok(false) => break,
+                Err(reason) => {
+                    return Err((
+                        502,
+                        format!(
+                            "source shard {src_sid} stateless_s3 check returned unexpected answer ({reason}): {}",
+                            String::from_utf8_lossy(&body)
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -44274,10 +44359,41 @@ fn retry_unknown_register_shard(state: &CoordinatorState, next_at: &mut Instant)
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
-    if let Ok(Some(src_sid)) = find_stateless_source(state, &ring_sources, &hdrs) {
-        eprintln!(
-            "[trajectdb-coord] warning: refusing RegisterShard({shard_id}) retry because source shard {src_sid} runs --stateless-s3"
+    // Use a short request timeout so a silent source shard does not hold the roll-forward worker
+    // for `SHARD_RPC_TIMEOUT` (60s).
+    if let Ok(Some(src_sid)) = find_stateless_source_with_options(
+        state,
+        &ring_sources,
+        &hdrs,
+        STATELESS_S3_REGISTER_RETRY_TIMEOUT,
+        false,
+        2,
+        Duration::from_secs(1),
+    ) {
+        let reason = format!(
+            "RegisterShard({shard_id}) retry refused: {}",
+            stateless_source_rebalance_error(src_sid)
         );
+        let mut recorded = false;
+        if let Ok(mut guard) = state.active_migration.write()
+            && let Some(ref mut m) = *guard
+            && m.new_shard_id == shard_id
+            && m.register_outcome_unknown
+            && m.last_error.as_deref() != Some(reason.as_str())
+        {
+            m.last_error = Some(reason.clone());
+            if let Err(e) = state.persist_migration_snapshot(Some(m)) {
+                eprintln!(
+                    "[trajectdb-coord] warning: failed persisting stateless refusal reason for shard {shard_id}: {e}"
+                );
+            }
+            recorded = true;
+        }
+        if recorded {
+            eprintln!(
+                "[trajectdb-coord] warning: refusing RegisterShard({shard_id}) retry because source shard {src_sid} runs --stateless-s3"
+            );
+        }
         return;
     }
     let cmd = ClusterCatalogCommand::RegisterShard {
@@ -58437,6 +58553,60 @@ mod route_fence_cutover_tests {
         (url, seen)
     }
 
+    fn spawn_route_stub_with_headers(
+        respond: impl Fn(&str) -> (u16, String, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = Arc::clone(&seen);
+        let _ = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let line = head.lines().next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(format!("{head}{body}"));
+                }
+                let (status, extra_hdrs, reply) = respond(&line);
+                let resp = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
     /// Shard stand-in for a roll-forward: every request succeeds with an empty export page, a
     /// confirmed fence at `fence_epoch` and a prune of 0 traces, except that the route fence
     /// answers `fence_reply` when one is given.
@@ -58745,21 +58915,32 @@ mod route_fence_cutover_tests {
 
             let mut next_at = Instant::now() - Duration::from_secs(1);
             retry_unknown_register_shard(st, &mut next_at);
-
-            let src_reqs = src_seen.lock().unwrap().clone();
-            let raft_reqs = raft_seen.lock().unwrap().clone();
-            let flag_after = st
+            let err_after_first = st
                 .active_migration
                 .read()
                 .unwrap()
                 .as_ref()
-                .map(|m| m.register_outcome_unknown);
+                .and_then(|m| m.last_error.clone());
+            // Run a second retry tick to confirm last_error is preserved once without overwriting.
+            next_at = Instant::now() - Duration::from_secs(1);
+            retry_unknown_register_shard(st, &mut next_at);
+
+            let src_reqs = src_seen.lock().unwrap().clone();
+            let raft_reqs = raft_seen.lock().unwrap().clone();
+            let (flag_after, err_after_second) = st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| (Some(m.register_outcome_unknown), m.last_error.clone()))
+                .unwrap_or((None, None));
             drop(coord);
-            (src_reqs, raft_reqs, flag_after)
+            (src_reqs, raft_reqs, flag_after, err_after_first, err_after_second)
         };
 
-        // Case 1: Source reports stateless_s3 = "true" -> no RegisterShard proposal is sent.
-        let (src_reqs, raft_reqs, flag_after) = run_case(
+        // Case 1: Source reports stateless_s3 = "true" -> no RegisterShard proposal is sent,
+        // and the refusal reason is recorded in last_error once.
+        let (src_reqs, raft_reqs, flag_after, err_first, err_second) = run_case(
             (200, r#"{"rows":[{"value":"true"}]}"#),
             vec![("authorization".to_string(), "Bearer retry-admin".to_string())],
         );
@@ -58780,9 +58961,19 @@ mod route_fence_cutover_tests {
             Some(true),
             "unknown outcome flag must stay set when retry is withheld"
         );
+        assert!(
+            err_first
+                .as_deref()
+                .is_some_and(|e| e.contains("--stateless-s3") && e.contains("shard 0")),
+            "expected last_error to explain why RegisterShard retry stopped: {err_first:?}"
+        );
+        assert_eq!(
+            err_first, err_second,
+            "second retry tick must keep the same last_error"
+        );
 
         // Case 2: Source answers 401 -> error must NOT stop RegisterShard proposal.
-        let (src_reqs, raft_reqs, _flag_after) =
+        let (src_reqs, raft_reqs, _flag_after, err_401, _) =
             run_case((401, r#"{"error":"unauthorized"}"#), Vec::new());
         assert!(
             src_reqs.iter().any(|r| r.starts_with("POST /api/v1/query")),
@@ -58794,6 +58985,72 @@ mod route_fence_cutover_tests {
                 .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
             "HTTP 401 from source must not stop RegisterShard retry: {raft_reqs:?}"
         );
+        assert_eq!(err_401, None);
+
+        // Case 3: A silent source shard (accepts TCP, sends no reply) must hit the short request
+        // timeout (~3s) rather than blocking the roll-forward worker for SHARD_RPC_TIMEOUT (60s).
+        let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent_listener.local_addr().unwrap());
+        let silent_done = Arc::new(AtomicBool::new(false));
+        let silent_done_bg = Arc::clone(&silent_done);
+        let silent_thread = std::thread::spawn(move || {
+            let _ = silent_listener.set_nonblocking(true);
+            let mut held = Vec::new();
+            while !silent_done_bg.load(Ordering::Acquire) {
+                match silent_listener.accept() {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        let topology = format!(r#"{{"epoch":1,"shards":{{"0":["{silent_url}"]}},"metadata":{{}}}}"#);
+        let (raft, raft_seen) = spawn_route_stub(move |line| {
+            if line.starts_with("POST /propose") {
+                (200, r#"{"epoch":2}"#.to_string())
+            } else {
+                (200, topology.clone())
+            }
+        });
+        let ring = parse_shard_spec(&format!("0={silent_url}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![raft];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        st.rebalance_cutover_started.store(true, Ordering::Release);
+        let mut target_ring = ring.clone();
+        let target_ep = "http://127.0.0.1:19".to_string();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+        let mut mig = ActiveMigration::new(3, vec![target_ep], target_ring);
+        mig.phase = RebalancePhase::Verifying;
+        mig.dual_write_active = true;
+        mig.register_outcome_unknown = true;
+        *st.active_migration.write().unwrap() = Some(mig);
+        st.rebalance_cutover_started.store(false, Ordering::Release);
+
+        let started = Instant::now();
+        let mut next_at = Instant::now() - Duration::from_secs(1);
+        retry_unknown_register_shard(st, &mut next_at);
+        let elapsed = started.elapsed();
+        silent_done.store(true, Ordering::Release);
+        let _ = silent_thread.join();
+
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "silent source shard must not block RegisterShard retry for 60s (took {elapsed:?})"
+        );
+        let raft_reqs = raft_seen.lock().unwrap().clone();
+        assert!(
+            raft_reqs
+                .iter()
+                .any(|r| r.starts_with("POST /propose") && r.contains("\"op\":\"register_shard\"")),
+            "timed-out stateless check must not block local RegisterShard retry: {raft_reqs:?}"
+        );
+        drop(coord);
     }
 
     /// `find_stateless_source` fails over past HTTP 503 onto a healthy peer answering `"false"`,
@@ -58861,6 +59118,156 @@ mod route_fence_cutover_tests {
         let res = super::find_stateless_source(mr_coord.state(), &[(0, vec![ep_true])], &[]);
         assert_eq!(res, Ok(None));
         drop(mr_coord);
+    }
+
+    /// `find_stateless_source` retries HTTP 429 and 503 responses respecting `Retry-After`
+    /// before failing closed with HTTP 502 so a transiently full shard does not abort a rebalance.
+    #[test]
+    fn find_stateless_source_retries_429_and_503_with_retry_after() {
+        // Verify delay parsing: Retry-After header, capping, JSON retry_after_ms, and backoff.
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Retry-After".to_string(), "2".to_string());
+        assert_eq!(
+            super::stateless_check_retry_delay(&hdrs, b"", 0, Duration::from_secs(5)),
+            Duration::from_secs(2)
+        );
+        hdrs.insert("Retry-After".to_string(), "120".to_string());
+        assert_eq!(
+            super::stateless_check_retry_delay(&hdrs, b"", 0, Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+        let empty_hdrs = HashMap::new();
+        assert_eq!(
+            super::stateless_check_retry_delay(
+                &empty_hdrs,
+                br#"{"retry_after_ms":750}"#,
+                0,
+                Duration::from_secs(5)
+            ),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            super::stateless_check_retry_delay(&empty_hdrs, b"busy", 0, Duration::from_secs(5)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            super::stateless_check_retry_delay(&empty_hdrs, b"busy", 1, Duration::from_secs(5)),
+            Duration::from_millis(400)
+        );
+
+        // Dedicated ring stub so background health probes never touch the test query stubs.
+        let (ep_ring, _) = spawn_route_stub(|_| (200, r#"{"ok":true}"#.to_string()));
+
+        // 1. Transient 429 with `Retry-After: 1` followed by 200 "false" succeeds and waits >= 1s.
+        let hits_429 = Arc::new(AtomicUsize::new(0));
+        let hits_429_bg = Arc::clone(&hits_429);
+        let (ep_429_recover, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_429_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    429,
+                    "Retry-After: 1\r\n".to_string(),
+                    r#"{"error":"rate limited"}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"false"}]}"#.to_string())
+            }
+        });
+
+        // 2. Transient overload 503 with `Retry-After: 1` followed by 200 "false" succeeds.
+        let hits_503 = Arc::new(AtomicUsize::new(0));
+        let hits_503_bg = Arc::clone(&hits_503);
+        let (ep_503_recover, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_503_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    503,
+                    "Retry-After: 1\r\nX-TrajectDB-Overloaded: admission\r\n".to_string(),
+                    r#"{"error":"query slots full","retry_after_ms":1000}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"false"}]}"#.to_string())
+            }
+        });
+
+        // 3. Persistent 429 (Retry-After: 0) exhausts retries and returns 502.
+        let hits_429_perm = Arc::new(AtomicUsize::new(0));
+        let hits_429_perm_bg = Arc::clone(&hits_429_perm);
+        let (ep_429_perm, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            hits_429_perm_bg.fetch_add(1, Ordering::AcqRel);
+            (
+                429,
+                "Retry-After: 0\r\n".to_string(),
+                r#"{"error":"rate limited"}"#.to_string(),
+            )
+        });
+
+        // 4. Transient 503 followed by 200 "true" still identifies the stateless source.
+        let hits_503_true = Arc::new(AtomicUsize::new(0));
+        let hits_503_true_bg = Arc::clone(&hits_503_true);
+        let (ep_503_true, _) = spawn_route_stub_with_headers(move |line| {
+            if !line.starts_with("POST /api/v1/query") {
+                return (200, String::new(), r#"{"ok":true}"#.to_string());
+            }
+            if hits_503_true_bg.fetch_add(1, Ordering::AcqRel) == 0 {
+                (
+                    503,
+                    "Retry-After: 0\r\n".to_string(),
+                    r#"{"error":"busy"}"#.to_string(),
+                )
+            } else {
+                (200, String::new(), r#"{"rows":[{"value":"true"}]}"#.to_string())
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0={ep_ring}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        let t0 = Instant::now();
+        let res = super::find_stateless_source(st, &[(0, vec![ep_429_recover])], &[]);
+        assert_eq!(res, Ok(None), "429 recovering on retry must yield Ok(None)");
+        assert_eq!(hits_429.load(Ordering::Acquire), 2);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(900),
+            "429 retry must respect Retry-After: 1 (elapsed {:?})",
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503_recover])], &[]);
+        assert_eq!(res, Ok(None), "503 recovering on retry must yield Ok(None)");
+        assert_eq!(hits_503.load(Ordering::Acquire), 2);
+        assert!(
+            t1.elapsed() >= Duration::from_millis(900),
+            "503 retry must respect Retry-After: 1 (elapsed {:?})",
+            t1.elapsed()
+        );
+
+        let res = super::find_stateless_source(st, &[(0, vec![ep_429_perm])], &[]);
+        assert!(
+            matches!(res, Err((502, _))),
+            "exhausted 429 retries must fail closed with 502, got {res:?}"
+        );
+        assert_eq!(
+            hits_429_perm.load(Ordering::Acquire),
+            super::STATELESS_S3_CHECK_MAX_ATTEMPTS
+        );
+
+        let res = super::find_stateless_source(st, &[(0, vec![ep_503_true])], &[]);
+        assert_eq!(res, Ok(Some(0)));
+        assert_eq!(hits_503_true.load(Ordering::Acquire), 2);
+
+        drop(coord);
     }
 
     /// Roll-forward pruning across multiple source shards emits only the final `active: false`
