@@ -327,6 +327,11 @@ pub struct QueryExecutionContext {
     pub spill_dir: Option<std::path::PathBuf>,
     /// Working-set threshold in bytes at which external `ORDER BY` / `GROUP BY` spills to NVMe.
     pub spill_threshold_bytes: Option<usize>,
+    /// Optional memory limit in bytes used to derive the default spill-to-disk threshold
+    /// (`limit / 2`) when neither `spill_threshold_bytes` nor `TRAJECTDB_SPILL_MEMORY_MB` is set.
+    /// Level-3 replicated entries set this to `T` while raising `max_memory_bytes` to `4 * T`,
+    /// keeping the switch to disk at `T / 2`.
+    pub spill_memory_limit_bytes: Option<usize>,
     /// Optional KMS `KeyRing` for AEAD-encrypting spill-to-disk run frames at rest.
     pub spill_key_ring: Option<crate::crypto::aead::KeyRing>,
     /// Active session/request database name for `currentDatabase()` / `current_database()`.
@@ -549,6 +554,7 @@ impl QueryExecutionContext {
             used_bytes: Arc::new(AtomicUsize::new(0)),
             spill_dir: None,
             spill_threshold_bytes: None,
+            spill_memory_limit_bytes: None,
             spill_key_ring: None,
             active_database: None,
             active_actor: None,
@@ -657,6 +663,13 @@ impl QueryExecutionContext {
         self
     }
 
+    /// Override the memory limit used to derive the default spill-to-disk threshold (`limit / 2`)
+    /// when neither explicit `spill_threshold_bytes` nor `TRAJECTDB_SPILL_MEMORY_MB` is set.
+    pub fn with_spill_memory_limit_bytes(mut self, bytes: usize) -> Self {
+        self.spill_memory_limit_bytes = Some(bytes);
+        self
+    }
+
     /// Attach a KMS [`KeyRing`] so spill-to-disk runs are AEAD-encrypted at rest.
     pub fn with_spill_key_ring(mut self, kr: Option<crate::crypto::aead::KeyRing>) -> Self {
         self.spill_key_ring = kr;
@@ -686,7 +699,7 @@ impl QueryExecutionContext {
     /// Resolve effective spill-to-disk byte threshold:
     /// 1. Explicit `spill_threshold_bytes` (`DbConfig::query_spill_threshold_bytes` / `with_spill`),
     /// 2. `TRAJECTDB_SPILL_MEMORY_MB` environment variable,
-    /// 3. `max_memory_bytes / 2` when a query memory budget is active.
+    /// 3. `spill_memory_limit_bytes.unwrap_or(max_memory_bytes) / 2` when that budget is positive.
     #[inline]
     pub fn effective_spill_threshold_bytes(&self) -> Option<usize> {
         if let Some(t) = self.spill_threshold_bytes {
@@ -695,8 +708,9 @@ impl QueryExecutionContext {
         if let Some(env_b) = Self::env_spill_memory_bytes() {
             return Some(env_b);
         }
-        if self.max_memory_bytes > 0 {
-            Some((self.max_memory_bytes / 2).max(16 * 1024))
+        let base = self.spill_memory_limit_bytes.unwrap_or(self.max_memory_bytes);
+        if base > 0 {
+            Some((base / 2).max(16 * 1024))
         } else {
             None
         }
@@ -21994,6 +22008,7 @@ fn build_decorr_probe_qctx(qctx: &QueryExecutionContext) -> Option<(QueryExecuti
     }
     let mut probe = qctx.clone();
     probe.max_memory_bytes = cap;
+    probe.spill_memory_limit_bytes = probe.spill_memory_limit_bytes.map(|b| b.min(cap));
     probe.used_bytes = Arc::new(AtomicUsize::new(0));
     let soft_dl = Instant::now() + std::time::Duration::from_secs(MAX_CORR_DECORR_TIME_SECS);
     probe.deadline = Some(match qctx.deadline {
@@ -163889,6 +163904,105 @@ mod tests {
                 "at apply level 3, missing non-oidc_* role must remain ambiguous"
             );
         });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_ctx_spill_memory_limit_bytes_keeps_threshold_at_half_of_base() {
+        let base_t = 64 * 1024;
+        let room_4t = base_t * 4;
+
+        // Without spill_memory_limit_bytes, threshold is max_memory_bytes / 2.
+        let direct = QueryExecutionContext::new(None, room_4t, None);
+        assert_eq!(direct.effective_spill_threshold_bytes(), Some(room_4t / 2));
+
+        // With spill_memory_limit_bytes = Some(T), threshold stays at T / 2 even when
+        // max_memory_bytes = 4 * T, and clones preserve it.
+        let entry_ctx =
+            QueryExecutionContext::new(None, room_4t, None).with_spill_memory_limit_bytes(base_t);
+        assert_eq!(entry_ctx.max_memory_bytes, room_4t);
+        assert_eq!(entry_ctx.spill_memory_limit_bytes, Some(base_t));
+        assert_eq!(entry_ctx.effective_spill_threshold_bytes(), Some(base_t / 2));
+        assert_eq!(
+            entry_ctx.clone().effective_spill_threshold_bytes(),
+            Some(base_t / 2)
+        );
+
+        // Explicit with_spill still overrides spill_memory_limit_bytes.
+        let explicit = entry_ctx.clone().with_spill(std::path::PathBuf::from("/tmp"), 20 * 1024);
+        assert_eq!(explicit.effective_spill_threshold_bytes(), Some(20 * 1024));
+
+        // Zero base stays unlimited (no automatic spill threshold).
+        let unlimited = QueryExecutionContext::new(None, 0, None).with_spill_memory_limit_bytes(0);
+        assert_eq!(unlimited.effective_spill_threshold_bytes(), None);
+
+        // Decorr probe clamps spill_memory_limit_bytes to the lowered probe cap.
+        let big_entry = QueryExecutionContext::new(None, 4 * 1024 * 1024 * 1024, None)
+            .with_spill_memory_limit_bytes(1024 * 1024 * 1024);
+        let (probe, cap) = build_decorr_probe_qctx(&big_entry).expect("probe ctx");
+        assert_eq!(probe.max_memory_bytes, cap);
+        assert_eq!(probe.spill_memory_limit_bytes, Some(cap));
+        assert_eq!(probe.effective_spill_threshold_bytes(), Some(cap / 2));
+
+        // End-to-end GROUP BY spill wiring: under level-3 ApplyLevelScope with T = 128 KiB
+        // (4 * T = 512 KiB, T / 2 = 64 KiB), a 550-row GROUP BY (550 * 128B = 70.4 KiB >= T / 2,
+        // and < 4 * T / 2 = 256 KiB) spills because the threshold stays at T / 2, whereas a
+        // 512 KiB context without spill_memory_limit_bytes (threshold 256 KiB) stays in memory.
+        let base_t_e2e = 128 * 1024;
+        let room_4t_e2e = base_t_e2e * 4;
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_spill_base_t_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = crate::DbConfig::new(dir.join("db"));
+        cfg.enable_query_cache = false;
+        cfg.max_query_memory_bytes = base_t_e2e;
+        cfg.query_spill_threshold_bytes = None;
+        let db = crate::TrajectDb::open(cfg).unwrap();
+        db.set_test_entry_memory_floor_bytes(Some(base_t_e2e));
+        db.query("CREATE TABLE spill_base_t (g String, v Int64) ENGINE = MergeTree ORDER BY g")
+            .unwrap();
+        let pad = "p".repeat(64);
+        let vals: Vec<String> = (0..550i64)
+            .map(|i| format!("('g{i:03}_{pad}', {i})"))
+            .collect();
+        db.query(&format!("INSERT INTO spill_base_t VALUES {}", vals.join(", ")))
+            .unwrap();
+        let stmt = crate::query::parser::parse_query(
+            "SELECT g, SUM(v) AS s FROM (SELECT g, v FROM spill_base_t LIMIT 1000) GROUP BY g ORDER BY g LIMIT 5",
+        )
+        .unwrap();
+
+        let qctx_without_base = QueryExecutionContext::new(None, room_4t_e2e, None);
+        let res_mem =
+            execute_statement_with_ctx(&db, stmt.clone(), None, "no_base", &qctx_without_base)
+                .unwrap();
+        assert_eq!(
+            qctx_without_base.exec_stats.agg_spill_flushes(),
+            0,
+            "512 KiB context without spill_memory_limit_bytes (256 KiB threshold) must not spill"
+        );
+
+        let _l3 = crate::cluster::apply_level::ApplyLevelScope::enter(
+            crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT,
+        );
+        let qctx_l3 = db.test_resolve_select_query_ctx();
+        assert_eq!(qctx_l3.max_memory_bytes, room_4t_e2e);
+        assert_eq!(
+            qctx_l3.effective_spill_threshold_bytes(),
+            Some(base_t_e2e / 2)
+        );
+        let res_l3 =
+            execute_statement_with_ctx(&db, stmt, None, "l3_entry", &qctx_l3).unwrap();
+        assert!(
+            qctx_l3.exec_stats.agg_spill_flushes() > 0,
+            "level-3 entry context (4*T = 512 KiB, spill threshold T/2 = 64 KiB) must spill"
+        );
+        assert_eq!(res_l3.rows, res_mem.rows);
+        drop(_l3);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
