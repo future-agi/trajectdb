@@ -2,7 +2,7 @@
 
 When installed from a TrajectDB source checkout (`pip install ./sdk/python`), this hook:
 1. Bundles a prebuilt `libtrajectdb.{dylib,so,dll}` (if present in `TRAJECTDB_LIB_PATH`,
-   `target/release`, `target/edge`, or `target/debug`) into `_trajectdb_native/` inside the wheel.
+   `target/release`, or `target/debug`) into `_trajectdb_native/` inside the wheel.
 2. Emits `_trajectdb_build_meta.py` recording the checkout root so `trajectdb.open()` still
    discovers `libtrajectdb` automatically even if `cargo build --release --lib` is run after
    `pip install ./sdk/python` or from a different working directory.
@@ -79,11 +79,10 @@ def _cargo_target_search_dirs(repo_root: Path | None) -> list[Path]:
         tpath = Path(env_target)
         if not tpath.is_absolute():
             tpath = (repo_root / tpath).resolve()
-        dirs.extend([tpath / "release", tpath / "edge", tpath / "debug"])
+        dirs.extend([tpath / "release", tpath / "debug"])
     dirs.extend(
         [
             repo_root / "target" / "release",
-            repo_root / "target" / "edge",
             repo_root / "target" / "debug",
         ]
     )
@@ -94,14 +93,18 @@ def _locate_prebuilt_native_lib(repo_root: Path | None) -> Path | None:
     names = _native_lib_names()
     env_lib = os.environ.get("TRAJECTDB_LIB_PATH")
     if env_lib is not None and env_lib.strip():
-        p = Path(env_lib.strip())
-        if p.is_file():
-            return p
-        if p.is_dir():
-            for nm in names:
-                cand = p / nm
-                if cand.is_file():
-                    return cand
+        raw = Path(env_lib.strip())
+        candidates = [raw]
+        if not raw.is_absolute() and repo_root is not None:
+            candidates.append(repo_root / raw)
+        for p in candidates:
+            if p.is_file():
+                return p
+            if p.is_dir():
+                for nm in names:
+                    cand = p / nm
+                    if cand.is_file():
+                        return cand
         raise RuntimeError(
             f"TRAJECTDB_LIB_PATH={env_lib!r} does not resolve to a TrajectDB native library "
             f"(expected one of: {', '.join(names)})"

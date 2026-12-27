@@ -10,13 +10,16 @@ import importlib.util
 import json
 import os
 import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -232,9 +235,10 @@ class PythonSdkHardeningTests(unittest.TestCase):
             time.sleep(0.35)
             self.assertEqual(bp.failed_spans, 0)
             self.assertEqual(bp.exported_spans, 0)
+            self.assertFalse(bp.flush(timeout=2.0))
 
             outage.clear()
-            bp.flush(timeout=5.0)
+            self.assertTrue(bp.flush(timeout=5.0))
             self.assertEqual(bp.exported_spans, 4)
             self.assertEqual(bp.failed_spans, 0)
             with lock:
@@ -541,32 +545,56 @@ else:
         self.assertIn("CancelledError", recorded[0]["status_message"])
 
     def test_dlpack_cyclic_gc_does_not_deadlock(self):
-        try:
-            import numpy as np  # noqa: F401
-        except ImportError:
-            self.skipTest("numpy not installed")
-        stream = _make_tdbdl1_stream(24)
+        stream = _make_tdbdl1_stream(32)
         old_thresh = gc.get_threshold()
         gc.set_threshold(1)
         try:
-            ds = dlp.TrajectDbRlvrIterableDataset(stream_bytes=stream, framework="numpy")
+            ds = dlp.TrajectDbRlvrIterableDataset(stream_bytes=stream, framework=None)
             count = 0
             for batch in ds:
-                box = [batch]
-                box.append(box)
-                del box, batch
-                count += 1
-            gc.collect()
-            self.assertEqual(count, 24)
+                with batch:
+                    cap_legacy = batch["tokens"].__dlpack__()
+                    cap_ver = batch["tokens"].__dlpack__(max_version=(1, 0))
+                    box = [cap_legacy, cap_ver]
+                    box.append(box)
+                    del box, cap_legacy, cap_ver
+                    consumed = dlp.consume_dlpack_capsule(batch["tokens"].__dlpack__())
+                    cbox = [consumed]
+                    cbox.append(cbox)
+                    consumed["release"]()
+                    del cbox, consumed
+                    count += 1
+            # Deterministic check: GC collecting a cyclic DLPack capsule while _EXPORTS_LOCK is held
+            # must not deadlock.
+            b0, _ = dlp.decode_dlpack_stream_frame(stream)
+            with b0:
+                c = b0["tokens"].__dlpack__()
+                cyc = [c]
+                cyc.append(cyc)
+                del cyc, c
+            with dlp._EXPORTS_LOCK:
+                gc.collect()
+            self.assertEqual(count, 32)
             self.assertEqual(dlp.active_dlpack_exports(), 0)
         finally:
             gc.set_threshold(*old_thresh)
 
     def test_rlvr_dataset_enforces_rank_and_world_size_for_local_files_and_bytes(self):
         stream = _make_tdbdl1_stream(12, rank=0, world_size=1)
+        # Default shard_by_rank=False: a 0/1 stream is not divided by rank (per-rank file written with defaults).
+        ds_default = dlp.TrajectDbRlvrIterableDataset(stream_bytes=stream, rank=1, world_size=4)
+        default_seqs = []
+        for b in ds_default:
+            default_seqs.append(b.batch_seq)
+            b.release()
+        self.assertEqual(default_seqs, list(range(12)))
+
+        # With shard_by_rank=True, a 0/1 stream is partitioned across ranks without duplicates or drops.
         seen = []
         for r in range(4):
-            ds = dlp.TrajectDbRlvrIterableDataset(stream_bytes=stream, rank=r, world_size=4)
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                stream_bytes=stream, rank=r, world_size=4, shard_by_rank=True
+            )
             seqs = []
             for b in ds:
                 seqs.append(b.batch_seq)
@@ -575,11 +603,69 @@ else:
             seen.extend(seqs)
         self.assertEqual(sorted(seen), list(range(12)))
 
+        # A stream stamped for another rank raises ValueError naming the arguments to pass.
         rank2_stream = _make_tdbdl1_stream(4, rank=2, world_size=4)
-        ds_wrong = dlp.TrajectDbRlvrIterableDataset(stream_bytes=rank2_stream, rank=0, world_size=4)
-        with self.assertRaises(ValueError):
-            for b in ds_wrong:
-                b.release()
+        for ds_wrong in (
+            dlp.TrajectDbRlvrIterableDataset(stream_bytes=rank2_stream, rank=0, world_size=4),
+            dlp.TrajectDbRlvrIterableDataset(stream_bytes=rank2_stream),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                for b in ds_wrong:
+                    b.release()
+            self.assertIn("rank=2", str(ctx.exception))
+            self.assertIn("world_size=4", str(ctx.exception))
+
+        # No cursor token saved in state_dict when header rank/world differs from dataset's,
+        # so the checkpoint can be loaded back and resumed cleanly.
+        import base64
+
+        cur_payload = json.dumps(
+            {
+                "v": 1,
+                "epoch": 0,
+                "rank": 0,
+                "world_size": 1,
+                "seq_cursor": 1,
+                "groups_consumed": 1,
+                "seed": 0,
+                "tenant_id": "t1",
+                "min_policy_version": 0,
+                "partition_fingerprint": 0,
+            }
+        ).encode("utf-8")
+        cur_crc = dlp.crc32c_append(dlp.crc32c(b"TDBCUR01."), cur_payload)
+        cur_tok = f"TDBCUR01.{base64.b64encode(cur_payload).decode('ascii')}.{cur_crc:08x}"
+        framed_with_cur = b"".join(
+            dlp.encode_dlpack_stream_frame(
+                [("tokens", dlp.DLDataType(dlp.KDL_INT, 64, 1), (4,), struct.pack("<4q", i, i + 1, i + 2, i + 3))],
+                epoch=0,
+                rank=0,
+                world_size=1,
+                batch_seq=i,
+                cursor_token=cur_tok,
+            )
+            for i in range(4)
+        )
+        ds_r1 = dlp.TrajectDbRlvrIterableDataset(
+            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1"
+        )
+        first_two = []
+        for b in ds_r1:
+            first_two.append(b.batch_seq)
+            b.release()
+            if len(first_two) == 2:
+                break
+        st = ds_r1.state_dict()
+        self.assertIsNone(st["cursor"])
+        ds_r1_resumed = dlp.TrajectDbRlvrIterableDataset(
+            stream_bytes=framed_with_cur, rank=1, world_size=2, tenant_id="t1"
+        )
+        ds_r1_resumed.load_state_dict(st)
+        rest = []
+        for b in ds_r1_resumed:
+            rest.append(b.batch_seq)
+            b.release()
+        self.assertEqual(first_two + rest, [0, 1, 2, 3])
 
     def test_ray_datasource_tasks_only_capture_own_slice_or_file_path(self):
         stream = _make_tdbdl1_stream(16, payload_ints=2048)
@@ -611,19 +697,76 @@ else:
         finally:
             os.unlink(path)
 
-    def test_torch_trajectory_dataset_shards_by_worker_info(self):
+    def test_torch_trajectory_dataset_shards_by_worker_info_direct_wrapper_and_subclass(self):
         rows = [[i, f"s{i}", "t1"] for i in range(10)]
+        expected = sorted(f"s{i}" for i in range(10))
 
         class FakeClient:
             def query(self, sql):
                 return {"columns": ["start_ns", "span_id", "trace_id"], "rows": rows}
 
-        ds = trajectdb.TorchTrajectoryDataset(FakeClient(), "SELECT start_ns, span_id, trace_id FROM spans LIMIT 10")
-        all_sharded = []
-        for wid in range(3):
-            with patch.object(trajectdb, "_torch_worker_shard", return_value=(wid, 3)):
-                all_sharded.extend([r["span_id"] for r in ds])
-        self.assertEqual(sorted(all_sharded), sorted(f"s{i}" for i in range(10)))
+        current_info = [None]
+        fake_torch = types.ModuleType("torch")
+        fake_utils = types.ModuleType("torch.utils")
+        fake_data = types.ModuleType("torch.utils.data")
+        fake_data.get_worker_info = lambda: current_info[0]
+        fake_torch.utils = fake_utils
+        fake_utils.data = fake_data
+
+        class ShardingWrapper:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def __iter__(self):
+                info = fake_data.get_worker_info()
+                for idx, row in enumerate(self.inner):
+                    if info is None or (idx % info.num_workers) == info.id:
+                        yield row
+
+        class ShardingSubclass(trajectdb.TorchTrajectoryDataset):
+            def __iter__(self):
+                info = fake_data.get_worker_info()
+                for idx, row in enumerate(super().__iter__()):
+                    if info is None or (idx % info.num_workers) == info.id:
+                        yield row
+
+        with patch.dict(
+            sys.modules,
+            {"torch": fake_torch, "torch.utils": fake_utils, "torch.utils.data": fake_data},
+        ):
+            # 1. Direct TorchTrajectoryDataset with 2 workers: every row once.
+            direct_ds = trajectdb.TorchTrajectoryDataset(
+                FakeClient(), "SELECT start_ns, span_id, trace_id FROM spans LIMIT 10"
+            )
+            direct_seen = []
+            for wid in range(2):
+                current_info[0] = types.SimpleNamespace(id=wid, num_workers=2, dataset=direct_ds)
+                direct_seen.extend(r["span_id"] for r in direct_ds)
+            self.assertEqual(len(direct_seen), 10)
+            self.assertEqual(sorted(direct_seen), expected)
+
+            # 2. Wrapper dataset that shards itself: inner yields all rows, wrapper shards -> every row once.
+            wrapped_inner = trajectdb.TorchTrajectoryDataset(
+                FakeClient(), "SELECT start_ns, span_id, trace_id FROM spans LIMIT 10"
+            )
+            wrapper = ShardingWrapper(wrapped_inner)
+            wrapper_seen = []
+            for wid in range(2):
+                current_info[0] = types.SimpleNamespace(id=wid, num_workers=2, dataset=wrapper)
+                wrapper_seen.extend(r["span_id"] for r in wrapper)
+            self.assertEqual(len(wrapper_seen), 10)
+            self.assertEqual(sorted(wrapper_seen), expected)
+
+            # 3. Subclass overriding __iter__ and sharding itself: super().__iter__() yields all rows -> every row once.
+            sub_ds = ShardingSubclass(
+                FakeClient(), "SELECT start_ns, span_id, trace_id FROM spans LIMIT 10"
+            )
+            sub_seen = []
+            for wid in range(2):
+                current_info[0] = types.SimpleNamespace(id=wid, num_workers=2, dataset=sub_ds)
+                sub_seen.extend(r["span_id"] for r in sub_ds)
+            self.assertEqual(len(sub_seen), 10)
+            self.assertEqual(sorted(sub_seen), expected)
 
     def test_setup_repo_root_cargo_target_dir_and_invalid_lib_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1043,8 +1186,27 @@ else:
                 return iter(())
 
         with patch.object(dlp, "TrajectDataLoader", FakeLoader):
-            # 1. Per-rank ring list already selected for rank 2 across 2 DataLoader workers:
-            #    must NOT double-shard across world_size=4.
+            # 1. Default ring_scope="rank": per-rank list is never divided by rank,
+            #    even when len(rp) >= world_size * nworkers.
+            opened.clear()
+            for r in range(2):
+                ds = dlp.TrajectDbRlvrIterableDataset(
+                    ring_path=["/dev/shm/my_r0.ring", "/dev/shm/my_r1.ring"],
+                    rank=r,
+                    world_size=2,
+                    _worker_info_override=(0, 1),
+                )
+                list(ds)
+            self.assertEqual(
+                opened,
+                [
+                    "/dev/shm/my_r0.ring",
+                    "/dev/shm/my_r1.ring",
+                    "/dev/shm/my_r0.ring",
+                    "/dev/shm/my_r1.ring",
+                ],
+            )
+
             opened.clear()
             for wid in range(2):
                 ds = dlp.TrajectDbRlvrIterableDataset(
@@ -1067,21 +1229,71 @@ else:
             list(ds_one)
             self.assertEqual(opened, ["/dev/shm/r3_only.ring"])
 
-            # 3. Full global ring list covering all ranks x workers is sharded cleanly.
+            # 3. With ring_scope="global", divide by rank first (rp[rank::world_size]), then [wid::nworkers].
             opened.clear()
             global_rings = [f"/dev/shm/ring_{i}.ring" for i in range(4)]
+            per_rw = {}
             for r in range(2):
                 for wid in range(2):
+                    opened.clear()
                     ds = dlp.TrajectDbRlvrIterableDataset(
                         ring_path=global_rings,
                         rank=r,
                         world_size=2,
+                        ring_scope="global",
                         _worker_info_override=(wid, 2),
                     )
                     list(ds)
-            self.assertEqual(opened, global_rings)
+                    per_rw[(r, wid)] = list(opened)
+            self.assertEqual(
+                per_rw,
+                {
+                    (0, 0): ["/dev/shm/ring_0.ring"],
+                    (0, 1): ["/dev/shm/ring_2.ring"],
+                    (1, 0): ["/dev/shm/ring_1.ring"],
+                    (1, 1): ["/dev/shm/ring_3.ring"],
+                },
+            )
 
-            # 4. Empty list, insufficient worker rings, or missing dict entry raises ValueError.
+            # 4. More workers than rings: worker without a ring returns nothing when another worker
+            #    of the same rank has a ring.
+            opened.clear()
+            ds_w0 = dlp.TrajectDbRlvrIterableDataset(
+                ring_path=["/dev/shm/only_one.ring"],
+                rank=0,
+                world_size=2,
+                _worker_info_override=(0, 2),
+            )
+            ds_w1 = dlp.TrajectDbRlvrIterableDataset(
+                ring_path=["/dev/shm/only_one.ring"],
+                rank=0,
+                world_size=2,
+                _worker_info_override=(1, 2),
+            )
+            self.assertEqual(list(ds_w0), [])
+            self.assertEqual(list(ds_w1), [])
+            self.assertEqual(opened, ["/dev/shm/only_one.ring"])
+
+            # Same for ring_scope="global" when each rank gets 1 ring across 2 workers.
+            opened.clear()
+            for r in range(2):
+                for wid in range(2):
+                    list(
+                        dlp.TrajectDbRlvrIterableDataset(
+                            ring_path=["/dev/shm/g0.ring", "/dev/shm/g1.ring"],
+                            rank=r,
+                            world_size=2,
+                            ring_scope="global",
+                            _worker_info_override=(wid, 2),
+                        )
+                    )
+            self.assertEqual(opened, ["/dev/shm/g0.ring", "/dev/shm/g1.ring"])
+
+            # 5. Raise ValueError when NO worker of the rank gets a ring (or invalid ring_scope).
+            with self.assertRaises(ValueError):
+                dlp.TrajectDbRlvrIterableDataset(
+                    ring_path=["/dev/shm/r0.ring"], ring_scope="invalid"
+                )
             with self.assertRaises(ValueError):
                 list(
                     dlp.TrajectDbRlvrIterableDataset(
@@ -1095,9 +1307,10 @@ else:
                 list(
                     dlp.TrajectDbRlvrIterableDataset(
                         ring_path=["/dev/shm/only_one.ring"],
-                        rank=0,
+                        rank=1,
                         world_size=2,
-                        _worker_info_override=(1, 2),
+                        ring_scope="global",
+                        _worker_info_override=(0, 2),
                     )
                 )
             with self.assertRaises(ValueError):
@@ -1212,6 +1425,1014 @@ else:
             out2 = proc2.stdout.strip()
             if out2 != "NOT_FOUND":
                 self.assertNotIn(fake_cwd.resolve(), Path(out2).resolve().parents)
+
+    def test_batch_outage_ttl_lookup_ssl_classification_and_probe_rules(self):
+        self.assertEqual(trajectdb._DEFAULT_OUTAGE_RETRY_TTL_SECS, 15 * 60.0)
+
+        # Lookup error: only EAI_AGAIN is kept for outage retry.
+        eai_noname = getattr(socket, "EAI_NONAME", -2)
+        eai_again = getattr(socket, "EAI_AGAIN", -3)
+        self.assertFalse(
+            trajectdb.BatchSpanProcessor._is_retryable_outage_error(
+                socket.gaierror(eai_noname, "name not known")
+            )
+        )
+        self.assertTrue(
+            trajectdb.BatchSpanProcessor._is_retryable_outage_error(
+                socket.gaierror(eai_again, "try again")
+            )
+        )
+
+        # SSLError: only SSLEOFError and SSLZeroReturnError are kept for outage retry.
+        self.assertFalse(
+            trajectdb.BatchSpanProcessor._is_retryable_outage_error(
+                ssl.SSLError(1, "client cert rejected")
+            )
+        )
+        self.assertFalse(
+            trajectdb.BatchSpanProcessor._is_retryable_outage_error(
+                ssl.SSLCertVerificationError(1, "cert verify failed")
+            )
+        )
+        self.assertTrue(
+            trajectdb.BatchSpanProcessor._is_retryable_outage_error(ssl.SSLEOFError("eof"))
+        )
+        self.assertTrue(
+            trajectdb.BatchSpanProcessor._is_retryable_outage_error(
+                ssl.SSLZeroReturnError("zero return")
+            )
+        )
+
+        # Probe: every HTTP status except 429, 502, 503, 504 means "the server answers".
+        probe_status = [200]
+
+        class ProbeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = b'{"status":"x"}'
+                self.send_response(probe_status[0])
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(ProbeHandler)
+        client = trajectdb.TrajectClient(url, max_retries=0, batch_export=True, batch_flush_secs=60.0)
+        try:
+            bp = client.batch_processor
+            assert bp is not None
+            for code in (200, 204, 301, 400, 401, 403, 404, 500):
+                probe_status[0] = code
+                self.assertTrue(bp._server_is_responding(1.0), f"status {code} should mean server answers")
+            for code in (429, 502, 503, 504):
+                probe_status[0] = code
+                self.assertFalse(bp._server_is_responding(1.0), f"status {code} should mean server unavailable")
+        finally:
+            client.close(timeout=2.0)
+            _stop_server(srv, thr)
+
+        # Bounded retry TTL: endless 503 expires, counts failed_spans, calls on_export_error once, and moves on.
+        fail_503 = threading.Event()
+        fail_503.set()
+        received = []
+        lock = threading.Lock()
+
+        class Outage503Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                if fail_503.is_set():
+                    body = b'{"error":"down"}'
+                    self.send_response(503)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                with lock:
+                    received.extend(data.get("spans", []))
+                body = b'{"ok":true}'
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        srv2, thr2, url2 = _start_server(Outage503Handler)
+        errors = []
+        client2 = trajectdb.TrajectClient(
+            url2,
+            max_retries=1,
+            backoff_base_secs=0.05,
+            backoff_max_secs=0.06,
+            batch_export=True,
+            batch_size=4,
+            batch_flush_secs=0.05,
+            on_export_error=lambda batch, exc: errors.append((batch, exc)),
+        )
+        try:
+            bp2 = client2.batch_processor
+            assert bp2 is not None
+            bp2._max_retry_age_secs = 0.25
+            for i in range(2):
+                bp2.enqueue({"trace_id": "a" * 32, "span_id": f"{i:016x}", "name": f"ttl_{i}"})
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and bp2.failed_spans < 2:
+                time.sleep(0.03)
+            self.assertEqual(bp2.failed_spans, 2)
+            self.assertEqual(len(errors), 1)
+            fail_503.clear()
+            bp2.enqueue({"trace_id": "a" * 32, "span_id": "0" * 15 + "9", "name": "after_ttl"})
+            self.assertTrue(bp2.flush(timeout=5.0))
+            with lock:
+                self.assertEqual([s["name"] for s in received], ["after_ttl"])
+        finally:
+            client2.close(timeout=2.0)
+            _stop_server(srv2, thr2)
+
+    def test_batch_keeps_502_504_and_409_without_splitting_and_splits_only_on_second_timeout(self):
+        for bad_code in (502, 504):
+            with self.subTest(bad_code=bad_code):
+                down = threading.Event()
+                down.set()
+                seen_keys = []
+                batch_lens = []
+                received = []
+                lock = threading.Lock()
+
+                class ShardDownHandler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_GET(self):
+                        body = b'{"status":"ok"}'
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_POST(self):
+                        length = int(self.headers.get("Content-Length", "0"))
+                        data = json.loads(self.rfile.read(length).decode("utf-8"))
+                        with lock:
+                            seen_keys.append(self.headers.get("Idempotency-Key"))
+                            batch_lens.append(len(data.get("spans", [])))
+                        if down.is_set():
+                            body = b'{"error":"shard down"}'
+                            self.send_response(bad_code)
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        with lock:
+                            received.extend(data.get("spans", []))
+                        body = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                srv, thr, url = _start_server(ShardDownHandler)
+                client = trajectdb.TrajectClient(
+                    url,
+                    max_retries=1,
+                    backoff_base_secs=0.05,
+                    backoff_max_secs=0.08,
+                    batch_export=True,
+                    batch_size=4,
+                    batch_flush_secs=60.0,
+                )
+                try:
+                    bp = client.batch_processor
+                    assert bp is not None
+                    for i in range(4):
+                        bp.enqueue({"trace_id": "3" * 32, "span_id": f"{i:016x}", "name": f"s{i}"})
+                    self.assertFalse(bp.flush(timeout=3.0))
+                    self.assertEqual(bp.failed_spans, 0)
+                    down.clear()
+                    self.assertTrue(bp.flush(timeout=5.0))
+                    self.assertEqual(bp.exported_spans, 4)
+                    with lock:
+                        self.assertEqual(len(received), 4)
+                        self.assertTrue(all(n == 4 for n in batch_lens), f"unexpected split on {bad_code}: {batch_lens}")
+                        self.assertEqual(len(set(seen_keys)), 1)
+                finally:
+                    client.close(timeout=2.0)
+                    _stop_server(srv, thr)
+
+        # 409 in-flight never splits (even after timeout), and keeps the same Idempotency-Key.
+        in_flight = threading.Event()
+        in_flight.set()
+        keys_409 = []
+        lens_409 = []
+        calls_409 = [0]
+        lock409 = threading.Lock()
+
+        class Conflict409Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                with lock409:
+                    calls_409[0] += 1
+                    n = calls_409[0]
+                    keys_409.append(self.headers.get("Idempotency-Key"))
+                    lens_409.append(len(data.get("spans", [])))
+                if in_flight.is_set():
+                    if n == 1:
+                        time.sleep(0.25)
+                        return
+                    body = b'{"error":"in flight"}'
+                    self.send_response(409)
+                    self.send_header("Retry-After", "0.02")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = b'{"ok":true}'
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        srv409, thr409, url409 = _start_server(Conflict409Handler)
+        client409 = trajectdb.TrajectClient(
+            url409,
+            timeout=0.1,
+            max_retries=1,
+            backoff_base_secs=0.05,
+            backoff_max_secs=0.08,
+            batch_export=True,
+            batch_size=4,
+            batch_flush_secs=60.0,
+        )
+        try:
+            bp409 = client409.batch_processor
+            assert bp409 is not None
+            for i in range(4):
+                bp409.enqueue({"trace_id": "4" * 32, "span_id": f"{i:016x}", "name": f"c{i}"})
+            self.assertFalse(bp409.flush(timeout=3.0))
+            in_flight.clear()
+            self.assertTrue(bp409.flush(timeout=5.0))
+            self.assertEqual(bp409.exported_spans, 4)
+            with lock409:
+                self.assertTrue(all(n == 4 for n in lens_409), f"must never split on 409: {lens_409}")
+                self.assertEqual(len(set(keys_409)), 1)
+        finally:
+            client409.close(timeout=2.0)
+            _stop_server(srv409, thr409)
+
+        # Timeout splits ONLY after the same batch timed out twice (not on a single timeout).
+        slow_received = []
+        slow_lens = []
+        slow_lock = threading.Lock()
+
+        class SlowLargeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                spans = data.get("spans", [])
+                with slow_lock:
+                    slow_lens.append(len(spans))
+                if len(spans) > 2:
+                    time.sleep(0.25)
+                    return
+                with slow_lock:
+                    slow_received.extend(spans)
+                body = b'{"ok":true}'
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        srv_to, thr_to, url_to = _start_server(SlowLargeHandler)
+        # With max_retries=0 (single timeout only), must NOT split.
+        c_no_split = trajectdb.TrajectClient(
+            url_to, timeout=0.08, max_retries=0, batch_export=True, batch_size=4, batch_flush_secs=60.0
+        )
+        try:
+            bp_ns = c_no_split.batch_processor
+            assert bp_ns is not None
+            for i in range(4):
+                bp_ns.enqueue({"trace_id": "5" * 32, "span_id": f"{i:016x}", "name": f"ns{i}"})
+            bp_ns.flush(timeout=3.0)
+            self.assertEqual(bp_ns.failed_spans, 4)
+            with slow_lock:
+                self.assertEqual(slow_lens, [4])
+        finally:
+            c_no_split.close(timeout=2.0)
+
+        # With max_retries=1 (same batch times out twice), splits and succeeds.
+        with slow_lock:
+            slow_lens.clear()
+            slow_received.clear()
+        c_split = trajectdb.TrajectClient(
+            url_to,
+            timeout=0.08,
+            max_retries=1,
+            backoff_base_secs=0.02,
+            backoff_max_secs=0.04,
+            batch_export=True,
+            batch_size=4,
+            batch_flush_secs=60.0,
+        )
+        try:
+            bp_s = c_split.batch_processor
+            assert bp_s is not None
+            for i in range(4):
+                bp_s.enqueue({"trace_id": "6" * 32, "span_id": f"{i:016x}", "name": f"sp{i}"})
+            self.assertTrue(bp_s.flush(timeout=5.0))
+            self.assertEqual(bp_s.exported_spans, 4)
+            with slow_lock:
+                self.assertEqual(slow_lens[:2], [4, 4])
+                self.assertEqual(len(slow_received), 4)
+        finally:
+            c_split.close(timeout=2.0)
+            _stop_server(srv_to, thr_to)
+
+    def test_sync_span_retries_transient_503_and_429_within_deadline(self):
+        for fail_code in (503, 429):
+            with self.subTest(fail_code=fail_code):
+                attempts = [0]
+
+                class RetryOnceHandler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_POST(self):
+                        length = int(self.headers.get("Content-Length", "0"))
+                        self.rfile.read(length)
+                        attempts[0] += 1
+                        if attempts[0] == 1:
+                            body = b'{"error":"busy"}'
+                            self.send_response(fail_code)
+                            self.send_header("Retry-After", "0.02")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        body = b'{"accepted":1}'
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                srv, thr, url = _start_server(RetryOnceHandler)
+                client = trajectdb.TrajectClient(
+                    url,
+                    timeout=5.0,
+                    sync_span_timeout=2.0,
+                    max_retries=2,
+                    backoff_base_secs=0.02,
+                    batch_export=False,
+                )
+                try:
+                    with client.span(f"retry_{fail_code}"):
+                        pass
+                    self.assertEqual(attempts[0], 2)
+                    self.assertEqual(client.failed_spans, 0)
+                finally:
+                    client.close()
+                    _stop_server(srv, thr)
+
+    def test_flush_returns_when_own_spans_sent_and_outage_wait_not_cut_short(self):
+        post_times = []
+        fail_outage = threading.Event()
+        fail_outage.set()
+        lock = threading.Lock()
+
+        class OutageTimingHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                with lock:
+                    post_times.append(time.monotonic())
+                if fail_outage.is_set():
+                    body = b'{"error":"outage"}'
+                    self.send_response(503)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = b'{"ok":true}'
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        srv, thr, url = _start_server(OutageTimingHandler)
+        client = trajectdb.TrajectClient(
+            url,
+            max_retries=1,
+            backoff_base_secs=0.6,
+            backoff_max_secs=0.6,
+            batch_export=True,
+            batch_size=2,
+            batch_flush_secs=60.0,
+        )
+        try:
+            bp = client.batch_processor
+            assert bp is not None
+            # Trigger outage on first batch.
+            for i in range(2):
+                bp.enqueue({"trace_id": "7" * 32, "span_id": f"{i:016x}", "name": f"out_{i}"})
+            self.assertFalse(bp.flush(timeout=3.0))
+            with lock:
+                count_after_first = len(post_times)
+            # Enqueue many more full batches during the 0.6s outage backoff; must NOT cut wait short.
+            for i in range(10):
+                bp.enqueue({"trace_id": "7" * 32, "span_id": f"{100 + i:016x}", "name": f"spam_{i}"})
+            time.sleep(0.25)
+            with lock:
+                self.assertEqual(
+                    len(post_times),
+                    count_after_first,
+                    "new spans must not wake outage backoff early",
+                )
+            fail_outage.clear()
+            self.assertTrue(bp.flush(timeout=5.0))
+        finally:
+            client.close(timeout=2.0)
+            _stop_server(srv, thr)
+
+        # flush() returns True as soon as its own spans finish, even if newer spans keep arriving.
+        slow_batches = [0]
+
+        class PacedHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                slow_batches[0] += 1
+                if slow_batches[0] >= 2:
+                    time.sleep(0.4)
+                body = b'{"ok":true}'
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        srv2, thr2, url2 = _start_server(PacedHandler)
+        c2 = trajectdb.TrajectClient(
+            url2, max_retries=0, batch_export=True, batch_size=2, batch_flush_secs=60.0
+        )
+        try:
+            bp2 = c2.batch_processor
+            assert bp2 is not None
+            bp2.enqueue({"trace_id": "8" * 32, "span_id": "1" * 16, "name": "own_1"})
+            bp2.enqueue({"trace_id": "8" * 32, "span_id": "2" * 16, "name": "own_2"})
+            # Queue slower trailing batches after own spans, flush own_1..own_2 first.
+            stop_spam = threading.Event()
+
+            def spammer():
+                idx = 10
+                while not stop_spam.is_set() and idx < 20:
+                    bp2.enqueue({"trace_id": "8" * 32, "span_id": f"{idx:016x}", "name": f"extra_{idx}"})
+                    idx += 1
+                    time.sleep(0.02)
+
+            t0 = time.monotonic()
+            ok = bp2.flush(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertTrue(ok)
+            self.assertLess(elapsed, 0.35)
+            # Start spammer before flush returns for a fresh target_seq.
+            bp2.enqueue({"trace_id": "8" * 32, "span_id": "3" * 16, "name": "own_3"})
+            bp2.enqueue({"trace_id": "8" * 32, "span_id": "4" * 16, "name": "own_4"})
+            sp_thr = threading.Thread(target=spammer, daemon=True)
+            sp_thr.start()
+            t1 = time.monotonic()
+            ok2 = bp2.flush(timeout=3.0)
+            elapsed2 = time.monotonic() - t1
+            stop_spam.set()
+            sp_thr.join(timeout=2.0)
+            self.assertTrue(ok2)
+            # Should finish right after its own batch (~0.4s), not wait for all 5 trailing batches (~2.0s).
+            self.assertLess(elapsed2, 1.2)
+        finally:
+            c2.close(timeout=2.0)
+            _stop_server(srv2, thr2)
+
+    def test_atexit_leaves_processor_open_and_rlock_deque_gc_reentry_safe(self):
+        srv, thr, url = _start_server(
+            type(
+                "OkH",
+                (http.server.BaseHTTPRequestHandler,),
+                {
+                    "log_message": lambda *a: None,
+                    "do_POST": lambda self: (
+                        self.rfile.read(int(self.headers.get("Content-Length", "0"))),
+                        self.send_response(200),
+                        self.send_header("Content-Length", "11"),
+                        self.end_headers(),
+                        self.wfile.write(b'{"ok":true}'),
+                    ),
+                },
+            )
+        )
+        client = trajectdb.TrajectClient(
+            url, max_retries=0, batch_export=True, batch_flush_secs=60.0
+        )
+        try:
+            bp = client.batch_processor
+            assert bp is not None
+            import collections
+
+            self.assertIsInstance(bp._queue, collections.deque)
+
+            # Exit handler flushes and leaves processor open.
+            bp.enqueue({"trace_id": "9" * 32, "span_id": "1" * 16, "name": "pre_atexit"})
+            assert bp._atexit_cb is not None
+            bp._atexit_cb()
+            self.assertEqual(bp.exported_spans, 1)
+            self.assertFalse(bp._stop.is_set())
+            self.assertTrue(
+                bp.enqueue({"trace_id": "9" * 32, "span_id": "2" * 16, "name": "post_atexit"})
+            )
+            self.assertTrue(bp.flush(timeout=5.0))
+            self.assertEqual(bp.exported_spans, 2)
+
+            # GC closing a traced generator while _state_lock and _conn_lock and _pool._lock are held
+            # must not deadlock.
+            @client.trace_agent("gc_gen")
+            def gc_gen():
+                yield "step1"
+                yield "step2"
+
+            g = gc_gen()
+            self.assertEqual(next(g), "step1")
+            cyc = [g]
+            cyc.append(cyc)
+            del g, cyc
+            with bp._state_lock, bp._conn_lock, client._pool._lock:
+                gc.collect()
+            self.assertTrue(bp.flush(timeout=5.0))
+            self.assertEqual(bp.exported_spans, 3)
+        finally:
+            client.close(timeout=2.0)
+            _stop_server(srv, thr)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX fork")
+    def test_fork_renews_pool_lock_and_closed_processor_shutdown_safe(self):
+        class OkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(OkHandler)
+        try:
+            script = f"""
+import os, sys, threading
+sys.path.insert(0, {str(SDK_DIR)!r})
+import trajectdb
+client = trajectdb.TrajectClient({url!r}, batch_export=True, batch_flush_secs=60.0)
+closed_client = trajectdb.TrajectClient({url!r}, batch_export=True, batch_flush_secs=60.0)
+closed_bp = closed_client.batch_processor
+closed_client.close(timeout=2.0)
+
+locked = threading.Event()
+release = threading.Event()
+def hold_pool_lock():
+    with client._pool._lock:
+        locked.set()
+        release.wait(timeout=5.0)
+
+t = threading.Thread(target=hold_pool_lock, daemon=True)
+t.start()
+assert locked.wait(timeout=2.0)
+pid = os.fork()
+if pid == 0:
+    # Must not deadlock even though parent thread held _pool._lock during fork!
+    res = client.health()
+    assert res == {{"status": "ok"}}, res
+    # Closing an already-stopped processor in child must not raise on unstarted thread join.
+    closed_bp.shutdown(timeout=1.0)
+    client.close(timeout=2.0)
+    os._exit(0)
+else:
+    release.set()
+    t.join(timeout=2.0)
+    _, status = os.waitpid(pid, 0)
+    client.close(timeout=2.0)
+    sys.exit(os.waitstatus_to_exitcode(status))
+"""
+            proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        finally:
+            _stop_server(srv, thr)
+
+    def test_generator_captures_context_and_args_at_call_time_sys_exit_0_and_close_value(self):
+        recorded = []
+        client = trajectdb.TrajectClient("http://127.0.0.1:9", batch_export=False)
+        client.ingest_span = lambda rec: recorded.append(rec) or {}
+
+        @client.trace_tool("lazy_tool")
+        def lazy_gen(items):
+            with client.span("inner_child"):
+                pass
+            yield len(items)
+
+        @client.trace_tool("lazy_async_tool")
+        async def lazy_async_gen(items):
+            yield len(items)
+
+        # Capture parent trace/span and mutable args at CALL time, before exiting parent or mutating args.
+        arg_list = ["initial"]
+        with client.span("parent_span") as parent_rec:
+            parent_tid = parent_rec["trace_id"]
+            parent_sid = parent_rec["span_id"]
+            g = lazy_gen(arg_list)
+            ag = lazy_async_gen(arg_list)
+        arg_list.append("mutated_after_call")
+        self.assertIsNone(trajectdb._current_trace_id.get())
+        self.assertEqual(list(g), [2])
+
+        async def drain_ag():
+            return [x async for x in ag]
+
+        self.assertEqual(asyncio.run(drain_ag()), [2])
+
+        by_name = {r["name"]: r for r in recorded}
+        sync_rec = by_name["execute_tool lazy_tool"]
+        async_rec = by_name["execute_tool lazy_async_tool"]
+        self.assertEqual(sync_rec["trace_id"], parent_tid)
+        self.assertEqual(sync_rec["parent_span_id"], parent_sid)
+        self.assertIn("initial", sync_rec["tool_args"])
+        self.assertNotIn("mutated_after_call", sync_rec["tool_args"])
+        self.assertEqual(by_name["inner_child"]["trace_id"], parent_tid)
+        self.assertEqual(by_name["inner_child"]["parent_span_id"], sync_rec["span_id"])
+        self.assertEqual(async_rec["trace_id"], parent_tid)
+        self.assertEqual(async_rec["parent_span_id"], parent_sid)
+        self.assertIn("initial", async_rec["tool_args"])
+        self.assertNotIn("mutated_after_call", async_rec["tool_args"])
+
+        # sys.exit(0) / sys.exit() is NOT an error; sys.exit(1) IS an error.
+        recorded.clear()
+        with self.assertRaises(SystemExit):
+            with client.span("clean_exit_0"):
+                sys.exit(0)
+        with self.assertRaises(SystemExit):
+            with client.span("clean_exit_none"):
+                sys.exit()
+        with self.assertRaises(SystemExit):
+            with client.span("err_exit_1"):
+                sys.exit(1)
+        with self.assertRaises(SystemExit):
+            with client.span("err_exit_str"):
+                sys.exit("0")
+
+        @client.trace_agent("gen_exit_0")
+        def gen_exit_0():
+            yield 1
+            sys.exit(0)
+
+        gx = gen_exit_0()
+        self.assertEqual(next(gx), 1)
+        with self.assertRaises(SystemExit):
+            next(gx)
+
+        by_name = {r["name"]: r for r in recorded}
+        self.assertEqual(by_name["clean_exit_0"]["status"], "OK")
+        self.assertEqual(by_name["clean_exit_none"]["status"], "OK")
+        self.assertEqual(by_name["err_exit_1"]["status"], "ERROR")
+        self.assertEqual(by_name["err_exit_str"]["status"], "ERROR")
+        self.assertEqual(by_name["invoke_agent gen_exit_0"]["status"], "OK")
+
+        # close() return value forwarded (Python 3.13+ returns StopIteration.value from close()).
+        recorded.clear()
+
+        @client.trace_agent("close_val_gen")
+        def close_val_gen():
+            try:
+                yield "v1"
+            except GeneratorExit:
+                return "closed_result"
+
+        gc_test = close_val_gen()
+        self.assertEqual(next(gc_test), "v1")
+        if sys.version_info >= (3, 13):
+            self.assertEqual(gc_test.close(), "closed_result")
+        else:
+            self.assertIsNone(gc_test.close())
+
+            # Simulate Python 3.13's inner.close() returning a value and verify _drive returns it.
+            class _ReturningCloseGen:
+                def send(self, val):
+                    return "v1"
+
+                def close(self):
+                    return "closed_result_313"
+
+            wrapped = client._wrap_sync_generator(
+                lambda: _ReturningCloseGen(),
+                span_name="invoke_agent close_val_sim",
+                kind="AGENT",
+                result_field="output_text",
+            )
+            g_sim = wrapped()
+            self.assertEqual(next(g_sim), "v1")
+            with self.assertRaises(StopIteration) as stop_ctx:
+                g_sim.throw(GeneratorExit)
+            self.assertEqual(stop_ctx.exception.value, "closed_result_313")
+
+    def test_loading_refused_dir_reason_no_edge_and_relative_lib_path_from_repo_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_site = root / "site"
+            fake_repo = root / "repo"
+            fake_cwd = root / "other_cwd"
+            fake_site.mkdir()
+            (fake_repo / "target" / "edge").mkdir(parents=True)
+            (fake_repo / "target" / "release").mkdir(parents=True)
+            fake_cwd.mkdir()
+
+            lib_name = trajectdb._native_library_names()[0]
+            (fake_site / "trajectdb.py").write_text(
+                (SDK_DIR / "trajectdb.py").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            (fake_repo / "Cargo.toml").write_text('[package]\nname = "trajectdb"\n', encoding="utf-8")
+            # Plant lib ONLY in target/edge: must NOT be discovered!
+            (fake_repo / "target" / "edge" / lib_name).write_bytes(b"edge_only")
+            (fake_site / "_trajectdb_build_meta.py").write_text(
+                f"SOURCE_REPO_ROOT = {str(fake_repo)!r}\nBUNDLED_LIB_NAME = None\n",
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(fake_site)
+            env.pop("TRAJECTDB_LIB_PATH", None)
+            env.pop("CARGO_TARGET_DIR", None)
+            proc_edge = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os\n"
+                        "for k in ('LD_LIBRARY_PATH','DYLD_LIBRARY_PATH','DYLD_FALLBACK_LIBRARY_PATH'):\n"
+                        "    os.environ.pop(k, None)\n"
+                        "import trajectdb\n"
+                        "assert all(not d.endswith('/edge') and not d.endswith('\\\\edge') for d in trajectdb._candidate_native_search_dirs())\n"
+                        "print('NO_EDGE_OK')\n"
+                    ),
+                ],
+                cwd=fake_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_edge.returncode, 0, proc_edge.stdout + proc_edge.stderr)
+            self.assertIn("NO_EDGE_OK", proc_edge.stdout)
+
+            # Relative TRAJECTDB_LIB_PATH resolved against repo root in both trajectdb.py and setup.py.
+            rel_lib = fake_repo / "custom_out" / lib_name
+            rel_lib.parent.mkdir(parents=True)
+            rel_lib.write_bytes(b"rel_lib")
+            env_rel = env.copy()
+            env_rel["TRAJECTDB_LIB_PATH"] = f"custom_out/{lib_name}"
+            proc_rel = subprocess.run(
+                [sys.executable, "-c", "import trajectdb; print(trajectdb._find_native_library())"],
+                cwd=fake_cwd,
+                env=env_rel,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_rel.returncode, 0, proc_rel.stdout + proc_rel.stderr)
+            self.assertEqual(Path(proc_rel.stdout.strip()).resolve(), rel_lib.resolve())
+
+            # Also verify setup.py removes 'edge' and resolves relative TRAJECTDB_LIB_PATH from repo root.
+            fake_sdk = fake_repo / "sdk" / "python"
+            fake_sdk.mkdir(parents=True)
+            fake_setup = fake_sdk / "setup.py"
+            fake_setup.write_text((SDK_DIR / "setup.py").read_text(encoding="utf-8"), encoding="utf-8")
+            fake_setuptools = types.ModuleType("setuptools")
+            fake_setuptools.Distribution = type("Distribution", (), {"has_ext_modules": lambda self: False})
+            fake_setuptools.setup = lambda **kwargs: None
+            fake_cmd = types.ModuleType("setuptools.command")
+            fake_bdist = types.ModuleType("setuptools.command.bdist_wheel")
+            fake_bdist.bdist_wheel = type("bdist_wheel", (), {"get_tag": lambda self: ("py3", "none", "any")})
+            fake_build_py = types.ModuleType("setuptools.command.build_py")
+            fake_build_py.build_py = type("build_py", (), {"__init__": lambda self, *a, **k: None, "run": lambda self: None, "get_outputs": lambda self, **k: []})
+            spec = importlib.util.spec_from_file_location("test_setup_r2", fake_setup)
+            mod = importlib.util.module_from_spec(spec)
+            stub_mods = {
+                "setuptools": fake_setuptools,
+                "setuptools.command": fake_cmd,
+                "setuptools.command.bdist_wheel": fake_bdist,
+                "setuptools.command.build_py": fake_build_py,
+            }
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(fake_cwd)
+                with patch.dict(os.environ, {}, clear=False), patch.dict(sys.modules, stub_mods):
+                    os.environ.pop("TRAJECTDB_LIB_PATH", None)
+                    os.environ.pop("CARGO_TARGET_DIR", None)
+                    spec.loader.exec_module(mod)
+                    self.assertTrue(all(d.name != "edge" for d in mod._cargo_target_search_dirs(fake_repo)))
+                    self.assertIsNone(mod._locate_prebuilt_native_lib(fake_repo))
+                    os.environ["TRAJECTDB_LIB_PATH"] = f"custom_out/{lib_name}"
+                    self.assertEqual(mod._locate_prebuilt_native_lib(fake_repo), rel_lib)
+            finally:
+                os.chdir(orig_cwd)
+
+            # Refused checkout directory (world-writable) names folder + reason in TrajectEmbeddedError.
+            if hasattr(os, "geteuid"):
+                bad_repo = root / "world_writable_repo"
+                bad_repo.mkdir()
+                os.chmod(bad_repo, 0o777)
+                (fake_site / "_trajectdb_build_meta.py").write_text(
+                    f"SOURCE_REPO_ROOT = {str(bad_repo)!r}\nBUNDLED_LIB_NAME = None\n",
+                    encoding="utf-8",
+                )
+                proc_refused = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import os\n"
+                            "for k in ('LD_LIBRARY_PATH','DYLD_LIBRARY_PATH','DYLD_FALLBACK_LIBRARY_PATH'):\n"
+                            "    os.environ.pop(k, None)\n"
+                            "import trajectdb\n"
+                            "trajectdb._native_library_names = lambda: ['libtrajectdb_nonexistent_test.so']\n"
+                            "try:\n"
+                            "    trajectdb._find_native_library()\n"
+                            "except trajectdb.TrajectEmbeddedError as exc:\n"
+                            "    print(exc)\n"
+                        ),
+                    ],
+                    cwd=fake_cwd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc_refused.returncode, 0, proc_refused.stdout + proc_refused.stderr)
+                self.assertIn(str(bad_repo), proc_refused.stdout)
+                self.assertIn("world-writable", proc_refused.stdout)
+
+    def test_ray_datasource_relative_path_and_non_regular_fifo(self):
+        stream = _make_tdbdl1_stream(6, payload_ints=16)
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "dir_a"
+            dir_b = Path(tmp) / "dir_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            file_a = dir_a / "stream.tdbdl1"
+            file_a.write_bytes(stream)
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(dir_a)
+                tasks = dlp.TrajectDbRayDatasource(stream_path="stream.tdbdl1").get_read_tasks(2)
+                os.chdir(dir_b)
+                seqs = []
+                for t in tasks:
+                    for b in t():
+                        seqs.append(b.batch_seq)
+                        b.release()
+                self.assertEqual(sorted(seqs), list(range(6)))
+            finally:
+                os.chdir(orig_cwd)
+
+            if hasattr(os, "mkfifo"):
+                fifo_path = Path(tmp) / "stream.fifo"
+                os.mkfifo(fifo_path)
+
+                def writer():
+                    with open(fifo_path, "wb") as wf:
+                        wf.write(stream)
+
+                w_thr = threading.Thread(target=writer, daemon=True)
+                w_thr.start()
+                tasks_fifo = dlp.TrajectDbRayDatasource(stream_path=str(fifo_path)).get_read_tasks(2)
+                w_thr.join(timeout=5.0)
+                fifo_seqs = []
+                for t in tasks_fifo:
+                    for b in t():
+                        fifo_seqs.append(b.batch_seq)
+                        b.release()
+                self.assertEqual(sorted(fifo_seqs), list(range(6)))
+
+    def test_update_priorities_refuses_redirects_and_non_json_responses(self):
+        redirect_target_hit = [False]
+        mode = ["redirect"]
+
+        class PrioHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                redirect_target_hit[0] = True
+                body = b'{"updated":1}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/target":
+                    redirect_target_hit[0] = True
+                if mode[0] == "redirect":
+                    self.send_response(307)
+                    self.send_header("Location", "/target")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if mode[0] == "html":
+                    body = b"<html>login required</html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if mode[0] == "empty":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b'{"ok":true,"updated":2}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(PrioHandler)
+        try:
+            ds = dlp.TrajectDbRlvrIterableDataset(
+                endpoint=f"{url}/v1/rlvr/stream",
+                priority_endpoint=f"{url}/v1/priorities",
+            )
+            mode[0] = "redirect"
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                ds.update_priorities([1, 2], [0.5, 1.5])
+            self.assertEqual(ctx.exception.code, 307)
+            self.assertFalse(redirect_target_hit[0])
+
+            mode[0] = "html"
+            with self.assertRaises(ValueError):
+                ds.update_priorities([1, 2], [0.5, 1.5])
+
+            mode[0] = "empty"
+            with self.assertRaises(ValueError):
+                ds.update_priorities([1, 2], [0.5, 1.5])
+
+            mode[0] = "json"
+            self.assertEqual(ds.update_priorities([1, 2], [0.5, 1.5]), {"ok": True, "updated": 2})
+        finally:
+            _stop_server(srv, thr)
 
 
 if __name__ == "__main__":

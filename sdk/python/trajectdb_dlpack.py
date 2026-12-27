@@ -33,6 +33,7 @@ import stat
 import struct
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
@@ -2378,6 +2379,20 @@ except ImportError:
     _HAS_TORCH = False
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP 3xx redirects rather than following them automatically."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        loc = headers.get("Location") or newurl
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Unexpected HTTP {code} redirect to {loc}",
+            headers,
+            fp,
+        )
+
+
 class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
     """Production PyTorch `IterableDataset` (with zero-dep pure-Python fallback) for TrajectDB RLVR.
 
@@ -2409,12 +2424,18 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         priority_callback: Optional[Callable[[Sequence[int], Sequence[float]], Any]] = None,
         headers: Optional[Dict[str, str]] = None,
         cursor_signing_key: Optional[bytes] = None,
+        ring_scope: str = "rank",
+        shard_by_rank: bool = False,
         _worker_info_override: Optional[Tuple[int, int]] = None,
     ) -> None:
         super().__init__()
         if framework not in (None, "torch", "jax", "numpy"):
             raise ValueError(
                 f"unsupported framework {framework!r}; expected None, 'torch', 'jax', or 'numpy'"
+            )
+        if ring_scope not in ("rank", "global"):
+            raise ValueError(
+                f"unsupported ring_scope {ring_scope!r}; expected 'rank' or 'global'"
             )
         if world_size < 1 or rank < 0 or rank >= world_size:
             raise ValueError(f"invalid rank={rank} for world_size={world_size}")
@@ -2452,6 +2473,8 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         self._cursor_signing_key: Optional[bytes] = (
             bytes(cursor_signing_key) if cursor_signing_key is not None else None
         )
+        self.ring_scope = ring_scope
+        self.shard_by_rank = bool(shard_by_rank)
         self._worker_info_override = _worker_info_override
 
         self._cursor: Optional[str] = cursor
@@ -2614,14 +2637,33 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             ).encode("utf-8")
             req_headers = {"Content-Type": "application/json", **self.headers}
             req = urllib.request.Request(target_url, data=payload, headers=req_headers, method="POST")
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            opener = urllib.request.build_opener(_NoRedirectHandler)
+            with opener.open(req, timeout=self.timeout_s) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+                if not (200 <= status < 300):
+                    raise urllib.error.HTTPError(
+                        target_url,
+                        status,
+                        f"Unexpected HTTP {status} response from priority endpoint",
+                        resp.headers,
+                        None,
+                    )
                 raw = resp.read()
-                if raw:
-                    try:
-                        return json.loads(raw.decode("utf-8"))
-                    except Exception:
-                        return {"status": resp.status, "updated": len(validated_ids)}
-                return {"status": resp.status, "updated": len(validated_ids)}
+                if not raw:
+                    raise ValueError(
+                        f"priority endpoint returned empty HTTP {status} response instead of JSON"
+                    )
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(
+                        f"priority endpoint returned non-JSON HTTP {status} response"
+                    ) from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError(
+                        f"priority endpoint returned non-object JSON HTTP {status} response"
+                    )
+                return parsed
 
         with self._state_lock:
             self._pending_priority_updates.extend(zip(validated_ids, validated_prios))
@@ -2651,6 +2693,7 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
     def _iter_ring(self, wid: int, nworkers: int, eff_rank: int, eff_world: int) -> Iterator[Any]:
         rp = self.ring_path
         assigned_paths: List[str] = []
+        rank_has_any_ring = False
         if isinstance(rp, str):
             if "{worker_id}" in rp or "{rank}" in rp:
                 assigned_paths = [rp.format(worker_id=wid, rank=eff_rank)]
@@ -2662,23 +2705,33 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 )
             else:
                 assigned_paths = [rp]
+            rank_has_any_ring = bool(assigned_paths)
         elif isinstance(rp, dict):
             path = rp.get(eff_rank)
             if path is None and self.rank == 0 and self.world_size == 1:
                 path = rp.get(wid)
             if path is not None:
                 assigned_paths = [path]
+            rank_has_any_ring = any(
+                (rp.get(self.rank * nworkers + w) is not None)
+                or (self.rank == 0 and self.world_size == 1 and rp.get(w) is not None)
+                for w in range(nworkers)
+            )
         elif isinstance(rp, (list, tuple)):
-            if self.world_size > 1 and len(rp) >= eff_world:
-                assigned_paths = list(rp[eff_rank::eff_world])
+            if self.ring_scope == "global":
+                rank_paths = list(rp[self.rank :: self.world_size])
             else:
-                assigned_paths = list(rp[wid::nworkers])
+                rank_paths = list(rp)
+            rank_has_any_ring = bool(rank_paths)
+            assigned_paths = rank_paths[wid::nworkers]
 
         if not assigned_paths:
-            raise ValueError(
-                f"no ring_path assigned for rank={self.rank}/{self.world_size}, "
-                f"worker={wid}/{nworkers} (effective {eff_rank}/{eff_world})"
-            )
+            if not rank_has_any_ring:
+                raise ValueError(
+                    f"no ring_path assigned for rank={self.rank}/{self.world_size}, "
+                    f"worker={wid}/{nworkers} (effective {eff_rank}/{eff_world})"
+                )
+            return
 
         with self._state_lock:
             resume_after = self._last_batch_seq
@@ -2711,8 +2764,10 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             hdr_rank = int(batch.rank)
             hdr_world = int(batch.world_size)
             if hdr_world == 1 and hdr_rank == 0:
-                # Single-rank unsharded stream: partition frames across effective (rank, worker).
-                keep = (eff_world <= 1) or ((idx % eff_world) == eff_rank)
+                if self.shard_by_rank:
+                    keep = (eff_world <= 1) or ((idx % eff_world) == eff_rank)
+                else:
+                    keep = (nworkers <= 1) or ((idx % nworkers) == wid)
             elif hdr_world == eff_world and hdr_rank == eff_rank:
                 keep = True
             elif hdr_world == self.world_size and hdr_rank == self.rank:
@@ -2721,7 +2776,8 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
                 batch.release()
                 raise ValueError(
                     f"TDBDL1 frame header rank/world_size ({hdr_rank}/{hdr_world}) does not match "
-                    f"dataset ({self.rank}/{self.world_size}, effective {eff_rank}/{eff_world})"
+                    f"dataset (rank={self.rank}, world_size={self.world_size}, effective {eff_rank}/{eff_world}); "
+                    f"pass rank={hdr_rank}, world_size={hdr_world} to read this stream"
                 )
             idx += 1
             if not keep:
@@ -2730,7 +2786,12 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
             if batch.batch_seq <= resume_after:
                 batch.release()
                 continue
-            self._record_batch_progress(batch.batch_seq, batch.cursor_token)
+            cursor_for_checkpoint = (
+                batch.cursor_token
+                if (hdr_rank == self.rank and hdr_world == self.world_size)
+                else None
+            )
+            self._record_batch_progress(batch.batch_seq, cursor_for_checkpoint)
             yield _convert_batch_framework(batch, self.framework)
 
     def _iter_http_endpoint(self, eff_rank: int, eff_world: int) -> Iterator[Any]:
@@ -3087,13 +3148,56 @@ class TrajectDbRayDatasource:
         self.timeout_s = float(timeout_s)
         self.headers = dict(headers) if headers else {}
 
+    def _build_bytes_read_tasks(self, buf: bytes, parallelism: int) -> List[RayReadTask]:
+        index = _index_tdbdl1_frames(buf)
+        n = len(index)
+        base = n // parallelism
+        rem = n % parallelism
+        tasks: List[RayReadTask] = []
+        for r in range(parallelism):
+            start = r * base + min(r, rem)
+            length = base + (1 if r < rem else 0)
+            slice_spans = index[start : start + length]
+            rel_spans: List[Tuple[int, int]] = []
+            parts: List[bytes] = []
+            rel_off = 0
+            for off, flen in slice_spans:
+                parts.append(buf[off : off + flen])
+                rel_spans.append((rel_off, flen))
+                rel_off += flen
+            chunk_bytes = b"".join(parts)
+            tasks.append(
+                RayReadTask(
+                    read_fn=_make_tdbdl_bytes_slice_reader(
+                        chunk_bytes,
+                        rel_spans,
+                        self.verify_crc,
+                        self.framework,
+                    ),
+                    metadata={
+                        "rank": r,
+                        "world_size": parallelism,
+                        "epoch": self.epoch,
+                        "num_blocks": len(slice_spans),
+                        "size_bytes": rel_off,
+                    },
+                )
+            )
+        return tasks
+
     def get_read_tasks(self, parallelism: int) -> List[RayReadTask]:
         """Build `parallelism` disjoint `RayReadTask` partitions (`rank = 0..parallelism`)."""
         if parallelism < 1:
             raise ValueError(f"parallelism must be >= 1, got {parallelism}")
 
         if self.stream_path is not None:
-            index = _index_tdbdl1_file(self.stream_path)
+            abs_path = os.path.abspath(self.stream_path)
+            st = os.stat(abs_path)
+            if not stat.S_ISREG(st.st_mode):
+                with open(abs_path, "rb") as f:
+                    buf = f.read()
+                return self._build_bytes_read_tasks(buf, parallelism)
+            index = _index_tdbdl1_file(abs_path)
             n = len(index)
             base = n // parallelism
             rem = n % parallelism
@@ -3106,7 +3210,7 @@ class TrajectDbRayDatasource:
                 tasks.append(
                     RayReadTask(
                         read_fn=_make_tdbdl_file_slice_reader(
-                            self.stream_path,
+                            abs_path,
                             list(slice_spans),
                             self.verify_crc,
                             self.framework,
@@ -3123,42 +3227,7 @@ class TrajectDbRayDatasource:
             return tasks
 
         if self.stream_bytes is not None:
-            buf = self.stream_bytes
-            index = _index_tdbdl1_frames(buf)
-            n = len(index)
-            base = n // parallelism
-            rem = n % parallelism
-            tasks = []
-            for r in range(parallelism):
-                start = r * base + min(r, rem)
-                length = base + (1 if r < rem else 0)
-                slice_spans = index[start : start + length]
-                rel_spans: List[Tuple[int, int]] = []
-                parts: List[bytes] = []
-                rel_off = 0
-                for off, flen in slice_spans:
-                    parts.append(buf[off : off + flen])
-                    rel_spans.append((rel_off, flen))
-                    rel_off += flen
-                chunk_bytes = b"".join(parts)
-                tasks.append(
-                    RayReadTask(
-                        read_fn=_make_tdbdl_bytes_slice_reader(
-                            chunk_bytes,
-                            rel_spans,
-                            self.verify_crc,
-                            self.framework,
-                        ),
-                        metadata={
-                            "rank": r,
-                            "world_size": parallelism,
-                            "epoch": self.epoch,
-                            "num_blocks": len(slice_spans),
-                            "size_bytes": rel_off,
-                        },
-                    )
-                )
-            return tasks
+            return self._build_bytes_read_tasks(self.stream_bytes, parallelism)
 
         if self.ring_paths is not None:
             rp = self.ring_paths
@@ -3237,6 +3306,7 @@ class TrajectDbRayDatasource:
                     length = base + (1 if r < rem else 0)
                     assigned_paths = seq[start : start + length]
 
+                assigned_paths = [os.path.abspath(p) for p in assigned_paths]
                 size_bytes = sum(
                     os.path.getsize(p) for p in assigned_paths if os.path.exists(p)
                 )

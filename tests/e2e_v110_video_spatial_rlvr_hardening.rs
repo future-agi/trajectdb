@@ -1534,7 +1534,11 @@ assert sorted(mw_tags) == [2000, 2001, 2002, 2003], f"unexpected mw_tags: {mw_ta
 ds_dict_r1 = td.TrajectDbRlvrIterableDataset(
     ring_path={0: ray0}, rank=1, world_size=2, epoch=4
 )
-assert list(ds_dict_r1) == [], "rank=1/world_size=2 must NOT fall back to rp[0]!"
+try:
+    list(ds_dict_r1)
+    raise AssertionError("rank=1/world_size=2 without an assigned ring must raise ValueError!")
+except ValueError as e:
+    assert "no ring_path assigned" in str(e), f"unexpected ValueError: {e}"
 
 # ── [P2]: Cursor binding validation, _last_batch_seq init, and epoch auto-reset ─────────────────
 with open(stream_path, "rb") as f:
