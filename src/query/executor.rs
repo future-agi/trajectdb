@@ -20823,6 +20823,38 @@ type SpanBm25StatsCache = Arc<HashMap<(Option<String>, String), SpanBm25CorpusSt
 // without changing exact string lookups on the original set.
 const MAX_SUBST_IN_LIST: usize = 500_000;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_SUBST_IN_LIST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn max_subst_in_list() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_MAX_SUBST_IN_LIST.with(std::cell::Cell::get) {
+        return limit;
+    }
+    MAX_SUBST_IN_LIST
+}
+
+#[cfg(test)]
+struct MaxSubstInListGuard(Option<usize>);
+
+#[cfg(test)]
+impl MaxSubstInListGuard {
+    fn enter(limit: usize) -> Self {
+        Self(TEST_MAX_SUBST_IN_LIST.with(|c| c.replace(Some(limit))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for MaxSubstInListGuard {
+    fn drop(&mut self) {
+        TEST_MAX_SUBST_IN_LIST.with(|c| c.set(self.0));
+    }
+}
+
 struct NumericInKeys {
     /// Numbers parsed from string subquery values (matched only by numeric LHS values).
     from_text: HashSet<TypedGroupKey>,
@@ -31431,19 +31463,27 @@ fn mark_bound_operand(expr: Expr, other_can_be_bool: bool, is_eq: bool) -> Expr 
     if !crate::cluster::apply_level::bool_number_compare_active() || !other_can_be_bool {
         return expr;
     }
-    match &expr {
-        Expr::Literal(Literal::Str(_) | Literal::Bool(_) | Literal::Null) => return expr,
-        Expr::Literal(Literal::Int(i)) if is_eq && *i != 0 && *i != 1 => return expr,
-        Expr::Literal(Literal::UInt(u)) if is_eq && *u != 0 && *u != 1 => return expr,
-        Expr::Literal(Literal::Float(f)) if is_eq && f.is_finite() && *f != 0.0 && *f != 1.0 => {
-            return expr;
+    match expr {
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => Expr::Function {
+            name,
+            args: args
+                .into_iter()
+                .map(|arg| mark_bound_operand(arg, true, is_eq))
+                .collect(),
+        },
+        Expr::Literal(Literal::Str(_) | Literal::Bool(_) | Literal::Null) => expr,
+        Expr::Literal(Literal::Int(i)) if is_eq && i != 0 && i != 1 => expr,
+        Expr::Literal(Literal::UInt(u)) if is_eq && u != 0 && u != 1 => expr,
+        Expr::Literal(Literal::Float(f)) if is_eq && f.is_finite() && f != 0.0 && f != 1.0 => {
+            expr
         }
-        _ => {}
+        expr => {
+            if expr_reads_col_outside_case_or_subquery(&expr) {
+                return expr;
+            }
+            crate::query::planner::mark(expr)
+        }
     }
-    if expr_reads_col_outside_case_or_subquery(&expr) {
-        return expr;
-    }
-    crate::query::planner::mark(expr)
 }
 
 fn mark_window_agg_val(v: JsonValue) -> Expr {
@@ -33758,7 +33798,8 @@ fn precompute_subqueries(
                         crate::cluster::apply_level::LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX,
                     );
                 let scale_epoch = crate::cluster::apply_level::epoch_datetime_compare_active();
-                let lhs_scale = ctx.comparison_sources.operand_scale(lhs);
+                let unmarked_lhs = crate::query::planner::without_mark(lhs);
+                let lhs_scale = ctx.comparison_sources.operand_scale(unmarked_lhs);
                 let rhs_scale = if scale_epoch {
                     subquery_projection_scale(db, subquery, ctes)
                 } else {
@@ -33777,12 +33818,13 @@ fn precompute_subqueries(
                         || (rhs_scale == OperandScale::DeclaredTemporal
                             && lhs_scale == OperandScale::AlreadyUnixNs));
                 let build_num_ts = scale_epoch
-                    && (keep_in_subquery || !ctx.comparison_sources.plain_numeric_expr(lhs));
+                    && (keep_in_subquery
+                        || !ctx.comparison_sources.plain_numeric_expr(unmarked_lhs));
                 let build_text_ts = scale_epoch;
                 if keep_in_subquery
                     || declared_operand_index
-                    || ((set.len() > MAX_SUBST_IN_LIST || force_numeric_index)
-                        && dynamic_operand(lhs, &ctx.comparison_sources))
+                    || ((set.len() > max_subst_in_list() || force_numeric_index)
+                        && dynamic_operand(unmarked_lhs, &ctx.comparison_sources))
                 {
                     let map = &mut ctx
                         .extras
@@ -37847,7 +37889,7 @@ fn substitute_precomputed_subqueries_in_expr(
                     .is_some_and(|idx| idx.keep_in_subquery);
             if !keep_subquery
                 && let Some(set) = ctx.in_subqueries.get(&key)
-                && set.len() <= MAX_SUBST_IN_LIST
+                && set.len() <= max_subst_in_list()
             {
                 let mut lits = Vec::with_capacity(set.len());
                 let mut all_ok = true;
@@ -37881,7 +37923,7 @@ fn substitute_precomputed_subqueries_in_expr(
                     .is_some_and(|idx| idx.keep_in_subquery);
             if !keep_subquery
                 && let Some(set) = ctx.in_subqueries.get(&key)
-                && set.len() <= MAX_SUBST_IN_LIST
+                && set.len() <= max_subst_in_list()
             {
                 let mut lits = Vec::with_capacity(set.len());
                 let mut all_ok = true;
@@ -59067,7 +59109,7 @@ fn in_subquery_matches(
         return false;
     };
     if !index.keep_in_subquery {
-        if !(set.len() > MAX_SUBST_IN_LIST || extras_force_numeric(ctx)) {
+        if !(set.len() > max_subst_in_list() || extras_force_numeric(ctx)) {
             return false;
         }
         let use_numeric_index = ctx.extras.as_ref().is_some_and(|extras| {
@@ -166360,6 +166402,544 @@ mod tests {
                 vec![vec![Int(1)], vec![Int(2)]],
                 "{phase}: correlated HAVING count(*) > o.n end-to-end"
             );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outer_tuple_against_non_tuple_matches_v1132() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use JsonValue::{Int, Null};
+
+        let dir = test_temp_dir("outer_tuple_against_non_tuple_matches_v1132");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query(
+            "CREATE TABLE f_tup (id Int64, tup Tuple(Int64, Int64), arr Array(Int64), btup Tuple(Bool, Int64)) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO f_tup VALUES (1, (1, 2), [1, 2], (true, 2))")
+            .unwrap();
+
+        db.query(
+            "CREATE TABLE o_tup_null (id Int64, a Nullable(Int64), b Nullable(Int64)) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO o_tup_null VALUES (1, 1, NULL)")
+            .unwrap();
+
+        db.query(
+            "CREATE TABLE o_tup (id Int64, a Nullable(Int64), b Nullable(Int64)) \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO o_tup VALUES (1, 1, NULL), (2, 1, 2), (3, 2, NULL)")
+            .unwrap();
+
+        // Direct AST invariant at level 3: binding `f.tup != (o.a, o.b)` keeps TUPLE on the outside
+        // and marks outer elements individually.
+        {
+            let _l3 = ApplyLevelScope::enter(3);
+            let mut outer_row = RowMap::new();
+            outer_row.insert("a".into(), Int(1));
+            outer_row.insert("b".into(), Null);
+            let outer_aliases = vec!["o".to_string()];
+            let bctx = OuterBindCtx {
+                outer_row: &outer_row,
+                outer_aliases: &outer_aliases,
+            };
+            let stmt = match crate::query::parser::parse_query(
+                "SELECT 1 FROM f_tup f WHERE f.tup != (o.a, o.b)",
+            )
+            .unwrap()
+            {
+                Statement::Select(s) => s,
+                other => panic!("expected Select, got {other:?}"),
+            };
+            let aliases = collect_stmt_table_aliases(&stmt);
+            let mut ch = false;
+            let bound =
+                bind_outer_row_in_select_with_aliases(&stmt, &bctx, &aliases, None, &mut ch);
+            assert!(ch);
+            match bound.where_clause.as_ref() {
+                Some(Expr::Binary {
+                    op: BinOp::Neq,
+                    right,
+                    ..
+                }) => {
+                    assert!(
+                        is_tuple_expr(right),
+                        "bound (o.a, o.b) must remain a TUPLE expression, got {right:?}"
+                    );
+                    let elems = tuple_fn_args(right).unwrap();
+                    assert_eq!(elems.len(), 2);
+                    assert!(
+                        matches!(
+                            &elems[0],
+                            Expr::Function { name, args }
+                                if name.eq_ignore_ascii_case(crate::query::planner::UNWRITTEN_VALUE_FN)
+                                    && args.len() == 1
+                                    && matches!(args[0], Expr::Literal(Literal::Int(1)))
+                        ),
+                        "first tuple element 1 must be marked unwritten, got {:?}",
+                        elems[0]
+                    );
+                    assert!(
+                        matches!(elems[1], Expr::Literal(Literal::Null)),
+                        "second tuple element NULL must remain plain NULL, got {:?}",
+                        elems[1]
+                    );
+                }
+                other => panic!("unexpected WHERE {other:?}"),
+            }
+        }
+
+        let null_only_queries: Vec<(&str, &str)> = vec![
+            (
+                "tup where !=",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.tup != (o.a, o.b)) ORDER BY o.id",
+            ),
+            (
+                "tup where =",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.tup = (o.a, o.b)) ORDER BY o.id",
+            ),
+            (
+                "tup where NOT (=)",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE NOT (f.tup = (o.a, o.b))) ORDER BY o.id",
+            ),
+            (
+                "tup where NOT IN",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.tup NOT IN ((o.a, o.b), (9, 9))) ORDER BY o.id",
+            ),
+            (
+                "tup where reversed !=",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE (o.a, o.b) != f.tup) ORDER BY o.id",
+            ),
+            (
+                "tup having !=",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.tup HAVING f.tup != (o.a, o.b)) ORDER BY o.id",
+            ),
+            (
+                "tup having =",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.tup HAVING f.tup = (o.a, o.b)) ORDER BY o.id",
+            ),
+            (
+                "tup having NOT (=)",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.tup HAVING NOT (f.tup = (o.a, o.b))) ORDER BY o.id",
+            ),
+            (
+                "tup having NOT IN",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.tup HAVING f.tup NOT IN ((o.a, o.b), (9, 9))) ORDER BY o.id",
+            ),
+            (
+                "arr where !=",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.arr != (o.a, o.b)) ORDER BY o.id",
+            ),
+            (
+                "arr where =",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.arr = (o.a, o.b)) ORDER BY o.id",
+            ),
+            (
+                "arr where NOT (=)",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE NOT (f.arr = (o.a, o.b))) ORDER BY o.id",
+            ),
+            (
+                "arr where NOT IN",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.arr NOT IN ((o.a, o.b), (9, 9))) ORDER BY o.id",
+            ),
+            (
+                "arr having !=",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.arr HAVING f.arr != (o.a, o.b)) ORDER BY o.id",
+            ),
+            (
+                "arr having =",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.arr HAVING f.arr = (o.a, o.b)) ORDER BY o.id",
+            ),
+            (
+                "arr having NOT (=)",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.arr HAVING NOT (f.arr = (o.a, o.b))) ORDER BY o.id",
+            ),
+            (
+                "arr having NOT IN",
+                "SELECT o.id FROM o_tup_null o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.arr HAVING f.arr NOT IN ((o.a, o.b), (9, 9))) ORDER BY o.id",
+            ),
+        ];
+
+        let multi_row_queries: Vec<(&str, &str, Vec<Vec<JsonValue>>)> = vec![
+            (
+                "multi tup where !=",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.tup != (o.a, o.b)) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi tup where =",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.tup = (o.a, o.b)) ORDER BY o.id",
+                vec![vec![Int(2)]],
+            ),
+            (
+                "multi tup where NOT (=)",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE NOT (f.tup = (o.a, o.b))) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi tup where NOT IN",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.tup NOT IN ((o.a, o.b), (9, 9))) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi tup having !=",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.tup HAVING f.tup != (o.a, o.b)) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi tup having =",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.tup HAVING f.tup = (o.a, o.b)) ORDER BY o.id",
+                vec![vec![Int(2)]],
+            ),
+            (
+                "multi tup having NOT (=)",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.tup HAVING NOT (f.tup = (o.a, o.b))) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi tup having NOT IN",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.tup HAVING f.tup NOT IN ((o.a, o.b), (9, 9))) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi arr where !=",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.arr != (o.a, o.b)) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi arr where =",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.arr = (o.a, o.b)) ORDER BY o.id",
+                vec![vec![Int(2)]],
+            ),
+            (
+                "multi arr where NOT (=)",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE NOT (f.arr = (o.a, o.b))) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi arr where NOT IN",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f WHERE f.arr NOT IN ((o.a, o.b), (9, 9))) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi arr having !=",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.arr HAVING f.arr != (o.a, o.b)) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi arr having =",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.arr HAVING f.arr = (o.a, o.b)) ORDER BY o.id",
+                vec![vec![Int(2)]],
+            ),
+            (
+                "multi arr having NOT (=)",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.arr HAVING NOT (f.arr = (o.a, o.b))) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+            (
+                "multi arr having NOT IN",
+                "SELECT o.id FROM o_tup o WHERE EXISTS (SELECT 1 FROM f_tup f GROUP BY f.arr HAVING f.arr NOT IN ((o.a, o.b), (9, 9))) ORDER BY o.id",
+                vec![vec![Int(3)]],
+            ),
+        ];
+
+        for phase in ["before_flush", "after_flush"] {
+            if phase == "after_flush" {
+                for t in ["f_tup", "o_tup_null", "o_tup"] {
+                    db.custom_tables().flush_table(t).unwrap();
+                }
+            }
+
+            // Verify level 1 keeps legacy semantics and levels 2, 3, and direct match v1.13.2 3VL.
+            for lvl_opt in [Some(1u32), Some(2u32), Some(3u32), None] {
+                let _sc = lvl_opt.map(ApplyLevelScope::enter);
+                let tag = format!("{phase}_lvl={lvl_opt:?}");
+
+                for (name, sql) in &null_only_queries {
+                    let got = db.query(sql).unwrap().rows;
+                    if lvl_opt == Some(1) {
+                        let exp_l1 = if name.ends_with(" =") {
+                            Vec::new()
+                        } else {
+                            vec![vec![Int(1)]]
+                        };
+                        assert_eq!(got, exp_l1, "{tag}: {name}");
+                    } else {
+                        assert_eq!(got, Vec::<Vec<JsonValue>>::new(), "{tag}: {name}");
+                    }
+                }
+
+                for (name, sql, exp_3vl) in &multi_row_queries {
+                    let got = db.query(sql).unwrap().rows;
+                    if lvl_opt == Some(1) {
+                        let exp_l1 = if name.ends_with(" =") {
+                            vec![vec![Int(2)]]
+                        } else {
+                            vec![vec![Int(1)], vec![Int(3)]]
+                        };
+                        assert_eq!(got, exp_l1, "{tag}: {name}");
+                    } else {
+                        assert_eq!(&got, exp_3vl, "{tag}: {name}");
+                    }
+                }
+
+                // Element-wise marking still prevents outer numeric 1 from matching Bool true inside a Tuple column.
+                assert_eq!(
+                    db.query(
+                        "SELECT o.id FROM o_tup o WHERE o.id = 2 AND EXISTS \
+                         (SELECT 1 FROM f_tup f WHERE f.btup = (o.a, o.b)) ORDER BY o.id"
+                    )
+                    .unwrap()
+                    .rows,
+                    Vec::<Vec<JsonValue>>::new(),
+                    "{tag}: btup = (o.a, o.b) outer 1 must not match Bool true"
+                );
+                assert_eq!(
+                    db.query(
+                        "SELECT o.id FROM o_tup o WHERE o.id = 2 AND EXISTS \
+                         (SELECT 1 FROM f_tup f WHERE f.btup != (o.a, o.b)) ORDER BY o.id"
+                    )
+                    .unwrap()
+                    .rows,
+                    vec![vec![Int(2)]],
+                    "{tag}: btup != (o.a, o.b) outer 1 must differ from Bool true"
+                );
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outer_date_trunc_large_in_subquery_uses_index() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use JsonValue::Int;
+
+        let dir = test_temp_dir("outer_date_trunc_large_in_subquery_uses_index");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.query("CREATE TABLE o_dt (id Int64, t0 Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        // 1700000000s -> hour 1699999200s (in f_dt);
+        // 1700014000s -> hour 1700013600s (in f_dt);
+        // 1700020000s -> hour 1700017200s (not in f_dt).
+        db.query(
+            "INSERT INTO o_dt VALUES \
+             (1, 1700000000000000000), \
+             (2, 1700014000000000000), \
+             (3, 1700020000000000000)",
+        )
+        .unwrap();
+
+        db.query("CREATE TABLE f_dt (id Int64, ts DateTime) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            "INSERT INTO f_dt VALUES \
+             (1, 1699999200), \
+             (2, 1700002800), \
+             (3, 1700006400), \
+             (4, 1700010000), \
+             (5, 1700013600)",
+        )
+        .unwrap();
+
+        db.query("CREATE TABLE d_dt (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO d_dt VALUES (1)").unwrap();
+
+        // Also cover dynamic_operand(without_mark(lhs)) when a marked CASE expression over a span
+        // attribute is on the LHS of a large IN / NOT IN subquery.
+        db.query("CREATE TABLE f_dyn (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO f_dyn VALUES (1, '10'), (2, '20'), (3, '30'), (4, '40'), (5, '50')")
+            .unwrap();
+        let mut sp = Span {
+            trace_id: TraceId([0x77; 16]),
+            span_id: SpanId([0x77; 8]),
+            name: "s_dyn".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_000_000_001_000,
+            ..Default::default()
+        };
+        sp.attributes.insert("n".into(), Int(10));
+        db.ingest_spans(vec![sp]).unwrap();
+
+        let in_sql = "SELECT o.id FROM o_dt o WHERE EXISTS \
+                      (SELECT 1 FROM d_dt WHERE date_trunc('hour', o.t0) IN (SELECT f.ts FROM f_dt f)) \
+                      ORDER BY o.id";
+        let not_in_sql = "SELECT o.id FROM o_dt o WHERE EXISTS \
+                          (SELECT 1 FROM d_dt WHERE date_trunc('hour', o.t0) NOT IN (SELECT f.ts FROM f_dt f)) \
+                          ORDER BY o.id";
+        let dyn_in_sql = "SELECT o.id FROM o_dt o WHERE EXISTS \
+                          (SELECT attributes FROM spans WHERE (CASE WHEN o.id = 1 THEN attributes.n ELSE 99 END) IN (SELECT f.s FROM f_dyn f)) \
+                          ORDER BY o.id";
+        let dyn_not_in_sql = "SELECT o.id FROM o_dt o WHERE EXISTS \
+                              (SELECT attributes FROM spans WHERE (CASE WHEN o.id = 1 THEN attributes.n ELSE 99 END) NOT IN (SELECT f.s FROM f_dyn f)) \
+                              ORDER BY o.id";
+
+        // Direct precompute_subqueries invariant for all three without_mark(lhs) calls:
+        // operand_scale (marked date_trunc), plain_numeric_expr (marked plain Int64 col),
+        // and dynamic_operand (marked span attribute).
+        {
+            let _l3 = ApplyLevelScope::enter(3);
+            let _lim = MaxSubstInListGuard::enter(2);
+            let empty_ctes = CteMap::new();
+            let qctx = QueryExecutionContext::default();
+
+            let f_dt_sub = match crate::query::parser::parse_query("SELECT f.ts FROM f_dt f").unwrap() {
+                Statement::Select(s) => s,
+                other => panic!("expected Select, got {other:?}"),
+            };
+            let f_dt_key = format!("{f_dt_sub:?}");
+            let dt_lhs = crate::query::planner::mark(Expr::Function {
+                name: "DATE_TRUNC".into(),
+                args: vec![
+                    Expr::Literal(Literal::Str("hour".into())),
+                    Expr::Literal(Literal::Int(1_700_000_000_000_000_000)),
+                ],
+            });
+            let mut ctx_dt = EvalContext::default();
+            precompute_subqueries(
+                &db,
+                &Expr::InSubquery {
+                    expr: Box::new(dt_lhs),
+                    subquery: Box::new(f_dt_sub),
+                },
+                &empty_ctes,
+                &mut ctx_dt,
+                Instant::now(),
+                None,
+                "",
+                &qctx,
+                0,
+            )
+            .unwrap();
+            let dt_idx = ctx_dt
+                .extras
+                .as_ref()
+                .and_then(|e| e.numeric_in_keys.get(&f_dt_key))
+                .expect("marked date_trunc IN (SELECT f.ts FROM f_dt) must build NumericInKeys");
+            assert!(dt_idx.keep_in_subquery);
+            assert!(dt_idx.has_num_ts);
+            assert!(dt_idx.from_num_ts.contains(&1_699_999_200_000_000_000));
+
+            let f_dyn_sub = match crate::query::parser::parse_query("SELECT f.s FROM f_dyn f").unwrap() {
+                Statement::Select(s) => s,
+                other => panic!("expected Select, got {other:?}"),
+            };
+            let f_dyn_key = format!("{f_dyn_sub:?}");
+            let mut ctx_dyn = EvalContext::default();
+            precompute_subqueries(
+                &db,
+                &Expr::InSubquery {
+                    expr: Box::new(crate::query::planner::mark(Expr::Column(
+                        "s.attributes.n".into(),
+                    ))),
+                    subquery: Box::new(f_dyn_sub.clone()),
+                },
+                &empty_ctes,
+                &mut ctx_dyn,
+                Instant::now(),
+                None,
+                "",
+                &qctx,
+                0,
+            )
+            .unwrap();
+            let dyn_idx = ctx_dyn
+                .extras
+                .as_ref()
+                .and_then(|e| e.numeric_in_keys.get(&f_dyn_key))
+                .expect("marked dynamic_operand exceeding limit must build NumericInKeys");
+            assert!(dyn_idx.from_text.contains(&TypedGroupKey::Int(10)));
+
+            let o_schema = db.custom_tables().describe_table("o_dt").unwrap();
+            let mut ctx_plain = EvalContext::default();
+            ctx_plain.comparison_sources.bind_custom(&o_schema, "o_dt");
+            ctx_plain
+                .extras
+                .get_or_insert_with(Default::default)
+                .force_numeric_in_index = true;
+            precompute_subqueries(
+                &db,
+                &Expr::InSubquery {
+                    expr: Box::new(crate::query::planner::mark(Expr::Column("id".into()))),
+                    subquery: Box::new(f_dyn_sub),
+                },
+                &empty_ctes,
+                &mut ctx_plain,
+                Instant::now(),
+                None,
+                "",
+                &qctx,
+                0,
+            )
+            .unwrap();
+            let plain_idx = ctx_plain
+                .extras
+                .as_ref()
+                .and_then(|e| e.numeric_in_keys.get(&f_dyn_key))
+                .expect("forced numeric index must build NumericInKeys");
+            assert!(
+                !plain_idx.has_num_ts,
+                "marked plain numeric column must keep plain_numeric_expr == true (has_num_ts == false)"
+            );
+        }
+
+        for phase in ["before_flush", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+                for t in ["o_dt", "f_dt", "d_dt", "f_dyn"] {
+                    db.custom_tables().flush_table(t).unwrap();
+                }
+            }
+
+            // Exceeding the substitution limit (5 rows > limit 2) must match the small-set baseline
+            // at apply level 3, direct, and apply level 2.
+            for lvl_opt in [Some(2u32), Some(3u32), None] {
+                let _sc = lvl_opt.map(ApplyLevelScope::enter);
+                for limit_opt in [None, Some(2usize)] {
+                    let _lim = limit_opt.map(MaxSubstInListGuard::enter);
+                    let tag = format!("{phase}_lvl={lvl_opt:?}_limit={limit_opt:?}");
+
+                    assert_eq!(
+                        db.query(in_sql).unwrap().rows,
+                        vec![vec![Int(1)], vec![Int(2)]],
+                        "{tag}: date_trunc('hour', o.t0) IN (SELECT f.ts FROM f_dt f)"
+                    );
+                    assert_eq!(
+                        db.query(not_in_sql).unwrap().rows,
+                        vec![vec![Int(3)]],
+                        "{tag}: date_trunc('hour', o.t0) NOT IN (SELECT f.ts FROM f_dt f)"
+                    );
+                    assert_eq!(
+                        db.query(dyn_in_sql).unwrap().rows,
+                        vec![vec![Int(1)]],
+                        "{tag}: marked dynamic CASE IN (SELECT f.s FROM f_dyn f)"
+                    );
+                    assert_eq!(
+                        db.query(dyn_not_in_sql).unwrap().rows,
+                        vec![vec![Int(2)], vec![Int(3)]],
+                        "{tag}: marked dynamic CASE NOT IN (SELECT f.s FROM f_dyn f)"
+                    );
+                }
+            }
         }
 
         drop(db);
