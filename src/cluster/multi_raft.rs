@@ -134632,6 +134632,242 @@ mod routed_replication_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Test 7: At apply level 2, multi-tenant affinity bucketing (1,024 spans, 32 projects, 2,048
+    /// attribute keys) keeps exact v1.13.2 per-`project_id` buckets even when two copies share
+    /// one write-RLS policy stamp and carry different `project_id`s, producing identical bucket
+    /// files on both servers of a shard.
+    #[test]
+    fn level_2_buckets_stay() -> Result<()> {
+        let dir = temp_dir("level_2_buckets_stay");
+        let dir_a = dir.join("replica_a");
+        let dir_b = dir.join("replica_b");
+        let db_dir_a = dir_a.join("db");
+        let db_dir_b = dir_b.join("db");
+        let raft_dir_a = dir_a.join("raft");
+        let raft_dir_b = dir_b.join("raft");
+
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+        let apply_level = 2u32;
+        let open_replica = |db_dir: &Path, raft_dir: &Path, node_id: u64| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let persist_dir = raft_dir.join("multi_raft").join("shard_7");
+            fs::create_dir_all(&persist_dir)?;
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(apply_level),
+            )?;
+            let mut db_cfg = DbConfig::new(db_dir);
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.auto_cost_estimation = false;
+            db_cfg.async_secondary_indexing = false;
+            db_cfg.enable_query_cache = false;
+            db_cfg.span_memtable_flush_rows = 10_000_000;
+            db_cfg.span_memtable_flush_bytes = usize::MAX;
+            let db = Arc::new(TrajectDb::open(db_cfg)?);
+            let mut cfg = ShardRaftConfig::new(
+                7,
+                node_id,
+                "127.0.0.1:0",
+                HashMap::new(),
+                raft_dir,
+                Arc::clone(&db),
+            );
+            cfg.apply_level_max_override = Some(apply_level);
+            let group = ShardRaftGroup::open(cfg)?;
+            assert_eq!(group.apply_level(), apply_level);
+            Ok((db, group))
+        };
+
+        let (db_a, group_a) = open_replica(&db_dir_a, &raft_dir_a, 1)?;
+        let (db_b, group_b) = open_replica(&db_dir_b, &raft_dir_b, 2)?;
+
+        let mut next_idx = 1u64;
+        let mut apply_both = |cmd: MultiRaftCmd| -> Result<()> {
+            let entry = RaftLogEntry {
+                index: next_idx,
+                term: 1,
+                command: cmd.to_log_bytes(apply_level),
+            };
+            next_idx += 1;
+            let ra = group_a.apply_single_entry(&entry, true)?;
+            assert!(ra.apply_error.is_none(), "replica_a error: {:?}", ra.apply_error);
+            let rb = group_b.apply_single_entry(&entry, false)?;
+            assert!(rb.apply_error.is_none(), "replica_b error: {:?}", rb.apply_error);
+            Ok(())
+        };
+
+        for sql in [
+            "CREATE ROLE l2_bucket_writer API_KEY 'k_l2_bucket_writer'",
+            "GRANT WRITE ON spans TO l2_bucket_writer",
+            "CREATE POLICY p_l2_bucket ON spans FOR l2_bucket_writer USING (org_id = 'org_l2_bucket')",
+        ] {
+            apply_both(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: sql.into(),
+                caller_role: None,
+            })?;
+        }
+
+        let bucket_of = |pid: &str| -> usize {
+            let h = crate::crypto::blake3::hash(pid.as_bytes());
+            (u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize) % 2
+        };
+        let projects: Vec<String> = (0..32).map(|i| format!("l2_proj_{i:02}")).collect();
+        let pid_b1 = projects.iter().find(|p| bucket_of(p) == 1).unwrap().clone();
+        let pid_b0 = projects.iter().find(|p| bucket_of(p) == 0).unwrap().clone();
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let tid_hex = tid.to_hex();
+        let sid_hex = sid.to_hex();
+
+        let mut items: Vec<String> = Vec::with_capacity(1_024);
+        let mut expected_b0 = 0usize;
+        let mut expected_b1 = 0usize;
+
+        // Copy 1 -> bucket 1, Copy 2 -> bucket 0; same policy stamp (`org_id=org_l2_bucket`).
+        items.push(format!(
+            r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"chat","status":"ERROR","start_ns":1700000009000000000,"attributes":{{"org_id":"org_l2_bucket","project_id":"{pid_b1}"}}}}"#
+        ));
+        expected_b1 += 1;
+        items.push(format!(
+            r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","output":"4","status":"OK","start_ns":1700000001000000000,"attributes":{{"org_id":"org_l2_bucket","project_id":"{pid_b0}"}}}}"#
+        ));
+        expected_b0 += 1;
+
+        for i in 0..1_022usize {
+            let pid = &projects[i % 32];
+            if bucket_of(pid) == 0 {
+                expected_b0 += 1;
+            } else {
+                expected_b1 += 1;
+            }
+            let k0 = format!("l2k_{i}_0");
+            let k1 = format!("l2k_{i}_1");
+            let k2 = format!("l2k_{i}_2");
+            items.push(format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"fill_{i}","status":"OK","start_ns":{},"attributes":{{"org_id":"org_l2_bucket","project_id":"{pid}","{k0}":"v","{k1}":"v","{k2}":"v"}}}}"#,
+                TraceId::new_random().to_hex(),
+                SpanId::new_random().to_hex(),
+                1_700_000_010_000_000_000u64 + i as u64,
+            ));
+        }
+        assert_eq!(items.len(), 1_024);
+        assert_eq!(expected_b0 + expected_b1, 1_024);
+
+        let writer_principal = ReplicatedPrincipal {
+            actor: "l2_bucket_writer".into(),
+            resolved_role: Some("l2_bucket_writer".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        for chunk in items.chunks(256) {
+            let body = format!("[{}]", chunk.join(","));
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".into(), "application/json".into());
+            headers.insert("authorization".into(), "Bearer k_l2_bucket_writer".into());
+            apply_both(MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some("k_l2_bucket_writer".into()),
+                principal: Some(writer_principal.clone()),
+            })?;
+        }
+
+        db_a.flush()?;
+        db_b.flush()?;
+
+        let inspect_buckets = |db_dir: &Path, label: &str| -> Vec<(String, Vec<(TraceId, SpanId)>)> {
+            let seg_dir = db_dir.join("segments");
+            let mut files: Vec<String> = fs::read_dir(&seg_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    (p.extension().and_then(|x| x.to_str()) == Some("tseg"))
+                        .then(|| e.file_name().to_string_lossy().into_owned())
+                })
+                .collect();
+            files.sort();
+            assert_eq!(files.len(), 2, "{label}: expected 2 bucket files, got {files:?}");
+
+            let seg0 = crate::storage::columnar_seg::ColumnarSegment::open(seg_dir.join(&files[0]))
+            .unwrap();
+            let seg1 = crate::storage::columnar_seg::ColumnarSegment::open(seg_dir.join(&files[1]))
+            .unwrap();
+            let spans0 = seg0.read_all_spans().unwrap();
+            let spans1 = seg1.read_all_spans().unwrap();
+            assert_eq!(spans0.len(), expected_b0, "{label}: bucket 0 row count");
+            assert_eq!(spans1.len(), expected_b1, "{label}: bucket 1 row count");
+
+            let b0_copies: Vec<&Span> = spans0
+                .iter()
+                .filter(|s| s.trace_id == tid && s.span_id == sid)
+                .collect();
+            let b1_copies: Vec<&Span> = spans1
+                .iter()
+                .filter(|s| s.trace_id == tid && s.span_id == sid)
+                .collect();
+            assert_eq!(b0_copies.len(), 1, "{label}: bucket 0 must hold Copy 2 only");
+            assert_eq!(b1_copies.len(), 1, "{label}: bucket 1 must hold Copy 1 only");
+            assert_eq!(
+                b0_copies[0].rls_tenant_scope(),
+                Some("org_id=org_l2_bucket"),
+                "{label}: Copy 2 must carry shared policy stamp"
+            );
+            assert_eq!(
+                b1_copies[0].rls_tenant_scope(),
+                Some("org_id=org_l2_bucket"),
+                "{label}: Copy 1 must carry shared policy stamp"
+            );
+            assert_eq!(
+                b0_copies[0].lww_key(),
+                b1_copies[0].lww_key(),
+                "{label}: both copies share the same lww_key"
+            );
+            assert_eq!(
+                b0_copies[0].attributes.get("project_id").and_then(|v| v.as_str()),
+                Some(pid_b0.as_str()),
+                "{label}: Copy 2 stays in pid_b0 bucket"
+            );
+            assert_eq!(
+                b1_copies[0].attributes.get("project_id").and_then(|v| v.as_str()),
+                Some(pid_b1.as_str()),
+                "{label}: Copy 1 stays in pid_b1 bucket"
+            );
+
+            vec![
+                (
+                    files[0].clone(),
+                    spans0.iter().map(|s| (s.trace_id, s.span_id)).collect(),
+                ),
+                (
+                    files[1].clone(),
+                    spans1.iter().map(|s| (s.trace_id, s.span_id)).collect(),
+                ),
+            ]
+        };
+
+        let layout_a = inspect_buckets(&db_dir_a, "replica_a");
+        let layout_b = inspect_buckets(&db_dir_b, "replica_b");
+        assert_eq!(
+            layout_a, layout_b,
+            "both level-2 servers must emit the exact same bucket files and row layouts"
+        );
+
+        drop((group_a, group_b, db_a, db_b));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn spans_delete_checkpoints_applied_index_before_and_after_entry() {
         let root = std::env::temp_dir().join(format!(

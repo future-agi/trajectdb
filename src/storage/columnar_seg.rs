@@ -2253,7 +2253,20 @@ impl ColumnarSegment {
         spans_in: &[Span],
         opts: SegmentWriteOptions<'_>,
     ) -> Result<Self> {
-        Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts)
+        Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts, false)
+    }
+
+    /// Write a `.tseg` columnar segment with explicit control over whether intra-trace row
+    /// sorting uses pure `start_ns` order (`start_order_only = true`) or preserves input copy
+    /// order among repeated [`Span::lww_key`] rows (`start_order_only = false`).
+    pub(crate) fn write_with_segment_options_order(
+        dir: &Path,
+        segment_id: u64,
+        spans_in: &[Span],
+        opts: SegmentWriteOptions<'_>,
+        start_order_only: bool,
+    ) -> Result<Self> {
+        Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts, start_order_only)
     }
 
     /// Write a `.tseg` file with explicit control over whether the resulting segment maps itself
@@ -2311,6 +2324,7 @@ impl ColumnarSegment {
                 profile: CompressionProfile::Fast,
                 replaces_segment_id: None,
             },
+            false,
         )
     }
 
@@ -2340,6 +2354,7 @@ impl ColumnarSegment {
                 profile,
                 replaces_segment_id: None,
             },
+            false,
         )
     }
 
@@ -2492,6 +2507,7 @@ impl ColumnarSegment {
                                                 profile: opts.profile,
                                                 replaces_segment_id: opts.replaces_segment_id,
                                             },
+                                            false,
                                         )?;
                                     for idx in &mut order {
                                         *idx += base_offset;
@@ -2519,6 +2535,7 @@ impl ColumnarSegment {
                                     profile: opts.profile,
                                     replaces_segment_id: opts.replaces_segment_id,
                                 },
+                                false,
                             )?;
                         for idx in &mut order {
                             *idx += base_offset;
@@ -2550,7 +2567,7 @@ impl ColumnarSegment {
         spans_in: &[Span],
         opts: SegmentWriteOptions<'_>,
     ) -> Result<(Self, Vec<usize>)> {
-        Self::write_with_options_handle_ext_with_order(dir, segment_id, spans_in, opts)
+        Self::write_with_options_handle_ext_with_order(dir, segment_id, spans_in, opts, false)
     }
 
     /// Lock-free segment writer with explicit [`CompressionProfile`] control.
@@ -2588,9 +2605,16 @@ impl ColumnarSegment {
         segment_id: u64,
         spans_in: &[Span],
         opts: SegmentWriteOptions<'_>,
+        start_order_only: bool,
     ) -> Result<Self> {
-        Self::write_with_options_handle_ext_with_order(dir, segment_id, spans_in, opts)
-            .map(|(seg, _)| seg)
+        Self::write_with_options_handle_ext_with_order(
+            dir,
+            segment_id,
+            spans_in,
+            opts,
+            start_order_only,
+        )
+        .map(|(seg, _)| seg)
     }
 
     fn write_with_options_handle_ext_with_order(
@@ -2598,6 +2622,7 @@ impl ColumnarSegment {
         segment_id: u64,
         spans_in: &[Span],
         opts: SegmentWriteOptions<'_>,
+        start_order_only: bool,
     ) -> Result<(Self, Vec<usize>)> {
         let SegmentWriteOptions {
             min_lsn,
@@ -2677,6 +2702,63 @@ impl ColumnarSegment {
                 .then_with(|| a.start_ns.cmp(&b.start_ns))
                 .then_with(|| a.span_id.cmp(&b.span_id))
         });
+        if !start_order_only {
+            let mut dup_pairs: HashSet<(TraceId, SpanId)> = HashSet::new();
+            let mut cur_trace: Option<TraceId> = None;
+            let mut cur_spans: HashSet<SpanId> = HashSet::new();
+            for &idx in &order {
+                let s = &spans_in[idx];
+                if s.span_id.is_zero() {
+                    continue;
+                }
+                if cur_trace != Some(s.trace_id) {
+                    cur_trace = Some(s.trace_id);
+                    cur_spans.clear();
+                    cur_spans.insert(s.span_id);
+                } else if !cur_spans.insert(s.span_id) {
+                    dup_pairs.insert((s.trace_id, s.span_id));
+                }
+            }
+            if !dup_pairs.is_empty() {
+                let mut max_start_by_key: HashMap<crate::model::span::SpanLwwKey, u64> =
+                    HashMap::with_capacity(dup_pairs.len() * 2);
+                let mut eff_start: Vec<u64> = Vec::with_capacity(spans_in.len());
+                let mut any_adjusted = false;
+                for s in spans_in {
+                    if s.span_id.is_zero() || !dup_pairs.contains(&(s.trace_id, s.span_id)) {
+                        eff_start.push(s.start_ns);
+                    } else {
+                        let best = max_start_by_key
+                            .entry(s.lww_key())
+                            .and_modify(|m| *m = (*m).max(s.start_ns))
+                            .or_insert(s.start_ns);
+                        if *best != s.start_ns {
+                            any_adjusted = true;
+                        }
+                        eff_start.push(*best);
+                    }
+                }
+                if any_adjusted {
+                    order.sort_by(|&ia, &ib| {
+                        let a = &spans_in[ia];
+                        let b = &spans_in[ib];
+                        let ta = trace_tenant
+                            .get(&a.trace_id)
+                            .copied()
+                            .unwrap_or(("", "", "", ""));
+                        let tb = trace_tenant
+                            .get(&b.trace_id)
+                            .copied()
+                            .unwrap_or(("", "", "", ""));
+                        ta.cmp(&tb)
+                            .then_with(|| a.trace_id.cmp(&b.trace_id))
+                            .then_with(|| eff_start[ia].cmp(&eff_start[ib]))
+                            .then_with(|| a.span_id.cmp(&b.span_id))
+                            .then_with(|| ia.cmp(&ib))
+                    });
+                }
+            }
+        }
         let sorted: Vec<&Span> = order.iter().map(|&i| &spans_in[i]).collect();
 
         let n = sorted.len();
@@ -8501,18 +8583,26 @@ impl ColumnarStore {
         self.multi_raft_member = is_member;
     }
 
-    /// True when this store orders equal-version spans and compaction batches by write order
-    /// `(max_lsn, origin_segment_id, segment_id)`. Disabled whenever a Raft shard owns the store, a mounted/refreshed
-    /// manifest carries a `raft_checkpoint`, or a forwarded replicated apply level is active on
-    /// the current thread so cluster replicas preserve exact legacy ordering.
+    /// True when this store writes and buckets flushed spans in write order. Unlike
+    /// [`Self::write_order`], this depends only on the store's own cluster/checkpoint state and
+    /// never on a thread-local forwarded apply level.
     #[inline]
-    pub(crate) fn write_order(&self) -> bool {
+    pub(crate) fn stores_in_write_order(&self) -> bool {
         !self.multi_raft_member
             && !self.manifest_has_raft_checkpoint
             && self
                 .raft_apply_level
                 .load(std::sync::atomic::Ordering::Acquire)
                 == u32::MAX
+    }
+
+    /// True when this store orders equal-version spans and compaction batches by write order
+    /// `(max_lsn, segment_id)`. Disabled whenever a Raft shard owns the store, a mounted/refreshed
+    /// manifest carries a `raft_checkpoint`, or a forwarded replicated apply level is active on
+    /// the current thread so cluster replicas preserve exact legacy ordering.
+    #[inline]
+    pub(crate) fn write_order(&self) -> bool {
+        self.stores_in_write_order()
             && crate::cluster::apply_level::forwarded_apply_level().is_none()
     }
 
@@ -10424,7 +10514,7 @@ impl ColumnarStore {
         let replaces_segment_id = self
             .write_order()
             .then(|| old.zonemap.replaces_segment_id.unwrap_or(old.zonemap.segment_id));
-        ColumnarSegment::write_with_segment_options(
+        ColumnarSegment::write_with_segment_options_order(
             &self.dir,
             new_segment_id,
             spans,
@@ -10438,6 +10528,7 @@ impl ColumnarStore {
                 profile: self.compression_profile,
                 replaces_segment_id,
             },
+            false,
         )
     }
 
@@ -10623,7 +10714,7 @@ impl ColumnarStore {
         let seg_id = self.next_segment_id;
         let allow_mmap = self.prepare_mmap_slot();
         let rh = merkle.map(|m| m.read_handle());
-        let seg = ColumnarSegment::write_with_segment_options(
+        let seg = ColumnarSegment::write_with_segment_options_order(
             &self.dir,
             seg_id,
             spans,
@@ -10637,6 +10728,7 @@ impl ColumnarStore {
                 profile: self.compression_profile,
                 replaces_segment_id: None,
             },
+            !self.stores_in_write_order(),
         )?;
         self.commit_flush_segments(&[Arc::new(seg)], max_lsn)?;
         self.segments.last().map(Arc::as_ref).ok_or_else(|| DbError::Storage("flushed segment missing after commit".into()))
@@ -10662,6 +10754,7 @@ impl ColumnarStore {
         max_lsn: u64,
         merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
     ) -> Result<Vec<Arc<ColumnarSegment>>> {
+        let start_order_only = !self.stores_in_write_order();
         let mut written: Vec<Arc<ColumnarSegment>> = Vec::with_capacity(buckets.len());
         let mut next_id = self.next_segment_id;
         let mut pending_mmaps = 0usize;
@@ -10671,7 +10764,7 @@ impl ColumnarStore {
             }
             let allow_mmap = self.prepare_mmap_slot_with_pending(pending_mmaps);
             let rh = merkle.map(|m| m.read_handle());
-            match ColumnarSegment::write_with_segment_options(
+            match ColumnarSegment::write_with_segment_options_order(
                 &self.dir,
                 next_id,
                 bucket,
@@ -10685,6 +10778,7 @@ impl ColumnarStore {
                     profile: self.compression_profile,
                     replaces_segment_id: None,
                 },
+                start_order_only,
             ) {
                 Ok(seg) => {
                     if seg.is_mmapped() {
@@ -16694,6 +16788,115 @@ mod tests {
         assert_eq!(finalized.output_text, "");
         assert_eq!(finalized.status, SpanStatus::Ok);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stores_in_write_order_and_start_order_only_control_copy_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_copy_order_unit_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // `stores_in_write_order` ignores thread-local forwarded apply level while `write_order` honors it.
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(store.stores_in_write_order());
+        assert!(store.write_order());
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            assert!(
+                store.stores_in_write_order(),
+                "stores_in_write_order must ignore thread-local forwarded apply level"
+            );
+            assert!(
+                !store.write_order(),
+                "write_order must still honor thread-local forwarded apply level"
+            );
+        }
+        store.set_multi_raft_member(true);
+        assert!(!store.stores_in_write_order());
+        assert!(!store.write_order());
+
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let mut p1 = mk_span(tid, 9_000_000, Some(JsonValue::String("p1".into())));
+        p1.span_id = sid;
+        p1.name = "chat".into();
+        p1.status = crate::model::span::SpanStatus::Error;
+        let mut p2 = mk_span(tid, 1_000_000, Some(JsonValue::String("p1".into())));
+        p2.span_id = sid;
+        p2.output_text = "4".into();
+        p2.status = crate::model::span::SpanStatus::Ok;
+
+        // Zero span IDs keep pure start_ns order even when start_order_only = false.
+        let mut z1 = mk_span(tid, 8_000_000, Some(JsonValue::String("p1".into())));
+        z1.span_id = SpanId::ZERO;
+        z1.name = "z_later_start".into();
+        let mut z2 = mk_span(tid, 2_000_000, Some(JsonValue::String("p1".into())));
+        z2.span_id = SpanId::ZERO;
+        z2.name = "z_earlier_start".into();
+
+        let input = vec![p1.clone(), p2.clone(), z1.clone(), z2.clone()];
+
+        let seg_keep = ColumnarSegment::write_with_segment_options_order(
+            &dir,
+            91,
+            &input,
+            SegmentWriteOptions {
+                min_lsn: 1,
+                max_lsn: 4,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: false,
+                profile: CompressionProfile::Fast,
+                replaces_segment_id: None,
+            },
+            false,
+        )
+        .unwrap();
+        let rows_keep = seg_keep.read_all_spans().unwrap();
+        assert_eq!(rows_keep.len(), 4, "all rows stay");
+        let copies_keep: Vec<&Span> = rows_keep.iter().filter(|s| s.span_id == sid).collect();
+        assert_eq!(copies_keep.len(), 2);
+        assert_eq!(copies_keep[0].encode_bin(), p1.encode_bin(), "P1 stays first with unchanged bytes");
+        assert_eq!(copies_keep[1].encode_bin(), p2.encode_bin(), "P2 stays second with unchanged bytes");
+        let zeros_keep: Vec<&Span> = rows_keep.iter().filter(|s| s.span_id.is_zero()).collect();
+        assert_eq!(zeros_keep.len(), 2);
+        assert_eq!(zeros_keep[0].name, "z_earlier_start", "zero span IDs keep start_ns order");
+        assert_eq!(zeros_keep[1].name, "z_later_start");
+
+        let seg_start_only = ColumnarSegment::write_with_segment_options_order(
+            &dir,
+            92,
+            &input,
+            SegmentWriteOptions {
+                min_lsn: 1,
+                max_lsn: 4,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: false,
+                profile: CompressionProfile::Fast,
+                replaces_segment_id: None,
+            },
+            true,
+        )
+        .unwrap();
+        let rows_start = seg_start_only.read_all_spans().unwrap();
+        let copies_start: Vec<&Span> = rows_start.iter().filter(|s| s.span_id == sid).collect();
+        assert_eq!(copies_start.len(), 2);
+        assert_eq!(
+            copies_start[0].encode_bin(),
+            p2.encode_bin(),
+            "start_order_only=true keeps legacy start_ns order (P2 before P1)"
+        );
+        assert_eq!(copies_start[1].encode_bin(), p1.encode_bin());
+
+        drop(seg_keep);
+        drop(seg_start_only);
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 }
