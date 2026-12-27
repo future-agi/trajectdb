@@ -7648,6 +7648,7 @@ impl ColumnarStore {
             max_mmap_segments,
             max_cached_zonemaps,
             false,
+            false,
         )
     }
 
@@ -7657,6 +7658,7 @@ impl ColumnarStore {
         max_mmap_segments: usize,
         max_cached_zonemaps: usize,
         read_only: bool,
+        defer_primary_gdpr_cleanup: bool,
     ) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
@@ -7868,7 +7870,7 @@ impl ColumnarStore {
             held_remote_deletes,
             pending_remote_deletes,
         };
-        if legacy_manifest_deferred {
+        if !read_only && legacy_manifest_deferred {
             // Migrate any legacy plaintext `deferred_purge_*` entries out of `MANIFEST` into the
             // dedicated (TDE-encrypted when active) durable deferred GDPR purge ledger.
             store.persist_deferred_gdpr_ledger()?;
@@ -7877,7 +7879,14 @@ impl ColumnarStore {
         // Crash recovery: if a previous attach committed `MANIFEST` clearing `pending_cold` and
         // crashed before removing the deferred GDPR purge ledger, ensure eligible mounted segments
         // (`is_cold_remote() || min_lsn <= purge_lsn`) are clean and finalize clearing the ledger.
-        if store.pending_cold.is_empty() && store.has_deferred_gdpr_purges() {
+        // Skip in read-only mode (never mutate segments or ledger) and in object-store-primary
+        // mode (where `mount_latest_manifest` must still apply pending erasures to remote primary
+        // manifest segments before clearing the ledger).
+        if !read_only
+            && !defer_primary_gdpr_cleanup
+            && store.pending_cold.is_empty()
+            && store.has_deferred_gdpr_purges()
+        {
             let users = store.pending_cold_purge_users.clone();
             let traces = store.pending_cold_purge_traces.clone();
             let user_map = deferred_user_map(&users);
@@ -8614,6 +8623,26 @@ impl ColumnarStore {
         store: Arc<dyn ObjectStore>,
         manifest_prefix: Option<&str>,
     ) -> Result<usize> {
+        self.attach_cold_store_with_prefix_and_mode(store, manifest_prefix, false, false)
+    }
+
+    /// Attach a remote `ObjectStore` with explicit read-only and ledger-retention controls.
+    /// When `defer_ledger_clear` is true (e.g. before `mount_latest_manifest` in
+    /// `object_store_primary` mode), the deferred erasure ledger is kept intact so remote primary
+    /// manifest segments are purged before the ledger is cleared.
+    pub(crate) fn attach_cold_store_with_prefix_and_mode(
+        &mut self,
+        store: Arc<dyn ObjectStore>,
+        manifest_prefix: Option<&str>,
+        read_only: bool,
+        defer_ledger_clear: bool,
+    ) -> Result<usize> {
+        if read_only && self.has_deferred_gdpr_purges() {
+            return Err(DbError::PermissionDenied(
+                "cannot attach cold store in read-only mode while deferred erasure ledger is pending; open with a writable node first"
+                    .into(),
+            ));
+        }
         self.cold_store = Some(store.clone());
         if let Some(ref mh) = self.merkle_handle
             && mh.has_remote_store()
@@ -9115,9 +9144,11 @@ impl ColumnarStore {
             let _ = s.delete(&tidx_key_for_segment_key(&rkey));
         }
 
-        // Clear the durable deferred GDPR purge ledger ONLY once ZERO pending cold segments remain
-        // AND no error prevented processing any pending segment!
-        if has_deferred && self.pending_cold.is_empty() && first_err.is_none() {
+        // Clear the durable deferred GDPR purge ledger ONLY once ZERO pending cold segments remain,
+        // no error prevented processing any pending segment, AND the caller does not defer clearing
+        // until remote primary manifest segments have also been mounted and purged.
+        if has_deferred && !defer_ledger_clear && self.pending_cold.is_empty() && first_err.is_none()
+        {
             self.pending_cold_purge_users.clear();
             self.pending_cold_purge_traces.clear();
             self.persist_deferred_gdpr_ledger()?;
@@ -9211,6 +9242,20 @@ impl ColumnarStore {
         local_node_id: Option<&str>,
         has_local_wal: bool,
     ) -> Result<Option<crate::storage::compactor::ObjectStoreManifest>> {
+        if self.has_deferred_gdpr_purges() {
+            if local_node_id.is_none() {
+                return Err(DbError::PermissionDenied(
+                    "cannot mount remote manifest in read-only mode while deferred erasure ledger is pending; open with a writable node first"
+                        .into(),
+                ));
+            }
+            return self.mount_latest_manifest_with_deferred_purges(
+                store,
+                prefix,
+                local_node_id,
+                has_local_wal,
+            );
+        }
         self.cold_store = Some(store.clone());
         let clean_prefix = prefix.trim_matches('/').to_string();
         if let Some(ref mh) = self.merkle_handle
@@ -9218,7 +9263,8 @@ impl ColumnarStore {
         {
             mh.spawn_remote_pack_dir_prewarm();
         }
-        let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), prefix);
+        let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), prefix)
+            .with_key_ring(self.key_ring.clone());
         let Some(manifest) = catalog.load_latest()? else {
             self.remote_manifest_prefix = Some(clean_prefix);
             if let Some(nid) = local_node_id
@@ -9265,92 +9311,10 @@ impl ColumnarStore {
         }
         // Parallel S3/GCS footer + `.tidx` range-GETs via dynamic work-stealing across up to 16
         // worker threads so stateless cold-tier boot saturates concurrency without straggler tail!
-        if !to_fetch.is_empty() {
-            let workers = to_fetch.len().min(REMOTE_SEGMENT_OPEN_CONCURRENCY);
-            let dir_ref = &self.dir;
-            let store_ref = &store;
-            let kr_ref = &self.key_ring;
-            let prefix_ref = catalog.prefix();
-            let to_fetch_ref = &to_fetch;
-            let next_idx = AtomicUsize::new(0);
-            let cancel = AtomicBool::new(false);
-            type MountedSlot = Mutex<Option<(usize, Arc<ColumnarSegment>)>>;
-            let slots: Vec<MountedSlot> =
-                (0..to_fetch.len()).map(|_| Mutex::new(None)).collect();
-            let first_err: Mutex<Option<DbError>> = Mutex::new(None);
-
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    let next_ref = &next_idx;
-                    let cancel_ref = &cancel;
-                    let slots_ref = &slots;
-                    let err_ref = &first_err;
-                    handles.push(s.spawn(move || {
-                        loop {
-                            if cancel_ref.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let work_idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if work_idx >= to_fetch_ref.len() {
-                                break;
-                            }
-                            let (idx, entry) = to_fetch_ref[work_idx];
-                            match ColumnarSegment::open_remote_with_keyring(
-                                ColumnarStore::remote_placeholder_path(
-                                    dir_ref,
-                                    &entry.filename,
-                                    &entry.object_key,
-                                ),
-                                entry.object_key.clone(),
-                                entry.file_size_bytes,
-                                store_ref.clone(),
-                                kr_ref.clone(),
-                            ) {
-                                Ok(seg) => {
-                                    if let Ok(mut slot) = slots_ref[work_idx].lock() {
-                                        *slot = Some((idx, Arc::new(seg)));
-                                    }
-                                }
-                                Err(e) => {
-                                    let e = enrich_missing_manifest_segment_err(
-                                        e,
-                                        &entry.object_key,
-                                        prefix_ref,
-                                    );
-                                    cancel_ref.store(true, Ordering::Release);
-                                    if let Ok(mut eg) = err_ref.lock()
-                                        && eg.is_none()
-                                    {
-                                        *eg = Some(e);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    }));
-                }
-                for h in handles {
-                    if h.join().is_err() {
-                        cancel.store(true, Ordering::Release);
-                        if let Ok(mut eg) = first_err.lock()
-                            && eg.is_none()
-                        {
-                            *eg = Some(DbError::Io(std::io::Error::other(
-                                "parallel mount worker panicked",
-                            )));
-                        }
-                    }
-                }
-            });
-            if let Some(e) = first_err.into_inner().ok().flatten() {
-                return Err(e);
-            }
-            for slot in slots {
-                if let Some((idx, seg)) = slot.into_inner().ok().flatten() {
-                    mounted[idx] = Some(seg);
-                }
-            }
+        for (idx, seg) in
+            self.fetch_manifest_segments_parallel(&store, catalog.prefix(), &to_fetch)?
+        {
+            mounted[idx] = Some(seg);
         }
         // All remote reads succeeded: evict retired remote segments from `lazy_catalog` BEFORE
         // releasing old references so catalog never leaks stale remote zonemaps!
@@ -9397,6 +9361,512 @@ impl ColumnarStore {
             self.flushed_lsn = new_flushed_lsn.max(manifest.flushed_lsn);
         }
         Ok(Some(manifest))
+    }
+
+    fn fetch_manifest_segments_parallel(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        catalog_prefix: &str,
+        to_fetch: &[(usize, &crate::storage::compactor::ManifestSegmentEntry)],
+    ) -> Result<Vec<(usize, Arc<ColumnarSegment>)>> {
+        if to_fetch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workers = to_fetch.len().min(REMOTE_SEGMENT_OPEN_CONCURRENCY);
+        let dir_ref = &self.dir;
+        let kr_ref = &self.key_ring;
+        let next_idx = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        type MountedSlot = Mutex<Option<(usize, Arc<ColumnarSegment>)>>;
+        let slots: Vec<MountedSlot> = (0..to_fetch.len()).map(|_| Mutex::new(None)).collect();
+        let first_err: Mutex<Option<DbError>> = Mutex::new(None);
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_ref = &next_idx;
+                let cancel_ref = &cancel;
+                let slots_ref = &slots;
+                let err_ref = &first_err;
+                handles.push(s.spawn(move || {
+                    loop {
+                        if cancel_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let work_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if work_idx >= to_fetch.len() {
+                            break;
+                        }
+                        let (idx, entry) = to_fetch[work_idx];
+                        match ColumnarSegment::open_remote_with_keyring(
+                            ColumnarStore::remote_placeholder_path(
+                                dir_ref,
+                                &entry.filename,
+                                &entry.object_key,
+                            ),
+                            entry.object_key.clone(),
+                            entry.file_size_bytes,
+                            store.clone(),
+                            kr_ref.clone(),
+                        ) {
+                            Ok(seg) => {
+                                if let Ok(mut slot) = slots_ref[work_idx].lock() {
+                                    *slot = Some((idx, Arc::new(seg)));
+                                }
+                            }
+                            Err(e) => {
+                                let e = enrich_missing_manifest_segment_err(
+                                    e,
+                                    &entry.object_key,
+                                    catalog_prefix,
+                                );
+                                cancel_ref.store(true, Ordering::Release);
+                                if let Ok(mut eg) = err_ref.lock()
+                                    && eg.is_none()
+                                {
+                                    *eg = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                if h.join().is_err() {
+                    cancel.store(true, Ordering::Release);
+                    if let Ok(mut eg) = first_err.lock()
+                        && eg.is_none()
+                    {
+                        *eg = Some(DbError::Io(std::io::Error::other(
+                            "parallel mount worker panicked",
+                        )));
+                    }
+                }
+            }
+        });
+        if let Some(e) = first_err.into_inner().ok().flatten() {
+            return Err(e);
+        }
+        let mut fetched = Vec::with_capacity(to_fetch.len());
+        for slot in slots {
+            if let Some(pair) = slot.into_inner().ok().flatten() {
+                fetched.push(pair);
+            }
+        }
+        Ok(fetched)
+    }
+
+    /// Mount the latest primary `ObjectStoreManifest` while applying all pending deferred user and
+    /// trace erasures to remote manifest segments via exact-base atomic CAS BEFORE exposing them
+    /// or clearing `deferred_gdpr_purges.ledger`.
+    ///
+    /// - Re-loads and re-scans the latest manifest on CAS conflict (up to 16 attempts) so a
+    ///   concurrent compaction can never leave an unpurged superseding segment or duplicate rows.
+    /// - Fails closed on any read, write, ownership, or CAS error, keeping
+    ///   `deferred_gdpr_purges.ledger` intact on disk for retry on the next open.
+    /// - Preserves post-purge local hot segments (`!is_cold_remote() && min_lsn > purge_lsn`).
+    fn mount_latest_manifest_with_deferred_purges(
+        &mut self,
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        local_node_id: Option<&str>,
+        has_local_wal: bool,
+    ) -> Result<Option<crate::storage::compactor::ObjectStoreManifest>> {
+        use crate::storage::compactor::{ManifestCatalog, ManifestSegmentEntry};
+
+        const MAX_DEFERRED_PURGE_CAS_ATTEMPTS: usize = 16;
+
+        self.cold_store = Some(store.clone());
+        let clean_prefix = prefix.trim_matches('/').to_string();
+        if let Some(ref mh) = self.merkle_handle
+            && mh.has_remote_store()
+        {
+            mh.spawn_remote_pack_dir_prewarm();
+        }
+        let catalog =
+            ManifestCatalog::new(store.clone(), prefix).with_key_ring(self.key_ring.clone());
+
+        let users = self.pending_cold_purge_users.clone();
+        let traces = self.pending_cold_purge_traces.clone();
+        let user_map = deferred_user_map(&users);
+        let trace_map: HashMap<TraceId, u64> = traces.iter().copied().collect();
+        let trace_set: HashSet<TraceId> = traces.iter().map(|(t, _)| *t).collect();
+
+        // Defense-in-depth: ensure any pre-purge local hot segment (`min_lsn <= purge_lsn`) is
+        // clean while preserving post-purge local hot segments (`min_lsn > purge_lsn`).
+        let has_local_hot = self.segments.iter().any(|s| s.remote_key.is_none());
+        if has_local_hot {
+            self.purge_mounted_segments_matching(
+                |seg| {
+                    if seg.remote_key.is_some() {
+                        return false;
+                    }
+                    if seg.legacy_crc_pending() {
+                        return true;
+                    }
+                    let seg_min_lsn = seg.zonemap.min_lsn;
+                    users.iter().any(|(u, lsn)| {
+                        seg_min_lsn <= *lsn && SpanUserMatch::purge(u).may_match(seg)
+                    }) || traces.iter().any(|(t, lsn)| {
+                        seg_min_lsn <= *lsn && seg.zonemap.may_match_trace(t)
+                    })
+                },
+                |seg, s| {
+                    let seg_min_lsn = seg.zonemap.min_lsn;
+                    user_map
+                        .get(&purge_identity(s))
+                        .is_some_and(|&lsn| seg_min_lsn <= lsn)
+                        || trace_map
+                            .get(&s.trace_id)
+                            .is_some_and(|&lsn| seg_min_lsn <= lsn)
+                },
+            )?;
+        }
+
+        // Cache already-opened remote segments across CAS retries without draining `self.segments`
+        // until the final clean manifest is committed and ready to expose.
+        let mut opened_cache: HashMap<String, Arc<ColumnarSegment>> = HashMap::new();
+        let mut local_hot: Vec<Arc<ColumnarSegment>> = Vec::new();
+        for seg in &self.segments {
+            if let Some(rk) = seg.remote_key.clone() {
+                opened_cache.insert(rk, Arc::clone(seg));
+            } else {
+                local_hot.push(Arc::clone(seg));
+            }
+        }
+
+        for _attempt in 0..MAX_DEFERRED_PURGE_CAS_ATTEMPTS {
+            let Some(manifest) = catalog.load_latest()? else {
+                self.remote_manifest_prefix = Some(clean_prefix);
+                if let Some(nid) = local_node_id
+                    && !nid.is_empty()
+                {
+                    self.remote_manifest_writer_id = Some(nid.to_string());
+                }
+                if self.pending_cold.is_empty() {
+                    self.pending_cold_purge_users.clear();
+                    self.pending_cold_purge_traces.clear();
+                    self.persist_deferred_gdpr_ledger()?;
+                }
+                return Ok(None);
+            };
+            let owner = manifest.storage_owner();
+            let allow_advance_flushed_lsn =
+                manifest.allow_watermark(prefix, local_node_id, has_local_wal)?;
+            if !owner.is_empty()
+                && local_node_id.is_some_and(|nid| !nid.is_empty() && nid != owner)
+            {
+                return Err(DbError::InvalidArgument(format!(
+                    "refusing to apply local deferred erasures to remote manifest under prefix '{prefix}' owned by '{owner}' from node '{}'",
+                    local_node_id.unwrap_or("")
+                )));
+            }
+
+            let all_manifest_segs = manifest.all_segments(store.as_ref())?;
+            let mut mounted: Vec<Option<Arc<ColumnarSegment>>> =
+                vec![None; all_manifest_segs.len()];
+            let mut to_fetch: Vec<(usize, &ManifestSegmentEntry)> = Vec::new();
+            let mut next_seg_id = self.next_segment_id.max(manifest.next_segment_id);
+            let mut new_flushed_lsn = self.flushed_lsn;
+            let mut remote_max_lsn = self.remote_manifest_max_lsn.max(manifest.flushed_lsn);
+            for (i, entry) in all_manifest_segs.iter().enumerate() {
+                if let Some(reuse) = opened_cache.get(&entry.object_key) {
+                    let mut seg_arc = Arc::clone(reuse);
+                    seg_arc.set_remote_fallback(entry.object_key.clone(), store.clone());
+                    let seg_mut = Arc::make_mut(&mut seg_arc);
+                    seg_mut.remote_store = Some(store.clone());
+                    if let Some(ref fi) = seg_mut.fst_index {
+                        let tidx_key = tidx_key_for_segment_key(&entry.object_key);
+                        seg_mut.fst_index =
+                            Some(Arc::new(fi.with_remote_backing(tidx_key, store.clone())));
+                    }
+                    mounted[i] = Some(seg_arc);
+                } else {
+                    to_fetch.push((i, entry));
+                }
+                next_seg_id = next_seg_id.max(entry.segment_id + 1);
+                remote_max_lsn = remote_max_lsn.max(entry.max_lsn);
+                if allow_advance_flushed_lsn {
+                    new_flushed_lsn = new_flushed_lsn.max(entry.max_lsn);
+                }
+            }
+
+            for (idx, seg) in
+                self.fetch_manifest_segments_parallel(&store, catalog.prefix(), &to_fetch)?
+            {
+                opened_cache.insert(all_manifest_segs[idx].object_key.clone(), Arc::clone(&seg));
+                mounted[idx] = Some(seg);
+            }
+            let mounted_segs: Vec<Arc<ColumnarSegment>> = mounted.into_iter().flatten().collect();
+
+            // Scan mounted remote segments against deferred user and trace erasures.
+            let mut to_rewrite: Vec<(usize, Arc<ColumnarSegment>, Vec<Span>)> = Vec::new();
+            for (idx, seg) in mounted_segs.iter().enumerate() {
+                let may_match = seg.legacy_crc_pending()
+                    || users.iter().any(|(u, _)| SpanUserMatch::purge(u).may_match(seg))
+                    || traces.iter().any(|(t, _)| seg.zonemap.may_match_trace(t));
+                if !may_match {
+                    continue;
+                }
+                let spans = seg.read_all_spans()?;
+                let orig_len = spans.len();
+                let kept: Vec<Span> = spans
+                    .into_iter()
+                    .filter(|s| {
+                        !user_map.contains_key(&purge_identity(s))
+                            && !trace_set.contains(&s.trace_id)
+                    })
+                    .collect();
+                if kept.len() < orig_len {
+                    to_rewrite.push((idx, Arc::clone(seg), kept));
+                }
+            }
+
+            if to_rewrite.is_empty() {
+                // Remote manifest is already free of every deferred user/trace erasure.
+                let live_remote_ids: HashSet<u64> =
+                    mounted_segs.iter().map(|s| s.zonemap.segment_id).collect();
+                for seg in &self.segments {
+                    if seg.remote_key.is_some()
+                        && !live_remote_ids.contains(&seg.zonemap.segment_id)
+                    {
+                        self.record_catalog_remove(seg.zonemap.segment_id);
+                    }
+                }
+                let mut final_mounted = mounted_segs;
+                final_mounted.extend(local_hot);
+                for seg in &final_mounted {
+                    self.record_catalog_insert(&seg.zonemap);
+                }
+                if let Some(ref cat) = self.lazy_catalog
+                    && !cat.compact_if_dead().unwrap_or(false)
+                {
+                    let _ = cat.sync();
+                }
+                self.segments = final_mounted;
+                self.next_segment_id = next_seg_id;
+                self.remote_manifest_prefix = Some(clean_prefix);
+                if let Some(nid) = local_node_id
+                    && !nid.is_empty()
+                {
+                    self.remote_manifest_writer_id = Some(nid.to_string());
+                } else if !owner.is_empty() {
+                    self.remote_manifest_writer_id = Some(owner.to_owned());
+                }
+                self.remote_manifest_max_lsn = self.remote_manifest_max_lsn.max(remote_max_lsn);
+                if allow_advance_flushed_lsn {
+                    self.flushed_lsn = new_flushed_lsn.max(manifest.flushed_lsn);
+                }
+                self.commit_manifest()?;
+                if self.pending_cold.is_empty() {
+                    self.pending_cold_purge_users.clear();
+                    self.pending_cold_purge_traces.clear();
+                    self.persist_deferred_gdpr_ledger()?;
+                }
+                return Ok(Some(manifest));
+            }
+
+            // Stage filtered replacement segments locally and upload to the object store before
+            // attempting the exact-base manifest CAS commit at `manifest.epoch + 1`.
+            let mut replacements: HashMap<usize, Option<Arc<ColumnarSegment>>> =
+                HashMap::with_capacity(to_rewrite.len());
+            let mut remove_keys: Vec<String> = Vec::with_capacity(to_rewrite.len());
+            let mut added_entries: Vec<ManifestSegmentEntry> = Vec::new();
+            let mut added_cat_inputs: Vec<crate::storage::catalog_v3::SegmentCatalogInput> =
+                Vec::new();
+            let mut created_local_paths: Vec<PathBuf> = Vec::new();
+            let mut uploaded_keys: Vec<String> = Vec::new();
+            let mut local_temp_to_unlink: Vec<PathBuf> = Vec::new();
+
+            let stage_and_upload_res: Result<()> = (|| {
+                for (idx, seg, kept) in to_rewrite {
+                    let old_rkey = all_manifest_segs[idx].object_key.clone();
+                    remove_keys.push(old_rkey);
+                    if kept.is_empty() {
+                        replacements.insert(idx, None);
+                        continue;
+                    }
+                    let new_id = next_seg_id;
+                    next_seg_id += 1;
+                    let mut new_seg = Arc::new(ColumnarSegment::write_with_segment_options(
+                        &self.dir,
+                        new_id,
+                        &kept,
+                        SegmentWriteOptions {
+                            min_lsn: seg.zonemap.min_lsn,
+                            max_lsn: seg.zonemap.max_lsn,
+                            key_ring: self.key_ring.clone(),
+                            merkle_handle: self.merkle_handle.as_ref(),
+                            allow_mmap: false,
+                            build_fst: true,
+                            profile: self.compression_profile,
+                        },
+                    )?);
+                    let local_p = new_seg.path.clone();
+                    created_local_paths.push(local_p.clone());
+
+                    let new_rkey = catalog.segment_key(new_seg.zonemap.segment_id);
+                    let raw = fs::read(&local_p)?;
+                    store.put(&new_rkey, &raw)?;
+                    uploaded_keys.push(new_rkey.clone());
+
+                    let tidx_local = new_seg.tidx_path();
+                    let tidx_rkey = if tidx_local.exists() {
+                        let tk = tidx_key_for_segment_key(&new_rkey);
+                        let tb = fs::read(&tidx_local)?;
+                        store.put(&tk, &tb)?;
+                        uploaded_keys.push(tk.clone());
+                        Some(tk)
+                    } else {
+                        None
+                    };
+
+                    let filename = local_p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("seg_{:08}.tseg", new_seg.zonemap.segment_id));
+                    added_entries.push(ManifestSegmentEntry {
+                        segment_id: new_seg.zonemap.segment_id,
+                        filename,
+                        object_key: new_rkey.clone(),
+                        file_size_bytes: new_seg.file_size_bytes,
+                        row_count: new_seg.zonemap.row_count as u64,
+                        min_start_ns: new_seg.zonemap.min_start_ns,
+                        max_start_ns: new_seg.zonemap.max_start_ns,
+                        min_lsn: new_seg.zonemap.min_lsn,
+                        max_lsn: new_seg.zonemap.max_lsn,
+                    });
+                    added_cat_inputs.push(segment_to_catalog_input(&new_seg, &new_rkey));
+
+                    new_seg.set_remote_fallback(new_rkey.clone(), store.clone());
+                    let seg_mut = Arc::make_mut(&mut new_seg);
+                    seg_mut.remote_key = Some(new_rkey);
+                    seg_mut.remote_store = Some(store.clone());
+                    seg_mut.mmap = None;
+                    if let (Some(tk), Some(fi)) = (tidx_rkey, seg_mut.fst_index.as_ref()) {
+                        fi.set_remote_fallback(tk.clone(), store.clone());
+                        seg_mut.fst_index =
+                            Some(Arc::new(fi.with_remote_backing(tk, store.clone())));
+                    } else {
+                        seg_mut.fst_index = None;
+                    }
+                    local_temp_to_unlink.push(local_p);
+                    replacements.insert(idx, Some(new_seg));
+                }
+                Ok(())
+            })();
+
+            if let Err(e) = stage_and_upload_res {
+                for k in &uploaded_keys {
+                    let _ = store.delete(k);
+                }
+                for p in &created_local_paths {
+                    let _ = fs::remove_file(p);
+                    let _ = fs::remove_file(tidx_path_for_segment(p));
+                }
+                return Err(e);
+            }
+
+            // Preserve `manifest.storage_owner()` (`writer_id_override = None`) and remote
+            // `manifest.flushed_lsn` (`flushed_lsn = 0`) so unpublished local hot segments never
+            // inflate the remote manifest watermark.
+            match catalog.try_replace_segments_against_base_with_catalog_v3(
+                &manifest,
+                None,
+                &remove_keys,
+                &added_entries,
+                &added_cat_inputs,
+                0,
+            ) {
+                Ok(Some(committed_manifest)) => {
+                    let mut final_mounted: Vec<Arc<ColumnarSegment>> =
+                        Vec::with_capacity(mounted_segs.len() + local_hot.len());
+                    for (idx, orig_seg) in mounted_segs.into_iter().enumerate() {
+                        match replacements.remove(&idx) {
+                            None => final_mounted.push(orig_seg),
+                            Some(Some(new_seg)) => final_mounted.push(new_seg),
+                            Some(None) => {}
+                        }
+                    }
+                    let live_remote_ids: HashSet<u64> =
+                        final_mounted.iter().map(|s| s.zonemap.segment_id).collect();
+                    for seg in &self.segments {
+                        if seg.remote_key.is_some()
+                            && !live_remote_ids.contains(&seg.zonemap.segment_id)
+                        {
+                            self.record_catalog_remove(seg.zonemap.segment_id);
+                        }
+                    }
+                    final_mounted.extend(local_hot);
+                    for seg in &final_mounted {
+                        self.record_catalog_insert(&seg.zonemap);
+                    }
+                    if let Some(ref cat) = self.lazy_catalog
+                        && !cat.compact_if_dead().unwrap_or(false)
+                    {
+                        let _ = cat.sync();
+                    }
+                    self.segments = final_mounted;
+                    self.next_segment_id = next_seg_id.max(committed_manifest.next_segment_id);
+                    self.remote_manifest_prefix = Some(clean_prefix);
+                    if let Some(nid) = local_node_id
+                        && !nid.is_empty()
+                    {
+                        self.remote_manifest_writer_id = Some(nid.to_string());
+                    } else if !owner.is_empty() {
+                        self.remote_manifest_writer_id = Some(owner.to_owned());
+                    }
+                    self.remote_manifest_max_lsn = self
+                        .remote_manifest_max_lsn
+                        .max(remote_max_lsn)
+                        .max(committed_manifest.flushed_lsn);
+                    if allow_advance_flushed_lsn {
+                        self.flushed_lsn = new_flushed_lsn.max(committed_manifest.flushed_lsn);
+                    }
+                    let manifest_commit_res = self.commit_manifest();
+                    for p in &local_temp_to_unlink {
+                        let _ = fs::remove_file(p);
+                        let _ = fs::remove_file(tidx_path_for_segment(p));
+                    }
+                    for rkey in &remove_keys {
+                        let _ = store.delete(rkey);
+                        let _ = store.delete(&tidx_key_for_segment_key(rkey));
+                    }
+                    manifest_commit_res?;
+                    if self.pending_cold.is_empty() {
+                        self.pending_cold_purge_users.clear();
+                        self.pending_cold_purge_traces.clear();
+                        self.persist_deferred_gdpr_ledger()?;
+                    }
+                    return Ok(Some(committed_manifest));
+                }
+                Ok(None) => {
+                    // Concurrent writer/compactor committed `manifest.epoch + 1`: clean up our
+                    // unreferenced replacement objects and retry from `load_latest()`.
+                    for k in &uploaded_keys {
+                        let _ = store.delete(k);
+                    }
+                    for p in &created_local_paths {
+                        let _ = fs::remove_file(p);
+                        let _ = fs::remove_file(tidx_path_for_segment(p));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    for p in &created_local_paths {
+                        let _ = fs::remove_file(p);
+                        let _ = fs::remove_file(tidx_path_for_segment(p));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        Err(DbError::Storage(format!(
+            "deferred erasure primary manifest CAS exceeded {MAX_DEFERRED_PURGE_CAS_ATTEMPTS} retries due to contention"
+        )))
     }
 
     /// Upload all locally flushed `.tseg` files to `ObjectStore`, atomically commit the new manifest

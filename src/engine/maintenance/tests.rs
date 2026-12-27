@@ -2652,3 +2652,713 @@ fn object_store_primary_reopen_with_deferred_user_purge_and_superseded_bucket_se
     drop(db);
     fs::remove_dir_all(root).unwrap();
 }
+
+struct CompetingManifestObjectStore {
+    inner: Arc<dyn ObjectStore>,
+    prefix: String,
+    trigger_k2_key: String,
+    compacted_k3: crate::storage::compactor::ManifestSegmentEntry,
+    injected: AtomicBool,
+}
+
+impl ObjectStore for CompetingManifestObjectStore {
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.inner.put(key, data)
+    }
+
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+        let manifest_prefix = format!("{}/manifests/v", self.prefix);
+        if key.starts_with(&manifest_prefix)
+            && key.ends_with(".json")
+            && !self.injected.swap(true, Ordering::AcqRel)
+        {
+            let catalog = crate::storage::compactor::ManifestCatalog::new(
+                Arc::clone(&self.inner),
+                &self.prefix,
+            );
+            catalog.replace_segments_cas(
+                None,
+                std::slice::from_ref(&self.trigger_k2_key),
+                std::slice::from_ref(&self.compacted_k3),
+                0,
+                16,
+            )?;
+        }
+        self.inner.put_if_none_match(key, data)
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, start, end_inclusive)
+    }
+
+    fn head_size(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.head_size(key)
+    }
+
+    fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.last_modified_secs(key)
+    }
+
+    fn exists(&self, key: &str) -> Result<bool> {
+        self.inner.exists(key)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn object_store_primary_reopen_applies_deferred_user_and_trace_purges_after_detached_flush_and_gc() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+    use crate::storage::wal::{SyncMode, WalRecordType, WriteAheadLog};
+
+    let root = std::env::temp_dir().join(format!(
+        "reopen-deferred-purge-flushed-gc-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let ro_dir_1 = root.join("ro1");
+    let ro_dir_2 = root.join("ro2");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p";
+    let base_start = now_unix_nanos().saturating_sub(3600 * 1_000_000_000);
+    let trace_x = TraceId((9001u128).to_be_bytes());
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&faulty_store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-purge-flushed-1".to_string();
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    let mut spans = Vec::new();
+    for i in 1u64..=5 {
+        let mut s = make_aged_span(i, &format!("u1_{i}"), base_start + i * 1_000);
+        s.user_id = "u1".to_string();
+        spans.push(s);
+    }
+    for i in 1u64..=3 {
+        let mut s = make_aged_span(50 + i, &format!("tx_{i}"), base_start + (50 + i) * 1_000);
+        s.trace_id = trace_x;
+        s.user_id = "u2".to_string();
+        spans.push(s);
+    }
+    for i in 1u64..=5 {
+        let mut s = make_aged_span(100 + i, &format!("u2_{i}"), base_start + (100 + i) * 1_000);
+        s.user_id = "u2".to_string();
+        spans.push(s);
+    }
+
+    let entry_k = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 1);
+        let entry_k = segs[0].clone();
+
+        // Fail cold reads so both user and trace purges log in WAL before failing.
+        fail_reads.store(true, Ordering::Release);
+        assert!(
+            db.delete_user_data("u1").is_err(),
+            "delete_user_data must fail when cold reads fail"
+        );
+        assert!(
+            db.purge_trace(&trace_x).is_err(),
+            "purge_trace must fail when cold reads fail"
+        );
+        entry_k
+    };
+
+    // Reopen detached, persist deferred_gdpr_purges.ledger, ingest post-purge spans (u3_1 and a
+    // post-purge re-ingestion u1_post), and flush() so WAL is pruned past both purge LSNs.
+    {
+        let mut detached_cfg = DbConfig::new(&data_dir);
+        detached_cfg.auto_sketch_embeddings = false;
+        detached_cfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(detached_cfg).unwrap();
+        assert!(
+            data_dir
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists(),
+            "detached open must persist deferred_gdpr_purges.ledger"
+        );
+        let mut u3_span = make_aged_span(201, "u3_1", base_start + 201_000);
+        u3_span.user_id = "u3".to_string();
+        let mut u1_post = make_aged_span(202, "u1_post", base_start + 202_000);
+        u1_post.user_id = "u1".to_string();
+        detached.ingest_spans(vec![u3_span, u1_post]).unwrap();
+        detached.flush().unwrap();
+        drop(detached);
+    }
+
+    // Confirm WAL was pruned past both purge records so deferred_gdpr_purges.ledger is the sole
+    // durable record of the pending erasures.
+    {
+        let (_wal, wal_entries, _) =
+            WriteAheadLog::open(data_dir.join("wal"), 64 * 1024 * 1024, SyncMode::Buffered).unwrap();
+        assert!(
+            !wal_entries.iter().any(|e| matches!(
+                e.record_type,
+                WalRecordType::GdprPurgeUser | WalRecordType::GdprPurgeTrace
+            )),
+            "detached flush must have pruned purge records from WAL"
+        );
+    }
+
+    // Compactor replaces K with K2 (still carrying u1_1..u1_5 and tx_1..tx_3) and GC deletes K.
+    fail_reads.store(false, Ordering::Release);
+    let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+    let mut entry_k2 = entry_k.clone();
+    entry_k2.object_key = format!("{prefix}/segments/superseded_k2.tseg");
+    let raw_k = raw_store.get(&entry_k.object_key).unwrap();
+    raw_store.put(&entry_k2.object_key, &raw_k).unwrap();
+    let old_tidx = crate::storage::fst_index::tidx_key_for_segment_key(&entry_k.object_key);
+    if raw_store.exists(&old_tidx).unwrap() {
+        let tidx_bytes = raw_store.get(&old_tidx).unwrap();
+        let new_tidx = crate::storage::fst_index::tidx_key_for_segment_key(&entry_k2.object_key);
+        raw_store.put(&new_tidx, &tidx_bytes).unwrap();
+    }
+    let pre_reopen_manifest = catalog
+        .replace_segments_cas(
+            None,
+            std::slice::from_ref(&entry_k.object_key),
+            std::slice::from_ref(&entry_k2),
+            0,
+            16,
+        )
+        .unwrap();
+    raw_store.delete(&entry_k.object_key).unwrap();
+    let _ = raw_store.delete(&old_tidx);
+    assert!(
+        !raw_store.exists(&entry_k.object_key).unwrap(),
+        "GC must have removed retired K"
+    );
+
+    let ledger_path = data_dir.join("segments").join("deferred_gdpr_purges.ledger");
+    let expected_all = vec![
+        ("u1".to_string(), "u1_post".to_string()),
+        ("u2".to_string(), "u2_1".to_string()),
+        ("u2".to_string(), "u2_2".to_string()),
+        ("u2".to_string(), "u2_3".to_string()),
+        ("u2".to_string(), "u2_4".to_string()),
+        ("u2".to_string(), "u2_5".to_string()),
+        ("u3".to_string(), "u3_1".to_string()),
+    ];
+    let query_rows = |db: &TrajectDb| -> Vec<(String, String)> {
+        db.query("SELECT user_id, name FROM spans ORDER BY name")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap().to_string(),
+                    r[1].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        assert_eq!(query_rows(&db), expected_all);
+        assert!(
+            !ledger_path.exists(),
+            "deferred_gdpr_purges.ledger must be removed after durable CAS manifest update"
+        );
+        let post_reopen_manifest = catalog.load_latest().unwrap().unwrap();
+        assert!(
+            post_reopen_manifest.epoch > pre_reopen_manifest.epoch,
+            "remote manifest epoch must advance after purging K2"
+        );
+        let post_keys: Vec<String> = post_reopen_manifest
+            .all_segments(raw_store.as_ref())
+            .unwrap()
+            .into_iter()
+            .map(|s| s.object_key)
+            .collect();
+        assert!(
+            !post_keys.contains(&entry_k2.object_key),
+            "superseded unpurged K2 must be retired from primary manifest"
+        );
+
+        // Fresh read-only reader BEFORE flush sees 0 erased rows and all u2_1..u2_5.
+        {
+            let mut ro_cfg = DbConfig::new(&ro_dir_1);
+            ro_cfg.cold_store = Some(Arc::clone(&raw_store));
+            ro_cfg.object_store_primary = true;
+            ro_cfg.object_store_prefix = prefix.to_string();
+            ro_cfg.read_only = true;
+            ro_cfg.auto_sketch_embeddings = false;
+            ro_cfg.auto_tenant_compaction.enabled = false;
+            let reader = TrajectDb::open(ro_cfg).unwrap();
+            assert_eq!(
+                query_rows(&reader),
+                vec![
+                    ("u2".to_string(), "u2_1".to_string()),
+                    ("u2".to_string(), "u2_2".to_string()),
+                    ("u2".to_string(), "u2_3".to_string()),
+                    ("u2".to_string(), "u2_4".to_string()),
+                    ("u2".to_string(), "u2_5".to_string()),
+                ]
+            );
+        }
+
+        // Flush local post-purge segment so a fresh read-only reader sees u2 + u3 + u1_post and
+        // 0 erased u1_1..u1_5 / tx_1..tx_3 rows.
+        db.flush().unwrap();
+        {
+            let mut ro_cfg = DbConfig::new(&ro_dir_2);
+            ro_cfg.cold_store = Some(Arc::clone(&raw_store));
+            ro_cfg.object_store_primary = true;
+            ro_cfg.object_store_prefix = prefix.to_string();
+            ro_cfg.read_only = true;
+            ro_cfg.auto_sketch_embeddings = false;
+            ro_cfg.auto_tenant_compaction.enabled = false;
+            let reader = TrajectDb::open(ro_cfg).unwrap();
+            assert_eq!(query_rows(&reader), expected_all);
+        }
+    }
+
+    // Second restart stays clean.
+    {
+        let db = TrajectDb::open(cfg).unwrap();
+        assert!(!ledger_path.exists());
+        assert_eq!(query_rows(&db), expected_all);
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn object_store_primary_deferred_purge_fails_closed_on_read_only_and_write_errors() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "reopen-deferred-purge-fail-closed-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let fail_writes = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::clone(&fail_writes),
+    });
+    let prefix = "p";
+    let base_start = now_unix_nanos().saturating_sub(3600 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&faulty_store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-purge-fc-1".to_string();
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    let entry_k = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        let mut s1 = make_aged_span(1, "u1_1", base_start + 1_000);
+        s1.user_id = "u1".to_string();
+        let mut s2 = make_aged_span(2, "u2_1", base_start + 2_000);
+        s2.user_id = "u2".to_string();
+        db.ingest_spans(vec![s1, s2]).unwrap();
+        db.flush().unwrap();
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap();
+        fail_reads.store(true, Ordering::Release);
+        assert!(db.delete_user_data("u1").is_err());
+        segs[0].clone()
+    };
+
+    // Detached open + post-purge flush so ledger is sole record of the deferred purge.
+    {
+        let mut detached_cfg = DbConfig::new(&data_dir);
+        detached_cfg.auto_sketch_embeddings = false;
+        detached_cfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(detached_cfg).unwrap();
+        let mut s3 = make_aged_span(3, "u3_1", base_start + 3_000);
+        s3.user_id = "u3".to_string();
+        detached.ingest_spans(vec![s3]).unwrap();
+        detached.flush().unwrap();
+    }
+
+    fail_reads.store(false, Ordering::Release);
+    let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+    let mut entry_k2 = entry_k.clone();
+    entry_k2.object_key = format!("{prefix}/segments/superseded_k2.tseg");
+    raw_store
+        .put(&entry_k2.object_key, &raw_store.get(&entry_k.object_key).unwrap())
+        .unwrap();
+    let pre_manifest = catalog
+        .replace_segments_cas(
+            None,
+            std::slice::from_ref(&entry_k.object_key),
+            std::slice::from_ref(&entry_k2),
+            0,
+            16,
+        )
+        .unwrap();
+    raw_store.delete(&entry_k.object_key).unwrap();
+
+    let ledger_path = data_dir.join("segments").join("deferred_gdpr_purges.ledger");
+    assert!(ledger_path.exists());
+
+    // 1a. Remote read-only open uses an ephemeral scratch root and never mutates the remote
+    // manifest or removes the local deferred ledger.
+    {
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.read_only = true;
+        let _ro = TrajectDb::open(ro_cfg).unwrap();
+        assert!(ledger_path.exists());
+        assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, pre_manifest.epoch);
+    }
+
+    // 1b. Local read-only handle on data_dir refuses attaching/mounting while deferred ledger is
+    // pending without mutating the remote manifest or losing the ledger.
+    {
+        let mut ro_local_cfg = DbConfig::new(&data_dir);
+        ro_local_cfg.read_only = true;
+        ro_local_cfg.auto_sketch_embeddings = false;
+        ro_local_cfg.auto_tenant_compaction.enabled = false;
+        let ro_local = TrajectDb::open(ro_local_cfg).unwrap();
+        assert!(
+            ro_local.attach_cold_object_store(Arc::clone(&raw_store)).is_err(),
+            "read-only attach with pending deferred ledger must fail closed"
+        );
+        drop(ro_local);
+
+        let mut ro_col = ColumnarStore::open_with_lazy_catalog_mode(
+            data_dir.join("segments"),
+            None,
+            64,
+            64,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            ro_col
+                .mount_object_store_manifest(Arc::clone(&raw_store), prefix)
+                .is_err(),
+            "read-only manifest mount with pending deferred ledger must fail closed"
+        );
+        assert!(ledger_path.exists());
+        assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, pre_manifest.epoch);
+    }
+
+    // 2. Write failure during primary reopen fails closed and keeps ledger intact.
+    fail_writes.store(true, Ordering::Release);
+    assert!(
+        TrajectDb::open(cfg.clone()).is_err(),
+        "primary reopen must fail closed when remote purge writes fail"
+    );
+    assert!(ledger_path.exists());
+    assert_eq!(catalog.load_latest().unwrap().unwrap().epoch, pre_manifest.epoch);
+
+    // 3. Recovery once writes succeed purges K2 and clears ledger.
+    fail_writes.store(false, Ordering::Release);
+    let db = TrajectDb::open(cfg).unwrap();
+    assert!(!ledger_path.exists());
+    let rows: Vec<String> = db
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(rows, vec!["u2_1".to_string(), "u3_1".to_string()]);
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn object_store_primary_deferred_purge_retries_on_concurrent_manifest_compaction() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "reopen-deferred-purge-cas-race-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    let ro_dir = root.join("ro");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p";
+    let base_start = now_unix_nanos().saturating_sub(3600 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&faulty_store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-purge-cas-1".to_string();
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    let entry_k = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        let mut s1 = make_aged_span(1, "u1_1", base_start + 1_000);
+        s1.user_id = "u1".to_string();
+        let mut s2 = make_aged_span(2, "u2_1", base_start + 2_000);
+        s2.user_id = "u2".to_string();
+        db.ingest_spans(vec![s1, s2]).unwrap();
+        db.flush().unwrap();
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap();
+        fail_reads.store(true, Ordering::Release);
+        assert!(db.delete_user_data("u1").is_err());
+        segs[0].clone()
+    };
+
+    {
+        let mut detached_cfg = DbConfig::new(&data_dir);
+        detached_cfg.auto_sketch_embeddings = false;
+        detached_cfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(detached_cfg).unwrap();
+        let mut s3 = make_aged_span(3, "u3_1", base_start + 3_000);
+        s3.user_id = "u3".to_string();
+        detached.ingest_spans(vec![s3]).unwrap();
+        detached.flush().unwrap();
+    }
+
+    fail_reads.store(false, Ordering::Release);
+    let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+    let raw_k = raw_store.get(&entry_k.object_key).unwrap();
+    let mut entry_k2 = entry_k.clone();
+    entry_k2.object_key = format!("{prefix}/segments/superseded_k2.tseg");
+    raw_store.put(&entry_k2.object_key, &raw_k).unwrap();
+    let mut entry_k3 = entry_k.clone();
+    entry_k3.object_key = format!("{prefix}/segments/compacted_k3.tseg");
+    raw_store.put(&entry_k3.object_key, &raw_k).unwrap();
+    let pre_manifest = catalog
+        .replace_segments_cas(
+            None,
+            std::slice::from_ref(&entry_k.object_key),
+            std::slice::from_ref(&entry_k2),
+            0,
+            16,
+        )
+        .unwrap();
+    raw_store.delete(&entry_k.object_key).unwrap();
+
+    // Inject a competing compaction K2 -> K3 right before the first manifest CAS commit.
+    let racing_store: Arc<dyn ObjectStore> = Arc::new(CompetingManifestObjectStore {
+        inner: Arc::clone(&raw_store),
+        prefix: prefix.to_string(),
+        trigger_k2_key: entry_k2.object_key.clone(),
+        compacted_k3: entry_k3.clone(),
+        injected: AtomicBool::new(false),
+    });
+    let mut race_cfg = cfg.clone();
+    race_cfg.cold_store = Some(racing_store);
+
+    let db = TrajectDb::open(race_cfg).unwrap();
+    let ledger_path = data_dir.join("segments").join("deferred_gdpr_purges.ledger");
+    assert!(!ledger_path.exists());
+    let final_manifest = catalog.load_latest().unwrap().unwrap();
+    assert_eq!(
+        final_manifest.epoch,
+        pre_manifest.epoch + 2,
+        "competing compaction (epoch+1) plus retry purge commit (epoch+2) must both advance epoch"
+    );
+    let final_segs = final_manifest.all_segments(raw_store.as_ref()).unwrap();
+    assert_eq!(
+        final_segs.len(),
+        1,
+        "retry must replace K3 cleanly without duplicating segments"
+    );
+    assert_ne!(final_segs[0].object_key, entry_k2.object_key);
+    assert_ne!(final_segs[0].object_key, entry_k3.object_key);
+
+    let rows: Vec<String> = db
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(rows, vec!["u2_1".to_string(), "u3_1".to_string()]);
+
+    let mut ro_cfg = DbConfig::new(&ro_dir);
+    ro_cfg.cold_store = Some(Arc::clone(&raw_store));
+    ro_cfg.object_store_primary = true;
+    ro_cfg.object_store_prefix = prefix.to_string();
+    ro_cfg.read_only = true;
+    ro_cfg.auto_sketch_embeddings = false;
+    ro_cfg.auto_tenant_compaction.enabled = false;
+    let reader = TrajectDb::open(ro_cfg).unwrap();
+    let ro_rows: Vec<String> = reader
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ro_rows, vec!["u2_1".to_string()]);
+
+    drop(reader);
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn object_store_primary_reopen_preserves_deferred_ledger_when_local_pending_cold_empty() {
+    use crate::storage::compactor::ManifestCatalog;
+    use crate::storage::object_store::LocalFsObjectStore;
+
+    let root = std::env::temp_dir().join(format!(
+        "reopen-deferred-purge-empty-pending-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let data_dir = root.join("data");
+    let store_dir = root.join("store");
+    fs::create_dir_all(&store_dir).unwrap();
+    let raw_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&store_dir).unwrap());
+    let fail_reads = Arc::new(AtomicBool::new(false));
+    let faulty_store: Arc<dyn ObjectStore> = Arc::new(ToggleFaultObjectStore {
+        inner: Arc::clone(&raw_store),
+        fail_reads: Arc::clone(&fail_reads),
+        fail_writes: Arc::new(AtomicBool::new(false)),
+    });
+    let prefix = "p";
+    let base_start = now_unix_nanos().saturating_sub(3600 * 1_000_000_000);
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.cold_store = Some(Arc::clone(&faulty_store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.node_id = "node-purge-empty-pending-1".to_string();
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+
+    let entry_k = {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        let mut s1 = make_aged_span(1, "u1_1", base_start + 1_000);
+        s1.user_id = "u1".to_string();
+        let mut s2 = make_aged_span(2, "u2_1", base_start + 2_000);
+        s2.user_id = "u2".to_string();
+        db.ingest_spans(vec![s1, s2]).unwrap();
+        db.flush().unwrap();
+
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(raw_store.as_ref())
+            .unwrap();
+        fail_reads.store(true, Ordering::Release);
+        assert!(db.delete_user_data("u1").is_err());
+        segs[0].clone()
+    };
+
+    // Persist deferred ledger and prune WAL via detached flush.
+    {
+        let mut detached_cfg = DbConfig::new(&data_dir);
+        detached_cfg.auto_sketch_embeddings = false;
+        detached_cfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(detached_cfg).unwrap();
+        let mut s3 = make_aged_span(3, "u3_1", base_start + 3_000);
+        s3.user_id = "u3".to_string();
+        detached.ingest_spans(vec![s3]).unwrap();
+        detached.flush().unwrap();
+    }
+
+    // Model a crash after local MANIFEST cleared `pending_cold` (leaving only local hot segments)
+    // while `deferred_gdpr_purges.ledger` is still pending and remote K2 still holds u1_1.
+    let manifest_path = data_dir.join("segments").join("MANIFEST");
+    let raw_manifest = fs::read_to_string(&manifest_path).unwrap();
+    let stripped_body: String = raw_manifest
+        .lines()
+        .filter(|l| !l.starts_with("cold_seg=") && !l.starts_with("checksum"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let rewritten = crate::storage::columnar_seg::append_manifest_checksum(&stripped_body);
+    fs::write(&manifest_path, rewritten).unwrap();
+
+    fail_reads.store(false, Ordering::Release);
+    let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+    let mut entry_k2 = entry_k.clone();
+    entry_k2.object_key = format!("{prefix}/segments/superseded_k2.tseg");
+    raw_store
+        .put(&entry_k2.object_key, &raw_store.get(&entry_k.object_key).unwrap())
+        .unwrap();
+    catalog
+        .replace_segments_cas(
+            None,
+            std::slice::from_ref(&entry_k.object_key),
+            std::slice::from_ref(&entry_k2),
+            0,
+            16,
+        )
+        .unwrap();
+    raw_store.delete(&entry_k.object_key).unwrap();
+
+    let db = TrajectDb::open(cfg).unwrap();
+    let rows: Vec<String> = db
+        .query("SELECT name FROM spans ORDER BY name")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r[0].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(rows, vec!["u2_1".to_string(), "u3_1".to_string()]);
+    assert!(!data_dir
+        .join("segments")
+        .join("deferred_gdpr_purges.ledger")
+        .exists());
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}

@@ -5836,6 +5836,7 @@ impl TrajectDb {
             config.max_mmap_segments,
             config.max_cached_zonemaps,
             read_only,
+            config.object_store_primary,
         )?;
         columnar.set_compression_profile(config.compression_profile);
         let mut initial_stateless_eval_dir: Option<PathBuf> = None;
@@ -5941,7 +5942,7 @@ impl TrajectDb {
             });
             // Local references to a primary prefix are a cache. After a successful
             // compaction and GC, retired objects can disappear before the shard restarts.
-            if config.object_store_primary && columnar.has_pending_cold() {
+            if config.object_store_primary && !read_only && columnar.has_pending_cold() {
                 columnar.reconcile_primary_references(
                     cs.clone(),
                     &config.object_store_prefix,
@@ -5956,7 +5957,15 @@ impl TrajectDb {
                 .collect();
             let attach_prefix = (config.object_store_primary || read_only)
                 .then_some(config.object_store_prefix.as_str());
-            match columnar.attach_cold_store_with_prefix(cs.clone(), attach_prefix) {
+            // Keep deferred_gdpr_purges.ledger intact across attach_cold_store when
+            // mount_latest_manifest will run next (object_store_primary) or in read-only mode.
+            let defer_ledger_clear = config.object_store_primary || read_only;
+            match columnar.attach_cold_store_with_prefix_and_mode(
+                cs.clone(),
+                attach_prefix,
+                read_only,
+                defer_ledger_clear,
+            ) {
                 Ok(n) => cold_segments_mounted_at_open = n,
                 Err(e) => {
                     // A partial attach may have rewritten/mounted a cold segment before failing on
@@ -13250,9 +13259,12 @@ impl TrajectDb {
         }
         let attach_prefix = (db.config.object_store_primary || self.read_only)
             .then(|| db.config.object_store_prefix.clone());
-        let attach_res = db
-            .columnar
-            .attach_cold_store_with_prefix(effective.clone(), attach_prefix.as_deref());
+        let attach_res = db.columnar.attach_cold_store_with_prefix_and_mode(
+            effective.clone(),
+            attach_prefix.as_deref(),
+            self.read_only,
+            self.read_only,
+        );
         // Pending cold segments mounted now were never seen by the open-time derive, and an
         // `ingest_spans_lww` that ran while they were pending could not reconcile against them.
         // A mounted segment may therefore hold an older copy of a key whose newer LWW version is

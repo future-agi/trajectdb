@@ -1302,6 +1302,160 @@ impl ManifestCatalog {
     /// Same as [`Self::replace_segments_cas`], accepting optional hydrated [`SegmentCatalogInput`]
     /// descriptors for rewritten segments and atomically updating `CatalogV3` (retiring removed
     /// `.tseg` keys and adding rewritten `.tseg` keys with a fresh random commit nonce!).
+    /// Attempt a single atomic CAS replacement directly against `base` (`epoch = base.epoch + 1`).
+    ///
+    /// Returns `Ok(Some(next))` when `next` committed, `Ok(None)` when another writer already won
+    /// `base.epoch + 1` (cleaning up any attempt artifacts so the caller can reload and re-scan),
+    /// or `Err(e)` on I/O, key-ring, or commit failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_replace_segments_against_base_with_catalog_v3(
+        &self,
+        base: &ObjectStoreManifest,
+        writer_id_override: Option<&str>,
+        remove_keys: &[String],
+        add_segments: &[ManifestSegmentEntry],
+        add_catalog_inputs: &[SegmentCatalogInput],
+        flushed_lsn: u64,
+    ) -> Result<Option<ObjectStoreManifest>> {
+        let remove_set: HashSet<&str> = remove_keys.iter().map(|s| s.as_str()).collect();
+        let remove_set_owned: HashSet<String> = remove_keys.iter().cloned().collect();
+        let next_epoch = base.epoch + 1;
+        let now_ns = now_unix_nanos();
+        let mut kept_part_refs: Vec<String> = Vec::with_capacity(base.segment_list_refs.len());
+        let mut inline_candidates: Vec<ManifestSegmentEntry> = Vec::new();
+        for part_key in &base.segment_list_refs {
+            let raw = self.store.get(part_key)?;
+            let part_segs = parse_segment_list_bytes(&raw)?;
+            let touched = part_segs
+                .iter()
+                .any(|s| remove_set.contains(s.object_key.as_str()));
+            if !touched {
+                kept_part_refs.push(part_key.clone());
+            } else {
+                for s in part_segs {
+                    if !remove_set.contains(s.object_key.as_str()) {
+                        inline_candidates.push(s);
+                    }
+                }
+            }
+        }
+        for s in &base.segments {
+            if !remove_set.contains(s.object_key.as_str()) {
+                inline_candidates.push(s.clone());
+            }
+        }
+        let existing_keys: HashSet<String> = inline_candidates
+            .iter()
+            .map(|s| s.object_key.clone())
+            .collect();
+        let mut next_seg_id = base.next_segment_id;
+        let mut max_lsn = base.flushed_lsn.max(flushed_lsn);
+        for ns in add_segments {
+            if !existing_keys.contains(&ns.object_key) {
+                inline_candidates.push(ns.clone());
+            }
+            next_seg_id = next_seg_id.max(ns.segment_id + 1);
+            max_lsn = max_lsn.max(ns.max_lsn);
+        }
+        let prev_part_refs_len = kept_part_refs.len();
+        let (inline_segs, seg_refs) =
+            self.maybe_partition_segments(next_epoch, inline_candidates, kept_part_refs)?;
+        let mut next_retired = base.retired_segments.clone();
+        let existing_retired: HashSet<String> =
+            next_retired.iter().map(|r| r.object_key.clone()).collect();
+        for rk in remove_keys {
+            if !existing_retired.contains(rk) {
+                next_retired.push(RetiredSegmentEntry {
+                    object_key: rk.clone(),
+                    retired_at_ns: now_ns,
+                    retired_at_epoch: next_epoch,
+                });
+            }
+        }
+
+        // Keep `CatalogV3` strictly synchronized across GDPR/rewrite segment replacements!
+        let mut published_catv3: Option<(CatalogV3, u64)> = None;
+        let catalog_v3_root_key = if let Some(ref prior_rk) = base.catalog_v3_root_key {
+            let prior_cat = CatalogV3::open(
+                self.store.clone(),
+                prior_rk,
+                self.key_ring.clone(),
+                DEFAULT_MAX_CACHED_LEAVES,
+            )?;
+            let inputs_to_add: Vec<SegmentCatalogInput> = if !add_catalog_inputs.is_empty() {
+                add_catalog_inputs.to_vec()
+            } else {
+                add_segments
+                    .iter()
+                    .map(manifest_entry_to_catalog_input)
+                    .collect()
+            };
+            let cat_nonce = CatalogV3::generate_commit_nonce();
+            let published = CatalogV3::append_or_rebuild_epoch_with_nonce(
+                self.store.clone(),
+                &self.prefix,
+                next_epoch,
+                cat_nonce,
+                Some(&prior_cat),
+                &inputs_to_add,
+                &remove_set_owned,
+                self.key_ring.clone(),
+                DEFAULT_MAX_CACHED_LEAVES,
+                false,
+            )?;
+            let rk = published.root_key().to_string();
+            published_catv3 = Some((published, cat_nonce));
+            Some(rk)
+        } else {
+            None
+        };
+
+        let writer_id = writer_id_override
+            .filter(|w| !w.is_empty())
+            .unwrap_or(&base.writer_id)
+            .to_string();
+        let next = ObjectStoreManifest {
+            epoch: next_epoch,
+            parent_epoch: base.epoch,
+            raft_checkpoint: base.raft_checkpoint,
+            flushed_lsn: max_lsn,
+            next_segment_id: next_seg_id,
+            created_ns: now_ns,
+            writer_id,
+            owner_id: if writer_id_override.is_some_and(|id| !id.is_empty()) {
+                None
+            } else {
+                base.owner_id.clone()
+            },
+            commit_nonce: SpanId::new_random().to_hex(),
+            segments: inline_segs,
+            segment_list_refs: seg_refs,
+            eval_ssts: base.eval_ssts.clone(),
+            retired_segments: next_retired,
+            catalog_v3_root_key,
+            custom_tables_manifest_key: base.custom_tables_manifest_key.clone(),
+            span_dedup_needed: base.span_dedup_needed,
+        };
+        if self.try_commit(&next)? {
+            if let Some((ref cat, _)) = published_catv3 {
+                CatalogV3::publish_latest_hint(
+                    self.store.as_ref(),
+                    &self.prefix,
+                    next_epoch,
+                    cat.root_key(),
+                );
+            }
+            return Ok(Some(next));
+        }
+        for new_part_key in &next.segment_list_refs[prev_part_refs_len..] {
+            let _ = self.store.delete(new_part_key);
+        }
+        if let Some((ref cat, cat_nonce)) = published_catv3 {
+            cat.delete_attempt_artifacts(next_epoch, cat_nonce);
+        }
+        Ok(None)
+    }
+
     pub fn replace_segments_cas_with_catalog_v3(
         &self,
         writer_id_override: Option<&str>,
@@ -1311,8 +1465,6 @@ impl ManifestCatalog {
         flushed_lsn: u64,
         max_retries: usize,
     ) -> Result<ObjectStoreManifest> {
-        let remove_set: HashSet<&str> = remove_keys.iter().map(|s| s.as_str()).collect();
-        let remove_set_owned: HashSet<String> = remove_keys.iter().cloned().collect();
         for _attempt in 0..max_retries.max(1) {
             let Some(base) = self.load_latest()? else {
                 return Err(DbError::NotFound(format!(
@@ -1320,135 +1472,15 @@ impl ManifestCatalog {
                     self.prefix
                 )));
             };
-            let next_epoch = base.epoch + 1;
-            let now_ns = now_unix_nanos();
-            let mut kept_part_refs: Vec<String> = Vec::with_capacity(base.segment_list_refs.len());
-            let mut inline_candidates: Vec<ManifestSegmentEntry> = Vec::new();
-            for part_key in &base.segment_list_refs {
-                let raw = self.store.get(part_key)?;
-                let part_segs = parse_segment_list_bytes(&raw)?;
-                let touched = part_segs
-                    .iter()
-                    .any(|s| remove_set.contains(s.object_key.as_str()));
-                if !touched {
-                    kept_part_refs.push(part_key.clone());
-                } else {
-                    for s in part_segs {
-                        if !remove_set.contains(s.object_key.as_str()) {
-                            inline_candidates.push(s);
-                        }
-                    }
-                }
-            }
-            for s in base.segments {
-                if !remove_set.contains(s.object_key.as_str()) {
-                    inline_candidates.push(s);
-                }
-            }
-            let existing_keys: HashSet<String> = inline_candidates
-                .iter()
-                .map(|s| s.object_key.clone())
-                .collect();
-            let mut next_seg_id = base.next_segment_id;
-            let mut max_lsn = base.flushed_lsn.max(flushed_lsn);
-            for ns in add_segments {
-                if !existing_keys.contains(&ns.object_key) {
-                    inline_candidates.push(ns.clone());
-                }
-                next_seg_id = next_seg_id.max(ns.segment_id + 1);
-                max_lsn = max_lsn.max(ns.max_lsn);
-            }
-            let (inline_segs, seg_refs) =
-                self.maybe_partition_segments(next_epoch, inline_candidates, kept_part_refs)?;
-            let mut next_retired = base.retired_segments;
-            let existing_retired: HashSet<String> =
-                next_retired.iter().map(|r| r.object_key.clone()).collect();
-            for rk in remove_keys {
-                if !existing_retired.contains(rk) {
-                    next_retired.push(RetiredSegmentEntry {
-                        object_key: rk.clone(),
-                        retired_at_ns: now_ns,
-                        retired_at_epoch: next_epoch,
-                    });
-                }
-            }
-
-            // Keep `CatalogV3` strictly synchronized across GDPR/rewrite segment replacements!
-            let mut published_catv3: Option<(CatalogV3, u64)> = None;
-            let catalog_v3_root_key = if let Some(ref prior_rk) = base.catalog_v3_root_key {
-                let prior_cat = CatalogV3::open(
-                    self.store.clone(),
-                    prior_rk,
-                    self.key_ring.clone(),
-                    DEFAULT_MAX_CACHED_LEAVES,
-                )?;
-                let inputs_to_add: Vec<SegmentCatalogInput> = if !add_catalog_inputs.is_empty() {
-                    add_catalog_inputs.to_vec()
-                } else {
-                    add_segments
-                        .iter()
-                        .map(manifest_entry_to_catalog_input)
-                        .collect()
-                };
-                let cat_nonce = CatalogV3::generate_commit_nonce();
-                let published = CatalogV3::append_or_rebuild_epoch_with_nonce(
-                    self.store.clone(),
-                    &self.prefix,
-                    next_epoch,
-                    cat_nonce,
-                    Some(&prior_cat),
-                    &inputs_to_add,
-                    &remove_set_owned,
-                    self.key_ring.clone(),
-                    DEFAULT_MAX_CACHED_LEAVES,
-                    false,
-                )?;
-                let rk = published.root_key().to_string();
-                published_catv3 = Some((published, cat_nonce));
-                Some(rk)
-            } else {
-                None
-            };
-
-            let writer_id = writer_id_override
-                .filter(|w| !w.is_empty())
-                .unwrap_or(&base.writer_id)
-                .to_string();
-            let next = ObjectStoreManifest {
-                epoch: next_epoch,
-                parent_epoch: base.epoch,
-                raft_checkpoint: base.raft_checkpoint,
-                flushed_lsn: max_lsn,
-                next_segment_id: next_seg_id,
-                created_ns: now_ns,
-                writer_id,
-                owner_id: if writer_id_override.is_some_and(|id| !id.is_empty()) {
-                    None
-                } else {
-                    base.owner_id.clone()
-                },
-                commit_nonce: SpanId::new_random().to_hex(),
-                segments: inline_segs,
-                segment_list_refs: seg_refs,
-                eval_ssts: base.eval_ssts,
-                retired_segments: next_retired,
-                catalog_v3_root_key,
-                custom_tables_manifest_key: base.custom_tables_manifest_key,
-                span_dedup_needed: base.span_dedup_needed,
-            };
-            if self.try_commit(&next)? {
-                if let Some((ref cat, _)) = published_catv3 {
-                    CatalogV3::publish_latest_hint(
-                        self.store.as_ref(),
-                        &self.prefix,
-                        next_epoch,
-                        cat.root_key(),
-                    );
-                }
+            if let Some(next) = self.try_replace_segments_against_base_with_catalog_v3(
+                &base,
+                writer_id_override,
+                remove_keys,
+                add_segments,
+                add_catalog_inputs,
+                flushed_lsn,
+            )? {
                 return Ok(next);
-            }
-            if let Some((ref cat, cat_nonce)) = published_catv3 {
-                cat.delete_attempt_artifacts(next_epoch, cat_nonce);
             }
         }
         Err(DbError::Storage(format!(
