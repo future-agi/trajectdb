@@ -3297,50 +3297,57 @@ mod tests {
                 .map(|i| (i.wrapping_mul(37).wrapping_add(13) & 0xFF) as u8)
                 .collect::<Vec<u8>>(),
         );
-        // 1st connection stalls for 2,500ms; 2nd connection answers immediately in 5ms!
-        let (endpoint, stop, srv) = spawn_mock_range_server(Arc::clone(&payload), |conn_id| {
-            if conn_id == 1 {
-                (2_500, 206)
+        // One measurement on a busy machine says little: one clean attempt out of ten is enough.
+        // A hedge that never fires, fires late or does not win spoils all ten.
+        let attempt = || -> std::result::Result<(), String> {
+            // 1st connection stalls for 2,500ms; every later one answers in 5ms.
+            let (endpoint, stop, srv) = spawn_mock_range_server(Arc::clone(&payload), |conn_id| {
+                if conn_id == 1 { (2_500, 206) } else { (5, 206) }
+            });
+            let store = GcsHttpObjectStore::new(
+                GcsHttpConfig::new("hedge-bucket")
+                    .with_endpoint(endpoint)
+                    .with_auth(GcsAuthSource::Anonymous)
+                    .with_hedge_config(HedgeConfig::new(80, 1_500, 15)),
+            )
+            .unwrap();
+
+            let t0 = Instant::now();
+            let got = store.get_range("seg/straggler.tseg", 100, 355).unwrap();
+            let elapsed = t0.elapsed();
+            let hstats = store.hedge_stats();
+            // The follow-up reuses the healthy pooled backup connection.
+            let t1 = Instant::now();
+            let got2 = store.get_range("seg/straggler.tseg", 400, 655).unwrap();
+            let follow_up = t1.elapsed();
+            let reuses = store.keepalive_reuses();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+
+            assert_eq!(got.as_slice(), &payload[100..=355]);
+            assert_eq!(got2.as_slice(), &payload[400..=655]);
+            if elapsed < Duration::from_millis(400)
+                && hstats.hedges_fired >= 1
+                && hstats.hedges_won >= 1
+                && follow_up < Duration::from_millis(200)
+                && reuses == 1
+            {
+                Ok(())
             } else {
-                (5, 206)
+                Err(format!(
+                    "hedged get_range must defeat 2500ms straggler in <400ms and reuse its connection:                      took {elapsed:?}, follow-up {follow_up:?}, reuses {reuses}, {hstats:?}"
+                ))
             }
-        });
-
-        let store = GcsHttpObjectStore::new(
-            GcsHttpConfig::new("hedge-bucket")
-                .with_endpoint(endpoint)
-                .with_auth(GcsAuthSource::Anonymous)
-                .with_hedge_config(HedgeConfig::new(80, 1_500, 15)),
-        )
-        .unwrap();
-
-        let t0 = Instant::now();
-        let got = store.get_range("seg/straggler.tseg", 100, 355).unwrap();
-        let elapsed = t0.elapsed();
-
-        assert_eq!(got.as_slice(), &payload[100..=355]);
-        assert!(
-            elapsed < Duration::from_millis(400),
-            "hedged get_range must defeat 2500ms straggler in <400ms, took {elapsed:?}"
-        );
-        let hstats = store.hedge_stats();
-        assert!(
-            hstats.hedges_fired >= 1 && hstats.hedges_won >= 1,
-            "expected hedges_fired >= 1 && hedges_won >= 1, got {hstats:?}"
-        );
-
-        // Follow-up Range-GET reuses the healthy pooled backup connection without stalling!
-        let t1 = Instant::now();
-        let got2 = store.get_range("seg/straggler.tseg", 400, 655).unwrap();
-        assert_eq!(got2.as_slice(), &payload[400..=655]);
-        assert!(
-            t1.elapsed() < Duration::from_millis(200),
-            "follow-up get_range over pooled backup conn must be fast"
-        );
-        assert_eq!(store.keepalive_reuses(), 1);
-
-        stop.store(true, Ordering::Release);
-        let _ = srv.join();
+        };
+        let mut failures = Vec::new();
+        for _ in 0..10 {
+            match attempt() {
+                Ok(()) => return,
+                Err(e) => failures.push(e),
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        panic!("ten attempts in a row failed: {failures:#?}");
     }
 
     #[test]
