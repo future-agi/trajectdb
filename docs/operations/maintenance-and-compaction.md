@@ -385,6 +385,8 @@ Every manifest commit (`{prefix}/manifests/v{epoch:016}.json` or `{prefix}/state
 | `ARCHIVE_TAPE` | `180 – 365 days` | Sequential WORM `.ttape` (`TTAP`) | LZ4-compressed container with per-entry CRC32C + BLAKE3 + full-tape CRC32C |
 | `EXPIRED` | `> 365 days` | Purged | Segment unlinked (`keep_eval_scores_forever: true` by default) |
 
+When an `APPLY RETENTION` run fails before recording its offloads, the unrecorded `retention_<ts>.ttape` file is removed automatically (except for a leader-stamped cluster compaction entry, which keeps its deterministic filename for retry). Leftover unrecorded tapes from older versions are named exactly `retention_<digits>.ttape`, and no `tape_path` in `SHOW TIERS` shows that name; copy one elsewhere before deleting it. For `.before-` and `.again-` files, see [Sequential WORM `.ttape` Cold Archives](backup-restore-pitr.md#5-sequential-worm-ttape-cold-archives).
+
 Inspect and trigger tiering policies via HTTP:
 
 <!-- illustrative -->

@@ -1213,3 +1213,182 @@ fn legacy_zonemap_damage_fails_lww_dedup_branch_and_deferred_cold_purge() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+
+#[test]
+fn apply_retention_damaged_segment_cleans_unrecorded_tapes_for_both_triggers() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use trajectdb::storage::tiering::{RetentionPolicy, RetentionRule};
+
+    let now_ns = || -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    };
+    let make_span = |name: &str, start_ns: u64| -> Span {
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.to_string(),
+            kind: SpanKind::Llm,
+            start_ns,
+            end_ns: start_ns + 1_000,
+            output_text: format!("retention payload for {name}"),
+            ..Span::default()
+        }
+    };
+    let corrupt_rg0 = |tseg_path: &std::path::Path| {
+        let mut bytes = fs::read(tseg_path).unwrap();
+        let sections = parse_tseg_sections(&bytes);
+        let &(off, len) = sections
+            .get("rg_0")
+            .expect("expected rg_0 section in .tseg file");
+        assert!(len >= 4, "rg_0 section too short ({len}B)");
+        bytes[(off as usize) + (len as usize) / 2] ^= 0xFF;
+        fs::write(tseg_path, &bytes).unwrap();
+    };
+    let tapes_entries = |dir: &std::path::Path| -> Vec<String> {
+        let tapes_dir = dir.join("tapes");
+        if !tapes_dir.exists() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = fs::read_dir(&tapes_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    };
+    let assert_no_show_tiers_tape_path = |db: &TrajectDb, ctx: &str| {
+        let tiers = db.query("SHOW TIERS").unwrap();
+        if let Some(col) = tiers.columns.iter().position(|c| c == "tape_path") {
+            for row in &tiers.rows {
+                assert!(
+                    row[col].as_str().is_none_or(|s| s.is_empty()),
+                    "{ctx}: SHOW TIERS must not reference any unrecorded tape: {row:?}"
+                );
+            }
+        }
+    };
+
+    // Trigger 1: tape_after_secs = 3600 (no expiry), two 2-hour-old segments,
+    // 1 flipped byte in `rg_0` of one file -> 3 APPLY RETENTION runs all fail
+    // with `CRC32C mismatch` and leave `tapes/` empty.
+    {
+        let dir = temp_dir("retention_damaged_trigger1");
+        let two_hours_ago = now_ns().saturating_sub(2 * 3600 * 1_000_000_000);
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "tape_1h".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: Some(3600),
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                created_ns: 0,
+                rules: Vec::new(),
+            })
+            .unwrap();
+            db.ingest_span(make_span("trig1_a", two_hours_ago)).unwrap();
+            db.flush().unwrap();
+            db.ingest_span(make_span("trig1_b", two_hours_ago + 10_000))
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let segs = tseg_files(&dir.join("segments"));
+        assert_eq!(segs.len(), 2, "expected 2 flushed segments for trigger 1");
+        corrupt_rg0(&segs[1]);
+
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for attempt in 1..=3 {
+            let err = db
+                .query("APPLY RETENTION")
+                .expect_err("trigger 1 APPLY RETENTION must fail on damaged rg_0");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("CRC32C mismatch"),
+                "trigger 1 attempt {attempt}: expected CRC32C mismatch, got: {msg}"
+            );
+            assert!(
+                tapes_entries(&dir).is_empty(),
+                "trigger 1 attempt {attempt}: tapes/ must be empty, found {:?}",
+                tapes_entries(&dir)
+            );
+            assert_no_show_tiers_tape_path(&db, "trigger 1");
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Trigger 2: tape_after_secs = 3600, expire_after_secs = 86400, rule matching
+    // `user_id = keep` with `never_expire = true`; three segments (2h old, 2d old,
+    // new but damaged in `rg_0`) -> 3 APPLY RETENTION runs all fail with
+    // `CRC32C mismatch` and leave `tapes/` empty.
+    {
+        let dir = temp_dir("retention_damaged_trigger2");
+        let t_now = now_ns();
+        let two_hours_ago = t_now.saturating_sub(2 * 3600 * 1_000_000_000);
+        let two_days_ago = t_now.saturating_sub(2 * 86_400 * 1_000_000_000);
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "tape_1h_expire_1d_rule".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: Some(3600),
+                expire_after_secs: Some(86_400),
+                keep_eval_scores_forever: true,
+                created_ns: 0,
+                rules: vec![RetentionRule {
+                    rule_id: "keep_user".into(),
+                    match_field: "user_id".into(),
+                    match_value: Some("keep".into()),
+                    warm_after_secs: None,
+                    cold_after_secs: None,
+                    tape_after_secs: None,
+                    expire_after_secs: None,
+                    never_expire: true,
+                }],
+            })
+            .unwrap();
+            db.ingest_span(make_span("trig2_old_2h", two_hours_ago))
+                .unwrap();
+            db.flush().unwrap();
+            db.ingest_span(make_span("trig2_old_2d", two_days_ago))
+                .unwrap();
+            db.flush().unwrap();
+            db.ingest_span(make_span("trig2_new_damaged", t_now))
+                .unwrap();
+            db.flush().unwrap();
+        }
+
+        let segs = tseg_files(&dir.join("segments"));
+        assert_eq!(segs.len(), 3, "expected 3 flushed segments for trigger 2");
+        // The third flushed segment is the new one (highest segment_id).
+        corrupt_rg0(&segs[2]);
+
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for attempt in 1..=3 {
+            let err = db
+                .query("APPLY RETENTION")
+                .expect_err("trigger 2 APPLY RETENTION must fail on damaged new segment");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("CRC32C mismatch"),
+                "trigger 2 attempt {attempt}: expected CRC32C mismatch, got: {msg}"
+            );
+            assert!(
+                tapes_entries(&dir).is_empty(),
+                "trigger 2 attempt {attempt}: tapes/ must be empty, found {:?}",
+                tapes_entries(&dir)
+            );
+            assert_no_show_tiers_tape_path(&db, "trigger 2");
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
