@@ -1064,6 +1064,15 @@ pub const LEVEL_POSITION_NEEDLE_DEPTH: u32 = 3;
 /// runs the same SQL text; direct statements and standalone migrations always separate the signs.
 pub const LEVEL_PREPARED_NEGATIVE_PARAM: u32 = 3;
 
+/// First level at which Multi-Raft leaders stamp referenced prepared-statement definitions into
+/// the log envelope (`prepared_statements`) for replicated SQL writes (`execute_ddl` and
+/// `apply_local_http_write`), refuse missing or post-snapshot stale prepared statements on the
+/// leader before proposing (except for plain `EXPLAIN`, `EXPLAIN ESTIMATE`, and migration `down`
+/// entries), and replicas install stamped definitions (and remove `null`-marked `down` names)
+/// before running the SQL handler. Below level 3 (levels 1 and 2), no envelope key is written and
+/// replicated apply keeps `v1.13.2` behavior.
+pub const LEVEL_PREPARED_TEXT_IN_ENTRY: u32 = 3;
+
 /// First level at which Multi-Raft apply skips local IVF vector indexes when evaluating
 /// vector-ordered `spans` queries (reading stored rows directly so every replica computes the
 /// same row order regardless of local index state or flush boundaries) and disables the
@@ -4508,5 +4517,22 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
             assert!(apply_semantics_at_least(LEVEL_JSON_TYPE_CHANGE));
         });
+    }
+
+    #[test]
+    fn prepared_text_in_entry_gate_uses_level_3() {
+        assert_eq!(LEVEL_PREPARED_TEXT_IN_ENTRY, 3);
+        const {
+            assert!(LEVEL_PREPARED_TEXT_IN_ENTRY <= APPLY_LEVEL_MAX);
+        }
+        assert!(apply_semantics_at_least(LEVEL_PREPARED_TEXT_IN_ENTRY));
+        for legacy_lvl in [1u32, LEVEL_PREPARED_TEXT_IN_ENTRY - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_PREPARED_TEXT_IN_ENTRY));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_PREPARED_TEXT_IN_ENTRY);
+            assert!(apply_semantics_at_least(LEVEL_PREPARED_TEXT_IN_ENTRY));
+        }
     }
 }

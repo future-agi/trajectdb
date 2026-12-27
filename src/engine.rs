@@ -33175,6 +33175,7 @@ impl TrajectDb {
                 sql_template: sql_template.to_string(),
                 sql_dialect,
                 pg_dialect,
+                stale_after_snapshot: false,
             },
         );
         Ok(())
@@ -33392,6 +33393,23 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = Self::prepared_stmt_key(role, name);
         db.prepared_stmts.remove(&key);
+        Ok(())
+    }
+
+    /// Mark every currently stored in-memory prepared statement as stale after a Multi-Raft
+    /// snapshot install without removing entries from the map.
+    ///
+    /// Keeping entries in place lets replicas below `LEVEL_PREPARED_TEXT_IN_ENTRY` continue
+    /// applying committed entries, while leaders at level 3+ refuse to stamp or execute a
+    /// pre-snapshot entry until a subsequent `PREPARE` (or level-3 stamped `EXECUTE`) refreshes it.
+    pub(crate) fn mark_prepared_statements_stale_after_snapshot(&self) -> Result<()> {
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        for entry in db.prepared_stmts.values_mut() {
+            entry.stale_after_snapshot = true;
+        }
         Ok(())
     }
 
@@ -58211,6 +58229,9 @@ pub struct PreparedStatementEntry {
     pub sql_template: String,
     pub sql_dialect: crate::query::lexer::SqlDialect,
     pub pg_dialect: bool,
+    /// Set across all existing entries when a Multi-Raft snapshot is installed on this replica;
+    /// cleared on every `prepare_statement_*` store. Replicated apply never reads this flag.
+    pub stale_after_snapshot: bool,
 }
 
 thread_local! {
