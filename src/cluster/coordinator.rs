@@ -7094,11 +7094,967 @@ fn lookup_coordinator_dictionary_name(
     lower_match
 }
 
+const DICT_INSERT_MAX_ROWS: usize = 10_000;
+const DICT_EVAL_BATCH_SIZE: usize = 200;
+const DICT_EVAL_LEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct DictBuiltinInsertRequest<'a> {
+    sql_text: &'a str,
+    table: &'a str,
+    col_names: &'a [String],
+    values: &'a [Vec<crate::query::ast::Expr>],
+    sql_dialect: crate::query::lexer::SqlDialect,
+    fwd_hdrs: &'a [(String, String)],
+    leader_timeout: Duration,
+}
+
+/// Forward SQL `INSERT INTO <table as written> (<columns>) VALUES (...)` statements directly to
+/// each owning shard's `/api/v1/query` endpoint instead of converting rows into REST batch JSON.
+type SqlInsertRowCells = Vec<(String, String)>;
+
+#[derive(Clone)]
+struct SqlInsertRowWithId {
+    row_id: String,
+    cells: SqlInsertRowCells,
+}
+
+type SqlInsertShardBatches = BTreeMap<u32, (Vec<String>, Vec<SqlInsertRowWithId>)>;
+
+struct BuiltSqlInsertStmt {
+    sql: String,
+    col_suffix: String,
+}
+
+struct SqlInsertShardForward {
+    table_as_written: String,
+    sql_dialect: crate::query::lexer::SqlDialect,
+    rows: Vec<SqlInsertRowCells>,
+}
+
+fn skip_sql_ws_and_comments(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Extract the exact raw cell text slices from each `VALUES (...)` tuple of an `INSERT INTO`
+/// statement, respecting quotes, escapes, comments, parentheses, and square brackets according to
+/// `dialect`.
+fn extract_insert_values_cell_texts(
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<Vec<Vec<String>>> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut values_end: Option<usize> = None;
+    while i < bytes.len() {
+        let next = skip_sql_ws_and_comments(sql, i);
+        if next != i {
+            i = next;
+            continue;
+        }
+        if let Some((end, closed)) =
+            crate::cluster::multi_raft::sql_quoted_span_end(sql, i, dialect)
+        {
+            if !closed {
+                return None;
+            }
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if depth == 0 && sql[start..i].eq_ignore_ascii_case("values") {
+                    values_end = Some(i);
+                    break;
+                }
+            }
+            _ => {
+                let ch = sql[i..].chars().next()?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    let mut pos = values_end?;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    loop {
+        pos = skip_sql_ws_and_comments(sql, pos);
+        if bytes.get(pos) != Some(&b'(') {
+            return None;
+        }
+        pos += 1;
+        let mut tuple: Vec<String> = Vec::new();
+        let mut cell_start = pos;
+        let mut pdepth = 0usize;
+        let mut bdepth = 0usize;
+        let mut closed_tuple = false;
+        while pos < bytes.len() {
+            if let Some((end, closed)) =
+                crate::cluster::multi_raft::sql_quoted_span_end(sql, pos, dialect)
+            {
+                if !closed {
+                    return None;
+                }
+                pos = end;
+                continue;
+            }
+            if bytes[pos] == b'-' && bytes.get(pos + 1) == Some(&b'-') {
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                pos += 2;
+                while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
+                    pos += 1;
+                }
+                pos = (pos + 2).min(bytes.len());
+                continue;
+            }
+            match bytes[pos] {
+                b'(' => {
+                    pdepth += 1;
+                    pos += 1;
+                }
+                b')' => {
+                    if pdepth == 0 && bdepth == 0 {
+                        tuple.push(sql[cell_start..pos].trim().to_string());
+                        pos += 1;
+                        closed_tuple = true;
+                        break;
+                    }
+                    pdepth = pdepth.saturating_sub(1);
+                    pos += 1;
+                }
+                b'[' => {
+                    bdepth += 1;
+                    pos += 1;
+                }
+                b']' => {
+                    bdepth = bdepth.saturating_sub(1);
+                    pos += 1;
+                }
+                b',' if pdepth == 0 && bdepth == 0 => {
+                    tuple.push(sql[cell_start..pos].trim().to_string());
+                    pos += 1;
+                    cell_start = pos;
+                }
+                _ => {
+                    let ch = sql[pos..].chars().next()?;
+                    pos += ch.len_utf8();
+                }
+            }
+        }
+        if !closed_tuple {
+            return None;
+        }
+        rows.push(tuple);
+        pos = skip_sql_ws_and_comments(sql, pos);
+        if bytes.get(pos) == Some(&b',') {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    Some(rows)
+}
+
+fn dict_json_val_to_sql_literal(
+    v: &JsonValue,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<String> {
+    match v {
+        JsonValue::Null => Some("NULL".to_string()),
+        JsonValue::Bool(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
+        JsonValue::Int(i) => Some(i.to_string()),
+        JsonValue::UInt(u) => Some(u.to_string()),
+        JsonValue::Float(f) if f.is_finite() => {
+            let s = format!("{f}");
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                Some(s)
+            } else {
+                Some(format!("{s}.0"))
+            }
+        }
+        JsonValue::String(s) => Some(sql_quote_string_literal_for_dialect(s, dialect)),
+        JsonValue::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(dict_json_val_to_sql_literal(item, dialect)?);
+            }
+            Some(format!("ARRAY({})", parts.join(", ")))
+        }
+        JsonValue::Object(map) => {
+            let mut parts = Vec::with_capacity(map.len() * 2);
+            for (k, val) in map {
+                parts.push(sql_quote_string_literal_for_dialect(k, dialect));
+                parts.push(dict_json_val_to_sql_literal(val, dialect)?);
+            }
+            Some(format!("MAP({})", parts.join(", ")))
+        }
+        _ => None,
+    }
+}
+
+fn set_or_append_sql_col(cells: &mut Vec<(String, String)>, col_name: &str, val_sql: String) {
+    if let Some((_, existing_val)) = cells
+        .iter_mut()
+        .find(|(c, _)| c.eq_ignore_ascii_case(col_name))
+    {
+        *existing_val = val_sql;
+    } else {
+        cells.push((col_name.to_string(), val_sql));
+    }
+}
+
+fn row_has_non_empty_str(v: &JsonValue, keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    })
+}
+
+fn sql_insert_cols_hash_suffix(cols: &[String], col_list_occurrence: usize) -> String {
+    let mut buf = Vec::new();
+    for col in cols {
+        buf.extend_from_slice(&(col.len() as u64).to_le_bytes());
+        buf.extend_from_slice(col.as_bytes());
+    }
+    let h = blake3::hash(&buf);
+    let hex = crate::codec::base64::hex_encode(&h[..8]);
+    if col_list_occurrence == 0 {
+        format!("c{hex}")
+    } else {
+        format!("c{hex}:o{col_list_occurrence}")
+    }
+}
+
+fn build_sql_insert_statements(
+    table_as_written: &str,
+    rows: &[SqlInsertRowWithId],
+) -> Vec<BuiltSqlInsertStmt> {
+    let table_sql = format_sql_column_ref(table_as_written);
+    struct Group<'a> {
+        cols: Vec<String>,
+        col_occurrence: usize,
+        rows: Vec<&'a SqlInsertRowCells>,
+    }
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    let mut last_group_for_cols: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut col_occurrences: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut last_group_for_id: HashMap<&str, usize> = HashMap::new();
+
+    for row in rows {
+        let cols: Vec<String> = row.cells.iter().map(|(c, _)| c.clone()).collect();
+        let min_group = if row.row_id.is_empty() {
+            0
+        } else {
+            last_group_for_id
+                .get(row.row_id.as_str())
+                .copied()
+                .unwrap_or(0)
+        };
+        let target_idx = match last_group_for_cols.get(&cols).copied() {
+            Some(idx) if idx >= min_group => {
+                groups[idx].rows.push(&row.cells);
+                idx
+            }
+            _ => {
+                let occ = {
+                    let count = col_occurrences.entry(cols.clone()).or_insert(0);
+                    let cur = *count;
+                    *count += 1;
+                    cur
+                };
+                let idx = groups.len();
+                last_group_for_cols.insert(cols.clone(), idx);
+                groups.push(Group {
+                    cols,
+                    col_occurrence: occ,
+                    rows: vec![&row.cells],
+                });
+                idx
+            }
+        };
+        if !row.row_id.is_empty() {
+            last_group_for_id.insert(row.row_id.as_str(), target_idx);
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|g| {
+            let col_suffix = sql_insert_cols_hash_suffix(&g.cols, g.col_occurrence);
+            let col_list = g
+                .cols
+                .iter()
+                .map(|c| format_sql_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut tuples = Vec::with_capacity(g.rows.len());
+            for row in g.rows {
+                let vals = row
+                    .iter()
+                    .map(|(_, v)| {
+                        if v.contains("--") {
+                            format!("{v}\n")
+                        } else {
+                            v.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tuples.push(format!("({vals})"));
+            }
+            BuiltSqlInsertStmt {
+                sql: format!(
+                    "INSERT INTO {table_sql} ({col_list}) VALUES {}",
+                    tuples.join(", ")
+                ),
+                col_suffix,
+            }
+        })
+        .collect()
+}
+
+fn derive_sql_query_shard_headers(
+    fwd_hdrs: &[(String, String)],
+    shard_id: u32,
+    col_suffix: &str,
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(fwd_hdrs.len() + 1);
+    for (k, v) in fwd_hdrs {
+        if k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("accept") {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("idempotency-key") {
+            let candidate = format!("{v}:shard-{shard_id}:{col_suffix}");
+            let bounded = if candidate.len() <= 256 {
+                candidate
+            } else {
+                let h = blake3::hash(candidate.as_bytes());
+                format!(
+                    "h:{}:s{shard_id}:{col_suffix}",
+                    crate::codec::base64::hex_encode(&h)
+                )
+            };
+            out.push((k.clone(), bounded));
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out.push(("Content-Type".into(), "application/json".into()));
+    out
+}
+
+fn send_sql_insert_batches_to_shards(
+    state: &CoordinatorState,
+    table_as_written: &str,
+    by_shard: SqlInsertShardBatches,
+    fwd_hdrs: &[(String, String)],
+    count: usize,
+) -> HttpResponse {
+    let jobs: Vec<(u32, Vec<String>, Vec<BuiltSqlInsertStmt>)> = by_shard
+        .into_iter()
+        .map(|(sid, (eps, rows))| {
+            let stmts = build_sql_insert_statements(table_as_written, &rows);
+            (sid, eps, stmts)
+        })
+        .collect();
+    type SqlShardOutcome = (u32, bool, Result<(u16, Vec<u8>)>);
+    let outcomes: Vec<SqlShardOutcome> = thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|(sid, eps, stmts)| {
+                scope.spawn(move || {
+                    let mut last_ok: (u16, Vec<u8>) = (200, Vec::new());
+                    let mut any_committed = false;
+                    for stmt in stmts {
+                        let mut q_obj = BTreeMap::new();
+                        q_obj.insert("query".into(), JsonValue::String(stmt.sql));
+                        let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
+                        let sh_hdrs =
+                            derive_sql_query_shard_headers(fwd_hdrs, sid, &stmt.col_suffix);
+                        match send_shard_write(
+                            state,
+                            sid,
+                            &eps,
+                            "POST",
+                            "/api/v1/query",
+                            &q_body,
+                            &sh_hdrs,
+                        ) {
+                            Ok((200..=299, body)) => {
+                                any_committed = true;
+                                last_ok = (200, body);
+                            }
+                            Ok((code, body)) => return (sid, any_committed, Ok((code, body))),
+                            Err(e) => return (sid, any_committed, Err(e)),
+                        }
+                    }
+                    (sid, any_committed, Ok(last_ok))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    (
+                        0,
+                        false,
+                        Err(DbError::Http(
+                            "SQL insert shard worker panicked".into(),
+                        )),
+                    )
+                })
+            })
+            .collect()
+    });
+
+    let mut committed_shards = Vec::new();
+    let mut failed_shards = Vec::new();
+    let mut first_err_code = 502u16;
+    let mut hints = ShardRetryHints::default();
+    for (sid, any_committed, res) in outcomes {
+        match res {
+            Ok((200..=299, _)) => {
+                committed_shards.push(sid);
+            }
+            Ok((code, body)) => {
+                if any_committed {
+                    committed_shards.push(sid);
+                }
+                if failed_shards.is_empty() {
+                    first_err_code = code;
+                }
+                hints.observe_body(&body);
+                failed_shards.push((
+                    sid,
+                    format!("HTTP {code}: {}", String::from_utf8_lossy(&body)),
+                ));
+            }
+            Err(e) => {
+                if any_committed {
+                    committed_shards.push(sid);
+                }
+                hints.observe_error(&e);
+                failed_shards.push((sid, e.to_string()));
+            }
+        }
+    }
+    if !failed_shards.is_empty() {
+        return build_multi_shard_insert_error_response_with_hints(
+            first_err_code,
+            &committed_shards,
+            &failed_shards,
+            &hints,
+        );
+    }
+    state
+        .routed_writes
+        .fetch_add(count as u64, Ordering::Relaxed);
+    HttpResponse::bytes(
+        200,
+        "text/plain; charset=utf-8",
+        format!("OK {count}\n").into_bytes(),
+    )
+}
+
+fn eval_dict_query_on_multiraft_leader(
+    state: &CoordinatorState,
+    router: &ShardLeaderRouter,
+    sid: u32,
+    q_body: &[u8],
+    query_hdrs: &[(String, String)],
+    deadline: Instant,
+) -> std::result::Result<(u16, Vec<u8>), HttpResponse> {
+    if router.tracker().candidate_replicas(sid).is_empty() {
+        return Err(HttpResponse::error_json(
+            503,
+            &format!("Multi-Raft shard {sid} has no registered Raft replicas"),
+        ));
+    }
+    let unavailable = || {
+        HttpResponse::error_json(
+            503,
+            &format!("Multi-Raft shard {sid} leader unavailable for dictionary evaluation"),
+        )
+    };
+    // On first observing `(leader_raft_addr, term)`, record the log tail `snapshot_index + log_len`
+    // and send the SELECT only once `last_applied` has caught up to that index.
+    let mut leader_target: Option<(String, u64, u64)> = None;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(unavailable());
+        }
+        let leader = router
+            .tracker()
+            .cached_leader(sid)
+            .and_then(|(ep, term)| {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return None;
+                }
+                match router.shard_status_with_timeout(sid, &ep.raft_addr, rem) {
+                    Ok(st)
+                        if st.role == crate::cluster::raft::RaftRole::Leader
+                            && st.current_term >= term =>
+                    {
+                        if st.current_term > term {
+                            router.tracker().update_leader(
+                                sid,
+                                st.node_id,
+                                &ep.raft_addr,
+                                st.current_term,
+                            );
+                        }
+                        Some((ep, st))
+                    }
+                    _ => {
+                        router.tracker().invalidate_leader(sid, &ep.raft_addr);
+                        None
+                    }
+                }
+            })
+            .or_else(|| router.discover_leader_with_deadline(sid, deadline));
+
+        if let Some((ep, st)) = leader {
+            let term = st.current_term;
+            let required_applied = match &leader_target {
+                Some((addr, seen_term, target))
+                    if addr == &ep.raft_addr && *seen_term == term =>
+                {
+                    *target
+                }
+                _ => {
+                    let target = st.snapshot_index.saturating_add(st.log_len as u64);
+                    leader_target = Some((ep.raft_addr.clone(), term, target));
+                    target
+                }
+            };
+            if st.last_applied >= required_applied {
+                let http_ep = normalize_valid_endpoint(&ep.http_addr, false)
+                    .unwrap_or_else(|| ep.http_addr.clone());
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(unavailable());
+                }
+                match send_with_safe_failover_with_timeout_opts(
+                    state,
+                    &[http_ep],
+                    "POST",
+                    "/api/v1/query",
+                    q_body,
+                    query_hdrs,
+                    true,
+                    state.max_fanin_bytes,
+                    remaining,
+                    false,
+                ) {
+                    Ok(res) => {
+                        // Re-read status after SELECT and discard the answer if role or term changed.
+                        let post_rem = deadline.saturating_duration_since(Instant::now());
+                        if !post_rem.is_zero()
+                            && let Ok(post_st) =
+                                router.shard_status_with_timeout(sid, &ep.raft_addr, post_rem)
+                            && post_st.role == crate::cluster::raft::RaftRole::Leader
+                            && post_st.current_term == term
+                        {
+                            return Ok(res);
+                        }
+                        router.tracker().invalidate_leader(sid, &ep.raft_addr);
+                        leader_target = None;
+                    }
+                    Err(_) => {
+                        router.tracker().invalidate_leader(sid, &ep.raft_addr);
+                        leader_target = None;
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(unavailable());
+        }
+        let wait = Duration::from_millis(50).min(deadline.saturating_duration_since(now));
+        thread::sleep(wait);
+    }
+}
+
+fn try_route_dict_builtin_sql_insert(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    ctx: &DictBuiltinInsertRequest<'_>,
+) -> Option<HttpResponse> {
+    if ctx.values.len() > DICT_INSERT_MAX_ROWS {
+        return None;
+    }
+    let target_low = ctx
+        .table
+        .rsplit('.')
+        .next()
+        .unwrap_or(ctx.table)
+        .trim_matches(|c| c == '`' || c == '"')
+        .to_ascii_lowercase();
+    let is_core_span = matches!(
+        target_low.as_str(),
+        "spans" | "observations" | "tracer_observation_span"
+    );
+    let is_core_score = matches!(target_low.as_str(), "scores" | "annotations");
+    if (!is_core_span && !is_core_score) || state.broadcast_dimension_tables.contains(&target_low) {
+        return None;
+    }
+
+    let mut shards: Vec<(u32, Vec<String>)> = match state.ring.read() {
+        Ok(ring) => ring
+            .all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect(),
+        Err(_) => return Some(HttpResponse::error_json(500, "shard ring lock poisoned")),
+    };
+    shards.sort_by_key(|(sid, _)| *sid);
+    if shards.len() <= 1 {
+        return None;
+    }
+    let (first_sid, first_eps) = shards.into_iter().next()?;
+
+    let mut any_dict_expr = false;
+    for val_row in ctx.values {
+        for expr in val_row {
+            if !crate::query::executor::expr_is_stateless_for_insert(expr, true) {
+                return None;
+            }
+            if !crate::query::executor::expr_is_stateless_for_insert(expr, false) {
+                any_dict_expr = true;
+            }
+        }
+    }
+    if !any_dict_expr {
+        return None;
+    }
+    for val_row in ctx.values {
+        if val_row.len() > ctx.col_names.len() {
+            return Some(insert_values_count_mismatch(
+                ctx.col_names.len(),
+                val_row.len(),
+            ));
+        }
+    }
+
+    // Materialize volatile SQL calls (`now()`, `now64(...)`, `generateUUIDv4()`) once over the
+    // whole statement before extracting cells so owner selection and every target shard observe
+    // identical values.
+    let rewritten_sql = crate::cluster::multi_raft::rewrite_volatile_sql_calls_with_dialect(
+        ctx.sql_text,
+        ctx.sql_dialect,
+    );
+    let Ok(crate::query::ast::Statement::InsertInto {
+        columns: rw_columns,
+        values: rw_values,
+        ..
+    }) = crate::query::parser::parse_query_with_dialect(&rewritten_sql, ctx.sql_dialect)
+    else {
+        return None;
+    };
+    let eff_cols: &[String] = if !rw_columns.is_empty() {
+        &rw_columns
+    } else {
+        ctx.col_names
+    };
+    let raw_cell_texts = extract_insert_values_cell_texts(&rewritten_sql, ctx.sql_dialect)?;
+    if raw_cell_texts.len() != rw_values.len()
+        || raw_cell_texts
+            .iter()
+            .zip(rw_values.iter())
+            .any(|(t, v)| t.len() != v.len())
+    {
+        return None;
+    }
+
+    enum DictInsertCell {
+        Ready {
+            json_val: JsonValue,
+            sql_text: String,
+        },
+        Pending(usize),
+    }
+
+    let mut pending_sqls: Vec<String> = Vec::new();
+    let mut row_cells: Vec<Vec<(String, DictInsertCell)>> = Vec::with_capacity(rw_values.len());
+    for (val_row, text_row) in rw_values.iter().zip(raw_cell_texts) {
+        let mut cells = Vec::with_capacity(val_row.len());
+        for ((col, expr), raw_text) in eff_cols
+            .iter()
+            .zip(val_row.iter())
+            .zip(text_row)
+        {
+            if crate::query::executor::expr_is_stateless_for_insert(expr, false) {
+                let jv = crate::query::executor::eval_stateless_insert_expr(expr)?;
+                cells.push((
+                    col.clone(),
+                    DictInsertCell::Ready {
+                        json_val: jv,
+                        sql_text: raw_text,
+                    },
+                ));
+            } else {
+                let idx = pending_sqls.len();
+                pending_sqls.push(raw_text);
+                cells.push((col.clone(), DictInsertCell::Pending(idx)));
+            }
+        }
+        row_cells.push(cells);
+    }
+
+    let mut query_hdrs: Vec<(String, String)> = ctx
+        .fwd_hdrs
+        .iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-type")
+                && !k.eq_ignore_ascii_case("accept")
+                && !k.eq_ignore_ascii_case("idempotency-key")
+        })
+        .cloned()
+        .collect();
+    query_hdrs.push(("Content-Type".into(), "application/json".into()));
+
+    // Enforce the leader/evaluation timeout across the entire statement, not per 200-value chunk.
+    let statement_deadline = Instant::now() + ctx.leader_timeout;
+    let mut evaluated_dict_vals: Vec<JsonValue> = Vec::with_capacity(pending_sqls.len());
+    for chunk in pending_sqls.chunks(DICT_EVAL_BATCH_SIZE) {
+        let mut select_items = Vec::with_capacity(chunk.len() + 1);
+        for (i, expr_sql) in chunk.iter().enumerate() {
+            if expr_sql.contains("--") {
+                select_items.push(format!("{expr_sql}\n AS v{i}"));
+            } else {
+                select_items.push(format!("{expr_sql} AS v{i}"));
+            }
+        }
+        select_items.push("now64() AS t".to_string());
+        let select_sql = format!("SELECT {}", select_items.join(", "));
+        let mut q_obj = BTreeMap::new();
+        q_obj.insert("query".into(), JsonValue::String(select_sql));
+        let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
+
+        let (status, resp_bytes) = if let Some(ref router) = state.multi_raft_router {
+            match eval_dict_query_on_multiraft_leader(
+                state,
+                router,
+                first_sid,
+                &q_body,
+                &query_hdrs,
+                statement_deadline,
+            ) {
+                Ok(res) => res,
+                Err(resp) => return Some(resp),
+            }
+        } else {
+            let remaining = statement_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Some(HttpResponse::error_json(
+                    503,
+                    "dictionary evaluation timed out",
+                ));
+            }
+            match send_with_safe_failover_with_timeout_opts(
+                state,
+                &first_eps,
+                "POST",
+                "/api/v1/query",
+                &q_body,
+                &query_hdrs,
+                true,
+                state.max_fanin_bytes,
+                remaining,
+                true,
+            ) {
+                Ok(res) => res,
+                Err(e) => return Some(HttpResponse::error_json(502, &e.to_string())),
+            }
+        };
+        if status != 200 {
+            return Some(HttpResponse::bytes(
+                status,
+                "application/json; charset=utf-8",
+                resp_bytes,
+            ));
+        }
+        let resp_str = match std::str::from_utf8(&resp_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(HttpResponse::error_json(
+                    502,
+                    &format!("invalid UTF-8 in dictionary evaluation response: {e}"),
+                ));
+            }
+        };
+        let parsed = match json::parse(resp_str) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(HttpResponse::error_json(
+                    502,
+                    &format!("invalid JSON in dictionary evaluation response: {e}"),
+                ));
+            }
+        };
+        let Some(first_row) = parsed
+            .get("rows")
+            .and_then(|r| r.as_array())
+            .filter(|rows| rows.len() == 1)
+            .and_then(|rows| rows.first())
+        else {
+            return Some(HttpResponse::error_json(
+                502,
+                "dictionary evaluation query returned unexpected row count",
+            ));
+        };
+        for i in 0..chunk.len() {
+            let val = match first_row {
+                JsonValue::Object(map) => map.get(&format!("v{i}")).cloned(),
+                JsonValue::Array(arr) => arr.get(i).cloned(),
+                _ => None,
+            };
+            let Some(v) = val else {
+                return Some(HttpResponse::error_json(
+                    502,
+                    &format!("dictionary evaluation response missing column v{i}"),
+                ));
+            };
+            evaluated_dict_vals.push(v);
+        }
+    }
+
+    let mut rows_ndjson = String::new();
+    let mut sql_rows: Vec<Vec<(String, String)>> = Vec::with_capacity(row_cells.len());
+    for cells in row_cells {
+        let mut obj = BTreeMap::new();
+        let mut sql_row = Vec::with_capacity(cells.len());
+        for (col_written, cell) in cells {
+            let col_low = col_written.to_ascii_lowercase();
+            match cell {
+                DictInsertCell::Ready { json_val, sql_text } => {
+                    obj.insert(col_low, json_val);
+                    sql_row.push((col_written, sql_text));
+                }
+                DictInsertCell::Pending(idx) => {
+                    let jv = evaluated_dict_vals[idx].clone();
+                    let Some(lit) = dict_json_val_to_sql_literal(&jv, ctx.sql_dialect) else {
+                        return Some(HttpResponse::error_json(
+                            502,
+                            "dictionary evaluation returned unsupported value for SQL literal",
+                        ));
+                    };
+                    obj.insert(col_low, jv);
+                    sql_row.push((col_written, lit));
+                }
+            }
+        }
+        rows_ndjson.push_str(&JsonValue::Object(obj).to_canonical_string());
+        rows_ndjson.push('\n');
+        sql_rows.push(sql_row);
+    }
+
+    let sql_forward = SqlInsertShardForward {
+        table_as_written: ctx.table.to_string(),
+        sql_dialect: ctx.sql_dialect,
+        rows: sql_rows,
+    };
+    let header_part = format!("INSERT INTO {} FORMAT JSONEachRow", ctx.table);
+    let resp = route_clickhouse_jsoneachrow_insert_inner(
+        state,
+        req,
+        &header_part,
+        &rows_ndjson,
+        ctx.fwd_hdrs,
+        true,
+        Some(&sql_forward),
+    );
+    if resp.status == 200 {
+        let mut out = BTreeMap::new();
+        out.insert(
+            "columns".into(),
+            JsonValue::Array(vec![
+                JsonValue::String("status".into()),
+                JsonValue::String("affected_rows".into()),
+            ]),
+        );
+        out.insert("row_count".into(), JsonValue::Int(1));
+        out.insert(
+            "rows".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("status".into(), JsonValue::String("INSERT".into())),
+                (
+                    "affected_rows".into(),
+                    JsonValue::Int(rw_values.len() as i64),
+                ),
+            ]))]),
+        );
+        Some(HttpResponse::json(
+            200,
+            JsonValue::Object(out).to_canonical_string(),
+        ))
+    } else {
+        Some(resp)
+    }
+}
+
 fn try_route_sql_insert(
     state: &CoordinatorState,
     req: &HttpRequest,
     sql_text: &str,
     fwd_hdrs: &[(String, String)],
+) -> Option<HttpResponse> {
+    try_route_sql_insert_with_dict_leader_timeout(
+        state,
+        req,
+        sql_text,
+        fwd_hdrs,
+        DICT_EVAL_LEADER_TIMEOUT,
+    )
+}
+
+fn try_route_sql_insert_with_dict_leader_timeout(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    sql_text: &str,
+    fwd_hdrs: &[(String, String)],
+    dict_leader_timeout: Duration,
 ) -> Option<HttpResponse> {
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
     let Ok(crate::query::ast::Statement::InsertInto {
@@ -7229,6 +8185,24 @@ fn try_route_sql_insert(
                             }
                         }
                     }
+                }
+                if in_default_db
+                    && dict_target.is_none()
+                    && let Some(resp) = try_route_dict_builtin_sql_insert(
+                        state,
+                        req,
+                        &DictBuiltinInsertRequest {
+                            sql_text,
+                            table: &table,
+                            col_names: &col_names,
+                            values: &values,
+                            sql_dialect,
+                            fwd_hdrs,
+                            leader_timeout: dict_leader_timeout,
+                        },
+                    )
+                {
+                    return Some(resp);
                 }
                 // Fallback: non-constant expression -> acquire write-epoch snapshot so
                 // `CoordQueryCache` is invalidated and rebalance cutover/dual-write is respected!
@@ -7393,6 +8367,7 @@ fn try_route_sql_insert(
             &rows_ndjson,
             fwd_hdrs,
             true,
+            None,
         )
     };
     if resp.status == 200 {
@@ -22671,7 +23646,15 @@ fn route_clickhouse_jsoneachrow_insert(
     ndjson_part: &str,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    route_clickhouse_jsoneachrow_insert_inner(state, req, header_part, ndjson_part, fwd_hdrs, false)
+    route_clickhouse_jsoneachrow_insert_inner(
+        state,
+        req,
+        header_part,
+        ndjson_part,
+        fwd_hdrs,
+        false,
+        None,
+    )
 }
 
 fn route_clickhouse_jsoneachrow_insert_inner(
@@ -22681,6 +23664,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     ndjson_part: &str,
     fwd_hdrs: &[(String, String)],
     skip_dict_lookup: bool,
+    sql_insert: Option<&SqlInsertShardForward>,
 ) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return coord_clickhouse_error(
@@ -23286,11 +24270,31 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     if is_span_target {
         let mut parsed_spans = Vec::with_capacity(count);
         let mut omitted_starts: Vec<Option<bool>> = Vec::with_capacity(count);
+        let mut sql_omits_ids: Vec<(bool, bool)> = Vec::new();
+        let mut pre_policy_snapshots: Vec<(String, String, BTreeMap<String, JsonValue>)> = Vec::new();
         for v in &rows_json {
             let omitted = crate::model::span::json_omits_span_start_time(v)
                 .then(|| crate::model::span::json_has_explicit_span_end_time(v));
             match Span::from_json(v) {
                 Ok(sp) => {
+                    if sql_insert.is_some() {
+                        let omits_tid = !row_has_non_empty_str(v, &["trace_id"])
+                            || sp.trace_id.is_zero();
+                        let omits_sid = !row_has_non_empty_str(v, &["span_id", "id"])
+                            || sp.span_id.is_zero();
+                        sql_omits_ids.push((omits_tid, omits_sid));
+                        let attrs_before: BTreeMap<String, JsonValue> = sp
+                            .attributes
+                            .iter()
+                            .filter(|(k, _)| !crate::model::span::is_hidden_span_attr(k))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        pre_policy_snapshots.push((
+                            sp.user_id.clone(),
+                            sp.session_id.clone(),
+                            attrs_before,
+                        ));
+                    }
                     parsed_spans.push(sp);
                     omitted_starts.push(omitted);
                 }
@@ -23311,9 +24315,178 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 format!("Code: 497. DB::Exception: {msg}\n").into_bytes(),
             );
         }
+        let policy_stamped_cols: Vec<Vec<(String, String)>> = if sql_insert.is_some() {
+            parsed_spans
+                .iter()
+                .zip(pre_policy_snapshots.iter())
+                .map(|(sp, (before_uid, before_sid, before_attrs))| {
+                    let mut stamped = Vec::new();
+                    if before_uid != &sp.user_id && !sp.user_id.is_empty() {
+                        stamped.push(("user_id".to_string(), sp.user_id.clone()));
+                    }
+                    if before_sid != &sp.session_id && !sp.session_id.is_empty() {
+                        stamped.push(("session_id".to_string(), sp.session_id.clone()));
+                    }
+                    for (k, val) in &sp.attributes {
+                        if !crate::model::span::is_hidden_span_attr(k)
+                            && before_attrs.get(k) != Some(val)
+                            && let Some(s) = val.as_str()
+                            && !s.is_empty()
+                        {
+                            stamped.push((k.clone(), s.to_string()));
+                        }
+                    }
+                    stamped
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Materialize concrete trace_id, span_id, start_ns, and end_ns ONCE before consistent-hash
         // routing and Multi-Raft proposal so every voter stores byte-identical rows.
         parsed_spans = crate::cluster::multi_raft::normalize_spans_for_replication(parsed_spans);
+
+        if let Some(sql_fwd) = sql_insert {
+            let mut by_shard_sql: SqlInsertShardBatches =
+                BTreeMap::new();
+            for (row_idx, (sp, omitted)) in parsed_spans.into_iter().zip(omitted_starts).enumerate()
+            {
+                let key = extract_span_partition_key(&sp);
+                let primary_sg = match ring.route(&key) {
+                    Some(sg) => sg,
+                    None => {
+                        return HttpResponse::bytes(
+                            500,
+                            "text/plain; charset=utf-8",
+                            b"Code: 62. DB::Exception: empty shard ring\n".to_vec(),
+                        );
+                    }
+                };
+                let dual_dest = dual_write_target.as_ref().and_then(|(new_sid, new_eps, t_ring)| {
+                    (t_ring.route(&key).map(|s| s.shard_id) == Some(*new_sid)
+                        && primary_sg.shard_id != *new_sid)
+                        .then_some((*new_sid, new_eps))
+                });
+                let goes_to_two_shards = dual_dest.is_some();
+                let mut row_cells = sql_fwd.rows[row_idx].clone();
+                let (omits_tid, omits_sid) = sql_omits_ids[row_idx];
+                if omits_tid {
+                    set_or_append_sql_col(
+                        &mut row_cells,
+                        "trace_id",
+                        sql_quote_string_literal_for_dialect(
+                            &sp.trace_id.to_hex(),
+                            sql_fwd.sql_dialect,
+                        ),
+                    );
+                }
+                if omits_sid {
+                    set_or_append_sql_col(
+                        &mut row_cells,
+                        "span_id",
+                        sql_quote_string_literal_for_dialect(
+                            &sp.span_id.to_hex(),
+                            sql_fwd.sql_dialect,
+                        ),
+                    );
+                }
+                if !policy_stamped_cols[row_idx].is_empty() {
+                    if let Some(JsonValue::Object(raw_attrs)) = rows_json[row_idx].get("attributes")
+                    {
+                        let mut updated_attrs: Option<BTreeMap<String, JsonValue>> = None;
+                        for (col, val) in &policy_stamped_cols[row_idx] {
+                            if col == "user_id" || col == "session_id" {
+                                continue;
+                            }
+                            if raw_attrs.contains_key(col.as_str()) {
+                                let map = updated_attrs.get_or_insert_with(|| raw_attrs.clone());
+                                map.insert(col.clone(), JsonValue::String(val.clone()));
+                            }
+                        }
+                        if let Some(map) = updated_attrs {
+                            let Some(attrs_lit) = dict_json_val_to_sql_literal(
+                                &JsonValue::Object(map),
+                                sql_fwd.sql_dialect,
+                            ) else {
+                                return HttpResponse::bytes(
+                                    502,
+                                    "text/plain; charset=utf-8",
+                                    b"Code: 62. DB::Exception: unsupported attributes value for SQL literal\n"
+                                        .to_vec(),
+                                );
+                            };
+                            set_or_append_sql_col(&mut row_cells, "attributes", attrs_lit);
+                        }
+                    }
+                    if let Some(JsonValue::Object(raw_attrs_str)) =
+                        rows_json[row_idx].get("attrs_string")
+                    {
+                        let mut updated_attrs_str: Option<BTreeMap<String, JsonValue>> = None;
+                        for (col, val) in &policy_stamped_cols[row_idx] {
+                            if col == "user_id" || col == "session_id" {
+                                continue;
+                            }
+                            if raw_attrs_str
+                                .get(col.as_str())
+                                .is_some_and(|v| !matches!(v, JsonValue::Null))
+                            {
+                                let map =
+                                    updated_attrs_str.get_or_insert_with(|| raw_attrs_str.clone());
+                                map.insert(col.clone(), JsonValue::String(val.clone()));
+                            }
+                        }
+                        if let Some(map) = updated_attrs_str {
+                            let Some(attrs_lit) = dict_json_val_to_sql_literal(
+                                &JsonValue::Object(map),
+                                sql_fwd.sql_dialect,
+                            ) else {
+                                return HttpResponse::bytes(
+                                    502,
+                                    "text/plain; charset=utf-8",
+                                    b"Code: 62. DB::Exception: unsupported attrs_string value for SQL literal\n"
+                                        .to_vec(),
+                                );
+                            };
+                            set_or_append_sql_col(&mut row_cells, "attrs_string", attrs_lit);
+                        }
+                    }
+                }
+                for (col, val) in &policy_stamped_cols[row_idx] {
+                    set_or_append_sql_col(
+                        &mut row_cells,
+                        col,
+                        sql_quote_string_literal_for_dialect(val, sql_fwd.sql_dialect),
+                    );
+                }
+                if goes_to_two_shards && omitted.is_some() {
+                    set_or_append_sql_col(&mut row_cells, "start_ns", sp.start_ns.to_string());
+                }
+                let row_with_id = SqlInsertRowWithId {
+                    row_id: format!("{}:{}", sp.trace_id.to_hex(), sp.span_id.to_hex()),
+                    cells: row_cells,
+                };
+                if let Some((new_sid, new_eps)) = dual_dest {
+                    by_shard_sql
+                        .entry(new_sid)
+                        .or_insert_with(|| (new_eps.clone(), Vec::new()))
+                        .1
+                        .push(row_with_id.clone());
+                }
+                by_shard_sql
+                    .entry(primary_sg.shard_id)
+                    .or_insert_with(|| (primary_sg.endpoints.clone(), Vec::new()))
+                    .1
+                    .push(row_with_id);
+            }
+            return send_sql_insert_batches_to_shards(
+                state,
+                &sql_fwd.table_as_written,
+                by_shard_sql,
+                fwd_hdrs,
+                count,
+            );
+        }
+
         type ChShardBatch = (Vec<String>, bool, Vec<(Span, Option<bool>)>);
         let mut by_shard: BTreeMap<u32, ChShardBatch> = BTreeMap::new();
         for (sp, omitted) in parsed_spans.into_iter().zip(omitted_starts) {
@@ -23541,6 +24714,11 @@ fn route_clickhouse_jsoneachrow_insert_inner(
 
     // Score / evaluation / annotation target routing by `trace_id`!
     // Enforce Coordinator `can_write` + tenant write-scope isolation + trace ownership BEFORE Multi-Raft or HTTP!
+    let pre_policy_score_rows: Vec<JsonValue> = if sql_insert.is_some() {
+        rows_json.clone()
+    } else {
+        Vec::new()
+    };
     let (caller_role, caller_tenant_scope) =
         match state.enforce_score_write_policy(req, &mut rows_json, &ring, fwd_hdrs, true) {
             Ok(Some((r, ts))) => (Some(r), ts),
@@ -23553,13 +24731,119 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 );
             }
         };
+    let req_idem_key = extract_idempotency_key_header(req, fwd_hdrs);
+    if let Some(sql_fwd) = sql_insert {
+        let any_needs_score_id = rows_json
+            .iter()
+            .any(|v| !crate::model::eval::score_json_has_fixed_id(v));
+        let mut by_shard_sql: SqlInsertShardBatches =
+            BTreeMap::new();
+        for (row_idx, v) in rows_json.iter().enumerate() {
+            let mut sc = match EvalScore::from_json(v) {
+                Ok(sc) => sc,
+                Err(e) => {
+                    return HttpResponse::bytes(
+                        400,
+                        "text/plain; charset=utf-8",
+                        format!("Code: 62. DB::Exception: {e}\n").into_bytes(),
+                    );
+                }
+            };
+            if let Some(ts) = caller_tenant_scope.as_deref()
+                && !ts.is_empty()
+                && sc.tenant_scope().is_empty()
+            {
+                sc.set_tenant_scope(ts);
+            }
+            let has_fixed_id = crate::model::eval::score_json_has_fixed_id(v);
+            if !has_fixed_id && let Some(rk) = req_idem_key.as_deref() {
+                let eff_tenant = sc.tenant_scope();
+                let composite = format!("{rk}:{row_idx}");
+                sc.score_id =
+                    crate::model::eval::derive_idempotent_score_id_scoped(&eff_tenant, &composite);
+            }
+            let key = canonical_shard_key(&sc.trace_id.to_hex());
+            let primary_sg = match ring.route(&key) {
+                Some(sg) => sg,
+                None => {
+                    return HttpResponse::bytes(
+                        500,
+                        "text/plain; charset=utf-8",
+                        b"Code: 62. DB::Exception: empty shard ring\n".to_vec(),
+                    );
+                }
+            };
+            let mut row_cells = sql_fwd.rows[row_idx].clone();
+            if let (Some(before_obj), Some(after_obj)) = (
+                pre_policy_score_rows[row_idx].as_object(),
+                v.as_object(),
+            ) {
+                for (col, after_val) in after_obj {
+                    let Some(s) = after_val.as_str() else {
+                        continue;
+                    };
+                    if s.trim().is_empty() {
+                        continue;
+                    }
+                    let was_missing = before_obj.get(col).is_none_or(|bv| match bv {
+                        JsonValue::Null => true,
+                        JsonValue::String(bs) => bs.trim().is_empty(),
+                        _ => false,
+                    });
+                    if was_missing
+                        && extract_json_scope_values(&pre_policy_score_rows[row_idx], col)
+                            .is_empty()
+                    {
+                        set_or_append_sql_col(
+                            &mut row_cells,
+                            col,
+                            sql_quote_string_literal_for_dialect(s, sql_fwd.sql_dialect),
+                        );
+                    }
+                }
+            }
+            if any_needs_score_id {
+                set_or_append_sql_col(
+                    &mut row_cells,
+                    "score_id",
+                    sql_quote_string_literal_for_dialect(&sc.score_id, sql_fwd.sql_dialect),
+                );
+            }
+            let row_with_id = SqlInsertRowWithId {
+                row_id: sc.score_id.clone(),
+                cells: row_cells,
+            };
+            if let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
+                && t_ring.route(&key).map(|s| s.shard_id) == Some(new_sid)
+                && primary_sg.shard_id != new_sid
+            {
+                by_shard_sql
+                    .entry(new_sid)
+                    .or_insert_with(|| (new_eps.clone(), Vec::new()))
+                    .1
+                    .push(row_with_id.clone());
+            }
+            by_shard_sql
+                .entry(primary_sg.shard_id)
+                .or_insert_with(|| (primary_sg.endpoints.clone(), Vec::new()))
+                .1
+                .push(row_with_id);
+        }
+        return send_sql_insert_batches_to_shards(
+            state,
+            &sql_fwd.table_as_written,
+            by_shard_sql,
+            fwd_hdrs,
+            count,
+        );
+    }
+
     struct ChScoreShardBatch {
         endpoints: Vec<String>,
         is_dual: bool,
         scores: Vec<(EvalScore, bool)>,
         jsons: Vec<JsonValue>,
     }
-    let req_idem_key = extract_idempotency_key_header(req, fwd_hdrs);
     let mut by_shard: BTreeMap<u32, ChScoreShardBatch> = BTreeMap::new();
     for (row_idx, v) in rows_json.iter().enumerate() {
         let mut sc = match EvalScore::from_json_strict(v) {
@@ -57848,6 +59132,883 @@ mod tests {
         let coord = coordinator_with_gated_shard();
         let row = format!(r#"{{"trace_id":"{RETRY_HINT_TRACE}","name":"quality","value":0.5}}"#);
         assert_gate_hint_kept(clickhouse_insert(&coord, "scores", &row), "ClickHouse scores");
+    }
+
+    #[test]
+    fn dict_insert_multiraft_shard0_leader_silent_follower_answers_returns_503_no_write() {
+        assert_eq!(DICT_EVAL_LEADER_TIMEOUT, Duration::from_secs(30));
+
+        // Silent shard-0 leader (dead port), live shard-0 follower, live shard-1 leader.
+        let dead_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_leader_addr = dead_l.local_addr().unwrap().to_string();
+        drop(dead_l);
+
+        let (follower_addr, follower_seen) = spawn_recording_json_http(
+            r#"{"shard_id":0,"node_id":2,"role":"FOLLOWER","current_term":1}"#.to_string(),
+        );
+        let (shard1_addr, shard1_seen) = spawn_recording_json_http(
+            r#"{"shard_id":1,"node_id":3,"role":"LEADER","current_term":1}"#.to_string(),
+        );
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![
+                ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    format!("http://{silent_leader_addr}"),
+                    silent_leader_addr.clone(),
+                ),
+                ShardReplicaEndpoint::new(
+                    2,
+                    0,
+                    format!("http://{follower_addr}"),
+                    follower_addr.clone(),
+                ),
+            ],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(
+                3,
+                1,
+                format!("http://{shard1_addr}"),
+                shard1_addr.clone(),
+            )],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        // Seed the silent replica as the cached leader so cached-leader invalidation is exercised.
+        router
+            .tracker()
+            .update_leader(0, 1, &silent_leader_addr, 1);
+
+        let ring = parse_shard_spec(&format!(
+            "0=http://{silent_leader_addr}|http://{follower_addr},1=http://{shard1_addr}"
+        ))
+        .unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7500_0000_0000_0000u128 + i))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find trace owned by shard 1");
+
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let sql = format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_s1}', 'q1', 0.9, dictGet('labels', 'value', 'a'))"
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let started = Instant::now();
+        let resp = try_route_sql_insert_with_dict_leader_timeout(
+            coord.state(),
+            &req,
+            &sql,
+            &[],
+            Duration::from_millis(200),
+        )
+        .expect("dict insert must be handled");
+        let elapsed = started.elapsed();
+
+        let body_text = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 503, "expected 503 when shard 0 has no leader: {body_text}");
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "expected leader wait retries before 503, elapsed={elapsed:?}"
+        );
+
+        let f_reqs = follower_seen.lock().unwrap().clone();
+        assert!(
+            f_reqs.iter().any(|r| r.starts_with("GET /raft/group/0/status ")),
+            "shard 0 follower should be probed for status: {f_reqs:?}"
+        );
+        assert!(
+            !f_reqs
+                .iter()
+                .any(|r| r.contains("/api/v1/query") || r.contains("/api/v1/scores") || r.contains("/propose")),
+            "shard 0 follower must never answer dictionary query or accept writes: {f_reqs:?}"
+        );
+
+        let s1_reqs = shard1_seen.lock().unwrap().clone();
+        assert!(
+            !s1_reqs.iter().any(|r| !r.starts_with("GET /readyz ")),
+            "shard 1 must receive no writes or queries after shard 0 leader 503: {s1_reqs:?}"
+        );
+    }
+
+    #[test]
+    fn dict_insert_multiraft_leader_waits_for_last_applied_and_discards_on_term_change() {
+        use std::sync::atomic::AtomicUsize;
+
+        let s0_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_addr = s0_listener.local_addr().unwrap().to_string();
+        let status_step = Arc::new(AtomicUsize::new(0));
+        let select_step = Arc::new(AtomicUsize::new(0));
+        let select_before_catchup = Arc::new(AtomicBool::new(false));
+        let status_step_t = status_step.clone();
+        let select_step_t = select_step.clone();
+        let select_before_catchup_t = select_before_catchup.clone();
+        thread::spawn(move || {
+            for stream in s0_listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let first_line = head.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("GET /raft/group/0/status ") {
+                    let n = status_step_t.fetch_add(1, Ordering::SeqCst);
+                    // Steps 0..=2: term 3, target = 10 + 5 = 15, last_applied behind (12, 13, 14).
+                    // Step 3: term 3 caught up to 15 (even though log_len grew to 6!).
+                    // Step 4 (post-SELECT #1): term changed 3 -> 4, behind new target 10 + 7 = 17.
+                    // Step 5+: term 4 caught up to 17.
+                    match n {
+                        0 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"snapshot_index":10,"log_len":5,"last_applied":12}"#.to_string(),
+                        1 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"snapshot_index":10,"log_len":5,"last_applied":13}"#.to_string(),
+                        2 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"snapshot_index":10,"log_len":5,"last_applied":14}"#.to_string(),
+                        3 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":3,"snapshot_index":10,"log_len":6,"last_applied":15}"#.to_string(),
+                        4 => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":4,"snapshot_index":10,"log_len":7,"last_applied":16}"#.to_string(),
+                        _ => r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":4,"snapshot_index":10,"log_len":7,"last_applied":17}"#.to_string(),
+                    }
+                } else if first_line.starts_with("POST /api/v1/query ") {
+                    let st_seen = status_step_t.load(Ordering::SeqCst);
+                    let sel = select_step_t.fetch_add(1, Ordering::SeqCst);
+                    if (sel == 0 && st_seen < 4) || (sel == 1 && st_seen < 6) {
+                        select_before_catchup_t.store(true, Ordering::SeqCst);
+                    }
+                    if sel == 0 {
+                        r#"{"columns":["v0","t"],"row_count":1,"rows":[{"v0":"stale_val","t":1}]}"#.to_string()
+                    } else {
+                        r#"{"columns":["v0","t"],"row_count":1,"rows":[{"v0":"fresh_val","t":2}]}"#.to_string()
+                    }
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let s1_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s1_addr = s1_listener.local_addr().unwrap().to_string();
+        let s1_propose_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s1_propose_t = s1_propose_bodies.clone();
+        thread::spawn(move || {
+            let ok_body_b64 = crate::codec::base64::base64_encode(
+                br#"{"columns":["status","affected_rows"],"row_count":1,"rows":[{"status":"INSERT","affected_rows":1}]}"#,
+            );
+            for stream in s1_listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let first_line = head.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("GET /raft/group/1/status ") {
+                    r#"{"shard_id":1,"node_id":2,"role":"LEADER","current_term":1,"snapshot_index":0,"log_len":0,"last_applied":0,"protocol_version":3,"supported_ops":["apply_local_http_write"]}"#.to_string()
+                } else if first_line.starts_with("POST /raft/group/1/propose ") {
+                    let req_body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
+                    s1_propose_t.lock().unwrap().push(req_body);
+                    format!(
+                        r#"{{"committed":true,"shard_id":1,"index":1,"term":1,"leader_id":2,"fencing_token":{{"term":1,"leader_id":2,"epoch":1}},"applied_spans":0,"http_status":200,"http_body_b64":"{ok_body_b64}"}}"#
+                    )
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(
+                1,
+                0,
+                format!("http://{s0_addr}"),
+                s0_addr.clone(),
+            )],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(
+                2,
+                1,
+                format!("http://{s1_addr}"),
+                s1_addr.clone(),
+            )],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7600_0000_0000_0000u128 + i))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find shard 1 trace");
+
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_s1}', '0000000000000101', dictGet('labels', 'value', 'a'))"
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let resp = try_route_sql_insert_with_dict_leader_timeout(
+            coord.state(),
+            &req,
+            &sql,
+            &[],
+            Duration::from_secs(5),
+        )
+        .expect("dict insert must be handled");
+
+        assert_eq!(
+            resp.status,
+            200,
+            "expected 200 after leader caught up and stabilized: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert!(
+            !select_before_catchup.load(Ordering::SeqCst),
+            "lagging leader must receive NO SELECT before last_applied reaches snapshot_index + log_len"
+        );
+        assert_eq!(
+            select_step.load(Ordering::SeqCst),
+            2,
+            "first SELECT must be discarded when post-SELECT term changed, then retried"
+        );
+        let proposed = s1_propose_bodies.lock().unwrap().clone();
+        assert_eq!(proposed.len(), 1, "shard 1 should receive exactly one proposed SQL write");
+        let parsed = json::parse(&proposed[0]).expect("parse propose payload");
+        let inner_b64 = parsed
+            .get("cmd")
+            .and_then(|c| c.get("body_b64"))
+            .and_then(|v| v.as_str())
+            .expect("ApplyLocalHttpWrite cmd.body_b64");
+        let inner_bytes = crate::codec::base64::base64_decode(inner_b64).expect("decode body_b64");
+        let inner_str = String::from_utf8_lossy(&inner_bytes);
+        assert!(
+            inner_str.contains("fresh_val") && !inner_str.contains("stale_val"),
+            "shard 1 must receive fresh_val (discarding stale_val from term change): {inner_str}"
+        );
+    }
+
+    #[test]
+    fn dict_insert_multiraft_leader_hangs_after_accept_returns_503_in_time() {
+        // Case A: shard 0 answers /status as caught-up leader, then accepts /api/v1/query and
+        // never sends a response.
+        let s0_query_hang = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_query_hang_addr = s0_query_hang.local_addr().unwrap().to_string();
+        let held_sockets = Arc::new(Mutex::new(Vec::<std::net::TcpStream>::new()));
+        let held_a = held_sockets.clone();
+        thread::spawn(move || {
+            for stream in s0_query_hang.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("GET /raft/group/0/status ") {
+                    let body = r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":1,"snapshot_index":5,"log_len":0,"last_applied":5}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                } else {
+                    // Hold socket open without answering.
+                    held_a.lock().unwrap().push(s);
+                }
+            }
+        });
+
+        let (s1_addr, s1_seen) = spawn_recording_json_http(
+            r#"{"shard_id":1,"node_id":2,"role":"LEADER","current_term":1}"#.to_string(),
+        );
+        let run_case = |s0_addr: &str| {
+            let mut replicas = HashMap::new();
+            replicas.insert(
+                0u32,
+                vec![ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    format!("http://{s0_addr}"),
+                    s0_addr.to_string(),
+                )],
+            );
+            replicas.insert(
+                1u32,
+                vec![ShardReplicaEndpoint::new(
+                    2,
+                    1,
+                    format!("http://{s1_addr}"),
+                    s1_addr.clone(),
+                )],
+            );
+            let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+            let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+            let t_s1 = (1u128..5000)
+                .map(|i| format!("{:032x}", 0x7700_0000_0000_0000u128 + i))
+                .find(|tid| {
+                    let key = canonical_shard_key(tid);
+                    ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+                })
+                .expect("find shard 1 trace");
+            let coord = spawn_coordinator_with_config(
+                ring,
+                CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+            )
+            .unwrap();
+            let sql = format!(
+                "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_s1}', 'q1', 0.9, dictGet('labels', 'value', 'a'))"
+            );
+            let req = credentialed_write("/api/v1/query", b"");
+            let started = Instant::now();
+            let resp = try_route_sql_insert_with_dict_leader_timeout(
+                coord.state(),
+                &req,
+                &sql,
+                &[],
+                Duration::from_millis(250),
+            )
+            .expect("dict insert must be handled");
+            (resp, started.elapsed())
+        };
+
+        let (resp_a, elapsed_a) = run_case(&s0_query_hang_addr);
+        assert_eq!(
+            resp_a.status,
+            503,
+            "hanging /api/v1/query leader must return 503: {}",
+            String::from_utf8_lossy(&resp_a.body)
+        );
+        assert!(
+            elapsed_a >= Duration::from_millis(180) && elapsed_a < Duration::from_millis(1200),
+            "hanging /api/v1/query leader must time out near 250ms budget, elapsed={elapsed_a:?}"
+        );
+
+        // Case B: shard 0 accepts TCP on /raft/group/0/status and never answers.
+        let s0_status_hang = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_status_hang_addr = s0_status_hang.local_addr().unwrap().to_string();
+        let held_b = held_sockets.clone();
+        thread::spawn(move || {
+            for s in s0_status_hang.incoming().flatten() {
+                held_b.lock().unwrap().push(s);
+            }
+        });
+        let (resp_b, elapsed_b) = run_case(&s0_status_hang_addr);
+        assert_eq!(
+            resp_b.status,
+            503,
+            "hanging /status leader must return 503: {}",
+            String::from_utf8_lossy(&resp_b.body)
+        );
+        assert!(
+            elapsed_b >= Duration::from_millis(180) && elapsed_b < Duration::from_millis(1200),
+            "hanging /status leader must time out near 250ms budget (not 1500ms rpc_timeout), elapsed={elapsed_b:?}"
+        );
+
+        let s1_reqs = s1_seen.lock().unwrap().clone();
+        assert!(
+            !s1_reqs.iter().any(|r| !r.starts_with("GET /readyz ")),
+            "shard 1 must receive no writes after hanging leader 503: {s1_reqs:?}"
+        );
+        drop(held_sockets);
+    }
+
+    #[test]
+    fn dict_insert_multiraft_timeout_is_statement_wide_not_per_200_chunk() {
+        use std::sync::atomic::AtomicUsize;
+
+        assert_eq!(DICT_EVAL_LEADER_TIMEOUT, Duration::from_secs(30));
+
+        let s0_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_addr = s0_listener.local_addr().unwrap().to_string();
+        let select_calls = Arc::new(AtomicUsize::new(0));
+        let select_calls_t = select_calls.clone();
+        thread::spawn(move || {
+            for stream in s0_listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let first_line = head.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("GET /raft/group/0/status ") {
+                    r#"{"shard_id":0,"node_id":1,"role":"LEADER","current_term":1,"snapshot_index":1,"log_len":0,"last_applied":1}"#.to_string()
+                } else if first_line.starts_with("POST /api/v1/query ") {
+                    select_calls_t.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(180));
+                    let mut cols = Vec::with_capacity(DICT_EVAL_BATCH_SIZE + 1);
+                    let mut row = BTreeMap::new();
+                    for i in 0..DICT_EVAL_BATCH_SIZE {
+                        let k = format!("v{i}");
+                        cols.push(JsonValue::String(k.clone()));
+                        row.insert(k, JsonValue::String("good".into()));
+                    }
+                    cols.push(JsonValue::String("t".into()));
+                    row.insert("t".into(), JsonValue::Int(1));
+                    let mut out = BTreeMap::new();
+                    out.insert("columns".into(), JsonValue::Array(cols));
+                    out.insert("row_count".into(), JsonValue::Int(1));
+                    out.insert("rows".into(), JsonValue::Array(vec![JsonValue::Object(row)]));
+                    JsonValue::Object(out).to_canonical_string()
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let (s1_addr, s1_seen) = spawn_recording_json_http(
+            r#"{"shard_id":1,"node_id":2,"role":"LEADER","current_term":1}"#.to_string(),
+        );
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(
+                1,
+                0,
+                format!("http://{s0_addr}"),
+                s0_addr.clone(),
+            )],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(
+                2,
+                1,
+                format!("http://{s1_addr}"),
+                s1_addr.clone(),
+            )],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7800_0000_0000_0000u128 + i))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find shard 1 trace");
+
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        // 405 rows -> 3 chunks (200 + 200 + 5). Each SELECT sleeps 180ms; a 300ms statement-wide
+        // budget allows chunk 1 (~180ms) and MUST expire during chunk 2 (~300ms total), NOT reset
+        // to a fresh 300ms per chunk (which would succeed in ~540ms).
+        let tuples: Vec<String> = (0..405)
+            .map(|i| {
+                format!("('{t_s1}', 'q_{i}', 0.5, dictGet('labels', 'value', 'a'))")
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES {}",
+            tuples.join(", ")
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let started = Instant::now();
+        let resp = try_route_sql_insert_with_dict_leader_timeout(
+            coord.state(),
+            &req,
+            &sql,
+            &[],
+            Duration::from_millis(300),
+        )
+        .expect("dict insert must be handled");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            resp.status,
+            503,
+            "statement-wide timeout must fire before all 3 chunks complete: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "statement-wide timeout must not reset per 200-value chunk, elapsed={elapsed:?}"
+        );
+        assert!(
+            select_calls.load(Ordering::SeqCst) <= 2,
+            "must stop before chunk 3 once statement deadline expires"
+        );
+        let s1_reqs = s1_seen.lock().unwrap().clone();
+        assert!(
+            !s1_reqs.iter().any(|r| !r.starts_with("GET /readyz ")),
+            "shard 1 must receive no writes after statement timeout: {s1_reqs:?}"
+        );
+    }
+
+    #[test]
+    fn build_sql_insert_statements_groups_1000_alternating_rows_into_two_statements() {
+        let mut rows = Vec::with_capacity(1000);
+        for i in 0..1000usize {
+            let mut cells = vec![
+                ("trace_id".to_string(), "'00000000000000000000000000000001'".to_string()),
+                ("span_id".to_string(), format!("'{i:016x}'")),
+                ("name".to_string(), format!("'n_{i}'")),
+            ];
+            if i % 2 == 0 {
+                cells.push(("model".to_string(), "'gpt-4o'".to_string()));
+            }
+            rows.push(SqlInsertRowWithId {
+                row_id: format!("00000000000000000000000000000001:{i:016x}"),
+                cells,
+            });
+        }
+        let stmts = build_sql_insert_statements("spans", &rows);
+        assert_eq!(
+            stmts.len(),
+            2,
+            "1000 alternating rows must collapse into 2 statements, got {}",
+            stmts.len()
+        );
+        assert!(stmts[0].sql.starts_with("INSERT INTO spans (trace_id, span_id, name, model) VALUES "));
+        assert!(stmts[1].sql.starts_with("INSERT INTO spans (trace_id, span_id, name) VALUES "));
+        assert_eq!(stmts[0].sql.matches("'gpt-4o'").count(), 500);
+        assert_eq!(stmts[1].sql.matches("'n_").count(), 500);
+        assert_ne!(stmts[0].col_suffix, stmts[1].col_suffix);
+
+        // Reversing which column shape appears first swaps statement order but keeps the
+        // exact same column-list hash suffixes.
+        let mut swapped = rows[1..].to_vec();
+        swapped.push(rows[0].clone());
+        let swapped_stmts = build_sql_insert_statements("spans", &swapped);
+        assert_eq!(swapped_stmts.len(), 2);
+        assert_eq!(swapped_stmts[0].col_suffix, stmts[1].col_suffix);
+        assert_eq!(swapped_stmts[1].col_suffix, stmts[0].col_suffix);
+    }
+
+    #[test]
+    fn build_sql_insert_statements_preserves_order_when_same_id_crosses_groups() {
+        let shape_a = |sid: &str, name: &str| SqlInsertRowWithId {
+            row_id: format!("t1:{sid}"),
+            cells: vec![
+                ("trace_id".to_string(), "'t1'".to_string()),
+                ("span_id".to_string(), format!("'{sid}'")),
+                ("name".to_string(), format!("'{name}'")),
+                ("model".to_string(), "'m1'".to_string()),
+            ],
+        };
+        let shape_b = |sid: &str, name: &str| SqlInsertRowWithId {
+            row_id: format!("t1:{sid}"),
+            cells: vec![
+                ("trace_id".to_string(), "'t1'".to_string()),
+                ("span_id".to_string(), format!("'{sid}'")),
+                ("name".to_string(), format!("'{name}'")),
+            ],
+        };
+        // Row 0: A(s0), Row 1: B(s1, v1), Row 2: A(s1, v2), Row 3: B(s1, v3).
+        // s1 appears in B -> A -> B, so s1's v2 MUST stay after v1, and v3 MUST stay after v2.
+        let rows = vec![
+            shape_a("s0", "v0"),
+            shape_b("s1", "v1"),
+            shape_a("s1", "v2"),
+            shape_b("s1", "v3"),
+        ];
+        let stmts = build_sql_insert_statements("spans", &rows);
+        assert_eq!(stmts.len(), 4);
+        assert!(stmts[0].sql.contains("'v0'"));
+        assert!(stmts[1].sql.contains("'v1'"));
+        assert!(stmts[2].sql.contains("'v2'"));
+        assert!(stmts[3].sql.contains("'v3'"));
+        // Duplicate column-list groups must receive distinct suffixes so Idempotency-Key
+        // headers for the second group never collide with the first group's receipt.
+        assert_ne!(stmts[0].col_suffix, stmts[2].col_suffix);
+        assert_ne!(stmts[1].col_suffix, stmts[3].col_suffix);
+
+        let hdrs = vec![("Idempotency-Key".to_string(), "req-same-id".to_string())];
+        let keys: Vec<String> = stmts
+            .iter()
+            .map(|s| {
+                derive_sql_query_shard_headers(&hdrs, 1, &s.col_suffix)
+                    .into_iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        let unique: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(unique.len(), 4, "all 4 statements must have distinct Idempotency-Keys: {keys:?}");
+
+        // Long Idempotency-Key stays bounded <= 256 bytes and preserves distinct column suffixes.
+        let long_hdrs = vec![("Idempotency-Key".to_string(), "k".repeat(300))];
+        let k0 = derive_sql_query_shard_headers(&long_hdrs, 1, &stmts[0].col_suffix)
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+            .unwrap()
+            .1;
+        let k1 = derive_sql_query_shard_headers(&long_hdrs, 1, &stmts[1].col_suffix)
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+            .unwrap()
+            .1;
+        assert!(k0.len() <= 256 && k1.len() <= 256);
+        assert_ne!(k0, k1);
+    }
+
+    #[test]
+    fn dict_insert_1000_alternating_rows_sends_two_statements_with_col_hash_idempotency() {
+        let s0_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s0_addr = s0_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for stream in s0_listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 65536];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first_line = head.lines().next().unwrap_or("");
+                let resp_body = if first_line.starts_with("POST /api/v1/query ") {
+                    let mut cols = Vec::with_capacity(DICT_EVAL_BATCH_SIZE + 1);
+                    let mut row = BTreeMap::new();
+                    for i in 0..DICT_EVAL_BATCH_SIZE {
+                        let k = format!("v{i}");
+                        cols.push(JsonValue::String(k.clone()));
+                        row.insert(k, JsonValue::String("good".into()));
+                    }
+                    cols.push(JsonValue::String("t".into()));
+                    row.insert("t".into(), JsonValue::Int(1));
+                    let mut out = BTreeMap::new();
+                    out.insert("columns".into(), JsonValue::Array(cols));
+                    out.insert("row_count".into(), JsonValue::Int(1));
+                    out.insert("rows".into(), JsonValue::Array(vec![JsonValue::Object(row)]));
+                    JsonValue::Object(out).to_canonical_string()
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let s1_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s1_addr = s1_listener.local_addr().unwrap().to_string();
+        let s1_writes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let s1_writes_t = s1_writes.clone();
+        thread::spawn(move || {
+            for stream in s1_listener.incoming().flatten() {
+                let mut s = stream;
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && raw.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let hend = header_end.unwrap_or(raw.len());
+                let hdr_str = String::from_utf8_lossy(&raw[..hend]);
+                let first_line = hdr_str.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /api/v1/query ") {
+                    let idem = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("idempotency-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let body = String::from_utf8_lossy(&raw[hend..]).to_string();
+                    s1_writes_t.lock().unwrap().push((idem, body));
+                }
+                let resp_body = r#"{"columns":["status","affected_rows"],"row_count":1,"rows":[{"status":"INSERT","affected_rows":500}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let ring = parse_shard_spec(&format!("0=http://{s0_addr},1=http://{s1_addr}")).unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7900_0000_0000_0000u128 + i))
+            .find(|tid| {
+                ring.route(&canonical_shard_key(tid)).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find shard 1 trace");
+
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+        let tuples: Vec<String> = (0..1000usize)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("('{t_s1}', '{i:016x}', dictGet('labels', 'value', 'a'), 'gpt-4o')")
+                } else {
+                    format!("('{t_s1}', '{i:016x}', dictGet('labels', 'value', 'a'))")
+                }
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name, model) VALUES {}",
+            tuples.join(", ")
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let fwd_hdrs = vec![("Idempotency-Key".to_string(), "k-alt-1000".to_string())];
+        let resp = try_route_sql_insert(coord.state(), &req, &sql, &fwd_hdrs)
+            .expect("dict insert must be handled");
+        assert_eq!(
+            resp.status,
+            200,
+            "1000 alternating rows must succeed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+
+        let writes = s1_writes.lock().unwrap().clone();
+        assert_eq!(
+            writes.len(),
+            2,
+            "1000 alternating rows must send exactly 2 SQL statements to shard 1, got {}",
+            writes.len()
+        );
+        assert_ne!(
+            writes[0].0, writes[1].0,
+            "distinct column lists must produce distinct Idempotency-Keys"
+        );
+        assert!(
+            writes[0].0.starts_with("k-alt-1000:shard-1:c")
+                && writes[1].0.starts_with("k-alt-1000:shard-1:c"),
+            "Idempotency-Keys must carry column-list hash suffixes: {:?}",
+            writes.iter().map(|(k, _)| k).collect::<Vec<_>>()
+        );
+
+        // Sending only the shorter column shape produces the exact same Idempotency-Key as
+        // the second statement above (derived from column list, not statement position).
+        let short_sql = format!(
+            "INSERT INTO spans (trace_id, span_id, name, model) VALUES ('{t_s1}', '0000000000009999', dictGet('labels', 'value', 'a'))"
+        );
+        let resp2 = try_route_sql_insert(coord.state(), &req, &short_sql, &fwd_hdrs)
+            .expect("short dict insert must be handled");
+        assert_eq!(resp2.status, 200);
+        let writes_after = s1_writes.lock().unwrap().clone();
+        assert_eq!(writes_after.len(), 3);
+        assert_eq!(
+            writes_after[2].0, writes_after[1].0,
+            "same column list at position 0 must produce the same Idempotency-Key as at position 1"
+        );
     }
 
     #[test]

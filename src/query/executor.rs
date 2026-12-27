@@ -11216,24 +11216,29 @@ pub(crate) fn is_builtin_score_insert_table(table: &str) -> bool {
 /// Returns `true` when `expr` is a pure scalar expression that does not reference table columns,
 /// subqueries, window functions, or DB-resident dictionaries, so a coordinator can evaluate it
 /// once into a concrete JSON value before shard routing and Multi-Raft proposal.
-fn expr_is_stateless_for_insert(expr: &Expr) -> bool {
+/// When `allow_dict_fns` is `true`, `dictGet*` and `dictHas*` calls are also accepted so the
+/// coordinator can evaluate dictionary values on the first shard before routing each row.
+pub(crate) fn expr_is_stateless_for_insert(expr: &Expr, allow_dict_fns: bool) -> bool {
     match expr {
         Expr::Literal(_) => true,
         Expr::UnaryNeg(inner) | Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => {
-            expr_is_stateless_for_insert(inner)
+            expr_is_stateless_for_insert(inner, allow_dict_fns)
         }
         Expr::Cast { expr: inner, .. }
         | Expr::InList { expr: inner, .. }
-        | Expr::NotInList { expr: inner, .. } => expr_is_stateless_for_insert(inner),
+        | Expr::NotInList { expr: inner, .. } => {
+            expr_is_stateless_for_insert(inner, allow_dict_fns)
+        }
         Expr::Binary { left, right, .. } => {
-            expr_is_stateless_for_insert(left) && expr_is_stateless_for_insert(right)
+            expr_is_stateless_for_insert(left, allow_dict_fns)
+                && expr_is_stateless_for_insert(right, allow_dict_fns)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            expr_is_stateless_for_insert(expr)
-                && expr_is_stateless_for_insert(low)
-                && expr_is_stateless_for_insert(high)
+            expr_is_stateless_for_insert(expr, allow_dict_fns)
+                && expr_is_stateless_for_insert(low, allow_dict_fns)
+                && expr_is_stateless_for_insert(high, allow_dict_fns)
         }
         Expr::Case {
             operand,
@@ -11242,18 +11247,18 @@ fn expr_is_stateless_for_insert(expr: &Expr) -> bool {
         } => {
             operand
                 .as_deref()
-                .is_none_or(expr_is_stateless_for_insert)
-                && branches
-                    .iter()
-                    .all(|(c, r)| expr_is_stateless_for_insert(c) && expr_is_stateless_for_insert(r))
+                .is_none_or(|e| expr_is_stateless_for_insert(e, allow_dict_fns))
+                && branches.iter().all(|(c, r)| {
+                    expr_is_stateless_for_insert(c, allow_dict_fns)
+                        && expr_is_stateless_for_insert(r, allow_dict_fns)
+                })
                 && else_expr
                     .as_deref()
-                    .is_none_or(expr_is_stateless_for_insert)
+                    .is_none_or(|e| expr_is_stateless_for_insert(e, allow_dict_fns))
         }
         Expr::Function { name, args } => {
             let low = name.to_ascii_lowercase();
-            if low.starts_with("dictget")
-                || low.starts_with("dicthas")
+            if (!allow_dict_fns && (low.starts_with("dictget") || low.starts_with("dicthas")))
                 || matches!(
                     low.as_str(),
                     "currentuser"
@@ -11265,7 +11270,8 @@ fn expr_is_stateless_for_insert(expr: &Expr) -> bool {
             {
                 return false;
             }
-            args.iter().all(expr_is_stateless_for_insert)
+            args.iter()
+                .all(|a| expr_is_stateless_for_insert(a, allow_dict_fns))
         }
         Expr::Column(_)
         | Expr::JsonExtract { .. }
@@ -11289,7 +11295,7 @@ fn expr_is_stateless_for_insert(expr: &Expr) -> bool {
 /// `concat(...)`, casts, arithmetic, arrays, etc.). Returns `None` if the expression requires
 /// DB/dictionary state or fails evaluation.
 pub(crate) fn eval_stateless_insert_expr(expr: &Expr) -> Option<JsonValue> {
-    if !expr_is_stateless_for_insert(expr) {
+    if !expr_is_stateless_for_insert(expr, false) {
         return None;
     }
     if validate_temporal_fn_tz_args_in_expr(expr, false).is_err() {

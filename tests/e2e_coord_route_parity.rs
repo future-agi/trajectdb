@@ -2969,3 +2969,1115 @@ fn forest_refused() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn sql_insert_with_dict_get_routes_to_owner_shard_and_keeps_shard_parity() {
+    let dir = make_temp_dir("tdb_dict_insert_route");
+    let (s0, a0) = spawn_shard(&dir, "s0");
+    let (s1, a1) = spawn_shard(&dir, "s1");
+    let health = format!("127.0.0.1:{}", free_port());
+    let (c1, coord) = spawn_coord_with_health(&[a0.clone(), a1.clone()], &health, &[]);
+
+    let sql = |addr: &str, q: &str| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            json::JsonValue::String(q.into()).to_canonical_string()
+        );
+        http_request(addr, "POST", "/api/v1/query", &body)
+    };
+    let count_sql = |addr: &str, q: &str| -> i64 {
+        let (st, b) = sql(addr, q);
+        assert_eq!(st, 200, "count query on {addr} failed ({st}): {q} => {b}");
+        query_rows(&b)[0][0]
+            .parse::<i64>()
+            .unwrap_or_else(|e| panic!("non-integer count for {q}: {b} ({e})"))
+    };
+
+    // Determine one trace owned by shard 0 and distinct traces owned by shard 1.
+    let ring = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{a0},1=http://{a1}"
+    ))
+    .expect("parse 2-shard ring");
+    let mut s0_traces = Vec::new();
+    let mut s1_traces = Vec::new();
+    for i in 1u128..5000 {
+        let tid = format!("{:032x}", 0x7100_0000_0000_0000u128 + i);
+        let key = trajectdb::cluster::sharding::canonical_shard_key(&tid);
+        match ring.route(&key).map(|sg| sg.shard_id) {
+            Some(0) if s0_traces.len() < 4 => s0_traces.push(tid),
+            Some(1) if s1_traces.len() < 12 => s1_traces.push(tid),
+            _ => {}
+        }
+        if s0_traces.len() >= 4 && s1_traces.len() >= 12 {
+            break;
+        }
+    }
+    assert!(s0_traces.len() >= 4 && s1_traces.len() >= 12);
+
+    // 1. Set up TRAJECTDB() string & float dictionaries, plus a dictionary over a table
+    //    without a routing column (stored only on shard 0).
+    let (st, b) = sql(
+        &coord,
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY labels: {b}");
+    let (st, b) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        r#"{"rows":[{"key":"a","value":"good"},{"key":"b","value":"beta"}]}"#,
+    );
+    assert!((200..300).contains(&st), "upsert labels: {st} {b}");
+
+    let (st, b) = sql(
+        &coord,
+        "CREATE DICTIONARY weights (key String, score Float64) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY weights: {b}");
+    let (st, b) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/dictionaries/weights/rows",
+        r#"{"rows":[{"key":"w1","score":0.875}]}"#,
+    );
+    assert!((200..300).contains(&st), "upsert weights: {st} {b}");
+
+    let (st, b) = sql(
+        &coord,
+        "CREATE TABLE lookup_no_route (key String, label String) ENGINE=MergeTree ORDER BY key",
+    );
+    assert_eq!(st, 200, "CREATE TABLE lookup_no_route: {b}");
+    let (st, b) = sql(
+        &coord,
+        "INSERT INTO lookup_no_route (key, label) VALUES ('k1', 'only_on_shard0')",
+    );
+    assert_eq!(st, 200, "INSERT lookup_no_route: {b}");
+    assert_eq!(count_sql(&a0, "SELECT count() FROM lookup_no_route"), 1);
+    assert_eq!(count_sql(&a1, "SELECT count() FROM lookup_no_route"), 0);
+    let (st, b) = sql(
+        &coord,
+        "CREATE DICTIONARY tbl_labels (key String, label String) PRIMARY KEY key SOURCE(TRAJECTDB(TABLE 'lookup_no_route')) LAYOUT(HASHED())",
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY tbl_labels: {b}");
+
+    // 2. Trigger for spans (trace owned by shard 1).
+    let t_span = &s1_traces[0];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_span}', '0000000000000101', dictGet('labels', 'value', 'a'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT spans dictGet: {b}");
+    assert_eq!(
+        count_sql(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{t_span}'")),
+        0,
+        "span owned by shard 1 must not be stored on shard 0"
+    );
+    assert_eq!(
+        count_sql(&a1, &format!("SELECT count() FROM spans WHERE trace_id = '{t_span}'")),
+        1,
+        "span owned by shard 1 must be stored on shard 1"
+    );
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT name FROM spans WHERE trace_id = '{t_span}'"),
+    );
+    assert_eq!(st, 200, "read span via coord: {b}");
+    assert_eq!(query_rows(&b), vec![vec!["good".to_string()]]);
+
+    // 3. Trigger for scores (trace owned by shard 1).
+    let t_score = &s1_traces[1];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_score}', 'q1', 0.9, dictGet('labels', 'value', 'a'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT scores dictGet: {b}");
+    assert_eq!(
+        count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_score}'")),
+        0,
+        "score owned by shard 1 must not be stored on shard 0"
+    );
+    assert_eq!(
+        count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_score}'")),
+        1,
+        "score owned by shard 1 must be stored on shard 1"
+    );
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT comment FROM scores WHERE trace_id = '{t_score}' AND name = 'q1'"),
+    );
+    assert_eq!(st, 200, "read score via coord: {b}");
+    assert_eq!(query_rows(&b), vec![vec!["good".to_string()]]);
+
+    // 4. Trigger for annotations (trace owned by shard 1).
+    let t_ann = &s1_traces[2];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO annotations (trace_id, name, value, comment) VALUES ('{t_ann}', 'ann1', 0.5, dictGet('labels', 'value', 'b'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT annotations dictGet: {b}");
+    assert_eq!(
+        count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_ann}'")),
+        0,
+        "annotation owned by shard 1 must not be stored on shard 0"
+    );
+    assert_eq!(
+        count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_ann}'")),
+        1,
+        "annotation owned by shard 1 must be stored on shard 1"
+    );
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT comment FROM scores WHERE trace_id = '{t_ann}' AND name = 'ann1'"),
+    );
+    assert_eq!(st, 200, "read annotation via coord: {b}");
+    assert_eq!(query_rows(&b), vec![vec!["beta".to_string()]]);
+
+    // 5. Two rows, two owners in one statement.
+    let t_two_0 = &s0_traces[0];
+    let t_two_1 = &s1_traces[3];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_two_0}', 'q_two', 0.4, dictGet('labels', 'value', 'a')), ('{t_two_1}', 'q_two', 0.6, dictGet('labels', 'value', 'b'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT two rows two owners: {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_two_0}'")), 1);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_two_0}'")), 0);
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_two_1}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_two_1}'")), 1);
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT comment FROM scores WHERE trace_id = '{t_two_0}'"),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&b), vec![vec!["good".to_string()]]);
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT comment FROM scores WHERE trace_id = '{t_two_1}'"),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&b), vec![vec!["beta".to_string()]]);
+
+    // 6. dictGetFloat64 into value.
+    let t_float = &s1_traces[4];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value) VALUES ('{t_float}', 'q_float', dictGetFloat64('weights', 'score', 'w1'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT dictGetFloat64: {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_float}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_float}'")), 1);
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT value_num FROM scores WHERE trace_id = '{t_float}' AND name = 'q_float'"),
+    );
+    assert_eq!(st, 200, "read float score: {b}");
+    let got_val: f64 = query_rows(&b)[0][0].parse().expect("parse float score");
+    assert!((got_val - 0.875).abs() < 1e-9, "expected 0.875, got {got_val}");
+
+    // 7. Dictionary over a table without routing column (populated only on shard 0).
+    let t_tbl_dict = &s1_traces[5];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_tbl_dict}', 'q_tbl', 0.7, dictGet('tbl_labels', 'label', 'k1'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT table-backed dict: {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_tbl_dict}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_tbl_dict}'")), 1);
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT comment FROM scores WHERE trace_id = '{t_tbl_dict}' AND name = 'q_tbl'"),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&b), vec![vec!["only_on_shard0".to_string()]]);
+
+    // 8. As today: now() in start_ns (nanoseconds, not seconds) + toString(123) as span_id.
+    let t_now = &s1_traces[6];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, start_ns) VALUES ('{t_now}', toString(123), dictGet('labels', 'value', 'a'), now())"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT spans now() + toString(123): {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{t_now}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM spans WHERE trace_id = '{t_now}'")), 1);
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT span_id, name, start_ns FROM spans WHERE trace_id = '{t_now}'"),
+    );
+    assert_eq!(st, 200, "read now/toString span: {b}");
+    let rows = query_rows(&b);
+    assert_eq!(rows.len(), 1, "expected 1 row: {b}");
+    assert_eq!(rows[0][0], "123", "toString(123) must stay string '123': {b}");
+    assert_eq!(rows[0][1], "good", "dictGet value mismatch: {b}");
+    let start_ns: i64 = rows[0][2].parse().expect("parse start_ns");
+    assert!(
+        start_ns > 1_000_000_000_000_000_000,
+        "now() in start_ns must be in nanoseconds, got {start_ns}"
+    );
+
+    // 9. As today: mixed-case column Trace_ID.
+    let t_case = &s1_traces[7];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO spans (Trace_ID, Span_ID, Name) VALUES ('{t_case}', '0000000000000109', dictGet('labels', 'value', 'b'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT spans Trace_ID: {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{t_case}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM spans WHERE trace_id = '{t_case}'")), 1);
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT name FROM spans WHERE trace_id = '{t_case}'"),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&b), vec![vec!["beta".to_string()]]);
+
+    // 10. As today: unknown score source 'my_tool' becomes HEURISTIC.
+    let t_src = &s1_traces[8];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, source, comment) VALUES ('{t_src}', 'q_src', 0.8, 'my_tool', dictGet('labels', 'value', 'a'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT scores source 'my_tool': {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_src}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_src}'")), 1);
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT source, comment FROM scores WHERE trace_id = '{t_src}' AND name = 'q_src'"),
+    );
+    assert_eq!(st, 200, "read source 'my_tool': {b}");
+    assert_eq!(
+        query_rows(&b),
+        vec![vec!["HEURISTIC".to_string(), "good".to_string()]]
+    );
+
+    // 11. As today: same span twice replaces -> 1 row on owner.
+    let t_dup_span = &s1_traces[9];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_dup_span}', '0000000000000111', dictGet('labels', 'value', 'a'))"
+        ),
+    );
+    assert_eq!(st, 200, "first span insert: {b}");
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_dup_span}', '0000000000000111', dictGet('labels', 'value', 'b'))"
+        ),
+    );
+    assert_eq!(st, 200, "second span insert: {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{t_dup_span}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM spans WHERE trace_id = '{t_dup_span}'")), 1);
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT name FROM spans WHERE trace_id = '{t_dup_span}'"),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&b), vec![vec!["beta".to_string()]]);
+
+    // 12. As today: same score twice (no own ID, no Idempotency-Key) -> 2 rows on owner.
+    let t_dup_score = &s1_traces[10];
+    let dup_score_sql = format!(
+        "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_dup_score}', 'q_dup', 0.9, dictGet('labels', 'value', 'a'))"
+    );
+    let (st, b) = sql(&coord, &dup_score_sql);
+    assert_eq!(st, 200, "first score insert: {b}");
+    let (st, b) = sql(&coord, &dup_score_sql);
+    assert_eq!(st, 200, "second score insert: {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_dup_score}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_dup_score}'")), 2);
+
+    // 13. As today: customer table named eval_results stays as customer table.
+    let (st, b) = sql(
+        &coord,
+        "CREATE TABLE eval_results (k String, v String) ENGINE=MergeTree ORDER BY k",
+    );
+    assert_eq!(st, 200, "CREATE TABLE eval_results: {b}");
+    let (st, b) = sql(
+        &coord,
+        "INSERT INTO eval_results (k, v) VALUES ('r1', dictGet('labels', 'value', 'a'))",
+    );
+    assert_eq!(st, 200, "INSERT customer eval_results: {b}");
+    let (st, b) = sql(&coord, "SELECT k, v FROM eval_results");
+    assert_eq!(st, 200, "SELECT customer eval_results: {b}");
+    assert_eq!(
+        query_rows(&b),
+        vec![vec!["r1".to_string(), "good".to_string()]]
+    );
+
+    // 14. Additional aliases (observations, tracer_observation_span), dictHas, error stores nothing,
+    //     and >200 dictionary expressions chunked 200 at a time.
+    let t_obs = &s1_traces[11];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO observations (trace_id, span_id, name, step_index) VALUES ('{t_obs}', '0000000000000114', dictGet('labels', 'value', 'a'), dictHas('labels', 'a'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT observations dictGet+dictHas: {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{t_obs}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM spans WHERE trace_id = '{t_obs}'")), 1);
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT name, step_index FROM spans WHERE trace_id = '{t_obs}'"),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&b), vec![vec!["good".to_string(), "1".to_string()]]);
+
+    // Error on dictionary lookup must store nothing on any shard.
+    let t_err = &s0_traces[1];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_err}', 'q_err', 0.5, dictGet('nonexistent_dict', 'value', 'a'))"
+        ),
+    );
+    assert_ne!(st, 200, "missing dictionary must fail, got 200: {b}");
+    assert_eq!(count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_err}'")), 0);
+    assert_eq!(count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_err}'")), 0);
+
+    // >200 dictionary values in one INSERT (205 rows -> 200 + 5 chunks) route each row to its owner.
+    let t_batch_0 = &s0_traces[2];
+    let t_batch_1 = &s1_traces[0];
+    let mut tuples = Vec::with_capacity(205);
+    let mut expect_s0 = 0i64;
+    let mut expect_s1 = 0i64;
+    for i in 0..205usize {
+        let (tid, key) = if i % 2 == 0 {
+            expect_s0 += 1;
+            (t_batch_0.as_str(), "a")
+        } else {
+            expect_s1 += 1;
+            (t_batch_1.as_str(), "b")
+        };
+        tuples.push(format!(
+            "('{tid}', 'q_chunk_{i}', 0.5, dictGet('labels', 'value', '{key}'))"
+        ));
+    }
+    let chunk_sql = format!(
+        "INSERT INTO scores (trace_id, name, value, comment) VALUES {}",
+        tuples.join(", ")
+    );
+    let (st, b) = sql(&coord, &chunk_sql);
+    assert_eq!(st, 200, "205-row chunked dictGet INSERT failed: {b}");
+    assert_eq!(
+        count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_batch_0}' AND name LIKE 'q_chunk_%'")),
+        expect_s0
+    );
+    assert_eq!(
+        count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_batch_0}' AND name LIKE 'q_chunk_%'")),
+        0
+    );
+    assert_eq!(
+        count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_batch_1}' AND name LIKE 'q_chunk_%'")),
+        0
+    );
+    assert_eq!(
+        count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_batch_1}' AND name LIKE 'q_chunk_%'")),
+        expect_s1
+    );
+
+    drop(c1);
+    drop(s1);
+    drop(s0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sql_insert_dict_get_plain_partial_span_annotator_and_uuid() {
+    let dir = make_temp_dir("tdb_dict_insert_r2_plain");
+    let (s0, a0) = spawn_shard(&dir, "s0");
+    let (s1, a1) = spawn_shard(&dir, "s1");
+    let health = format!("127.0.0.1:{}", free_port());
+    let (c1, coord) = spawn_coord_with_health(&[a0.clone(), a1.clone()], &health, &[]);
+
+    let sql_hdrs = |addr: &str, q: &str, hdrs: &[(&str, &str)]| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            json::JsonValue::String(q.into()).to_canonical_string()
+        );
+        let (st, _, bytes) = http_raw(addr, "POST", "/api/v1/query", hdrs, body.as_bytes());
+        (st, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let sql = |addr: &str, q: &str| sql_hdrs(addr, q, &[]);
+    let count_sql = |addr: &str, q: &str| -> i64 {
+        let (st, b) = sql(addr, q);
+        assert_eq!(st, 200, "count query on {addr} failed ({st}): {q} => {b}");
+        query_rows(&b)[0][0].parse::<i64>().unwrap()
+    };
+
+    let ring = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{a0},1=http://{a1}"
+    ))
+    .expect("parse 2-shard ring");
+    let mut s1_traces = Vec::new();
+    for i in 1u128..5000 {
+        let tid = format!("{:032x}", 0x7900_0000_0000_0000u128 + i);
+        let key = trajectdb::cluster::sharding::canonical_shard_key(&tid);
+        if ring.route(&key).map(|sg| sg.shard_id) == Some(1) {
+            s1_traces.push(tid);
+            if s1_traces.len() >= 4 {
+                break;
+            }
+        }
+    }
+    assert!(s1_traces.len() >= 4);
+
+    let (st, b) = sql(
+        &coord,
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY labels: {b}");
+    let (st, b) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        r#"{"rows":[{"key":"a","value":"good"},{"key":"b","value":"beta"}]}"#,
+    );
+    assert!((200..300).contains(&st), "upsert labels: {st} {b}");
+
+    // 1. Plain shards, owner != shard 0: full span, then dictGet INSERT naming only `name` ->
+    //    every other column stays unchanged, one row on owner shard 1.
+    let t_part = &s1_traces[0];
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, model, input_tokens, output_tokens, cost_usd, user_id, status, start_ns)              VALUES ('{t_part}', '0000000000000501', 'orig', 'gpt-4o', 100, 42, 0.25, 'u_keep', 'OK', 1760000000000000000)"
+        ),
+    );
+    assert_eq!(st, 200, "full span insert: {b}");
+
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_part}', '0000000000000501', dictGet('labels', 'value', 'a'))"
+        ),
+    );
+    assert_eq!(st, 200, "partial dictGet span update: {b}");
+    assert_eq!(
+        count_sql(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{t_part}'")),
+        0,
+        "span owned by shard 1 must not land on shard 0"
+    );
+    assert_eq!(
+        count_sql(&a1, &format!("SELECT count() FROM spans WHERE trace_id = '{t_part}'")),
+        1,
+        "partial dictGet span update must keep one row on shard 1"
+    );
+    let (st, b) = sql(
+        &coord,
+        &format!(
+            "SELECT name, model, input_tokens, output_tokens, cost_usd, user_id, status, start_ns              FROM spans WHERE trace_id = '{t_part}'"
+        ),
+    );
+    assert_eq!(st, 200, "read updated span: {b}");
+    let rows = query_rows(&b);
+    assert_eq!(rows.len(), 1, "expected 1 merged span: {b}");
+    assert_eq!(rows[0][0], "good", "name must update to dictGet value: {b}");
+    assert_eq!(rows[0][1], "gpt-4o", "model must stay unchanged: {b}");
+    assert_eq!(rows[0][2], "100", "input_tokens must stay unchanged: {b}");
+    assert_eq!(rows[0][3], "42", "output_tokens must stay unchanged: {b}");
+    let cost: f64 = rows[0][4].parse().expect("parse cost_usd");
+    assert!((cost - 0.25).abs() < 1e-9, "cost_usd must stay unchanged: {b}");
+    assert_eq!(rows[0][5], "u_keep", "user_id must stay unchanged: {b}");
+    assert_eq!(rows[0][6], "OK", "status must stay unchanged: {b}");
+    assert_eq!(rows[0][7], "1760000000000000000", "start_ns must stay unchanged: {b}");
+
+    // 2. Same `annotator_id` with two different Idempotency-Key headers -> one row, second value.
+    let t_ann = &s1_traces[1];
+    let (st, b) = sql_hdrs(
+        &coord,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, annotator_id, comment)              VALUES ('{t_ann}', 'q_ann', 0.2, 'alice', dictGet('labels', 'value', 'a'))"
+        ),
+        &[("Idempotency-Key", "k-ann-first")],
+    );
+    assert_eq!(st, 200, "first annotator score insert: {b}");
+    let (st, b) = sql_hdrs(
+        &coord,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, annotator_id, comment)              VALUES ('{t_ann}', 'q_ann', 0.9, 'alice', dictGet('labels', 'value', 'b'))"
+        ),
+        &[("Idempotency-Key", "k-ann-second")],
+    );
+    assert_eq!(st, 200, "second annotator score insert: {b}");
+    assert_eq!(
+        count_sql(&a0, &format!("SELECT count() FROM scores WHERE trace_id = '{t_ann}'")),
+        0
+    );
+    assert_eq!(
+        count_sql(&a1, &format!("SELECT count() FROM scores WHERE trace_id = '{t_ann}'")),
+        1,
+        "same annotator_id with two different Idempotency-Key headers must replace into 1 row"
+    );
+    let (st, b) = sql(
+        &coord,
+        &format!("SELECT value_num, comment FROM scores WHERE trace_id = '{t_ann}' AND name = 'q_ann'"),
+    );
+    assert_eq!(st, 200, "read annotator score: {b}");
+    let srows = query_rows(&b);
+    assert_eq!(srows.len(), 1, "expected 1 score row: {b}");
+    let val: f64 = srows[0][0].parse().expect("parse score value_num");
+    assert!((val - 0.9).abs() < 1e-9, "expected second value 0.9, got {val}: {b}");
+    assert_eq!(srows[0][1], "beta", "expected second dictGet comment 'beta': {b}");
+
+    // 3. `generateUUIDv4()` as trace_id on 2 shards: every generated row lands ONLY on its owner.
+    let mut saw_s0 = false;
+    let mut saw_s1 = false;
+    let mut uuid_traces = Vec::new();
+    for i in 0..32usize {
+        let sid = format!("00000000000009{i:02}");
+        let (st, b) = sql(
+            &coord,
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name) VALUES (generateUUIDv4(), '{sid}', dictGet('labels', 'value', 'a'))"
+            ),
+        );
+        assert_eq!(st, 200, "generateUUIDv4 dictGet INSERT #{i}: {b}");
+        let (st, qb) = sql(
+            &coord,
+            &format!("SELECT trace_id, name FROM spans WHERE span_id = '{sid}'"),
+        );
+        assert_eq!(st, 200, "query generated uuid span #{i}: {qb}");
+        let qrows = query_rows(&qb);
+        assert_eq!(qrows.len(), 1, "expected 1 row for span_id={sid}: {qb}");
+        assert_eq!(qrows[0][1], "good");
+        let tid = qrows[0][0].clone();
+        let owner = ring
+            .route(&trajectdb::cluster::sharding::canonical_shard_key(&tid))
+            .map(|sg| sg.shard_id)
+            .expect("owner shard");
+        if owner == 0 {
+            saw_s0 = true;
+        } else {
+            saw_s1 = true;
+        }
+        uuid_traces.push((tid, owner));
+        if saw_s0 && saw_s1 && uuid_traces.len() >= 8 {
+            break;
+        }
+    }
+    assert!(saw_s0 && saw_s1, "expected generated UUIDs across both shards");
+    for (tid, owner) in uuid_traces {
+        let c0 = count_sql(&a0, &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'"));
+        let c1_cnt = count_sql(&a1, &format!("SELECT count() FROM spans WHERE trace_id = '{tid}'"));
+        if owner == 0 {
+            assert_eq!((c0, c1_cnt), (1, 0), "UUID trace {tid} must be on shard 0 only");
+        } else {
+            assert_eq!((c0, c1_cnt), (0, 1), "UUID trace {tid} must be on shard 1 only");
+        }
+    }
+
+    drop(c1);
+    drop(s1);
+    drop(s0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sql_insert_dict_get_plain_custom_policy_obs_role_and_key_project_scope() {
+    let dir = make_temp_dir("tdb_dict_insert_r2_rbac_scope");
+
+    let spawn_shard_with_keys = |name: &str, keys_path: &str| -> (ChildGuard, String) {
+        let addr = format!("127.0.0.1:{}", free_port());
+        let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+            .args([
+                "serve",
+                "--bind",
+                &addr,
+                "--data",
+                dir.join(name).to_str().unwrap(),
+                "--api-keys-file",
+                keys_path,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn keyed shard");
+        wait_ready(&addr, Duration::from_secs(30));
+        (ChildGuard(child), addr)
+    };
+    let sql_hdrs = |addr: &str, q: &str, hdrs: &[(&str, &str)]| -> (u16, String) {
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            json::JsonValue::String(q.into()).to_canonical_string()
+        );
+        let (st, _, bytes) = http_raw(addr, "POST", "/api/v1/query", hdrs, body.as_bytes());
+        (st, String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    // Part A: Policy on custom column (`team = 'eng'`) -> 403 for 'ops', 200 for 'eng';
+    //         Role with ONLY `tracer_observation_span` -> 200.
+    let keys_a = dir.join("keys_a.txt");
+    std::fs::write(
+        &keys_a,
+        "admin:k_admin_a\nteam_writer:k_team_a\nobs_only:k_obs_a\n",
+    )
+    .expect("write keys_a");
+    let keys_a_str = keys_a.to_str().unwrap().to_string();
+    let (sa0, aa0) = spawn_shard_with_keys("sa0", &keys_a_str);
+    let (sa1, aa1) = spawn_shard_with_keys("sa1", &keys_a_str);
+    let health_a = format!("127.0.0.1:{}", free_port());
+    let (ca, coord_a) = spawn_coord_with_health(
+        &[aa0.clone(), aa1.clone()],
+        &health_a,
+        &["--api-keys-file", &keys_a_str],
+    );
+
+    let ring_a = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{aa0},1=http://{aa1}"
+    ))
+    .unwrap();
+    let mut s1_a = Vec::new();
+    for i in 1u128..5000 {
+        let tid = format!("{:032x}", 0x7a00_0000_0000_0000u128 + i);
+        if ring_a
+            .route(&trajectdb::cluster::sharding::canonical_shard_key(&tid))
+            .map(|sg| sg.shard_id)
+            == Some(1)
+        {
+            s1_a.push(tid);
+            if s1_a.len() >= 3 {
+                break;
+            }
+        }
+    }
+    let admin_a = [("X-API-Key", "k_admin_a")];
+    let team_a = [("X-API-Key", "k_team_a")];
+    let obs_a = [("X-API-Key", "k_obs_a")];
+
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+        &admin_a,
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY: {b}");
+    let (st, _, rb) = http_raw(
+        &coord_a,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        &admin_a,
+        br#"{"rows":[{"key":"a","value":"good"}]}"#,
+    );
+    assert!((200..300).contains(&st), "dict rows: {st} {}", String::from_utf8_lossy(&rb));
+
+    for ddl in [
+        "GRANT SELECT, INSERT ON spans TO team_writer",
+        "GRANT SELECT, INSERT ON scores TO team_writer",
+        "CREATE POLICY p_team ON spans FOR team_writer USING (team = 'eng')",
+        "CREATE POLICY p_team_scores ON scores FOR team_writer USING (tenant_id = 'eng')",
+        "REVOKE ALL ON * FROM obs_only",
+        "GRANT SELECT ON labels TO obs_only",
+        "GRANT INSERT ON tracer_observation_span TO obs_only",
+    ] {
+        let (st, b) = sql_hdrs(&coord_a, ddl, &admin_a);
+        assert_eq!(st, 200, "DDL '{ddl}': {b}");
+    }
+
+    let t_pol = &s1_a[0];
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, team) VALUES ('{t_pol}', '0000000000000601', dictGet('labels', 'value', 'a'), 'ops')"
+        ),
+        &team_a,
+    );
+    assert_eq!(st, 403, "custom-column policy must reject team='ops' with 403, got {st}: {b}");
+    for addr in [&aa0, &aa1] {
+        let (st, qb) = sql_hdrs(
+            addr,
+            &format!("SELECT count() FROM spans WHERE trace_id = '{t_pol}'"),
+            &admin_a,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(query_rows(&qb), vec![vec!["0".to_string()]]);
+    }
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, team) VALUES ('{t_pol}', '0000000000000602', dictGet('labels', 'value', 'a'), 'eng')"
+        ),
+        &team_a,
+    );
+    assert_eq!(st, 200, "custom-column policy must allow team='eng': {b}");
+    let (st, qb) = sql_hdrs(
+        &aa1,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_pol}'"),
+        &admin_a,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&qb), vec![vec!["1".to_string()]]);
+
+    // Role with ONLY `tracer_observation_span` grant succeeds with 200 on owner shard 1.
+    let t_obs = &s1_a[1];
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO tracer_observation_span (trace_id, span_id, name) VALUES ('{t_obs}', '0000000000000603', dictGet('labels', 'value', 'a'))"
+        ),
+        &obs_a,
+    );
+    assert_eq!(
+        st, 200,
+        "role granted only tracer_observation_span must succeed with 200: {b}"
+    );
+    let (st, qb0) = sql_hdrs(
+        &aa0,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_obs}'"),
+        &admin_a,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&qb0), vec![vec!["0".to_string()]]);
+    let (st, qb1) = sql_hdrs(
+        &aa1,
+        &format!("SELECT name FROM spans WHERE trace_id = '{t_obs}'"),
+        &admin_a,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&qb1), vec![vec!["good".to_string()]]);
+
+    // Two score rows for one owner shard, annotator_id only in the first,
+    // policy refuses the second -> single statement -> 403 and NOTHING stored on shard 1.
+    let t_sc_atomic = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7a50_0000_0000_0000u128 + i))
+        .find(|tid| {
+            ring_a
+                .route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .expect("find shard 1 trace for atomic mixed annotator_id score test");
+    // Seed a visible span on shard 1 for `team_writer` so row 1 genuinely passes score RLS
+    // and only row 2 violates `p_team_scores`.
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, team, tenant_id) VALUES ('{t_sc_atomic}', '0000000000000640', 'seed', 'eng', 'eng')"
+        ),
+        &team_a,
+    );
+    assert_eq!(st, 200, "seed visible span for score RLS test: {b}");
+    for second_ann in ["NULL", "''"] {
+        let (st, b) = sql_hdrs(
+            &coord_a,
+            &format!(
+                "INSERT INTO scores (trace_id, name, value, comment, annotator_id, tenant_id) \
+                 VALUES ('{t_sc_atomic}', 'q_one', 0.9, dictGet('labels', 'value', 'a'), 'ann_1', 'eng'), \
+                        ('{t_sc_atomic}', 'q_two', 0.8, dictGet('labels', 'value', 'a'), {second_ann}, 'ops')"
+            ),
+            &team_a,
+        );
+        assert_eq!(
+            st, 403,
+            "mixed annotator_id score batch with refused 2nd row ({second_ann}) must return 403: {b}"
+        );
+        let (st, qb1) = sql_hdrs(
+            &aa1,
+            &format!("SELECT count() FROM scores WHERE trace_id = '{t_sc_atomic}'"),
+            &admin_a,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            query_rows(&qb1),
+            vec![vec!["0".to_string()]],
+            "nothing must be stored when mixed annotator_id score batch is refused ({second_ann}): {qb1}"
+        );
+    }
+    // Verify the fixed ID from EvalScore::from_json is preserved when a mixed annotator_id batch succeeds:
+    // inserting row 1 again with annotator_id='ann_1' replaces row 1 (total remains 2, not 3).
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment, annotator_id, tenant_id) \
+             VALUES ('{t_sc_atomic}', 'q_fixed', 0.9, dictGet('labels', 'value', 'a'), 'ann_1', 'eng'), \
+                    ('{t_sc_atomic}', 'q_rand', 0.8, dictGet('labels', 'value', 'a'), NULL, 'eng')"
+        ),
+        &team_a,
+    );
+    assert_eq!(st, 200, "allowed mixed annotator_id score batch must succeed: {b}");
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment, annotator_id, tenant_id) \
+             VALUES ('{t_sc_atomic}', 'q_fixed', 0.95, dictGet('labels', 'value', 'a'), 'ann_1', 'eng')"
+        ),
+        &team_a,
+    );
+    assert_eq!(st, 200, "repeat fixed annotator_id score must succeed: {b}");
+    let (st, qb1) = sql_hdrs(
+        &aa1,
+        &format!("SELECT count() FROM scores WHERE trace_id = '{t_sc_atomic}'"),
+        &admin_a,
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        query_rows(&qb1),
+        vec![vec!["2".to_string()]],
+        "fixed annotator_id row must retain its deterministic EvalScore::from_json score_id: {qb1}"
+    );
+
+    // Two span rows for one owner shard with a shorter second row, policy refuses
+    // the second -> 403, partial_commit: true, and shard 1 named in committed_shards.
+    let t_sp_partial = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7a60_0000_0000_0000u128 + i))
+        .find(|tid| {
+            ring_a
+                .route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .expect("find shard 1 trace for partial-commit shorter span row test");
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, team, model) \
+             VALUES ('{t_sp_partial}', '0000000000000651', dictGet('labels', 'value', 'a'), 'eng', 'gpt-4o'), \
+                    ('{t_sp_partial}', '0000000000000652', dictGet('labels', 'value', 'a'), 'ops')"
+        ),
+        &team_a,
+    );
+    assert_eq!(
+        st, 403,
+        "shorter second span row refused by policy must return 403: {b}"
+    );
+    let err_v = json::parse(&b).expect("partial commit error response must be JSON");
+    assert_eq!(
+        err_v.get("partial_commit").and_then(|v| v.as_bool()),
+        Some(true),
+        "partial_commit must be true when first statement on shard 1 already committed: {b}"
+    );
+    let committed: Vec<i64> = err_v
+        .get("committed_shards")
+        .and_then(|v| v.as_array())
+        .expect("committed_shards array")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    assert!(
+        committed.contains(&1),
+        "shard 1 must be named in committed_shards: {b}"
+    );
+
+    // Same-ID ordering across two different column shapes:
+    // Row 0 (4 cols, s0), Row 1 (3 cols, s1 -> 'first'), Row 2 (4 cols, s1 -> 'good', model='m2').
+    // Row 2 must stay after Row 1 so s1 ends up with name='good' and model='m2'.
+    let t_order = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7a70_0000_0000_0000u128 + i))
+        .find(|tid| {
+            ring_a
+                .route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .expect("find shard 1 trace for same-ID ordering test");
+    let (st, b) = sql_hdrs(
+        &coord_a,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, model) \
+             VALUES ('{t_order}', '0000000000000660', 'other', 'm0'), \
+                    ('{t_order}', '0000000000000661', 'first'), \
+                    ('{t_order}', '0000000000000661', dictGet('labels', 'value', 'a'), 'm2')"
+        ),
+        &admin_a,
+    );
+    assert_eq!(st, 200, "same-ID cross-group ordering insert must succeed: {b}");
+    let (st, qb1) = sql_hdrs(
+        &aa1,
+        &format!(
+            "SELECT name, model FROM spans WHERE trace_id = '{t_order}' AND span_id = '0000000000000661'"
+        ),
+        &admin_a,
+    );
+    assert_eq!(st, 200, "read ordered span on shard 1: {qb1}");
+    assert_eq!(
+        query_rows(&qb1),
+        vec![vec!["good".to_string(), "m2".to_string()]],
+        "later write for same span_id across column groups must win: {qb1}"
+    );
+
+    drop(ca);
+    drop(sa1);
+    drop(sa0);
+
+    // Part B: Key `t:K:project_id=P1` on coordinator, shards WITHOUT keys ->
+    //         span and score with dictGet are stored as `P1` on owner shard 1.
+    let keys_b = dir.join("keys_b.txt");
+    std::fs::write(&keys_b, "admin:k_admin_b\nt:K:project_id=P1\n").expect("write keys_b");
+    let keys_b_str = keys_b.to_str().unwrap().to_string();
+    let (sb0, ab0) = spawn_shard(&dir, "sb0");
+    let (sb1, ab1) = spawn_shard(&dir, "sb1");
+    let health_b = format!("127.0.0.1:{}", free_port());
+    let (cb, coord_b) = spawn_coord_with_health(
+        &[ab0.clone(), ab1.clone()],
+        &health_b,
+        &["--api-keys-file", &keys_b_str],
+    );
+
+    let ring_b = trajectdb::cluster::coordinator::parse_shard_spec(&format!(
+        "0=http://{ab0},1=http://{ab1}"
+    ))
+    .unwrap();
+    let t_p1 = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7b00_0000_0000_0000u128 + i))
+        .find(|tid| {
+            ring_b
+                .route(&trajectdb::cluster::sharding::canonical_shard_key(tid))
+                .map(|sg| sg.shard_id)
+                == Some(1)
+        })
+        .expect("find shard 1 trace for P1");
+
+    let admin_b = [("X-API-Key", "k_admin_b")];
+    let tenant_k = [("X-API-Key", "K")];
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+        &admin_b,
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY labels (Part B): {b}");
+    let (st, _, rb) = http_raw(
+        &coord_b,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        &admin_b,
+        br#"{"rows":[{"key":"a","value":"good"}]}"#,
+    );
+    assert!((200..300).contains(&st), "dict rows (Part B): {st} {}", String::from_utf8_lossy(&rb));
+
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name) VALUES ('{t_p1}', '0000000000000701', dictGet('labels', 'value', 'a'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 200, "key K span dictGet insert: {b}");
+
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_p1}', 'q_p1', 0.9, dictGet('labels', 'value', 'a'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 200, "key K score dictGet insert: {b}");
+
+    // Empty or NULL project_id inside user's `attributes` map must NOT lose the key's P1,
+    // and must preserve all other keys in the map.
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, attributes) \
+             VALUES ('{t_p1}', '0000000000000711', dictGet('labels', 'value', 'a'), map('project_id', NULL, 'keep', 'from_null'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 200, "map('project_id', NULL) span dictGet insert: {b}");
+
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, attributes) \
+             VALUES ('{t_p1}', '0000000000000712', dictGet('labels', 'value', 'a'), map('project_id', '', 'keep', 'from_empty'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 200, "map('project_id', '') span dictGet insert: {b}");
+
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, attributes) \
+             VALUES ('{t_p1}', '0000000000000713', dictGet('labels', 'value', 'a'), map('keep', 'no_proj'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 200, "map without project_id span dictGet insert: {b}");
+
+    // Cross-tenant P2 (both top-level and inside attributes) must be rejected with 403.
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, project_id) VALUES ('{t_p1}', '0000000000000702', dictGet('labels', 'value', 'a'), 'P2')"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 403, "cross-tenant P2 span must be refused 403: {b}");
+    let (st, b) = sql_hdrs(
+        &coord_b,
+        &format!(
+            "INSERT INTO spans (trace_id, span_id, name, attributes) VALUES ('{t_p1}', '0000000000000703', dictGet('labels', 'value', 'a'), map('project_id', 'P2'))"
+        ),
+        &tenant_k,
+    );
+    assert_eq!(st, 403, "cross-tenant P2 in attributes must be refused 403: {b}");
+
+    // Verify directly on shard 1 (shards have no keys) that BOTH span and score are stored as P1.
+    let (st, qb0) = sql_hdrs(
+        &ab0,
+        &format!("SELECT count() FROM spans WHERE trace_id = '{t_p1}'"),
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&qb0), vec![vec!["0".to_string()]]);
+    let (st, qb1) = sql_hdrs(
+        &ab1,
+        &format!(
+            "SELECT span_id, name, project_id, attributes['keep'] FROM spans WHERE trace_id = '{t_p1}' ORDER BY span_id"
+        ),
+        &[],
+    );
+    assert_eq!(st, 200, "read P1 spans on shard 1: {qb1}");
+    assert_eq!(
+        query_rows(&qb1),
+        vec![
+            vec!["0000000000000701".to_string(), "good".to_string(), "P1".to_string(), "null".to_string()],
+            vec!["0000000000000711".to_string(), "good".to_string(), "P1".to_string(), "from_null".to_string()],
+            vec!["0000000000000712".to_string(), "good".to_string(), "P1".to_string(), "from_empty".to_string()],
+            vec!["0000000000000713".to_string(), "good".to_string(), "P1".to_string(), "no_proj".to_string()],
+        ],
+        "all spans (including map('project_id', NULL) and map('project_id', '')) must be stored with project_id=P1 on owner shard 1: {qb1}"
+    );
+
+    let (st, sq0) = sql_hdrs(
+        &ab0,
+        &format!("SELECT count() FROM scores WHERE trace_id = '{t_p1}'"),
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert_eq!(query_rows(&sq0), vec![vec!["0".to_string()]]);
+    let (st, sq1) = sql_hdrs(
+        &ab1,
+        &format!("SELECT comment, project_id FROM scores WHERE trace_id = '{t_p1}' AND name = 'q_p1'"),
+        &[],
+    );
+    assert_eq!(st, 200, "read P1 score on shard 1: {sq1}");
+    assert_eq!(
+        query_rows(&sq1),
+        vec![vec!["good".to_string(), "P1".to_string()]],
+        "score must be stored with project_id=P1 on owner shard 1: {sq1}"
+    );
+
+    drop(cb);
+    drop(sb1);
+    drop(sb0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
