@@ -970,6 +970,14 @@ pub const LEVEL_SECOND_NAME_POLICIES: u32 = 3;
 /// and 2), replicated apply keeps the v1.13.2 `NaN` propagation semantics.
 pub const LEVEL_MINMAX_SKIP_NAN: u32 = 3;
 
+/// First level at which Multi-Raft leaders share proposer-side apply refusals with followers via
+/// `AppendEntries` so followers record matching refusals instead of halting. Below level 3
+/// (levels 1 and 2), leaders do not share proposer refusals (matching `v1.13.2`), while the
+/// post-`v1.13.2` unconditional row-policy follower exception (absent in `v1.13.2`, where
+/// followers halted and repaired via snapshot) remains active below level 3 and on shared-DB
+/// multi-shard stores.
+pub const LEVEL_REFUSALS_SHARED: u32 = 3;
+
 /// First level at which Multi-Raft apply resolves dotted span paths (such as `attributes.<key>`
 /// or JSON paths inside span text columns) during bounded `ORDER BY ... LIMIT` scans and skips
 /// raw-column span fast paths for dotted sort keys. Below this level (levels 1 and 2, plus
