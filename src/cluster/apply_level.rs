@@ -905,6 +905,14 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// 2), replicated apply keeps the v1.13.2 predicate pushdown behaviour.
 pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
 
+/// First level at which Multi-Raft apply commits an in-batch span delete before applying a later
+/// partial span for the same key in the same LWW batch so previously stored fields are not merged
+/// back across the delete, unless a newer version of the span is stored already, then the delete
+/// is stale (snapshot installs also apply the delete first). Such a batch triggers a memtable
+/// flush when the deleted span is still in the memtable. Below this level (levels 1 and 2),
+/// replicated apply keeps the v1.13.2 single-pass batch fold.
+pub const LEVEL_SPAN_DELETE_BEFORE_PART: u32 = 3;
+
 /// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
 /// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
 /// level (levels 1 and 2), replicated apply preserves the v1.13.2 behaviour so rolling upgrades
