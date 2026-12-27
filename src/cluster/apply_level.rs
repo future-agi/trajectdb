@@ -1207,6 +1207,18 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    expressions from the first row, using `span_attr_value` on unflushed spans, leaving the
 ///    fast path on segments with `incomplete_attr_index()` for dotted/`$` keys, hydrating
 ///    non-inline keys in top-N `ORDER BY` and single-node migrations).
+/// 5. Evaluates rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
+///    (dotted, arrow, subscript, `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and
+///    `JSONExtract*` forms, targeting a stored added column of the same name when present on the
+///    span and `attributes` otherwise) during span `DELETE` and `ALTER TABLE ... DELETE WHERE` so
+///    missing-key predicates keep spans that hold the value (`metadata.region = 'eu'` still
+///    removes nothing; `attributes.region` works).
+/// 6. Runs a second span `DELETE` / `ALTER TABLE ... DELETE WHERE` check when `spans` has an added
+///    column whose name or `attr_key` is `attrs_string` and `WHERE` reads `attributes` or
+///    `attrs_string` in any form: whenever the primary decision would delete a span whose stored
+///    `attr_key` value holds keys missing from `attributes` (and the span is not cleared by epoch),
+///    re-evaluates on a temporary copy augmented with those missing keys using fresh error slots
+///    while keeping `attr_maps` and metadata-map copies, deleting only if both checks agree.
 ///
 /// 3. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
 ///    objects, and lists, as well as keys also present in `metadata`, `resource_attrs`, or
