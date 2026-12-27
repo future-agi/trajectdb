@@ -1953,9 +1953,12 @@ pub(super) fn try_lww_fast_agg(
     // Bail out if any WHERE attribute may require full-span hydration on any segment.
     if !filter_attrs.is_empty()
         && segs.iter().any(|seg| {
-            filter_attrs
-                .iter()
-                .any(|k| seg.attr_requires_fast_path_fallback(k))
+            filter_attrs.iter().any(|k| {
+                seg.attr_requires_fast_path_fallback(k)
+                    || (ctx.attr_maps.is_some()
+                        && (k.contains('.') || k.starts_with('$'))
+                        && seg.incomplete_attr_index())
+            })
         })
     {
         return Ok(None);
