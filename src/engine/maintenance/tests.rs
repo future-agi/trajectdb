@@ -2309,6 +2309,24 @@ fn lww_tombstone_wan_mesh_keeps_marked_row_and_dedup_flag() {
             .unwrap()
     };
 
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == ".trajectdb.lock" {
+                continue;
+            }
+            let from = entry.path();
+            let to = dst.join(name);
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_recursive(&from, &to);
+            } else {
+                fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
     for mode in ["vacuum", "compact", "final", "compact_tenant_partitioned"] {
         let suffix = TraceId::new_random().to_hex();
         let dir_a = std::env::temp_dir().join(format!("lww-tomb-wan-a-{mode}-{suffix}"));
@@ -2323,7 +2341,8 @@ fn lww_tombstone_wan_mesh_keeps_marked_row_and_dedup_flag() {
                 "127.0.0.1:0",
                 Arc::clone(&db_a),
                 make_reg(),
-                WanStreamConfig::new(us.clone()).with_outbound_log_dir(dir_a.join("wan_outbound")),
+                WanStreamConfig::new(us.clone())
+                    .with_outbound_log_dir(dir_a.join("cluster").join("wan_outbound")),
                 WanAuthConfig::default(),
             )
             .unwrap(),
@@ -2333,7 +2352,8 @@ fn lww_tombstone_wan_mesh_keeps_marked_row_and_dedup_flag() {
                 "127.0.0.1:0",
                 Arc::clone(&db_b),
                 make_reg(),
-                WanStreamConfig::new(eu.clone()).with_outbound_log_dir(dir_b.join("wan_outbound")),
+                WanStreamConfig::new(eu.clone())
+                    .with_outbound_log_dir(dir_b.join("cluster").join("wan_outbound")),
                 WanAuthConfig::default(),
             )
             .unwrap(),
@@ -2484,6 +2504,240 @@ fn lww_tombstone_wan_mesh_keeps_marked_row_and_dedup_flag() {
         fs::remove_dir_all(&dir_b).unwrap();
     }
 
+    // Stopped-region / reopened-without-mesh coverage: after the WAN mesh is gone and B is
+    // reopened on its data directory (with `<dir>/cluster/wan_outbound` written as `serve` does),
+    // each compaction path on a fresh copy must keep the marked row on disk and leave
+    // `lww_unreconciled` in place (`lww_reconciled` absent). Also verify `<dir>/cluster/wan_checkpoint.twnc`
+    // alone preserves the row, while a control copy without WAN state drops the late copy.
+    {
+        let suffix = TraceId::new_random().to_hex();
+        let dir_a = std::env::temp_dir().join(format!("lww-tomb-wan-stopped-a-{suffix}"));
+        let dir_b = std::env::temp_dir().join(format!("lww-tomb-wan-stopped-b-{suffix}"));
+        let cfg_a = lww_tombstone_test_cfg(&dir_a);
+        let cfg_b = lww_tombstone_test_cfg(&dir_b);
+        let db_a = Arc::new(TrajectDb::open(cfg_a).unwrap());
+        let db_b = Arc::new(TrajectDb::open(cfg_b).unwrap());
+
+        let mesh_a = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_a),
+                make_reg(),
+                WanStreamConfig::new(us.clone())
+                    .with_outbound_log_dir(dir_a.join("cluster").join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mesh_b = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db_b),
+                make_reg(),
+                WanStreamConfig::new(eu.clone())
+                    .with_outbound_log_dir(dir_b.join("cluster").join("wan_outbound")),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        mesh_a
+            .add_peer(
+                eu.clone(),
+                mesh_b.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        mesh_b
+            .add_peer(
+                us.clone(),
+                mesh_a.local_addr().unwrap().to_string(),
+                WanAuthConfig::default(),
+            )
+            .unwrap();
+        db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+        db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+
+        let s = Span {
+            trace_id: TraceId((505u128).to_be_bytes()),
+            span_id: SpanId(505u64.to_be_bytes()),
+            start_ns: 1_760_000_050_000_000_000,
+            end_ns: 1_760_000_050_000_001_000,
+            attributes: [("tenant_id".into(), JsonValue::String("default".into()))].into(),
+            name: "wan_target".into(),
+            ..Span::default()
+        };
+        let other = Span {
+            trace_id: TraceId((506u128).to_be_bytes()),
+            span_id: SpanId(506u64.to_be_bytes()),
+            start_ns: 1_760_000_050_000_002_000,
+            end_ns: 1_760_000_050_000_003_000,
+            attributes: [("tenant_id".into(), JsonValue::String("default".into()))].into(),
+            name: "wan_other".into(),
+            ..Span::default()
+        };
+
+        db_a.ingest_spans(vec![s.clone()]).unwrap();
+        db_a.flush().unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+        db_b.flush().unwrap();
+
+        db_a.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            s.trace_id.to_hex()
+        ))
+        .unwrap();
+        mesh_a.sync_peer(&eu).unwrap();
+        db_b.flush().unwrap();
+
+        db_b.ingest_spans(vec![s.clone()]).unwrap();
+        db_b.flush().unwrap();
+        db_b.ingest_spans(vec![other]).unwrap();
+        db_b.flush().unwrap();
+        mesh_b.sync_peer(&us).unwrap();
+        db_a.flush().unwrap();
+
+        assert_eq!(count_name(&db_a, "wan_target"), 1);
+        assert_eq!(count_name(&db_b, "wan_target"), 0);
+        assert!(segment_contains_span_id(&db_b, s.trace_id, s.span_id));
+
+        db_a.detach_wan_mesh();
+        db_b.detach_wan_mesh();
+        drop(mesh_a);
+        drop(mesh_b);
+        drop(db_a);
+        drop(db_b);
+
+        assert!(
+            dir_b.join("cluster").join("wan_outbound").exists(),
+            "serve-layout outbound log directory must exist on disk after shutdown"
+        );
+
+        for mode in ["compact_tenant_partitioned", "compact", "vacuum", "final"] {
+            let copy_dir =
+                std::env::temp_dir().join(format!("lww-tomb-wan-reopened-{mode}-{suffix}"));
+            copy_dir_recursive(&dir_b, &copy_dir);
+            let copy_cfg = lww_tombstone_test_cfg(&copy_dir);
+            let reopened_b = TrajectDb::open(copy_cfg.clone()).unwrap();
+            assert!(reopened_b.attached_wan_mesh().is_none());
+
+            match mode {
+                "compact_tenant_partitioned" => {
+                    reopened_b.compact_tenant_partitioned(16_384).unwrap();
+                }
+                "compact" => {
+                    reopened_b.compact().unwrap();
+                }
+                "vacuum" => {
+                    reopened_b.query("VACUUM").unwrap();
+                }
+                "final" => {
+                    reopened_b.query("OPTIMIZE TABLE spans FINAL").unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            assert!(
+                segment_contains_span_id(&reopened_b, s.trace_id, s.span_id),
+                "stopped region ({mode}): S must remain in a segment file without attached mesh"
+            );
+            assert!(
+                reopened_b
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire),
+                "stopped region ({mode}): lww_read_dedup_needed must stay on"
+            );
+            assert!(
+                copy_dir.join("lww_unreconciled").exists(),
+                "stopped region ({mode}): lww_unreconciled must remain on disk"
+            );
+            assert!(
+                !copy_dir.join("lww_reconciled").exists(),
+                "stopped region ({mode}): lww_reconciled must not exist"
+            );
+            assert_eq!(
+                count_name(&reopened_b, "wan_target"),
+                0,
+                "stopped region ({mode}): S must remain hidden on SELECT"
+            );
+
+            drop(reopened_b);
+            let reopened_again = TrajectDb::open(copy_cfg).unwrap();
+            assert!(segment_contains_span_id(
+                &reopened_again,
+                s.trace_id,
+                s.span_id
+            ));
+            assert!(copy_dir.join("lww_unreconciled").exists());
+            assert!(!copy_dir.join("lww_reconciled").exists());
+            assert_eq!(count_name(&reopened_again, "wan_target"), 0);
+            drop(reopened_again);
+            fs::remove_dir_all(&copy_dir).unwrap();
+        }
+
+        // Checkpoint-only region state (`<dir>/cluster/wan_checkpoint.twnc` without `wan_outbound`)
+        // must also keep the marked row and leave `lww_unreconciled` in place.
+        {
+            let ckpt_dir = std::env::temp_dir().join(format!("lww-tomb-wan-ckpt-only-{suffix}"));
+            copy_dir_recursive(&dir_b, &ckpt_dir);
+            fs::remove_dir_all(ckpt_dir.join("cluster").join("wan_outbound")).unwrap();
+            fs::write(
+                ckpt_dir.join("cluster").join("wan_checkpoint.twnc"),
+                b"twnc",
+            )
+            .unwrap();
+            let reopened_b = TrajectDb::open(lww_tombstone_test_cfg(&ckpt_dir)).unwrap();
+            assert!(reopened_b.attached_wan_mesh().is_none());
+            reopened_b.compact_tenant_partitioned(16_384).unwrap();
+            assert!(segment_contains_span_id(&reopened_b, s.trace_id, s.span_id));
+            assert!(
+                reopened_b
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire)
+            );
+            assert!(ckpt_dir.join("lww_unreconciled").exists());
+            assert!(!ckpt_dir.join("lww_reconciled").exists());
+            drop(reopened_b);
+            fs::remove_dir_all(&ckpt_dir).unwrap();
+        }
+
+        // Control: when the store has neither an attached mesh nor WAN region files under
+        // `<dir>/cluster/`, full compaction drops the late copy and clears read-time dedup.
+        {
+            let control_dir =
+                std::env::temp_dir().join(format!("lww-tomb-wan-control-noregion-{suffix}"));
+            copy_dir_recursive(&dir_b, &control_dir);
+            fs::remove_dir_all(control_dir.join("cluster").join("wan_outbound")).unwrap();
+            let reopened_b = TrajectDb::open(lww_tombstone_test_cfg(&control_dir)).unwrap();
+            assert!(reopened_b.attached_wan_mesh().is_none());
+            reopened_b.compact_tenant_partitioned(16_384).unwrap();
+            assert!(
+                !segment_contains_span_id(&reopened_b, s.trace_id, s.span_id),
+                "non-region control must drop late copy below active delete mark"
+            );
+            assert!(
+                !reopened_b
+                    .inner
+                    .read()
+                    .unwrap()
+                    .lww_read_dedup_needed
+                    .load(Ordering::Acquire)
+            );
+            assert!(control_dir.join("lww_reconciled").exists());
+            assert!(!control_dir.join("lww_unreconciled").exists());
+            drop(reopened_b);
+            fs::remove_dir_all(&control_dir).unwrap();
+        }
+
+        fs::remove_dir_all(&dir_a).unwrap();
+        fs::remove_dir_all(&dir_b).unwrap();
+    }
+
     // Negative control: with a WAN mesh attached and active marks on disk, if NO live row matches
     // a mark, full compaction must still clear lww_read_dedup_needed and write lww_reconciled.
     for mode in ["vacuum", "final"] {
@@ -2496,7 +2750,8 @@ fn lww_tombstone_wan_mesh_keeps_marked_row_and_dedup_flag() {
                 "127.0.0.1:0",
                 Arc::clone(&db_b),
                 make_reg(),
-                WanStreamConfig::new(eu.clone()).with_outbound_log_dir(dir_b.join("wan_outbound")),
+                WanStreamConfig::new(eu.clone())
+                    .with_outbound_log_dir(dir_b.join("cluster").join("wan_outbound")),
                 WanAuthConfig::default(),
             )
             .unwrap(),

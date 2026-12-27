@@ -5,6 +5,33 @@ use super::*;
 const MAX_ATTEMPTS: usize = 4;
 
 impl TrajectDb {
+    /// Policy for reconciling active LWW delete marks during full segment compaction.
+    ///
+    /// Keeps matched live rows on disk and leaves `lww_read_dedup_needed` enabled whenever a WAN
+    /// replication mesh is attached or the data directory holds WAN state written by `serve`
+    /// (`<data>/cluster/wan_outbound` or `<data>/cluster/wan_checkpoint.twnc`), so offline or
+    /// pre-attach compaction on a region's data directory does not remove rows that may still be
+    /// visible in another region.
+    pub(super) fn lww_tombstone_merge_policy(
+        &self,
+    ) -> crate::storage::columnar_seg::LwwTombstoneMergePolicy {
+        let cluster_dir = self.storage_root.join("cluster");
+        let is_wan_region = self.attached_wan_mesh().is_some()
+            || cluster_dir
+                .join("wan_outbound")
+                .try_exists()
+                .unwrap_or(true)
+            || cluster_dir
+                .join("wan_checkpoint.twnc")
+                .try_exists()
+                .unwrap_or(true);
+        if is_wan_region {
+            crate::storage::columnar_seg::LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled
+        } else {
+            crate::storage::columnar_seg::LwwTombstoneMergePolicy::DropMatched
+        }
+    }
+
     pub(super) fn merge_hot_segments(&self) -> Result<usize> {
         // Reserved IDs must be encoded under the same TDE epoch as publication.
         let _tde = self
@@ -43,15 +70,10 @@ impl TrajectDb {
                     && db.columnar.write_order()
                     && db.has_active_lww_tombstones()
                 {
-                    let policy = if self.attached_wan_mesh().is_some() {
-                        crate::storage::columnar_seg::LwwTombstoneMergePolicy::KeepMatchedAndLeaveUnreconciled
-                    } else {
-                        crate::storage::columnar_seg::LwwTombstoneMergePolicy::DropMatched
-                    };
                     plan.set_lww_tombstones(
                         db.active_lww_tombstone_snapshot(),
                         db.config.resolved_key_ring(),
-                        policy,
+                        self.lww_tombstone_merge_policy(),
                     );
                 }
                 (plan, db.data_generation.load(Ordering::Acquire))
