@@ -3680,8 +3680,8 @@ impl IcebergRestCatalog {
                                 Some(v) => v,
                                 None => {
                                     return iceberg_error(
-                                        500,
-                                        "InternalServerError",
+                                        400,
+                                        "BadRequestException",
                                         "schema-id overflow",
                                     );
                                 }
@@ -3876,8 +3876,8 @@ impl IcebergRestCatalog {
                                 Some(v) => v,
                                 None => {
                                     return iceberg_error(
-                                        500,
-                                        "InternalServerError",
+                                        400,
+                                        "BadRequestException",
                                         "sort-order order-id overflow",
                                     );
                                 }

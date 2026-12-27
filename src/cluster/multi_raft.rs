@@ -8878,6 +8878,33 @@ fn fire_after_snapshot_target_hook(persist_dir: &Path, target_idx: u64) {
     });
 }
 
+#[cfg(test)]
+type BeforeProposeAppendLockHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_PROPOSE_APPEND_LOCK_HOOK: std::cell::RefCell<Option<BeforeProposeAppendLockHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_before_propose_append_lock_hook<R>(
+    hook: impl FnOnce() + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<BeforeProposeAppendLockHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = BEFORE_PROPOSE_APPEND_LOCK_HOOK
+                .try_with(|h| *h.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = BEFORE_PROPOSE_APPEND_LOCK_HOOK
+        .with(|h| h.borrow_mut().replace(Box::new(hook)));
+    let _restore = Restore(prev);
+    f()
+}
+
 /// `true` when an Iceberg REST `DELETE /v1/[trajectdb/]namespaces/{ns}/tables/{table}` reply at
 /// HTTP 501 reports an unsupported remote-location purge (`UnsupportedOperationException`) tagged
 /// `deterministic_client`. That outcome depends solely on the replicated catalog state (remote
@@ -16689,6 +16716,7 @@ impl ShardRaftGroup {
                 principal,
             )?;
         }
+        crate::server::routes::precheck_json_object_body_write(method, path, &req.body)?;
         if method == "POST" && path == "/api/v1/robotics/mcap" {
             crate::server::routes::precheck_robotics_mcap_request(&self.db, req, principal)?;
         }
@@ -18856,29 +18884,41 @@ impl ShardRaftGroup {
                 }
                 let mut spans = MultiRaftCmd::parse_spans_json(spans_json)?;
                 writes_spans = !spans.is_empty();
-                if self.db.is_pii_redaction_enabled() {
-                    let propose_level = self
-                        .runtime
-                        .lock()
-                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                        .effective_apply_level();
-                    geo_pre_checked_level = Some(propose_level);
-                    {
-                        let _level =
-                            crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
-                        self.db.enforce_geo_residency_for_spans(&spans)?;
-                    }
-                    let mut redacted_any = false;
-                    for sp in &mut spans {
-                        if crate::model::pii::redact_span_pii(sp) > 0 {
-                            redacted_any = true;
+                if !spans.is_empty() {
+                    let propose_level = {
+                        let rt = self
+                            .runtime
+                            .lock()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if rt.node.role != RaftRole::Leader {
+                            let nl = NotLeader {
+                                shard_id: self.shard_id,
+                                leader_id: rt.node.leader_id,
+                                leader_hint: self.leader_addr_hint(rt.node.leader_id),
+                                current_term: rt.node.current_term,
+                            };
+                            return Ok(LocalProposeResult::NotLeader(nl));
                         }
-                    }
-                    if redacted_any {
-                        let arr = JsonValue::Array(
-                            spans.iter().map(|s| s.to_internal_json()).collect(),
-                        );
-                        *spans_json = arr.to_internal_string();
+                        rt.effective_apply_level()
+                    };
+                    geo_pre_checked_level = Some(propose_level);
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                    self.db.enforce_geo_residency_for_spans(&spans)?;
+                    if self.db.is_pii_redaction_enabled() {
+                        let mut redacted_any = false;
+                        for sp in &mut spans {
+                            if crate::model::pii::redact_span_pii(sp) > 0 {
+                                redacted_any = true;
+                            }
+                        }
+                        if redacted_any {
+                            self.db.enforce_geo_residency_for_spans(&spans)?;
+                            let arr = JsonValue::Array(
+                                spans.iter().map(|s| s.to_internal_json()).collect(),
+                            );
+                            *spans_json = arr.to_internal_string();
+                        }
                     }
                 }
                 batch_needs_non_finite_float =
@@ -19019,6 +19059,28 @@ impl ShardRaftGroup {
                 self.db
                     .custom_tables()
                     .materialize_row_defaults(&actual_table, &mut rows)?;
+                if !rows.is_empty() {
+                    let propose_level = {
+                        let rt = self
+                            .runtime
+                            .lock()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if rt.node.role != RaftRole::Leader {
+                            let nl = NotLeader {
+                                shard_id: self.shard_id,
+                                leader_id: rt.node.leader_id,
+                                leader_hint: self.leader_addr_hint(rt.node.leader_id),
+                                current_term: rt.node.current_term,
+                            };
+                            return Ok(LocalProposeResult::NotLeader(nl));
+                        }
+                        rt.effective_apply_level()
+                    };
+                    geo_pre_checked_level = Some(propose_level);
+                    let _level =
+                        crate::cluster::apply_level::ApplyLevelScope::enter(propose_level);
+                    self.db.enforce_geo_residency_for_maps(&rows)?;
+                }
                 let rows_arr = JsonValue::Array(rows.into_iter().map(JsonValue::Object).collect());
                 batch_needs_non_finite_float = rows_arr.needs_internal_encoding();
                 *rows_json = rows_arr.to_internal_string();
@@ -20243,6 +20305,12 @@ impl ShardRaftGroup {
                         break (rt, conflicts, bad_idx);
                     }
                 } else {
+                    #[cfg(test)]
+                    BEFORE_PROPOSE_APPEND_LOCK_HOOK.with(|slot| {
+                        if let Some(cb) = slot.borrow_mut().take() {
+                            cb();
+                        }
+                    });
                     let rt = self
                         .runtime
                         .lock()
@@ -133319,5 +133387,120 @@ mod shared_refusal_tests {
                 cluster.wait_all_applied(rec.index, Duration::from_secs(10));
             }
         }
+    }
+
+    #[test]
+    fn non_leader_direct_writes_return_not_leader_without_setting_geo_level() {
+        let dir = temp_dir("non_leader_direct_writes_geo_level");
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+        );
+        let us = crate::cluster::geo_replication::RegionId::new("us-east-1").unwrap();
+        db.set_geo_residency_policy(
+            crate::cluster::geo_replication::GeoResidencyPolicy::strict_pinned(
+                "tenant_us",
+                us.clone(),
+                vec![us],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE t_nl_direct (id Int64, tenant_id String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+
+        let group = Arc::new(
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::from([(2, "127.0.0.1:1".to_string())]),
+                dir.join("raft"),
+                Arc::clone(&db),
+            ))
+            .unwrap(),
+        );
+
+        let now = crate::model::ids::now_unix_nanos();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("tenant_id".into(), JsonValue::String("tenant_us".into()));
+        let span = crate::model::span::Span {
+            trace_id: TraceId::new_random(),
+            span_id: crate::model::ids::SpanId::new_random(),
+            name: "nl_span".into(),
+            kind: crate::model::span::SpanKind::Custom,
+            status: crate::model::span::SpanStatus::Ok,
+            start_ns: now,
+            end_ns: now + 1_000,
+            attributes: attrs,
+            ..crate::model::span::Span::default()
+        };
+
+        let cases = [
+            ("IngestSpanBatch", MultiRaftCmd::from_spans(0, &[span])),
+            (
+                "InsertCustomRows",
+                MultiRaftCmd::insert_custom_rows(
+                    0,
+                    "t_nl_direct".into(),
+                    r#"[{"id":1,"tenant_id":"tenant_us"}]"#.into(),
+                    None,
+                ),
+            ),
+        ];
+
+        for (label, cmd) in cases {
+            {
+                let mut rt = group.runtime.lock().unwrap();
+                rt.node.role = RaftRole::Follower;
+                rt.node.leader_id = Some(2);
+                rt.node.current_term = 5;
+                rt.active_apply_level = crate::cluster::apply_level::APPLY_LEVEL_MAX;
+            }
+            let hook_fired = Arc::new(AtomicBool::new(false));
+            let hook_fired_cb = Arc::clone(&hook_fired);
+            let group_cb = Arc::clone(&group);
+            let mut reached_log = false;
+            let mut apply_level_changed = false;
+            let res = with_before_propose_append_lock_hook(
+                move || {
+                    hook_fired_cb.store(true, Ordering::SeqCst);
+                    let mut rt = group_cb.runtime.lock().unwrap();
+                    rt.node.role = RaftRole::Leader;
+                    rt.node.leader_id = Some(1);
+                },
+                || {
+                    group.propose_cmd_local_within_with_hints_once(
+                        cmd,
+                        None,
+                        None,
+                        None,
+                        &[],
+                        Duration::from_secs(2),
+                        &mut reached_log,
+                        false,
+                        &mut apply_level_changed,
+                    )
+                },
+            );
+            assert!(
+                matches!(res, Ok(LocalProposeResult::NotLeader(_))),
+                "{label}: non-leader must return NotLeader right at the pre-check (never 409 Conflict), got {res:?}"
+            );
+            assert!(
+                !apply_level_changed,
+                "{label}: non-leader must not mark apply_level_changed (geo_pre_checked_level must not be set)"
+            );
+            assert!(
+                !hook_fired.load(Ordering::SeqCst),
+                "{label}: non-leader must return NotLeader before reaching append lock"
+            );
+            assert!(!reached_log, "{label}: non-leader must not append to log");
+        }
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
