@@ -48809,12 +48809,11 @@ fn execute_select_leaf_inner(
             || (!crate::cluster::apply_level::legacy_derived_json_no_merge_active()
                 && stmt.limit_by.as_ref().is_some_and(|(_, by_exprs)| {
                     by_exprs.iter().any(|e| {
-                        expr_needs_payload_hydration(e)
-                            || expr_any_col(
-                                e,
-                                &mut |c| extract_dotted_attr_col(c).is_some(),
-                                &mut |_| false,
-                            )
+                        expr_any_col(
+                            e,
+                            &mut |c| extract_dotted_attr_col(c).is_some(),
+                            &mut |_| true,
+                        )
                     })
                 }));
         let lww_fast_agg_allowed = !(crate::engine::in_replicated_apply()
@@ -58233,6 +58232,8 @@ fn finish_select_with_scratch(
                                         let pfx = &col[..dot_idx];
                                         sa.contains_key(pfx)
                                             || sa.keys().any(|k| k.eq_ignore_ascii_case(pfx))
+                                            || pa.contains_key(pfx)
+                                            || pa.keys().any(|k| k.eq_ignore_ascii_case(pfx))
                                             || is_derived_attr_map_name(pfx)
                                     })
                                     || limit_by_join_aliases.as_ref().is_some_and(|aliases| {
@@ -58260,7 +58261,26 @@ fn finish_select_with_scratch(
                                     if charged > 0 {
                                         ctx.release_eval_memory(charged);
                                     }
-                                    v
+                                    if !matches!(v, JsonValue::Null) {
+                                        v
+                                    } else if let Some(pv) = pa.get(col) {
+                                        pv.clone()
+                                    } else if let Some((_, pv)) =
+                                        pa.iter().find(|(k, _)| k.eq_ignore_ascii_case(col))
+                                    {
+                                        pv.clone()
+                                    } else if let Some(pv) = resolve_dot_path_in_row(&pa, col) {
+                                        pv
+                                    } else {
+                                        let mark2 = eval_thread_charged();
+                                        let pv = eval_expr(e, &pa, ctx);
+                                        let charged2 =
+                                            eval_thread_charged().saturating_sub(mark2);
+                                        if charged2 > 0 {
+                                            ctx.release_eval_memory(charged2);
+                                        }
+                                        pv
+                                    }
                                 } else if let Some(v) = sa.get(short) {
                                     v.clone()
                                 } else {
@@ -162217,7 +162237,7 @@ mod tests {
         };
 
         for flushed in [false, true] {
-            // Levels 1 and 2 preserve v1.13.2 behaviour: subquery returns only n1, so DELETE
+            // Levels 1 and 2 preserve prior behaviour: subquery returns only n1, so DELETE
             // removes n1 and leaves n2, n3.
             run_case("level1", flushed, Some(APPLY_LEVEL_MIN), &["n2", "n3"]);
             run_case("level2", flushed, Some(LEVEL_DERIVED_JSON_NO_MERGE - 1), &["n2", "n3"]);
@@ -162226,6 +162246,222 @@ mod tests {
             run_case("level3", flushed, Some(LEVEL_DERIVED_JSON_NO_MERGE), &["n2"]);
             run_case("direct", flushed, None, &["n2"]);
         }
+    }
+
+    #[test]
+    fn delete_with_limit_by_flushed_output_text_follows_apply_level() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, ApplyLevelScope, LEVEL_DERIVED_JSON_NO_MERGE,
+        };
+
+        let delete_sql = "DELETE FROM spans WHERE name IN (SELECT name FROM spans ORDER BY name LIMIT 1 BY output_text)";
+
+        let run_case = |label: &str, level: Option<u32>, expected_remaining: &[&str]| {
+            let dir = test_temp_dir(&format!("del_lb_out_{label}"));
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_query_cache = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            let base_ns: u64 = 1_700_000_000_000_000_000;
+            for (idx, (name, out_txt)) in [("n1", "out_a"), ("n2", "out_a"), ("n3", "out_b")]
+                .into_iter()
+                .enumerate()
+            {
+                let sp = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: name.into(),
+                    status: SpanStatus::Ok,
+                    output_text: out_txt.into(),
+                    start_ns: base_ns + (idx as u64) * 1_000_000,
+                    end_ns: base_ns + (idx as u64) * 1_000_000 + 500_000,
+                    ..Span::default()
+                };
+                db.ingest_span(sp).unwrap();
+            }
+            db.flush().unwrap();
+            match level {
+                None => {
+                    db.query(delete_sql).unwrap();
+                }
+                Some(lvl) => {
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        970 + lvl as u64,
+                        || {
+                            let _lvl = ApplyLevelScope::enter(lvl);
+                            db.query(delete_sql).unwrap();
+                        },
+                    );
+                }
+            }
+            let remaining: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
+            let want: Vec<String> = expected_remaining.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(
+                remaining, want,
+                "{label}: unexpected remaining spans after flushed output_text LIMIT BY DELETE"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        // At levels 1 and 2, LIMIT BY payload hydration stays off: flushed output_text is not
+        // hydrated for the subquery, so only n1 is deleted and n2, n3 remain.
+        run_case("level1", Some(APPLY_LEVEL_MIN), &["n2", "n3"]);
+        run_case("level2", Some(LEVEL_DERIVED_JSON_NO_MERGE - 1), &["n2", "n3"]);
+        // At level 3 and direct execution, flushed output_text is hydrated, deleting n1 and n3.
+        run_case("level3", Some(LEVEL_DERIVED_JSON_NO_MERGE), &["n2"]);
+        run_case("direct", None, &["n2"]);
+    }
+
+    #[test]
+    fn limit_by_select_alias_dot_path_direct_and_apply_levels() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DERIVED_JSON_NO_MERGE};
+
+        let dir = test_temp_dir("lb_select_alias_dot_path");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let base_ns: u64 = 1_700_000_000_000_000_000;
+        for (idx, (name, user, meta_status, svc, env)) in [
+            ("n1", "u1", "a", "svc_a", "prod"),
+            ("n2", "u1", "a", "svc_a", "prod"),
+            ("n3", "u2", "b", "svc_b", "staging"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: name.into(),
+                model: "m1".into(),
+                status: SpanStatus::Ok,
+                start_ns: base_ns + (idx as u64) * 1_000_000,
+                end_ns: base_ns + (idx as u64) * 1_000_000 + 500_000,
+                ..Span::default()
+            };
+            let mut meta = BTreeMap::new();
+            meta.insert("user".into(), JsonValue::String(user.into()));
+            meta.insert("status".into(), JsonValue::String(meta_status.into()));
+            sp.attributes.insert("meta".into(), JsonValue::Object(meta));
+            sp.attributes
+                .insert("service_name".into(), JsonValue::String(svc.into()));
+            sp.attributes
+                .insert("environment".into(), JsonValue::String(env.into()));
+            db.ingest_span(sp).unwrap();
+        }
+        // Span without `meta` (built-in status is OK, model is m1).
+        let mut sp_missing = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "n4".into(),
+            model: "m1".into(),
+            status: SpanStatus::Ok,
+            start_ns: base_ns + 3_000_000,
+            end_ns: base_ns + 3_500_000,
+            ..Span::default()
+        };
+        sp_missing
+            .attributes
+            .insert("service_name".into(), JsonValue::String("svc_b".into()));
+        sp_missing
+            .attributes
+            .insert("environment".into(), JsonValue::String("staging".into()));
+        db.ingest_span(sp_missing).unwrap();
+
+        let query_names = |sql: &str, level: Option<u32>| -> Vec<String> {
+            let res = match level {
+                None => db.query(sql).unwrap(),
+                Some(lvl) => {
+                    let mut out = None;
+                    crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                        0,
+                        980 + lvl as u64,
+                        || {
+                            let _lvl = ApplyLevelScope::enter(lvl);
+                            out = Some(db.query(sql).unwrap());
+                        },
+                    );
+                    out.unwrap()
+                }
+            };
+            res.rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let sql_user = "SELECT name, attributes.meta AS model FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY model.user";
+        let sql_status = "SELECT name, attributes.meta AS model FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY model.status";
+        let sql_status_with_missing = "SELECT name, attributes.meta AS model FROM spans ORDER BY name LIMIT 1 BY model.status";
+        let sql_alias_only = "SELECT name, attributes.meta AS m FROM spans ORDER BY name LIMIT 1 BY m.status";
+        let sql_svc = "SELECT name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY service_name";
+        let sql_env = "SELECT name FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY environment";
+
+        for phase in ["in_memory", "after_flush"] {
+            if phase == "after_flush" {
+                db.flush().unwrap();
+            }
+            // Path below SELECT alias `model` resolves via projected row directly, at level 3, and at level 2.
+            assert_eq!(query_names(sql_user, None), vec!["n1", "n3"], "{phase}: direct model.user");
+            assert_eq!(
+                query_names(sql_user, Some(LEVEL_DERIVED_JSON_NO_MERGE)),
+                vec!["n1", "n3"],
+                "{phase}: level3 model.user"
+            );
+            assert_eq!(
+                query_names(sql_user, Some(LEVEL_DERIVED_JSON_NO_MERGE - 1)),
+                vec!["n1", "n3"],
+                "{phase}: level2 model.user"
+            );
+
+            // When the nested key collides with built-in `status`, level 2 keeps short-name
+            // fallback (1 row), while level 3 and direct resolve the full projected path and
+            // never fall back to short `status`.
+            assert_eq!(
+                query_names(sql_status, Some(LEVEL_DERIVED_JSON_NO_MERGE - 1)),
+                vec!["n1"],
+                "{phase}: level2 model.status keeps short-name fallback"
+            );
+            assert_eq!(
+                query_names(sql_status, Some(LEVEL_DERIVED_JSON_NO_MERGE)),
+                vec!["n1", "n3"],
+                "{phase}: level3 model.status"
+            );
+            assert_eq!(
+                query_names(sql_status, None),
+                vec!["n1", "n3"],
+                "{phase}: direct model.status"
+            );
+            assert_eq!(
+                query_names(sql_status_with_missing, None),
+                vec!["n1", "n3", "n4"],
+                "{phase}: direct model.status with missing meta"
+            );
+            assert_eq!(
+                query_names(sql_status_with_missing, Some(LEVEL_DERIVED_JSON_NO_MERGE)),
+                vec!["n1", "n3", "n4"],
+                "{phase}: level3 model.status with missing meta"
+            );
+            assert_eq!(
+                query_names(sql_alias_only, None),
+                vec!["n1", "n3", "n4"],
+                "{phase}: direct alias-only m.status with missing meta"
+            );
+
+            // Promoted fast-path columns (`service_name`, `environment`) evaluate identically.
+            assert_eq!(query_names(sql_svc, None), vec!["n1", "n3"], "{phase}: service_name");
+            assert_eq!(query_names(sql_env, None), vec!["n1", "n3"], "{phase}: environment");
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

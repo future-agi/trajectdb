@@ -18913,7 +18913,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                 });
             let colocated_join = is_trace_colocated_join(sel)
                 && !select_has_any_subquery(sel)
-                && !select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state)
+                && !select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state, active_db)
                 && (!has_agg_or_gb
                     || build_dremel_plan_with_dialect_ex(sql_text, sel, sql_dialect, allow_mv_state)
                         .is_some());
@@ -19154,7 +19154,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
                     vector_width_report: None,
                 });
             }
-            if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state) {
+            if select_has_unmergeable_cross_shard_ops_ex(sel, allow_mv_state, active_db) {
                 return Err((
                     400,
                     "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate (route by trace_id or use a mergeable aggregate)".into(),
@@ -19328,7 +19328,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             hidden_order_aliases.push((ob_idx, alias));
         }
         if let Some((_, ref by_exprs)) = sel.limit_by {
-            let lb_matcher = CoordinatorLimitByMatcher::new(sel);
+            let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
             for (lb_idx, be) in by_exprs.iter().enumerate() {
                 let Some(expr_sql) = lb_matcher.hidden_injection_sql(be, sql_dialect) else {
                     continue;
@@ -20383,7 +20383,7 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
             && let Some((lim_n, ref by_exprs)) = sel.limit_by
         {
             let projected_width = columns.len().saturating_sub(injected_hidden_col_count);
-            let lb_matcher = CoordinatorLimitByMatcher::new(sel);
+            let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
             let by_indices: Vec<Option<usize>> = by_exprs
                 .iter()
                 .enumerate()
@@ -21845,9 +21845,11 @@ fn scatter_gather_flight_query(
                         }
                         _ => false,
                     });
+                let arrow_active_db =
+                    extract_header_value(fwd_hdrs, "x-clickhouse-database").unwrap_or("default");
                 let colocated_join = is_trace_colocated_join(sel)
                     && !select_has_any_subquery(sel)
-                    && !select_has_unmergeable_cross_shard_ops(sel)
+                    && !select_has_unmergeable_cross_shard_ops_ex(sel, false, arrow_active_db)
                     && (!has_agg_or_gb || build_dremel_plan(&sql_text, sel).is_some());
                 let can_shuffle_join =
                     !sel.joins.is_empty() && !colocated_join && !select_has_any_subquery(sel);
@@ -21868,7 +21870,7 @@ fn scatter_gather_flight_query(
                 };
                 if !can_shuffle_join
                     && !can_shuffle_entity
-                    && select_has_unmergeable_cross_shard_ops(sel)
+                    && select_has_unmergeable_cross_shard_ops_ex(sel, false, arrow_active_db)
                 {
                     return HttpResponse::error_json(
                         400,
@@ -30268,7 +30270,39 @@ fn coord_table_ref_name(table: &crate::query::ast::TableRef) -> Option<&str> {
     }
 }
 
-fn push_qualifier_prefix_variants(out: &mut Vec<String>, raw: &str) {
+fn coord_table_ref_is_builtin(
+    table: &crate::query::ast::TableRef,
+    from_raw_name: Option<&str>,
+) -> bool {
+    use crate::query::ast::TableRef;
+    let is_builtin_variant = !matches!(
+        table,
+        TableRef::MaterializedView(_)
+            | TableRef::RollupView { .. }
+            | TableRef::Subquery(_)
+            | TableRef::ExternalParquet { .. }
+            | TableRef::ExternalIceberg { .. }
+    );
+    if !is_builtin_variant {
+        return false;
+    }
+    if let Some(raw) = from_raw_name {
+        let trimmed = raw.trim().trim_matches('`').trim_matches('"');
+        let stripped = trimmed
+            .strip_prefix("trajectdb.public.")
+            .or_else(|| trimmed.strip_prefix("TRAJECTDB.PUBLIC."))
+            .unwrap_or(trimmed);
+        if let Some((db, _)) = stripped.rsplit_once('.') {
+            let db_t = db.trim().trim_matches('`').trim_matches('"');
+            if !db_t.is_empty() && !db_t.eq_ignore_ascii_case("default") {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn push_qualifier_prefix_variants(out: &mut Vec<String>, raw: &str, active_db: Option<&str>) {
     let trimmed = raw.trim().trim_matches('`').trim_matches('"');
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("__dual__")
@@ -30285,9 +30319,62 @@ fn push_qualifier_prefix_variants(out: &mut Vec<String>, raw: &str) {
     if let Some((_, table_part)) = trimmed.rsplit_once('.') {
         let t = table_part.trim_matches('`').trim_matches('"');
         push_unique(t.to_string());
-    } else {
-        push_unique(format!("default.{trimmed}"));
+    } else if let Some(db) = active_db {
+        let db_t = db.trim().trim_matches('`').trim_matches('"');
+        let eff_db = if db_t.is_empty() { "default" } else { db_t };
+        push_unique(format!("{eff_db}.{trimmed}"));
     }
+}
+
+fn collect_coord_stmt_table_aliases(sel: &crate::query::ast::SelectStmt) -> HashSet<String> {
+    let mut aliases = HashSet::new();
+    let push_bare = |set: &mut HashSet<String>, raw: &str| {
+        let trimmed = raw.trim().trim_matches('`').trim_matches('"');
+        let bare = trimmed
+            .rsplit_once('.')
+            .map_or(trimmed, |(_, t)| t.trim_matches('`').trim_matches('"'));
+        let low = bare.to_ascii_lowercase();
+        if !low.is_empty() && low != "__dual__" && !low.starts_with("__subq_") {
+            set.insert(low);
+        }
+    };
+    if let Some(ref al) = sel.from_alias {
+        let al_t = al
+            .trim()
+            .trim_matches('`')
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        if !al_t.is_empty() {
+            aliases.insert(al_t);
+        }
+    } else {
+        if let Some(ref raw) = sel.from_raw_name {
+            push_bare(&mut aliases, raw);
+        }
+        if let Some(name) = coord_table_ref_name(&sel.from) {
+            push_bare(&mut aliases, name);
+        }
+    }
+    for jc in &sel.joins {
+        if let Some(ref al) = jc.alias {
+            let al_t = al
+                .trim()
+                .trim_matches('`')
+                .trim_matches('"')
+                .to_ascii_lowercase();
+            if !al_t.is_empty() {
+                aliases.insert(al_t);
+            }
+        } else {
+            if let Some(ref raw) = jc.table_raw_name {
+                push_bare(&mut aliases, raw);
+            }
+            if let Some(name) = coord_table_ref_name(&jc.table) {
+                push_bare(&mut aliases, name);
+            }
+        }
+    }
+    aliases
 }
 
 fn strip_qualifier_prefix<'a>(col: &'a str, prefixes: &[String]) -> &'a str {
@@ -30400,11 +30487,13 @@ enum CoordinatorLimitByKey {
     PlainColumn {
         short_name: String,
         norm_sql: Option<String>,
+        preserve_written_hidden: bool,
     },
     StrictDotted {
         full_name: String,
         norm_sql: Option<String>,
         join_star_from_col: Option<String>,
+        strip_db_prefix_for_hidden: bool,
     },
     GeneralExpr {
         label: Option<String>,
@@ -30415,13 +30504,16 @@ enum CoordinatorLimitByKey {
 /// Shared coordinator `LIMIT n BY` matcher used by hidden projection injection, global post-merge
 /// `LIMIT BY` evaluation, and cross-shard mergeability validation.
 ///
-/// Without a join, strips the `FROM` alias, table name, and database-qualified table prefix from
-/// both `LIMIT BY` keys and `SELECT` items:
+/// Without a join, strips the `FROM` alias, table name, and database-qualified table prefix
+/// (including the session `active_db`) from both `LIMIT BY` keys and `SELECT` items:
 /// - Plain column left (`spans.model` -> `model`): keeps bare-name matching; hidden columns inject
-///   the short name.
-/// - Dot left, or a table-qualified/dotted name in a join: never matches by last segment alone;
-///   requires an exact `SELECT` expression match or a hidden column (a join with `*` keeps bare
-///   matching for plain columns of the `FROM` table).
+///   the short name for built-in tables (whose flushed rows lack `spans.model`) and for non-alias /
+///   database-qualified prefixes, while custom tables preserve the written name when its first
+///   segment is the active alias or table name without an alias (which may also name a JSON column).
+/// - Dot left, or a dotted name in a join whose first segment is a statement alias (or table
+///   without an alias) or a dotted attribute map: never matches by last segment alone; requires an
+///   exact `SELECT` expression match or a hidden column (a join with `*` keeps bare matching for
+///   plain columns of the `FROM` table). Other dotted prefixes in joins keep last-segment matching.
 /// - When no hidden column can be injected (`DISTINCT`, `GROUP BY`, aggregates, or `*`), any
 ///   unmatched key fails closed with HTTP 400.
 struct CoordinatorLimitByMatcher<'a> {
@@ -30429,13 +30521,17 @@ struct CoordinatorLimitByMatcher<'a> {
     has_join: bool,
     has_plain_wildcard: bool,
     can_inject_hidden: bool,
+    is_builtin_from: bool,
+    active_from_qualifier: Option<String>,
     from_prefixes: Vec<String>,
+    db_table_prefixes: Vec<String>,
     join_from_prefixes: Vec<String>,
+    join_table_aliases: HashSet<String>,
     norm_proj_expr_sqls: Vec<Option<String>>,
 }
 
 impl<'a> CoordinatorLimitByMatcher<'a> {
-    fn new(sel: &'a crate::query::ast::SelectStmt) -> Self {
+    fn new(sel: &'a crate::query::ast::SelectStmt, active_db: &str) -> Self {
         use crate::query::ast::SelectItem;
         let has_join = !sel.joins.is_empty();
         let has_plain_wildcard = sel
@@ -30451,15 +30547,26 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
             && !has_any_agg
             && sel.group_by.is_empty()
             && sel.group_by_exprs.is_empty();
+        let is_builtin_from =
+            coord_table_ref_is_builtin(&sel.from, sel.from_raw_name.as_deref());
+        let raw_has_db = sel
+            .from_raw_name
+            .as_deref()
+            .is_some_and(|r| r.trim().trim_matches('`').trim_matches('"').contains('.'));
 
         let mut from_prefixes = Vec::new();
         let mut join_from_prefixes = Vec::new();
-        if !has_join {
+        let mut join_table_aliases = HashSet::new();
+        let active_from_qualifier = if !has_join {
             if let Some(ref raw) = sel.from_raw_name {
-                push_qualifier_prefix_variants(&mut from_prefixes, raw);
+                push_qualifier_prefix_variants(&mut from_prefixes, raw, Some(active_db));
             }
             if let Some(name) = coord_table_ref_name(&sel.from) {
-                push_qualifier_prefix_variants(&mut from_prefixes, name);
+                push_qualifier_prefix_variants(
+                    &mut from_prefixes,
+                    name,
+                    (!raw_has_db).then_some(active_db),
+                );
             }
             if let Some(ref al) = sel.from_alias {
                 let al_t = al.trim().trim_matches('`').trim_matches('"');
@@ -30468,7 +30575,27 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
                 }
             }
             from_prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            if let Some(ref al) = sel.from_alias {
+                let al_t = al.trim().trim_matches('`').trim_matches('"');
+                (!al_t.is_empty()).then(|| al_t.to_string())
+            } else {
+                sel.from_raw_name
+                    .as_deref()
+                    .map(|r| {
+                        let t = r.trim().trim_matches('`').trim_matches('"');
+                        t.rsplit_once('.')
+                            .map_or(t, |(_, tbl)| tbl.trim_matches('`').trim_matches('"'))
+                    })
+                    .filter(|t| {
+                        !t.is_empty()
+                            && !t.eq_ignore_ascii_case("__dual__")
+                            && !t.starts_with("__subq_")
+                    })
+                    .or_else(|| coord_table_ref_name(&sel.from))
+                    .map(str::to_string)
+            }
         } else {
+            join_table_aliases = collect_coord_stmt_table_aliases(sel);
             if let Some(ref al) = sel.from_alias {
                 let al_t = al.trim().trim_matches('`').trim_matches('"');
                 if !al_t.is_empty() {
@@ -30476,14 +30603,24 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
                 }
             } else {
                 if let Some(ref raw) = sel.from_raw_name {
-                    push_qualifier_prefix_variants(&mut join_from_prefixes, raw);
+                    push_qualifier_prefix_variants(&mut join_from_prefixes, raw, Some(active_db));
                 }
                 if let Some(name) = coord_table_ref_name(&sel.from) {
-                    push_qualifier_prefix_variants(&mut join_from_prefixes, name);
+                    push_qualifier_prefix_variants(
+                        &mut join_from_prefixes,
+                        name,
+                        (!raw_has_db).then_some(active_db),
+                    );
                 }
             }
             join_from_prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
-        }
+            None
+        };
+        let db_table_prefixes: Vec<String> = from_prefixes
+            .iter()
+            .filter(|p| p.contains('.'))
+            .cloned()
+            .collect();
 
         let norm_proj_expr_sqls = sel
             .projections
@@ -30502,8 +30639,12 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
             has_join,
             has_plain_wildcard,
             can_inject_hidden,
+            is_builtin_from,
+            active_from_qualifier,
             from_prefixes,
+            db_table_prefixes,
             join_from_prefixes,
+            join_table_aliases,
             norm_proj_expr_sqls,
         }
     }
@@ -30517,31 +30658,58 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
                     let stripped = strip_qualifier_prefix(col, &self.from_prefixes);
                     let norm_sql = Some(format_sql_column_ref(stripped).to_ascii_lowercase());
                     if !stripped.contains('.') {
+                        let preserve_written_hidden = !self.is_builtin_from
+                            && self.active_from_qualifier.as_deref().is_some_and(|qual| {
+                                col.split_once('.')
+                                    .is_some_and(|(first, _)| first.eq_ignore_ascii_case(qual))
+                            });
                         CoordinatorLimitByKey::PlainColumn {
                             short_name: stripped.to_string(),
                             norm_sql,
+                            preserve_written_hidden,
                         }
                     } else {
+                        let strip_db_prefix_for_hidden = stripped != col
+                            && col[..col.len().saturating_sub(stripped.len() + 1)].contains('.');
                         CoordinatorLimitByKey::StrictDotted {
                             full_name: stripped.to_string(),
                             norm_sql,
                             join_star_from_col: None,
+                            strip_db_prefix_for_hidden,
                         }
                     }
                 } else if !col.contains('.') {
                     CoordinatorLimitByKey::PlainColumn {
                         short_name: col.clone(),
                         norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
+                        preserve_written_hidden: false,
                     }
                 } else {
-                    let stripped_from = strip_qualifier_prefix(col, &self.join_from_prefixes);
-                    let join_star_from_col = (stripped_from != col
-                        && !stripped_from.contains('.'))
-                    .then(|| stripped_from.to_string());
-                    CoordinatorLimitByKey::StrictDotted {
-                        full_name: col.clone(),
-                        norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
-                        join_star_from_col,
+                    let first_is_stmt_alias = col.split_once('.').is_some_and(|(first, _)| {
+                        self.join_table_aliases
+                            .contains(&first.to_ascii_lowercase())
+                    });
+                    let is_dotted_attr =
+                        crate::query::executor::extract_dotted_attr_col(col).is_some();
+                    if first_is_stmt_alias || is_dotted_attr {
+                        let stripped_from = strip_qualifier_prefix(col, &self.join_from_prefixes);
+                        let join_star_from_col = (stripped_from != col
+                            && !stripped_from.contains('.')
+                            && !is_dotted_attr)
+                        .then(|| stripped_from.to_string());
+                        CoordinatorLimitByKey::StrictDotted {
+                            full_name: col.clone(),
+                            norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
+                            join_star_from_col,
+                            strip_db_prefix_for_hidden: false,
+                        }
+                    } else {
+                        let short = col.rsplit('.').next().unwrap_or(col);
+                        CoordinatorLimitByKey::PlainColumn {
+                            short_name: short.to_string(),
+                            norm_sql: Some(format_sql_column_ref(col).to_ascii_lowercase()),
+                            preserve_written_hidden: false,
+                        }
                     }
                 }
             }
@@ -30615,6 +30783,7 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
             CoordinatorLimitByKey::PlainColumn {
                 short_name,
                 norm_sql,
+                ..
             } => {
                 if self.has_plain_wildcard {
                     return true;
@@ -30635,6 +30804,7 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
                 full_name,
                 norm_sql,
                 join_star_from_col,
+                ..
             } => {
                 if self.sel.projections.iter().any(|p| {
                     matches!(
@@ -30704,6 +30874,7 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
             CoordinatorLimitByKey::PlainColumn {
                 short_name,
                 norm_sql,
+                preserve_written_hidden,
             } => {
                 if self.sel.projections.iter().enumerate().any(|(item, p)| {
                     Self::projection_emits_name_directly(p, &short_name)
@@ -30725,11 +30896,16 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
                 if self.has_plain_wildcard && !matched_expr {
                     return None;
                 }
-                Some(format_sql_column_ref(&short_name))
+                if preserve_written_hidden {
+                    format_expr_sql_with_dialect(be, sql_dialect)
+                } else {
+                    Some(format_sql_column_ref(&short_name))
+                }
             }
             CoordinatorLimitByKey::StrictDotted {
                 full_name,
                 norm_sql,
+                strip_db_prefix_for_hidden,
                 ..
             } => {
                 if self.sel.projections.iter().enumerate().any(|(item, p)| {
@@ -30753,7 +30929,11 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
                 if self.has_plain_wildcard && !matched_expr {
                     return None;
                 }
-                format_expr_sql_with_dialect(be, sql_dialect)
+                if strip_db_prefix_for_hidden {
+                    Some(format_sql_column_ref(&full_name))
+                } else {
+                    format_expr_sql_with_dialect(be, sql_dialect)
+                }
             }
             CoordinatorLimitByKey::GeneralExpr { label, norm_sql } => {
                 if let Some(ref lbl) = label
@@ -30778,7 +30958,12 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
                 if self.has_plain_wildcard && !matched_expr {
                     return None;
                 }
-                format_expr_sql_with_dialect(be, sql_dialect)
+                if !self.db_table_prefixes.is_empty() {
+                    let stripped = strip_from_prefix_expr(be, &self.db_table_prefixes);
+                    format_expr_sql_with_dialect(&stripped, sql_dialect)
+                } else {
+                    format_expr_sql_with_dialect(be, sql_dialect)
+                }
             }
         }
     }
@@ -30808,6 +30993,7 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
             CoordinatorLimitByKey::PlainColumn {
                 short_name,
                 norm_sql,
+                ..
             } => {
                 if let Some(idx) = self.sel.projections.iter().enumerate().find_map(|(item, p)| {
                     matches!(
@@ -30846,6 +31032,7 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
                 full_name,
                 norm_sql,
                 join_star_from_col,
+                ..
             } => {
                 if let Some(idx) = visible_cols
                     .iter()
@@ -30898,13 +31085,15 @@ impl<'a> CoordinatorLimitByMatcher<'a> {
     }
 }
 
+#[cfg(test)]
 fn select_has_unmergeable_cross_shard_ops(sel: &crate::query::ast::SelectStmt) -> bool {
-    select_has_unmergeable_cross_shard_ops_ex(sel, false)
+    select_has_unmergeable_cross_shard_ops_ex(sel, false, "default")
 }
 
 fn select_has_unmergeable_cross_shard_ops_ex(
     sel: &crate::query::ast::SelectStmt,
     allow_mv_state: bool,
+    active_db: &str,
 ) -> bool {
     if (!sel.joins.is_empty() && !is_trace_colocated_join(sel))
         || !sel.ctes.is_empty()
@@ -31007,7 +31196,7 @@ fn select_has_unmergeable_cross_shard_ops_ex(
         }
     }
     if let Some((_, ref by_exprs)) = sel.limit_by {
-        let lb_matcher = CoordinatorLimitByMatcher::new(sel);
+        let lb_matcher = CoordinatorLimitByMatcher::new(sel, active_db);
         if by_exprs.iter().any(|be| !lb_matcher.is_mergeable(be)) {
             return true;
         }
@@ -36564,7 +36753,7 @@ fn validate_coordinator_multi_shard_sql_depth_with_reagg(
                 });
             let colocated_join = is_trace_colocated_join(&sel)
                 && !select_has_any_subquery(&sel)
-                && !select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state)
+                && !select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state, "default")
                 && (!has_agg_or_gb
                     || build_dremel_plan_with_dialect_ex(
                         sql_text,
@@ -36596,7 +36785,7 @@ fn validate_coordinator_multi_shard_sql_depth_with_reagg(
                     .map_err(|(_, msg)| msg)?;
                 return Ok(CoordinatorQueryPlanKind::ShuffleEntity);
             }
-            if select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state) {
+            if select_has_unmergeable_cross_shard_ops_ex(&sel, allow_mv_state, "default") {
                 return Err(
                     "distributed scatter-gather rejects non-associative cross-shard WINDOW/SUBQUERY/CTE/ROLLUP or unsupported distributed aggregate".into(),
                 );
@@ -61739,13 +61928,92 @@ mod route_fence_cutover_tests {
             let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
                 panic!("expected select for {sql}");
             };
-            let matcher = CoordinatorLimitByMatcher::new(&sel);
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "default");
             let (_, exprs) = sel.limit_by.as_ref().unwrap();
             let got = matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard);
             assert_eq!(
                 got.as_deref(),
                 want_hidden,
                 "hidden injection SQL mismatch for `{sql}`"
+            );
+        }
+
+        // Point 1: session active_db strips `<active_db>.<table>.` with and without an alias.
+        for (sql, want_unmergeable, want_hidden) in [
+            ("SELECT seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, Some("k")),
+            ("SELECT seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, Some("k")),
+            ("SELECT k, seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT k, seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT k, count() FROM events GROUP BY k LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT k, count() FROM events e GROUP BY k LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT DISTINCT k, seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT DISTINCT k, seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT * FROM events ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+            ("SELECT * FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k", false, None),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops_ex(&sel, false, "mydb"),
+                want_unmergeable,
+                "active_db=mydb unmergeable check for `{sql}`"
+            );
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "mydb");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            assert_eq!(
+                matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard).as_deref(),
+                want_hidden,
+                "active_db=mydb hidden injection mismatch for `{sql}`"
+            );
+        }
+
+        // Point 2: joins only treat statement aliases (or tables without alias) as strict;
+        // other first segments keep last-segment matching.
+        for (sql, want_unmergeable, want_hidden) in [
+            ("SELECT model, name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, None),
+            ("SELECT s1.name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, Some("model")),
+            ("SELECT DISTINCT model, name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, None),
+            ("SELECT model, count() FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id GROUP BY model LIMIT 1 BY spans.model", false, None),
+            ("SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id LIMIT 1 BY spans.model", false, None),
+            ("SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id LIMIT 1 BY orders.customer_id", true, Some("customer_id")),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            assert_eq!(
+                select_has_unmergeable_cross_shard_ops(&sel),
+                want_unmergeable,
+                "join non-alias prefix unmergeable check for `{sql}`"
+            );
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "default");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            assert_eq!(
+                matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard).as_deref(),
+                want_hidden,
+                "join non-alias prefix hidden injection mismatch for `{sql}`"
+            );
+        }
+
+        // Point 3: custom tables send written name when first segment is the active alias or
+        // table name without alias; built-in tables keep short name.
+        for (sql, want_hidden) in [
+            ("SELECT id FROM ev payload ORDER BY id LIMIT 1 BY payload.user", Some("payload.user")),
+            ("SELECT id FROM payload ORDER BY id LIMIT 1 BY payload.user", Some("payload.user")),
+            ("SELECT seq FROM events ORDER BY seq LIMIT 1 BY events.k", Some("events.k")),
+            ("SELECT seq FROM events e ORDER BY seq LIMIT 1 BY events.k", Some("k")),
+            ("SELECT name FROM spans s ORDER BY name LIMIT 1 BY s.model", Some("model")),
+            ("SELECT name FROM spans ORDER BY name LIMIT 1 BY spans.model", Some("model")),
+        ] {
+            let Statement::Select(sel) = crate::query::parser::parse_query(sql).unwrap() else {
+                panic!("expected select for {sql}");
+            };
+            let matcher = CoordinatorLimitByMatcher::new(&sel, "default");
+            let (_, exprs) = sel.limit_by.as_ref().unwrap();
+            assert_eq!(
+                matcher.hidden_injection_sql(&exprs[0], SqlDialect::Standard).as_deref(),
+                want_hidden,
+                "custom-table written hidden injection mismatch for `{sql}`"
             );
         }
 
@@ -61756,7 +62024,7 @@ mod route_fence_cutover_tests {
         .unwrap() else {
             panic!("expected select");
         };
-        let matcher_grp = CoordinatorLimitByMatcher::new(&sel_grp);
+        let matcher_grp = CoordinatorLimitByMatcher::new(&sel_grp, "default");
         let (_, grp_exprs) = sel_grp.limit_by.as_ref().unwrap();
         let cols_grp = vec!["team".to_string(), "count()".to_string()];
         assert_eq!(

@@ -1478,3 +1478,340 @@ fn coordinator_three_shards_limit_by_attribute_name_and_qualified_keys() {
         "SELECT * with LIMIT 1 BY attributes.status must return 400 (got {st_star}): {resp_star}"
     );
 }
+
+
+fn run_sql_status_with_db(addr: &str, sql: &str, db: &str) -> (u16, String) {
+    let body = format!(
+        r#"{{"query":{}}}"#,
+        JsonValue::String(sql.into()).to_canonical_string()
+    );
+    let (st, _, raw) = http_raw(
+        addr,
+        "POST",
+        "/api/v1/query",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-ClickHouse-Database", db),
+        ],
+        body.as_bytes(),
+    );
+    (st, String::from_utf8_lossy(&raw).into_owned())
+}
+
+fn run_sql_ok_with_db(addr: &str, sql: &str, db: &str) -> JsonValue {
+    let (st, resp) = run_sql_status_with_db(addr, sql, db);
+    assert_eq!(
+        st, 200,
+        "query `{sql}` (db={db}) on {addr} failed ({st}): {resp}"
+    );
+    json::parse(&resp).unwrap_or_else(|e| panic!("invalid JSON ({e}) for `{sql}`: {resp}"))
+}
+
+fn assert_rows_parity_with_db(
+    coord_addr: &str,
+    single_addr: &str,
+    sql: &str,
+    db: &str,
+    label: &str,
+) -> Vec<Vec<JsonValue>> {
+    let c_rows = extract_rows(&run_sql_ok_with_db(coord_addr, sql, db), sql);
+    let s_rows = extract_rows(&run_sql_ok_with_db(single_addr, sql, db), sql);
+    assert_eq!(
+        c_rows.len(),
+        s_rows.len(),
+        "{label}: row count mismatch for `{sql}` (db={db})\n  coordinator: {c_rows:?}\n  single_node: {s_rows:?}"
+    );
+    for (ri, (cr, sr)) in c_rows.iter().zip(s_rows.iter()).enumerate() {
+        assert_eq!(
+            cr.len(),
+            sr.len(),
+            "{label}: col count mismatch at row {ri} for `{sql}` (db={db})\n  coordinator: {cr:?}\n  single_node: {sr:?}"
+        );
+        for (ci, (cv, sv)) in cr.iter().zip(sr.iter()).enumerate() {
+            assert!(
+                exact_eq_val(cv, sv),
+                "{label}: value mismatch at row {ri} col {ci} for `{sql}` (db={db})\n  coordinator: {cv:?}\n  single_node: {sv:?}\n  all coord: {c_rows:?}\n  all single: {s_rows:?}"
+            );
+        }
+    }
+    c_rows
+}
+
+fn post_json_each_row_with_db(addr: &str, table: &str, db: &str, ndjson: &str) {
+    let path = format!("/?query=INSERT%20INTO%20{table}%20FORMAT%20JSONEachRow");
+    let (st, _, body) = http_raw(
+        addr,
+        "POST",
+        &path,
+        &[
+            ("Content-Type", "text/plain"),
+            ("X-ClickHouse-Database", db),
+        ],
+        ndjson.as_bytes(),
+    );
+    assert!(
+        (200..300).contains(&st),
+        "JSONEachRow insert into `{table}` (db={db}) on {addr} failed ({st}): {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[test]
+fn coordinator_three_shards_limit_by_session_db_join_and_json_alias() {
+    let dir = make_temp_dir("coord_3shard_lb_db_join_json");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_s2, a2) = spawn_shard(&dir, "s2");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone(), a2.clone()], &[]);
+    let (_ref_node, single) = spawn_shard(&dir, "single");
+
+    // ------------------------------------------------------------------------
+    // 1. Session database (`X-ClickHouse-Database: mydb`) with `mydb.events.k`
+    //    (with and without alias; plain, GROUP BY, DISTINCT, `*`).
+    // ------------------------------------------------------------------------
+    for target in [&coord, &single] {
+        run_sql_ok(target, "CREATE DATABASE mydb");
+        run_sql_ok(
+            target,
+            "CREATE TABLE mydb.events (trace_id String, k String, seq Int64) ENGINE = MergeTree() ORDER BY (k, seq)",
+        );
+    }
+    let mut mydb_ev = String::new();
+    for seq in 1..=18i64 {
+        let tid = format!("{:032x}", 0x60000 + (seq as u64) * 4099);
+        let k = format!("k{}", seq % 3);
+        let _ = writeln!(mydb_ev, r#"{{"trace_id":"{tid}","k":"{k}","seq":{seq}}}"#);
+    }
+    post_json_each_row_with_db(&coord, "events", "mydb", &mydb_ev);
+    post_json_each_row_with_db(&single, "events", "mydb", &mydb_ev);
+    for (idx, shard_addr) in [&a0, &a1, &a2].iter().enumerate() {
+        let cnt = extract_rows(
+            &run_sql_ok_with_db(shard_addr, "SELECT count(*) AS n FROM events", "mydb"),
+            "mydb_ev_cnt",
+        )[0][0]
+            .as_i64()
+            .unwrap_or(0);
+        assert!(cnt > 0, "shard {idx} must hold mydb.events rows");
+    }
+
+    for (label, sql) in [
+        ("db_plain_unproj_no_alias", "SELECT seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k"),
+        ("db_plain_unproj_alias", "SELECT seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k"),
+        ("db_plain_proj_no_alias", "SELECT k, seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k"),
+        ("db_plain_proj_alias", "SELECT k, seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k"),
+        ("db_groupby_no_alias", "SELECT k, count() FROM events GROUP BY k ORDER BY k LIMIT 1 BY mydb.events.k"),
+        ("db_groupby_alias", "SELECT k, count() FROM events e GROUP BY k ORDER BY k LIMIT 1 BY mydb.events.k"),
+        ("db_distinct_no_alias", "SELECT DISTINCT k, seq FROM events ORDER BY seq LIMIT 1 BY mydb.events.k"),
+        ("db_distinct_alias", "SELECT DISTINCT k, seq FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k"),
+        ("db_star_no_alias", "SELECT * FROM events ORDER BY seq LIMIT 1 BY mydb.events.k"),
+        ("db_star_alias", "SELECT * FROM events e ORDER BY seq LIMIT 1 BY mydb.events.k"),
+    ] {
+        let rows = assert_rows_parity_with_db(&coord, &single, sql, "mydb", label);
+        assert_eq!(rows.len(), 3, "{label}: expected 3 distinct k buckets for `{sql}`");
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Three-shard JOINs:
+    //    - Trace-colocated `spans s1 JOIN spans s2` with non-alias `spans.model`
+    //      (plain, GROUP BY, DISTINCT, `*`) and strict alias `s2.model` / `s1.model`.
+    //    - Non-colocated `orders o JOIN customers c` with `c.id` and `orders.customer_id`.
+    // ------------------------------------------------------------------------
+    let base_ns: u64 = 1_700_000_000_000_000_000;
+    let mut span_objs: Vec<String> = Vec::new();
+    // Create 9 traces scattered across all 3 shards; each trace has 2 spans with distinct models
+    // so s1.model != s2.model pairs exist alongside s1.span_id = s2.span_id pairs.
+    for t in 1..=9u64 {
+        let tid = format!("{:032x}", 0x80000 + t * 7919);
+        let m_a = match t % 3 {
+            0 => "m1",
+            1 => "m2",
+            _ => "m3",
+        };
+        let m_b = match (t + 1) % 3 {
+            0 => "m1",
+            1 => "m2",
+            _ => "m3",
+        };
+        let sid_a = format!("{:016x}", 0xb000 + t * 2);
+        let sid_b = format!("{:016x}", 0xb000 + t * 2 + 1);
+        let ns_a = base_ns + (t * 2) * 1_000_000;
+        let ns_b = base_ns + (t * 2 + 1) * 1_000_000;
+        span_objs.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_a}","name":"j_{t:02}_a","model":"{m_a}","status":"OK","start_ns":{ns_a},"duration_ms":5}}"#
+        ));
+        span_objs.push(format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_b}","name":"j_{t:02}_b","model":"{m_b}","status":"OK","start_ns":{ns_b},"duration_ms":5}}"#
+        ));
+    }
+    let span_batch = format!("[{}]", span_objs.join(","));
+    for target in [&coord, &single] {
+        let (st, resp) = http_request(target, "POST", "/api/v1/spans/batch", &span_batch);
+        assert!((200..300).contains(&st), "spans batch ingest to {target} failed ({st}): {resp}");
+    }
+    for (idx, shard_addr) in [&a0, &a1, &a2].iter().enumerate() {
+        let cnt = extract_rows(&run_sql_ok(shard_addr, "SELECT count(*) AS n FROM spans"), "sp_cnt")
+            [0][0]
+            .as_i64()
+            .unwrap_or(0);
+        assert!(cnt > 0, "shard {idx} must hold spans for join tests");
+    }
+
+    for (label, sql, want_len) in [
+        (
+            "join_plain_proj_spans_model",
+            "SELECT model, name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id WHERE s1.span_id = s2.span_id ORDER BY name LIMIT 1 BY spans.model",
+            3,
+        ),
+        (
+            "join_plain_unproj_spans_model",
+            "SELECT name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id WHERE s1.span_id = s2.span_id ORDER BY name LIMIT 1 BY spans.model",
+            3,
+        ),
+        (
+            "join_groupby_spans_model",
+            "SELECT model, count() FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id WHERE s1.span_id = s2.span_id GROUP BY model ORDER BY model LIMIT 1 BY spans.model",
+            3,
+        ),
+        (
+            "join_distinct_spans_model",
+            "SELECT DISTINCT model, name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id WHERE s1.span_id = s2.span_id ORDER BY name LIMIT 1 BY spans.model",
+            3,
+        ),
+        (
+            "join_star_spans_model",
+            "SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id WHERE s1.span_id = s2.span_id ORDER BY s1.name LIMIT 1 BY spans.model",
+            3,
+        ),
+        (
+            "join_strict_s2_model_differs_from_s1",
+            "SELECT s1.model, s1.name, s2.name FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id WHERE s1.span_id != s2.span_id ORDER BY s1.name, s2.name LIMIT 1 BY s2.model",
+            3,
+        ),
+        (
+            "join_star_from_alias_s1_model",
+            "SELECT * FROM spans s1 JOIN spans s2 ON s1.trace_id = s2.trace_id WHERE s1.span_id = s2.span_id ORDER BY s1.name LIMIT 1 BY s1.model",
+            3,
+        ),
+    ] {
+        let rows = assert_rows_parity(&coord, &single, sql, label);
+        assert_eq!(rows.len(), want_len, "{label}: unexpected row count for `{sql}`");
+    }
+
+    // Non-colocated 3-shard custom-table join (`orders o JOIN customers c`).
+    for target in [&coord, &single] {
+        run_sql_ok(
+            target,
+            "CREATE TABLE customers (trace_id String, id Int64) ENGINE = MergeTree() ORDER BY id",
+        );
+        run_sql_ok(
+            target,
+            "CREATE TABLE orders (trace_id String, id Int64, customer_id Int64) ENGINE = MergeTree() ORDER BY id",
+        );
+    }
+    let cust_ndjson = format!(
+        "{}\n{}\n",
+        r#"{"trace_id":"00000000000000000000000000000107","id":7}"#,
+        r#"{"trace_id":"00000000000000000000000000000208","id":8}"#,
+    );
+    let ord_ndjson = format!(
+        "{}\n{}\n{}\n",
+        r#"{"trace_id":"00000000000000000000000000000301","id":1,"customer_id":7}"#,
+        r#"{"trace_id":"00000000000000000000000000000402","id":2,"customer_id":7}"#,
+        r#"{"trace_id":"00000000000000000000000000000503","id":3,"customer_id":8}"#,
+    );
+    post_json_each_row(&coord, "customers", &cust_ndjson);
+    post_json_each_row(&single, "customers", &cust_ndjson);
+    post_json_each_row(&coord, "orders", &ord_ndjson);
+    post_json_each_row(&single, "orders", &ord_ndjson);
+
+    for (label, sql) in [
+        (
+            "join_orders_customers_c_id",
+            "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id ORDER BY o.id LIMIT 1 BY c.id",
+        ),
+        (
+            "join_orders_customers_orders_customer_id",
+            "SELECT o.id FROM orders o JOIN customers c ON o.customer_id = c.id ORDER BY o.id LIMIT 1 BY orders.customer_id",
+        ),
+        (
+            "join_orders_customers_grouped_c_id",
+            "SELECT o.id, c.id, count(*) FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY 1, 2 ORDER BY o.id LIMIT 1 BY c.id",
+        ),
+    ] {
+        let rows = assert_rows_parity(&coord, &single, sql, label);
+        assert_eq!(rows.len(), 2, "{label}: expected 2 customer buckets for `{sql}`");
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Custom table whose alias (`ev payload`) or unaliased table name (`payload`)
+    //    is also a JSON column: plain, GROUP BY, DISTINCT, and `*`.
+    // ------------------------------------------------------------------------
+    for target in [&coord, &single] {
+        run_sql_ok(
+            target,
+            "CREATE TABLE ev (trace_id String, id Int64, payload String) ENGINE = MergeTree() ORDER BY id",
+        );
+        run_sql_ok(
+            target,
+            "CREATE TABLE payload (trace_id String, id Int64, payload String) ENGINE = MergeTree() ORDER BY id",
+        );
+    }
+    let mut json_rows = String::new();
+    for id in 1..=18i64 {
+        let tid = format!("{:032x}", 0x50000 + (id as u64) * 6151);
+        let user = format!("u{}", id % 3);
+        let _ = writeln!(
+            json_rows,
+            r#"{{"trace_id":"{tid}","id":{id},"payload":"{{\"user\":\"{user}\"}}"}}"#
+        );
+    }
+    for tbl in ["ev", "payload"] {
+        post_json_each_row(&coord, tbl, &json_rows);
+        post_json_each_row(&single, tbl, &json_rows);
+        for (idx, shard_addr) in [&a0, &a1, &a2].iter().enumerate() {
+            let cnt = extract_rows(
+                &run_sql_ok(shard_addr, &format!("SELECT count(*) AS n FROM {tbl}")),
+                "json_tbl_cnt",
+            )[0][0]
+                .as_i64()
+                .unwrap_or(0);
+            assert!(cnt > 0, "shard {idx} must hold `{tbl}` rows");
+        }
+    }
+
+    for (label, sql, want_len) in [
+        // Alias `payload` == JSON column `payload`
+        ("json_alias_plain_unproj", "SELECT id FROM ev payload ORDER BY id LIMIT 1 BY payload.user", 3),
+        ("json_alias_plain_proj", "SELECT id, payload.user FROM ev payload ORDER BY id LIMIT 1 BY payload.user", 3),
+        ("json_alias_groupby", "SELECT payload.user AS u, count() FROM ev payload GROUP BY payload.user ORDER BY u LIMIT 1 BY payload.user", 3),
+        ("json_alias_distinct", "SELECT DISTINCT id, payload.user FROM ev payload ORDER BY id LIMIT 1 BY payload.user", 3),
+        ("json_alias_star_proj", "SELECT *, payload.user FROM ev payload ORDER BY id LIMIT 1 BY payload.user", 3),
+        ("json_alias_star_real_col", "SELECT * FROM ev payload ORDER BY id LIMIT 1 BY payload.id", 18),
+        // Table name `payload` (no alias) == JSON column `payload`
+        ("json_table_plain_unproj", "SELECT id FROM payload ORDER BY id LIMIT 1 BY payload.user", 3),
+        ("json_table_plain_proj", "SELECT id, payload.user FROM payload ORDER BY id LIMIT 1 BY payload.user", 3),
+        ("json_table_groupby", "SELECT payload.user AS u, count() FROM payload GROUP BY payload.user ORDER BY u LIMIT 1 BY payload.user", 3),
+        ("json_table_distinct", "SELECT DISTINCT id, payload.user FROM payload ORDER BY id LIMIT 1 BY payload.user", 3),
+        ("json_table_star_proj", "SELECT *, payload.user FROM payload ORDER BY id LIMIT 1 BY payload.user", 3),
+        ("json_table_star_real_col", "SELECT * FROM payload ORDER BY id LIMIT 1 BY payload.id", 18),
+    ] {
+        let rows = assert_rows_parity(&coord, &single, sql, label);
+        assert_eq!(rows.len(), want_len, "{label}: unexpected row count for `{sql}`");
+    }
+
+    // Fail-closed 400 when `payload.user` is unprojected under GROUP BY, DISTINCT, or plain `*`.
+    for (label, sql) in [
+        ("json_alias_groupby_400", "SELECT id, count() FROM ev payload GROUP BY id ORDER BY id LIMIT 1 BY payload.user"),
+        ("json_alias_distinct_400", "SELECT DISTINCT id FROM ev payload ORDER BY id LIMIT 1 BY payload.user"),
+        ("json_alias_star_400", "SELECT * FROM ev payload ORDER BY id LIMIT 1 BY payload.user"),
+        ("json_table_groupby_400", "SELECT id, count() FROM payload GROUP BY id ORDER BY id LIMIT 1 BY payload.user"),
+        ("json_table_distinct_400", "SELECT DISTINCT id FROM payload ORDER BY id LIMIT 1 BY payload.user"),
+        ("json_table_star_400", "SELECT * FROM payload ORDER BY id LIMIT 1 BY payload.user"),
+    ] {
+        let (st, resp) = run_sql_status(&coord, sql);
+        assert_eq!(
+            st, 400,
+            "{label}: expected 400 fail-closed for `{sql}` (got {st}): {resp}"
+        );
+    }
+}

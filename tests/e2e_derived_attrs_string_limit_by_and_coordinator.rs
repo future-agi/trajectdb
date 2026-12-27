@@ -566,6 +566,17 @@ fn e2e_limit_by_attribute_name_and_qualified_keys() {
             vec!["n1", "n3"],
             "{phase}: trigger 4 s.attributes.meta.user (>2 KB meta)"
         );
+        // Path below a SELECT alias whose name collides with a source column (`model`) or not (`m`).
+        assert_eq!(
+            names("SELECT name, attributes.meta AS model FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY model.user"),
+            vec!["n1", "n3"],
+            "{phase}: SELECT attributes.meta AS model ... LIMIT 1 BY model.user"
+        );
+        assert_eq!(
+            names("SELECT name, attributes.meta AS m FROM spans WHERE name IN ('n1', 'n2', 'n3') ORDER BY name LIMIT 1 BY m.user"),
+            vec!["n1", "n3"],
+            "{phase}: SELECT attributes.meta AS m ... LIMIT 1 BY m.user"
+        );
 
         // Missing attribute with built-in status='OK' next to attribute status='OK' -> 2 rows.
         for sql in [
