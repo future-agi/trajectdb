@@ -2881,3 +2881,94 @@ fn hierarchical_coordinators_defer_vector_width_errors_to_root() {
         "direct JSON 1024D error on mixer A must name 1024 and 768: {resp_ma}"
     );
 }
+
+
+#[test]
+fn coordinator_avg_and_sum_over_span_bool_attr_across_two_shards() {
+    let dir = make_temp_dir("coord_span_bool_avg");
+    let (_s0, a0) = spawn_shard(&dir, "s0");
+    let (_s1, a1) = spawn_shard(&dir, "s1");
+    let (_c, coord) = spawn_coordinator(&[a0.clone(), a1.clone()], &[]);
+
+    let ingest = |addr: &str, seed: u64, model: &str, cost_usd: f64, cache_hit: Option<bool>| {
+        let attrs = match cache_hit {
+            Some(b) => format!(r#","attributes":{{"cache_hit":{b}}}"#),
+            None => String::new(),
+        };
+        let body = format!(
+            r#"{{"trace_id":"{:032x}","span_id":"{:016x}","name":"bool_span_{seed}","kind":"LLM","status":"OK","model":"{model}","cost_usd":{cost_usd},"start_ns":{},"end_ns":{}{attrs}}}"#,
+            0xB000 + seed,
+            0x7000 + seed,
+            1_700_000_000_000_000_000u64 + seed * 1_000,
+            1_700_000_000_000_000_500u64 + seed * 1_000,
+        );
+        let (st, resp) = http_request(addr, "POST", "/api/v1/spans", &body);
+        assert!(st == 200 || st == 201 || st == 202, "ingest failed ({st}): {resp}");
+    };
+
+    // Two spans on shard 0 (true, true) and one span on shard 1 (false).
+    ingest(&a0, 1, "m1", 0.1, Some(true));
+    ingest(&a0, 2, "m1", 0.2, Some(true));
+    ingest(&a1, 3, "m1", 0.3, Some(false));
+
+    let sql_avg = "SELECT avg(cache_hit) FROM spans";
+    let doc_avg = run_sql_ok(&coord, sql_avg);
+    let rows_avg = extract_rows(&doc_avg, sql_avg);
+    assert_eq!(rows_avg.len(), 1);
+    let avg_val = rows_avg[0][0]
+        .as_f64()
+        .unwrap_or_else(|| panic!("expected numeric avg(cache_hit), got {:?}", rows_avg[0][0]));
+    assert!(
+        (avg_val - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator avg(cache_hit) over two shards must be ~0.667, got {avg_val}"
+    );
+
+    let sql_all = "SELECT sum(cache_hit), avg(cache_hit), sumIf(cache_hit, cost_usd >= 0), avgIf(cache_hit, cost_usd >= 0), median(cache_hit) FROM spans";
+    let doc_all = run_sql_ok(&coord, sql_all);
+    let rows_all = extract_rows(&doc_all, sql_all);
+    assert_eq!(rows_all.len(), 1);
+    assert!(
+        (rows_all[0][0].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator sum(cache_hit) expected 2, got {:?}",
+        rows_all[0][0]
+    );
+    assert!(
+        (rows_all[0][1].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator avg(cache_hit) expected 2/3, got {:?}",
+        rows_all[0][1]
+    );
+    assert!(
+        (rows_all[0][2].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator sumIf(cache_hit) expected 2, got {:?}",
+        rows_all[0][2]
+    );
+    assert!(
+        (rows_all[0][3].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator avgIf(cache_hit) expected 2/3, got {:?}",
+        rows_all[0][3]
+    );
+    assert_eq!(
+        rows_all[0][4],
+        JsonValue::Null,
+        "coordinator median(cache_hit) must remain NULL"
+    );
+
+    // Add NULL and false-only groups across shards and verify GROUP BY parity.
+    ingest(&a0, 4, "m2", 0.1, None);
+    ingest(&a1, 5, "m2", 0.2, Some(false));
+    ingest(&a0, 6, "m3", 0.1, None);
+
+    let sql_gb = "SELECT model, sum(cache_hit), avg(cache_hit) FROM spans GROUP BY model ORDER BY model ASC";
+    let doc_gb = run_sql_ok(&coord, sql_gb);
+    let rows_gb = extract_rows(&doc_gb, sql_gb);
+    assert_eq!(rows_gb.len(), 3);
+    assert_eq!(rows_gb[0][0], JsonValue::String("m1".into()));
+    assert!((rows_gb[0][1].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6);
+    assert!((rows_gb[0][2].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6);
+    assert_eq!(rows_gb[1][0], JsonValue::String("m2".into()));
+    assert!((rows_gb[1][1].as_f64().unwrap_or(f64::NAN) - 0.0).abs() < 1e-6);
+    assert!((rows_gb[1][2].as_f64().unwrap_or(f64::NAN) - 0.0).abs() < 1e-6);
+    assert_eq!(rows_gb[2][0], JsonValue::String("m3".into()));
+    assert_eq!(rows_gb[2][1], JsonValue::Null);
+    assert_eq!(rows_gb[2][2], JsonValue::Null);
+}

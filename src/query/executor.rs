@@ -66582,6 +66582,17 @@ fn ctx_join_exact_int_agg_legacy(ctx: &EvalContext) -> bool {
         .unwrap_or_else(join_exact_int_agg_legacy)
 }
 
+/// Extract a numeric value for `SUM`/`SUMIF`/`AVG`/`AVGIF`, counting stored `JsonValue::Bool` as
+/// `1.0`/`0.0` only when `count_bool` is `true`. Other numeric consumers (`median`, `stddev`,
+/// sorting, view filters, arithmetic) keep [`JsonValue::as_f64`].
+#[inline]
+fn json_sum_avg_f64(v: &JsonValue, count_bool: bool) -> Option<f64> {
+    if count_bool && let JsonValue::Bool(b) = v {
+        return Some(if *b { 1.0 } else { 0.0 });
+    }
+    v.as_f64()
+}
+
 #[inline]
 fn expr_declared_int_col_type(expr: &Expr, ctx: &EvalContext) -> Option<CustomColType> {
     if let Expr::Column(c) = expr {
@@ -73191,6 +73202,7 @@ fn try_execute_spilled_aggregation(
         .with_key_ring(qctx.spill_key_ring.clone())
         .with_flush_counter(qctx.exec_stats.agg_spill_flush_counter());
 
+    let sum_avg_stored_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
     for (ri, r) in rows.iter().enumerate() {
         agg_row_check(ri, ctx, Some(qctx))?;
         let row_mark = eval_thread_charged();
@@ -73209,7 +73221,7 @@ fn try_execute_spilled_aggregation(
                 GeneralSpillLeaf::CountIf(c) => SpillAcc::Count(u64::from(eval_bool(c, r, ctx))),
                 GeneralSpillLeaf::Sum(e) => {
                     if join_exact_int_agg_legacy() {
-                        match eval_expr(e, r, ctx).as_f64() {
+                        match json_sum_avg_f64(&eval_expr(e, r, ctx), sum_avg_stored_bool) {
                             Some(v) => SpillAcc::Sum(v, true),
                             None => SpillAcc::Sum(0.0, false),
                         }
@@ -73223,7 +73235,8 @@ fn try_execute_spilled_aggregation(
                 GeneralSpillLeaf::SumIf(e, c, _) => {
                     if join_exact_int_agg_legacy() {
                         if eval_bool(c, r, ctx)
-                            && let Some(v) = eval_expr(e, r, ctx).as_f64()
+                            && let Some(v) =
+                                json_sum_avg_f64(&eval_expr(e, r, ctx), sum_avg_stored_bool)
                         {
                             SpillAcc::Sum(v, true)
                         } else {
@@ -73240,7 +73253,7 @@ fn try_execute_spilled_aggregation(
                 }
                 GeneralSpillLeaf::Avg(e) => {
                     if join_exact_int_agg_legacy() {
-                        match eval_expr(e, r, ctx).as_f64() {
+                        match json_sum_avg_f64(&eval_expr(e, r, ctx), sum_avg_stored_bool) {
                             Some(v) => SpillAcc::Avg(v, 1),
                             None => SpillAcc::Avg(0.0, 0),
                         }
@@ -73254,7 +73267,8 @@ fn try_execute_spilled_aggregation(
                 GeneralSpillLeaf::AvgIf(e, c) => {
                     if join_exact_int_agg_legacy() {
                         if eval_bool(c, r, ctx)
-                            && let Some(v) = eval_expr(e, r, ctx).as_f64()
+                            && let Some(v) =
+                                json_sum_avg_f64(&eval_expr(e, r, ctx), sum_avg_stored_bool)
                         {
                             SpillAcc::Avg(v, 1)
                         } else {
@@ -74301,6 +74315,8 @@ fn eval_agg_expr(
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
                 let mut agg_scratch = qctx.map(QueryScratch::new);
                 if legacy {
+                    let sum_avg_stored_bool =
+                        crate::cluster::apply_level::sum_avg_stored_bool_enabled();
                     let mut sum = 0.0f64;
                     let mut cnt = 0u64;
                     if let Some(a) = args.first() {
@@ -74313,7 +74329,7 @@ fn eval_agg_expr(
                             if matches!(v, JsonValue::Null) {
                                 continue;
                             }
-                            if let Some(f) = v.as_f64() {
+                            if let Some(f) = json_sum_avg_f64(&v, sum_avg_stored_bool) {
                                 let k = to_group_key(&v);
                                 if !seen.contains(&k) {
                                     if let Some(ref mut sc) = agg_scratch {
@@ -74470,12 +74486,16 @@ fn eval_agg_expr(
             }
             "AVG" | "AVGORNULL" => {
                 if join_exact_int_agg_legacy() {
+                    let sum_avg_stored_bool =
+                        crate::cluster::apply_level::sum_avg_stored_bool_enabled();
                     let mut sum = 0.0f64;
                     let mut cnt = 0u64;
                     if let Some(a) = args.first() {
                         for (i, r) in group.iter().enumerate() {
                             agg_row_check(i, ctx, qctx)?;
-                            if let Some(v) = eval_expr_temp(a, r, ctx).as_f64() {
+                            if let Some(v) =
+                                json_sum_avg_f64(&eval_expr_temp(a, r, ctx), sum_avg_stored_bool)
+                            {
                                 sum += v;
                                 cnt += 1;
                             }
@@ -75660,12 +75680,17 @@ fn eval_agg_expr(
                     return Ok(JsonValue::Null);
                 }
                 if join_exact_int_agg_legacy() {
+                    let sum_avg_stored_bool =
+                        crate::cluster::apply_level::sum_avg_stored_bool_enabled();
                     let mut sum = 0.0f64;
                     let mut cnt = 0u64;
                     for (i, r) in group.iter().enumerate() {
                         agg_row_check(i, ctx, qctx)?;
                         if eval_bool(&args[1], r, ctx)
-                            && let Some(v) = eval_expr_temp(&args[0], r, ctx).as_f64()
+                            && let Some(v) = json_sum_avg_f64(
+                                &eval_expr_temp(&args[0], r, ctx),
+                                sum_avg_stored_bool,
+                            )
                         {
                             sum += v;
                             cnt += 1;
@@ -107991,6 +108016,7 @@ fn try_vectorized_span_aggregation(
 ) -> Result<Option<QueryResult>> {
     use crate::codec::columnar::DecodedStringCol;
     use crate::model::span::{SpanKind, SpanStatus};
+    let sum_avg_stored_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
     use crate::query::simd::{
         simd_agg_f64_masked, simd_bitmask_and, simd_bitmask_popcnt, simd_min_max_f64, simd_sum_f64,
     };
@@ -109415,6 +109441,22 @@ fn try_vectorized_span_aggregation(
                 .map(|v| v * v),
         }
     };
+    let get_proj_num_src_sum_avg = |proj: &ProjectedColumns,
+                                    shredded: &HashMap<
+        String,
+        Arc<crate::storage::attr_store::DecodedAttrColumn>,
+    >,
+                                    ns: &NumSrc,
+                                    i: usize|
+     -> Option<f64> {
+        match ns {
+            NumSrc::Attr(k) if sum_avg_stored_bool => shredded
+                .get(k)
+                .and_then(|c| c.get_row(i as u32))
+                .and_then(|v| json_sum_avg_f64(&v, true)),
+            _ => get_proj_num_src(proj, shredded, ns, i),
+        }
+    };
 
     fn get_proj_str<'a>(proj: &'a ProjectedColumns, col: &str, i: usize) -> std::borrow::Cow<'a, str> {
         use std::borrow::Cow;
@@ -109727,7 +109769,7 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 (Acc::Sum(s, any), LeafAggSpec::Sum(ns)) => {
-                    if let Some(v) = get_proj_num_src(proj, shredded, ns, i) {
+                    if let Some(v) = get_proj_num_src_sum_avg(proj, shredded, ns, i) {
                         *s += v;
                         *any = true;
                     }
@@ -109735,14 +109777,14 @@ fn try_vectorized_span_aggregation(
                 (Acc::Sum(s, any), LeafAggSpec::SumIf(ns, _, _)) => {
                     if let Some(cm) = cmask
                         && (cm[word_idx] & bit_mask) != 0
-                        && let Some(v) = get_proj_num_src(proj, shredded, ns, i)
+                        && let Some(v) = get_proj_num_src_sum_avg(proj, shredded, ns, i)
                     {
                         *s += v;
                         *any = true;
                     }
                 }
                 (Acc::Avg(s, c), LeafAggSpec::Avg(ns)) => {
-                    if let Some(v) = get_proj_num_src(proj, shredded, ns, i) {
+                    if let Some(v) = get_proj_num_src_sum_avg(proj, shredded, ns, i) {
                         *s += v;
                         *c += 1;
                     }
@@ -109750,7 +109792,7 @@ fn try_vectorized_span_aggregation(
                 (Acc::Avg(s, c), LeafAggSpec::AvgIf(ns, _)) => {
                     if let Some(cm) = cmask
                         && (cm[word_idx] & bit_mask) != 0
-                        && let Some(v) = get_proj_num_src(proj, shredded, ns, i)
+                        && let Some(v) = get_proj_num_src_sum_avg(proj, shredded, ns, i)
                     {
                         *s += v;
                         *c += 1;
@@ -111195,6 +111237,16 @@ fn try_vectorized_span_aggregation(
             }
 
             #[inline(always)]
+            fn get_row_sum_avg(&self, squared: bool, count_bool: bool, i: usize) -> Option<f64> {
+                if count_bool && !squared && let Self::AttrOther(col) = self {
+                    return col
+                        .and_then(|c| c.get_row(i as u32))
+                        .and_then(|v| json_sum_avg_f64(&v, true));
+                }
+                self.get_row(squared, i)
+            }
+
+            #[inline(always)]
             fn get_row_i64(&self, i: usize) -> Option<i64> {
                 match self {
                     Self::CoreDurNs(v) => Some(v[i] as i64),
@@ -111399,7 +111451,7 @@ fn try_vectorized_span_aggregation(
                         }
                     }
                     (Acc::Sum(s, any), LeafAggSpec::Sum(_), SegLeafBinding::Num(nb, sq)) => {
-                        if let Some(v) = nb.get_row(*sq, i) {
+                        if let Some(v) = nb.get_row_sum_avg(*sq, sum_avg_stored_bool, i) {
                             *s += v;
                             *any = true;
                         }
@@ -111407,14 +111459,14 @@ fn try_vectorized_span_aggregation(
                     (Acc::Sum(s, any), LeafAggSpec::SumIf(_, _, _), SegLeafBinding::Num(nb, sq)) => {
                         if let Some(cm) = cmask
                             && (cm[word_idx] & bit_mask) != 0
-                            && let Some(v) = nb.get_row(*sq, i)
+                            && let Some(v) = nb.get_row_sum_avg(*sq, sum_avg_stored_bool, i)
                         {
                             *s += v;
                             *any = true;
                         }
                     }
                     (Acc::Avg(s, c), LeafAggSpec::Avg(_), SegLeafBinding::Num(nb, sq)) => {
-                        if let Some(v) = nb.get_row(*sq, i) {
+                        if let Some(v) = nb.get_row_sum_avg(*sq, sum_avg_stored_bool, i) {
                             *s += v;
                             *c += 1;
                         }
@@ -111422,7 +111474,7 @@ fn try_vectorized_span_aggregation(
                     (Acc::Avg(s, c), LeafAggSpec::AvgIf(_, _), SegLeafBinding::Num(nb, sq)) => {
                         if let Some(cm) = cmask
                             && (cm[word_idx] & bit_mask) != 0
-                            && let Some(v) = nb.get_row(*sq, i)
+                            && let Some(v) = nb.get_row_sum_avg(*sq, sum_avg_stored_bool, i)
                         {
                             *s += v;
                             *c += 1;
@@ -112099,10 +112151,52 @@ fn try_vectorized_span_aggregation(
                                             *any = true;
                                         }
                                     }
+                                    (DecodedAttrColRepr::Bools { row_ids, vals }, None)
+                                        if sum_avg_stored_bool =>
+                                    {
+                                        let mut acc = 0.0f64;
+                                        let mut hit = false;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            if (rid as usize) >= n {
+                                                break;
+                                            }
+                                            if v {
+                                                acc += 1.0;
+                                            }
+                                            hit = true;
+                                        }
+                                        if hit {
+                                            *s += acc;
+                                            *any = true;
+                                        }
+                                    }
+                                    (DecodedAttrColRepr::Bools { row_ids, vals }, Some(mask))
+                                        if sum_avg_stored_bool =>
+                                    {
+                                        let mut acc = 0.0f64;
+                                        let mut hit = false;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                                if v {
+                                                    acc += 1.0;
+                                                }
+                                                hit = true;
+                                            }
+                                        }
+                                        if hit {
+                                            *s += acc;
+                                            *any = true;
+                                        }
+                                    }
                                     (_, None) => {
                                         for i in 0..n {
-                                            if let Some(v) =
-                                                col.get_row(i as u32).and_then(|j| j.as_f64())
+                                            if let Some(v) = col
+                                                .get_row(i as u32)
+                                                .and_then(|j| json_sum_avg_f64(&j, sum_avg_stored_bool))
                                             {
                                                 *s += v;
                                                 *any = true;
@@ -112118,8 +112212,9 @@ fn try_vectorized_span_aggregation(
                                                 if i >= n {
                                                     break;
                                                 }
-                                                if let Some(v) =
-                                                    col.get_row(i as u32).and_then(|j| j.as_f64())
+                                                if let Some(v) = col
+                                                    .get_row(i as u32)
+                                                    .and_then(|j| json_sum_avg_f64(&j, sum_avg_stored_bool))
                                                 {
                                                     *s += v;
                                                     *any = true;
@@ -112189,10 +112284,48 @@ fn try_vectorized_span_aggregation(
                                         *s += acc;
                                         *c += cnt;
                                     }
+                                    (DecodedAttrColRepr::Bools { row_ids, vals }, None)
+                                        if sum_avg_stored_bool =>
+                                    {
+                                        let mut acc = 0.0f64;
+                                        let mut cnt = 0u64;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            if (rid as usize) >= n {
+                                                break;
+                                            }
+                                            if v {
+                                                acc += 1.0;
+                                            }
+                                            cnt += 1;
+                                        }
+                                        *s += acc;
+                                        *c += cnt;
+                                    }
+                                    (DecodedAttrColRepr::Bools { row_ids, vals }, Some(mask))
+                                        if sum_avg_stored_bool =>
+                                    {
+                                        let mut acc = 0.0f64;
+                                        let mut cnt = 0u64;
+                                        for (&rid, &v) in row_ids.iter().zip(vals.iter()) {
+                                            let i = rid as usize;
+                                            if i >= n {
+                                                break;
+                                            }
+                                            if (mask[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                                if v {
+                                                    acc += 1.0;
+                                                }
+                                                cnt += 1;
+                                            }
+                                        }
+                                        *s += acc;
+                                        *c += cnt;
+                                    }
                                     (_, None) => {
                                         for i in 0..n {
-                                            if let Some(v) =
-                                                col.get_row(i as u32).and_then(|j| j.as_f64())
+                                            if let Some(v) = col
+                                                .get_row(i as u32)
+                                                .and_then(|j| json_sum_avg_f64(&j, sum_avg_stored_bool))
                                             {
                                                 *s += v;
                                                 *c += 1;
@@ -112208,8 +112341,9 @@ fn try_vectorized_span_aggregation(
                                                 if i >= n {
                                                     break;
                                                 }
-                                                if let Some(v) =
-                                                    col.get_row(i as u32).and_then(|j| j.as_f64())
+                                                if let Some(v) = col
+                                                    .get_row(i as u32)
+                                                    .and_then(|j| json_sum_avg_f64(&j, sum_avg_stored_bool))
                                                 {
                                                     *s += v;
                                                     *c += 1;
@@ -117390,6 +117524,14 @@ fn try_vectorized_span_aggregation(
                 .map(|v| v * v),
         }
     };
+    let get_span_num_src_sum_avg = |sp: &Span, ns: &NumSrc| -> Option<f64> {
+        match ns {
+            NumSrc::Attr(k) if sum_avg_stored_bool => {
+                get_span_attr(sp, k).and_then(|v| json_sum_avg_f64(&v, true))
+            }
+            _ => get_span_num_src(sp, ns),
+        }
+    };
 
     let extract_span_val_src_json =
         |sp: &Span,
@@ -117692,28 +117834,28 @@ fn try_vectorized_span_aggregation(
                     }
                 }
                 (Acc::Sum(s, any), LeafAggSpec::Sum(ns)) => {
-                    if let Some(v) = get_span_num_src(sp, ns) {
+                    if let Some(v) = get_span_num_src_sum_avg(sp, ns) {
                         *s += v;
                         *any = true;
                     }
                 }
                 (Acc::Sum(s, any), LeafAggSpec::SumIf(ns, p, _)) => {
                     if eval_vec_pred_span(p, sp)
-                        && let Some(v) = get_span_num_src(sp, ns)
+                        && let Some(v) = get_span_num_src_sum_avg(sp, ns)
                     {
                         *s += v;
                         *any = true;
                     }
                 }
                 (Acc::Avg(s, c), LeafAggSpec::Avg(ns)) => {
-                    if let Some(v) = get_span_num_src(sp, ns) {
+                    if let Some(v) = get_span_num_src_sum_avg(sp, ns) {
                         *s += v;
                         *c += 1;
                     }
                 }
                 (Acc::Avg(s, c), LeafAggSpec::AvgIf(ns, p)) => {
                     if eval_vec_pred_span(p, sp)
-                        && let Some(v) = get_span_num_src(sp, ns)
+                        && let Some(v) = get_span_num_src_sum_avg(sp, ns)
                     {
                         *s += v;
                         *c += 1;

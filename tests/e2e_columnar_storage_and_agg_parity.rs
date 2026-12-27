@@ -1368,3 +1368,194 @@ fn v2_superblock_boundary_backup_restore_and_bloom_coercion_parity() {
     let _ = fs::remove_dir_all(&s3_writer_dir);
     let _ = fs::remove_dir_all(&s3_reader_dir);
 }
+
+
+#[test]
+fn span_bool_attr_sum_avg_and_median_parity() {
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+
+    let make_span = |seed: u8, model: &str, cost_usd: f64, cache_hit: Option<bool>| {
+        let mut sp = Span {
+            trace_id: TraceId([seed; 16]),
+            span_id: SpanId([seed, 1, 0, 0, 0, 0, 0, 1]),
+            name: format!("span_{seed}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            model: model.to_string(),
+            cost_usd,
+            start_ns: 1_700_000_000_000_000_000 + u64::from(seed) * 1_000,
+            end_ns: 1_700_000_000_000_000_500 + u64::from(seed) * 1_000,
+            ..Default::default()
+        };
+        if let Some(hit) = cache_hit {
+            sp.attributes
+                .insert("cache_hit".to_string(), JsonValue::Bool(hit));
+        }
+        sp
+    };
+
+    let assert_f64_near = |label: &str, v: &JsonValue, expected: f64| {
+        let got = v
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label}: expected numeric value near {expected}, got {v:?}"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{label}: expected {expected}, got {got} (raw={v:?})"
+        );
+    };
+
+    // Part A: 3 spans (true, true, false) -> sum=2, avg~0.667, sumIf=2, avgIf~0.667, median=NULL,
+    // before and after flush, both unmasked and masked WHERE.
+    let dir_a = temp_dir("span_bool_3rows");
+    let db_a = TrajectDb::open(DbConfig::new(&dir_a)).expect("open db_a");
+    db_a.ingest_spans(vec![
+        make_span(1, "m1", 0.10, Some(true)),
+        make_span(2, "m1", 0.20, Some(true)),
+        make_span(3, "m1", 0.30, Some(false)),
+    ])
+    .expect("ingest 3 spans");
+
+    for phase in ["unflushed", "flushed"] {
+        if phase == "flushed" {
+            db_a.flush().expect("flush db_a");
+        }
+        let qr = db_a
+            .query(
+                "SELECT sum(cache_hit), avg(cache_hit), \
+                        sumIf(cache_hit, cost_usd >= 0), avgIf(cache_hit, cost_usd >= 0), \
+                        median(cache_hit), stddev(cache_hit), sum(cache_hit * cache_hit) \
+                 FROM spans",
+            )
+            .expect("query 3-span bool aggs");
+        assert_eq!(qr.rows.len(), 1, "{phase}: expected 1 row");
+        assert_f64_near(&format!("{phase} sum(cache_hit)"), &qr.rows[0][0], 2.0);
+        assert_f64_near(&format!("{phase} avg(cache_hit)"), &qr.rows[0][1], 2.0 / 3.0);
+        assert_f64_near(&format!("{phase} sumIf(cache_hit)"), &qr.rows[0][2], 2.0);
+        assert_f64_near(&format!("{phase} avgIf(cache_hit)"), &qr.rows[0][3], 2.0 / 3.0);
+        assert_eq!(
+            qr.rows[0][4],
+            JsonValue::Null,
+            "{phase}: median(cache_hit) must remain NULL"
+        );
+        assert_eq!(
+            qr.rows[0][5],
+            JsonValue::Null,
+            "{phase}: stddev(cache_hit) must remain NULL"
+        );
+        assert_eq!(
+            qr.rows[0][6],
+            JsonValue::Null,
+            "{phase}: sum(cache_hit * cache_hit) must remain NULL"
+        );
+
+        let qr_masked = db_a
+            .query(
+                "SELECT sum(cache_hit), avg(cache_hit), median(cache_hit) \
+                 FROM spans WHERE cost_usd >= 0.15",
+            )
+            .expect("query masked bool aggs");
+        assert_eq!(qr_masked.rows.len(), 1);
+        assert_f64_near(&format!("{phase} masked sum"), &qr_masked.rows[0][0], 1.0);
+        assert_f64_near(&format!("{phase} masked avg"), &qr_masked.rows[0][1], 0.5);
+        assert_eq!(
+            qr_masked.rows[0][2],
+            JsonValue::Null,
+            "{phase}: masked median(cache_hit) must remain NULL"
+        );
+    }
+
+    // Part B: GROUP BY + NULLs + conditional filters before and after flush.
+    let dir_b = temp_dir("span_bool_groupby_nulls");
+    let db_b = TrajectDb::open(DbConfig::new(&dir_b)).expect("open db_b");
+    db_b.ingest_spans(vec![
+        make_span(10, "g1", 0.01, Some(true)),
+        make_span(11, "g1", 0.10, Some(true)),
+        make_span(12, "g1", 0.20, Some(false)),
+        make_span(13, "g1", 0.30, None),
+        make_span(14, "g2", 0.10, Some(false)),
+        make_span(15, "g2", 0.20, None),
+        make_span(16, "g3", 0.10, None),
+    ])
+    .expect("ingest grouped spans");
+
+    for phase in ["unflushed", "flushed"] {
+        if phase == "flushed" {
+            db_b.flush().expect("flush db_b");
+        }
+        let qr = db_b
+            .query(
+                "SELECT model, sum(cache_hit), avg(cache_hit), \
+                        sumIf(cache_hit, cost_usd >= 0.05), avgIf(cache_hit, cost_usd >= 0.05), \
+                        median(cache_hit) \
+                 FROM spans GROUP BY model ORDER BY model ASC",
+            )
+            .expect("query grouped bool aggs");
+        assert_eq!(qr.rows.len(), 3, "{phase}: expected 3 groups");
+
+        // g1: (true @ 0.01, true @ 0.10, false @ 0.20, NULL @ 0.30)
+        assert_eq!(qr.rows[0][0], JsonValue::String("g1".into()));
+        assert_f64_near(&format!("{phase} g1 sum"), &qr.rows[0][1], 2.0);
+        assert_f64_near(&format!("{phase} g1 avg"), &qr.rows[0][2], 2.0 / 3.0);
+        assert_f64_near(&format!("{phase} g1 sumIf"), &qr.rows[0][3], 1.0);
+        assert_f64_near(&format!("{phase} g1 avgIf"), &qr.rows[0][4], 0.5);
+        assert_eq!(qr.rows[0][5], JsonValue::Null);
+
+        // g2: (false @ 0.10, NULL @ 0.20)
+        assert_eq!(qr.rows[1][0], JsonValue::String("g2".into()));
+        assert_f64_near(&format!("{phase} g2 sum"), &qr.rows[1][1], 0.0);
+        assert_f64_near(&format!("{phase} g2 avg"), &qr.rows[1][2], 0.0);
+        assert_f64_near(&format!("{phase} g2 sumIf"), &qr.rows[1][3], 0.0);
+        assert_f64_near(&format!("{phase} g2 avgIf"), &qr.rows[1][4], 0.0);
+        assert_eq!(qr.rows[1][5], JsonValue::Null);
+
+        // g3: (NULL @ 0.10)
+        assert_eq!(qr.rows[2][0], JsonValue::String("g3".into()));
+        assert_eq!(qr.rows[2][1], JsonValue::Null);
+        assert_eq!(qr.rows[2][2], JsonValue::Null);
+        assert_f64_near(&format!("{phase} g3 sumIf"), &qr.rows[2][3], 0.0);
+        assert_eq!(qr.rows[2][4], JsonValue::Null);
+        assert_eq!(qr.rows[2][5], JsonValue::Null);
+    }
+
+    // Part C: Mixed-type attribute column (DecodedAttrColRepr::Map) with Bool + Int values.
+    let dir_c = temp_dir("span_bool_mixed_map");
+    let db_c = TrajectDb::open(DbConfig::new(&dir_c)).expect("open db_c");
+    let mut mixed_1 = make_span(20, "mix", 0.10, None);
+    mixed_1
+        .attributes
+        .insert("flag_mix".to_string(), JsonValue::Bool(true));
+    let mut mixed_2 = make_span(21, "mix", 0.20, None);
+    mixed_2
+        .attributes
+        .insert("flag_mix".to_string(), JsonValue::Bool(false));
+    let mut mixed_3 = make_span(22, "mix", 0.30, None);
+    mixed_3
+        .attributes
+        .insert("flag_mix".to_string(), JsonValue::Int(2));
+    db_c.ingest_spans(vec![mixed_1, mixed_2, mixed_3])
+        .expect("ingest mixed spans");
+    for phase in ["unflushed", "flushed"] {
+        if phase == "flushed" {
+            db_c.flush().expect("flush db_c");
+        }
+        let qr = db_c
+            .query(
+                "SELECT sum(attributes.flag_mix), avg(attributes.flag_mix), \
+                        median(attributes.flag_mix) FROM spans",
+            )
+            .expect("query mixed map bool aggs");
+        assert_eq!(qr.rows.len(), 1);
+        assert_f64_near(&format!("{phase} mixed sum"), &qr.rows[0][0], 3.0);
+        assert_f64_near(&format!("{phase} mixed avg"), &qr.rows[0][1], 1.0);
+        // median ignores Bool and sees only Int(2).
+        assert_f64_near(&format!("{phase} mixed median"), &qr.rows[0][2], 2.0);
+    }
+
+    drop(db_a);
+    drop(db_b);
+    drop(db_c);
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+    let _ = fs::remove_dir_all(&dir_c);
+}

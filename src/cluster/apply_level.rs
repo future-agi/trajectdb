@@ -716,6 +716,13 @@ pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 /// behavior and ignores extra timezone arguments.
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
 
+/// First level at which `SUM`, `SUMIF`, `AVG`, and `AVGIF` over stored `Bool` values in `spans`
+/// count `true` as `1.0` and `false` as `0.0` across vectorized span scans and legacy fallback
+/// branches (matching whole-row evaluation). Below it (levels 1 and 2, including on scoped worker
+/// pool threads), Multi-Raft apply preserves the `v1.13.2` behaviour that skips stored booleans on
+/// those paths. Direct statements and standalone single-server migrations always use level 3.
+pub const LEVEL_SUM_AVG_STORED_BOOL: u32 = 3;
+
 /// First level at which Multi-Raft apply treats non-zero `UInt64` and wide-integer values as
 /// truthy in `json_truthy` and `expr_val_truthy` (including on scoped worker pool threads). Below
 /// it (levels 1 and 2), replicated apply keeps `v1.13.2` truthiness rules.
@@ -2354,6 +2361,17 @@ pub(crate) fn with_forwarded_apply_level<R>(level: Option<u32>, f: impl FnOnce()
 /// `morsel::run_scoped*` worker pool threads.
 pub fn apply_semantics_at_least_forwarded(level: u32) -> bool {
     forwarded_apply_level().is_none_or(|l| l >= level)
+}
+
+/// Returns `true` when `SUM`, `SUMIF`, `AVG`, and `AVGIF` over stored `Bool` values count `true`
+/// as `1.0` and `false` as `0.0`: outside a Multi-Raft apply entry (including direct queries and
+/// standalone single-server migrations) and inside Multi-Raft entries at or above
+/// [`LEVEL_SUM_AVG_STORED_BOOL`], including on scoped worker pool threads.
+///
+/// Read once on the calling thread and pass the resulting `bool` into inner loops and worker tasks.
+#[inline]
+pub(crate) fn sum_avg_stored_bool_enabled() -> bool {
+    apply_semantics_at_least_forwarded(LEVEL_SUM_AVG_STORED_BOOL)
 }
 
 /// `true` outside a Multi-Raft entry. Inside one, `true` only when the entry's level is at least
@@ -4173,6 +4191,68 @@ mod tests {
             .take_while(|l| l.starts_with("- `LEVEL_"))
             .filter_map(|l| l.split('`').nth(1))
             .collect()
+    }
+
+    #[test]
+    fn worker_pool_forwards_sum_avg_stored_bool_flag() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_SUM_AVG_STORED_BOOL, 3);
+        assert!(sum_avg_stored_bool_enabled());
+
+        let caller_tid = std::thread::current().id();
+
+        // Standalone single-server migration runs under ReplicatedApplyGuard without a Multi-Raft
+        // apply-level scope and must keep sum_avg_stored_bool_enabled() == true on caller + workers.
+        let helper_checked_mig = AtomicBool::new(false);
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(sum_avg_stored_bool_enabled());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(sum_avg_stored_bool_enabled());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_mig.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_mig.load(Ordering::SeqCst));
+
+        // Multi-Raft levels 1 and 2 must keep the flag OFF on caller and scoped worker threads.
+        for level in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 70 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                assert!(!sum_avg_stored_bool_enabled());
+                let barrier = Barrier::new(2);
+                crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    assert!(!sum_avg_stored_bool_enabled());
+                    if std::thread::current().id() != caller_tid {
+                        helper_checked.store(true, Ordering::SeqCst);
+                    }
+                });
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        // Multi-Raft level 3 must turn the flag ON on caller and scoped worker threads.
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 73, || {
+            let _level = ApplyLevelScope::enter(LEVEL_SUM_AVG_STORED_BOOL);
+            assert!(sum_avg_stored_bool_enabled());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(sum_avg_stored_bool_enabled());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
     }
 
     #[test]
