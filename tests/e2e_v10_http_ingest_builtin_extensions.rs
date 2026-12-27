@@ -1632,3 +1632,83 @@ fn test_jsoneachrow_route_attr_map_json_text_string_and_map_cols() {
         }
     }
 }
+
+fn assert_attrs_number_and_bool_survive_metadata(db: &TrajectDb, route: &str, phase: &str) {
+    let ctx = format!("{route} ({phase})");
+    assert_eq!(
+        count(db, "SELECT count() FROM spans WHERE attrs_number['size'] = 5"),
+        Some(2),
+        "{ctx}: attrs_number['size'] must read 5 alongside object metadata.size"
+    );
+    assert_eq!(
+        count(db, "SELECT count() FROM spans WHERE attrs_number.size IS NULL"),
+        Some(0),
+        "{ctx}: attrs_number.size IS NULL must match 0 spans"
+    );
+    assert_eq!(
+        count(db, "SELECT count() FROM spans WHERE attrs_bool['ok'] = true"),
+        Some(2),
+        "{ctx}: attrs_bool['ok'] must read true alongside object metadata.ok"
+    );
+    assert_eq!(
+        count(db, "SELECT count() FROM spans WHERE attrs_bool.ok IS NULL"),
+        Some(0),
+        "{ctx}: attrs_bool.ok IS NULL must match 0 spans"
+    );
+    assert_eq!(
+        delete_count(db, "DELETE FROM spans WHERE attrs_number['size'] IS NULL"),
+        0,
+        "{ctx}: DELETE WHERE attrs_number['size'] IS NULL must remove 0 spans"
+    );
+    assert_eq!(
+        delete_count(db, "DELETE FROM spans WHERE attrs_bool['ok'] IS NULL"),
+        0,
+        "{ctx}: DELETE WHERE attrs_bool['ok'] IS NULL must remove 0 spans"
+    );
+}
+
+fn run_attrs_number_bool_metadata_coexistence_test(route: Route, label: &str) {
+    let tdb = TempDb::open(label);
+    let db = &tdb.db;
+    db.query(
+        "ALTER TABLE spans \
+         ADD COLUMN attrs_number Map(String, Float64), \
+         ADD COLUMN attrs_bool Map(String, Bool), \
+         ADD COLUMN metadata String DEFAULT '{}'",
+    )
+    .expect("add attrs_number, attrs_bool, and metadata columns");
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let rows = vec![
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_LLM}","name":"nb_obj","start_ns":{START_LLM_NS},"attrs_number":{{"size":5}},"attrs_bool":{{"ok":true}},"metadata":{{"size":{{"w":1}},"ok":{{"w":2}}}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_RERANK}","name":"nb_text","start_ns":{START_RERANK_NS},"attrs_number":"{{\"size\":5}}","attrs_bool":"{{\"ok\":true}}","metadata":"{{\"size\":{{\"w\":1}},\"ok\":{{\"w\":2}}}}"}}"#
+        ),
+    ];
+
+    route.post(&http.addr, &rows);
+    assert_attrs_number_and_bool_survive_metadata(db, route.label(), "memtable");
+    flush_to_segments(&tdb, route.label());
+    assert_attrs_number_and_bool_survive_metadata(db, route.label(), "flushed");
+    assert_eq!(
+        delete_count(db, "DELETE FROM spans WHERE attrs_number['size'] = 5 AND attrs_bool['ok'] = true"),
+        2,
+        "{}: DELETE by preserved attrs_number and attrs_bool values must remove 2 spans",
+        route.label()
+    );
+    assert_eq!(count(db, "SELECT count() FROM spans"), Some(0));
+
+    http.stop();
+}
+
+#[test]
+fn test_json_route_attrs_number_and_bool_survive_metadata_object() {
+    run_attrs_number_bool_metadata_coexistence_test(Route::Json, "json_attrs_nb_meta");
+}
+
+#[test]
+fn test_jsoneachrow_route_attrs_number_and_bool_survive_metadata_object() {
+    run_attrs_number_bool_metadata_coexistence_test(Route::JsonEachRow, "jer_attrs_nb_meta");
+}

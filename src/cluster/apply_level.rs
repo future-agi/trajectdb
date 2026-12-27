@@ -1134,17 +1134,20 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    missing-key predicates keep spans that hold the value (`metadata.region = 'eu'` still
 ///    removes nothing; `attributes.region` works).
 /// 6. Runs a second span `DELETE` / `ALTER TABLE ... DELETE WHERE` check when `spans` has an added
-///    column whose name or `attr_key` is `attrs_string` and `WHERE` reads `attributes` or
-///    `attrs_string` in any form: whenever the primary decision would delete a span whose stored
-///    `attr_key` value holds keys missing from `attributes` (and the span is not cleared by epoch),
-///    re-evaluates on a temporary copy augmented with those missing keys using fresh error slots
-///    while keeping `attr_maps` and metadata-map copies, deleting only if both checks agree.
+///    column whose name or `attr_key` is `attrs_string`, `attrs_number`, or `attrs_bool` and
+///    `WHERE` reads `attributes`, typed attribute maps, or attribute-backed span columns in any
+///    form: whenever the primary decision would delete a span whose stored `attr_key` value holds
+///    keys missing from `attributes` (and the span is not cleared by epoch), re-evaluates on a
+///    temporary copy augmented with those missing keys (typed according to each map) using fresh
+///    error slots while keeping `attr_maps` and metadata-map copies, and when any filled value is a
+///    JSON object or array (or a string parsing as one) re-evaluates once more with the parsed
+///    container value, deleting only if all checks agree.
 /// 7. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
-///    objects, and lists, as well as keys also present in `metadata`, `resource_attrs`, or
-///    `attributes_extra`) in span `attributes` alongside the added `attrs_string` column, and
-///    parses JSON-object text sent in `attrs_string`, `attrs_number`, or `attrs_bool` into span
-///    `attributes` in `Span::from_json` and `Span::from_json_owned_fast` by the same rules as
-///    object values.
+///    objects, and lists) and preserves non-null keys sent in `attrs_string`, `attrs_number`, or
+///    `attrs_bool` against sibling `metadata`, `resource_attrs`, and `attributes_extra` pruning in
+///    span `attributes` alongside the added columns, and parses JSON-object text sent in
+///    `attrs_string`, `attrs_number`, or `attrs_bool` into span `attributes` in `Span::from_json`
+///    and `Span::from_json_owned_fast` by the same rules as object values.
 ///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
 /// the v1.13.2 planner hint, materialized view rewrite, fast-path, segment-prefilter,

@@ -6932,28 +6932,39 @@ fn apply_span_builtin_extensions(db: &TrajectDb, raw_json: &JsonValue, sp: &mut 
     apply_span_builtin_extensions_with_exts(&exts, raw_json, sp);
 }
 
-/// Collect non-null keys from the sent `attrs_string` object when level-3 (or direct) span
-/// extension rules are active. Returns `None` below `LEVEL_DOTTED_ATTR_ROW_PATH` (levels 1 and 2)
-/// so legacy pruning stays unchanged. Must be called before the extension loop in both callers
-/// because `apply_span_builtin_extensions_with_exts_mut` removes matched extension keys from the
-/// row.
-fn collect_attrs_string_keep_keys(
+/// Collect non-null keys from the sent `attrs_string`, `attrs_number`, and `attrs_bool` maps
+/// (in either JSON object or JSON-object text form) when level-3 (or direct) span extension rules
+/// are active. Returns `None` below `LEVEL_DOTTED_ATTR_ROW_PATH` (levels 1 and 2) so legacy
+/// pruning stays unchanged. Must be called before the extension loop in both callers because
+/// `apply_span_builtin_extensions_with_exts_mut` removes matched extension keys from the row.
+fn collect_attrs_map_keep_keys(
     raw_json: &JsonValue,
 ) -> Option<std::collections::HashSet<String>> {
     if crate::cluster::apply_level::legacy_dotted_attr_row_path_active() {
         return None;
     }
-    let keys = crate::model::span::attr_map_json_object(
-        raw_json.as_object().and_then(|m| m.get("attrs_string")),
-        true,
-    )
-    .map(|obj| {
-        obj.iter()
-            .filter(|(_, v)| !matches!(v, JsonValue::Null))
-            .map(|(k, _)| k.clone())
-            .collect()
-    })
-    .unwrap_or_default();
+    let mut keys = std::collections::HashSet::new();
+    let Some(map) = raw_json.as_object() else {
+        return Some(keys);
+    };
+    for field in ["attrs_string", "attrs_number"] {
+        if let Some(obj) = crate::model::span::attr_map_json_object(map.get(field), true) {
+            for (k, v) in obj.as_ref() {
+                if !matches!(v, JsonValue::Null) {
+                    keys.insert(k.clone());
+                }
+            }
+        }
+    }
+    if let Some(obj) = crate::model::span::attr_map_json_object(map.get("attrs_bool"), true) {
+        for (k, v) in obj.as_ref() {
+            if !matches!(v, JsonValue::Null)
+                && crate::model::span::parse_flexible_bool(v).is_some()
+            {
+                keys.insert(k.clone());
+            }
+        }
+    }
     Some(keys)
 }
 
@@ -6965,7 +6976,7 @@ pub(crate) fn apply_span_builtin_extensions_with_exts(
     if exts.is_empty() {
         return;
     }
-    let attrs_string_keep_keys = collect_attrs_string_keep_keys(raw_json);
+    let attrs_map_keep_keys = collect_attrs_map_keep_keys(raw_json);
     let obj = raw_json.as_object();
     for ext in exts {
         let name_low = ext.name.to_ascii_lowercase();
@@ -6999,7 +7010,7 @@ pub(crate) fn apply_span_builtin_extensions_with_exts(
                 val,
                 sp,
                 false,
-                attrs_string_keep_keys.as_ref(),
+                attrs_map_keep_keys.as_ref(),
             );
         }
     }
@@ -7014,7 +7025,7 @@ fn apply_span_builtin_extensions_with_exts_mut(
     if exts.is_empty() {
         return;
     }
-    let attrs_string_keep_keys = collect_attrs_string_keep_keys(raw_json);
+    let attrs_map_keep_keys = collect_attrs_map_keep_keys(raw_json);
     let mut obj = match raw_json {
         JsonValue::Object(m) => Some(m),
         _ => None,
@@ -7062,7 +7073,7 @@ fn apply_span_builtin_extensions_with_exts_mut(
                 val,
                 sp,
                 skip_reparse,
-                attrs_string_keep_keys.as_ref(),
+                attrs_map_keep_keys.as_ref(),
             );
         }
     }
@@ -7075,10 +7086,10 @@ fn finish_apply_span_extension(
     val: JsonValue,
     sp: &mut Span,
     skip_json_str_prune: bool,
-    attrs_string_keep_keys: Option<&std::collections::HashSet<String>>,
+    attrs_map_keep_keys: Option<&std::collections::HashSet<String>>,
 ) {
     let should_prune = !skip_json_str_prune
-        && if attrs_string_keep_keys.is_none() {
+        && if attrs_map_keep_keys.is_none() {
             matches!(
                 name_low,
                 "attrs_string" | "attributes_extra" | "metadata" | "resource_attrs"
@@ -7142,7 +7153,7 @@ fn finish_apply_span_extension(
         }
         for ck in container_keys {
             if !ck.eq_ignore_ascii_case(&ext.attr_key)
-                && attrs_string_keep_keys.is_none_or(|keep| !keep.contains(&ck))
+                && attrs_map_keep_keys.is_none_or(|keep| !keep.contains(&ck))
                 && !matches!(
                     ck.as_str(),
                     "project_id"
@@ -41130,5 +41141,120 @@ mod erase_seq_http_tests {
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn attrs_number_and_bool_survive_metadata_pruning_respects_apply_levels() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_routes_attrs_num_bool_meta_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "ALTER TABLE spans \
+             ADD COLUMN attrs_number Map(String, Float64), \
+             ADD COLUMN attrs_bool Map(String, Bool), \
+             ADD COLUMN metadata String DEFAULT '{}', \
+             ADD COLUMN resource_attrs String DEFAULT '{}', \
+             ADD COLUMN attributes_extra String DEFAULT '{}'",
+        )
+        .unwrap();
+
+        let long_meta = "m".repeat(3000);
+        let run_case = |label: &str, level: Option<u32>, expect_retained: bool| {
+            for is_jer in [false, true] {
+                for as_text in [false, true] {
+                    let tid = TraceId::new_random();
+                    let sid = SpanId::new_random();
+                    let row = if as_text {
+                        format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","name":"nb_txt","start_ns":1764000000000000000,"attrs_number":"{{\"size\":5,\"null_num\":null}}","attrs_bool":"{{\"ok\":true,\"bad_b\":\"maybe\",\"null_b\":null}}","metadata":{{"size":{{"w":1}},"ok":{{"w":2}},"null_num":{{"w":3}},"null_b":{{"w":4}},"bad_b":{{"w":5}},"meta_only":"{long_meta}"}},"resource_attrs":{{"size":{{"r":1}}}},"attributes_extra":{{"ok":{{"e":1}}}}}}"#,
+                            tid.to_hex(),
+                            sid.to_hex(),
+                        )
+                    } else {
+                        format!(
+                            r#"{{"trace_id":"{}","span_id":"{}","name":"nb_obj","start_ns":1764000000000000000,"attrs_number":{{"size":5,"null_num":null}},"attrs_bool":{{"ok":true,"bad_b":"maybe","null_b":null}},"metadata":{{"size":{{"w":1}},"ok":{{"w":2}},"null_num":{{"w":3}},"null_b":{{"w":4}},"bad_b":{{"w":5}},"meta_only":"{long_meta}"}},"resource_attrs":{{"size":{{"r":1}}}},"attributes_extra":{{"ok":{{"e":1}}}}}}"#,
+                            tid.to_hex(),
+                            sid.to_hex(),
+                        )
+                    };
+                    let req = if is_jer {
+                        HttpRequest {
+                            method: "POST".into(),
+                            path: "/".into(),
+                            query: "query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow".into(),
+                            headers: HashMap::new(),
+                            body: format!("{row}\n").into_bytes(),
+                        }
+                    } else {
+                        let mut headers = HashMap::new();
+                        headers.insert("content-type".into(), "application/json".into());
+                        HttpRequest {
+                            method: "POST".into(),
+                            path: "/api/v1/spans".into(),
+                            query: String::new(),
+                            headers,
+                            body: format!("[{row}]").into_bytes(),
+                        }
+                    };
+                    let resp = match level {
+                        Some(lvl) => {
+                            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+                            handle_request(&db, &req)
+                        }
+                        None => handle_request(&db, &req),
+                    };
+                    assert!(
+                        resp.status == 200 || resp.status == 201,
+                        "{label}/jer={is_jer}/text={as_text}: status {}: {}",
+                        resp.status,
+                        String::from_utf8_lossy(&resp.body)
+                    );
+                    let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+                    assert_eq!(spans.len(), 1);
+                    let sp = &spans[0];
+                    assert!(!sp.attributes.contains_key("meta_only"));
+                    assert!(!sp.attributes.contains_key("null_num"));
+                    assert!(!sp.attributes.contains_key("null_b"));
+                    assert!(!sp.attributes.contains_key("bad_b"));
+                    if expect_retained {
+                        assert_eq!(
+                            sp.attributes.get("size"),
+                            Some(&JsonValue::Int(5)),
+                            "{label}/jer={is_jer}/text={as_text}: attrs_number.size must survive metadata pruning"
+                        );
+                        assert_eq!(
+                            sp.attributes.get("ok"),
+                            Some(&JsonValue::Bool(true)),
+                            "{label}/jer={is_jer}/text={as_text}: attrs_bool.ok must survive metadata pruning"
+                        );
+                    } else {
+                        assert!(
+                            !sp.attributes.contains_key("size"),
+                            "{label}/jer={is_jer}/text={as_text}: legacy level must keep pruning size"
+                        );
+                        assert!(
+                            !sp.attributes.contains_key("ok"),
+                            "{label}/jer={is_jer}/text={as_text}: legacy level must keep pruning ok"
+                        );
+                    }
+                }
+            }
+        };
+
+        run_case("level_1", Some(1), false);
+        run_case("level_2", Some(2), false);
+        run_case(
+            "level_3",
+            Some(crate::cluster::apply_level::LEVEL_DOTTED_ATTR_ROW_PATH),
+            true,
+        );
+        run_case("direct", None, true);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
