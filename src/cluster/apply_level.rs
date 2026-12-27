@@ -1345,6 +1345,12 @@ pub const LEVEL_BACKUP_STAGING_NAME: u32 = 3;
 /// committed entries apply identically across rolling upgrades.
 pub const LEVEL_WORKER_FULLTEXT_APPLY: u32 = 3;
 
+/// First level at which open replay cleans expired retention span IDs from secondary indexes by ID
+/// and `APPLY RETENTION` persists rebuilt local secondary indexes when no bucket-only or pending
+/// cold segments are mounted. Below this level (levels 1 and 2), replicated apply and shard open
+/// replay preserve the `v1.13.2` behavior.
+pub const LEVEL_INDEX_CLEANUP_BY_ID: u32 = 3;
+
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
 
@@ -4906,6 +4912,21 @@ mod tests {
         {
             let _level = ApplyLevelScope::enter(LEVEL_EXPIRY_BY_FILE);
             assert!(apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
+        }
+    }
+
+    #[test]
+    fn index_cleanup_by_id_gate_uses_level_3() {
+        assert_eq!(LEVEL_INDEX_CLEANUP_BY_ID, 3);
+        const { assert!(LEVEL_INDEX_CLEANUP_BY_ID <= APPLY_LEVEL_MAX); }
+        assert!(apply_semantics_at_least(LEVEL_INDEX_CLEANUP_BY_ID));
+        for legacy_lvl in [1u32, LEVEL_INDEX_CLEANUP_BY_ID - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_INDEX_CLEANUP_BY_ID));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_INDEX_CLEANUP_BY_ID);
+            assert!(apply_semantics_at_least(LEVEL_INDEX_CLEANUP_BY_ID));
         }
     }
 

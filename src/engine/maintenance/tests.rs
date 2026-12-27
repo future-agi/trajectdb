@@ -3143,13 +3143,39 @@ fn unversioned_span_at(start_ns: u64, user_id: &str, name: &str) -> Span {
     sp
 }
 
+fn retention_crash_config(dir: &std::path::Path) -> DbConfig {
+    let mut cfg = archive_crash_config(dir);
+    cfg.vector_dim = 8;
+    cfg.auto_sketch_embeddings = false;
+    cfg
+}
+
+fn copy_dir_without_lock(src: &std::path::Path, dst: &std::path::Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == ".trajectdb.lock" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        let ft = entry.file_type().unwrap();
+        if ft.is_dir() {
+            copy_dir_without_lock(&from, &to);
+        } else if ft.is_file() {
+            fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
 #[test]
 fn apply_retention_crash_child() {
     let Some(dir) = std::env::var_os(APPLY_RETENTION_CRASH_DIR_ENV) else {
         return;
     };
     let dir = PathBuf::from(dir);
-    let db = TrajectDb::open(archive_crash_config(&dir)).expect("open retention crash child db");
+    let db = TrajectDb::open(retention_crash_config(&dir)).expect("open retention crash child db");
     match db.query("APPLY RETENTION") {
         Ok(_) => panic!("armed apply_retention crash point was not reached (query succeeded)"),
         Err(err) => {
@@ -3180,29 +3206,36 @@ fn run_apply_retention_crash_child(dir: &std::path::Path, point: &str) {
 fn assert_apply_retention_crash_recovery(point: &str, expect_rewritten_segment: bool) {
     use crate::storage::tiering::{RetentionPolicy, RetentionRule};
 
-    let dir = std::env::temp_dir().join(format!(
-        "apply-retention-crash-{point}-{}",
-        TraceId::new_random().to_hex()
-    ));
-    let cfg = archive_crash_config(&dir);
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("apply-retention-crash-{point}-{nonce}"));
+    let dir_l2 = std::env::temp_dir().join(format!("apply-retention-crash-l2-{point}-{nonce}"));
+    let dir_l3 = std::env::temp_dir().join(format!("apply-retention-crash-l3-{point}-{nonce}"));
+    let dir_pf = std::env::temp_dir().join(format!("apply-retention-crash-pf-{point}-{nonce}"));
+    let dir_pf_reopen =
+        std::env::temp_dir().join(format!("apply-retention-crash-pf2-{point}-{nonce}"));
+    let cfg = retention_crash_config(&dir);
     let now = crate::model::ids::now_unix_nanos();
     let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let keep_vec = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let old_vec = vec![0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let extra_vec = vec![0.0f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut keep_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+    let mut old_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
     {
         let db = TrajectDb::open(cfg.clone()).unwrap();
         let mut spans = Vec::with_capacity(10);
         for i in 0..5u64 {
-            spans.push(unversioned_span_at(
-                old_ns + i * 1_000,
-                "keep",
-                &format!("keep_{i}"),
-            ));
+            let mut sp = unversioned_span_at(old_ns + i * 1_000, "keep", &format!("keep_{i}"));
+            sp.embedding = Some(keep_vec.clone());
+            keep_ids.insert((sp.trace_id, sp.span_id));
+            spans.push(sp);
         }
         for i in 0..5u64 {
-            spans.push(unversioned_span_at(
-                old_ns + (5 + i) * 1_000,
-                "old",
-                &format!("old_{i}"),
-            ));
+            let mut sp =
+                unversioned_span_at(old_ns + (5 + i) * 1_000, "old", &format!("old_{i}"));
+            sp.embedding = Some(old_vec.clone());
+            old_ids.insert((sp.trace_id, sp.span_id));
+            spans.push(sp);
         }
         db.ingest_spans(spans).unwrap();
         db.flush().unwrap();
@@ -3232,9 +3265,99 @@ fn assert_apply_retention_crash_recovery(point: &str, expect_rewritten_segment: 
 
     run_apply_retention_crash_child(&dir, point);
 
+    // Shard at level 2: unchanged (replayed retention record still leaves expired IDs in HNSW).
+    copy_dir_without_lock(&dir, &dir_l2);
+    fs::write(
+        dir_l2.join(RAFT_APPLY_LEVEL_STATE_FILE),
+        crate::cluster::apply_level::encode_apply_level_state(2),
+    )
+    .unwrap();
+    {
+        let reopened_l2 = TrajectDb::open(retention_crash_config(&dir_l2)).unwrap();
+        let l2_hits = reopened_l2.search_vector_raw(&old_vec, 10).unwrap();
+        assert!(
+            l2_hits
+                .iter()
+                .any(|h| old_ids.contains(&(h.trace_id, h.span_id))),
+            "shard at level 2 must preserve v1.13.2 behavior after crash at {point}"
+        );
+    }
+
+    // Shard at level 3: fixed (expired IDs are cleaned on reopen and stay gone after publisher flush).
+    copy_dir_without_lock(&dir, &dir_l3);
+    fs::write(
+        dir_l3.join(RAFT_APPLY_LEVEL_STATE_FILE),
+        crate::cluster::apply_level::encode_apply_level_state(3),
+    )
+    .unwrap();
+    {
+        let reopened_l3 = TrajectDb::open(retention_crash_config(&dir_l3)).unwrap();
+        let l3_old_hits = reopened_l3.search_vector_raw(&old_vec, 10).unwrap();
+        assert!(
+            l3_old_hits
+                .iter()
+                .all(|h| !old_ids.contains(&(h.trace_id, h.span_id))),
+            "shard at level 3 must return no expired IDs after crash at {point}"
+        );
+        let l3_keep_hits = reopened_l3.search_vector_raw(&keep_vec, 10).unwrap();
+        assert_eq!(
+            l3_keep_hits
+                .iter()
+                .filter(|h| keep_ids.contains(&(h.trace_id, h.span_id)))
+                .count(),
+            5
+        );
+    }
+
+    // Copy crashed directory to test one ingest + flush_with_mode(false) + reopen without flush.
+    copy_dir_without_lock(&dir, &dir_pf);
+    {
+        let pf_db = TrajectDb::open(retention_crash_config(&dir_pf)).unwrap();
+        let mut extra = unversioned_span_at(now, "keep", "extra_after_crash");
+        extra.embedding = Some(extra_vec.clone());
+        pf_db.ingest_spans(vec![extra]).unwrap();
+        pf_db.flush_with_mode(false).unwrap();
+        copy_dir_without_lock(&dir_pf, &dir_pf_reopen);
+    }
+    {
+        let pf_reopened = TrajectDb::open(retention_crash_config(&dir_pf_reopen)).unwrap();
+        let pf_old_hits = pf_reopened.search_vector_raw(&old_vec, 10).unwrap();
+        assert!(
+            pf_old_hits
+                .iter()
+                .all(|h| !old_ids.contains(&(h.trace_id, h.span_id))),
+            "reopen after ingest + flush_with_mode(false) must return no expired IDs ({point})"
+        );
+        let pf_keep_hits = pf_reopened.search_vector_raw(&keep_vec, 10).unwrap();
+        assert_eq!(
+            pf_keep_hits
+                .iter()
+                .filter(|h| keep_ids.contains(&(h.trace_id, h.span_id)))
+                .count(),
+            5,
+            "reopen after ingest + flush_with_mode(false) must keep all living vectors ({point})"
+        );
+    }
+
     // Reopen must sweep any unlisted segment, replay logged expiry if needed, and keep 5 `keep`
     // spans, 0 `old` spans, and 1 `.tseg` file.
     let reopened = TrajectDb::open(cfg.clone()).unwrap();
+    let old_hits = reopened.search_vector_raw(&old_vec, 10).unwrap();
+    assert!(
+        old_hits
+            .iter()
+            .all(|h| !old_ids.contains(&(h.trace_id, h.span_id))),
+        "reopen after retention crash at {point} must return no expired ID from search_vector_raw"
+    );
+    let keep_hits = reopened.search_vector_raw(&keep_vec, 10).unwrap();
+    assert_eq!(
+        keep_hits
+            .iter()
+            .filter(|h| keep_ids.contains(&(h.trace_id, h.span_id)))
+            .count(),
+        5,
+        "reopen after retention crash at {point} must still find all 5 kept vectors"
+    );
     assert!(
         !dir.join("lww_unreconciled").exists(),
         "store must stay unmarked so any duplicated rows are not hidden by LWW dedup"
@@ -3284,7 +3407,11 @@ fn assert_apply_retention_crash_recovery(point: &str, expect_rewritten_segment: 
     assert_eq!(count(&reopened), 5);
     assert_eq!(count_tseg_files(&dir), 1);
     drop(reopened);
-    fs::remove_dir_all(dir).unwrap();
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(dir_l2);
+    let _ = fs::remove_dir_all(dir_l3);
+    let _ = fs::remove_dir_all(dir_pf);
+    let _ = fs::remove_dir_all(dir_pf_reopen);
 }
 
 #[test]
@@ -6487,7 +6614,7 @@ const APPLY_RETENTION_OSP_CRASH_DIR_ENV: &str = "TRAJECTDB_TEST_APPLY_RETENTION_
 const APPLY_RETENTION_OSP_CRASH_STORE_ENV: &str = "TRAJECTDB_TEST_APPLY_RETENTION_OSP_CRASH_STORE";
 
 fn osp_retention_crash_config(dir: &std::path::Path, store_dir: &std::path::Path) -> DbConfig {
-    let mut cfg = archive_crash_config(dir);
+    let mut cfg = retention_crash_config(dir);
     cfg.manifest_poll_interval_ms = 60_000;
     cfg.cold_store = Some(Arc::new(
         crate::storage::object_store::LocalFsObjectStore::new(store_dir)
@@ -6549,25 +6676,37 @@ fn assert_apply_retention_osp_crash_recovery(point: &str) {
     let dir = std::env::temp_dir().join(format!("ret-osp-crash-{point}-{nonce}"));
     let store_dir = std::env::temp_dir().join(format!("ret-osp-store-{point}-{nonce}"));
     let reader_dir = std::env::temp_dir().join(format!("ret-osp-reader-{point}-{nonce}"));
+    let dir_l2 = std::env::temp_dir().join(format!("ret-osp-crash-l2-{point}-{nonce}"));
+    let store_l2 = std::env::temp_dir().join(format!("ret-osp-store-l2-{point}-{nonce}"));
+    let dir_l3 = std::env::temp_dir().join(format!("ret-osp-crash-l3-{point}-{nonce}"));
+    let store_l3 = std::env::temp_dir().join(format!("ret-osp-store-l3-{point}-{nonce}"));
+    let dir_pf = std::env::temp_dir().join(format!("ret-osp-crash-pf-{point}-{nonce}"));
+    let store_pf = std::env::temp_dir().join(format!("ret-osp-store-pf-{point}-{nonce}"));
+    let dir_pf_reopen = std::env::temp_dir().join(format!("ret-osp-crash-pf2-{point}-{nonce}"));
+    let store_pf_reopen = std::env::temp_dir().join(format!("ret-osp-store-pf2-{point}-{nonce}"));
     let now = crate::model::ids::now_unix_nanos();
     let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let keep_vec = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let old_vec = vec![0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let extra_vec = vec![0.0f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut keep_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+    let mut old_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
 
     {
         let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
         let mut spans = Vec::with_capacity(10);
         for i in 0..5u64 {
-            spans.push(unversioned_span_at(
-                old_ns + i * 1_000,
-                "keep",
-                &format!("keep_{i}"),
-            ));
+            let mut sp = unversioned_span_at(old_ns + i * 1_000, "keep", &format!("keep_{i}"));
+            sp.embedding = Some(keep_vec.clone());
+            keep_ids.insert((sp.trace_id, sp.span_id));
+            spans.push(sp);
         }
         for i in 0..5u64 {
-            spans.push(unversioned_span_at(
-                old_ns + (5 + i) * 1_000,
-                "old",
-                &format!("old_{i}"),
-            ));
+            let mut sp =
+                unversioned_span_at(old_ns + (5 + i) * 1_000, "old", &format!("old_{i}"));
+            sp.embedding = Some(old_vec.clone());
+            old_ids.insert((sp.trace_id, sp.span_id));
+            spans.push(sp);
         }
         db.ingest_spans(spans).unwrap();
         db.flush().unwrap();
@@ -6595,8 +6734,103 @@ fn assert_apply_retention_osp_crash_recovery(point: &str) {
 
     run_apply_retention_osp_crash_child(&dir, &store_dir, point);
 
+    // Shard at level 2: unchanged (expired IDs remain in HNSW after reopen).
+    copy_dir_without_lock(&dir, &dir_l2);
+    copy_dir_without_lock(&store_dir, &store_l2);
+    fs::write(
+        dir_l2.join(RAFT_APPLY_LEVEL_STATE_FILE),
+        crate::cluster::apply_level::encode_apply_level_state(2),
+    )
+    .unwrap();
+    {
+        let reopened_l2 = TrajectDb::open(osp_retention_crash_config(&dir_l2, &store_l2)).unwrap();
+        let l2_hits = reopened_l2.search_vector_raw(&old_vec, 10).unwrap();
+        assert!(
+            l2_hits
+                .iter()
+                .any(|h| old_ids.contains(&(h.trace_id, h.span_id))),
+            "OSP shard at level 2 must preserve v1.13.2 behavior after crash at {point}"
+        );
+    }
+
+    // Shard at level 3: fixed.
+    copy_dir_without_lock(&dir, &dir_l3);
+    copy_dir_without_lock(&store_dir, &store_l3);
+    fs::write(
+        dir_l3.join(RAFT_APPLY_LEVEL_STATE_FILE),
+        crate::cluster::apply_level::encode_apply_level_state(3),
+    )
+    .unwrap();
+    {
+        let reopened_l3 = TrajectDb::open(osp_retention_crash_config(&dir_l3, &store_l3)).unwrap();
+        let l3_old_hits = reopened_l3.search_vector_raw(&old_vec, 10).unwrap();
+        assert!(
+            l3_old_hits
+                .iter()
+                .all(|h| !old_ids.contains(&(h.trace_id, h.span_id))),
+            "OSP shard at level 3 must return no expired IDs after crash at {point}"
+        );
+        let l3_keep_hits = reopened_l3.search_vector_raw(&keep_vec, 10).unwrap();
+        assert_eq!(
+            l3_keep_hits
+                .iter()
+                .filter(|h| keep_ids.contains(&(h.trace_id, h.span_id)))
+                .count(),
+            5
+        );
+    }
+
+    // One ingest + flush_with_mode(false) + reopen without flush.
+    copy_dir_without_lock(&dir, &dir_pf);
+    copy_dir_without_lock(&store_dir, &store_pf);
+    {
+        let pf_db = TrajectDb::open(osp_retention_crash_config(&dir_pf, &store_pf)).unwrap();
+        let mut extra = unversioned_span_at(now, "keep", "extra_osp_after_crash");
+        extra.embedding = Some(extra_vec.clone());
+        pf_db.ingest_spans(vec![extra]).unwrap();
+        pf_db.flush_with_mode(false).unwrap();
+        copy_dir_without_lock(&dir_pf, &dir_pf_reopen);
+        copy_dir_without_lock(&store_pf, &store_pf_reopen);
+    }
+    {
+        let pf_reopened =
+            TrajectDb::open(osp_retention_crash_config(&dir_pf_reopen, &store_pf_reopen)).unwrap();
+        let pf_old_hits = pf_reopened.search_vector_raw(&old_vec, 10).unwrap();
+        assert!(
+            pf_old_hits
+                .iter()
+                .all(|h| !old_ids.contains(&(h.trace_id, h.span_id))),
+            "OSP reopen after ingest + flush_with_mode(false) must return no expired IDs ({point})"
+        );
+        let pf_keep_hits = pf_reopened.search_vector_raw(&keep_vec, 10).unwrap();
+        assert_eq!(
+            pf_keep_hits
+                .iter()
+                .filter(|h| keep_ids.contains(&(h.trace_id, h.span_id)))
+                .count(),
+            5,
+            "OSP reopen after ingest + flush_with_mode(false) must keep all 5 living vectors ({point})"
+        );
+    }
+
     let reopened = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir))
         .unwrap_or_else(|e| panic!("reopen after crash at {point} failed: {e}"));
+    let old_hits = reopened.search_vector_raw(&old_vec, 10).unwrap();
+    assert!(
+        old_hits
+            .iter()
+            .all(|h| !old_ids.contains(&(h.trace_id, h.span_id))),
+        "OSP reopen after crash at {point} must return no expired ID from search_vector_raw"
+    );
+    let keep_hits = reopened.search_vector_raw(&keep_vec, 10).unwrap();
+    assert_eq!(
+        keep_hits
+            .iter()
+            .filter(|h| keep_ids.contains(&(h.trace_id, h.span_id)))
+            .count(),
+        5,
+        "OSP reopen after crash at {point} must keep all 5 living vectors"
+    );
     let keep_count = reopened
         .query("SELECT count() FROM spans WHERE user_id = 'keep'")
         .unwrap()
@@ -6640,6 +6874,14 @@ fn assert_apply_retention_osp_crash_recovery(point: &str) {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&store_dir);
     let _ = fs::remove_dir_all(&reader_dir);
+    let _ = fs::remove_dir_all(&dir_l2);
+    let _ = fs::remove_dir_all(&store_l2);
+    let _ = fs::remove_dir_all(&dir_l3);
+    let _ = fs::remove_dir_all(&store_l3);
+    let _ = fs::remove_dir_all(&dir_pf);
+    let _ = fs::remove_dir_all(&store_pf);
+    let _ = fs::remove_dir_all(&dir_pf_reopen);
+    let _ = fs::remove_dir_all(&store_pf_reopen);
 }
 
 #[test]
@@ -13562,7 +13804,9 @@ fn waiting_erasure_wrong_start() {
         "retired old K must be deleted once right start succeeds"
     );
     let _ = fs::remove_dir_all(&st.root);
-=======
+}
+
+#[test]
 fn restore_from_tape_during_running_query_two_tape_offload_restore_cycle() {
     let dir = std::env::temp_dir().join(format!(
         "tdb_restore_running_query_c3_{}",
@@ -13644,4 +13888,300 @@ fn restore_from_tape_during_running_query_after_optimize_matches_without_query()
     let with_clone = run_case(true);
     assert_eq!(with_clone, without_clone);
     assert!(with_clone > 0);
+}
+
+#[test]
+fn retention_crash_keeps_living_version() {
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-crash-living-ver-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-crash-living-ver-store-{nonce}"));
+    let dir_r1 = std::env::temp_dir().join(format!("ret-crash-living-ver-r1-{nonce}"));
+    let store_r1 = std::env::temp_dir().join(format!("ret-crash-living-ver-store-r1-{nonce}"));
+    let dir_r2 = std::env::temp_dir().join(format!("ret-crash-living-ver-r2-{nonce}"));
+    let store_r2 = std::env::temp_dir().join(format!("ret-crash-living-ver-store-r2-{nonce}"));
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let vec1 = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let vec2 = vec![0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let vec_recent = vec![0.0f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let vec_anchor = vec![0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    let s_tid = TraceId::new_random();
+    let s_sid = SpanId::new_random();
+    let recent_tid = TraceId::new_random();
+    let recent_sid = SpanId::new_random();
+    let anchor_tid = TraceId::new_random();
+    let anchor_sid = SpanId::new_random();
+
+    {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+
+        // Segment 1 (bucket-only): S version 1 beside recent spans so this segment does not expire.
+        let mut s_v1 = Span {
+            trace_id: s_tid,
+            span_id: s_sid,
+            user_id: "u1".into(),
+            name: "s_v1".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 500,
+            embedding: Some(vec1.clone()),
+            ..Span::default()
+        };
+        s_v1.attributes
+            .insert("_version".into(), JsonValue::Int(1));
+        let recent = Span {
+            trace_id: recent_tid,
+            span_id: recent_sid,
+            user_id: "u1".into(),
+            name: "recent".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(vec_recent.clone()),
+            ..Span::default()
+        };
+        let anchor = Span {
+            trace_id: anchor_tid,
+            span_id: anchor_sid,
+            user_id: "u1".into(),
+            name: "anchor_v2_dir".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(vec_anchor.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![s_v1, recent, anchor]).unwrap();
+        db.flush().unwrap();
+
+        // Segment 2 (bucket-only): S version 2 alone in an old file that expires.
+        let mut s_v2 = Span {
+            trace_id: s_tid,
+            span_id: s_sid,
+            user_id: "u1".into(),
+            name: "s_v2".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 500,
+            embedding: Some(vec2.clone()),
+            ..Span::default()
+        };
+        s_v2.attributes
+            .insert("_version".into(), JsonValue::Int(2));
+        db.ingest_spans(vec![s_v2]).unwrap();
+        db.flush().unwrap();
+
+        let ivf_items = vec![
+            IvfVectorItem {
+                trace_id: s_tid,
+                span_id: s_sid,
+                tenant_id: String::new(),
+                vector: vec2.clone(),
+            },
+            IvfVectorItem {
+                trace_id: recent_tid,
+                span_id: recent_sid,
+                tenant_id: String::new(),
+                vector: vec_recent.clone(),
+            },
+            IvfVectorItem {
+                trace_id: anchor_tid,
+                span_id: anchor_sid,
+                tenant_id: String::new(),
+                vector: vec_anchor.clone(),
+            },
+        ];
+        db.build_ivf_vector_index(
+            &ivf_items,
+            &IvfBuildConfig {
+                dim: 8,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                store_exact_f32: true,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Sanity check: before expiry, S is indexed by vector 2 in `.tivf`.
+        let (pre_hits, _) = db.search_vector_ivf(&vec2, 5, 4, None).unwrap();
+        assert!(
+            pre_hits
+                .iter()
+                .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+            "before expiry, S must match vector 2 in IVF"
+        );
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "expire_old_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+    }
+
+    // Crash after writing the retention WAL record and before remote manifest commit.
+    run_apply_retention_osp_crash_child(
+        &dir,
+        &store_dir,
+        "purge_mounted_before_remote_manifest_commit",
+    );
+
+    let assert_s_is_v1 = |db: &TrajectDb, stage: &str| {
+        let (hits_v1, _) = db.search_vector_ivf(&vec1, 5, 4, None).unwrap();
+        let s_v1_hit = hits_v1
+            .iter()
+            .find(|h| h.trace_id == s_tid && h.span_id == s_sid);
+        assert!(
+            s_v1_hit.is_some_and(|h| h.similarity > 0.99),
+            "{stage}: S must be found by vector 1 (hits={hits_v1:?})"
+        );
+        let (hits_v2, _) = db.search_vector_ivf(&vec2, 5, 4, None).unwrap();
+        let s_v2_high = hits_v2
+            .iter()
+            .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.5);
+        assert!(
+            !s_v2_high,
+            "{stage}: S must NOT match vector 2 after version 2 expired (hits={hits_v2:?})"
+        );
+        assert_eq!(
+            hits_v2[0].span_id, anchor_sid,
+            "{stage}: top hit for vector 2 must be anchor, not S"
+        );
+    };
+
+    // Reopen #1 on a copy without flush.
+    copy_dir_without_lock(&dir, &dir_r1);
+    copy_dir_without_lock(&store_dir, &store_r1);
+    {
+        let r1 = TrajectDb::open(osp_retention_crash_config(&dir_r1, &store_r1)).unwrap();
+        assert_s_is_v1(&r1, "reopen 1");
+        // Snapshot directory for reopen #2 without flushing.
+        copy_dir_without_lock(&dir_r1, &dir_r2);
+        copy_dir_without_lock(&store_r1, &store_r2);
+    }
+
+    // Reopen #2 without flush.
+    {
+        let r2 = TrajectDb::open(osp_retention_crash_config(&dir_r2, &store_r2)).unwrap();
+        assert_s_is_v1(&r2, "reopen 2");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&dir_r1);
+    let _ = fs::remove_dir_all(&store_r1);
+    let _ = fs::remove_dir_all(&dir_r2);
+    let _ = fs::remove_dir_all(&store_r2);
+}
+
+#[test]
+fn retention_pr1_bucket_no_tivf_crash_before_flush_keeps_s2() {
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("ret-pr1-bucket-guard-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("ret-pr1-bucket-guard-store-{nonce}"));
+    let dir_reopen = std::env::temp_dir().join(format!("ret-pr1-bucket-guard-reopen-{nonce}"));
+    let store_reopen =
+        std::env::temp_dir().join(format!("ret-pr1-bucket-guard-store-reopen-{nonce}"));
+
+    let now = crate::model::ids::now_unix_nanos();
+    let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
+    let vec_s2 = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let vec_x = vec![0.0f32, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    let s2_tid = TraceId::new_random();
+    let s2_sid = SpanId::new_random();
+    let x_tid = TraceId::new_random();
+    let x_sid = SpanId::new_random();
+
+    {
+        let db = TrajectDb::open(osp_retention_crash_config(&dir, &store_dir)).unwrap();
+        let s2 = Span {
+            trace_id: s2_tid,
+            span_id: s2_sid,
+            user_id: "u_keep".into(),
+            name: "s2".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(vec_s2.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![s2]).unwrap();
+        db.flush().unwrap();
+
+        let x = Span {
+            trace_id: x_tid,
+            span_id: x_sid,
+            user_id: "u_old".into(),
+            name: "x".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 500,
+            embedding: Some(vec_x.clone()),
+            ..Span::default()
+        };
+        db.ingest_spans(vec![x]).unwrap();
+        db.flush().unwrap();
+
+        // Confirm bucket-only files are mounted and no `.tivf` exists.
+        assert!(!dir.join("indexes").join("vectors.tivf").exists());
+        {
+            let inner = db.inner.read().unwrap();
+            assert!(
+                inner.columnar.segments.iter().any(|s| s.is_cold_remote()),
+                "fixture must mount bucket-only cold segments"
+            );
+        }
+
+        db.set_retention_policy(RetentionPolicy {
+            policy_id: "expire_x_only".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![],
+            created_ns: now,
+        })
+        .unwrap();
+
+        // APPLY RETENTION expires X; with bucket files mounted, PR 1 must NOT overwrite
+        // `vectors.thnsw` on disk with an index missing bucket files.
+        db.query("APPLY RETENTION").unwrap();
+
+        // Simulate kill before next flush: copy directory without calling flush().
+        copy_dir_without_lock(&dir, &dir_reopen);
+        copy_dir_without_lock(&store_dir, &store_reopen);
+    }
+
+    {
+        let reopened = TrajectDb::open(osp_retention_crash_config(&dir_reopen, &store_reopen))
+            .unwrap();
+        let hits_s2 = reopened.search_vector_raw(&vec_s2, 5).unwrap();
+        assert!(
+            hits_s2
+                .iter()
+                .any(|h| h.trace_id == s2_tid && h.span_id == s2_sid && h.similarity > 0.99),
+            "reopen after kill before next flush must still find S2 (hits={hits_s2:?})"
+        );
+        let hits_x = reopened.search_vector_raw(&vec_x, 5).unwrap();
+        assert!(
+            hits_x
+                .iter()
+                .all(|h| !(h.trace_id == x_tid && h.span_id == x_sid)),
+            "reopen must not return expired span X (hits={hits_x:?})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+    let _ = fs::remove_dir_all(&dir_reopen);
+    let _ = fs::remove_dir_all(&store_reopen);
 }

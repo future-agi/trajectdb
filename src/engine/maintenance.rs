@@ -567,6 +567,7 @@ impl TrajectDb {
                 &mut ivf_delta,
                 &mut ivf_delta_tenants,
                 ivf_delta_overflowed,
+                false,
             );
             let linked_vector_ids = std::mem::take(&mut indexes.linked_vector_ids);
             let mut multimodal_vector_tenants = HashMap::new();
