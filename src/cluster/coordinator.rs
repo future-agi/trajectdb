@@ -20636,8 +20636,24 @@ fn describe_custom_table_schema(
     tbl: &str,
     fwd_hdrs: &[(String, String)],
 ) -> Option<Vec<(String, String)>> {
+    describe_custom_table_schema_checked(state, tbl, fwd_hdrs, None)
+        .ok()
+        .flatten()
+}
+
+type DescribedSchemaCols = Vec<(String, String)>;
+
+/// Variant of [`describe_custom_table_schema`] for read-path type resolution:
+/// falls back to `Ok(None)` on HTTP 400, 403, 404, or an empty `DESCRIBE` answer, and
+/// propagates any other error (such as 500/502/503 or cancellation).
+fn describe_custom_table_schema_checked(
+    state: &CoordinatorState,
+    tbl: &str,
+    fwd_hdrs: &[(String, String)],
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<Option<DescribedSchemaCols>, (u16, String)> {
     if crate::server::clickhouse_tcp::default_insert_schema_for_table(tbl, &[]).is_some() {
-        return None;
+        return Ok(None);
     }
     // Validate every identifier segment strictly (never interpolate untrusted
     // SQL into admin DESCRIBE) and preserve optional database qualifier.
@@ -20654,7 +20670,7 @@ fn describe_custom_table_schema(
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
     {
-        return None;
+        return Ok(None);
     }
     let describe_target = parts
         .iter()
@@ -20662,7 +20678,17 @@ fn describe_custom_table_schema(
         .collect::<Vec<_>>()
         .join(".");
     let describe_sql = format!("DESCRIBE TABLE {describe_target}");
-    let merged = execute_scatter_gather_sql(state, &describe_sql, None, fwd_hdrs).ok()?;
+    let merged = match execute_scatter_gather_sql_cancellable(
+        state,
+        &describe_sql,
+        None,
+        fwd_hdrs,
+        cancelled,
+    ) {
+        Ok(m) => m,
+        Err((400 | 403 | 404, _)) => return Ok(None),
+        Err(other) => return Err(other),
+    };
     let mut schema_cols: Vec<(String, String)> = Vec::new();
     for row in MergedQueryResult::take_positional_rows(&merged.columns, merged.rows) {
         if let (Some(JsonValue::String(name)), Some(JsonValue::String(ty_str))) =
@@ -20672,39 +20698,41 @@ fn describe_custom_table_schema(
         }
     }
     if schema_cols.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(schema_cols)
+        Ok(Some(schema_cols))
     }
 }
 
-/// Resolves whether each `SUM_IF` / `SUM(...) FILTER (WHERE ...)` `SumOrZero` spec in `plan`
-/// targets a declared integer column or wide-integer expression so all-empty distributed results
-/// return `Int(0)` rather than `Float(0.0)`, matching single-node `eval_agg_expr` semantics
-/// while keeping `SUMORNULLIF` on shards so mixed empty/non-empty shards never coerce `Int` to `Float`.
-fn resolve_dremel_sum_or_zero_int_types(
-    state: &CoordinatorState,
-    sel: &crate::query::ast::SelectStmt,
-    fwd_hdrs: &[(String, String)],
-    plan: &mut DremelPlan,
-) {
-    let has_sum_or_zero = plan
-        .final_specs
-        .iter()
-        .chain(plan.having_aggs.iter().map(|(_, sp)| sp))
-        .any(|sp| matches!(sp, FinalColSpec::SumOrZero { val_expr: Some(_), .. }));
-    if !has_sum_or_zero {
-        return;
-    }
+/// Per-table column types fetched via `DESCRIBE TABLE` for a `SELECT` statement's `FROM` and
+/// `JOIN` tables. Stored on [`DremelPlan`] and reusable without a plan.
+#[derive(Clone, Debug)]
+struct DescribedTableTypes {
+    table: String,
+    alias: Option<String>,
+    columns: Vec<(String, crate::storage::custom_tables::CustomColType)>,
+}
 
+fn collect_select_custom_table_refs(
+    sel: &crate::query::ast::SelectStmt,
+) -> Vec<(String, Option<String>)> {
     let mut table_refs: Vec<(String, Option<String>)> = Vec::new();
     let mut push_table = |tref: &crate::query::ast::TableRef,
                           raw: Option<&str>,
                           alias: Option<&str>| {
         let tbl_name = match tref {
-            crate::query::ast::TableRef::MaterializedView(n)
-            | crate::query::ast::TableRef::RollupView { name: n } => {
+            crate::query::ast::TableRef::MaterializedView(n) if n != "__dual__" => {
                 raw.unwrap_or(n.as_str()).to_string()
+            }
+            crate::query::ast::TableRef::Spans
+            | crate::query::ast::TableRef::Scores
+            | crate::query::ast::TableRef::Traces
+                if !is_builtin_ns_table_ref(tref, raw) =>
+            {
+                let Some(r) = raw else {
+                    return;
+                };
+                r.to_string()
             }
             _ => return,
         };
@@ -20718,24 +20746,91 @@ fn resolve_dremel_sum_or_zero_int_types(
     for j in &sel.joins {
         push_table(&j.table, j.table_raw_name.as_deref(), j.alias.as_deref());
     }
+    table_refs
+}
 
+/// Fetches declared column types per custom table referenced in `sel` via `DESCRIBE TABLE`.
+/// Does not require a split plan; returns an empty vector when no custom tables are referenced
+/// or when `DESCRIBE` returns HTTP 400, 403, 404, or an empty result.
+fn describe_select_custom_table_types(
+    state: &CoordinatorState,
+    sel: &crate::query::ast::SelectStmt,
+    fwd_hdrs: &[(String, String)],
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<Vec<DescribedTableTypes>, (u16, String)> {
+    let table_refs = collect_select_custom_table_refs(sel);
+    if table_refs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cache: HashMap<String, Option<Vec<(String, crate::storage::custom_tables::CustomColType)>>> =
+        HashMap::new();
+    let mut out: Vec<DescribedTableTypes> = Vec::new();
+    for (tbl, alias) in table_refs {
+        let cache_key = tbl.to_ascii_lowercase();
+        let cols_opt = if let Some(cached) = cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let parsed = describe_custom_table_schema_checked(state, &tbl, fwd_hdrs, cancelled)?
+                .map(|schema_cols| {
+                    schema_cols
+                        .into_iter()
+                        .filter_map(|(cname, ty_str)| {
+                            crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
+                                .ok()
+                                .map(|cty| (cname, cty))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            cache.insert(cache_key, parsed.clone());
+            parsed
+        };
+        if let Some(columns) = cols_opt {
+            out.push(DescribedTableTypes {
+                table: tbl,
+                alias,
+                columns,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn dremel_plan_needs_sum_or_zero_types(plan: &DremelPlan) -> bool {
+    plan.final_specs
+        .iter()
+        .chain(plan.having_aggs.iter().map(|(_, sp)| sp))
+        .any(|sp| matches!(sp, FinalColSpec::SumOrZero { val_expr: Some(_), .. }))
+}
+
+/// Resolves whether each `SUM_IF` / `SUM(...) FILTER (WHERE ...)` `SumOrZero` spec in `plan`
+/// targets a declared integer column or wide-integer expression using `plan.table_col_types`
+/// (first table wins for ambiguous bare column names) so all-empty distributed results return
+/// `Int(0)` rather than `Float(0.0)`, matching single-node `eval_agg_expr` semantics.
+fn resolve_dremel_sum_or_zero_int_types_from_tables(plan: &mut DremelPlan) {
     let mut col_types: HashMap<String, crate::storage::custom_tables::CustomColType> =
         HashMap::new();
-    for (tbl, alias) in &table_refs {
-        if let Some(schema_cols) = describe_custom_table_schema(state, tbl, fwd_hdrs) {
-            let tbl_low = tbl.to_ascii_lowercase();
-            let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
-            let alias_low = alias.as_deref().map(str::to_ascii_lowercase);
-            for (cname, ty_str) in schema_cols {
-                if let Ok(cty) = crate::storage::custom_tables::CustomColType::parse_ch_type(&ty_str)
-                {
-                    let clow = cname.to_ascii_lowercase();
-                    col_types.entry(clow.clone()).or_insert_with(|| cty.clone());
-                    col_types.insert(format!("{tbl_bare}.{clow}"), cty.clone());
-                    if let Some(ref al) = alias_low {
-                        col_types.insert(format!("{al}.{clow}"), cty);
-                    }
-                }
+    for tbl_info in &plan.table_col_types {
+        let tbl_low = tbl_info
+            .table
+            .split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+        let alias_low = tbl_info
+            .alias
+            .as_deref()
+            .map(|a| a.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase());
+        for (cname, cty) in &tbl_info.columns {
+            let clow = cname.to_ascii_lowercase();
+            col_types.entry(clow.clone()).or_insert_with(|| cty.clone());
+            col_types.insert(format!("{tbl_bare}.{clow}"), cty.clone());
+            if tbl_low != tbl_bare {
+                col_types.insert(format!("{tbl_low}.{clow}"), cty.clone());
+            }
+            if let Some(ref al) = alias_low {
+                col_types.insert(format!("{al}.{clow}"), cty.clone());
             }
         }
     }
@@ -20757,6 +20852,370 @@ fn resolve_dremel_sum_or_zero_int_types(
         {
             *int_zero =
                 crate::query::executor::expr_is_declared_int_for_sum_if(expr, col_types_opt);
+        }
+    }
+}
+
+fn is_temporal_passthrough_agg(name_upper: &str) -> bool {
+    matches!(
+        name_upper,
+        "MIN"
+            | "MAX"
+            | "MINORNULL"
+            | "MAXORNULL"
+            | "MINIF"
+            | "MIN_IF"
+            | "MINORNULLIF"
+            | "MINIFORNULL"
+            | "MAXIF"
+            | "MAX_IF"
+            | "MAXORNULLIF"
+            | "MAXIFORNULL"
+            | "ANY"
+            | "ANYHEAVY"
+            | "ANYIF"
+            | "ANY_IF"
+            | "ANYLAST"
+            | "ANY_LAST"
+            | "ANYLASTIF"
+            | "ANY_LAST_IF"
+    )
+}
+
+fn written_number_below_1e7(expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    match expr {
+        Expr::Literal(Literal::Int(i)) => i.unsigned_abs() < 10_000_000,
+        Expr::Literal(Literal::UInt(u)) => *u < 10_000_000,
+        Expr::Literal(Literal::Float(f)) => f.is_finite() && f.abs() < 1e7,
+        Expr::UnaryNeg(inner) => written_number_below_1e7(inner),
+        _ => false,
+    }
+}
+
+fn expr_could_have_temporal_type_inner(
+    expr: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+    final_specs: &[FinalColSpec],
+    inside_agg: bool,
+    current_proj: Option<usize>,
+    visited_projs: &mut HashSet<usize>,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{Expr, SelectItem};
+    if depth > 64 {
+        return false;
+    }
+    match expr {
+        Expr::Column(c) => {
+            if !inside_agg
+                && let Some((idx, _)) = final_specs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, sp)| sp.name().eq_ignore_ascii_case(c))
+            {
+                if Some(idx) == current_proj {
+                    // Self-named projection (`SELECT ts` or `SELECT ts AS ts`) refers to the
+                    // underlying table column, not a recursive alias cycle.
+                    return true;
+                }
+                if !visited_projs.insert(idx) {
+                    return false;
+                }
+                let res = match sel.projections.get(idx) {
+                    Some(SelectItem::Expr { expr: pe, .. }) => expr_could_have_temporal_type_inner(
+                        pe,
+                        sel,
+                        final_specs,
+                        false,
+                        Some(idx),
+                        visited_projs,
+                        depth + 1,
+                    ),
+                    _ => false,
+                };
+                visited_projs.remove(&idx);
+                return res;
+            }
+            true
+        }
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            if is_temporal_passthrough_agg(up.as_str()) {
+                args.first().is_some_and(|a| {
+                    expr_could_have_temporal_type_inner(
+                        a,
+                        sel,
+                        final_specs,
+                        true,
+                        current_proj,
+                        visited_projs,
+                        depth + 1,
+                    )
+                })
+            } else if matches!(up.as_str(), "COALESCE" | "IFNULL" | "NVL") {
+                args.iter().any(|a| {
+                    expr_could_have_temporal_type_inner(
+                        a,
+                        sel,
+                        final_specs,
+                        inside_agg,
+                        current_proj,
+                        visited_projs,
+                        depth + 1,
+                    )
+                })
+            } else if up == "IF" && args.len() >= 3 {
+                [&args[1], &args[2]].into_iter().any(|a| {
+                    expr_could_have_temporal_type_inner(
+                        a,
+                        sel,
+                        final_specs,
+                        inside_agg,
+                        current_proj,
+                        visited_projs,
+                        depth + 1,
+                    )
+                })
+            } else {
+                false
+            }
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches.iter().any(|(_, v)| {
+                expr_could_have_temporal_type_inner(
+                    v,
+                    sel,
+                    final_specs,
+                    inside_agg,
+                    current_proj,
+                    visited_projs,
+                    depth + 1,
+                )
+            }) || else_expr.as_deref().is_some_and(|e| {
+                expr_could_have_temporal_type_inner(
+                    e,
+                    sel,
+                    final_specs,
+                    inside_agg,
+                    current_proj,
+                    visited_projs,
+                    depth + 1,
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+fn comparison_pair_needs_temporal_types(
+    a: &crate::query::ast::Expr,
+    b: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+    final_specs: &[FinalColSpec],
+) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    let mut vis = HashSet::new();
+    let could_a = expr_could_have_temporal_type_inner(a, sel, final_specs, false, None, &mut vis, 0);
+    vis.clear();
+    let could_b = expr_could_have_temporal_type_inner(b, sel, final_specs, false, None, &mut vis, 0);
+    if !could_a && !could_b {
+        return false;
+    }
+    if could_a && could_b {
+        return true;
+    }
+    let other = if could_a { b } else { a };
+    if matches!(other, Expr::Literal(Literal::Null | Literal::Bool(_)))
+        || written_number_below_1e7(other)
+    {
+        return false;
+    }
+    if let Expr::Literal(Literal::Str(s)) = other
+        && !crate::query::executor::str_literal_could_be_temporal(s)
+    {
+        return false;
+    }
+    true
+}
+
+fn expr_needs_temporal_types(
+    expr: &crate::query::ast::Expr,
+    sel: &crate::query::ast::SelectStmt,
+    final_specs: &[FinalColSpec],
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{BinOp, Expr};
+    if depth > 64 {
+        return false;
+    }
+    match expr {
+        Expr::Binary { left, op, right } => {
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) && comparison_pair_needs_temporal_types(left, right, sel, final_specs)
+            {
+                return true;
+            }
+            expr_needs_temporal_types(left, sel, final_specs, depth + 1)
+                || expr_needs_temporal_types(right, sel, final_specs, depth + 1)
+        }
+        Expr::Between {
+            expr: target,
+            low,
+            high,
+            ..
+        } => {
+            comparison_pair_needs_temporal_types(target, low, sel, final_specs)
+                || comparison_pair_needs_temporal_types(target, high, sel, final_specs)
+                || expr_needs_temporal_types(target, sel, final_specs, depth + 1)
+                || expr_needs_temporal_types(low, sel, final_specs, depth + 1)
+                || expr_needs_temporal_types(high, sel, final_specs, depth + 1)
+        }
+        Expr::InList { expr: target, list } | Expr::NotInList { expr: target, list } => {
+            list.iter().any(|lit| {
+                let lit_expr = Expr::Literal(lit.clone());
+                comparison_pair_needs_temporal_types(target, &lit_expr, sel, final_specs)
+            }) || expr_needs_temporal_types(target, sel, final_specs, depth + 1)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                if branches
+                    .iter()
+                    .any(|(w, _)| comparison_pair_needs_temporal_types(op, w, sel, final_specs))
+                {
+                    return true;
+                }
+                if expr_needs_temporal_types(op, sel, final_specs, depth + 1) {
+                    return true;
+                }
+            }
+            branches.iter().any(|(c, v)| {
+                expr_needs_temporal_types(c, sel, final_specs, depth + 1)
+                    || expr_needs_temporal_types(v, sel, final_specs, depth + 1)
+            }) || else_expr
+                .as_deref()
+                .is_some_and(|e| expr_needs_temporal_types(e, sel, final_specs, depth + 1))
+        }
+        Expr::Function { args, .. } => args
+            .iter()
+            .any(|a| expr_needs_temporal_types(a, sel, final_specs, depth + 1)),
+        Expr::UnaryNeg(x)
+        | Expr::Not(x)
+        | Expr::CountDistinct(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::IsNull { expr: x, .. } => expr_needs_temporal_types(x, sel, final_specs, depth + 1),
+        _ => false,
+    }
+}
+
+/// Returns `true` only when `plan` references at least one custom table and contains a
+/// coordinator-evaluated comparison (`HAVING` or `PostExpr`) where a declared temporal column
+/// type can affect the result.
+fn dremel_plan_needs_temporal_types(
+    plan: &DremelPlan,
+    sel: &crate::query::ast::SelectStmt,
+) -> bool {
+    if collect_select_custom_table_refs(sel).is_empty() {
+        return false;
+    }
+    if plan
+        .having
+        .as_ref()
+        .is_some_and(|h| expr_needs_temporal_types(h, sel, &plan.final_specs, 0))
+    {
+        return true;
+    }
+    plan.final_specs.iter().any(|sp| match sp {
+        FinalColSpec::PostExpr { expr, .. } => {
+            expr_needs_temporal_types(expr, sel, &plan.final_specs, 0)
+        }
+        _ => false,
+    })
+}
+
+/// Populates `plan.numeric`'s declared column and output-name temporal type maps from
+/// `plan.table_col_types`. Ambiguous bare names with conflicting types across joined tables
+/// receive no temporal type.
+fn populate_dremel_temporal_types_from_tables(
+    plan: &mut DremelPlan,
+    sel: &crate::query::ast::SelectStmt,
+) {
+    use crate::storage::custom_tables::{CtTemporalKind, CustomColType};
+
+    enum ColTypeSlot {
+        One(CustomColType),
+        Ambiguous,
+    }
+
+    let merge_slot = |map: &mut HashMap<String, ColTypeSlot>, key: String, cty: &CustomColType| {
+        match map.get_mut(&key) {
+            None => {
+                map.insert(key, ColTypeSlot::One(cty.clone()));
+            }
+            Some(slot) => {
+                if let ColTypeSlot::One(prev) = slot
+                    && CtTemporalKind::from_col_type(prev) != CtTemporalKind::from_col_type(cty)
+                {
+                    *slot = ColTypeSlot::Ambiguous;
+                }
+            }
+        }
+    };
+
+    let mut merged_cols: HashMap<String, ColTypeSlot> = HashMap::new();
+    for tbl_info in &plan.table_col_types {
+        let tbl_low = tbl_info
+            .table
+            .split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(".");
+        let tbl_bare = tbl_low.rsplit('.').next().unwrap_or(&tbl_low);
+        let alias_low = tbl_info
+            .alias
+            .as_deref()
+            .map(|a| a.trim().trim_matches(|c| c == '`' || c == '"').to_ascii_lowercase());
+        for (cname, cty) in &tbl_info.columns {
+            let clow = cname.to_ascii_lowercase();
+            merge_slot(&mut merged_cols, clow.clone(), cty);
+            merge_slot(&mut merged_cols, format!("{tbl_bare}.{clow}"), cty);
+            if tbl_low != tbl_bare {
+                merge_slot(&mut merged_cols, format!("{tbl_low}.{clow}"), cty);
+            }
+            if let Some(ref al) = alias_low {
+                merge_slot(&mut merged_cols, format!("{al}.{clow}"), cty);
+            }
+        }
+    }
+
+    plan.numeric.col_temporal_types.clear();
+    for (k, slot) in merged_cols {
+        if let ColTypeSlot::One(cty) = slot
+            && crate::query::executor::custom_col_type_is_temporal(&cty)
+        {
+            plan.numeric.col_temporal_types.insert(k, cty);
+        }
+    }
+
+    plan.numeric.output_temporal_types.clear();
+    for (proj, spec) in sel.projections.iter().zip(plan.final_specs.iter()) {
+        if let crate::query::ast::SelectItem::Expr { expr, .. } = proj {
+            let resolved = plan.numeric.expr_temporal_type(expr, false).cloned();
+            let name_low = spec.name().to_ascii_lowercase();
+            plan.numeric
+                .output_temporal_types
+                .entry(name_low)
+                .or_insert(resolved);
         }
     }
 }
@@ -22633,7 +23092,22 @@ fn execute_scatter_gather_sql_depth_cancellable_with_reagg(
     };
     if let (Some(plan), Some(sel)) = (dremel_plan.as_mut(), parsed_select.as_ref()) {
         plan.mem_budget = DremelMemBudget::new(state.coordinator_memory_limit_bytes);
-        resolve_dremel_sum_or_zero_int_types(state, sel, fwd_hdrs, plan);
+        let needs_sum_if = dremel_plan_needs_sum_or_zero_types(plan);
+        let needs_temporal = dremel_plan_needs_temporal_types(plan, sel);
+        if needs_sum_if || needs_temporal {
+            plan.table_col_types =
+                match describe_select_custom_table_types(state, sel, fwd_hdrs, cancelled) {
+                    Ok(types) => types,
+                    Err(err) if needs_temporal => return Err(err),
+                    Err(_) => Vec::new(),
+                };
+            if needs_sum_if {
+                resolve_dremel_sum_or_zero_int_types_from_tables(plan);
+            }
+            if !plan.table_col_types.is_empty() {
+                populate_dremel_temporal_types_from_tables(plan, sel);
+            }
+        }
     }
 
     // Inject hidden trailing `ORDER BY` and `LIMIT N BY` expressions when a non-grouped,
@@ -37648,14 +38122,127 @@ struct LatePayloadPass {
     payload_cols: Vec<(usize, String, bool)>,
 }
 
+fn is_written_numeric_literal(mut expr: &crate::query::ast::Expr) -> bool {
+    use crate::query::ast::{Expr, Literal};
+    while let Expr::UnaryNeg(inner) = expr {
+        expr = inner;
+    }
+    match expr {
+        Expr::Literal(Literal::Int(_) | Literal::UInt(_)) => true,
+        Expr::Literal(Literal::Float(f)) => f.is_finite(),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct NumericComparisons {
     sources: crate::query::executor::ComparisonSources,
     invalid: AtomicBool,
+    col_temporal_types: HashMap<String, crate::storage::custom_tables::CustomColType>,
+    output_temporal_types: HashMap<String, Option<crate::storage::custom_tables::CustomColType>>,
+}
+
+impl NumericComparisons {
+    fn expr_temporal_type(
+        &self,
+        expr: &crate::query::ast::Expr,
+        inside_agg: bool,
+    ) -> Option<&crate::storage::custom_tables::CustomColType> {
+        use crate::query::ast::Expr;
+        match expr {
+            Expr::Column(c) => {
+                let low = c.to_ascii_lowercase();
+                if !inside_agg && let Some(out_ty) = self.output_temporal_types.get(&low) {
+                    return out_ty.as_ref();
+                }
+                self.col_temporal_types
+                    .get(&low)
+                    .filter(|ct| crate::query::executor::custom_col_type_is_temporal(ct))
+            }
+            Expr::Function { name, args } => {
+                let up = name.to_ascii_uppercase();
+                if is_temporal_passthrough_agg(up.as_str()) {
+                    args.first().and_then(|a| self.expr_temporal_type(a, true))
+                } else if matches!(up.as_str(), "COALESCE" | "IFNULL" | "NVL") {
+                    self.merge_temporal_branches(args.iter(), inside_agg)
+                } else if up == "IF" && args.len() >= 3 {
+                    self.merge_temporal_branches([&args[1], &args[2]].into_iter(), inside_agg)
+                } else {
+                    None
+                }
+            }
+            Expr::Case {
+                branches,
+                else_expr,
+                ..
+            } => self.merge_temporal_branches(
+                branches.iter().map(|(_, e)| e).chain(else_expr.as_deref()),
+                inside_agg,
+            ),
+            _ => None,
+        }
+    }
+
+    fn merge_temporal_branches<'a, 'b>(
+        &'a self,
+        branches: impl Iterator<Item = &'b crate::query::ast::Expr>,
+        inside_agg: bool,
+    ) -> Option<&'a crate::storage::custom_tables::CustomColType> {
+        use crate::query::ast::{Expr, Literal};
+        use crate::storage::custom_tables::CtTemporalKind;
+        let mut chosen: Option<&'a crate::storage::custom_tables::CustomColType> = None;
+        for b in branches {
+            if matches!(b, Expr::Literal(Literal::Null)) || is_written_numeric_literal(b) {
+                continue;
+            }
+            let Some(ct) = self.expr_temporal_type(b, inside_agg) else {
+                if matches!(
+                    b,
+                    Expr::Literal(Literal::Str(s))
+                        if crate::query::executor::str_literal_could_be_temporal(s)
+                ) {
+                    continue;
+                }
+                return None;
+            };
+            match chosen {
+                None => chosen = Some(ct),
+                Some(prev) => {
+                    if CtTemporalKind::from_col_type(prev) != CtTemporalKind::from_col_type(ct) {
+                        return None;
+                    }
+                }
+            }
+        }
+        chosen
+    }
+
+    fn compare_temporal(
+        &self,
+        a: &JsonValue,
+        b: &JsonValue,
+        operands: (&crate::query::ast::Expr, &crate::query::ast::Expr),
+        already_ns: (bool, bool),
+    ) -> Option<std::cmp::Ordering> {
+        if self.col_temporal_types.is_empty() && self.output_temporal_types.is_empty() {
+            return None;
+        }
+        let lt_ty = self.expr_temporal_type(operands.0, false);
+        let rt_ty = self.expr_temporal_type(operands.1, false);
+        crate::query::executor::compare_coordinator_temporal_values(
+            a,
+            b,
+            lt_ty,
+            rt_ty,
+            already_ns.0,
+            already_ns.1,
+        )
+    }
 }
 
 struct DremelPlan {
     numeric: NumericComparisons,
+    table_col_types: Vec<DescribedTableTypes>,
     interval_err: AtomicBool,
     mem_budget: DremelMemBudget,
     merge_error: std::sync::OnceLock<String>,
@@ -37673,7 +38260,7 @@ struct DremelPlan {
     late_payload: Option<LatePayloadPass>,
     sql_dialect: crate::query::lexer::SqlDialect,
     query_now_ns: i64,
-    clock_cmp_allowed: bool,
+    builtin_ns_tables: bool,
 }
 
 fn sql_ident_needs_quoting(seg: &str) -> bool {
@@ -40877,6 +41464,7 @@ fn build_dremel_plan_with_dialect_full(
             sources: crate::query::executor::ComparisonSources::for_select(sel),
             ..Default::default()
         },
+        table_col_types: Vec::new(),
         interval_err: AtomicBool::new(false),
         mem_budget: DremelMemBudget::new(256 * 1024 * 1024),
         merge_error: std::sync::OnceLock::new(),
@@ -40892,7 +41480,7 @@ fn build_dremel_plan_with_dialect_full(
         late_payload,
         sql_dialect,
         query_now_ns,
-        clock_cmp_allowed: is_builtin_ns_table_ref(&sel.from, sel.from_raw_name.as_deref())
+        builtin_ns_tables: is_builtin_ns_table_ref(&sel.from, sel.from_raw_name.as_deref())
             && sel
                 .joins
                 .iter()
@@ -45368,6 +45956,9 @@ fn predicate_cmp(
     ) {
         return Some(ord);
     }
+    if let Some(ord) = numeric.compare_temporal(a, b, operands, already_ns) {
+        return Some(ord);
+    }
     let needs_temporal_str_cmp = (already_ns.0 || already_ns.1)
         && matches!((a, b), (JsonValue::String(_), JsonValue::String(_)));
     if !needs_temporal_str_cmp
@@ -45392,6 +45983,82 @@ fn predicate_cmp(
         numeric.invalid.store(true, Ordering::Relaxed);
     }
     ord
+}
+
+/// Returns `true` when evaluating `expr` on the coordinator directly reads a plan clock
+/// function (`NOW`, `CURRENT_TIMESTAMP`, `TODAY`, `YESTERDAY`, `NOW64`) to produce its value
+/// (ignoring clocks nested inside inner boolean predicates or leaf aggregates).
+fn expr_produces_plan_clock_inner(
+    expr: &crate::query::ast::Expr,
+    plan: &DremelPlan,
+    visited_specs: &mut std::collections::HashSet<usize>,
+    depth: usize,
+) -> bool {
+    use crate::query::ast::{BinOp, Expr};
+    if depth > 64 {
+        return false;
+    }
+    match expr {
+        Expr::Column(c) => {
+            if let Some((idx, FinalColSpec::PostExpr { expr: pe, .. })) = plan
+                .final_specs
+                .iter()
+                .enumerate()
+                .find(|(_, sp)| sp.name().eq_ignore_ascii_case(c))
+            {
+                if !visited_specs.insert(idx) {
+                    return false;
+                }
+                let res = expr_produces_plan_clock_inner(pe, plan, visited_specs, depth + 1);
+                visited_specs.remove(&idx);
+                return res;
+            }
+            false
+        }
+        Expr::Function { name, args } => {
+            if is_dremel_leaf_agg_name_ex(name.as_str(), plan.allow_mv_state) {
+                return false;
+            }
+            if eval_plan_clock_fn(name, args, 0).is_some() {
+                return true;
+            }
+            if name.eq_ignore_ascii_case("IF") && args.len() >= 3 {
+                return expr_produces_plan_clock_inner(&args[1], plan, visited_specs, depth + 1)
+                    || expr_produces_plan_clock_inner(&args[2], plan, visited_specs, depth + 1);
+            }
+            args.iter()
+                .any(|a| expr_produces_plan_clock_inner(a, plan, visited_specs, depth + 1))
+        }
+        Expr::Case {
+            branches,
+            else_expr,
+            ..
+        } => {
+            branches
+                .iter()
+                .any(|(_, v)| expr_produces_plan_clock_inner(v, plan, visited_specs, depth + 1))
+                || else_expr.as_deref().is_some_and(|e| {
+                    expr_produces_plan_clock_inner(e, plan, visited_specs, depth + 1)
+                })
+        }
+        Expr::Binary {
+            left,
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Concat,
+            right,
+        } => {
+            expr_produces_plan_clock_inner(left, plan, visited_specs, depth + 1)
+                || expr_produces_plan_clock_inner(right, plan, visited_specs, depth + 1)
+        }
+        Expr::UnaryNeg(x) | Expr::Cast { expr: x, .. } => {
+            expr_produces_plan_clock_inner(x, plan, visited_specs, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn expr_produces_plan_clock(expr: &crate::query::ast::Expr, plan: &DremelPlan) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    expr_produces_plan_clock_inner(expr, plan, &mut visited, 0)
 }
 
 fn eval_having_val_guarded(
@@ -45508,22 +46175,53 @@ fn eval_having_val_guarded(
             else_expr,
         } => {
             if let Some(op) = operand {
-                let cmp_clock = allow_clock && plan.clock_cmp_allowed;
-                let ov = eval_having_val_guarded(op, acc, plan, active_specs, depth + 1, cmp_clock);
+                let ov = eval_having_val_guarded(op, acc, plan, active_specs, depth + 1, allow_clock);
                 if !matches!(ov, JsonValue::Null) {
+                    let op_clock =
+                        allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(op, plan);
+                    let op_ns = expr_is_unix_ns_active(op);
                     for (when_expr, val) in branches {
-                        let wv = eval_having_val_guarded(when_expr, acc, plan, active_specs, depth + 1, cmp_clock);
-                        if !matches!(wv, JsonValue::Null)
-                            && predicate_cmp(
-                                &ov,
-                                &wv,
-                                numeric,
-                                (op, when_expr),
-                                true,
-                                (expr_is_unix_ns_active(op), expr_is_unix_ns_active(when_expr)),
-                            ) == Some(std::cmp::Ordering::Equal)
-                        {
-                            return eval_having_val_guarded(val, acc, plan, active_specs, depth + 1, allow_clock);
+                        let wv = eval_having_val_guarded(
+                            when_expr, acc, plan, active_specs, depth + 1, allow_clock,
+                        );
+                        if matches!(wv, JsonValue::Null) {
+                            continue;
+                        }
+                        let already_ns = (op_ns, expr_is_unix_ns_active(when_expr));
+                        let when_clock = allow_clock
+                            && !plan.builtin_ns_tables
+                            && expr_produces_plan_clock(when_expr, plan);
+                        let matched = if op_clock || when_clock {
+                            if let Some(ord) =
+                                numeric.compare_temporal(&ov, &wv, (op, when_expr), already_ns)
+                            {
+                                ord == std::cmp::Ordering::Equal
+                            } else {
+                                let ov_nc = eval_having_val_guarded(
+                                    op, acc, plan, active_specs, depth + 1, false,
+                                );
+                                let wv_nc = eval_having_val_guarded(
+                                    when_expr, acc, plan, active_specs, depth + 1, false,
+                                );
+                                !matches!(ov_nc, JsonValue::Null)
+                                    && !matches!(wv_nc, JsonValue::Null)
+                                    && predicate_cmp(
+                                        &ov_nc,
+                                        &wv_nc,
+                                        numeric,
+                                        (op, when_expr),
+                                        true,
+                                        already_ns,
+                                    ) == Some(std::cmp::Ordering::Equal)
+                            }
+                        } else {
+                            predicate_cmp(&ov, &wv, numeric, (op, when_expr), true, already_ns)
+                                == Some(std::cmp::Ordering::Equal)
+                        };
+                        if matched {
+                            return eval_having_val_guarded(
+                                val, acc, plan, active_specs, depth + 1, allow_clock,
+                            );
                         }
                     }
                 }
@@ -45561,10 +46259,9 @@ fn eval_having_val_guarded(
             high,
             negated,
         } => {
-            let cmp_clock = allow_clock && plan.clock_cmp_allowed;
-            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, cmp_clock);
-            let lo = eval_having_val_guarded(low, acc, plan, active_specs, depth + 1, cmp_clock);
-            let hi = eval_having_val_guarded(high, acc, plan, active_specs, depth + 1, cmp_clock);
+            let v = eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, allow_clock);
+            let lo = eval_having_val_guarded(low, acc, plan, active_specs, depth + 1, allow_clock);
+            let hi = eval_having_val_guarded(high, acc, plan, active_specs, depth + 1, allow_clock);
             if matches!(v, JsonValue::Null)
                 || matches!(lo, JsonValue::Null)
                 || matches!(hi, JsonValue::Null)
@@ -45577,22 +46274,48 @@ fn eval_having_val_guarded(
                 return JsonValue::Null;
             }
             let expr_ns = expr_is_unix_ns_active(expr);
-            let lower = predicate_cmp(
-                &v,
-                &lo,
-                numeric,
-                (expr, low),
-                false,
-                (expr_ns, expr_is_unix_ns_active(low)),
-            );
-            let upper = predicate_cmp(
-                &v,
-                &hi,
-                numeric,
-                (expr, high),
-                false,
-                (expr_ns, expr_is_unix_ns_active(high)),
-            );
+            let expr_clock =
+                allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(expr, plan);
+            let low_clock =
+                allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(low, plan);
+            let high_clock =
+                allow_clock && !plan.builtin_ns_tables && expr_produces_plan_clock(high, plan);
+            let low_already_ns = (expr_ns, expr_is_unix_ns_active(low));
+            let high_already_ns = (expr_ns, expr_is_unix_ns_active(high));
+
+            let lower = if expr_clock || low_clock {
+                if let Some(ord) = numeric.compare_temporal(&v, &lo, (expr, low), low_already_ns) {
+                    Some(ord)
+                } else {
+                    let v_nc =
+                        eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, false);
+                    let lo_nc =
+                        eval_having_val_guarded(low, acc, plan, active_specs, depth + 1, false);
+                    if matches!(v_nc, JsonValue::Null) || matches!(lo_nc, JsonValue::Null) {
+                        return JsonValue::Null;
+                    }
+                    predicate_cmp(&v_nc, &lo_nc, numeric, (expr, low), false, low_already_ns)
+                }
+            } else {
+                predicate_cmp(&v, &lo, numeric, (expr, low), false, low_already_ns)
+            };
+            let upper = if expr_clock || high_clock {
+                if let Some(ord) = numeric.compare_temporal(&v, &hi, (expr, high), high_already_ns)
+                {
+                    Some(ord)
+                } else {
+                    let v_nc =
+                        eval_having_val_guarded(expr, acc, plan, active_specs, depth + 1, false);
+                    let hi_nc =
+                        eval_having_val_guarded(high, acc, plan, active_specs, depth + 1, false);
+                    if matches!(v_nc, JsonValue::Null) || matches!(hi_nc, JsonValue::Null) {
+                        return JsonValue::Null;
+                    }
+                    predicate_cmp(&v_nc, &hi_nc, numeric, (expr, high), false, high_already_ns)
+                }
+            } else {
+                predicate_cmp(&v, &hi, numeric, (expr, high), false, high_already_ns)
+            };
             let inside = lower != Some(std::cmp::Ordering::Less)
                 && upper != Some(std::cmp::Ordering::Greater);
             JsonValue::Bool(if *negated { !inside } else { inside })
@@ -45659,16 +46382,8 @@ fn eval_having_val_guarded(
                     }
                 };
             }
-            let child_clock = if matches!(
-                op,
-                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-            ) {
-                allow_clock && plan.clock_cmp_allowed
-            } else {
-                allow_clock
-            };
-            let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1, child_clock);
-            let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1, child_clock);
+            let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1, allow_clock);
+            let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1, allow_clock);
             match op {
                 BinOp::And => crate::query::executor::eval_3vl_and(&lv, &rv),
                 BinOp::Or => crate::query::executor::sql_or(lv, || rv),
@@ -45683,14 +46398,51 @@ fn eval_having_val_guarded(
                     {
                         return JsonValue::Null;
                     }
-                    let Some(ord) = predicate_cmp(
-                        &lv,
-                        &rv,
-                        numeric,
-                        (left.as_ref(), right.as_ref()),
-                        is_equality,
-                        (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right)),
-                    ) else {
+                    let already_ns =
+                        (expr_is_unix_ns_active(left), expr_is_unix_ns_active(right));
+                    let ord_opt = if allow_clock
+                        && !plan.builtin_ns_tables
+                        && (expr_produces_plan_clock(left, plan)
+                            || expr_produces_plan_clock(right, plan))
+                    {
+                        if let Some(ord) = numeric.compare_temporal(
+                            &lv,
+                            &rv,
+                            (left.as_ref(), right.as_ref()),
+                            already_ns,
+                        ) {
+                            Some(ord)
+                        } else {
+                            let lv_nc = eval_having_val_guarded(
+                                left, acc, plan, active_specs, depth + 1, false,
+                            );
+                            let rv_nc = eval_having_val_guarded(
+                                right, acc, plan, active_specs, depth + 1, false,
+                            );
+                            if matches!(lv_nc, JsonValue::Null) || matches!(rv_nc, JsonValue::Null)
+                            {
+                                return JsonValue::Null;
+                            }
+                            predicate_cmp(
+                                &lv_nc,
+                                &rv_nc,
+                                numeric,
+                                (left.as_ref(), right.as_ref()),
+                                is_equality,
+                                already_ns,
+                            )
+                        }
+                    } else {
+                        predicate_cmp(
+                            &lv,
+                            &rv,
+                            numeric,
+                            (left.as_ref(), right.as_ref()),
+                            is_equality,
+                            already_ns,
+                        )
+                    };
+                    let Some(ord) = ord_opt else {
                         return JsonValue::Null;
                     };
                     let res = match op {
@@ -75737,6 +76489,311 @@ tb_writer:KB:project_id=tb
         assert!(
             warnings.is_empty(),
             "expected no warnings for unlimited key, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn coordinator_temporal_compare_unit_rules() {
+        use crate::query::executor::compare_coordinator_temporal_values as cmp_t;
+        use crate::storage::custom_tables::CustomColType;
+        use std::cmp::Ordering;
+
+        let dt = CustomColType::DateTime(None);
+        let dt0 = CustomColType::DateTime64(0);
+        let dt2 = CustomColType::DateTime64(2);
+        let dt3 = CustomColType::DateTime64(3);
+        let dt6 = CustomColType::DateTime64(6);
+        let dt9 = CustomColType::DateTime64(9);
+        let date = CustomColType::Date;
+        let date32 = CustomColType::Date32;
+        let i64_ty = CustomColType::Int64;
+
+        let t_ns = JsonValue::Int(1_798_156_800_000_000_000); // 2026-12-25 00:00:00Z
+        let a_sec = JsonValue::Int(1_798_279_200); // 2026-12-26 10:00:00Z
+        let e_sec = JsonValue::Int(1_798_156_800); // 2026-12-25 00:00:00Z
+        let a_day = JsonValue::Int(20_813); // 2026-12-26
+        let b_day = JsonValue::Int(20_777); // 2026-11-20
+
+        // DateTime seconds vs already_ns CAST
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&dt), None, false, true), Some(Ordering::Greater));
+        assert_eq!(cmp_t(&e_sec, &t_ns, Some(&dt), None, false, true), Some(Ordering::Equal));
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&dt0), None, false, true), Some(Ordering::Greater));
+
+        // DateTime seconds vs untyped >= 10^16 vs < 10^16
+        assert_eq!(
+            cmp_t(&a_sec, &JsonValue::Int(1_798_279_200_000_000_000), Some(&dt), None, false, false),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(cmp_t(&a_sec, &e_sec, Some(&dt), None, false, false), None);
+
+        // Date / Date32 against text, untyped int, and already_ns
+        assert_eq!(
+            cmp_t(&a_day, &JsonValue::String("2026-12-01".into()), Some(&date), None, false, false),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            cmp_t(&b_day, &JsonValue::String("2026-12-01".into()), Some(&date32), None, false, false),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_t(&a_day, &JsonValue::Int(20_812), Some(&date), None, false, false),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(cmp_t(&a_day, &t_ns, Some(&date), None, false, true), Some(Ordering::Greater));
+
+        // Two texts with one side temporal
+        assert_eq!(
+            cmp_t(
+                &JsonValue::String("2026-12-25 10:00:00".into()),
+                &JsonValue::String("2026-12-25T00:00:00Z".into()),
+                Some(&dt),
+                None,
+                false,
+                false,
+            ),
+            Some(Ordering::Greater)
+        );
+
+        // DateTime number against untyped text -> None (baseline path)
+        assert_eq!(
+            cmp_t(&a_sec, &JsonValue::String("2026-12-25".into()), Some(&dt), None, false, false),
+            None
+        );
+
+        // Two numbers of one type -> None (baseline raw tick comparison)
+        assert_eq!(
+            cmp_t(
+                &JsonValue::Int(1_798_156_800_000),
+                &JsonValue::Int(5_000_000_000),
+                Some(&dt3),
+                Some(&dt3),
+                false,
+                false,
+            ),
+            None
+        );
+
+        // Distinct DateTime precisions compare by size (handles seconds in DateTime64(3))
+        assert_eq!(
+            cmp_t(&e_sec, &e_sec, Some(&dt3), Some(&dt), false, false),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp_t(&JsonValue::Int(1_798_156_800_000_000), &t_ns, Some(&dt6), None, false, true),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp_t(&t_ns, &t_ns, Some(&dt9), None, false, true),
+            Some(Ordering::Equal)
+        );
+
+        // Unsupported precisions (1, 2, 4, 5) and non-temporal Int64 -> None
+        for prec in [1u8, 2, 4, 5] {
+            let unsup = CustomColType::DateTime64(prec);
+            assert_eq!(cmp_t(&a_sec, &t_ns, Some(&unsup), None, false, true), None);
+        }
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&i64_ty), None, false, true), None);
+        assert_eq!(cmp_t(&a_sec, &t_ns, None, None, false, true), None);
+        assert_eq!(cmp_t(&a_sec, &t_ns, Some(&dt2), Some(&dt), false, false), None);
+    }
+
+    #[test]
+    fn coordinator_temporal_plan_gates_and_ambiguity_rules() {
+        use crate::storage::custom_tables::CustomColType;
+        let parse_sel = |sql: &str| match crate::query::parser::parse_query(sql).unwrap() {
+            crate::query::ast::Statement::Select(s) => s,
+            other => panic!("expected SELECT, got {other:?}"),
+        };
+        let build = |sql: &str| {
+            let sel = parse_sel(sql);
+            let plan = build_dremel_plan_with_dialect_full(
+                sql,
+                &sel,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                true,
+                1_798_200_000_000_000_000,
+            )
+            .expect("dremel plan");
+            (sel, plan)
+        };
+
+        // Gate skips DESCRIBE for count(*) > 1, small literals < 10^7, shadowed count(*) AS ts,
+        // and built-in spans; asks DESCRIBE when a temporal column can matter.
+        for (sql, want) in [
+            ("SELECT k FROM ev GROUP BY k HAVING count(*) > 1", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 100", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 9999999", false),
+            ("SELECT k, count(*) AS ts FROM ev GROUP BY k HAVING ts > 1", false),
+            ("SELECT k, count(*) AS ts FROM ev GROUP BY k HAVING ts > CAST('2026-12-25 00:00:00' AS DateTime)", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(k) = 'ok'", false),
+            ("SELECT model FROM spans GROUP BY model HAVING max(start_ns) > CAST('2026-12-25 00:00:00' AS DateTime)", false),
+            ("SELECT model, SUM(count) FROM rollup('v') GROUP BY model HAVING max(time_bucket_ns) >= 1798156800000000000", false),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > 10000000", true),
+            ("SELECT k FROM ev GROUP BY k HAVING max(ts) > CAST('2026-12-25 00:00:00' AS DateTime)", true),
+            ("SELECT k FROM ev GROUP BY k HAVING max(d) >= '2026-12-01'", true),
+            ("SELECT k, max(ts) AS last FROM ev GROUP BY k HAVING last > CAST('2026-12-25 00:00:00' AS DateTime)", true),
+            ("SELECT k, ts FROM ev GROUP BY k, ts HAVING ts > CAST('2026-12-25 00:00:00' AS DateTime)", true),
+            ("SELECT k, if(max(ts) < now() - INTERVAL 1 DAY, 'stale', 'ok') FROM ev GROUP BY k", true),
+            ("SELECT k FROM ev GROUP BY k HAVING CASE max(ts) WHEN CAST('2026-12-25 00:00:00' AS DateTime) THEN 1 END = 1", true),
+        ] {
+            let (sel, plan) = build(sql);
+            assert_eq!(
+                dremel_plan_needs_temporal_types(&plan, &sel),
+                want,
+                "temporal gate mismatch for: {sql}"
+            );
+        }
+
+        // Ambiguous bare name across two tables: SUM_IF keeps first (Int64), temporal gets None,
+        // while qualified names retain each table's exact type.
+        let join_sql = "SELECT a.k, sumIf(x, a.k = 'a') AS s, max(x) AS mx, max(b.x) AS mbx             FROM t1 a JOIN t2 b ON a.k = b.k GROUP BY a.k HAVING max(b.x) > CAST('2026-12-25 00:00:00' AS DateTime)";
+        let (join_sel, mut join_plan) = build(join_sql);
+        join_plan.table_col_types = vec![
+            DescribedTableTypes {
+                table: "t1".into(),
+                alias: Some("a".into()),
+                columns: vec![
+                    ("k".into(), CustomColType::String),
+                    ("x".into(), CustomColType::Int64),
+                ],
+            },
+            DescribedTableTypes {
+                table: "t2".into(),
+                alias: Some("b".into()),
+                columns: vec![
+                    ("k".into(), CustomColType::String),
+                    ("x".into(), CustomColType::DateTime(None)),
+                ],
+            },
+        ];
+        resolve_dremel_sum_or_zero_int_types_from_tables(&mut join_plan);
+        populate_dremel_temporal_types_from_tables(&mut join_plan, &join_sel);
+        assert!(
+            matches!(
+                join_plan.final_specs[1],
+                FinalColSpec::SumOrZero { int_zero: true, .. }
+            ),
+            "SUM_IF must keep first table's bare Int64 type"
+        );
+        assert!(
+            !join_plan.numeric.col_temporal_types.contains_key("x"),
+            "ambiguous bare column `x` must get no temporal type"
+        );
+        assert_eq!(
+            join_plan.numeric.col_temporal_types.get("b.x"),
+            Some(&CustomColType::DateTime(None))
+        );
+        assert_eq!(join_plan.numeric.output_temporal_types.get("mx"), Some(&None));
+        assert_eq!(
+            join_plan.numeric.output_temporal_types.get("mbx"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+
+        // Output name wins over column except inside an aggregate; numeric fallback literals
+        // are skipped in conditional branches while mixed temporal types still give None.
+        let shadow_sql = "SELECT k, count(*) AS ts, max(ts) AS real_ts,             coalesce(max(ts), max(d)) AS mixed, coalesce(max(ts), min(ts)) AS same_dt,             coalesce(max(ts), 0) AS coal_zero, coalesce(max(ts), -1) AS coal_neg,             ifNull(max(ts), 0) AS ifnull_zero,             CASE WHEN count(*) > 0 THEN max(ts) ELSE 0 END AS case_zero,             coalesce(max(ts), max(d), 0) AS mixed_zero,             coalesce(0, -1) AS nums_only,             coalesce(max(ts), max(n)) AS with_int_col             FROM ev GROUP BY k HAVING max(ts) > CAST('2026-12-25 00:00:00' AS DateTime)";
+        let (shadow_sel, mut shadow_plan) = build(shadow_sql);
+        shadow_plan.table_col_types = vec![DescribedTableTypes {
+            table: "ev".into(),
+            alias: None,
+            columns: vec![
+                ("k".into(), CustomColType::String),
+                ("ts".into(), CustomColType::DateTime(None)),
+                ("d".into(), CustomColType::Date),
+                ("n".into(), CustomColType::Int64),
+            ],
+        }];
+        populate_dremel_temporal_types_from_tables(&mut shadow_plan, &shadow_sel);
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("ts"), Some(&None));
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("real_ts"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("mixed"), Some(&None));
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("same_dt"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("coal_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("coal_neg"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("ifnull_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(
+            shadow_plan.numeric.output_temporal_types.get("case_zero"),
+            Some(&Some(CustomColType::DateTime(None)))
+        );
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("mixed_zero"), Some(&None));
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("nums_only"), Some(&None));
+        assert_eq!(shadow_plan.numeric.output_temporal_types.get("with_int_col"), Some(&None));
+        let col_ts = crate::query::ast::Expr::Column("ts".into());
+        let max_ts = crate::query::ast::Expr::Function {
+            name: "MAX".into(),
+            args: vec![col_ts.clone()],
+        };
+        assert_eq!(shadow_plan.numeric.expr_temporal_type(&col_ts, false), None);
+        assert_eq!(
+            shadow_plan.numeric.expr_temporal_type(&max_ts, false),
+            Some(&CustomColType::DateTime(None))
+        );
+
+        // Derived-table and unsupported-type plans keep plan clock NULL inside comparisons,
+        // while declared DateTime evaluates the comparison against plan.query_now_ns.
+        let fixed_now: i64 = 1_798_279_200_000_000_000;
+        let cmp_q = "SELECT max(ts) < now() AS old FROM ev";
+        let (cmp_sel, mut cmp_plan) = {
+            let sel = parse_sel(cmp_q);
+            let plan = build_dremel_plan_with_dialect_full(
+                cmp_q,
+                &sel,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+                true,
+                fixed_now,
+            )
+            .expect("cmp plan");
+            (sel, plan)
+        };
+        let acc = vec![DremelAcc::from_cell_owned(DremelAggKind::Max, JsonValue::Int(1_798_156_800), None)];
+        let cmp_expr = match &cmp_plan.final_specs[0] {
+            FinalColSpec::PostExpr { expr, .. } => expr.clone(),
+            _ => panic!("expected PostExpr"),
+        };
+        let mut active = std::collections::HashSet::new();
+        // Empty schema (DESCRIBE refused/empty or derived table): clock stays NULL.
+        assert_eq!(
+            eval_having_val_guarded(&cmp_expr, &acc, &cmp_plan, &mut active, 0, true),
+            JsonValue::Null
+        );
+        // DateTime64(2): unsupported precision -> clock stays NULL.
+        cmp_plan.table_col_types = vec![DescribedTableTypes {
+            table: "ev".into(),
+            alias: None,
+            columns: vec![("ts".into(), CustomColType::DateTime64(2))],
+        }];
+        populate_dremel_temporal_types_from_tables(&mut cmp_plan, &cmp_sel);
+        assert_eq!(
+            eval_having_val_guarded(&cmp_expr, &acc, &cmp_plan, &mut active, 0, true),
+            JsonValue::Null
+        );
+        // DateTime: supported -> compares in nanoseconds and returns Bool(true).
+        cmp_plan.table_col_types = vec![DescribedTableTypes {
+            table: "ev".into(),
+            alias: None,
+            columns: vec![("ts".into(), CustomColType::DateTime(None))],
+        }];
+        populate_dremel_temporal_types_from_tables(&mut cmp_plan, &cmp_sel);
+        assert_eq!(
+            eval_having_val_guarded(&cmp_expr, &acc, &cmp_plan, &mut active, 0, true),
+            JsonValue::Bool(true)
         );
     }
 }
