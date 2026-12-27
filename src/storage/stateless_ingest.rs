@@ -2762,6 +2762,7 @@ impl StatelessIngestorCore {
                 allow_mmap: false,
                 build_fst: true,
                 profile: crate::codec::compress::CompressionProfile::Balanced,
+                replaces_segment_id: None,
             },
         )
         .map_err(segment_encode_error)?;
@@ -6585,7 +6586,7 @@ pub struct StatelessEngineStats {
 /// Retain only the LWW key, timing and delete watermark of an erased winning
 /// tombstone. Raw trace and parent IDs do not participate in the
 /// key. A server-stamped scope takes precedence over bare tenant metadata.
-fn erased_tombstone(span: &Span) -> Span {
+pub(crate) fn erased_tombstone(span: &Span) -> Span {
     use crate::model::ids::{ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_TRACE_ID};
 
     let mut watermark = span.compact_tombstone_copy();

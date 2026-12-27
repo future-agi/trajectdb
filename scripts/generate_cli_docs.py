@@ -16,8 +16,8 @@ def source(name):
     return (ROOT / f"src/{name}.rs").read_text()
 
 
-def location(name):
-    return f"[{name}.rs]({REPO}{name}.rs)"
+def location(name, symbol):
+    return f"[`{symbol}` in {name}.rs]({REPO}{name}.rs)"
 
 
 COMMANDS = {
@@ -317,6 +317,8 @@ For NVMe capacity, `--nvme-cache-gb` and then `TRAJECTDB_NVME_CACHE_GB` are chec
 | Block cache | `--block-cache-mb 64` | 64 MiB |
 | HTTP | `--bind 127.0.0.1:4318` | No listener |
 
+In a Multi-Raft cluster at apply level 3, SQL statements inside a replicated log entry may use at least 1 GiB (or the configured setting if higher; `0` stays unlimited).
+
 ### Embedded fields
 
 The following [constructor expressions](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) apply before caller overrides.
@@ -606,7 +608,7 @@ trajectdb doctor --data-dir /var/lib/trajectdb
 
 | Command | Usage | Description |
 | :--- | :--- | :--- |
-| `compact` | `trajectdb compact [--data DIR] [--table NAME] [--tenant-partition] [--target-rows N] [--workers W]` or `trajectdb compact --url URL [--table NAME] [--api-key KEY]` | Flushes memtables and compacts local `.tseg`/`.ctseg` segments and eval `.tsst` files (`OPTIMIZE TABLE`). Pass `--tenant-partition` (with optional `--target-rows` / `--workers`) for tenant-pure segment packing with 8,192-row `GranuleMark` pruning, or `--table scores` to upgrade L1 score SSTs to `0xB4 SCOL` columnar layout. |
+| `compact` | `trajectdb compact [--data DIR] [--table NAME] [--tenant-partition] [--target-rows N] [--workers W]` or `trajectdb compact --url URL [--table NAME] [--api-key KEY]` | Flushes memtables and compacts local `.tseg`/`.ctseg` segments and eval `.tsst` files (`OPTIMIZE TABLE`). Pass `--tenant-partition` (with optional `--target-rows` / `--workers`) for tenant-pure segment packing with 8,192-row `GranuleMark` pruning, or `--table scores` to upgrade L1 score SSTs to `0xB4 SCOL` columnar layout. On a Multi-Raft replica, `--table` does nothing for `SummingMergeTree`, `CollapsingMergeTree`, or `VersionedCollapsingMergeTree` tables; reclaiming the space of dropped columns and rewriting under a new encryption key also require a replicated `OPTIMIZE TABLE` through the cluster. |
 | `check-table` | `trajectdb check-table --url URL --table NAME [--api-key KEY]` or `trajectdb check-table --data-dir DIR --table NAME` | Runs `CHECK TABLE <name>` to validate CRC32C/BLAKE3 checksums on every part and exits non-zero if any part fails. |
 | `scrub` (alias `verify`) | `trajectdb scrub [--data DIR]` | Opens the local directory and executes a deep CRC32C + BLAKE3 bit-rot integrity scrub (`VERIFY INTEGRITY`). |
 | `stats` | `trajectdb stats [--data DIR]` | Prints storage footprint, row counts, Merkle-DAG deduplication ratio, and index stats. |
@@ -921,7 +923,7 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
             if value % scale:
                 raise ValueError(f"{symbol}: no longer a multiple of {unit}")
             value //= scale
-        lines.append(f"| {label} | {value:,} {unit} | {consequence} | {location(file)} |")
+        lines.append(f"| {label} | {value:,} {unit} | {consequence} | {location(file, symbol)} |")
     lines.append("""
 ## Retention and retries {#retention}
 

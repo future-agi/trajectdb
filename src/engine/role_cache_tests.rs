@@ -2322,3 +2322,914 @@ fn replicated_oidc_apply_replaces_superuser_and_admin_roles() {
         "existing non-admin, non-superuser role must keep its revoked grants on replicated apply"
     );
 }
+
+#[derive(Clone, Copy, Debug)]
+enum ReaderRefreshMode {
+    ObjectStore,
+    StatelessS3,
+}
+
+impl ReaderRefreshMode {
+    const ALL: [Self; 2] = [Self::ObjectStore, Self::StatelessS3];
+}
+
+fn tenant_span(name: &str, tenant: &str, start_ns: u64) -> Span {
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: name.into(),
+        start_ns,
+        end_ns: start_ns + 1_000,
+        attributes: BTreeMap::from([("project_id".into(), JsonValue::String(tenant.into()))]),
+        ..Span::default()
+    }
+}
+
+fn open_oidc_reader_pair(
+    mode: ReaderRefreshMode,
+    sync_empty_cli: bool,
+) -> (Directory, Directory, TrajectDb, TrajectDb) {
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+    let writer_dir = Directory::new();
+    let reader_dir = Directory::new();
+    let prefix = format!("oidc-ro-refresh-{}", SpanId::new_random().to_hex());
+    let oidc = oidc_writer_config();
+
+    let mut w_cfg = writer_dir.config_for_symmetric_oidc();
+    w_cfg.enable_query_cache = false;
+    w_cfg.oidc_config = Some(oidc.clone());
+
+    let mut r_cfg = reader_dir.config_for_symmetric_oidc();
+    r_cfg.enable_query_cache = false;
+    r_cfg.read_only = true;
+    r_cfg.oidc_config = Some(oidc);
+
+    match mode {
+        ReaderRefreshMode::ObjectStore => {
+            w_cfg.cold_store = Some(Arc::clone(&store));
+            w_cfg.object_store_prefix = prefix.clone();
+            w_cfg.object_store_primary = true;
+            r_cfg.cold_store = Some(Arc::clone(&store));
+            r_cfg.object_store_prefix = prefix;
+            r_cfg.object_store_primary = true;
+        }
+        ReaderRefreshMode::StatelessS3 => {
+            w_cfg.stateless_s3 = Some((
+                Arc::clone(&store),
+                crate::storage::stateless_ingest::StatelessS3Config::new(&prefix, &writer_dir.0)
+                    .with_manifest_poll_ttl_ms(0),
+            ));
+            r_cfg.stateless_s3 = Some((
+                Arc::clone(&store),
+                crate::storage::stateless_ingest::StatelessS3Config::new(&prefix, &reader_dir.0)
+                    .with_manifest_poll_ttl_ms(0),
+            ));
+        }
+    }
+
+    let writer = TrajectDb::open(w_cfg).unwrap();
+    writer
+        .ingest_span(tenant_span("acme_span", "acme", 1_700_000_000_000_000_000))
+        .unwrap();
+    writer
+        .ingest_span(tenant_span("beta_span", "beta", 1_700_000_000_001_000_000))
+        .unwrap();
+    writer.flush().unwrap();
+
+    let reader = TrajectDb::open(r_cfg).unwrap();
+    if sync_empty_cli {
+        reader.sync_cli_api_key_roles(&[]).unwrap();
+    }
+    (writer_dir, reader_dir, writer, reader)
+}
+
+fn publish_writer_rbac(mode: ReaderRefreshMode, writer: &TrajectDb) {
+    if matches!(mode, ReaderRefreshMode::ObjectStore) {
+        writer.flush().unwrap();
+    }
+}
+
+fn query_spans_count_http(db: &TrajectDb, token: &str) -> (u16, Option<i64>, String) {
+    let resp = crate::server::routes::handle_request(
+        db,
+        &bearer_req(
+            "POST",
+            "/api/v1/query",
+            token,
+            &sql_query_body("SELECT COUNT(*) FROM spans"),
+        ),
+    );
+    let body = String::from_utf8_lossy(&resp.body).into_owned();
+    let count = if resp.status == 200 {
+        crate::codec::json::parse(&body).ok().and_then(|v| {
+            let row = v.get("rows")?.as_array()?.first()?;
+            match row {
+                JsonValue::Object(map) => map.values().next()?.as_i64(),
+                JsonValue::Array(arr) => arr.first()?.as_i64(),
+                _ => None,
+            }
+        })
+    } else {
+        None
+    };
+    (resp.status, count, body)
+}
+
+#[test]
+fn reader_refresh_drops_ephemeral_oidc_role_after_revoke() {
+    for mode in ReaderRefreshMode::ALL {
+        for sync_empty_cli in [false, true] {
+            let (_wdir, _rdir, writer, reader) = open_oidc_reader_pair(mode, sync_empty_cli);
+            let viewer_tok = signed_role_token("viewer", "acme");
+            let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+
+            let (st, cnt, body) = query_spans_count_http(&reader, &viewer_tok);
+            assert_eq!(st, 200, "{mode:?} sync_empty_cli={sync_empty_cli}: {body}");
+            assert_eq!(cnt, Some(1));
+
+            let (wst, wcnt, wbody) = query_spans_count_http(&writer, &viewer_tok);
+            assert_eq!(wst, 200, "{mode:?} writer initial: {wbody}");
+            assert_eq!(wcnt, Some(1));
+
+            writer
+                .query(&format!("REVOKE ALL ON * FROM {viewer_role}"))
+                .unwrap();
+            publish_writer_rbac(mode, &writer);
+
+            let (wst_after, _, wbody_after) = query_spans_count_http(&writer, &viewer_tok);
+            assert_eq!(wst_after, 403, "{mode:?} writer after revoke: {wbody_after}");
+
+            assert!(
+                reader.refresh_object_store_manifest_nonblocking().unwrap(),
+                "{mode:?} sync_empty_cli={sync_empty_cli}: reader refresh must advance"
+            );
+
+            let err = reader
+                .query_as_role("SELECT COUNT(*) FROM spans", Some(&viewer_role))
+                .expect_err("existing session must be refused after refresh");
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("permission denied"),
+                "{mode:?} sync_empty_cli={sync_empty_cli}: expected permission denied, got {err}"
+            );
+
+            let (rst1, _, rbody1) = query_spans_count_http(&reader, &viewer_tok);
+            assert_eq!(
+                rst1, 403,
+                "{mode:?} sync_empty_cli={sync_empty_cli}: reader query after refresh must be 403: {rbody1}"
+            );
+
+            // Repeat after a fresh sign-in on the reader.
+            let _ = reader.authenticate_http_bearer(Some(&viewer_tok)).unwrap();
+            let (rst2, _, rbody2) = query_spans_count_http(&reader, &viewer_tok);
+            assert_eq!(
+                rst2, 403,
+                "{mode:?} sync_empty_cli={sync_empty_cli}: reader query after new sign-in must stay 403: {rbody2}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reader_refresh_drops_newer_ephemeral_oidc_role_signed_in_after_revoke() {
+    for mode in ReaderRefreshMode::ALL {
+        let (_wdir, _rdir, writer, reader) = open_oidc_reader_pair(mode, false);
+        let viewer_tok = signed_role_token("viewer", "acme");
+        let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+
+        let (wst, wcnt, wbody) = query_spans_count_http(&writer, &viewer_tok);
+        assert_eq!(wst, 200, "{mode:?} writer initial: {wbody}");
+        assert_eq!(wcnt, Some(1));
+
+        writer
+            .query(&format!("REVOKE ALL ON * FROM {viewer_role}"))
+            .unwrap();
+        publish_writer_rbac(mode, &writer);
+
+        // First sign-in on the reader happens after the writer's REVOKE but before refresh,
+        // giving the ephemeral role a newer timestamp than the stored revoked record.
+        let (rst_pre, rcnt_pre, rbody_pre) = query_spans_count_http(&reader, &viewer_tok);
+        assert_eq!(rst_pre, 200, "{mode:?} pre-refresh sign-in: {rbody_pre}");
+        assert_eq!(rcnt_pre, Some(1));
+
+        assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+
+        let err = reader
+            .query_as_role("SELECT COUNT(*) FROM spans", Some(&viewer_role))
+            .expect_err("existing session must be refused after refresh");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("permission denied"),
+            "{mode:?}: expected permission denied, got {err}"
+        );
+        let (rst, _, rbody) = query_spans_count_http(&reader, &viewer_tok);
+        assert_eq!(rst, 403, "{mode:?} after refresh must be 403: {rbody}");
+        let (rst2, _, rbody2) = query_spans_count_http(&reader, &viewer_tok);
+        assert_eq!(rst2, 403, "{mode:?} after new sign-in must stay 403: {rbody2}");
+    }
+}
+
+#[test]
+fn reader_refresh_drops_ephemeral_oidc_writer_role_after_create_role_without_grants() {
+    for mode in ReaderRefreshMode::ALL {
+        let (_wdir, _rdir, writer, reader) = open_oidc_reader_pair(mode, false);
+        let writer_tok = signed_role_token("writer", "acme");
+        let (reader_role, _) = expected_oidc_names("writer", false, "acme");
+        let (writer_role, _) = expected_oidc_names("writer", true, "acme");
+        assert_ne!(reader_role, writer_role);
+
+        let (st, cnt, body) = query_spans_count_http(&reader, &writer_tok);
+        assert_eq!(st, 200, "{mode:?} reader initial writer token: {body}");
+        assert_eq!(cnt, Some(1));
+
+        writer
+            .query(&format!("CREATE ROLE {reader_role}"))
+            .unwrap();
+        publish_writer_rbac(mode, &writer);
+
+        assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+
+        let err = reader
+            .query_as_role("SELECT COUNT(*) FROM spans", Some(&reader_role))
+            .expect_err("existing session must be refused after CREATE ROLE + refresh");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("permission denied"),
+            "{mode:?}: expected permission denied, got {err}"
+        );
+        let (rst1, _, rbody1) = query_spans_count_http(&reader, &writer_tok);
+        assert_eq!(rst1, 403, "{mode:?} after CREATE ROLE must be 403: {rbody1}");
+        let (rst2, _, rbody2) = query_spans_count_http(&reader, &writer_tok);
+        assert_eq!(rst2, 403, "{mode:?} after new sign-in must stay 403: {rbody2}");
+    }
+}
+
+#[test]
+fn reader_refresh_drops_ephemeral_oidc_roles_on_corrupt_role_record_without_failing() {
+    for sync_empty_cli in [false, true] {
+        let (_wdir, _rdir, writer, reader) =
+            open_oidc_reader_pair(ReaderRefreshMode::ObjectStore, sync_empty_cli);
+        let acme_tok = signed_role_token("viewer", "acme");
+        let beta_tok = signed_role_token("viewer", "beta");
+        let (acme_role, _) = expected_oidc_names("viewer", false, "acme");
+        let (beta_role, _) = expected_oidc_names("viewer", false, "beta");
+
+        let (st_a, cnt_a, body_a) = query_spans_count_http(&reader, &acme_tok);
+        assert_eq!(st_a, 200, "sync_empty_cli={sync_empty_cli}: {body_a}");
+        assert_eq!(cnt_a, Some(1));
+        let (st_b, cnt_b, body_b) = query_spans_count_http(&reader, &beta_tok);
+        assert_eq!(st_b, 200, "sync_empty_cli={sync_empty_cli}: {body_b}");
+        assert_eq!(cnt_b, Some(1));
+
+        let (wst, wcnt, wbody) = query_spans_count_http(&writer, &acme_tok);
+        assert_eq!(wst, 200, "writer initial: {wbody}");
+        assert_eq!(wcnt, Some(1));
+        writer
+            .query(&format!("REVOKE ALL ON * FROM {acme_role}"))
+            .unwrap();
+        writer
+            .inner
+            .write()
+            .unwrap()
+            .eval_lsm
+            .put_raw_role_payload(
+                "undecodable_role_record",
+                now_unix_nanos(),
+                b"not-valid-role-payload".to_vec(),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+
+        let refreshed = reader.refresh_object_store_manifest_nonblocking();
+        assert!(
+            matches!(refreshed, Ok(true)),
+            "sync_empty_cli={sync_empty_cli}: refresh must return Ok(true), got {refreshed:?}"
+        );
+        {
+            let inner = reader.inner.read().unwrap();
+            assert!(
+                !inner.ephemeral_roles.contains_key(&acme_role),
+                "sync_empty_cli={sync_empty_cli}: acme OidcScoped ephemeral entry must be removed"
+            );
+            assert!(
+                !inner.ephemeral_roles.contains_key(&beta_role),
+                "sync_empty_cli={sync_empty_cli}: beta OidcScoped ephemeral entry must be removed"
+            );
+        }
+        assert!(
+            reader.authenticate_http_bearer(Some(&acme_tok)).is_err(),
+            "sync_empty_cli={sync_empty_cli}: sign-in must be refused when stored role catalog fails decode"
+        );
+        let (st_after, _, body_after) = query_spans_count_http(&reader, &acme_tok);
+        assert_ne!(
+            st_after, 200,
+            "sync_empty_cli={sync_empty_cli}: HTTP sign-in must be refused: {body_after}"
+        );
+    }
+}
+
+#[test]
+fn reader_refresh_keeps_ephemeral_oidc_role_over_stored_superuser_and_admin() {
+    for mode in ReaderRefreshMode::ALL {
+        for (label, is_superuser, can_admin) in
+            [("superuser", true, true), ("can_admin_only", false, true)]
+        {
+            let (_wdir, _rdir, writer, reader) = open_oidc_reader_pair(mode, false);
+            let viewer_tok = signed_role_token("viewer", "acme");
+            let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+
+            writer
+                .create_role(RoleDef {
+                    role_name: viewer_role.clone(),
+                    is_superuser,
+                    can_write: is_superuser,
+                    can_admin,
+                    allowed_tables: HashSet::from(["*".into()]),
+                    api_key: None,
+                    created_ns: now_unix_nanos(),
+                })
+                .unwrap();
+            publish_writer_rbac(mode, &writer);
+            assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+
+            let (st, cnt, body) = query_spans_count_http(&reader, &viewer_tok);
+            assert_eq!(st, 200, "{mode:?} {label} initial sign-in: {body}");
+            assert_eq!(cnt, Some(1), "{mode:?} {label}: must see 1 row, not 2");
+
+            writer.query("CREATE ROLE unrelated_published_role").unwrap();
+            publish_writer_rbac(mode, &writer);
+            assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+
+            // Check directly as the active role without re-signing in so dropping the
+            // ephemeral role would immediately expose the stored elevated role (count 2).
+            let direct = reader
+                .query_as_role("SELECT COUNT(*) FROM spans", Some(&viewer_role))
+                .unwrap();
+            assert_eq!(
+                direct.rows[0][0].as_i64(),
+                Some(1),
+                "{mode:?} {label}: active role after refresh must count 1, not 2"
+            );
+            let effective = reader
+                .list_roles()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.role_name == viewer_role)
+                .unwrap();
+            assert!(!effective.is_superuser, "{mode:?} {label}");
+            assert!(!effective.can_admin, "{mode:?} {label}");
+
+            let (st2, cnt2, body2) = query_spans_count_http(&reader, &viewer_tok);
+            assert_eq!(st2, 200, "{mode:?} {label} post-refresh HTTP: {body2}");
+            assert_eq!(cnt2, Some(1));
+        }
+    }
+}
+
+#[test]
+fn reader_refresh_keeps_ephemeral_oidc_role_when_not_stored() {
+    for mode in ReaderRefreshMode::ALL {
+        let (_wdir, _rdir, writer, reader) = open_oidc_reader_pair(mode, false);
+        let viewer_tok = signed_role_token("viewer", "acme");
+        let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+
+        let (st, cnt, body) = query_spans_count_http(&reader, &viewer_tok);
+        assert_eq!(st, 200, "{mode:?} initial sign-in: {body}");
+        assert_eq!(cnt, Some(1));
+
+        writer.query("CREATE ROLE another_published_role").unwrap();
+        publish_writer_rbac(mode, &writer);
+        assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+
+        let direct = reader
+            .query_as_role("SELECT COUNT(*) FROM spans", Some(&viewer_role))
+            .unwrap();
+        assert_eq!(
+            direct.rows[0][0].as_i64(),
+            Some(1),
+            "{mode:?}: ephemeral role with no stored record must survive refresh"
+        );
+        let (st2, cnt2, body2) = query_spans_count_http(&reader, &viewer_tok);
+        assert_eq!(st2, 200, "{mode:?} post-refresh HTTP: {body2}");
+        assert_eq!(cnt2, Some(1));
+    }
+}
+
+#[test]
+fn reader_refresh_keeps_ephemeral_policy_with_stored_role_grant() {
+    for mode in ReaderRefreshMode::ALL {
+        let (_wdir, _rdir, writer, reader) = open_oidc_reader_pair(mode, false);
+        let viewer_tok = signed_role_token("viewer", "acme");
+        let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+
+        let (st, cnt, body) = query_spans_count_http(&reader, &viewer_tok);
+        assert_eq!(st, 200, "{mode:?} initial sign-in: {body}");
+        assert_eq!(cnt, Some(1));
+
+        writer
+            .query(&format!("CREATE ROLE {viewer_role}"))
+            .unwrap();
+        writer
+            .query(&format!("GRANT SELECT ON spans TO {viewer_role}"))
+            .unwrap();
+        publish_writer_rbac(mode, &writer);
+        assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+
+        let direct = reader
+            .query_as_role("SELECT COUNT(*) FROM spans", Some(&viewer_role))
+            .unwrap();
+        assert_eq!(
+            direct.rows[0][0].as_i64(),
+            Some(1),
+            "{mode:?}: stored role without stored RLS policy must keep ephemeral tenant filter (1, not 2)"
+        );
+        let (st2, cnt2, body2) = query_spans_count_http(&reader, &viewer_tok);
+        assert_eq!(st2, 200, "{mode:?} post-refresh HTTP: {body2}");
+        assert_eq!(cnt2, Some(1));
+    }
+}
+
+#[test]
+fn reader_refresh_preserves_key_file_api_key_role() {
+    for mode in ReaderRefreshMode::ALL {
+        let (_wdir, _rdir, writer, reader) = open_oidc_reader_pair(mode, false);
+        let cli_key = "cli-reader-key-123";
+        reader
+            .sync_cli_api_key_roles(&[(Some("cli_reader".into()), cli_key.into())])
+            .unwrap();
+
+        let (kst0, kcnt0, kbody0) = query_spans_count_http(&reader, cli_key);
+        assert_eq!(kst0, 200, "{mode:?} initial key-file query: {kbody0}");
+        assert_eq!(kcnt0, Some(2));
+
+        let viewer_tok = signed_role_token("viewer", "acme");
+        let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+        assert_eq!(query_spans_count_http(&reader, &viewer_tok).0, 200);
+        assert_eq!(query_spans_count_http(&writer, &viewer_tok).0, 200);
+        writer
+            .query(&format!("REVOKE ALL ON * FROM {viewer_role}"))
+            .unwrap();
+        publish_writer_rbac(mode, &writer);
+        assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+
+        assert_eq!(
+            reader.resolve_api_key_role(Some(cli_key)).as_deref(),
+            Some("cli_reader"),
+            "{mode:?}: key-file role must remain active after refresh"
+        );
+        let (kst1, kcnt1, kbody1) = query_spans_count_http(&reader, cli_key);
+        assert_eq!(kst1, 200, "{mode:?} post-refresh key-file query: {kbody1}");
+        assert_eq!(kcnt1, Some(2));
+    }
+}
+
+
+fn bearer_get_raw_blob_req(hash: &str, token: &str) -> crate::server::http::HttpRequest {
+    let mut req = bearer_req("GET", &format!("/api/v1/blobs/{hash}"), token, "");
+    req.query = "raw=1".to_string();
+    req
+}
+
+#[test]
+fn oidc_revoked_role_cannot_download_media_by_hash_while_api_key_role_keeps_behavior() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    db.configure_oidc(oidc_writer_config()).unwrap();
+
+    let writer_tok = signed_role_token("writer", "acme");
+    let viewer_tok = signed_role_token("viewer", "acme");
+    let viewer_select_tok = signed_role_token("auditor", "acme");
+    let other_tenant_viewer_tok = signed_role_token("viewer", "beta");
+
+    // Acme's writer uploads a blob ("abc") and a lossless raw 2x2 gray8 image.
+    let blob_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/blobs", &writer_tok, r#"{"data_b64":"YWJj"}"#),
+    );
+    assert_eq!(
+        blob_put.status,
+        201,
+        "writer blob upload failed: {}",
+        String::from_utf8_lossy(&blob_put.body)
+    );
+    let blob_hash = crate::codec::json::parse(&String::from_utf8_lossy(&blob_put.body))
+        .unwrap()
+        .get("blob_hash")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let img_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/media/image",
+            &writer_tok,
+            r#"{"width":2,"height":2,"pixel_format":"gray8","pixels_b64":"AQIDBA=="}"#,
+        ),
+    );
+    assert_eq!(
+        img_put.status,
+        201,
+        "writer image upload failed: {}",
+        String::from_utf8_lossy(&img_put.body)
+    );
+    let image_hash = crate::codec::json::parse(&String::from_utf8_lossy(&img_put.body))
+        .unwrap()
+        .get("media_hash")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let unknown_hash = "ff".repeat(32);
+
+    let fetch_all_three = |token: &str, b_hash: &str, i_hash: &str| {
+        let r_blob =
+            crate::server::routes::handle_request(&db, &bearer_get_raw_blob_req(b_hash, token));
+        let r_media = crate::server::routes::handle_request(
+            &db,
+            &bearer_req("GET", &format!("/api/v1/media/{b_hash}"), token, ""),
+        );
+        let r_img = crate::server::routes::handle_request(
+            &db,
+            &bearer_req("GET", &format!("/api/v1/media/image/{i_hash}"), token, ""),
+        );
+        (r_blob, r_media, r_img)
+    };
+
+    // Baseline: acme viewer reads all three routes with 200, and unknown hash returns 403.
+    let (v_blob, v_media, v_img) = fetch_all_three(&viewer_tok, &blob_hash, &image_hash);
+    assert_eq!(v_blob.status, 200);
+    assert_eq!(v_blob.body, b"abc");
+    assert_eq!(v_media.status, 200);
+    assert!(!v_media.body.is_empty());
+    assert_eq!(v_img.status, 200);
+    assert_eq!(
+        crate::codec::json::parse(&String::from_utf8_lossy(&v_img.body))
+            .unwrap()
+            .get("media_hash")
+            .and_then(|v| v.as_str()),
+        Some(image_hash.as_str())
+    );
+
+    let (unk_blob, unk_media, unk_img) = fetch_all_three(&viewer_tok, &unknown_hash, &unknown_hash);
+    assert_eq!(unk_blob.status, 403);
+    assert_eq!(unk_media.status, 403);
+    assert_eq!(unk_img.status, 403);
+
+    let assert_403_matches_unknown = |label: &str, token: &str, b_hash: &str, i_hash: &str| {
+        let (r_blob, r_media, r_img) = fetch_all_three(token, b_hash, i_hash);
+        assert_eq!(
+            r_blob.status,
+            403,
+            "{label}: GET /api/v1/blobs?raw=1 expected 403, got {}: {}",
+            r_blob.status,
+            String::from_utf8_lossy(&r_blob.body)
+        );
+        assert_eq!(
+            r_blob.body, unk_blob.body,
+            "{label}: blob 403 body must match unknown hash"
+        );
+        assert_eq!(
+            r_media.status,
+            403,
+            "{label}: GET /api/v1/media expected 403, got {}: {}",
+            r_media.status,
+            String::from_utf8_lossy(&r_media.body)
+        );
+        assert_eq!(
+            r_media.body, unk_media.body,
+            "{label}: media 403 body must match unknown hash"
+        );
+        assert_eq!(
+            r_img.status,
+            403,
+            "{label}: GET /api/v1/media/image expected 403, got {}: {}",
+            r_img.status,
+            String::from_utf8_lossy(&r_img.body)
+        );
+        assert_eq!(
+            r_img.body, unk_img.body,
+            "{label}: image 403 body must match unknown hash"
+        );
+    };
+
+    let assert_all_200 =
+        |label: &str, token: &str, b_hash: &str, i_hash: &str, expected_blob: &[u8]| {
+            let (r_blob, r_media, r_img) = fetch_all_three(token, b_hash, i_hash);
+            assert_eq!(
+                r_blob.status,
+                200,
+                "{label}: GET /api/v1/blobs?raw=1 expected 200, got {}: {}",
+                r_blob.status,
+                String::from_utf8_lossy(&r_blob.body)
+            );
+            assert_eq!(r_blob.body, expected_blob);
+            assert_eq!(
+                r_media.status,
+                200,
+                "{label}: GET /api/v1/media expected 200, got {}: {}",
+                r_media.status,
+                String::from_utf8_lossy(&r_media.body)
+            );
+            assert_eq!(
+                r_img.status,
+                200,
+                "{label}: GET /api/v1/media/image expected 200, got {}: {}",
+                r_img.status,
+                String::from_utf8_lossy(&r_img.body)
+            );
+        };
+
+    // 1a. Viewer after REVOKE ALL ON *: 403 with exact unknown-hash body; GRANT SELECT ON spans -> 200.
+    let (viewer_role, _) = expected_oidc_names("viewer", false, "acme");
+    db.query(&format!("REVOKE ALL ON * FROM {viewer_role}"))
+        .unwrap();
+    assert_403_matches_unknown(
+        "viewer after REVOKE ALL ON *",
+        &viewer_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    db.query(&format!("GRANT SELECT ON spans TO {viewer_role}"))
+        .unwrap();
+    assert_all_200(
+        "viewer after GRANT SELECT ON spans",
+        &viewer_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+
+    // 1b. Separately, fresh viewer after REVOKE SELECT ON *: 403 matching unknown hash; GRANT SELECT ON spans -> 200.
+    assert_all_200(
+        "auditor baseline",
+        &viewer_select_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+    let (auditor_role, _) = expected_oidc_names("auditor", false, "acme");
+    db.query(&format!("REVOKE SELECT ON * FROM {auditor_role}"))
+        .unwrap();
+    assert_403_matches_unknown(
+        "auditor after REVOKE SELECT ON *",
+        &viewer_select_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    db.query(&format!("GRANT SELECT ON spans TO {auditor_role}"))
+        .unwrap();
+    assert_all_200(
+        "auditor after GRANT SELECT ON spans",
+        &viewer_select_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+
+    // 2. Writer after REVOKE SELECT ON *: 200 (write right counts); after REVOKE ALL ON *: 403.
+    let (writer_role, _) = expected_oidc_names("writer", true, "acme");
+    db.query(&format!("REVOKE SELECT ON * FROM {writer_role}"))
+        .unwrap();
+    assert_all_200(
+        "writer after REVOKE SELECT ON *",
+        &writer_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+
+    db.query(&format!("REVOKE ALL ON * FROM {writer_role}"))
+        .unwrap();
+    assert_403_matches_unknown(
+        "writer after REVOKE ALL ON *",
+        &writer_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    // Restoring a narrow write grant (INSERT ON spans) also restores download access.
+    db.query(&format!("GRANT INSERT ON spans TO {writer_role}"))
+        .unwrap();
+    assert_all_200(
+        "writer after GRANT INSERT ON spans",
+        &writer_tok,
+        &blob_hash,
+        &image_hash,
+        b"abc",
+    );
+    db.query(&format!("REVOKE ALL ON * FROM {writer_role}"))
+        .unwrap();
+    assert_403_matches_unknown(
+        "writer after second REVOKE ALL ON *",
+        &writer_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    // 3. Viewer of another tenant: 403 on all three routes.
+    assert_403_matches_unknown(
+        "beta viewer on acme assets",
+        &other_tenant_viewer_tok,
+        &blob_hash,
+        &image_hash,
+    );
+
+    // 4. API-key role `loader` with WRITE uploads its own different blob.
+    // Reading it stays 200 even after REVOKE ALL ON *, and returns 401 after DROP ROLE.
+    let loader_key = "loader_secret_key_for_media_download";
+    db.query(&format!("CREATE ROLE loader WRITE API_KEY '{loader_key}'"))
+        .unwrap();
+
+    let loader_blob_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/blobs", loader_key, r#"{"data_b64":"eHl6"}"#),
+    );
+    assert_eq!(
+        loader_blob_put.status,
+        201,
+        "loader blob upload failed: {}",
+        String::from_utf8_lossy(&loader_blob_put.body)
+    );
+    let loader_blob_hash =
+        crate::codec::json::parse(&String::from_utf8_lossy(&loader_blob_put.body))
+            .unwrap()
+            .get("blob_hash")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+    assert_ne!(loader_blob_hash, blob_hash);
+
+    let r_loader_blob = crate::server::routes::handle_request(
+        &db,
+        &bearer_get_raw_blob_req(&loader_blob_hash, loader_key),
+    );
+    assert_eq!(r_loader_blob.status, 200);
+    assert_eq!(r_loader_blob.body, b"xyz");
+    let r_loader_media = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("GET", &format!("/api/v1/media/{loader_blob_hash}"), loader_key, ""),
+    );
+    assert_eq!(r_loader_media.status, 200);
+
+    db.query("REVOKE ALL ON * FROM loader").unwrap();
+    let r_loader_blob_revoked = crate::server::routes::handle_request(
+        &db,
+        &bearer_get_raw_blob_req(&loader_blob_hash, loader_key),
+    );
+    assert_eq!(r_loader_blob_revoked.status, 200);
+    assert_eq!(r_loader_blob_revoked.body, b"xyz");
+    let r_loader_media_revoked = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("GET", &format!("/api/v1/media/{loader_blob_hash}"), loader_key, ""),
+    );
+    assert_eq!(r_loader_media_revoked.status, 200);
+    assert_403_matches_unknown("loader on acme assets", loader_key, &blob_hash, &image_hash);
+
+    db.query("DROP ROLE loader").unwrap();
+    let (dropped_blob, dropped_media, dropped_img) =
+        fetch_all_three(loader_key, &loader_blob_hash, &image_hash);
+    assert_eq!(dropped_blob.status, 401);
+    assert_eq!(dropped_media.status, 401);
+    assert_eq!(dropped_img.status, 401);
+
+    // Policy-scoped API-key role also keeps image download access after REVOKE ALL ON *,
+    // and returns 401 after DROP ROLE.
+    let img_loader_key = "img_loader_secret_key_for_media_download";
+    db.query(&format!("CREATE ROLE img_loader WRITE API_KEY '{img_loader_key}'"))
+        .unwrap();
+    db.query("CREATE POLICY img_loader_rls ON media_assets FOR img_loader USING (project_id = 'gamma')")
+        .unwrap();
+    let img_loader_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/media/image",
+            img_loader_key,
+            r#"{"width":2,"height":2,"pixel_format":"gray8","pixels_b64":"CQkICQ=="}"#,
+        ),
+    );
+    assert_eq!(
+        img_loader_put.status,
+        201,
+        "img_loader image upload failed: {}",
+        String::from_utf8_lossy(&img_loader_put.body)
+    );
+    let loader_image_hash =
+        crate::codec::json::parse(&String::from_utf8_lossy(&img_loader_put.body))
+            .unwrap()
+            .get("media_hash")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+    assert_ne!(loader_image_hash, image_hash);
+
+    let r_img_before = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "GET",
+            &format!("/api/v1/media/image/{loader_image_hash}"),
+            img_loader_key,
+            "",
+        ),
+    );
+    assert_eq!(r_img_before.status, 200);
+
+    db.query("REVOKE ALL ON * FROM img_loader").unwrap();
+    let r_img_revoked = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "GET",
+            &format!("/api/v1/media/image/{loader_image_hash}"),
+            img_loader_key,
+            "",
+        ),
+    );
+    assert_eq!(r_img_revoked.status, 200);
+
+    db.query("DROP ROLE img_loader").unwrap();
+    let r_img_dropped = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "GET",
+            &format!("/api/v1/media/image/{loader_image_hash}"),
+            img_loader_key,
+            "",
+        ),
+    );
+    assert_eq!(r_img_dropped.status, 401);
+}
+
+#[test]
+fn oidc_unscoped_admin_can_still_download_media_by_hash() {
+    let dir = Directory::new();
+    let db = dir.open_for_symmetric_oidc();
+    let mut cfg = oidc_writer_config();
+    cfg.admin_roles = vec!["platform_admin".into()];
+    db.configure_oidc(cfg).unwrap();
+
+    let writer_tok = signed_role_token("writer", "acme");
+    let blob_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("POST", "/api/v1/blobs", &writer_tok, r#"{"data_b64":"YWJj"}"#),
+    );
+    assert_eq!(blob_put.status, 201);
+    let blob_hash = crate::codec::json::parse(&String::from_utf8_lossy(&blob_put.body))
+        .unwrap()
+        .get("blob_hash")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let img_put = crate::server::routes::handle_request(
+        &db,
+        &bearer_req(
+            "POST",
+            "/api/v1/media/image",
+            &writer_tok,
+            r#"{"width":2,"height":2,"pixel_format":"gray8","pixels_b64":"AQIDBA=="}"#,
+        ),
+    );
+    assert_eq!(img_put.status, 201);
+    let image_hash = crate::codec::json::parse(&String::from_utf8_lossy(&img_put.body))
+        .unwrap()
+        .get("media_hash")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let mut claims = BTreeMap::new();
+    claims.insert("iss".to_string(), JsonValue::String(OIDC_ISSUER.into()));
+    claims.insert("aud".to_string(), JsonValue::String(OIDC_AUDIENCE.into()));
+    claims.insert("sub".to_string(), JsonValue::String("admin-user".into()));
+    claims.insert("exp".to_string(), JsonValue::Int(exp as i64));
+    claims.insert("role".to_string(), JsonValue::String("platform_admin".into()));
+    let admin_tok = crate::security::sign_jwt_hs256(None, &claims, OIDC_SECRET.as_bytes());
+
+    let p = db.authenticate_http_bearer(Some(&admin_tok)).unwrap();
+    assert_eq!(p.auth_method, "oidc_jwt");
+    assert!(p.resolved_role.is_none());
+
+    let r_blob = crate::server::routes::handle_request(
+        &db,
+        &bearer_get_raw_blob_req(&blob_hash, &admin_tok),
+    );
+    let r_media = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("GET", &format!("/api/v1/media/{blob_hash}"), &admin_tok, ""),
+    );
+    let r_img = crate::server::routes::handle_request(
+        &db,
+        &bearer_req("GET", &format!("/api/v1/media/image/{image_hash}"), &admin_tok, ""),
+    );
+    assert_eq!(r_blob.status, 200);
+    assert_eq!(r_blob.body, b"abc");
+    assert_eq!(r_media.status, 200);
+    assert_eq!(r_img.status, 200);
+}
