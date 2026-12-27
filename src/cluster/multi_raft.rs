@@ -14962,10 +14962,27 @@ impl ShardRaftGroup {
                         }
                     }
 
+                    // Read `cold_detached` before the first pass: while cold segments are detached
+                    // a trace purge refuses, so receiver span comparison and batch span refills are
+                    // skipped until the cold store is attached. Meanwhile only the keys a read
+                    // returns count, as in earlier releases: a local row that reads hide (a
+                    // tombstone, or a version it superseded) for a key the snapshot does not carry
+                    // hides nothing the leader has, so it is kept.
+                    let cold_detached = self.db.has_pending_cold_segments()?;
+
                     // Only track per-span keys for traces that already exist locally, keeping
-                    // reconciliation memory bounded to the existing local overlap.
+                    // reconciliation memory bounded to the existing local overlap. Each entry
+                    // counts live rows seen for that key (0 = delete row only, 1 = one live row,
+                    // 2 = two or more live rows, which are never compared; its trace is recorded
+                    // in `multi_row_traces` so the trace is not dropped on refill).
                     let mut seen_span_traces: HashSet<TraceId> = HashSet::new();
-                    let mut seen_span_keys: HashSet<SpanLwwKey> = HashSet::new();
+                    let mut seen_span_keys: HashMap<SpanLwwKey, u8> = HashMap::new();
+                    let mut refill_by_key: HashMap<
+                        SpanLwwKey,
+                        (TraceId, Vec<crate::Hash256>),
+                    > = HashMap::new();
+                    let mut kept_by_key: HashMap<SpanLwwKey, TraceId> = HashMap::new();
+                    let mut multi_row_traces: HashSet<TraceId> = HashSet::new();
                     for (i, &seq) in session.data_chunks.iter().enumerate() {
                         let (part, _) =
                             self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
@@ -14973,7 +14990,40 @@ impl ShardRaftGroup {
                             seen_traces.insert(sp.trace_id);
                             if local_span_traces.contains(&sp.trace_id) {
                                 seen_span_traces.insert(sp.trace_id);
-                                seen_span_keys.insert(sp.lww_key());
+                                let key = sp.lww_key();
+                                let live_cnt = seen_span_keys.entry(key.clone()).or_insert(0);
+                                if !sp.is_lww_deleted() {
+                                    *live_cnt = live_cnt.saturating_add(1).min(2);
+                                    if *live_cnt >= 2 {
+                                        refill_by_key.remove(&key);
+                                        kept_by_key.remove(&key);
+                                        multi_row_traces.insert(sp.trace_id);
+                                    }
+                                }
+                            }
+                        }
+                        if !cold_detached {
+                            let mut compare_rows: Vec<&Span> = Vec::new();
+                            for sp in &part.spans {
+                                if !local_span_traces.contains(&sp.trace_id)
+                                    || sp.is_lww_deleted()
+                                {
+                                    continue;
+                                }
+                                if seen_span_keys.get(&sp.lww_key()).copied().unwrap_or(0) == 1 {
+                                    compare_rows.push(sp);
+                                }
+                            }
+                            if !compare_rows.is_empty() {
+                                let piece_diff = self
+                                    .db
+                                    .snapshot_rows_to_refill(&compare_rows, session.apply_level)?;
+                                for (key, tid, hashes) in piece_diff.refill {
+                                    refill_by_key.insert(key, (tid, hashes));
+                                }
+                                for (key, tid) in piece_diff.kept {
+                                    kept_by_key.insert(key, tid);
+                                }
                             }
                         }
                         for sc in &part.scores {
@@ -14994,12 +15044,6 @@ impl ShardRaftGroup {
                     let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
                     let mut candidate_traces: HashSet<TraceId> = rt.owned_traces.clone();
                     candidate_traces.extend(local_span_traces.iter().copied());
-                    // While cold segments are detached a trace purge refuses, so a purge here would fail
-                    // every install until the cold store is attached. Meanwhile only the keys a read
-                    // returns count, as in earlier releases: a local row that reads hide (a tombstone, or
-                    // a version it superseded) for a key the snapshot does not carry hides nothing the
-                    // leader has, so it is kept.
-                    let cold_detached = self.db.has_pending_cold_segments()?;
 
                     for tid in candidate_traces {
                         if !seen_traces.contains(&tid) {
@@ -15029,7 +15073,7 @@ impl ShardRaftGroup {
                             }
                         } else if local_keys
                             .iter()
-                            .any(|key| !seen_span_keys.contains(key))
+                            .any(|key| !seen_span_keys.contains_key(key))
                         {
                             partially_deleted_traces.insert(tid);
                         }
@@ -15051,6 +15095,41 @@ impl ShardRaftGroup {
                             )?;
                         }
                     }
+                    if !cold_detached && !refill_by_key.is_empty() {
+                        // A trace with a kept span or a span carried in two or more live rows is
+                        // not dropped. Queue text/long-value hashes of differing rows for VACUUM
+                        // reclaim, then drop all remaining differing traces in one
+                        // `purge_trace_spans_batch` call so views rebuild once and scores stay
+                        // untouched.
+                        let kept_traces: HashSet<TraceId> = kept_by_key.values().copied().collect();
+                        let mut refill_traces: Vec<TraceId> = Vec::new();
+                        let mut refill_trace_set: HashSet<TraceId> = HashSet::new();
+                        let mut refill_reclaim_hashes: Vec<crate::Hash256> =
+                            Vec::new();
+                        for (_key, (tid, hashes)) in refill_by_key {
+                            if kept_traces.contains(&tid)
+                                || multi_row_traces.contains(&tid)
+                                || stale_full_traces.contains(&tid)
+                                || partially_deleted_traces.contains(&tid)
+                            {
+                                continue;
+                            }
+                            if refill_trace_set.insert(tid) {
+                                refill_traces.push(tid);
+                            }
+                            refill_reclaim_hashes.extend(hashes);
+                        }
+                        if !refill_reclaim_hashes.is_empty() {
+                            self.db.queue_merkle_reclaim_hashes(refill_reclaim_hashes)?;
+                        }
+                        if !refill_traces.is_empty() {
+                            self.db.purge_trace_spans_batch(&refill_traces)?;
+                        }
+                    } else {
+                        drop(refill_by_key);
+                    }
+                    drop(kept_by_key);
+                    drop(multi_row_traces);
                     drop(local_span_traces);
                     drop(seen_span_traces);
                     drop(seen_span_keys);
@@ -22709,10 +22788,10 @@ impl ShardRaftGroup {
                                 ) {
                                     qctx.branch = Some(br);
                                 }
-                                let legacy_tz = effective_level
-                                    < crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG;
                                 let legacy_chat = effective_level
                                     < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+                                let legacy_tz = effective_level
+                                    < crate::cluster::apply_level::LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG;
                                 if let Some(mat) =
                                     crate::cluster::apply_level::with_worker_legacy_strict_temporal_timezone_arg(
                                         legacy_tz,
@@ -48235,6 +48314,1560 @@ mod tests {
         let dir = fx.dir.clone();
         drop(fx);
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    fn open_test_leader_with_cfg(
+        dir: &Path,
+        apply_level: u32,
+        mut cfg_fn: impl FnMut(&mut DbConfig),
+    ) -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>, u64)> {
+        let mut db_cfg = test_fast_db_cfg(&dir.join("db"));
+        cfg_fn(&mut db_cfg);
+        let db = Arc::new(TrajectDb::open(db_cfg)?);
+        let peers: HashMap<u64, String> = [(2u64, "127.0.0.1:19991".to_string())].into();
+        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+        cfg.snapshot_threshold = 0;
+        cfg.apply_level_max_override = Some(apply_level);
+        let group = ShardRaftGroup::open(cfg)?;
+        let term = {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.active_apply_level = apply_level;
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 3;
+            rt.node.leader_id = Some(1);
+            rt.node.current_term
+        };
+        db.note_raft_apply_level(0, apply_level)?;
+        Ok((db, group, term))
+    }
+
+    fn open_test_follower_with_cfg(
+        dir: &Path,
+        apply_level: u32,
+        mut cfg_fn: impl FnMut(&mut DbConfig),
+    ) -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+        let mut db_cfg = test_fast_db_cfg(&dir.join("db"));
+        cfg_fn(&mut db_cfg);
+        let db = Arc::new(TrajectDb::open(db_cfg)?);
+        let peers: HashMap<u64, String> = [(1u64, "127.0.0.1:19992".to_string())].into();
+        let mut cfg = ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, dir.join("raft"), db.clone());
+        cfg.snapshot_threshold = 0;
+        cfg.apply_level_max_override = Some(apply_level);
+        let group = ShardRaftGroup::open(cfg)?;
+        group.runtime.lock().unwrap().active_apply_level = apply_level;
+        db.note_raft_apply_level(0, apply_level)?;
+        Ok((db, group))
+    }
+
+    /// Test 8: Returning receiver holding (a) local part 1 only (plus a trace score), (b) local
+    /// `old` at same version and higher local version (`C` older), and (c) local `V` while the
+    /// leader ran `V`, `delete`, `part` as three separate entries must refill differing traces
+    /// so the receiver holds the leader's exact values while scores stay intact, across apply
+    /// levels 1, 2, and 3, live and reopened, over real multi-chunk snapshots.
+    #[test]
+    fn copy_sends_receiver_refills_partial_old_and_deleted_part() -> Result<()> {
+        let tid_part = "9bf92f3577b34da6a3ce929d0e0e4736";
+        let sid_part = "50f067aa0ba902b7";
+        let tid_old_eq = "9bf92f3577b34da6a3ce929d0e0e4737";
+        let sid_old_eq = "50f067aa0ba902b8";
+        let tid_old_hi = "9bf92f3577b34da6a3ce929d0e0e4738";
+        let sid_old_hi = "50f067aa0ba902b9";
+        let tid_vdp = "9bf92f3577b34da6a3ce929d0e0e4739";
+        let sid_vdp = "50f067aa0ba902ba";
+        let big_payload = "f".repeat(600_000);
+
+        let part1_json = format!(
+            r#"{{"trace_id":"{tid_part}","span_id":"{sid_part}","name":"chat","input":"2+2?","start_ns":1760000000000000000}}"#
+        );
+        let part2_json = format!(
+            r#"{{"trace_id":"{tid_part}","span_id":"{sid_part}","output":"4","status":"OK","start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+        );
+        let v1_json = format!(
+            r#"{{"trace_id":"{tid_vdp}","span_id":"{sid_vdp}","name":"chat","user_id":"alice","start_ns":1760000000000000000,"_version":1}}"#
+        );
+        let d2_json = format!(
+            r#"{{"trace_id":"{tid_vdp}","span_id":"{sid_vdp}","start_ns":1760000000000000000,"_version":2,"is_deleted":true}}"#
+        );
+        let p3_json = format!(
+            r#"{{"trace_id":"{tid_vdp}","span_id":"{sid_vdp}","output":"4","start_ns":1760000000000000000,"_version":3}}"#
+        );
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("copy_receiver_refill_t8_l{apply_level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+
+            let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+
+            // Leader: part 1, then filler spans across multiple chunks, then part 2.
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&part1_json))?;
+            // Leader: `new` at same version (1) and `leader_v1` at lower version (1).
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_old_eq}","span_id":"{sid_old_eq}","name":"new_eq","output":"leader_eq","start_ns":1760000000000000000,"_version":1}}"#
+                )),
+            )?;
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_old_hi}","span_id":"{sid_old_hi}","name":"leader_v1","output":"v1_out","start_ns":1760000000000000000,"_version":1}}"#
+                )),
+            )?;
+            // Leader: V, delete, part as three separate Raft entries (without flushing between
+            // them so at level 2/3 the delete lives only as a durable mark, exercising
+            // `C.covers_older_part(L)` directly).
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&v1_json))?;
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&d2_json))?;
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&p3_json))?;
+            leader_db.flush()?;
+
+            // 10 x 600 KB filler spans -> multiple real 2 MiB snapshot chunks.
+            for i in 0..10usize {
+                let ftid = TraceId::new_random().to_hex();
+                let fsid = SpanId::new_random().to_hex();
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{ftid}","span_id":"{fsid}","name":"filler_{i}","output":"{big_payload}","start_ns":{}}}"#,
+                        1_760_000_000_100_000_000u64 + (i as u64) * 1_000
+                    )),
+                )?;
+                if i % 4 == 3 {
+                    leader_db.flush()?;
+                }
+            }
+
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&part2_json))?;
+            leader_db.flush()?;
+
+            leader.force_compact_snapshot()?;
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+            let span_chunks = chunks.iter().filter(|(_, c, _)| !c.spans.is_empty()).count();
+            assert!(
+                span_chunks >= 3,
+                "l{apply_level}: expected >= 3 real span chunks, got {span_chunks}"
+            );
+
+            let check_follower = |db: &TrajectDb, stage: &str| -> Result<()> {
+                // (a) Local part 1 only -> now has both parts from leader, plus score stayed!
+                let sp_part = db.get_trace_spans_hydrated_by_str(tid_part)?;
+                assert_eq!(sp_part.len(), 1, "l{apply_level} {stage}: part span count");
+                assert_eq!(sp_part[0].name, "chat", "l{apply_level} {stage}: part name");
+                assert_eq!(sp_part[0].output_text, "4", "l{apply_level} {stage}: part output");
+                assert_eq!(sp_part[0].status, crate::SpanStatus::Ok, "l{apply_level} {stage}: part status");
+                let score_rows = db
+                    .query(&format!(
+                        "SELECT score_id, value_num FROM scores WHERE trace_id = '{tid_part}'"
+                    ))?
+                    .rows;
+                assert_eq!(
+                    score_rows.len(),
+                    1,
+                    "l{apply_level} {stage}: trace score must stay untouched on span refill"
+                );
+                assert_eq!(score_rows[0][0].as_str(), Some("sc-keep-t8"));
+
+                // (b) Local `old` (same version & higher local version) -> leader's values win.
+                let sp_eq = db.get_trace_spans_hydrated_by_str(tid_old_eq)?;
+                assert_eq!(sp_eq.len(), 1, "l{apply_level} {stage}: old_eq count");
+                assert_eq!(sp_eq[0].name, "new_eq", "l{apply_level} {stage}: old_eq name");
+                assert_eq!(
+                    sp_eq[0].output_text, "leader_eq",
+                    "l{apply_level} {stage}: old_eq output"
+                );
+
+                let sp_hi = db.get_trace_spans_hydrated_by_str(tid_old_hi)?;
+                assert_eq!(sp_hi.len(), 1, "l{apply_level} {stage}: old_hi count");
+                assert_eq!(sp_hi[0].name, "leader_v1", "l{apply_level} {stage}: old_hi name");
+                assert_eq!(
+                    sp_hi[0].output_text, "v1_out",
+                    "l{apply_level} {stage}: old_hi output"
+                );
+                assert_eq!(sp_hi[0].lww_version(), 1, "l{apply_level} {stage}: old_hi version");
+
+                // (c) Local V while V, delete, part ran as three entries -> leader's empty name/user + output "4".
+                let vdp_rows = db
+                    .query(&format!(
+                        "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid_vdp}' AND span_id = '{sid_vdp}'"
+                    ))?
+                    .rows;
+                assert_eq!(vdp_rows.len(), 1, "l{apply_level} {stage}: vdp row count");
+                assert_eq!(vdp_rows[0][0].as_str(), Some(""), "l{apply_level} {stage}: vdp name");
+                assert_eq!(vdp_rows[0][1].as_str(), Some(""), "l{apply_level} {stage}: vdp user");
+                assert_eq!(
+                    vdp_rows[0][2].as_str(),
+                    Some("4"),
+                    "l{apply_level} {stage}: vdp output"
+                );
+                Ok(())
+            };
+
+            {
+                let (follower_db, follower) = open_test_follower_at_level(&follower_dir, apply_level)?;
+
+                // Pre-seed follower with stale local rows before installing leader snapshot.
+                let f_part1 = Span::from_json(&json::parse(&part1_json)?)?;
+                let f_old_eq = Span::from_json(&json::parse(&format!(
+                    r#"{{"trace_id":"{tid_old_eq}","span_id":"{sid_old_eq}","name":"old_eq","output":"stale_eq","start_ns":1760000000000000000,"_version":1}}"#
+                ))?)?;
+                let f_old_hi = Span::from_json(&json::parse(&format!(
+                    r#"{{"trace_id":"{tid_old_hi}","span_id":"{sid_old_hi}","name":"stale_v2","output":"stale_v2_out","start_ns":1760000000000000000,"_version":2}}"#
+                ))?)?;
+                let f_v1 = Span::from_json(&json::parse(&v1_json)?)?;
+                follower_db.ingest_spans_lww(vec![f_part1, f_old_eq, f_old_hi, f_v1])?;
+                let now = now_unix_nanos();
+                follower_db.put_score(EvalScore {
+                    score_id: "sc-keep-t8".into(),
+                    trace_id: TraceId::from_hex(tid_part).unwrap(),
+                    span_id: None,
+                    name: "quality".into(),
+                    value_num: Some(0.95),
+                    value_bool: None,
+                    value_cat: None,
+                    source: crate::model::eval::ScoreSource::LlmJudge,
+                    evaluator_version: "v1".into(),
+                    rationale: String::new(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: now,
+                    version_ns: now,
+                })?;
+                follower_db.flush()?;
+
+                install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                assert_eq!(follower.status()?.snapshot_index, manifest.applied_index);
+                check_follower(&follower_db, "live")?;
+            }
+            {
+                let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                check_follower(&reopened, "reopen")?;
+            }
+
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Test 9 (guard): When the receiver already holds BOTH parts of a span (complete) and the
+    /// snapshot copy holds only part 1 at the same version, the receiver keeps the complete local
+    /// span; and a trace containing a kept span alongside a differing sibling span is not dropped.
+    /// Verified across apply levels 1, 2, and 3, live and reopened, over real multi-chunk snapshots.
+    #[test]
+    fn copy_sends_receiver_keeps_local_superset_and_trace_with_kept_span() -> Result<()> {
+        let tid_single = "abf92f3577b34da6a3ce929d0e0e4736";
+        let sid_single = "60f067aa0ba902b7";
+        let tid_mixed = "abf92f3577b34da6a3ce929d0e0e4737";
+        let sid_kept = "60f067aa0ba902b8";
+        let sid_diff = "60f067aa0ba902b9";
+        let big_payload = "k".repeat(600_000);
+
+        let single_p1 = format!(
+            r#"{{"trace_id":"{tid_single}","span_id":"{sid_single}","name":"chat","input":"2+2?","start_ns":1760000000000000000}}"#
+        );
+        let single_p2 = format!(
+            r#"{{"trace_id":"{tid_single}","span_id":"{sid_single}","output":"4","status":"OK","start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+        );
+        let mixed_kept_p1 = format!(
+            r#"{{"trace_id":"{tid_mixed}","span_id":"{sid_kept}","name":"kept_chat","start_ns":1760000000000000000}}"#
+        );
+        let mixed_kept_p2 = format!(
+            r#"{{"trace_id":"{tid_mixed}","span_id":"{sid_kept}","output":"kept_out","status":"OK","start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+        );
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("copy_receiver_keep_t9_l{apply_level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+
+            let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+
+            // Leader has ONLY part 1 for `sid_single` and `sid_kept`, plus a differing `sid_diff`
+            // in the same trace as `sid_kept`.
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&single_p1))?;
+            commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&mixed_kept_p1))?;
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid_mixed}","span_id":"{sid_diff}","name":"leader_sibling","output":"new_sib","start_ns":1760000000000000000}}"#
+                )),
+            )?;
+            for i in 0..8usize {
+                let ftid = TraceId::new_random().to_hex();
+                let fsid = SpanId::new_random().to_hex();
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{ftid}","span_id":"{fsid}","name":"filler_{i}","output":"{big_payload}","start_ns":{}}}"#,
+                        1_760_000_000_100_000_000u64 + (i as u64) * 1_000
+                    )),
+                )?;
+                if i % 4 == 3 {
+                    leader_db.flush()?;
+                }
+            }
+            leader_db.flush()?;
+
+            leader.force_compact_snapshot()?;
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+            let span_chunks = chunks.iter().filter(|(_, c, _)| !c.spans.is_empty()).count();
+            assert!(span_chunks >= 2, "l{apply_level}: expected >= 2 real span chunks");
+
+            let check_complete = |db: &TrajectDb, stage: &str| -> Result<()> {
+                let sp = db.get_trace_spans_hydrated_by_str(tid_single)?;
+                assert_eq!(sp.len(), 1, "l{apply_level} {stage}: single span count");
+                assert_eq!(sp[0].name, "chat", "l{apply_level} {stage}: single name");
+                assert_eq!(sp[0].output_text, "4", "l{apply_level} {stage}: single output");
+                assert_eq!(sp[0].status, crate::SpanStatus::Ok, "l{apply_level} {stage}: single status");
+
+                let mixed = db.get_trace_spans_hydrated_by_str(tid_mixed)?;
+                let by_sid: HashMap<String, &Span> =
+                    mixed.iter().map(|s| (s.span_id.to_hex(), s)).collect();
+                let kept_sp = by_sid.get(sid_kept).expect("kept span must remain");
+                assert_eq!(
+                    kept_sp.name, "kept_chat",
+                    "l{apply_level} {stage}: kept span name"
+                );
+                assert_eq!(
+                    kept_sp.output_text, "kept_out",
+                    "l{apply_level} {stage}: trace with kept span must not be dropped"
+                );
+                assert_eq!(
+                    kept_sp.status,
+                    crate::SpanStatus::Ok,
+                    "l{apply_level} {stage}: kept span status"
+                );
+                Ok(())
+            };
+
+            {
+                let (follower_db, follower) = open_test_follower_at_level(&follower_dir, apply_level)?;
+                // Follower holds BOTH parts (flushed in separate segments) for `sid_single` and
+                // `sid_kept`, plus a differing local `sid_diff`.
+                follower_db.ingest_spans(vec![
+                    Span::from_json(&json::parse(&single_p1)?)?,
+                    Span::from_json(&json::parse(&mixed_kept_p1)?)?,
+                    Span::from_json(&json::parse(&format!(
+                        r#"{{"trace_id":"{tid_mixed}","span_id":"{sid_diff}","name":"local_sibling","output":"old_sib","start_ns":1760000000000000000}}"#
+                    ))?)?,
+                ])?;
+                follower_db.flush()?;
+                follower_db.ingest_spans(vec![
+                    Span::from_json(&json::parse(&single_p2)?)?,
+                    Span::from_json(&json::parse(&mixed_kept_p2)?)?,
+                ])?;
+                follower_db.flush()?;
+
+                install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                assert_eq!(follower.status()?.snapshot_index, manifest.applied_index);
+                check_complete(&follower_db, "live")?;
+            }
+            {
+                let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                check_complete(&reopened, "reopen")?;
+            }
+
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Test 10 (idempotency guard): Second and third real multi-chunk snapshot installs leave
+    /// `wal_last_lsn()` unchanged across apply levels 1, 2, and 3 (live and reopened) for:
+    /// - long texts (Merkle blobs, prompt DAG, and FastCDC JSON with `u64 > i64::MAX`),
+    /// - two physical local rows matching one joined snapshot row,
+    /// - raw email with PII redaction enabled only on the receiver,
+    /// - opposite `auto_cost_estimation` settings (both directions) plus explicit cost,
+    /// - unreadable local long text (corrupted local pack bytes), and
+    /// - a snapshot stream carrying two live rows for one key (not compared).
+    #[test]
+    fn copy_sends_receiver_repeated_installs_keep_last_lsn_unchanged() -> Result<()> {
+        const BIG_U64: u64 = 18_446_744_073_709_551_605;
+        let big_filler = "z".repeat(600_000);
+        let long_out = "o".repeat(6_000);
+        let long_in = "i".repeat(4_000);
+        let long_pad = "p".repeat(4_000);
+        let long_email_out = format!("contact alice@example.com {}", "e".repeat(4_000));
+
+        for apply_level in [1u32, 2, 3] {
+            // --- Sub-test 10A: long texts (+ u64 > i64::MAX), two local rows, receiver-only PII
+            // redaction, opposite cost (leader auto=true, follower auto=false) + explicit cost ---
+            {
+                let dir = temp_dir(&format!("copy_receiver_idemp_10a_l{apply_level}"));
+                let leader_dir = dir.join("leader");
+                let follower_dir = dir.join("follower");
+
+                let tid_long = "bbf92f3577b34da6a3ce929d0e0e4736";
+                let sid_long = "70f067aa0ba902b7";
+                let tid_two = "bbf92f3577b34da6a3ce929d0e0e4737";
+                let sid_two = "70f067aa0ba902b8";
+                let tid_pii = "bbf92f3577b34da6a3ce929d0e0e4738";
+                let sid_pii = "70f067aa0ba902b9";
+                let tid_cost_auto = "bbf92f3577b34da6a3ce929d0e0e4739";
+                let sid_cost_auto = "70f067aa0ba902ba";
+                let tid_cost_exp = "bbf92f3577b34da6a3ce929d0e0e473a";
+                let sid_cost_exp = "70f067aa0ba902bb";
+
+                let two_p1 = format!(
+                    r#"{{"trace_id":"{tid_two}","span_id":"{sid_two}","name":"two_rows","input":"hello","start_ns":1760000000000000000}}"#
+                );
+                let two_p2 = format!(
+                    r#"{{"trace_id":"{tid_two}","span_id":"{sid_two}","output":"joined_out","status":"OK","start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+                );
+
+                let (leader_db, leader, _term) =
+                    open_test_leader_with_cfg(&leader_dir, apply_level, |c| {
+                        c.enable_pii_redaction = false;
+                        c.auto_cost_estimation = true;
+                    })?;
+
+                // Long text + exact u64 > i64::MAX in FastCDC JSON attribute (seeded outside
+                // level-1 JSON parsing so `UInt(BIG_U64)` is stored at all levels).
+                let long_span = Span::from_json(&json::parse(&format!(
+                    r#"{{"trace_id":"{tid_long}","span_id":"{sid_long}","name":"long_span","input":"{long_in}","output":"{long_out}","start_ns":1760000000000000000,"end_ns":1760000001000000000,"attributes":{{"payload":{{"big":{BIG_U64},"pad":"{long_pad}"}}}}}}"#
+                ))?)?;
+                leader_db.ingest_spans(vec![long_span])?;
+                leader.runtime.lock().unwrap().owned_traces.insert(
+                    TraceId::from_hex(tid_long).unwrap(),
+                );
+
+                // Two-part span on leader (joined on export to 1 row).
+                commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&two_p1))?;
+                // Raw email (leader has PII redaction OFF).
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{tid_pii}","span_id":"{sid_pii}","name":"mail alice@example.com","output":"{long_email_out}","start_ns":1760000000000000000,"attributes":{{"contact":"alice@example.com"}}}}"#
+                    )),
+                )?;
+                // Auto-priceable span with omitted cost (leader auto_cost=true -> estimated cost > 0).
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{tid_cost_auto}","span_id":"{sid_cost_auto}","name":"priced","model":"gpt-4o","input_tokens":1000,"output_tokens":500,"start_ns":1760000000000000000}}"#
+                    )),
+                )?;
+                // Explicit cost span (import resets cost_provenance to Legacy at level 1).
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{tid_cost_exp}","span_id":"{sid_cost_exp}","name":"explicit_cost","model":"gpt-4o","input_tokens":1000,"output_tokens":500,"cost_usd":12.34,"start_ns":1760000000000000000}}"#
+                    )),
+                )?;
+                leader_db.flush()?;
+
+                // Filler spans for multiple real chunks.
+                for i in 0..8usize {
+                    let ftid = TraceId::new_random().to_hex();
+                    let fsid = SpanId::new_random().to_hex();
+                    commit_cmd_at_level(
+                        &leader,
+                        apply_level,
+                        post_spans_http_cmd(&format!(
+                            r#"{{"trace_id":"{ftid}","span_id":"{fsid}","name":"fill_{i}","output":"{big_filler}","start_ns":{}}}"#,
+                            1_760_000_000_100_000_000u64 + (i as u64) * 1_000
+                        )),
+                    )?;
+                    if i % 4 == 3 {
+                        leader_db.flush()?;
+                    }
+                }
+                commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&two_p2))?;
+                leader_db.flush()?;
+
+                // Snapshot #1.
+                leader.force_compact_snapshot()?;
+                let (m1, t1, c1) = read_real_snapshot_chunks(&leader)?;
+                assert!(
+                    c1.iter().filter(|(_, c, _)| !c.spans.is_empty()).count() >= 2,
+                    "l{apply_level}: expected >= 2 real span chunks"
+                );
+
+                // Snapshot #2 at strictly higher applied_index (Noop only -> identical spans).
+                commit_cmd_at_level(&leader, apply_level, MultiRaftCmd::Noop)?;
+                leader.force_compact_snapshot()?;
+                let (m2, t2, c2) = read_real_snapshot_chunks(&leader)?;
+                assert!(m2.applied_index > m1.applied_index);
+
+                // Snapshot #3 at strictly higher applied_index (Noop only -> identical spans).
+                commit_cmd_at_level(&leader, apply_level, MultiRaftCmd::Noop)?;
+                leader.force_compact_snapshot()?;
+                let (m3, t3, c3) = read_real_snapshot_chunks(&leader)?;
+                assert!(m3.applied_index > m2.applied_index);
+
+                let follower_cfg = |c: &mut DbConfig| {
+                    c.enable_pii_redaction = true;
+                    c.auto_cost_estimation = false;
+                };
+
+                let lsn_after_1;
+                {
+                    let (follower_db, follower) =
+                        open_test_follower_with_cfg(&follower_dir, apply_level, follower_cfg)?;
+
+                    // Pre-seed TWO physical local rows (across two segments) for `tid_two` so the
+                    // receiver compares a 2-row local fold against the leader's 1 joined row.
+                    follower_db.ingest_spans(vec![Span::from_json(&json::parse(&two_p1)?)?])?;
+                    follower_db.flush()?;
+                    follower_db.ingest_spans(vec![Span::from_json(&json::parse(&two_p2)?)?])?;
+                    follower_db.flush()?;
+
+                    // Install #1.
+                    install_real_chunks_onto(&follower, &m1, t1, &c1)?;
+                    assert_eq!(follower.status()?.snapshot_index, m1.applied_index);
+                    assert_eq!(
+                        follower_db
+                            .trace_row_lww_keys(&TraceId::from_hex(tid_two).unwrap())?
+                            .len(),
+                        2,
+                        "l{apply_level}: tid_two must still hold 2 physical local rows"
+                    );
+                    // Confirm long text + exact u64 > i64::MAX are readable on follower.
+                    let hy = follower_db.get_trace_spans_hydrated_by_str(tid_long)?;
+                    assert_eq!(hy.len(), 1);
+                    assert_eq!(hy[0].output_text, long_out);
+                    assert_eq!(
+                        hy[0].attributes.get("payload").and_then(|v| v.get("big")),
+                        Some(&JsonValue::UInt(BIG_U64))
+                    );
+
+                    lsn_after_1 = follower_db.wal_last_lsn();
+
+                    // Install #2 (live): must leave `last_lsn` strictly unchanged!
+                    install_real_chunks_onto(&follower, &m2, t2, &c2)?;
+                    assert_eq!(follower.status()?.snapshot_index, m2.applied_index);
+                    assert_eq!(
+                        follower_db.wal_last_lsn(),
+                        lsn_after_1,
+                        "l{apply_level}: second install must leave last_lsn unchanged"
+                    );
+                }
+                {
+                    // Reopen follower and run Install #3: must ALSO leave `last_lsn` unchanged!
+                    let (follower_db, follower) =
+                        open_test_follower_with_cfg(&follower_dir, apply_level, follower_cfg)?;
+                    assert_eq!(follower_db.wal_last_lsn(), lsn_after_1);
+                    install_real_chunks_onto(&follower, &m3, t3, &c3)?;
+                    assert_eq!(follower.status()?.snapshot_index, m3.applied_index);
+                    assert_eq!(
+                        follower_db.wal_last_lsn(),
+                        lsn_after_1,
+                        "l{apply_level}: third install after reopen must leave last_lsn unchanged"
+                    );
+                }
+
+                drop((leader, leader_db));
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // --- Sub-test 10B: opposite cost settings reverse direction (leader auto=false,
+            // follower auto=true with pre-existing live-applied auto-estimated cost) ---
+            {
+                let dir = temp_dir(&format!("copy_receiver_idemp_10b_l{apply_level}"));
+                let leader_dir = dir.join("leader");
+                let follower_dir = dir.join("follower");
+                let tid_cost = "cbf92f3577b34da6a3ce929d0e0e4736";
+                let sid_cost = "80f067aa0ba902b7";
+                let cost_body = format!(
+                    r#"{{"trace_id":"{tid_cost}","span_id":"{sid_cost}","name":"priced_rev","model":"gpt-4o","input_tokens":1000,"output_tokens":500,"start_ns":1760000000000000000}}"#
+                );
+
+                let (leader_db, leader, _term) =
+                    open_test_leader_with_cfg(&leader_dir, apply_level, |c| {
+                        c.auto_cost_estimation = false;
+                    })?;
+                commit_cmd_at_level(&leader, apply_level, post_spans_http_cmd(&cost_body))?;
+                for i in 0..5usize {
+                    let ftid = TraceId::new_random().to_hex();
+                    let fsid = SpanId::new_random().to_hex();
+                    commit_cmd_at_level(
+                        &leader,
+                        apply_level,
+                        post_spans_http_cmd(&format!(
+                            r#"{{"trace_id":"{ftid}","span_id":"{fsid}","name":"fc_{i}","output":"{big_filler}","start_ns":{}}}"#,
+                            1_760_000_000_100_000_000u64 + (i as u64) * 1_000
+                        )),
+                    )?;
+                }
+                leader_db.flush()?;
+                let leader_cost = leader_db.get_trace_spans_hydrated_by_str(tid_cost)?[0].cost_usd;
+                assert_eq!(leader_cost, 0.0, "l{apply_level}: leader auto_cost=false must store 0.0");
+
+                leader.force_compact_snapshot()?;
+                let (m1, t1, c1) = read_real_snapshot_chunks(&leader)?;
+                commit_cmd_at_level(&leader, apply_level, MultiRaftCmd::Noop)?;
+                leader.force_compact_snapshot()?;
+                let (m2, t2, c2) = read_real_snapshot_chunks(&leader)?;
+                commit_cmd_at_level(&leader, apply_level, MultiRaftCmd::Noop)?;
+                leader.force_compact_snapshot()?;
+                let (m3, t3, c3) = read_real_snapshot_chunks(&leader)?;
+
+                let f_cfg = |c: &mut DbConfig| {
+                    c.auto_cost_estimation = true;
+                };
+                let lsn_after_1;
+                {
+                    let (follower_db, follower) =
+                        open_test_follower_with_cfg(&follower_dir, apply_level, f_cfg)?;
+                    // Pre-seed follower via live write with auto_cost=true -> cost_usd > 0.0!
+                    follower_db.ingest_spans_lww(vec![Span::from_json(&json::parse(&cost_body)?)?])?;
+                    follower_db.flush()?;
+                    let f_cost = follower_db.get_trace_spans_hydrated_by_str(tid_cost)?[0].cost_usd;
+                    assert!(f_cost > 0.0, "l{apply_level}: follower auto_cost=true must estimate > 0");
+
+                    install_real_chunks_onto(&follower, &m1, t1, &c1)?;
+                    assert_eq!(follower.status()?.snapshot_index, m1.applied_index);
+                    // Receiver's auto-estimated cost was preserved (not refilled!).
+                    assert_eq!(
+                        follower_db.get_trace_spans_hydrated_by_str(tid_cost)?[0].cost_usd,
+                        f_cost
+                    );
+                    lsn_after_1 = follower_db.wal_last_lsn();
+
+                    install_real_chunks_onto(&follower, &m2, t2, &c2)?;
+                    assert_eq!(follower.status()?.snapshot_index, m2.applied_index);
+                    assert_eq!(
+                        follower_db.wal_last_lsn(),
+                        lsn_after_1,
+                        "l{apply_level}: reverse opposite-cost 2nd install must leave last_lsn unchanged"
+                    );
+                }
+                {
+                    let (follower_db, follower) =
+                        open_test_follower_with_cfg(&follower_dir, apply_level, f_cfg)?;
+                    install_real_chunks_onto(&follower, &m3, t3, &c3)?;
+                    assert_eq!(follower.status()?.snapshot_index, m3.applied_index);
+                    assert_eq!(
+                        follower_db.wal_last_lsn(),
+                        lsn_after_1,
+                        "l{apply_level}: reverse opposite-cost 3rd install must leave last_lsn unchanged"
+                    );
+                }
+
+                drop((leader, leader_db));
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // --- Sub-test 10C: unreadable local long text (kept & logged, last_lsn unchanged) ---
+            {
+                let dir = temp_dir(&format!("copy_receiver_idemp_10c_l{apply_level}"));
+                let leader_dir = dir.join("leader");
+                let follower_dir = dir.join("follower");
+                let tid_bad = "dbf92f3577b34da6a3ce929d0e0e4736";
+                let sid_bad = "90f067aa0ba902b7";
+
+                let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{tid_bad}","span_id":"{sid_bad}","name":"bad_long","output":"{long_out}","start_ns":1760000000000000000}}"#
+                    )),
+                )?;
+                for i in 0..5usize {
+                    let ftid = TraceId::new_random().to_hex();
+                    let fsid = SpanId::new_random().to_hex();
+                    commit_cmd_at_level(
+                        &leader,
+                        apply_level,
+                        post_spans_http_cmd(&format!(
+                            r#"{{"trace_id":"{ftid}","span_id":"{fsid}","name":"fb_{i}","output":"{big_filler}","start_ns":{}}}"#,
+                            1_760_000_000_100_000_000u64 + (i as u64) * 1_000
+                        )),
+                    )?;
+                }
+                leader_db.flush()?;
+
+                leader.force_compact_snapshot()?;
+                let (m1, t1, c1) = read_real_snapshot_chunks(&leader)?;
+                commit_cmd_at_level(&leader, apply_level, MultiRaftCmd::Noop)?;
+                leader.force_compact_snapshot()?;
+                let (m2, t2, c2) = read_real_snapshot_chunks(&leader)?;
+                commit_cmd_at_level(&leader, apply_level, MultiRaftCmd::Noop)?;
+                leader.force_compact_snapshot()?;
+                let (m3, t3, c3) = read_real_snapshot_chunks(&leader)?;
+
+                {
+                    let (follower_db, follower) =
+                        open_test_follower_at_level(&follower_dir, apply_level)?;
+                    install_real_chunks_onto(&follower, &m1, t1, &c1)?;
+                    follower_db.flush()?;
+                }
+
+                // Corrupt local Merkle pack bytes on follower (preserving file size) so hydrating
+                // the local span's long output_text fails deterministically.
+                let chunks_dir = follower_dir.join("db").join("chunks");
+                let mut corrupted_packs = 0usize;
+                for entry in fs::read_dir(&chunks_dir)? {
+                    let path = entry?.path();
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("pack_") && n.ends_with(".pak"))
+                    {
+                        let len = fs::metadata(&path)?.len() as usize;
+                        assert!(len > 0, "expected non-empty pack file");
+                        fs::write(&path, vec![0xFFu8; len])?;
+                        corrupted_packs += 1;
+                    }
+                }
+                assert!(corrupted_packs >= 1, "expected at least one local Merkle pack file");
+
+                let lsn_before_2;
+                {
+                    let (follower_db, follower) =
+                        open_test_follower_at_level(&follower_dir, apply_level)?;
+                    assert!(
+                        follower_db.get_trace_spans_hydrated_by_str(tid_bad).is_err(),
+                        "l{apply_level}: local long text must be genuinely unreadable before 2nd install"
+                    );
+                    lsn_before_2 = follower_db.wal_last_lsn();
+
+                    // Install #2: unreadable local text must be kept (not dropped, no error),
+                    // leaving `last_lsn` strictly unchanged!
+                    install_real_chunks_onto(&follower, &m2, t2, &c2)?;
+                    assert_eq!(follower.status()?.snapshot_index, m2.applied_index);
+                    assert_eq!(
+                        follower_db.wal_last_lsn(),
+                        lsn_before_2,
+                        "l{apply_level}: unreadable local text 2nd install must leave last_lsn unchanged"
+                    );
+                }
+                {
+                    let (follower_db, follower) =
+                        open_test_follower_at_level(&follower_dir, apply_level)?;
+                    install_real_chunks_onto(&follower, &m3, t3, &c3)?;
+                    assert_eq!(follower.status()?.snapshot_index, m3.applied_index);
+                    assert_eq!(
+                        follower_db.wal_last_lsn(),
+                        lsn_before_2,
+                        "l{apply_level}: unreadable local text 3rd install must leave last_lsn unchanged"
+                    );
+                }
+
+                drop((leader, leader_db));
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // --- Sub-test 10D (Step 7): a key with TWO live rows in the snapshot stream is NOT
+            // compared (matching v1.13.2 snapshot behavior) ---
+            {
+                let dir = temp_dir(&format!("copy_receiver_two_live_10d_l{apply_level}"));
+                let follower_dir = dir.join("follower");
+                let tid_dup = "ebf92f3577b34da6a3ce929d0e0e4736";
+                let sid_dup = "a0f067aa0ba902b7";
+
+                let (follower_db, follower) =
+                    open_test_follower_at_level(&follower_dir, apply_level)?;
+                // Local row differs from snapshot rows at the same version (1).
+                let local_sp = Span::from_json(&json::parse(&format!(
+                    r#"{{"trace_id":"{tid_dup}","span_id":"{sid_dup}","name":"local_kept_v1132","output":"local_val","start_ns":1760000000000000000,"_version":1}}"#
+                ))?)?;
+                follower_db.ingest_spans_lww(vec![local_sp])?;
+                follower_db.flush()?;
+                let lsn_before = follower_db.wal_last_lsn();
+
+                let snap_row_1 = Span::from_json(&json::parse(&format!(
+                    r#"{{"trace_id":"{tid_dup}","span_id":"{sid_dup}","name":"snap_part1","start_ns":1760000000000000000,"_version":1}}"#
+                ))?)?;
+                let snap_row_2 = Span::from_json(&json::parse(&format!(
+                    r#"{{"trace_id":"{tid_dup}","span_id":"{sid_dup}","output":"snap_part2","start_ns":1760000000000000000,"_version":1}}"#
+                ))?)?;
+
+                let make_chunk = |seq: usize, sp: Span| SnapshotStreamChunk {
+                    snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                    shard_id: 0,
+                    chunk_seq: seq,
+                    total_chunks: 2,
+                    applied_index: 5,
+                    fencing_term: 3,
+                    fencing_leader_id: 1,
+                    spans: vec![sp],
+                    scores: Vec::new(),
+                    lww_tombstones: Vec::new(),
+                    keyed_tables_json: None,
+                    custom_tables_json: None,
+                    custom_tables_chunk_json: None,
+                    databases_json: None,
+                    mv_catalog_json: None,
+                    dictionaries_json: None,
+                    catalog_part: None,
+                    shredded_keys: None,
+                    builtin_schema_extensions_json: None,
+                    active_features: BTreeMap::new(),
+                };
+                let b0 = make_chunk(0, snap_row_1).to_bytes_at_level(Some(apply_level));
+                let b1 = make_chunk(1, snap_row_2).to_bytes_at_level(Some(apply_level));
+                for (seq, bytes, is_last) in [(0usize, b0, false), (1usize, b1, true)] {
+                    let req = InstallSnapshotReq {
+                        term: 3,
+                        leader_id: 1,
+                        last_included_index: 5,
+                        last_included_term: 3,
+                        data: bytes,
+                    };
+                    let resp = follower.handle_install_snapshot_chunk(&req, seq, 2, is_last)?;
+                    assert!(resp.success);
+                }
+                // Key had two live rows across the two pieces -> NOT compared -> local row kept
+                // and last_lsn untouched (matching v1.13.2 behavior).
+                assert_eq!(follower_db.wal_last_lsn(), lsn_before);
+                let sp = follower_db.get_trace_spans_hydrated_by_str(tid_dup)?;
+                assert_eq!(sp.len(), 1);
+                assert_eq!(sp[0].name, "local_kept_v1132");
+
+                drop((follower, follower_db));
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// Guard beside Test 10: When trace `T` on the receiver holds a complete span `K1` (both
+    /// parts at the same version) alongside an older/differing sibling `K2`, and the snapshot
+    /// copy carries `K1` as two live rows in two pieces plus a differing row for `K2`, trace `T`
+    /// must NOT be dropped on refill -- so `K1` keeps both parts and `K2` keeps its local fields
+    /// (matching v1.13.2 behavior), regardless of whether `K1` arrives before `K2` or `K2`
+    /// arrives in the first piece before `K1`'s two pieces. Meanwhile a second trace in the same
+    /// copy with only one differing span is still refilled.
+    /// Covered for both a same-version differing `K2` (strictly unchanged) and `V, delete, part`
+    /// against a local `V`, across apply levels 1, 2, and 3, live and reopened.
+    #[test]
+    fn copy_sends_receiver_multi_row_span_skips_trace_refill() -> Result<()> {
+        let tid_multi = "ebf92f3577b34da6a3ce929d0e0e4740";
+        let sid_k1 = "a0f067aa0ba902c1";
+        let sid_k2 = "a0f067aa0ba902c2";
+        let tid_refill = "ebf92f3577b34da6a3ce929d0e0e4741";
+        let sid_t2 = "a0f067aa0ba902c3";
+
+        let k1_p1_json = format!(
+            r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k1}","name":"k1_chat","input":"2+2?","start_ns":1760000000000000000,"_version":1}}"#
+        );
+        let k1_p2_json = format!(
+            r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k1}","output":"4","status":"OK","start_ns":1760000000000000000,"end_ns":1760000001000000000,"_version":1}}"#
+        );
+
+        let make_chunk = |seq: usize, total: usize, spans: Vec<Span>| SnapshotStreamChunk {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            chunk_seq: seq,
+            total_chunks: total,
+            applied_index: 5,
+            fencing_term: 3,
+            fencing_leader_id: 1,
+            spans,
+            scores: Vec::new(),
+            lww_tombstones: Vec::new(),
+            keyed_tables_json: None,
+            custom_tables_json: None,
+            custom_tables_chunk_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+            catalog_part: None,
+            shredded_keys: None,
+            builtin_schema_extensions_json: None,
+            active_features: BTreeMap::new(),
+        };
+
+        let check_k1_complete = |db: &TrajectDb, label: &str| -> Result<()> {
+            let rows = db
+                .query(&format!(
+                    "SELECT name, output_text, status, attributes->'input' FROM spans WHERE trace_id = '{tid_multi}' AND span_id = '{sid_k1}'"
+                ))?
+                .rows;
+            assert_eq!(rows.len(), 1, "{label}: K1 row count");
+            assert_eq!(rows[0][0].as_str(), Some("k1_chat"), "{label}: K1 name");
+            assert_eq!(rows[0][1].as_str(), Some("4"), "{label}: K1 output (part 2 must stay)");
+            assert_eq!(rows[0][2].as_str(), Some("OK"), "{label}: K1 status (part 2 must stay)");
+            assert_eq!(rows[0][3].as_str(), Some("2+2?"), "{label}: K1 input (part 1 must stay)");
+            Ok(())
+        };
+
+        for apply_level in [1u32, 2, 3] {
+            for k2_first in [false, true] {
+                let order_tag = if k2_first { "k2_first" } else { "k1_first" };
+
+                // --- Case A: K2 is a same-version differing span against local V (K2 stays
+                // strictly unchanged, K1 keeps both parts, second trace T2 is refilled) ---
+                {
+                    let dir = temp_dir(&format!(
+                        "copy_receiver_multi_row_eq_l{apply_level}_{order_tag}"
+                    ));
+                    let follower_dir = dir.join("follower");
+
+                    let k2_local_v_json = format!(
+                        r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k2}","name":"chat","user_id":"alice","output":"local_v","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let k2_copy_diff_json = format!(
+                        r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k2}","name":"copy_k2","user_id":"bob","output":"4","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let t2_local_json = format!(
+                        r#"{{"trace_id":"{tid_refill}","span_id":"{sid_t2}","name":"t2_old","user_id":"alice","output":"stale_t2","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let t2_copy_json = format!(
+                        r#"{{"trace_id":"{tid_refill}","span_id":"{sid_t2}","name":"t2_new","user_id":"bob","output":"t2_refilled","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+
+                    let check_eq = |db: &TrajectDb, stage: &str| -> Result<()> {
+                        let lbl = format!("l{apply_level} eq {order_tag} {stage}");
+                        check_k1_complete(db, &lbl)?;
+                        let k2_rows = db
+                            .query(&format!(
+                                "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid_multi}' AND span_id = '{sid_k2}'"
+                            ))?
+                            .rows;
+                        assert_eq!(k2_rows.len(), 1, "{lbl}: K2 row count");
+                        assert_eq!(k2_rows[0][0].as_str(), Some("chat"), "{lbl}: K2 name unchanged");
+                        assert_eq!(k2_rows[0][1].as_str(), Some("alice"), "{lbl}: K2 user unchanged");
+                        assert_eq!(k2_rows[0][2].as_str(), Some("local_v"), "{lbl}: K2 output unchanged");
+
+                        let t2_rows = db
+                            .query(&format!(
+                                "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid_refill}' AND span_id = '{sid_t2}'"
+                            ))?
+                            .rows;
+                        assert_eq!(t2_rows.len(), 1, "{lbl}: T2 row count");
+                        assert_eq!(t2_rows[0][0].as_str(), Some("t2_new"), "{lbl}: T2 refilled name");
+                        assert_eq!(t2_rows[0][1].as_str(), Some("bob"), "{lbl}: T2 refilled user");
+                        assert_eq!(t2_rows[0][2].as_str(), Some("t2_refilled"), "{lbl}: T2 refilled output");
+                        Ok(())
+                    };
+
+                    {
+                        let (follower_db, follower) =
+                            open_test_follower_at_level(&follower_dir, apply_level)?;
+                        follower_db.ingest_spans(vec![
+                            Span::from_json(&json::parse(&k1_p1_json)?)?,
+                            Span::from_json(&json::parse(&k2_local_v_json)?)?,
+                            Span::from_json(&json::parse(&t2_local_json)?)?,
+                        ])?;
+                        follower_db.flush()?;
+                        follower_db.ingest_spans(vec![
+                            Span::from_json(&json::parse(&k1_p2_json)?)?,
+                        ])?;
+                        follower_db.flush()?;
+
+                        let k1_row_1 = Span::from_json(&json::parse(&k1_p1_json)?)?;
+                        let k1_row_2 = Span::from_json(&json::parse(&k1_p2_json)?)?;
+                        let k2_row = Span::from_json(&json::parse(&k2_copy_diff_json)?)?;
+                        let t2_row = Span::from_json(&json::parse(&t2_copy_json)?)?;
+                        let pieces = if k2_first {
+                            vec![vec![k2_row, t2_row], vec![k1_row_1], vec![k1_row_2]]
+                        } else {
+                            vec![vec![k1_row_1], vec![k1_row_2], vec![k2_row, t2_row]]
+                        };
+                        let total = pieces.len();
+                        for (seq, spans) in pieces.into_iter().enumerate() {
+                            let bytes = make_chunk(seq, total, spans)
+                                .to_bytes_at_level(Some(apply_level));
+                            let req = InstallSnapshotReq {
+                                term: 3,
+                                leader_id: 1,
+                                last_included_index: 5,
+                                last_included_term: 3,
+                                data: bytes,
+                            };
+                            let resp = follower.handle_install_snapshot_chunk(
+                                &req,
+                                seq,
+                                total,
+                                seq + 1 == total,
+                            )?;
+                            assert!(resp.success);
+                        }
+                        assert_eq!(follower.status()?.snapshot_index, 5);
+                        check_eq(&follower_db, "live")?;
+                    }
+                    {
+                        let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                        check_eq(&reopened, "reopen")?;
+                    }
+                    let _ = fs::remove_dir_all(&dir);
+                }
+
+                // --- Case B: K2 as `V, delete, part` (single joined `part` row at _version 3
+                // against local `V` at _version 1): K1 keeps both parts, K2 keeps local `V`'s
+                // fields (matching v1.13.2 instead of refilling), while second trace T2 with
+                // `V, delete, part` against local `V` is still refilled ---
+                {
+                    let dir = temp_dir(&format!(
+                        "copy_receiver_multi_row_vdp_l{apply_level}_{order_tag}"
+                    ));
+                    let follower_dir = dir.join("follower");
+
+                    let k2_v1_json = format!(
+                        r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k2}","name":"chat","user_id":"alice","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let k2_p3_json = format!(
+                        r#"{{"trace_id":"{tid_multi}","span_id":"{sid_k2}","output":"4","start_ns":1760000000000000000,"_version":3}}"#
+                    );
+                    let t2_v1_json = format!(
+                        r#"{{"trace_id":"{tid_refill}","span_id":"{sid_t2}","name":"t2_chat","user_id":"t2_alice","start_ns":1760000000000000000,"_version":1}}"#
+                    );
+                    let t2_p3_json = format!(
+                        r#"{{"trace_id":"{tid_refill}","span_id":"{sid_t2}","output":"4","start_ns":1760000000000000000,"_version":3}}"#
+                    );
+
+                    let check_vdp = |db: &TrajectDb, stage: &str| -> Result<()> {
+                        let lbl = format!("l{apply_level} vdp {order_tag} {stage}");
+                        check_k1_complete(db, &lbl)?;
+                        let k2_rows = db
+                            .query(&format!(
+                                "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid_multi}' AND span_id = '{sid_k2}'"
+                            ))?
+                            .rows;
+                        assert_eq!(k2_rows.len(), 1, "{lbl}: K2 row count");
+                        assert_eq!(k2_rows[0][0].as_str(), Some("chat"), "{lbl}: K2 local V name kept");
+                        assert_eq!(k2_rows[0][1].as_str(), Some("alice"), "{lbl}: K2 local V user kept");
+                        assert_eq!(k2_rows[0][2].as_str(), Some("4"), "{lbl}: K2 merged output");
+
+                        let t2_rows = db
+                            .query(&format!(
+                                "SELECT name, user_id, output_text FROM spans WHERE trace_id = '{tid_refill}' AND span_id = '{sid_t2}'"
+                            ))?
+                            .rows;
+                        assert_eq!(t2_rows.len(), 1, "{lbl}: T2 row count");
+                        assert_eq!(t2_rows[0][0].as_str(), Some(""), "{lbl}: T2 refilled name");
+                        assert_eq!(t2_rows[0][1].as_str(), Some(""), "{lbl}: T2 refilled user");
+                        assert_eq!(t2_rows[0][2].as_str(), Some("4"), "{lbl}: T2 refilled output");
+                        Ok(())
+                    };
+
+                    {
+                        let (follower_db, follower) =
+                            open_test_follower_at_level(&follower_dir, apply_level)?;
+                        follower_db.ingest_spans(vec![
+                            Span::from_json(&json::parse(&k1_p1_json)?)?,
+                            Span::from_json(&json::parse(&k2_v1_json)?)?,
+                            Span::from_json(&json::parse(&t2_v1_json)?)?,
+                        ])?;
+                        follower_db.flush()?;
+                        follower_db.ingest_spans(vec![
+                            Span::from_json(&json::parse(&k1_p2_json)?)?,
+                        ])?;
+                        follower_db.flush()?;
+
+                        let k1_row_1 = Span::from_json(&json::parse(&k1_p1_json)?)?;
+                        let k1_row_2 = Span::from_json(&json::parse(&k1_p2_json)?)?;
+                        let k2_part = Span::from_json(&json::parse(&k2_p3_json)?)?;
+                        let t2_part = Span::from_json(&json::parse(&t2_p3_json)?)?;
+                        let pieces = if k2_first {
+                            vec![vec![k2_part, t2_part], vec![k1_row_1], vec![k1_row_2]]
+                        } else {
+                            vec![vec![k1_row_1], vec![k1_row_2], vec![k2_part, t2_part]]
+                        };
+                        let total = pieces.len();
+                        for (seq, spans) in pieces.into_iter().enumerate() {
+                            let bytes = make_chunk(seq, total, spans)
+                                .to_bytes_at_level(Some(apply_level));
+                            let req = InstallSnapshotReq {
+                                term: 3,
+                                leader_id: 1,
+                                last_included_index: 5,
+                                last_included_term: 3,
+                                data: bytes,
+                            };
+                            let resp = follower.handle_install_snapshot_chunk(
+                                &req,
+                                seq,
+                                total,
+                                seq + 1 == total,
+                            )?;
+                            assert!(resp.success);
+                        }
+                        assert_eq!(follower.status()?.snapshot_index, 5);
+                        check_vdp(&follower_db, "live")?;
+                    }
+                    {
+                        let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                        check_vdp(&reopened, "reopen")?;
+                    }
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Test 11:
+    /// (a) 300 changed traces on a returning follower trigger ONE view rebuild (not 300), rollup
+    /// views equal `spans` (live and reopened), scores stay intact, and all 300 old local text
+    /// hashes are queued for VACUUM reclaim.
+    /// (b) A follower with detached cold files installs a real multi-chunk snapshot cleanly without
+    /// error.
+    /// Verified across apply levels 1, 2, and 3, live and reopened.
+    #[test]
+    fn copy_sends_receiver_300_changed_traces_one_rebuild_and_detached_cold() -> Result<()> {
+        let rollup_ddl =
+            "CREATE ROLLUP VIEW changed_t11 BUCKET 60s GROUP BY name METRICS COUNT, SUM(output_tokens)";
+
+        for apply_level in [1u32, 2, 3] {
+            // --- Part 11A: 300 changed traces -> 1 view rebuild, views == spans, old hashes queued ---
+            {
+                let dir = temp_dir(&format!("copy_receiver_300_traces_t11_l{apply_level}"));
+                let leader_dir = dir.join("leader");
+                let follower_dir = dir.join("follower");
+
+                let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+
+                let mut changed_ids: Vec<(String, String)> = Vec::with_capacity(300);
+                for i in 0..300usize {
+                    let tid = format!("fc{:030x}", i + 1);
+                    let sid = format!("b0{:014x}", i + 1);
+                    changed_ids.push((tid, sid));
+                }
+                let mut steady_ids: Vec<(String, String)> = Vec::with_capacity(5);
+                for i in 0..5usize {
+                    let tid = format!("fd{:030x}", i + 1);
+                    let sid = format!("c0{:014x}", i + 1);
+                    steady_ids.push((tid, sid));
+                }
+
+                // Populate leader with 300 new-version spans (each 10 KiB output_text -> ~3 MiB
+                // across multiple real 2 MiB chunks) + 5 unchanged spans.
+                let mut leader_batch: Vec<Span> = Vec::with_capacity(305);
+                for (i, (tid, sid)) in changed_ids.iter().enumerate() {
+                    let txt = format!("leader_new_{i:04}_{}", "n".repeat(10_000));
+                    leader_batch.push(Span::from_json(&json::parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"new_batch","output":"{txt}","output_tokens":10,"start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+                    ))?)?);
+                }
+                for (i, (tid, sid)) in steady_ids.iter().enumerate() {
+                    leader_batch.push(Span::from_json(&json::parse(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"steady","output":"steady_{i}","output_tokens":3,"start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+                    ))?)?);
+                }
+                leader_db.ingest_spans_lww(leader_batch)?;
+                {
+                    let mut rt = leader.runtime.lock().unwrap();
+                    for (tid, _) in changed_ids.iter().chain(&steady_ids) {
+                        rt.owned_traces.insert(TraceId::from_hex(tid).unwrap());
+                    }
+                }
+                // Advance applied_index >= 1 so snapshot can compact.
+                commit_cmd_at_level(&leader, apply_level, MultiRaftCmd::Noop)?;
+                leader_db.flush()?;
+
+                leader.force_compact_snapshot()?;
+                let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+                let span_chunks = chunks.iter().filter(|(_, c, _)| !c.spans.is_empty()).count();
+                assert!(
+                    span_chunks >= 2,
+                    "l{apply_level}: expected >= 2 real span chunks for 300 changed traces, got {span_chunks}"
+                );
+
+                let check_views_and_hashes = |db: &TrajectDb,
+                                              old_hashes: &[crate::Hash256],
+                                              stage: &str|
+                 -> Result<()> {
+                    // Rollup view must match `spans` table totals exactly.
+                    let mv_rows = db
+                        .query("SELECT name, count, sum_output_tokens FROM rollup('changed_t11') ORDER BY name")?
+                        .rows;
+                    let sp_rows = db
+                        .query("SELECT name, COUNT(*), SUM(output_tokens) FROM spans GROUP BY name ORDER BY name")?
+                        .rows;
+                    assert_eq!(
+                        mv_rows.len(),
+                        2,
+                        "l{apply_level} {stage}: expected exactly 2 groups in rollup view, got {mv_rows:?}"
+                    );
+                    assert_eq!(
+                        sp_rows.len(),
+                        2,
+                        "l{apply_level} {stage}: expected exactly 2 groups in spans, got {sp_rows:?}"
+                    );
+                    assert_eq!(mv_rows[0][0].as_str(), Some("new_batch"));
+                    assert_eq!(mv_rows[0][1].as_i64(), Some(300));
+                    assert!((mv_rows[0][2].as_f64().unwrap() - 3000.0).abs() < 1e-9);
+                    assert_eq!(sp_rows[0][0].as_str(), Some("new_batch"));
+                    assert_eq!(sp_rows[0][1].as_i64(), Some(300));
+                    assert_eq!(sp_rows[0][2].as_i64(), Some(3000));
+
+                    assert_eq!(mv_rows[1][0].as_str(), Some("steady"));
+                    assert_eq!(mv_rows[1][1].as_i64(), Some(5));
+                    assert!((mv_rows[1][2].as_f64().unwrap() - 15.0).abs() < 1e-9);
+                    assert_eq!(sp_rows[1][0].as_str(), Some("steady"));
+                    assert_eq!(sp_rows[1][1].as_i64(), Some(5));
+                    assert_eq!(sp_rows[1][2].as_i64(), Some(15));
+
+                    // All 300 old local Merkle hashes must be queued for VACUUM reclaim.
+                    let pending = db.test_reclaim_pending_hashes()?;
+                    for (idx, h) in old_hashes.iter().enumerate() {
+                        assert!(
+                            pending.contains(h),
+                            "l{apply_level} {stage}: missing old hash #{idx} in reclaim_pending"
+                        );
+                    }
+
+                    // Score on trace 0 must remain untouched.
+                    let sc_rows = db
+                        .query(&format!(
+                            "SELECT score_id FROM scores WHERE trace_id = '{}'",
+                            changed_ids[0].0
+                        ))?
+                        .rows;
+                    assert_eq!(sc_rows.len(), 1, "l{apply_level} {stage}: score must stay");
+                    Ok(())
+                };
+
+                let mut old_hashes: Vec<crate::Hash256> = Vec::with_capacity(300);
+                {
+                    let (follower_db, follower) =
+                        open_test_follower_at_level(&follower_dir, apply_level)?;
+                    follower_db.query(rollup_ddl)?;
+
+                    let mut follower_batch: Vec<Span> = Vec::with_capacity(305);
+                    for (i, (tid, sid)) in changed_ids.iter().enumerate() {
+                        let txt = format!("follower_old_{i:04}_{}", "q".repeat(10_000));
+                        follower_batch.push(Span::from_json(&json::parse(&format!(
+                            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"old_batch","output":"{txt}","output_tokens":1,"start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+                        ))?)?);
+                    }
+                    for (i, (tid, sid)) in steady_ids.iter().enumerate() {
+                        follower_batch.push(Span::from_json(&json::parse(&format!(
+                            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"steady","output":"steady_{i}","output_tokens":3,"start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+                        ))?)?);
+                    }
+                    follower_db.ingest_spans_lww(follower_batch)?;
+                    let now = now_unix_nanos();
+                    follower_db.put_score(EvalScore {
+                        score_id: "sc-stay-t11".into(),
+                        trace_id: TraceId::from_hex(&changed_ids[0].0).unwrap(),
+                        span_id: None,
+                        name: "helpfulness".into(),
+                        value_num: Some(0.88),
+                        value_bool: None,
+                        value_cat: None,
+                        source: crate::model::eval::ScoreSource::LlmJudge,
+                        evaluator_version: "v1".into(),
+                        rationale: String::new(),
+                        experiment_id: String::new(),
+                        dataset_item_id: String::new(),
+                        created_ns: now,
+                        version_ns: now,
+                    })?;
+                    follower_db.flush()?;
+
+                    // Record the 300 old local Merkle hashes before snapshot install.
+                    for (tid, _) in &changed_ids {
+                        let raw = follower_db.get_trace_spans(&TraceId::from_hex(tid).unwrap())?;
+                        assert_eq!(raw.len(), 1);
+                        let refs = crate::storage::merkle_dag::span_merkle_refs(&raw[0]);
+                        assert!(!refs.is_empty(), "expected Merkle hash on 10 KiB output_text");
+                        old_hashes.extend(refs);
+                    }
+                    assert_eq!(old_hashes.len(), 300);
+
+                    let rebuilds_before = follower_db.test_span_view_rebuild_count();
+                    install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                    assert_eq!(follower.status()?.snapshot_index, manifest.applied_index);
+                    let rebuilds_after = follower_db.test_span_view_rebuild_count();
+                    assert_eq!(
+                        rebuilds_after - rebuilds_before,
+                        1,
+                        "l{apply_level}: 300 changed traces must trigger exactly ONE view rebuild, got {}",
+                        rebuilds_after - rebuilds_before
+                    );
+
+                    check_views_and_hashes(&follower_db, &old_hashes, "live")?;
+                }
+                {
+                    let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                    check_views_and_hashes(&reopened, &old_hashes, "reopen")?;
+                }
+
+                drop((leader, leader_db));
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // --- Part 11B: Detached cold files on follower -> snapshot installs cleanly ---
+            {
+                use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+                let dir = temp_dir(&format!("copy_receiver_detached_cold_t11_l{apply_level}"));
+                let leader_dir = dir.join("leader");
+                let follower_dir = dir.join("follower");
+                let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+                let old_ns = 1_700_000_000_000_000_000u64;
+                let tid_cold = "febf92f3577b34da6a3ce929d0e0e473".to_string();
+                let sid_cold = "d0f067aa0ba902b7";
+                let tid_hot = "febf92f3577b34da6a3ce929d0e0e474";
+                let sid_hot = "d0f067aa0ba902b8";
+                let big_fill = "c".repeat(600_000);
+
+                // Seed follower with a cold segment, then reopen WITHOUT cold_store so
+                // `has_pending_cold_segments()` is true.
+                {
+                    let mut cfg = test_fast_db_cfg(&follower_dir.join("db"));
+                    cfg.cold_store = Some(cold.clone());
+                    let db = TrajectDb::open(cfg)?;
+                    let sp = Span::from_json(&json::parse(&format!(
+                        r#"{{"trace_id":"{tid_cold}","span_id":"{sid_cold}","name":"old_cold","start_ns":{old_ns},"end_ns":{}}}"#,
+                        old_ns + 1_000
+                    ))?)?;
+                    db.ingest_span(sp)?;
+                    db.flush()?;
+                    db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                        policy_id: "t11_detached_cold".into(),
+                        warm_after_secs: Some(60),
+                        cold_after_secs: Some(3600),
+                        tape_after_secs: None,
+                        expire_after_secs: None,
+                        keep_eval_scores_forever: true,
+                        rules: Vec::new(),
+                        created_ns: old_ns,
+                    })?;
+                    let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+                    assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+                }
+
+                let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{tid_cold}","span_id":"{sid_cold}","name":"leader_cold_diff","start_ns":{old_ns},"end_ns":{}}}"#,
+                        old_ns + 1_000
+                    )),
+                )?;
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{tid_hot}","span_id":"{sid_hot}","name":"hot_new","output":"ok","start_ns":1760000000000000000}}"#
+                    )),
+                )?;
+                for i in 0..5usize {
+                    let ftid = TraceId::new_random().to_hex();
+                    let fsid = SpanId::new_random().to_hex();
+                    commit_cmd_at_level(
+                        &leader,
+                        apply_level,
+                        post_spans_http_cmd(&format!(
+                            r#"{{"trace_id":"{ftid}","span_id":"{fsid}","name":"fcold_{i}","output":"{big_fill}","start_ns":{}}}"#,
+                            1_760_000_000_100_000_000u64 + (i as u64) * 1_000
+                        )),
+                    )?;
+                }
+                leader_db.flush()?;
+                leader.force_compact_snapshot()?;
+                let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+
+                {
+                    let (follower_db, follower) =
+                        open_test_follower_at_level(&follower_dir, apply_level)?;
+                    assert!(
+                        follower_db.has_pending_cold_segments()?,
+                        "l{apply_level}: follower must have detached cold segments"
+                    );
+                    // Also seed an overlapping hot row that differs at same version -> skipped
+                    // because cold segments are detached (must NOT call purge_trace_spans_batch!).
+                    follower_db.ingest_spans_lww(vec![Span::from_json(&json::parse(&format!(
+                        r#"{{"trace_id":"{tid_hot}","span_id":"{sid_hot}","name":"hot_old","output":"stale","start_ns":1760000000000000000}}"#
+                    ))?)?])?;
+                    follower_db.flush()?;
+
+                    install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                    assert_eq!(
+                        follower.status()?.snapshot_index,
+                        manifest.applied_index,
+                        "l{apply_level}: snapshot install with detached cold files must succeed"
+                    );
+                }
+                {
+                    let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                    assert!(reopened.has_pending_cold_segments()?);
+                }
+
+                drop((leader, leader_db));
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// Full-copy streamed snapshot install carrying 200 long-value first parts in chunks of 20 and
+    /// all 200 second parts (`_version` 2) in one chunk must split the hydrated second-part import
+    /// across multiple group commits while converging to complete rows on empty and non-empty
+    /// followers.
+    #[test]
+    fn streamed_snapshot_install_chunks_large_hydrated_second_parts() -> Result<()> {
+        use crate::cluster::apply_level::LEVEL_SPAN_MERGE_LONG_VALUES;
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let count = 200usize;
+        let big_p = "b".repeat(1_048_576);
+        let mut first_parts = Vec::with_capacity(count);
+        let mut second_parts = Vec::with_capacity(count);
+        for i in 0..count {
+            let sid = format!("{:016x}", 0x00f0_67aa_0ba9_2000u64 + i as u64);
+            let mut p1 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","start_ns":1760000000000000000,"attributes":{{"p":"x"}},"_version":1}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            p1.attributes
+                .insert("p".into(), JsonValue::String(big_p.clone()));
+            let p2 = Span::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","output":"4","status":"OK","end_ns":1760000001000000000,"_version":2}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            first_parts.push(p1);
+            second_parts.push(p2);
+        }
+
+        let first_chunks: Vec<Vec<Span>> = first_parts.chunks(20).map(|c| c.to_vec()).collect();
+        let total_chunks = first_chunks.len() + 1;
+        assert_eq!(total_chunks, 11);
+
+        let verify_rows = |db: &TrajectDb, label: &str| -> Result<()> {
+            let trace_id = TraceId::parse_flexible(tid)?;
+            let raw = db.get_trace_spans(&trace_id)?;
+            assert_eq!(raw.len(), count, "{label}: expected {count} raw rows");
+            let hydrated = db.get_trace_spans_hydrated_by_str(tid)?;
+            assert_eq!(
+                hydrated.len(),
+                count,
+                "{label}: expected {count} hydrated rows"
+            );
+            let by_sid: HashMap<String, &Span> =
+                hydrated.iter().map(|s| (s.span_id.to_hex(), s)).collect();
+            assert_eq!(by_sid.len(), count, "{label}: duplicate span_ids present");
+            for i in 0..count {
+                let sid = format!("{:016x}", 0x00f0_67aa_0ba9_2000u64 + i as u64);
+                let sp = by_sid
+                    .get(&sid)
+                    .unwrap_or_else(|| panic!("{label}: missing span {sid}"));
+                assert_eq!(sp.name, "chat", "{label}: span {sid} lost name");
+                assert_eq!(sp.output_text, "4", "{label}: span {sid} missing output");
+                assert_eq!(
+                    sp.attributes.get("p").and_then(|v| v.as_str()),
+                    Some(big_p.as_str()),
+                    "{label}: span {sid} lost full p"
+                );
+                assert_eq!(
+                    sp.attributes.get("_version").and_then(|v| v.as_i64()),
+                    Some(2),
+                    "{label}: span {sid} expected _version=2"
+                );
+            }
+            Ok(())
+        };
+
+        for non_empty_follower in [false, true] {
+            let dir = temp_dir(if non_empty_follower {
+                "stream_snap_chunked_hydrated_non_empty"
+            } else {
+                "stream_snap_chunked_hydrated_empty"
+            });
+            let db_dir = dir.join("db");
+            {
+                let group = purge_test_group(&dir)?;
+                if non_empty_follower {
+                    let existing = Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        name: "local_before_install".into(),
+                        start_ns: 1_750_000_000_000_000_000,
+                        end_ns: 1_750_000_001_000_000_000,
+                        ..Span::default()
+                    };
+                    group.db.ingest_spans(vec![existing])?;
+                }
+
+                let req = |seq: usize, spans: Vec<Span>| {
+                    let chunk = SnapshotStreamChunk {
+                        snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+                        shard_id: 7,
+                        chunk_seq: seq,
+                        total_chunks: 0,
+                        applied_index: 2,
+                        fencing_term: 1,
+                        fencing_leader_id: 2,
+                        spans,
+                        scores: Vec::new(),
+                        custom_tables_json: None,
+                        custom_tables_chunk_json: None,
+                        keyed_tables_json: None,
+                        builtin_schema_extensions_json: None,
+                        databases_json: None,
+                        mv_catalog_json: None,
+                        dictionaries_json: None,
+                        active_features: BTreeMap::new(),
+                        catalog_part: None,
+                        lww_tombstones: Vec::new(),
+                        shredded_keys: None,
+                    };
+                    InstallSnapshotReq {
+                        term: 1,
+                        leader_id: 2,
+                        last_included_index: 2,
+                        last_included_term: 1,
+                        data: chunk.to_bytes_at_level(Some(LEVEL_SPAN_MERGE_LONG_VALUES)),
+                    }
+                };
+
+                let gc_before = group.db.group_commit_stats().0;
+                for (seq, spans) in first_chunks.iter().enumerate() {
+                    let r = req(seq, spans.clone());
+                    assert!(
+                        group
+                            .handle_install_snapshot_chunk(&r, seq, total_chunks, false)?
+                            .success
+                    );
+                }
+                let final_req = req(first_chunks.len(), second_parts.clone());
+                assert!(
+                    group
+                        .handle_install_snapshot_chunk(
+                            &final_req,
+                            first_chunks.len(),
+                            total_chunks,
+                            true,
+                        )?
+                        .success
+                );
+                let gc_delta = group.db.group_commit_stats().0 - gc_before;
+                assert!(
+                    gc_delta > total_chunks as u64,
+                    "non_empty={non_empty_follower}: expected more group commits than chunks ({total_chunks}), got {gc_delta}"
+                );
+                assert_eq!(group.status()?.snapshot_index, 2);
+
+                verify_rows(
+                    &group.db,
+                    &format!("snapshot live non_empty={non_empty_follower}"),
+                )?;
+                drop(group);
+            }
+
+            {
+                let reopened = TrajectDb::open(DbConfig::new(&db_dir))?;
+                verify_rows(
+                    &reopened,
+                    &format!("snapshot reopen non_empty={non_empty_follower}"),
+                )?;
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
         Ok(())
     }
 
