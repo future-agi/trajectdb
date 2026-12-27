@@ -8431,11 +8431,10 @@ fn execute_rl_rollout_forest_flight(
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut span_pols: Vec<crate::security::RlsPolicy> = Vec::new();
         if let Some(rn) = resolved_role {
-            let Some(rdef) = inner.get_role_effective(rn)? else {
+            let Some((rdef, role_pols)) = inner.role_and_policies_for_auth(rn)? else {
                 return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
             };
             if !rdef.is_superuser {
-                let role_pols = inner.policies_for_role_effective(rn)?;
                 let role_has_any_policy = !role_pols.is_empty();
                 let unscoped_admin = is_admin && rdef.can_admin && !role_has_any_policy;
                 if !unscoped_admin {
@@ -8652,9 +8651,9 @@ fn check_grpc_rlvr_read_rbac(ctx: &FlightExecCtx<'_>) -> Result<()> {
             .inner
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        match inner.get_role_effective(rn)? {
-            Some(rdef) if rdef.allows_any_table(&["spans", "rl_signals"]) => {}
-            Some(rdef) => {
+        match inner.role_and_policies_for_auth(rn)? {
+            Some((rdef, _)) if rdef.allows_any_table(&["spans", "rl_signals"]) => {}
+            Some((rdef, _)) => {
                 return Err(DbError::PermissionDenied(format!(
                     "role '{}' lacks SELECT privilege on RLVR stream tables",
                     rdef.role_name
@@ -14238,6 +14237,13 @@ mod tests {
             })
             .unwrap();
         }
+
+        // Flush and reopen in read-only mode so ephemeral role/policy overlays run on a read-only server.
+        db.flush().unwrap();
+        drop(db);
+        let mut ro_cfg = crate::engine::DbConfig::new(&dir);
+        ro_cfg.read_only = true;
+        let db = TrajectDb::open(ro_cfg).unwrap();
 
         // Provision an in-memory ephemeral role + ephemeral policy (as a read-only server does).
         let eph_role = crate::security::GrantedRole::from(crate::security::RoleDef {

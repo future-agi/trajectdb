@@ -8734,7 +8734,7 @@ impl PgCatalogAccess {
                 deny_all: true,
             };
         };
-        let Ok(Some(rdef)) = guard.get_role_effective(rn) else {
+        let Ok(Some((rdef, policies))) = guard.role_and_policies_for_auth(rn) else {
             return Self {
                 role_filter: PgRoleTableFilter::None,
                 explicit_allowed_tables: std::collections::HashSet::new(),
@@ -8751,9 +8751,7 @@ impl PgCatalogAccess {
             .map(|t| t.to_ascii_lowercase())
             .collect();
         let mut tenant_values = Vec::new();
-        if !is_admin
-            && let Ok(policies) = guard.policies_for_role_effective(rn)
-        {
+        if !is_admin {
             for p in policies {
                 let col = p.filter_column.trim().to_ascii_lowercase();
                 if matches!(
@@ -19151,6 +19149,16 @@ fn pg_catalog_access_resolves_ephemeral_roles_and_policies() {
         db.custom_tables().create_table(schema, false).unwrap();
     }
 
+    // Create stored role without stored policy on the writer before reopening read-only.
+    db.query("CREATE ROLE stored_eph_pol_pg").unwrap();
+    db.query("GRANT SELECT ON * TO stored_eph_pol_pg").unwrap();
+    db.flush().unwrap();
+    db.custom_tables().flush_all().unwrap();
+    drop(db);
+    let mut ro_cfg = crate::engine::DbConfig::new(&dir);
+    ro_cfg.read_only = true;
+    let db = TrajectDb::open(ro_cfg).unwrap();
+
     // 1. Role and policy live strictly in memory (`ephemeral_roles` + `ephemeral_policies`).
     let eph_role = crate::security::GrantedRole::from(crate::security::RoleDef {
         role_name: "eph_pg_reader".into(),
@@ -19202,8 +19210,6 @@ fn pg_catalog_access_resolves_ephemeral_roles_and_policies() {
     );
 
     // 2. Stored role without stored policy + in-memory ephemeral policy still scopes catalog access.
-    db.query("CREATE ROLE stored_eph_pol_pg").unwrap();
-    db.query("GRANT SELECT ON * TO stored_eph_pol_pg").unwrap();
     {
         let mut inner = db.inner.write().unwrap();
         inner.ephemeral_policies.insert(

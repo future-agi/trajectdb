@@ -3375,16 +3375,42 @@ fn reader_effective_roles_and_policies_isolate_tenants_after_create_and_grant() 
                 r_attr.status, 200,
                 "{mode:?} {phase} GET /api/v1/attributes/values failed: {attr_body}"
             );
-            assert!(
-                !attr_body.contains("beta-model"),
-                "{mode:?} {phase} GET /api/v1/attributes/values must never list beta-model: {attr_body}"
+            let attr_json = crate::codec::json::parse(&attr_body).unwrap();
+            let attr_vals: Vec<&str> = attr_json
+                .get("values")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert_eq!(
+                attr_vals,
+                vec!["acme-model"],
+                "{mode:?} {phase} GET /api/v1/attributes/values must return only acme-model: {attr_body}"
             );
-            if matches!(mode, ReaderRefreshMode::ObjectStore) {
-                assert!(
-                    attr_body.contains("acme-model"),
-                    "{mode:?} {phase} GET /api/v1/attributes/values must list acme-model: {attr_body}"
-                );
-            }
+
+            // 4b. GET /api/v1/autocomplete?table=spans&column=model (both ObjectStore and StatelessS3)
+            let mut ac_req = bearer_req("GET", "/api/v1/autocomplete", &writer_tok, "");
+            ac_req.query = "table=spans&column=model".into();
+            let r_ac = crate::server::routes::handle_request(&reader, &ac_req);
+            let ac_body = String::from_utf8_lossy(&r_ac.body).into_owned();
+            assert_eq!(
+                r_ac.status, 200,
+                "{mode:?} {phase} GET /api/v1/autocomplete failed: {ac_body}"
+            );
+            let ac_json = crate::codec::json::parse(&ac_body).unwrap();
+            let ac_vals: Vec<&str> = ac_json
+                .get("values")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert_eq!(
+                ac_vals,
+                vec!["acme-model"],
+                "{mode:?} {phase} GET /api/v1/autocomplete must return only acme-model: {ac_body}"
+            );
 
             // 5. GET /api/v1/analytics/kv-cache and GET /api/v1/analytics/agent-loops
             let r_kv = crate::server::routes::handle_request(
@@ -3396,9 +3422,16 @@ fn reader_effective_roles_and_policies_isolate_tenants_after_create_and_grant() 
                 r_kv.status, 200,
                 "{mode:?} {phase} GET /api/v1/analytics/kv-cache failed: {kv_body}"
             );
-            assert!(
-                !kv_body.contains(&beta_trace_hex) && !kv_body.contains("beta"),
-                "{mode:?} {phase} GET /api/v1/analytics/kv-cache included beta data: {kv_body}"
+            let kv_json = crate::codec::json::parse(&kv_body).unwrap();
+            assert_eq!(
+                kv_json.get("traces_analyzed").and_then(|v| v.as_i64()),
+                Some(1),
+                "{mode:?} {phase} GET /api/v1/analytics/kv-cache must analyze only acme (1 trace): {kv_body}"
+            );
+            assert_eq!(
+                kv_json.get("spans_analyzed").and_then(|v| v.as_i64()),
+                Some(1),
+                "{mode:?} {phase} GET /api/v1/analytics/kv-cache must analyze only acme (1 span): {kv_body}"
             );
 
             let r_loops = crate::server::routes::handle_request(
@@ -3409,6 +3442,12 @@ fn reader_effective_roles_and_policies_isolate_tenants_after_create_and_grant() 
             assert_eq!(
                 r_loops.status, 200,
                 "{mode:?} {phase} GET /api/v1/analytics/agent-loops failed: {loops_body}"
+            );
+            let loops_json = crate::codec::json::parse(&loops_body).unwrap();
+            assert_eq!(
+                loops_json.get("traces_scanned").and_then(|v| v.as_i64()),
+                Some(1),
+                "{mode:?} {phase} GET /api/v1/analytics/agent-loops must scan only acme (1 trace): {loops_body}"
             );
 
             // 6. POST /api/v1/merkle/scan-pii (exercises FactorizedMerkleDag::from_db_with_role)
@@ -3466,11 +3505,53 @@ fn reader_effective_roles_and_policies_isolate_tenants_after_create_and_grant() 
                     &sql_query_body("ANALYZE KV_CACHE"),
                 ),
             );
+            let sql_kv_body = String::from_utf8_lossy(&r_sql_kv.body).into_owned();
             assert_eq!(
                 r_sql_kv.status,
                 200,
-                "{mode:?} {phase} ANALYZE KV_CACHE failed: {}",
-                String::from_utf8_lossy(&r_sql_kv.body)
+                "{mode:?} {phase} ANALYZE KV_CACHE failed: {sql_kv_body}"
+            );
+            let sql_kv_json = crate::codec::json::parse(&sql_kv_body).unwrap();
+            let sql_kv_detail = sql_kv_json
+                .get("detail")
+                .expect("ANALYZE KV_CACHE response must include detail");
+            assert_eq!(
+                sql_kv_detail.get("traces_analyzed").and_then(|v| v.as_i64()),
+                Some(1),
+                "{mode:?} {phase} ANALYZE KV_CACHE must analyze only acme (1 trace): {sql_kv_body}"
+            );
+            assert_eq!(
+                sql_kv_detail.get("spans_analyzed").and_then(|v| v.as_i64()),
+                Some(1),
+                "{mode:?} {phase} ANALYZE KV_CACHE must analyze only acme (1 span): {sql_kv_body}"
+            );
+
+            // 7b. SELECT table_name FROM information_schema.tables lists spans before and after grant.
+            let r_info = crate::server::routes::handle_request(
+                &reader,
+                &bearer_req(
+                    "POST",
+                    "/api/v1/query",
+                    &writer_tok,
+                    &sql_query_body("SELECT table_name FROM information_schema.tables"),
+                ),
+            );
+            let info_body = String::from_utf8_lossy(&r_info.body).into_owned();
+            assert_eq!(
+                r_info.status, 200,
+                "{mode:?} {phase} SELECT table_name FROM information_schema.tables failed: {info_body}"
+            );
+            let info_json = crate::codec::json::parse(&info_body).unwrap();
+            let info_tables: Vec<&str> = info_json
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .iter()
+                .filter_map(|row| row.get("table_name").and_then(|v| v.as_str()))
+                .collect();
+            assert!(
+                info_tables.contains(&"spans"),
+                "{mode:?} {phase} information_schema.tables must list spans: {info_tables:?}"
             );
 
             let r_sql_pii = crate::server::routes::handle_request(
@@ -3545,20 +3626,81 @@ fn reader_effective_roles_and_policies_isolate_tenants_after_create_and_grant() 
         );
         let (st_rev, _, body_rev) = query_spans_count_http(&reader, &writer_tok);
         assert_eq!(st_rev, 403, "{mode:?} SELECT after REVOKE ALL: {body_rev}");
-        for (path, req_body) in [
-            ("/api/v1/cluster", r#"{"entity":"spans","k":2}"#),
-            ("/api/v1/failures/cluster", r#"{"k":2}"#),
-            ("/api/v1/rl/rollout-forest", "{}"),
+        let rev_diff_sql = format!(
+            "DIFF TRAJECTORIES '{acme_trace_hex}' VS '{acme_trace_hex}'"
+        );
+        for (method, path, query, req_body) in [
+            ("POST", "/api/v1/cluster", "", r#"{"entity":"spans","k":2}"#.to_string()),
+            ("POST", "/api/v1/failures/cluster", "", r#"{"k":2}"#.to_string()),
+            ("POST", "/api/v1/rl/rollout-forest", "", "{}".to_string()),
+            ("GET", "/api/v1/attributes/values", "key=model", String::new()),
+            ("GET", "/api/v1/analytics/kv-cache", "", String::new()),
+            ("GET", "/api/v1/analytics/agent-loops", "", String::new()),
+            ("POST", "/api/v1/merkle/scan-pii", "", "{}".to_string()),
+            ("POST", "/api/v1/query", "", sql_query_body(&rev_diff_sql)),
+            ("POST", "/api/v1/query", "", sql_query_body("ANALYZE KV_CACHE")),
+            ("POST", "/api/v1/query", "", sql_query_body("SCAN MERKLE_PII")),
         ] {
-            let r = crate::server::routes::handle_request(
-                &reader,
-                &bearer_req("POST", path, &writer_tok, req_body),
-            );
+            let mut req = bearer_req(method, path, &writer_tok, &req_body);
+            req.query = query.into();
+            let r = crate::server::routes::handle_request(&reader, &req);
             assert_eq!(
                 r.status, 403,
-                "{mode:?} {path} after REVOKE ALL must return 403, got {}: {}",
+                "{mode:?} {method} {path} ({query}) after REVOKE ALL must return 403, got {}: {}",
                 r.status,
                 String::from_utf8_lossy(&r.body)
+            );
+        }
+        assert!(
+            matches!(
+                crate::query::dag_algebra::FactorizedMerkleDag::from_db_with_role(
+                    &reader,
+                    None,
+                    Some(&reader_role),
+                ),
+                Err(DbError::PermissionDenied(_))
+            ),
+            "{mode:?} FactorizedMerkleDag::from_db_with_role after REVOKE ALL must return PermissionDenied"
+        );
+        let mut ac_rev_req = bearer_req("GET", "/api/v1/autocomplete", &writer_tok, "");
+        ac_rev_req.query = "table=spans&column=model".into();
+        let r_ac_rev = crate::server::routes::handle_request(&reader, &ac_rev_req);
+        let ac_rev_body = String::from_utf8_lossy(&r_ac_rev.body).into_owned();
+        let ac_rev_json = crate::codec::json::parse(&ac_rev_body).unwrap();
+        assert!(
+            ac_rev_json
+                .get("values")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.is_empty()),
+            "{mode:?} GET /api/v1/autocomplete after REVOKE ALL must return no values: {ac_rev_body}"
+        );
+        let r_info_rev = crate::server::routes::handle_request(
+            &reader,
+            &bearer_req(
+                "POST",
+                "/api/v1/query",
+                &writer_tok,
+                &sql_query_body("SELECT table_name FROM information_schema.tables"),
+            ),
+        );
+        let info_rev_body = String::from_utf8_lossy(&r_info_rev.body).into_owned();
+        if r_info_rev.status == 200 {
+            let info_rev_json = crate::codec::json::parse(&info_rev_body).unwrap();
+            let info_rev_tables: Vec<&str> = info_rev_json
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .iter()
+                .filter_map(|row| row.get("table_name").and_then(|v| v.as_str()))
+                .collect();
+            assert!(
+                !info_rev_tables.contains(&"spans"),
+                "{mode:?} information_schema.tables after REVOKE ALL must omit spans: {info_rev_tables:?}"
+            );
+        } else {
+            assert_eq!(
+                r_info_rev.status, 403,
+                "{mode:?} unexpected info_schema status: {info_rev_body}"
             );
         }
     }
@@ -3661,6 +3803,13 @@ fn reader_effective_role_checks_external_tables_annotations_and_revocation() {
         matches!(beta_ann_err, DbError::PermissionDenied(_)),
         "expected PermissionDenied on beta trace, got {beta_ann_err:?}"
     );
+    let beta_ann_padded_err = reader
+        .authorize_annotation_write(beta_tid, None, Some(" eph_annotator "))
+        .expect_err("whitespace-padded read-only lookup must still enforce canonical role policies");
+    assert!(
+        matches!(beta_ann_padded_err, DbError::PermissionDenied(_)),
+        "expected PermissionDenied for padded role lookup on beta trace, got {beta_ann_padded_err:?}"
+    );
 
     // 4. After revoking the ephemeral role (`revoke_ephemeral_role`), every effective-role path
     //    fails closed with PermissionDenied (never falls back to stale durable state).
@@ -3668,10 +3817,18 @@ fn reader_effective_role_checks_external_tables_annotations_and_revocation() {
         .query(&format!("CREATE ROLE {reader_role}"))
         .unwrap();
     writer
-        .query(&format!("GRANT SELECT ON spans TO {reader_role}"))
+        .query(&format!("GRANT SELECT ON * TO {reader_role}"))
         .unwrap();
     writer.flush().unwrap();
     assert!(reader.refresh_object_store_manifest_nonblocking().unwrap());
+    // Before revocation, the stored wildcard grant passes external-table RBAC and reaches NotFound.
+    let pre_rev_ext_err = reader
+        .read_external_table_with_role("nonexistent_ext_tbl", None, Some(&reader_role))
+        .expect_err("stored wildcard grant must pass RBAC and hit NotFound");
+    assert!(
+        matches!(pre_rev_ext_err, DbError::NotFound(_)),
+        "expected NotFound before revoke_ephemeral_role, got {pre_rev_ext_err:?}"
+    );
     reader.revoke_ephemeral_role(&reader_role).unwrap();
 
     for (label, err) in [
@@ -3713,8 +3870,8 @@ fn reader_effective_role_checks_external_tables_annotations_and_revocation() {
         ),
     ] {
         assert!(
-            matches!(err, DbError::PermissionDenied(_)),
-            "{label}: revoked role must fail closed with PermissionDenied, got {err:?}"
+            matches!(err, DbError::PermissionDenied(_)) && err.to_string().contains("unknown role"),
+            "{label}: revoked role must fail closed with PermissionDenied(unknown role), got {err:?}"
         );
     }
 }

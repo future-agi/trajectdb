@@ -2216,6 +2216,33 @@ impl DbInner {
         Ok(pols)
     }
 
+    /// Resolve a caller role and its RLS policies for authorization.
+    ///
+    /// Writable servers (`!self.config.read_only`) preserve exact untrimmed durable `eval_lsm`
+    /// lookups (`get_role` and `policies_for_role`) so replicated log application and stored role
+    /// names with surrounding whitespace keep exact prior-release behavior. Read-only servers
+    /// (`self.config.read_only`) consult `get_role_effective` and
+    /// `policies_for_role_effective(&role.role_name)` using the canonical resolved role name so
+    /// in-memory roles and policies are always enforced together.
+    pub(crate) fn role_and_policies_for_auth(
+        &self,
+        role_name: &str,
+    ) -> Result<Option<(GrantedRole, Vec<RlsPolicy>)>> {
+        if self.config.read_only {
+            let Some(role) = self.get_role_effective(role_name)? else {
+                return Ok(None);
+            };
+            let policies = self.policies_for_role_effective(&role.role_name)?;
+            Ok(Some((role, policies)))
+        } else {
+            let Some(role) = self.eval_lsm.get_role(role_name)? else {
+                return Ok(None);
+            };
+            let policies = self.eval_lsm.policies_for_role(role_name)?;
+            Ok(Some((role, policies)))
+        }
+    }
+
     /// O(1) lookup of effective RLS policies matching `role_name` with exact case sensitivity,
     /// preserving legacy replicated-apply semantics where required.
     pub(crate) fn policies_for_role_exact_effective(
@@ -15581,7 +15608,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut span_pols = Vec::new();
         if let Some(rn) = active_role {
-            let Some(rdef) = inner.get_role_effective(rn)? else {
+            let Some((rdef, role_pols)) = inner.role_and_policies_for_auth(rn)? else {
                 return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
             };
             if !rdef.is_superuser && !rdef.can_admin {
@@ -15591,7 +15618,7 @@ impl TrajectDb {
                         rdef.role_name
                     )));
                 }
-                for p in inner.policies_for_role_effective(rn)? {
+                for p in role_pols {
                     if p.table_name == "spans" || p.table_name == "*" {
                         span_pols.push(p);
                     }
@@ -16019,7 +16046,7 @@ impl TrajectDb {
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if let Some(rn) = active_role {
-                let Some(rdef) = inner.get_role_effective(rn)? else {
+                let Some((rdef, _)) = inner.role_and_policies_for_auth(rn)? else {
                     return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
                 };
                 // Fail-closed for external tables: non-admin roles MUST have an explicit table grant
@@ -23727,10 +23754,10 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let r = db.get_role_effective(rname)?.ok_or_else(|| {
+            let (r, role_pols) = db.role_and_policies_for_auth(rname)?.ok_or_else(|| {
                 DbError::InvalidArgument(format!("permission denied: unknown role '{rname}'"))
             })?;
-            let bound = db.has_policy_for_role_effective(&r.role_name)?;
+            let bound = !role_pols.is_empty();
             (r, bound)
         };
         let unscoped_admin = r.is_superuser || (r.can_admin && !rls_bound);
@@ -35094,7 +35121,7 @@ impl TrajectDb {
             let mut span_pols = Vec::new();
             let mut ent_pols = Vec::new();
             if let Some(rn) = role {
-                let Some(rdef) = db.get_role_effective(rn)? else {
+                let Some((rdef, role_pols)) = db.role_and_policies_for_auth(rn)? else {
                     return Err(DbError::PermissionDenied(format!(
                         "unknown role '{rn}'"
                     )));
@@ -35119,7 +35146,7 @@ impl TrajectDb {
                             )));
                         }
                     }
-                    for p in db.policies_for_role_effective(rn)? {
+                    for p in role_pols {
                         if p.table_name == "spans" || p.table_name == "*" {
                             span_pols.push(p.clone());
                         }
@@ -35558,7 +35585,7 @@ impl TrajectDb {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let mut pols = Vec::new();
             if let Some(rn) = role {
-                let Some(rdef) = db.get_role_effective(rn)? else {
+                let Some((rdef, role_pols)) = db.role_and_policies_for_auth(rn)? else {
                     return Err(DbError::PermissionDenied(format!(
                         "unknown role '{rn}'"
                     )));
@@ -35570,7 +35597,7 @@ impl TrajectDb {
                             rdef.role_name
                         )));
                     }
-                    for p in db.policies_for_role_effective(rn)? {
+                    for p in role_pols {
                         if p.table_name == "spans" || p.table_name == "*" {
                             pols.push(p);
                         }
@@ -35985,7 +36012,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let Some(rdef) = db.get_role_effective(rn)? else {
+            let Some((rdef, role_pols)) = db.role_and_policies_for_auth(rn)? else {
                 return Err(DbError::PermissionDenied(format!(
                     "unknown role '{rn}'"
                 )));
@@ -36002,7 +36029,7 @@ impl TrajectDb {
             let mut s_rls = Vec::new();
             let mut t_rls = Vec::new();
             let mut sc_rls = Vec::new();
-            for p in db.policies_for_role_effective(rn)? {
+            for p in role_pols {
                 if p.table_name == "spans" || p.table_name == "*" {
                     s_rls.push(p.clone());
                 }
