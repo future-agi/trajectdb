@@ -9068,6 +9068,11 @@ struct ShardRaftRuntime {
     /// earlier terms, since any of those entries may change the catalog. A pre-check waits until
     /// the leader has applied this index.
     last_catalog_change_index: u64,
+    /// Log index of the last entry that may change region residency rules (geo residency policies
+    /// or the OIDC tenant column read by region checks). Starts at `0`, is recomputed from
+    /// unapplied log entries on election, and advances when this leader appends an entry for which
+    /// [`may_change_region_rules`] returns `true`.
+    last_region_rule_index: u64,
     /// Timestamp of the most recently accepted Raft §3.10 `TimeoutNow` trigger (rate-limit guard).
     last_timeout_now_accepted: Option<Instant>,
     became_leader_at: Instant,
@@ -9433,6 +9438,7 @@ impl ShardRaftRuntime {
         self.held_since = None;
         // Entries of earlier terms may change the catalog; pre-checks wait until they apply.
         self.last_catalog_change_index = self.node.last_log_index();
+        self.last_region_rule_index = 0;
         // A `span_parts_v1` activation that an earlier leader appended and this node has not
         // applied yet stays in this leader's log and commits before anything it appends, so
         // span batches keep their `parts` without waiting for the activation to apply.
@@ -9444,11 +9450,31 @@ impl ShardRaftRuntime {
         self.routed_barrier_term = None;
         let applied = self.persisted_applied_index;
         // Recover any unapplied `adopt_apply_level` entry from an earlier leader so this leader
-        // neither appends a duplicate adoption entry nor regresses the stamp of later entries.
-        // Pre-filter with `log_command_head` so large span/row entries are never JSON-parsed
-        // while holding the runtime lock.
+        // neither appends a duplicate adoption entry nor regresses the stamp of later entries, and
+        // record the newest unapplied entry that is not a pure data/control op as a potential
+        // region-rule change without decoding entries. Pre-filter with `log_command_head` so large
+        // span/row entries are never JSON-parsed while holding the runtime lock.
         for e in self.node.log.iter().rev().take_while(|e| e.index > applied) {
-            if let Some(head) = log_command_head(&e.command)
+            let head = log_command_head(&e.command);
+            if self.last_region_rule_index == 0
+                && !head.as_ref().is_some_and(|h| {
+                    matches!(
+                        h.op,
+                        "ingest_span_batch"
+                            | "ingest_score_batch"
+                            | INGEST_SCORE_BATCH_EXT_OP
+                            | "insert_custom_rows"
+                            | "epoch_fence"
+                            | "noop"
+                            | "activate_feature"
+                            | ADOPT_APPLY_LEVEL_OP
+                            | ROUTED_REPLICATION_BARRIER_OP
+                    )
+                })
+            {
+                self.last_region_rule_index = e.index;
+            }
+            if let Some(head) = head
                 && head.op == ADOPT_APPLY_LEVEL_OP
                 && let Ok(v) = parse_json_bytes(&e.command)
                 && let Some(level) = v
@@ -9923,6 +9949,52 @@ fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
         | MultiRaftCmd::ActivateFeature { .. }
         | MultiRaftCmd::AdoptApplyLevel { .. }
         | MultiRaftCmd::RoutedReplicationBarrier => CatalogEffect::None,
+    }
+}
+
+fn text_may_change_region_rules(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("geo")
+        || lower.contains("execute")
+        || lower.contains("oidc")
+        || lower.contains("param_")
+        || lower.contains("\\u")
+}
+
+/// Whether `cmd` may change region residency rules or the OIDC tenant column read by region
+/// residency checks. Only commands with [`CatalogEffect::Changes`] can do so: rules change via SQL
+/// containing `GEO` or `EXECUTE` of a stored statement, routes or MCP tools mentioning `geo`, or
+/// OIDC tenant-column updates. A false positive only costs a short wait for the entry to apply.
+fn may_change_region_rules(cmd: &MultiRaftCmd) -> bool {
+    if catalog_effect(cmd) != CatalogEffect::Changes {
+        return false;
+    }
+    match cmd {
+        MultiRaftCmd::ExecuteDdl { sql, .. } => text_may_change_region_rules(sql),
+        MultiRaftCmd::ApplyLocalHttpWrite {
+            method,
+            path,
+            query,
+            body_b64,
+            headers,
+            ..
+        } => {
+            if text_may_change_region_rules(path) || text_may_change_region_rules(query) {
+                return true;
+            }
+            let Ok(body_bytes) = crate::codec::base64::base64_decode(body_b64) else {
+                return true;
+            };
+            let Ok(body_text) = std::str::from_utf8(&body_bytes) else {
+                return true;
+            };
+            if text_may_change_region_rules(body_text) {
+                return true;
+            }
+            http_write_sql_and_dialect(method, path, query, body_b64, headers)
+                .is_some_and(|(sql, _)| text_may_change_region_rules(&sql))
+        }
+        _ => true,
     }
 }
 
@@ -12097,6 +12169,7 @@ impl ShardRaftGroup {
             compaction_grace_until: None,
             leader_noop_index: 0,
             last_catalog_change_index: 0,
+            last_region_rule_index: 0,
             last_timeout_now_accepted: None,
             became_leader_at: now,
             last_leader_contact: now,
@@ -19495,6 +19568,44 @@ impl ShardRaftGroup {
         }
     }
 
+    /// Wait until this leader has applied every entry in its log that may change region rules
+    /// (`last_region_rule_index`), returning `(term, last_region_rule_index)` from the same
+    /// runtime lock hold so the caller can confirm before append that neither leadership nor
+    /// `last_region_rule_index` moved. Returns `Ok(None)` immediately when this node is not the
+    /// leader. At the deadline, or immediately while apply is halted below the index, returns
+    /// `ResourceExhausted` carrying [`CATALOG_CHANGE_NOT_APPLIED_MSG`] (retryable
+    /// [`ProposeRefusalClass::Unavailable`]).
+    fn wait_region_rules_applied(&self, timeout: Duration) -> Result<Option<(u64, u64)>> {
+        let deadline = Instant::now() + timeout;
+        let mut rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        loop {
+            if rt.node.role != RaftRole::Leader {
+                return Ok(None);
+            }
+            let target = rt.last_region_rule_index;
+            if rt.persisted_applied_index >= target {
+                return Ok(Some((rt.node.current_term, target)));
+            }
+            let now = Instant::now();
+            if rt.apply_halted || now >= deadline {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {target}); retry the write",
+                    self.shard_id
+                )));
+            }
+            // Wake at least every 50 ms: a halt is recorded without a notification on
+            // `commit_cv`.
+            rt = self
+                .commit_cv
+                .wait_timeout(rt, (deadline - now).min(Duration::from_millis(50)))
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .0;
+        }
+    }
+
     /// Wait until this node is the current leader with current catalog reads (applied no-op,
     /// applied catalog changes, active catalog read lease) and valid fencing term, at most
     /// until `deadline`. Called after the proposal has released its `catalog_order` guards so
@@ -20991,6 +21102,11 @@ impl ShardRaftGroup {
         // meet at apply on every replica. The lock guards no data, so a panic while it was held
         // leaves nothing inconsistent.
         let effect = catalog_effect(&cmd);
+        let has_region = self.db.local_region().is_some();
+        let changes_region_rules = has_region && may_change_region_rules(&cmd);
+        let mut region_rules_read: Option<(u64, u64)> = None;
+        let mut span_batch_non_empty = false;
+        let mut roleless_score_batch_non_empty = false;
         let _catalog_shared = match effect {
             CatalogEffect::Reads => Some(
                 self.catalog_order
@@ -21445,7 +21561,13 @@ impl ShardRaftGroup {
                         MultiRaftCmd::parse_spans_json(spans_json)
                     })?;
                 writes_spans = !spans.is_empty();
+                span_batch_non_empty = !spans.is_empty();
                 if !spans.is_empty() {
+                    if has_region {
+                        region_rules_read = self.wait_region_rules_applied(
+                            catalog_deadline.saturating_duration_since(Instant::now()),
+                        )?;
+                    }
                     let propose_level = {
                         let rt = self
                             .runtime
@@ -21568,6 +21690,21 @@ impl ShardRaftGroup {
                     pre_check_apply_level = Some(score_level);
                     if let Some(vals) = self.db.oidc_role_values_if_oidc_scoped(role_name)? {
                         caller_oidc_role = Some(vals);
+                    }
+                }
+                roleless_score_batch_non_empty = caller_role.is_none() && !scores.is_empty();
+                if has_region && roleless_score_batch_non_empty {
+                    let effective_level = self
+                        .runtime
+                        .lock()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                        .effective_apply_level();
+                    if effective_level
+                        >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP
+                    {
+                        region_rules_read = self.wait_region_rules_applied(
+                            catalog_deadline.saturating_duration_since(Instant::now()),
+                        )?;
                     }
                 }
                 for sc in &scores {
@@ -23454,6 +23591,19 @@ impl ShardRaftGroup {
                 }
                 return Err(err);
             }
+            let needs_region_rules_check = has_region
+                && (span_batch_non_empty
+                    || (roleless_score_batch_non_empty
+                        && stamp_level
+                            >= crate::cluster::apply_level::LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP));
+            if needs_region_rules_check
+                && region_rules_read != Some((cur_term, rt.last_region_rule_index))
+            {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {}); retry the write",
+                    self.shard_id, rt.last_region_rule_index
+                )));
+            }
             self.normalize_dataset_http_command(&mut cmd, &rt)?;
             if let Some(ref chk) = promote_target_check {
                 let scope_ok =
@@ -23778,6 +23928,9 @@ impl ShardRaftGroup {
                 .inspect_err(|_| self.commit_cv.notify_all())?;
             if effect == CatalogEffect::Changes {
                 rt.last_catalog_change_index = idx;
+            }
+            if changes_region_rules {
+                rt.last_region_rule_index = idx;
             }
             if span_parts_downgraded {
                 MULTI_RAFT_SPAN_PARTS_LEGACY_BATCHES_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -85979,6 +86132,679 @@ mod tests {
             catalog_effect(&MultiRaftCmd::from_scores(0, &[])),
             CatalogEffect::None
         );
+    }
+
+    #[test]
+    fn region_rule_between_check_and_append_is_refused() {
+        let make_span = |seq: u64| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("org_id".into(), JsonValue::String("acme".into()));
+            Span {
+                trace_id: TraceId::from_hex(&format!("{seq:032x}")).unwrap(),
+                span_id: SpanId::from_hex(&format!("{seq:016x}")).unwrap(),
+                name: format!("race_span_{seq}"),
+                start_ns: 1_770_000_000_000_000_000 + seq,
+                end_ns: 1_770_000_000_000_001_000 + seq,
+                attributes: attrs,
+                ..Span::default()
+            }
+        };
+        let make_score = |seq: u64| crate::model::eval::EvalScore {
+            score_id: format!("race_score_{seq}"),
+            trace_id: TraceId::from_hex(&format!("{seq:032x}")).unwrap(),
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.9),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Api,
+            evaluator_version: String::new(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_770_000_000_000_000_000 + seq,
+            version_ns: 1_770_000_000_000_000_000 + seq,
+        };
+
+        let cases: Vec<(&str, u32, MultiRaftCmd)> = vec![
+            ("span_l1", 1, MultiRaftCmd::from_spans(0, &[make_span(1)])),
+            ("span_l2", 2, MultiRaftCmd::from_spans(0, &[make_span(2)])),
+            ("span_l3", 3, MultiRaftCmd::from_spans(0, &[make_span(3)])),
+            (
+                "score_l2",
+                2,
+                MultiRaftCmd::from_scores_scoped(0, &[make_score(4)], None, Some("acme".into())),
+            ),
+            (
+                "score_l3",
+                3,
+                MultiRaftCmd::from_scores_scoped(0, &[make_score(5)], None, Some("acme".into())),
+            ),
+        ];
+
+        for (label, level, cmd) in cases {
+            let dir = temp_dir(&format!("region_rule_race_{label}"));
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            leader.runtime.lock().unwrap().active_apply_level = level;
+
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let rule_idx_slot = Arc::new(Mutex::new(None::<u64>));
+            {
+                let leader_cb = leader.clone();
+                let hook_ran_cb = hook_ran.clone();
+                let rule_idx_cb = rule_idx_slot.clone();
+                BEFORE_APPEND_TEST_HOOK.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || {
+                        hook_ran_cb.store(true, Ordering::SeqCst);
+                        let (rule_idx, _, _) = leader_cb
+                            .propose_cmd_local(
+                                MultiRaftCmd::execute_ddl(
+                                    0,
+                                    "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'".into(),
+                                    None,
+                                ),
+                                None,
+                            )
+                            .expect("region rule proposal inside hook must succeed")
+                            .expect("leader must still lead");
+                        *rule_idx_cb.lock().unwrap() = Some(rule_idx);
+                    }));
+                });
+            }
+
+            let started = Instant::now();
+            let err = leader
+                .propose_cmd_local(cmd, None)
+                .expect_err(&format!("{label}: batch raced with region rule must be refused"));
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = None;
+            });
+            let elapsed = started.elapsed();
+            assert!(hook_ran.load(Ordering::SeqCst), "{label}: hook must have run");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "{label}: expected refusal in under 1s, took {elapsed:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                matches!(err, DbError::ResourceExhausted(_))
+                    && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+                "{label}: expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG refusal, got: {err}"
+            );
+            assert_eq!(
+                ProposeRefusalClass::of_refusal(&msg),
+                Some(ProposeRefusalClass::Unavailable),
+                "{label}: refusal must be classified Unavailable: {msg}"
+            );
+
+            let rule_idx = rule_idx_slot
+                .lock()
+                .unwrap()
+                .expect("hook must have recorded rule_idx");
+            let rt = leader.runtime.lock().unwrap();
+            let last = rt.node.log.last().expect("log must hold the region rule");
+            assert_eq!(
+                last.index, rule_idx,
+                "{label}: last log entry must be the region rule, not the refused batch"
+            );
+            assert!(
+                String::from_utf8_lossy(&last.command).contains("SET GEO RESIDENCY POLICY"),
+                "{label}: last log entry must contain SET GEO RESIDENCY POLICY"
+            );
+            drop(rt);
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn region_check_from_an_earlier_term_is_refused() {
+        let dir = temp_dir("region_check_earlier_term");
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+        );
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+        let _ = group.trigger_election().unwrap();
+        let _ = group.apply_committed().unwrap();
+        group.runtime.lock().unwrap().active_apply_level = 3;
+
+        let term_before = group.runtime.lock().unwrap().node.current_term;
+        let log_len_before = group.runtime.lock().unwrap().node.log.len();
+        {
+            let grp_clone = group.clone();
+            BEFORE_APPEND_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    {
+                        let mut rt = grp_clone.runtime.lock().unwrap();
+                        rt.node.step_down_quorum_lost();
+                    }
+                    grp_clone.trigger_election().unwrap();
+                    assert!(
+                        grp_clone.runtime.lock().unwrap().node.current_term > term_before,
+                        "re-election must advance the term"
+                    );
+                }));
+            });
+        }
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert("org_id".into(), JsonValue::String("acme".into()));
+        let span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "term_flip_span".into(),
+            attributes: attrs,
+            ..Span::default()
+        };
+        let err = group
+            .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+            .expect_err("term change between region check and append must refuse");
+        BEFORE_APPEND_TEST_HOOK.with(|h| {
+            *h.borrow_mut() = None;
+        });
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_))
+                && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+            "expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG refusal, got: {err}"
+        );
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&msg),
+            Some(ProposeRefusalClass::Unavailable),
+            "refusal must be classified Unavailable: {msg}"
+        );
+        let entries_after: Vec<RaftLogEntry> = group.runtime.lock().unwrap().node.log.clone();
+        assert!(
+            !entries_after[log_len_before..]
+                .iter()
+                .any(|e| String::from_utf8_lossy(&e.command).contains("term_flip_span")),
+            "refused span batch must not have been appended to the Raft log"
+        );
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn halted_leader_refuses_span_retryably() {
+        let dir = temp_dir("halted_leader_span_retryable");
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+        );
+        let leader = leader_with_silent_peer(&dir, db.clone());
+        leader.runtime.lock().unwrap().active_apply_level = 3;
+
+        let (rule_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            assert_eq!(rt.last_region_rule_index, rule_idx);
+            assert!(rt.persisted_applied_index < rule_idx);
+            rt.apply_halted = true;
+            rt.halted_at_index = Some(rt.persisted_applied_index + 1);
+            rt.last_apply_error = Some("injected apply halt".into());
+        }
+        let log_len = leader.status().unwrap().log_len;
+
+        let span = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "halted_span".into(),
+            ..Span::default()
+        };
+        let started = Instant::now();
+        let err = leader
+            .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+            .expect_err("halted leader below last_region_rule_index must refuse span");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "halted leader must refuse at once without waiting, took {elapsed:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::ResourceExhausted(_))
+                && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+            "expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG refusal, got: {err}"
+        );
+        assert_eq!(
+            ProposeRefusalClass::of_refusal(&msg),
+            Some(ProposeRefusalClass::Unavailable),
+            "halted refusal for region check must be classified Unavailable: {msg}"
+        );
+        assert_eq!(
+            leader.status().unwrap().log_len,
+            log_len,
+            "refused span must not enter the Raft log"
+        );
+
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn election_counts_only_sql_and_http_entries() {
+        // 1. Unapplied span only -> last_region_rule_index is 0 after election.
+        {
+            let dir = temp_dir("election_region_rule_span_only");
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "unapplied_span".into(),
+                ..Span::default()
+            };
+            leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.step_down_quorum_lost();
+            }
+            let rv = leader.trigger_election().unwrap().unwrap();
+            assert!(leader.on_vote_response(
+                2,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            ));
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                0,
+                "unapplied span must leave last_region_rule_index at 0"
+            );
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Unapplied ALTER followed by unapplied span -> last_region_rule_index is ALTER's index.
+        {
+            let dir = temp_dir("election_region_rule_alter");
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            db.query("CREATE TABLE elect_t (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let (alter_idx, _, _) = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, "ALTER TABLE elect_t ADD COLUMN c String".into(), None),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "span_after_alter".into(),
+                ..Span::default()
+            };
+            let (span_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            assert!(span_idx > alter_idx);
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.step_down_quorum_lost();
+            }
+            let rv = leader.trigger_election().unwrap().unwrap();
+            assert!(leader.on_vote_response(
+                2,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            ));
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                alter_idx,
+                "unapplied ALTER must set last_region_rule_index to the ALTER's index"
+            );
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Unapplied HTTP entry followed by unapplied span -> last_region_rule_index is HTTP's index.
+        {
+            let dir = temp_dir("election_region_rule_http");
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            db.query("CREATE TABLE elect_http_t (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let http_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: base64_encode(br#"{"query":"ALTER TABLE elect_http_t ADD COLUMN c String"}"#),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            };
+            let (http_idx, _, _) = leader.propose_cmd_local(http_cmd, None).unwrap().unwrap();
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "span_after_http".into(),
+                ..Span::default()
+            };
+            let (span_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            assert!(span_idx > http_idx);
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                rt.node.step_down_quorum_lost();
+            }
+            let rv = leader.trigger_election().unwrap().unwrap();
+            assert!(leader.on_vote_response(
+                2,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            ));
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                http_idx,
+                "unapplied HTTP entry must set last_region_rule_index to the HTTP entry's index"
+            );
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 4. Unapplied entry whose log_command_head is missing -> counted as its index.
+        {
+            let dir = temp_dir("election_region_rule_unknown_head");
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let raw_idx = {
+                let mut rt = leader.runtime.lock().unwrap();
+                let idx = rt.node.propose(b"not-valid-json".to_vec()).unwrap();
+                rt.node.step_down_quorum_lost();
+                idx
+            };
+            let rv = leader.trigger_election().unwrap().unwrap();
+            assert!(leader.on_vote_response(
+                2,
+                &RequestVoteResp {
+                    term: rv.term,
+                    vote_granted: true,
+                },
+            ));
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                raw_idx,
+                "entry without a valid log_command_head must set last_region_rule_index"
+            );
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn spans_do_not_wait_for_unrelated_changes() {
+        for (label, sql) in [
+            ("alter", "ALTER TABLE unrel_t ADD COLUMN c String"),
+            ("vacuum", "VACUUM"),
+            ("grant", "GRANT WRITE ON unrel_t TO unrel_role"),
+        ] {
+            let dir = temp_dir(&format!("spans_no_wait_{label}"));
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join("db")).with_region_id("us-east-1")).unwrap(),
+            );
+            db.query("CREATE TABLE unrel_t (id Int64) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.create_role(crate::security::RoleDef {
+                role_name: "unrel_role".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: false,
+                allowed_tables: HashSet::new(),
+                api_key: Some("unrel-role-key".into()),
+                created_ns: now_unix_nanos(),
+            })
+            .unwrap();
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let (change_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_catalog_change_index,
+                change_idx
+            );
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                0,
+                "{label}: unrelated DDL must not advance last_region_rule_index"
+            );
+
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: format!("fast_span_{label}"),
+                ..Span::default()
+            };
+            let started = Instant::now();
+            let (span_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{label}: span must not wait for unrelated change"
+            );
+            assert!(span_idx > change_idx);
+
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Pending region rule without a configured local region does not hold spans.
+        {
+            let dir = temp_dir("spans_no_wait_no_region");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            let leader = leader_with_silent_peer(&dir, db.clone());
+            let (rule_idx, _, _) = leader
+                .propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(
+                        0,
+                        "SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'".into(),
+                        None,
+                    ),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                leader.runtime.lock().unwrap().last_region_rule_index,
+                0,
+                "without local_region, last_region_rule_index stays 0"
+            );
+
+            let span = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "fast_span_no_region".into(),
+                ..Span::default()
+            };
+            let started = Instant::now();
+            let (span_idx, _, _) = leader
+                .propose_cmd_local(MultiRaftCmd::from_spans(0, &[span]), None)
+                .unwrap()
+                .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "span without local region must not wait for pending region rule"
+            );
+            assert!(span_idx > rule_idx);
+
+            drop(leader);
+            drop(db);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn region_rule_classifier() {
+        let ddl = |sql: &str| {
+            may_change_region_rules(&MultiRaftCmd::execute_ddl(0, sql.into(), None))
+        };
+        let http = |method: &str, path: &str, query: &str, body: &str| {
+            may_change_region_rules(&MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: method.into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: None,
+            })
+        };
+
+        // Both SQL statements.
+        assert!(ddl("SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'"));
+        assert!(ddl("DROP GEO RESIDENCY POLICY 'acme'"));
+        assert!(ddl("DROP GEO RESIDENCY POLICY IF EXISTS 'acme'"));
+
+        // Wrapped forms (EXPLAIN ANALYZE, PREPARE, EXECUTE, JSON \u escape, percent-encoded, param_).
+        assert!(ddl("EXPLAIN ANALYZE SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'"));
+        assert!(ddl("PREPARE p AS SET GEO RESIDENCY POLICY 'acme' REGION 'eu-west-1'"));
+        assert!(ddl("EXECUTE p"));
+        assert!(http(
+            "POST",
+            "/api/v1/query",
+            "",
+            r#"{"query":"SET \u0047EO RESIDENCY POLICY 'acme' REGION 'eu-west-1'"}"#,
+        ));
+        assert!(http(
+            "POST",
+            "/",
+            "query=SET%20%47EO%20RESIDENCY%20POLICY%20'acme'%20REGION%20'eu-west-1'",
+            "",
+        ));
+        assert!(http(
+            "POST",
+            "/",
+            "query=SET%20POLICY&param_region=eu-west-1",
+            "",
+        ));
+
+        // Routes and OIDC config.
+        assert!(http(
+            "POST",
+            "/api/v1/cluster/geo/policies",
+            "",
+            r#"{"tenant_id":"acme","home_region":"eu-west-1","mode":"strict_pinned"}"#,
+        ));
+        assert!(http("DELETE", "/api/v1/cluster/geo/policies/acme", "", ""));
+        assert!(http("POST", "/api/v1/admin/oidc/config", "", r#"{"tenant_claim":"org_id"}"#));
+
+        // MCP tool calls.
+        assert!(http(
+            "POST",
+            "/mcp",
+            "",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_geo_policy","arguments":{}}}"#,
+        ));
+        assert!(http(
+            "POST",
+            "/api/v1/mcp",
+            "",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute_sql","arguments":{}}}"#,
+        ));
+
+        // Migration with the rule only in `down`.
+        assert!(http(
+            "POST",
+            "/api/v1/admin/migrations/record",
+            "",
+            r#"{"version":"v1","statements":["ALTER TABLE t ADD COLUMN c String"],"down":["DROP GEO RESIDENCY POLICY 'acme'"]}"#,
+        ));
+
+        // Undecodable HTTP body returns true.
+        assert!(may_change_region_rules(&MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: "!!!not-base64!!!".into(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        }));
+        assert!(may_change_region_rules(&MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: base64_encode(&[0xff, 0xfe]),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        }));
+
+        // Unrelated catalog changes and non-Changes commands return false.
+        assert!(!ddl("ALTER TABLE t ADD COLUMN c String"));
+        assert!(!ddl("VACUUM"));
+        assert!(!ddl("GRANT WRITE ON t TO r"));
+        assert!(!ddl("INSERT INTO t VALUES ('geo')"));
+        assert!(!http(
+            "POST",
+            "/api/v1/query",
+            "",
+            r#"{"query":"ALTER TABLE t ADD COLUMN c String"}"#,
+        ));
+        assert!(!http(
+            "POST",
+            "/api/v1/admin/migrations/record",
+            "",
+            r#"{"version":"v2","statements":["ALTER TABLE t ADD COLUMN c String"]}"#,
+        ));
+        assert!(!http("POST", "/api/v1/memories", "", r#"{"content":"geo"}"#));
+        assert!(!may_change_region_rules(&MultiRaftCmd::from_spans(0, &[Span::default()])));
+        assert!(!may_change_region_rules(&MultiRaftCmd::Noop));
     }
 
     /// A two-replica group whose leader (node 1) has appended the no-op of its term but has not
@@ -155694,6 +156520,181 @@ mod shared_refusal_tests {
                 );
                 cluster.wait_all_applied(rec.index, Duration::from_secs(10));
             }
+        }
+    }
+
+    #[test]
+    fn region_rule_held_on_leader_refuses_batch_before_log() {
+        let policy_body = br#"{"tenant_id":"acme","home_region":"eu-west-1","mode":"strict_pinned"}"#;
+        let run_case = |kind: &str, level: u32| {
+            let cluster = SrCluster::spawn_with_region(
+                &format!("region_rule_held_{kind}_l{level}"),
+                [None, None, None],
+                Some(level),
+                60_000,
+                Some("us-east-1".into()),
+            );
+            cluster.propose_span_and_verify(&format!("seed_{kind}_l{level}"), 100 + level as u64);
+
+            let li = cluster.leader_idx();
+            let leader_grp = cluster.group(li);
+            let log_len_before = leader_grp.status().unwrap().log_len;
+
+            // Hold apply on the leader so the incoming region rule enters the log without applying.
+            let hold_apply = leader_grp.apply_lock.lock().unwrap();
+
+            let router_a = cluster.router.clone();
+            let handle_a = thread::spawn(move || {
+                router_a.propose_local_http_write_quorum(
+                    0,
+                    "POST".into(),
+                    "/api/v1/cluster/geo/policies".into(),
+                    String::new(),
+                    policy_body,
+                    sr_admin_headers(),
+                    None,
+                    Duration::from_secs(10),
+                )
+            });
+
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            let log_len_with_rule = loop {
+                let st = leader_grp.status().unwrap();
+                if st.log_len > log_len_before {
+                    let rt = leader_grp.runtime.lock().unwrap();
+                    if rt.last_region_rule_index > rt.persisted_applied_index {
+                        break st.log_len;
+                    }
+                }
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "{kind} level {level}: timed out waiting for policy entry to enter leader log"
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+
+            let router_b = cluster.router.clone();
+            let kind_owned = kind.to_string();
+            let handle_b = thread::spawn(move || {
+                if kind_owned == "span" {
+                    let mut attrs = BTreeMap::new();
+                    attrs.insert("org_id".into(), JsonValue::String("acme".into()));
+                    let seq = 200 + level as u64;
+                    let sp = Span {
+                        trace_id: TraceId::from_hex(&format!("{seq:032x}")).unwrap(),
+                        span_id: SpanId::from_hex(&format!("{seq:016x}")).unwrap(),
+                        name: format!("acme_span_l{level}"),
+                        start_ns: 1_770_000_000_000_000_000 + seq,
+                        end_ns: 1_770_000_000_000_001_000 + seq,
+                        attributes: attrs,
+                        ..Span::default()
+                    };
+                    router_b.propose_span_batch_quorum(0, vec![sp], Duration::from_secs(10))
+                } else {
+                    let seq = 300 + level as u64;
+                    let sc = crate::model::eval::EvalScore {
+                        score_id: format!("acme_score_l{level}"),
+                        trace_id: TraceId::from_hex(&format!("{seq:032x}")).unwrap(),
+                        span_id: None,
+                        name: "quality".into(),
+                        value_num: Some(0.9),
+                        value_bool: None,
+                        value_cat: None,
+                        source: crate::model::eval::ScoreSource::Api,
+                        evaluator_version: String::new(),
+                        rationale: String::new(),
+                        experiment_id: String::new(),
+                        dataset_item_id: String::new(),
+                        created_ns: 1_770_000_000_000_000_000 + seq,
+                        version_ns: 1_770_000_000_000_000_000 + seq,
+                    };
+                    router_b.propose_score_batch_quorum_scoped(
+                        0,
+                        vec![sc],
+                        None,
+                        Some("acme".into()),
+                        Duration::from_secs(10),
+                    )
+                }
+            });
+
+            thread::sleep(Duration::from_millis(500));
+            assert_eq!(
+                leader_grp.status().unwrap().log_len,
+                log_len_with_rule,
+                "{kind} level {level}: batch must wait while region rule is unapplied"
+            );
+
+            drop(hold_apply);
+            cluster.node(li).manager().notify_applier();
+
+            let rule_rec = handle_a
+                .join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{kind} level {level}: policy write failed: {e:?}"));
+            assert_eq!(
+                rule_rec.http_status,
+                Some(201),
+                "{kind} level {level}: expected 201 for geo policy set: {rule_rec:?}"
+            );
+            cluster.wait_all_applied(rule_rec.index, Duration::from_secs(10));
+
+            let err = handle_b
+                .join()
+                .unwrap()
+                .expect_err(&format!("{kind} level {level}: acme batch must be refused"));
+            assert_eq!(
+                err.http_status(),
+                403,
+                "{kind} level {level}: expected 403 refusal, got {err:?}"
+            );
+            assert!(
+                matches!(err, DbError::PermissionDenied(_))
+                    && err.to_string().contains("geo_residency_violation"),
+                "{kind} level {level}: expected geo_residency_violation PermissionDenied, got {err:?}"
+            );
+            assert_eq!(
+                leader_grp.status().unwrap().log_len,
+                log_len_with_rule,
+                "{kind} level {level}: refused batch must not grow the Raft log"
+            );
+            cluster.assert_no_stop_no_copy();
+
+            // A span for an unaffected tenant (`other`) still reaches all three replicas.
+            let mut other_attrs = BTreeMap::new();
+            other_attrs.insert("org_id".into(), JsonValue::String("other".into()));
+            let other_seq = 400 + level as u64;
+            let other_name = format!("other_{kind}_l{level}");
+            let other_span = Span {
+                trace_id: TraceId::from_hex(&format!("{other_seq:032x}")).unwrap(),
+                span_id: SpanId::from_hex(&format!("{other_seq:016x}")).unwrap(),
+                name: other_name.clone(),
+                start_ns: 1_770_000_000_000_000_000 + other_seq,
+                end_ns: 1_770_000_000_000_001_000 + other_seq,
+                attributes: other_attrs,
+                ..Span::default()
+            };
+            let other_rec = cluster
+                .router
+                .propose_span_batch_quorum(0, vec![other_span], Duration::from_secs(10))
+                .unwrap_or_else(|e| panic!("{kind} level {level}: other span write failed: {e:?}"));
+            cluster.wait_all_applied(other_rec.index, Duration::from_secs(10));
+            let sql = format!("SELECT count() FROM spans WHERE name = '{other_name}'");
+            for i in 0..3 {
+                assert_eq!(
+                    sr_query_count(cluster.db(i), &sql),
+                    1,
+                    "{kind} level {level}: node {i} missing span for tenant other"
+                );
+            }
+            cluster.assert_no_stop_no_copy();
+        };
+
+        for level in [1u32, 2, 3] {
+            run_case("span", level);
+        }
+        for level in [2u32, 3] {
+            run_case("score", level);
         }
     }
 }
