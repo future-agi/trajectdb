@@ -13,10 +13,16 @@ export interface BatchSpanProcessorOptions {
     maxBatchSize?: number;
     flushIntervalMs?: number;
     maxQueueSize?: number;
+    maxBatchAgeMs?: number;
     onDrop?: (span: SpanPayload) => void;
     onExportError?: (batch: SpanPayload[], error: unknown) => void;
 }
 export interface TrajectClientOptions {
+    /**
+     * TrajectDB server base URL (default `"http://127.0.0.1:4318"`).
+     * HTTP 307 and 308 redirects are followed only to the same host name and
+     * never from `https` to `http`; all other redirects are refused.
+     */
     baseUrl?: string;
     apiKey?: string;
     timeoutMs?: number;
@@ -26,13 +32,20 @@ export interface TrajectClientOptions {
     caCertPath?: string;
     clientCertPath?: string;
     clientKeyPath?: string;
+    caCertPem?: string | Buffer;
+    clientCertPem?: string | Buffer;
+    clientKeyPem?: string | Buffer;
     rejectUnauthorized?: boolean;
     batchExport?: boolean;
     batchSize?: number;
     batchFlushMs?: number;
     maxQueueSize?: number;
+    maxBatchAgeMs?: number;
     onDrop?: (span: SpanPayload) => void;
     onExportError?: (batch: SpanPayload[], error: unknown) => void;
+}
+export interface RequestWriteOptions {
+    idempotencyKey?: string;
 }
 export interface SpanPayload {
     trace_id: string;
@@ -403,17 +416,29 @@ export declare class BatchSpanProcessor {
     private readonly maxBatchSize;
     private readonly flushIntervalMs;
     private readonly maxQueueSize;
+    private readonly maxBatchAgeMs;
     private readonly onDrop?;
     private readonly onExportError?;
     private readonly queue;
+    private enqueuedCount;
+    private finishedCount;
+    private readonly flushWaiters;
+    private pendingBatch?;
+    private outageAttempt;
+    private outageUntilMs;
     private timer?;
     private activeDrain?;
     private activeAbort?;
     private closed;
+    private aborted;
     exportedSpans: number;
     droppedSpans: number;
     failedSpans: number;
     constructor(client: TrajectClient, opts?: BatchSpanProcessorOptions);
+    private markFinished;
+    private parseSpansForCallback;
+    private notifyExportErrorRaw;
+    private expirePendingBatchIfAgedOut;
     get exported_spans(): number;
     get dropped_spans(): number;
     get failed_spans(): number;
@@ -421,7 +446,7 @@ export declare class BatchSpanProcessor {
     private notifyExportError;
     enqueue(span: SpanPayload): boolean;
     private triggerDrain;
-    flush(timeoutMs?: number): Promise<void>;
+    flush(timeoutMs?: number): Promise<boolean>;
     close(timeoutMs?: number): Promise<void>;
     shutdown(timeoutMs?: number): Promise<void>;
 }
@@ -432,33 +457,54 @@ export declare class TrajectClient {
     private readonly maxRetries;
     private readonly backoffBaseMs;
     private readonly backoffMaxMs;
-    private readonly httpAgent?;
-    private readonly httpsAgent?;
+    private readonly tlsConfig;
+    private httpAgent?;
+    private httpsAgent?;
     readonly batchProcessor?: BatchSpanProcessor;
     constructor(opts?: TrajectClientOptions);
+    private buildHttpsAgent;
+    private getAgentForProtocol;
     get failedSpans(): number;
     get droppedSpans(): number;
     enqueueSpan(span: SpanPayload): boolean;
+    /** @internal */
+    get _maxRetries(): number;
+    /** @internal */
+    get _backoffBaseMs(): number;
+    /** @internal */
+    get _backoffMaxMs(): number;
+    /**
+     * Close the client. When `batchExport: true` is enabled, initiates a bounded
+     * flush of queued spans and destroys HTTP agents after the flush finishes.
+     * Prefer `await client.closeAsync()` when you want to await flush completion.
+     */
     close(): void;
     closeAsync(timeoutMs?: number): Promise<void>;
     /** @internal */
     _ingestSpansInternal(spans: SpanPayload[], opts?: {
+        idempotencyKey?: string;
+        signal?: AbortSignal;
+        timeoutMs?: number;
+    }): Promise<Record<string, unknown>>;
+    /** @internal */
+    _ingestSpansRawInternal(rawJson: string, opts?: {
+        idempotencyKey?: string;
         signal?: AbortSignal;
         timeoutMs?: number;
     }): Promise<Record<string, unknown>>;
     private requestRaw;
     health(): Promise<Record<string, unknown>>;
-    ingestSpan(span: SpanPayload): Promise<Record<string, unknown>>;
-    ingestSpans(spans: SpanPayload[]): Promise<Record<string, unknown>>;
-    ingestOtlpJson(otlp: Record<string, unknown>): Promise<Record<string, unknown>>;
-    logVoiceSession(session: Record<string, unknown>): Promise<Record<string, unknown>>;
-    logVoiceTurn(turn: Record<string, unknown>): Promise<Record<string, unknown>>;
-    logSensorFrame(frame: Record<string, unknown>): Promise<Record<string, unknown>>;
-    query<Row = Record<string, unknown>>(sql: string): Promise<QueryResponse<Row>>;
+    ingestSpan(span: SpanPayload, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    ingestSpans(spans: SpanPayload[], opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    ingestOtlpJson(otlp: Record<string, unknown>, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    logVoiceSession(session: Record<string, unknown>, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    logVoiceTurn(turn: Record<string, unknown>, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    logSensorFrame(frame: Record<string, unknown>, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    query<Row = Record<string, unknown>>(sql: string, opts?: RequestWriteOptions): Promise<QueryResponse<Row>>;
     queryArrowIpc(sql: string): Promise<Buffer>;
     exportParquet(sql: string, outPath?: string): Promise<Buffer>;
-    flush(): Promise<Record<string, unknown>>;
-    mcpCall(toolName: string, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
+    flush(opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
+    mcpCall(toolName: string, args?: Record<string, unknown>, opts?: RequestWriteOptions): Promise<Record<string, unknown>>;
     scanMerklePii(opts?: MerklePiiScanOptions): Promise<Record<string, unknown>>;
     scanMerklePatterns(patterns: string[], opts?: MerklePatternScanOptions): Promise<Record<string, unknown>>;
     searchMerkleBm25(query: string, opts?: MerkleBm25Options): Promise<Record<string, unknown>>;
