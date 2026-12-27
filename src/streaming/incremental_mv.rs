@@ -2786,6 +2786,7 @@ impl CompiledRollupView {
                 in_ver,
                 marker_bucket,
                 record_live_during_fill,
+                (span.cost_provenance, pricing_hash),
             );
             return;
         }
@@ -2870,6 +2871,7 @@ impl CompiledRollupView {
                     in_ver,
                     marker_bucket,
                     record_live_during_fill,
+                    (span.cost_provenance, pricing_hash),
                 );
                 return;
             }
@@ -2901,6 +2903,7 @@ impl CompiledRollupView {
                     in_ver,
                     marker_bucket,
                     record_live_during_fill,
+                    (span.cost_provenance, pricing_hash),
                 );
                 return;
             }
@@ -2941,6 +2944,7 @@ impl CompiledRollupView {
                 in_ver,
                 marker_bucket,
                 record_live_during_fill,
+                (span.cost_provenance, pricing_hash),
             );
             return;
         }
@@ -3135,14 +3139,25 @@ fn keep_replacement(
     version: u64,
     bucket_start_ns: u64,
     record_live_during_fill: bool,
+    cost_meta: (crate::model::span::CostProvenance, Option<u64>),
 ) {
-    if (replaced_bucket.is_some() || version > 0 || record_live_during_fill)
+    let only_live_during_fill =
+        record_live_during_fill && replaced_bucket.is_none() && version == 0;
+    if (replaced_bucket.is_some() || version > 0 || only_live_during_fill)
         && let Some(lk) = lww_key
     {
-        st.insert_seen(
-            lk.clone(),
-            RollupSeenRecord::without_contribution(version, false, bucket_start_ns),
-        );
+        let rec = if only_live_during_fill {
+            RollupSeenRecord::without_contribution_with_cost_meta(
+                version,
+                false,
+                bucket_start_ns,
+                cost_meta.0,
+                cost_meta.1,
+            )
+        } else {
+            RollupSeenRecord::without_contribution(version, false, bucket_start_ns)
+        };
+        st.insert_seen(lk.clone(), rec);
     }
 }
 
@@ -8358,6 +8373,240 @@ mod record_store_tests {
             .unwrap();
             eng.finish_backfill(&fill).unwrap();
             assert!(eng.query_rollup("v_standalone", "", None, &[]).is_ok());
+        }
+    }
+
+    #[test]
+    fn fill_keeps_live_dropped_span_preserves_cost_meta_across_all_four_exits() {
+        const MIN: u64 = 60 * SEC;
+        let bucket_of = |minute: u64| ((BASE_NS + minute * MIN) / MIN) * MIN;
+        let make_def = |name: &str, group_by: &[&str]| RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: MIN,
+            group_by_fields: group_by.iter().map(|s| s.to_string()).collect(),
+            where_filters: vec![RollupFilter::Gt {
+                field: "cost_usd".into(),
+                value: 0.01,
+            }],
+            metrics: vec![RollupMetricSpec::max("cost_usd")],
+            max_groups_per_view: 2,
+            created_ns: 0,
+        };
+        let explicit_v0 = |id: u64, minute: u64, model: &str, cost: f64| -> Span {
+            let mut sp = span(id, minute * 60, model, cost, 0, false);
+            sp.attributes.remove("_version");
+            sp.cost_provenance = crate::model::span::CostProvenance::ExplicitLevel2;
+            sp
+        };
+
+        // Exit 1: before retained_from (`bucket_start_ns < rf`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(make_def("v_before_rf", &[])).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 2, "m1", 0.50),
+                    explicit_v0(2, 3, "m1", 0.60),
+                    explicit_v0(3, 4, "m1", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(3)));
+                assert_eq!(st.buckets.len(), 2);
+            }
+            let live = explicit_v0(10, 1, "m1", 0.02);
+            let mut live_auto = explicit_v0(11, 1, "m1", 0.02);
+            live_auto.cost_provenance = crate::model::span::CostProvenance::AutoEstimated;
+            live_auto.input_tokens = 100;
+            live_auto.output_tokens = 50;
+            feed(&eng, &[live.clone(), live_auto.clone()]);
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(!st.dropped_old_bucket);
+                assert_eq!(st.cardinality_overflow_drops, 0);
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("before retained_from live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+                assert!(rec.pricing_hash.is_none());
+                let rec_auto = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live_auto))
+                    .expect("before retained_from auto span recorded");
+                assert_eq!(
+                    rec_auto.cost_provenance,
+                    crate::model::span::CostProvenance::AutoEstimated
+                );
+                assert!(rec_auto.pricing_hash.is_some());
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(10, 1, "m1", 0.03), live_auto]);
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            let qr = eng
+                .query_rollup("v_before_rf", "", None, &[])
+                .expect("before retained_from resend must still answer");
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.buckets_scanned, 2);
+            assert_eq!(qr.rows[0].max("max_cost_usd"), Some(0.70));
+        }
+
+        // Exit 2: older than kept buckets (`oldest_ts > bucket_start_ns`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng.begin_backfill(make_def("v_older_kept", &[])).unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 1, "m1", 0.50),
+                    explicit_v0(2, 3, "m1", 0.60),
+                    explicit_v0(3, 4, "m1", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(2)));
+                assert!(!st.dropped_old_bucket);
+            }
+            let live = explicit_v0(20, 2, "m1", 0.02);
+            feed(&eng, std::slice::from_ref(&live));
+            {
+                let st = fill.view.state.read().unwrap();
+                assert!(st.dropped_old_bucket, "must take older-than-kept exit");
+                assert_eq!(st.cardinality_overflow_drops, 0);
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("older-than-kept live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(20, 2, "m1", 0.03)]);
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            let qr = eng
+                .query_rollup("v_older_kept", "", None, &[])
+                .expect("older-than-kept resend must still answer");
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.buckets_scanned, 2);
+            assert_eq!(qr.rows[0].max("max_cost_usd"), Some(0.70));
+        }
+
+        // Exit 3: evicted oldest bucket (`oldest_ts == bucket_start_ns`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(make_def("v_evicted_bucket", &["model"]))
+                .unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 1, "m0", 0.50),
+                    explicit_v0(2, 3, "m1", 0.60),
+                    explicit_v0(3, 4, "m1", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(2)));
+                assert_eq!(st.buckets.len(), 2);
+            }
+            let live = explicit_v0(30, 3, "m2", 0.02);
+            feed(&eng, std::slice::from_ref(&live));
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(
+                    st.retained_from_bucket_ns,
+                    Some(bucket_of(4)),
+                    "must take evicted-bucket exit"
+                );
+                assert_eq!(st.buckets.len(), 1);
+                assert!(!st.dropped_old_bucket);
+                assert_eq!(st.cardinality_overflow_drops, 0);
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("evicted-bucket live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(30, 3, "m2", 0.03)]);
+            assert!(!fill.view.state.read().unwrap().stale_non_retractable);
+            let qr = eng
+                .query_rollup("v_evicted_bucket", "", None, &[])
+                .expect("evicted-bucket resend must still answer");
+            assert_eq!(qr.rows.len(), 1);
+            assert_eq!(qr.buckets_scanned, 1);
+            assert_eq!(qr.rows[0].max("max_cost_usd"), Some(0.70));
+        }
+
+        // Exit 4: view full / MAX_GROUPS overflow (`exceeds_view`).
+        {
+            let eng = IncrementalRollupEngine::new();
+            let fill = eng
+                .begin_backfill(make_def("v_full_overflow", &["model"]))
+                .unwrap();
+            eng.mark_fill_keeps_live(&fill).unwrap();
+            eng.backfill_batch(
+                &fill,
+                &[
+                    explicit_v0(1, 1, "m0", 0.50),
+                    explicit_v0(2, 4, "m1", 0.60),
+                    explicit_v0(3, 4, "m2", 0.70),
+                ],
+            )
+            .unwrap();
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(st.retained_from_bucket_ns, Some(bucket_of(2)));
+                assert_eq!(st.buckets.len(), 1);
+                assert_eq!(st.cardinality_overflow_drops, 0);
+            }
+            let live = explicit_v0(40, 4, "m3", 0.02);
+            feed(&eng, std::slice::from_ref(&live));
+            {
+                let st = fill.view.state.read().unwrap();
+                assert_eq!(
+                    st.cardinality_overflow_drops, 1,
+                    "must take MAX_GROUPS overflow exit"
+                );
+                let rec = st
+                    .seen
+                    .get(&encode_rollup_lww_key(&live))
+                    .expect("overflow live span recorded");
+                assert_eq!(
+                    rec.cost_provenance,
+                    crate::model::span::CostProvenance::ExplicitLevel2
+                );
+            }
+            eng.finish_backfill(&fill).unwrap();
+            feed(&eng, &[explicit_v0(40, 4, "m3", 0.03)]);
+            assert!(
+                !fill.view.state.read().unwrap().stale_non_retractable,
+                "overflow resend must not poison stale_non_retractable"
+            );
+            let err = eng
+                .query_rollup("v_full_overflow", "", None, &[])
+                .expect_err("overflow view reports incomplete");
+            assert!(err.to_string().contains("incomplete"), "got: {err}");
+            assert!(!err.to_string().contains("non-retractable"), "got: {err}");
         }
     }
 
