@@ -848,10 +848,12 @@ pub const LEVEL_SPAN_POLICY_BEFORE_PREFILTER: u32 = 3;
 
 /// First level at which Multi-Raft apply slices matching source rows by `LIMIT`/`OFFSET` before
 /// select-list projection in `finish_select_with_scratch`, resolves schema-qualified
-/// `db.table.col` / `public.table.col` column prefixes, and applies exact-case single-table
-/// column-pruning and top-k qualifier guards during replicated SQL DML. Below it, replicated SQL
-/// DML preserves `v1.13.2` (level-2) behavior, while direct queries and standalone migrations
-/// without a lower apply-level scope always use level-3 semantics.
+/// `db.table.col` / `public.table.col` column prefixes (and strips `<db>.<table>.` / `<table>.`
+/// column prefixes from span `DELETE FROM` and `ALTER TABLE ... DELETE WHERE` predicates while
+/// preserving lambda parameters), and applies exact-case single-table column-pruning and top-k
+/// qualifier guards during replicated SQL DML. Below it, replicated SQL DML preserves `v1.13.2`
+/// (level-2) behavior, while direct queries and standalone migrations without a lower apply-level
+/// scope always use level-3 semantics.
 pub const LEVEL_PRE_PROJECTION_LIMIT: u32 = 3;
 
 /// First level at which Multi-Raft apply adopts the updated dictionary semantics:
@@ -1850,10 +1852,11 @@ pub(crate) fn legacy_merge_combinator_check_active() -> bool {
 }
 
 /// Returns `true` when level-3 pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified
-/// `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards must keep
-/// pre-level-3 replicated SQL DML parity on this thread or on a scoped worker executing on its
-/// behalf. Direct queries, standalone migrations (without a lower apply-level scope), and level-3+
-/// replicated apply always return `false`.
+/// `db.table.col` prefix resolution (including table- and database-qualified column prefixes in
+/// span `DELETE FROM` and `ALTER TABLE ... DELETE WHERE` predicates), and single-table
+/// case-variant pruning/top-k guards must keep pre-level-3 replicated SQL DML parity on this
+/// thread or on a scoped worker executing on its behalf. Direct queries, standalone migrations
+/// (without a lower apply-level scope), and level-3+ replicated apply always return `false`.
 #[inline]
 pub(crate) fn legacy_pre_projection_limit_active() -> bool {
     !apply_semantics_at_least(LEVEL_PRE_PROJECTION_LIMIT)

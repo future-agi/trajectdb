@@ -1465,3 +1465,202 @@ fn migration_file_refuses_dml_search_predicates_and_resumes_past_it() {
         String::from_utf8_lossy(&r_rb.body)
     );
 }
+
+fn seed_qualified_delete_spans(db: &TrajectDb, flush: bool, s1_tag: &str) -> TraceId {
+    let tid1 = TraceId::new_random();
+    let mut s1 = mk_span_with_tid(tid1, "u1", "s1", 1_700_000_001_000_000_000);
+    s1.input_tokens = 1200;
+    s1.tags = vec![s1_tag.to_string()];
+    s1.attributes
+        .insert("environment".into(), JsonValue::String("prod".into()));
+    s1.attributes
+        .insert("region".into(), JsonValue::String("us".into()));
+
+    let mut s2 = mk_span("u2", "s2", 1_700_000_002_000_000_000);
+    s2.input_tokens = 60;
+    s2.tags = vec!["other_2".to_string()];
+    s2.attributes
+        .insert("region".into(), JsonValue::String("eu".into()));
+
+    let mut s3 = mk_span("u2", "s3", 1_700_000_003_000_000_000);
+    s3.input_tokens = 60;
+    s3.tags = vec!["other_3".to_string()];
+
+    db.ingest_span(s1).unwrap();
+    db.ingest_span(s2).unwrap();
+    db.ingest_span(s3).unwrap();
+    if flush {
+        db.flush().unwrap();
+    }
+    tid1
+}
+
+#[test]
+fn span_qualified_name_delete_and_alter_flushed_unflushed_and_restart() {
+    for flush in [false, true] {
+        for use_alter in [false, true] {
+            let mode = format!("flush={flush},alter={use_alter}");
+
+            // Every table- and database-qualified predicate case (plus bracket/arrow/mapContains/OR).
+            let cases: Vec<(&str, i64, Vec<&str>)> = vec![
+                ("spans.environment IS NULL", 2, vec!["s1"]),
+                ("default.spans.environment IS NULL", 2, vec!["s1"]),
+                ("spans.attributes.environment IS NULL", 2, vec!["s1"]),
+                ("coalesce(spans.attributes.environment, '') = ''", 2, vec!["s1"]),
+                ("NOT mapContains(spans.attrs_string, 'environment')", 2, vec!["s1"]),
+                ("spans.user_id IS NULL", 0, vec!["s1", "s2", "s3"]),
+                ("spans.user_id = 'u1'", 1, vec!["s2", "s3"]),
+                ("spans.input_tokens > '500'", 1, vec!["s2", "s3"]),
+                ("spans.attributes.region IS NULL OR spans.name = 's1'", 2, vec!["s2"]),
+                ("spans.attributes['region'] IS NULL", 1, vec!["s1", "s2"]),
+                ("spans.attributes->'region' IS NULL", 1, vec!["s1", "s2"]),
+                ("NOT mapContains(spans.attrs_string, 'region')", 1, vec!["s1", "s2"]),
+                ("arrayExists(name -> name = spans.name, tags)", 0, vec!["s1", "s2", "s3"]),
+                ("arrayExists(span_id -> span_id = spans.id, tags)", 0, vec!["s1", "s2", "s3"]),
+                ("arrayExists(user_id -> user_id = spans.end_user_id, tags)", 0, vec!["s1", "s2", "s3"]),
+            ];
+
+            for (case_idx, (pred, want_removed, want_remaining)) in cases.into_iter().enumerate() {
+                let tmp = TempDirGuard::new(&format!("tdb_qnd_{flush}_{use_alter}_{case_idx}"));
+                let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                let _tid1 = seed_qualified_delete_spans(&db, flush, "other_1");
+
+                let sql = if use_alter {
+                    format!("ALTER TABLE spans DELETE WHERE {pred}")
+                } else {
+                    format!("DELETE FROM spans WHERE {pred}")
+                };
+                let res = db
+                    .query(&sql)
+                    .unwrap_or_else(|e| panic!("[{mode}] `{sql}` failed: {e}"));
+                let removed = res.rows[0][1].as_i64().unwrap();
+                assert_eq!(removed, want_removed, "[{mode}] `{sql}` affected mismatch");
+                let want: Vec<String> = want_remaining.iter().map(|s| (*s).to_string()).collect();
+                assert_eq!(
+                    col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+                    want,
+                    "[{mode}] `{sql}` remaining rows mismatch before restart"
+                );
+
+                // Verify durability and replay across a full database restart.
+                drop(db);
+                let reopened = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                assert_eq!(
+                    col_strings(&reopened, "SELECT name FROM spans ORDER BY name"),
+                    want,
+                    "[{mode}] `{sql}` remaining rows mismatch after restart"
+                );
+            }
+
+            // Trace-id qualified delete (`spans.trace_id = '<trace of s1>'`).
+            {
+                let tmp = TempDirGuard::new(&format!("tdb_qnd_tid_{flush}_{use_alter}"));
+                let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                let tid1 = seed_qualified_delete_spans(&db, flush, "other_1");
+                let pred = format!("spans.trace_id = '{}'", tid1.to_hex());
+                let sql = if use_alter {
+                    format!("ALTER TABLE spans DELETE WHERE {pred}")
+                } else {
+                    format!("DELETE FROM spans WHERE {pred}")
+                };
+                let removed = db.query(&sql).unwrap().rows[0][1].as_i64().unwrap();
+                assert_eq!(removed, 1, "[{mode}] `{sql}` must remove 1");
+                let want = vec!["s2".to_string(), "s3".to_string()];
+                assert_eq!(col_strings(&db, "SELECT name FROM spans ORDER BY name"), want);
+                drop(db);
+                let reopened = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                assert_eq!(col_strings(&reopened, "SELECT name FROM spans ORDER BY name"), want);
+            }
+
+            // Lambda with non-shadowing parameter strips `spans.name` and deletes matching span,
+            // while shadowing parameter `name` removes 0 even when tags match.
+            {
+                let tmp = TempDirGuard::new(&format!("tdb_qnd_lam_{flush}_{use_alter}"));
+                let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                let _tid1 = seed_qualified_delete_spans(&db, flush, "s1");
+
+                let shadow_sql = if use_alter {
+                    "ALTER TABLE spans DELETE WHERE arrayExists(name -> name = spans.name, tags)"
+                } else {
+                    "DELETE FROM spans WHERE arrayExists(name -> name = spans.name, tags)"
+                };
+                let removed_shadow = db.query(shadow_sql).unwrap().rows[0][1].as_i64().unwrap();
+                assert_eq!(removed_shadow, 0, "[{mode}] shadowed lambda must remove 0");
+                assert_eq!(
+                    col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+                    vec!["s1", "s2", "s3"]
+                );
+
+                let match_sql = if use_alter {
+                    "ALTER TABLE spans DELETE WHERE arrayExists(t -> t = spans.name, tags)"
+                } else {
+                    "DELETE FROM spans WHERE arrayExists(t -> t = spans.name, tags)"
+                };
+                let removed_match = db.query(match_sql).unwrap().rows[0][1].as_i64().unwrap();
+                assert_eq!(removed_match, 1, "[{mode}] non-shadowed lambda must remove s1");
+                let want = vec!["s2".to_string(), "s3".to_string()];
+                assert_eq!(col_strings(&db, "SELECT name FROM spans ORDER BY name"), want);
+                drop(db);
+                let reopened = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                assert_eq!(col_strings(&reopened, "SELECT name FROM spans ORDER BY name"), want);
+            }
+
+            // Invalid numeric literal error parity: `spans.input_tokens > 'abc'` gives the exact
+            // error of bare `input_tokens > 'abc'` and removes 0 spans.
+            {
+                let tmp = TempDirGuard::new(&format!("tdb_qnd_numerr_{flush}_{use_alter}"));
+                let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                let _tid1 = seed_qualified_delete_spans(&db, flush, "other_1");
+
+                let (bare_sql, qual_sql) = if use_alter {
+                    (
+                        "ALTER TABLE spans DELETE WHERE input_tokens > 'abc'",
+                        "ALTER TABLE spans DELETE WHERE spans.input_tokens > 'abc'",
+                    )
+                } else {
+                    (
+                        "DELETE FROM spans WHERE input_tokens > 'abc'",
+                        "DELETE FROM spans WHERE spans.input_tokens > 'abc'",
+                    )
+                };
+                let bare_err = db
+                    .query(bare_sql)
+                    .expect_err("bare invalid numeric comparison must fail")
+                    .to_string();
+                let qual_err = db
+                    .query(qual_sql)
+                    .expect_err("qualified invalid numeric comparison must fail")
+                    .to_string();
+                assert_eq!(
+                    qual_err, bare_err,
+                    "[{mode}] `{qual_sql}` error must match `{bare_sql}`"
+                );
+                let want = vec!["s1".to_string(), "s2".to_string(), "s3".to_string()];
+                assert_eq!(col_strings(&db, "SELECT name FROM spans ORDER BY name"), want);
+                drop(db);
+                let reopened = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+                assert_eq!(col_strings(&reopened, "SELECT name FROM spans ORDER BY name"), want);
+            }
+        }
+
+        // `ALTER TABLE observations` (and `default.observations`) with `observations.` prefix.
+        for (alias_idx, sql) in [
+            "ALTER TABLE observations DELETE WHERE observations.environment IS NULL",
+            "ALTER TABLE default.observations DELETE WHERE default.observations.environment IS NULL",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tmp = TempDirGuard::new(&format!("tdb_qnd_obs_{flush}_{alias_idx}"));
+            let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+            let _tid1 = seed_qualified_delete_spans(&db, flush, "other_1");
+            let removed = db.query(sql).unwrap().rows[0][1].as_i64().unwrap();
+            assert_eq!(removed, 2, "flush={flush} `{sql}` must remove 2");
+            let want = vec!["s1".to_string()];
+            assert_eq!(col_strings(&db, "SELECT name FROM spans ORDER BY name"), want);
+            drop(db);
+            let reopened = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+            assert_eq!(col_strings(&reopened, "SELECT name FROM spans ORDER BY name"), want);
+        }
+    }
+}

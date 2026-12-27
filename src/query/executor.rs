@@ -27633,7 +27633,7 @@ fn resolve_builtin_ext_value(
     JsonValue::Null
 }
 
-fn canonical_span_alias(bare: &str) -> Option<&'static str> {
+pub(crate) fn canonical_span_alias(bare: &str) -> Option<&'static str> {
     match bare.to_ascii_lowercase().as_str() {
         "start_time" => Some("start_ns"),
         "end_time" => Some("end_ns"),
@@ -144841,6 +144841,129 @@ mod tests {
             .map(|r| r[0].as_i64().unwrap())
             .collect();
         assert_eq!(remaining, vec![2], "level-1 replicated DELETE must preserve Array(Int64) subscript binding");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_span_qualified_null_delete_follows_apply_level_and_migration() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let dir = test_temp_dir("apply_level_span_qualified_null_delete");
+        let mig_dir = dir.join("migrations");
+        std::fs::create_dir_all(&mig_dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+
+        let seed_three = || {
+            let _ = db.query("DELETE FROM spans");
+            let mut s1 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s1".to_string(),
+                user_id: "u1".to_string(),
+                input_tokens: 1200,
+                start_ns: 1_700_000_001_000_000_000,
+                end_ns: 1_700_000_001_000_001_000,
+                ..Span::default()
+            };
+            s1.attributes
+                .insert("environment".into(), JsonValue::String("prod".into()));
+            let s2 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s2".to_string(),
+                user_id: "u2".to_string(),
+                input_tokens: 60,
+                start_ns: 1_700_000_002_000_000_000,
+                end_ns: 1_700_000_002_000_001_000,
+                ..Span::default()
+            };
+            let s3 = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "s3".to_string(),
+                user_id: "u2".to_string(),
+                input_tokens: 60,
+                start_ns: 1_700_000_003_000_000_000,
+                end_ns: 1_700_000_003_000_001_000,
+                ..Span::default()
+            };
+            db.ingest_span(s1).unwrap();
+            db.ingest_span(s2).unwrap();
+            db.ingest_span(s3).unwrap();
+        };
+
+        let remaining_names = || -> Vec<String> {
+            db.query("SELECT name FROM spans ORDER BY name")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let run_delete = |sql: &str| -> i64 {
+            db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+        };
+
+        for (stmt_idx, sql) in [
+            "DELETE FROM spans WHERE spans.environment IS NULL",
+            "ALTER TABLE spans DELETE WHERE spans.environment IS NULL",
+            "ALTER TABLE observations DELETE WHERE observations.environment IS NULL",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base_idx = 700 + (stmt_idx as u64) * 10;
+            // Level 1 and level 2 replicated log entries keep v1.13.2 semantics (remove all 3).
+            for level in [1u32, 2u32] {
+                seed_three();
+                let removed = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    base_idx + u64::from(level),
+                    || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        run_delete(sql)
+                    },
+                );
+                assert_eq!(removed, 3, "level {level} log entry `{sql}` must remove 3");
+                assert!(
+                    remaining_names().is_empty(),
+                    "level {level} log entry `{sql}` must leave 0 spans"
+                );
+            }
+
+            // Level 3 replicated log entry strips the table prefix (removes 2, keeps s1).
+            seed_three();
+            let removed_l3 =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, base_idx + 3, || {
+                    let _lvl = ApplyLevelScope::enter(3);
+                    run_delete(sql)
+                });
+            assert_eq!(removed_l3, 2, "level 3 log entry `{sql}` must remove 2");
+            assert_eq!(remaining_names(), vec!["s1".to_string()]);
+
+            // Standalone migration scope removes 2, keeping s1.
+            seed_three();
+            let removed_mig = {
+                let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                run_delete(sql)
+            };
+            assert_eq!(removed_mig, 2, "migration `{sql}` must remove 2");
+            assert_eq!(remaining_names(), vec!["s1".to_string()]);
+        }
+
+        // File-based migration directory run also removes 2 and keeps s1.
+        seed_three();
+        std::fs::write(
+            mig_dir.join("0001_delete_spans_null_env.sql"),
+            "DELETE FROM spans WHERE spans.environment IS NULL;
+",
+        )
+        .unwrap();
+        db.apply_migrations_dir(&mig_dir, None).unwrap();
+        assert_eq!(remaining_names(), vec!["s1".to_string()]);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
