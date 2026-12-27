@@ -2131,7 +2131,7 @@ fn test_wan_delete_user_and_part_in_one_sync_keeps_deleted_fields_empty() {
         us_db,
         us_mesh,
         eu_db,
-        _eu_mesh,
+        eu_mesh: _eu_mesh,
     } = two_region_meshes(&dir, us_db);
     let eu = RegionId::new("eu-west-1").unwrap();
 

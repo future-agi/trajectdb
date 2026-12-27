@@ -364,6 +364,17 @@ pub fn raft_snapshot_span_export_conflicts_total() -> u64 {
 
 const RAFT_APPLY_STATEMENT_STRIDE: u32 = 1024;
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_AFTER_PERSIST_APPLY_LEVEL_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn take_fail_after_persist_apply_level_for_test() -> bool {
+    FAIL_AFTER_PERSIST_APPLY_LEVEL_FOR_TEST.with(|flag| flag.replace(false))
+}
+
 std::thread_local! {
     static CURRENT_RAFT_APPLY_ENTRY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
@@ -13984,7 +13995,7 @@ impl ShardRaftGroup {
     /// then update the runtime. Never lowers a shard already at or above `level`. Called under
     /// `apply_lock`, so no other apply or snapshot install changes the level meanwhile.
     fn record_active_apply_level(&self, level: u32) -> Result<()> {
-        let already_at_or_above = {
+        let prev_level = {
             let rt = self
                 .runtime
                 .lock()
@@ -13995,15 +14006,18 @@ impl ShardRaftGroup {
                     &rt.active_features,
                     rt.active_apply_level,
                 );
-                Some(rt.active_apply_level)
-            } else {
-                None
+                let cur_level = rt.active_apply_level;
+                drop(rt);
+                self.db.set_multi_raft_apply_level(cur_level)?;
+                return Ok(());
             }
+            rt.active_apply_level
         };
-        if let Some(cur_level) = already_at_or_above {
-            self.db.set_multi_raft_apply_level(cur_level)?;
-            return Ok(());
-        }
+        // Checkpoint the durable LWW tombstone floor under the previous apply level BEFORE saving
+        // the higher apply level to disk so a crash immediately after persisting the new level
+        // never replays pre-adoption WAL rows under the new level's tombstone rules.
+        self.db
+            .set_multi_raft_apply_level_with_floor(prev_level, true)?;
         // Checkpoint MVs and rollups and advance both watermarks to the current WAL tip before
         // persisting the higher apply level to either `raft_apply_level.state` or
         // `apply_level.state`, so open-time WAL replay never replays pre-adoption records under
@@ -14011,6 +14025,12 @@ impl ShardRaftGroup {
         self.db.note_raft_apply_level(self.shard_id, level)?;
         self.noted_db_apply_level.fetch_max(level, Ordering::AcqRel);
         persist_apply_level(&self.persist_dir, level)?;
+        #[cfg(test)]
+        if take_fail_after_persist_apply_level_for_test() {
+            return Err(DbError::Io(std::io::Error::other(
+                "injected crash immediately after persist_apply_level",
+            )));
+        }
         let effective_level = {
             let mut rt = self
                 .runtime
@@ -110573,6 +110593,396 @@ mod routed_replication_tests {
             );
             drop(reopened_b);
         }
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+
+    #[test]
+    fn partial_keep_delete_mark_trigger_a_and_b_two_replicas_levels_1_to_3() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_PARTIAL_KEEP_DELETE_MARK,
+        };
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let make_http_entry = |index: u64, level: u32, query: &str, body: &str| RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: query.into(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(admin_rp.clone()),
+            }
+            .to_log_bytes(level),
+        };
+        let make_db_cfg = |dir: &Path| {
+            let mut cfg = DbConfig::new(dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+            cfg.span_memtable_flush_rows = 10_000_000;
+            cfg.span_memtable_flush_bytes = usize::MAX;
+            cfg
+        };
+        let open_replica = |dir: &Path,
+                            node_id: u64,
+                            peer_id: u64,
+                            level: u32|
+         -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let persist_dir = dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            let level_file = persist_dir.join(APPLY_LEVEL_STATE_FILE);
+            if !level_file.exists() {
+                fs::write(&level_file, encode_apply_level_state(level))?;
+            }
+            let legacy_marker = dir.join(".lww_tombstones_legacy_level");
+            if level < 2 && !legacy_marker.exists() {
+                fs::write(&legacy_marker, b"1")?;
+            }
+            let db = Arc::new(TrajectDb::open(make_db_cfg(dir))?);
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                HashMap::from([(peer_id, "127.0.0.1:1".into())]),
+                dir,
+                Arc::clone(&db),
+            );
+            rcfg.apply_level_max_override = Some(level);
+            let grp = ShardRaftGroup::open(rcfg)?;
+            assert_eq!(grp.apply_level(), level);
+            Ok((db, grp))
+        };
+        let query_row = |db: &TrajectDb, tid: &str, sid: &str| -> (String, String, String) {
+            let rows = db
+                .query(&format!(
+                    "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1, "expected 1 span row, got {rows:?}");
+            (
+                rows[0][0].as_str().unwrap().to_string(),
+                rows[0][1].as_str().unwrap().to_string(),
+                rows[0][2].as_str().unwrap().to_string(),
+            )
+        };
+
+        let root = temp_dir("partial_keep_del_mark_trigger_a_b");
+
+        // Trigger A on two replicas (plain parts via ApplyLocalHttpWrite, replica B restarted
+        // without flush): level 3 -> ('', '', 'OK') on both; levels 1 and 2 -> restarted replica
+        // matches pre-level-3 behaviour ('chat', 'old', 'OK').
+        for level in [1u32, 2u32, LEVEL_PARTIAL_KEEP_DELETE_MARK] {
+            let dir_a = root.join(format!("trig_a_lvl{level}_a"));
+            let dir_b = root.join(format!("trig_a_lvl{level}_b"));
+            let tid = format!("a100000000000000000000000000000{level}");
+            let sid = "a100000000000001";
+            let v1 = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"old","_version":1}}"#
+            );
+            let d = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+            );
+            let v3 = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}"#
+            );
+
+            let (db_a, grp_a) = open_replica(&dir_a, 1, 2, level)?;
+            let (db_b, grp_b) = open_replica(&dir_b, 2, 1, level)?;
+
+            let e1 = make_http_entry(1, level, "", &v1);
+            assert!(grp_a.apply_single_entry(&e1, false)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e1, false)?.apply_error.is_none());
+            db_a.flush()?;
+            db_b.flush()?;
+
+            let e2 = make_http_entry(2, level, "", &d);
+            let e3 = make_http_entry(3, level, "", &v3);
+            assert!(grp_a.apply_single_entry(&e2, false)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e2, false)?.apply_error.is_none());
+            assert!(grp_a.apply_single_entry(&e3, false)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&e3, false)?.apply_error.is_none());
+
+            // Restart replica B WITHOUT calling flush().
+            drop(grp_b);
+            drop(db_b);
+            let (db_b_reopen, grp_b_reopen) = open_replica(&dir_b, 2, 1, level)?;
+
+            let row_a = query_row(&db_a, &tid, sid);
+            let row_b = query_row(&db_b_reopen, &tid, sid);
+            if level >= LEVEL_PARTIAL_KEEP_DELETE_MARK {
+                assert_eq!(
+                    row_a,
+                    (String::new(), String::new(), "OK".to_string()),
+                    "level 3 live replica A must keep deleted fields empty"
+                );
+                assert_eq!(
+                    row_b,
+                    (String::new(), String::new(), "OK".to_string()),
+                    "level 3 restarted replica B must keep deleted fields empty"
+                );
+            } else {
+                assert_eq!(
+                    row_b,
+                    ("chat".to_string(), "old".to_string(), "OK".to_string()),
+                    "level {level} restarted replica B must keep prior pre-level-3 behaviour"
+                );
+            }
+            drop(grp_b_reopen);
+            drop(db_b_reopen);
+            drop(grp_a);
+            drop(db_a);
+        }
+
+        // Trigger B on two replicas via ApplyLocalHttpWrite at levels 2 and 3:
+        // level 3 -> ('', '', 'OK') on both; level 2 -> ('chat', 'old', 'OK') on both.
+        for level in [2u32, LEVEL_PARTIAL_KEEP_DELETE_MARK] {
+            let dir_a = root.join(format!("trig_b_lvl{level}_a"));
+            let dir_b = root.join(format!("trig_b_lvl{level}_b"));
+            let tid = format!("b200000000000000000000000000000{level}");
+            let sid = "b200000000000001";
+            let v1 = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"old","_version":1}}"#
+            );
+            let d = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+            );
+            let v3 = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}"#
+            );
+
+            let (db_a, grp_a) = open_replica(&dir_a, 1, 2, level)?;
+            let (db_b, grp_b) = open_replica(&dir_b, 2, 1, level)?;
+
+            for (idx, body) in [(1, v1.as_str()), (2, d.as_str()), (3, v3.as_str())] {
+                let entry = make_http_entry(idx, level, "dedup_span_id=1", body);
+                assert!(grp_a.apply_single_entry(&entry, false)?.apply_error.is_none());
+                assert!(grp_b.apply_single_entry(&entry, false)?.apply_error.is_none());
+            }
+
+            // Restart replica B before late V1 arrives (no flush).
+            drop(grp_b);
+            drop(db_b);
+            let (db_b_reopen, grp_b_reopen) = open_replica(&dir_b, 2, 1, level)?;
+
+            let late_v1 = make_http_entry(4, level, "", v1.as_str());
+            assert!(grp_a.apply_single_entry(&late_v1, false)?.apply_error.is_none());
+            assert!(grp_b_reopen.apply_single_entry(&late_v1, false)?.apply_error.is_none());
+
+            let row_a = query_row(&db_a, &tid, sid);
+            let row_b = query_row(&db_b_reopen, &tid, sid);
+            let expected = if level >= LEVEL_PARTIAL_KEEP_DELETE_MARK {
+                (String::new(), String::new(), "OK".to_string())
+            } else {
+                ("chat".to_string(), "old".to_string(), "OK".to_string())
+            };
+            assert_eq!(row_a, expected, "Trigger B level {level} replica A");
+            assert_eq!(row_b, expected, "Trigger B level {level} restarted replica B");
+            drop(grp_b_reopen);
+            drop(db_b_reopen);
+            if level >= LEVEL_PARTIAL_KEEP_DELETE_MARK {
+                let (db_b_after, grp_b_after) = open_replica(&dir_b, 2, 1, level)?;
+                assert_eq!(
+                    query_row(&db_b_after, &tid, sid),
+                    expected,
+                    "Trigger B level 3 replica B must stay empty-fielded after second reopen"
+                );
+                drop(grp_b_after);
+                drop(db_b_after);
+            }
+            drop(grp_a);
+            drop(db_a);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn adopt_level3_crash_after_persist_keeps_replicas_equal_on_late_v1() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_PARTIAL_KEEP_DELETE_MARK,
+        };
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let make_http_entry = |index: u64, level: u32, query: &str, body: &str| RaftLogEntry {
+            index,
+            term: 1,
+            command: MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/spans".into(),
+                query: query.into(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                auth_token: None,
+                principal: Some(admin_rp.clone()),
+            }
+            .to_log_bytes(level),
+        };
+        let make_db_cfg = |dir: &Path| {
+            let mut cfg = DbConfig::new(dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            cfg.async_secondary_indexing = false;
+            cfg.enable_query_cache = false;
+            cfg.span_memtable_flush_rows = 10_000_000;
+            cfg.span_memtable_flush_bytes = usize::MAX;
+            cfg
+        };
+        let open_replica = |dir: &Path,
+                            node_id: u64,
+                            peer_id: u64,
+                            init_level: Option<u32>|
+         -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let persist_dir = dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir)?;
+            if let Some(lvl) = init_level {
+                fs::write(
+                    persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(lvl),
+                )?;
+            }
+            let db = Arc::new(TrajectDb::open(make_db_cfg(dir))?);
+            let mut rcfg = ShardRaftConfig::new(
+                0,
+                node_id,
+                "127.0.0.1:0",
+                HashMap::from([(peer_id, "127.0.0.1:1".into())]),
+                dir,
+                Arc::clone(&db),
+            );
+            rcfg.apply_level_max_override = Some(LEVEL_PARTIAL_KEEP_DELETE_MARK);
+            let grp = ShardRaftGroup::open(rcfg)?;
+            Ok((db, grp))
+        };
+        let query_row = |db: &TrajectDb, tid: &str, sid: &str| -> (String, String, String) {
+            let rows = db
+                .query(&format!(
+                    "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+                ))
+                .unwrap()
+                .rows;
+            assert_eq!(rows.len(), 1, "expected 1 span row, got {rows:?}");
+            (
+                rows[0][0].as_str().unwrap().to_string(),
+                rows[0][1].as_str().unwrap().to_string(),
+                rows[0][2].as_str().unwrap().to_string(),
+            )
+        };
+
+        let root = temp_dir("adopt_l3_crash_after_persist");
+        let dir_a = root.join("replica_a");
+        let dir_b = root.join("replica_b");
+        let tid = "c3000000000000000000000000000003";
+        let sid = "c300000000000001";
+        let v1 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","output":"old","_version":1}}"#
+        );
+        let d = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","is_deleted":true,"_version":2}}"#
+        );
+        let v3 = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","status":"OK","_version":3}}"#
+        );
+
+        let (db_a, grp_a) = open_replica(&dir_a, 1, 2, Some(2))?;
+        let (db_b, grp_b) = open_replica(&dir_b, 2, 1, Some(2))?;
+        assert_eq!(grp_a.apply_level(), 2);
+        assert_eq!(grp_b.apply_level(), 2);
+
+        // Trigger B without the last V1, applied at level 2 on both replicas.
+        for (idx, body) in [(1, v1.as_str()), (2, d.as_str()), (3, v3.as_str())] {
+            let entry = make_http_entry(idx, 2, "dedup_span_id=1", body);
+            assert!(grp_a.apply_single_entry(&entry, false)?.apply_error.is_none());
+            assert!(grp_b.apply_single_entry(&entry, false)?.apply_error.is_none());
+        }
+
+        // Adopt level 3: replica A finishes cleanly; replica B stops right after saving level 3.
+        let adopt_entry = RaftLogEntry {
+            index: 4,
+            term: 1,
+            command: MultiRaftCmd::AdoptApplyLevel {
+                level: LEVEL_PARTIAL_KEEP_DELETE_MARK,
+            }
+            .to_log_bytes(LEVEL_PARTIAL_KEEP_DELETE_MARK),
+        };
+        assert!(grp_a.apply_single_entry(&adopt_entry, false)?.apply_error.is_none());
+        assert_eq!(grp_a.apply_level(), LEVEL_PARTIAL_KEEP_DELETE_MARK);
+
+        FAIL_AFTER_PERSIST_APPLY_LEVEL_FOR_TEST.with(|f| f.set(true));
+        let crash_res = grp_b.apply_single_entry(&adopt_entry, false);
+        assert!(
+            crash_res.is_err(),
+            "expected injected stop immediately after saving level 3"
+        );
+        assert_eq!(
+            crate::engine::load_replay_apply_level(&dir_b),
+            Some(LEVEL_PARTIAL_KEEP_DELETE_MARK),
+            "replica B must already have level 3 saved on disk at crash time"
+        );
+
+        // Drop replica B without flushing, reopen, and replay adopt_entry cleanly.
+        drop(grp_b);
+        drop(db_b);
+        let (db_b, grp_b) = open_replica(&dir_b, 2, 1, None)?;
+        assert_eq!(grp_b.apply_level(), LEVEL_PARTIAL_KEEP_DELETE_MARK);
+        assert!(grp_b.apply_single_entry(&adopt_entry, false)?.apply_error.is_none());
+
+        // Now send the late V1 without dedup_span_id=1 at level 3 to both replicas.
+        let late_v1 = make_http_entry(5, LEVEL_PARTIAL_KEEP_DELETE_MARK, "", &v1);
+        assert!(grp_a.apply_single_entry(&late_v1, false)?.apply_error.is_none());
+        assert!(grp_b.apply_single_entry(&late_v1, false)?.apply_error.is_none());
+
+        let row_a = query_row(&db_a, tid, sid);
+        let row_b = query_row(&db_b, tid, sid);
+        assert_eq!(
+            row_a, row_b,
+            "replicas must converge identically after crash during level-3 adoption"
+        );
+        assert_eq!(
+            row_a,
+            ("chat".to_string(), "old".to_string(), "OK".to_string()),
+            "pre-adoption level-2 delete clear must not be replayed under level-3 rules"
+        );
+
+        drop(grp_a);
+        drop(db_a);
+        drop(grp_b);
+        drop(db_b);
+        let reopened_a = TrajectDb::open(make_db_cfg(&dir_a))?;
+        let reopened_b = TrajectDb::open(make_db_cfg(&dir_b))?;
+        assert_eq!(
+            query_row(&reopened_a, tid, sid),
+            query_row(&reopened_b, tid, sid),
+            "reopened replicas must stay equal"
+        );
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

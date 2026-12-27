@@ -7228,3 +7228,298 @@ fn deleted_v1_embedding_excluded_from_ivf_when_higher_partial_has_no_embedding()
         }
     }
 }
+
+
+#[test]
+fn flushed_v3_vector_survives_late_lower_version_plain_delete_in_wal_and_catchup() {
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let tid_hex = tid.to_hex();
+    let sid_hex = sid.to_hex();
+    let v3_emb = vec![0.0f32, 0.0, 1.0, 0.0];
+
+    let open_at = |dir: &Path| {
+        let mut cfg = DbConfig::new(dir);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    // (a1) V3 flushed in a segment, late plain delete with lower version only in WAL, crash -> V3 found.
+    {
+        let tmp = TempDirGuard::new("vec_flushed_v3_late_plain_del_wal");
+        {
+            let db = open_at(tmp.path());
+            let (st1, b1, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"v3","status":"OK","_version":3,"embedding":[0.0,0.0,1.0,0.0]}}"#
+                ),
+            );
+            assert!((200..300).contains(&st1), "V3 failed: {st1} {b1}");
+            db.flush().unwrap();
+
+            // Late lower-version plain delete left only in the WAL (no flush).
+            let (st2, b2, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","is_deleted":true,"_version":2}}"#
+                ),
+            );
+            assert!((200..300).contains(&st2), "late D failed: {st2} {b2}");
+        }
+        let reopened = open_at(tmp.path());
+        let hits = reopened.search_vector_raw(&v3_emb, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.trace_id == tid && h.span_id == sid),
+            "WAL replay of late lower-version plain delete must keep flushed V3 searchable: {hits:?}"
+        );
+    }
+
+    // (a2) Same via catch-up: flush late lower-version delete into a newer segment, wipe persisted
+    //      index files so open-time catch-up scans newest-first -> V3 still found.
+    {
+        let tmp = TempDirGuard::new("vec_flushed_v3_late_plain_del_catchup");
+        {
+            let db = open_at(tmp.path());
+            let (st1, _, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"v3","status":"OK","_version":3,"embedding":[0.0,0.0,1.0,0.0]}}"#
+                ),
+            );
+            assert!((200..300).contains(&st1));
+            db.flush().unwrap();
+            let (st2, _, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","is_deleted":true,"_version":2}}"#
+                ),
+            );
+            assert!((200..300).contains(&st2));
+            db.flush().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(tmp.path().join("indexes"));
+        let reopened = open_at(tmp.path());
+        let hits = reopened.search_vector_raw(&v3_emb, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.trace_id == tid && h.span_id == sid),
+            "catch-up scan of flushed late lower-version delete must keep V3 searchable: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn same_span_id_in_two_tenants_keeps_other_tenant_vector_when_one_deleted_in_wal_or_catchup() {
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let tid_hex = tid.to_hex();
+    let sid_hex = sid.to_hex();
+    let emb_a = vec![1.0f32, 0.0, 0.0, 0.0];
+
+    let open_at = |dir: &Path| {
+        let mut cfg = DbConfig::new(dir);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    // (b1) Tenant A flushed with embedding; tenant B delete of same (tid, sid) only in WAL ->
+    //      crash & reopen must keep tenant A's vector searchable.
+    {
+        let tmp = TempDirGuard::new("vec_two_tenants_one_del_wal");
+        {
+            let db = open_at(tmp.path());
+            let (st1, b1, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"tenant_a_live","_version":1,"attributes":{{"tenant_id":"tenant_a"}},"embedding":[1.0,0.0,0.0,0.0]}}"#
+                ),
+            );
+            assert!((200..300).contains(&st1), "tenant_a failed: {st1} {b1}");
+            db.flush().unwrap();
+
+            let (st2, b2, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","is_deleted":true,"_version":1,"attributes":{{"tenant_id":"tenant_b"}}}}"#
+                ),
+            );
+            assert!((200..300).contains(&st2), "tenant_b del failed: {st2} {b2}");
+        }
+        let reopened = open_at(tmp.path());
+        let hits = reopened.search_vector_raw(&emb_a, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.trace_id == tid && h.span_id == sid),
+            "deleting tenant_b in WAL must keep tenant_a's vector searchable after restart: {hits:?}"
+        );
+    }
+
+    // (b2) Same via catch-up: flush tenant B's delete into a newer segment and wipe persisted
+    //      indexes so catch-up runs newest-first -> tenant A's vector stays searchable.
+    {
+        let tmp = TempDirGuard::new("vec_two_tenants_one_del_catchup");
+        {
+            let db = open_at(tmp.path());
+            let (st1, _, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"tenant_a_live","_version":1,"attributes":{{"tenant_id":"tenant_a"}},"embedding":[1.0,0.0,0.0,0.0]}}"#
+                ),
+            );
+            assert!((200..300).contains(&st1));
+            db.flush().unwrap();
+            let (st2, _, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","is_deleted":true,"_version":1,"attributes":{{"tenant_id":"tenant_b"}}}}"#
+                ),
+            );
+            assert!((200..300).contains(&st2));
+            db.flush().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(tmp.path().join("indexes"));
+        let reopened = open_at(tmp.path());
+        let hits = reopened.search_vector_raw(&emb_a, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.trace_id == tid && h.span_id == sid),
+            "catch-up scan of flushed tenant_b delete must keep tenant_a's vector searchable: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn corrupted_segment_during_open_vector_recovery_logs_and_opens_cleanly() {
+    let parse_sections = |data: &[u8]| -> std::collections::BTreeMap<String, (u64, u32)> {
+        let footer_offset =
+            u64::from_le_bytes(data[data.len() - 20..data.len() - 12].try_into().unwrap()) as usize;
+        let footer_len =
+            u32::from_le_bytes(data[data.len() - 12..data.len() - 8].try_into().unwrap()) as usize;
+        let fslice = &data[footer_offset..footer_offset + footer_len];
+        let mut pos = 0usize;
+        let count = trajectdb::codec::varint::decode_u64(fslice, &mut pos).unwrap() as usize;
+        let mut out = std::collections::BTreeMap::new();
+        for _ in 0..count {
+            let nlen = trajectdb::codec::varint::decode_u64(fslice, &mut pos).unwrap() as usize;
+            let name = std::str::from_utf8(&fslice[pos..pos + nlen])
+                .unwrap()
+                .to_string();
+            pos += nlen;
+            let off = u64::from_le_bytes(fslice[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let len = u32::from_le_bytes(fslice[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            out.insert(name, (off, len));
+        }
+        out
+    };
+
+    let open_at = |dir: &Path| {
+        let mut cfg = DbConfig::new(dir);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg)
+    };
+
+    for target_section in ["col_trace_ids", "col_name"] {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let tid_hex = tid.to_hex();
+        let sid_hex = sid.to_hex();
+        let v3_emb = vec![0.0f32, 1.0, 0.0, 0.0];
+
+        let tmp = TempDirGuard::new(&format!("vec_recovery_corrupt_{target_section}"));
+        {
+            let db = open_at(tmp.path()).unwrap();
+            // Segment 1: old V1.
+            let (st1, _, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","name":"old_payload_name","_version":1,"embedding":[1.0,0.0,0.0,0.0]}}"#
+                ),
+            );
+            assert!((200..300).contains(&st1));
+            db.flush().unwrap();
+
+            // Segment 2: healthy V3.
+            let (st2, _, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","status":"OK","_version":3,"embedding":[0.0,1.0,0.0,0.0]}}"#
+                ),
+            );
+            assert!((200..300).contains(&st2));
+            db.flush().unwrap();
+
+            // Late lower-version plain delete in WAL triggers open-time vector recovery across segments.
+            let (st3, _, _) = post_json_with_query(
+                &db,
+                "/api/v1/spans",
+                "",
+                &format!(
+                    r#"{{"trace_id":"{tid_hex}","span_id":"{sid_hex}","is_deleted":true,"_version":2}}"#
+                ),
+            );
+            assert!((200..300).contains(&st3));
+        }
+
+        // Flip a byte strictly inside `target_section` of Segment 1 (leaving `zonemap` and footer
+        // intact) so `ColumnarStore::open` succeeds while `read_projected_columns` or
+        // `visit_live_span_rows` returns a CRC32C error during open-time vector recovery.
+        let seg_dir = tmp.path().join("segments");
+        let mut seg_files: Vec<std::path::PathBuf> = std::fs::read_dir(&seg_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("tseg"))
+            .collect();
+        seg_files.sort();
+        assert!(
+            seg_files.len() >= 2,
+            "{target_section}: expected at least 2 segment files, got {seg_files:?}"
+        );
+        let mut bytes = std::fs::read(&seg_files[0]).unwrap();
+        let sections = parse_sections(&bytes);
+        let &(off, len) = sections
+            .get(target_section)
+            .unwrap_or_else(|| panic!("section {target_section} missing from .tseg footer"));
+        assert!(len >= 4, "section {target_section} too short ({len}B)");
+        bytes[(off as usize) + (len as usize) / 2] ^= 0xff;
+        std::fs::write(&seg_files[0], &bytes).unwrap();
+
+        // Server must still open cleanly and recover V3 from healthy Segment 2!
+        let reopened = open_at(tmp.path()).unwrap_or_else(|e| {
+            panic!("{target_section}: damaged segment during open-time vector recovery must be skipped instead of failing open(): {e}")
+        });
+        let hits = reopened.search_vector_raw(&v3_emb, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.trace_id == tid && h.span_id == sid),
+            "{target_section}: healthy segment V3 must still be recovered when an older segment is unreadable: {hits:?}"
+        );
+    }
+}
