@@ -1006,11 +1006,11 @@ pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
 /// apply identically across every replica.
 pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 
-/// First level at which SQL statements inside a replicated Multi-Raft log entry apply a minimum
-/// query memory limit floor of 1 GiB (raising any positive `max_query_memory_bytes` setting below
-/// 1 GiB to 1 GiB, keeping `0` unlimited and leaving higher settings unchanged). Below this level
-/// (levels 1 and 2), replicated entries use the server's configured `max_query_memory_bytes`
-/// directly, matching `v1.13.2`.
+/// First level at which SQL statements inside a replicated Multi-Raft log entry may use up to
+/// four times the larger of `max_query_memory_bytes` and 1 GiB (`0` stays unlimited), while
+/// keeping the spill-to-disk threshold at half of that base limit (and keeping the shard leader's
+/// pre-append trial at the base limit). Below this level (levels 1 and 2), replicated entries use
+/// the server's configured `max_query_memory_bytes` directly, matching `v1.13.2`.
 pub const LEVEL_ENTRY_MEMORY_LIMIT: u32 = 3;
 
 /// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging

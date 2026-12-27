@@ -2798,7 +2798,12 @@ thread_local! {
 /// log entry at or above [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`].
 pub(crate) const ENTRY_QUERY_MEMORY_FLOOR_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Effective query memory limit for a SQL statement executed inside a replicated Multi-Raft log
+/// Headroom factor applied on top of the level-3 base entry memory limit `T` when executing a
+/// SQL statement inside a replicated Multi-Raft log entry (giving `4 * T`, while the leader
+/// pre-append trial keeps `T` and the spill-to-disk switch stays at `T / 2`).
+pub(crate) const ENTRY_QUERY_MEMORY_ROOM_FACTOR: usize = 4;
+
+/// Base query memory limit `T` for a SQL statement executed inside a replicated Multi-Raft log
 /// entry at or above [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`].
 ///
 /// Keeps `0` as `0` (unlimited) and raises any smaller positive setting to at least
@@ -2810,6 +2815,15 @@ pub(crate) fn entry_query_memory_limit_bytes(configured_bytes: usize) -> usize {
     } else {
         configured_bytes.max(ENTRY_QUERY_MEMORY_FLOOR_BYTES)
     }
+}
+
+/// Effective query memory limit (`4 * T`) inside a replicated Multi-Raft log entry at or above
+/// [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`], given the base limit `T`.
+///
+/// Keeps `0` as `0` (unlimited) and saturates for very large settings.
+#[inline]
+pub(crate) fn entry_query_memory_room_bytes(base_t_bytes: usize) -> usize {
+    base_t_bytes.saturating_mul(ENTRY_QUERY_MEMORY_ROOM_FACTOR)
 }
 
 /// Limits installed on the current thread while a Multi-Raft shard leader tries the read part
@@ -2833,7 +2847,11 @@ pub(crate) struct LeaderTrialGuard {
 
 impl LeaderTrialGuard {
     pub(crate) fn enter(trial: LeaderTrial) -> Self {
-        let prev = ACTIVE_LEADER_TRIAL.with(|cell| cell.borrow_mut().replace(trial));
+        Self::enter_opt(Some(trial))
+    }
+
+    pub(crate) fn enter_opt(trial: Option<LeaderTrial>) -> Self {
+        let prev = ACTIVE_LEADER_TRIAL.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), trial));
         Self { prev }
     }
 }
@@ -37393,7 +37411,7 @@ impl TrajectDb {
         ENTRY_QUERY_MEMORY_FLOOR_BYTES
     }
 
-    /// Effective query memory limit `T` for a replicated log entry at `apply_level` on this DB.
+    /// Base query memory limit `T` for a replicated log entry at `apply_level` on this DB.
     #[inline]
     pub(crate) fn effective_entry_memory_limit_bytes(&self, apply_level: u32) -> usize {
         let configured = self.query_config.max_query_memory_bytes;
@@ -37409,6 +37427,72 @@ impl TrajectDb {
         } else {
             configured
         }
+    }
+
+    /// Resolve `(max_query_ms, max_query_memory_bytes, spill_memory_limit_bytes, trial_deadline)`
+    /// for a SQL statement executed through `query_inner_full`.
+    ///
+    /// - Active [`LeaderTrial`] takes precedence and keeps memory limit `T` (with spill threshold
+    ///   derived from `T`) and the trial deadline.
+    /// - Inside a replicated Multi-Raft log entry (including `ScopedWorkerPool` workers) at or
+    ///   above [`crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT`], the statement memory
+    ///   limit is `4 * T` (`0` stays `0`) while `spill_memory_limit_bytes` stays at `Some(T)` so
+    ///   the switch to disk remains at `T / 2`.
+    /// - Direct queries, single-server migrations, snapshot installs below level 3, and
+    ///   replicated entries at levels 1-2 keep the configured `max_query_memory_bytes` unchanged.
+    fn resolve_stmt_query_limits(
+        &self,
+        is_copy_from: bool,
+        q_start: Instant,
+        active_trial: Option<&LeaderTrial>,
+    ) -> (Option<u64>, usize, Option<usize>, Option<Instant>) {
+        if let Some(trial) = active_trial {
+            let rem_ms = trial
+                .deadline
+                .map(|dl| dl.saturating_duration_since(q_start).as_millis() as u64);
+            return (rem_ms, trial.memory_limit_bytes, None, trial.deadline);
+        }
+        let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+        let ms = if is_copy_from
+            || fwd_level.is_some_and(|l| {
+                l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS
+            })
+        {
+            None
+        } else {
+            self.query_config.max_query_ms
+        };
+        let (mem, spill_base) = if let Some(lvl) = fwd_level
+            && lvl >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT
+        {
+            let base_t = self.effective_entry_memory_limit_bytes(lvl);
+            (entry_query_memory_room_bytes(base_t), Some(base_t))
+        } else {
+            (self.query_config.max_query_memory_bytes, None)
+        };
+        (ms, mem, spill_base, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_resolve_select_query_ctx(&self) -> QueryExecutionContext {
+        let q_start = Instant::now();
+        let active_trial = active_leader_trial();
+        let cancel_flag = active_trial
+            .as_ref()
+            .and_then(|t| t.cancel.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let (stmt_ms, stmt_mem, stmt_spill_base, trial_deadline) =
+            self.resolve_stmt_query_limits(false, q_start, active_trial.as_ref());
+        let mut qctx = QueryExecutionContext::new(stmt_ms, stmt_mem, Some(cancel_flag))
+            .with_start_deadline(q_start, stmt_ms);
+        if let Some(spill_base) = stmt_spill_base {
+            qctx = qctx.with_spill_memory_limit_bytes(spill_base);
+        }
+        if let Some(dl) = trial_deadline {
+            qctx.deadline = Some(dl);
+        }
+        qctx.shutdown = Some(self.shutdown_cancel_flag());
+        qctx
     }
 
     #[cfg(test)]
@@ -38271,8 +38355,6 @@ impl TrajectDb {
         let start_quiescent = self.span_memtable.in_flight_inserts() == 0;
         let cache_enabled = self.query_config.enable_query_cache;
         let cache_cap = self.query_config.query_cache_capacity;
-        let max_query_ms = self.query_config.max_query_ms;
-        let max_query_memory_bytes = self.query_config.max_query_memory_bytes;
         let session_has_tx = if self.active_tx_count.load(Ordering::Acquire) > 0 {
             let db = self
                 .inner
@@ -38426,38 +38508,25 @@ impl TrajectDb {
                 let cancel_flag = cancel
                     .or_else(|| active_trial.as_ref().and_then(|t| t.cancel.clone()))
                     .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                let (stmt_max_query_ms, stmt_max_query_memory_bytes, trial_deadline) =
-                    if let Some(trial) = active_trial {
-                        let rem_ms = trial.deadline.map(|dl| {
-                            dl.saturating_duration_since(q_start).as_millis() as u64
-                        });
-                        (rem_ms, trial.memory_limit_bytes, trial.deadline)
-                    } else {
-                        let ms = if matches!(stmt, crate::query::ast::Statement::CopyFrom { .. })
-                            || crate::cluster::apply_level::forwarded_apply_level().is_some_and(|l| {
-                                l >= crate::cluster::apply_level::LEVEL_VECTOR_RANK_READS_ROWS
-                            })
-                        {
-                            None
-                        } else {
-                            max_query_ms
-                        };
-                        let mem = if let Some(lvl) =
-                            crate::cluster::apply_level::forwarded_apply_level()
-                            && lvl >= crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT
-                        {
-                            self.effective_entry_memory_limit_bytes(lvl)
-                        } else {
-                            max_query_memory_bytes
-                        };
-                        (ms, mem, None)
-                    };
+                let (
+                    stmt_max_query_ms,
+                    stmt_max_query_memory_bytes,
+                    stmt_spill_memory_limit_bytes,
+                    trial_deadline,
+                ) = self.resolve_stmt_query_limits(
+                    matches!(stmt, crate::query::ast::Statement::CopyFrom { .. }),
+                    q_start,
+                    active_trial.as_ref(),
+                );
                 let mut qctx = QueryExecutionContext::new(
                     stmt_max_query_ms,
                     stmt_max_query_memory_bytes,
                     Some(cancel_flag.clone()),
                 )
                 .with_start_deadline(q_start, stmt_max_query_ms);
+                if let Some(spill_base) = stmt_spill_memory_limit_bytes {
+                    qctx = qctx.with_spill_memory_limit_bytes(spill_base);
+                }
                 if let Some(dl) = trial_deadline {
                     qctx.deadline = Some(dl);
                 }

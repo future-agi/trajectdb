@@ -110091,6 +110091,35 @@ mod routed_replication_tests {
             crate::engine::entry_query_memory_limit_bytes(2 * GIB),
             2 * GIB
         );
+        assert_eq!(crate::engine::entry_query_memory_room_bytes(0), 0);
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(
+                crate::engine::entry_query_memory_limit_bytes(0)
+            ),
+            0
+        );
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(
+                crate::engine::entry_query_memory_limit_bytes(256 * MIB)
+            ),
+            4 * GIB
+        );
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(
+                crate::engine::entry_query_memory_limit_bytes(GIB)
+            ),
+            4 * GIB
+        );
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(
+                crate::engine::entry_query_memory_limit_bytes(2 * GIB)
+            ),
+            8 * GIB
+        );
+        assert_eq!(
+            crate::engine::entry_query_memory_room_bytes(usize::MAX),
+            usize::MAX
+        );
     }
 
     #[test]
@@ -122054,6 +122083,411 @@ mod routed_replication_tests {
             1,
             "ALTER TABLE with two actions must run exactly 1 trial (first action only)"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seed_unique_heavy_spans(db: &TrajectDb, start_idx: u32, count: u32) -> Vec<TraceId> {
+        let mut tids = Vec::with_capacity(count as usize);
+        for offset in 0..count {
+            let i = start_idx + offset;
+            let mut tid_bytes = [0u8; 16];
+            tid_bytes[0] = 0x88;
+            tid_bytes[12..16].copy_from_slice(&(i + 1).to_be_bytes());
+            let tid = TraceId(tid_bytes);
+            tids.push(tid);
+            let start_ns = 1_700_000_000_000_000_000 + u64::from(i) * 1_000;
+            db.ingest_span(Span {
+                trace_id: tid,
+                span_id: SpanId::from_hex(&format!("{:016x}", u64::from(i) + 1)).unwrap(),
+                name: format!("room_span_{i}"),
+                model: "x".into(),
+                start_ns,
+                end_ns: start_ns + 500,
+                ..Span::default()
+            })
+            .unwrap();
+        }
+        db.flush().unwrap();
+        tids
+    }
+
+    #[test]
+    fn entry_room() {
+        const HEAVY_DEL: &str =
+            "DELETE FROM t WHERE trace_id IN (SELECT trace_id FROM spans WHERE model = 'x')";
+        let dir = temp_dir("entry_room");
+
+        // 1. Level 3 with 64 KiB test override of T (4 * T = 256 KiB), without the leader_trial
+        //    key: 600 spans (150 KiB) apply, 1,200 spans (300 KiB) stop, and raising the setting
+        //    and reopening continues cleanly.
+        {
+            let db_dir = dir.join("db_l3");
+            let mut cfg = DbConfig::new(db_dir.clone());
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, group) = open_single_leader_at_level(&dir, "l3", 3, cfg);
+            db.set_test_entry_memory_floor_bytes(Some(64 * 1024));
+            let mgr = make_leader_trial_manager(&dir, &group);
+
+            let (st_ct, _, txt_ct) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id".into(),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_ct, 200, "level 3 CREATE TABLE failed: {txt_ct}");
+
+            // Seed 600 unique flushed spans (600 * 256B = 153.6 KiB: > T=64 KiB, <= 4*T=256 KiB).
+            let tids_first = seed_unique_heavy_spans(&db, 0, 600);
+            let t0 = tids_first[0].to_hex();
+            let t599 = tids_first[599].to_hex();
+            let (st_ins, _, txt_ins) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    format!("INSERT INTO t (trace_id) VALUES ('{t0}'), ('{t599}'), ('keep_trace')"),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_ins, 200, "level 3 seed INSERT failed: {txt_ins}");
+
+            // Direct query still hits T = 64 KiB.
+            assert!(
+                matches!(db.query(HEAVY_DEL), Err(DbError::ResourceExhausted(_))),
+                "direct 600-span DELETE must exceed 64 KiB"
+            );
+
+            // Replicated entry at level 3 without the key uses 4 * T = 256 KiB: 600 spans apply.
+            let (st_600, v_600, txt_600) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, HEAVY_DEL.into(), None),
+                None,
+                10_000,
+            );
+            assert_eq!(
+                st_600, 200,
+                "level 3 entry with 600 spans must apply within 4*T headroom: {txt_600}"
+            );
+            assert_eq!(v_600.get("committed").and_then(|x| x.as_bool()), Some(true));
+            assert!(!group.runtime.lock().unwrap().apply_halted);
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("keep_trace".into())]]
+            );
+
+            // Add 600 more unique flushed spans -> 1,200 total (1,200 * 256B = 307.2 KiB > 4*T).
+            let tids_second = seed_unique_heavy_spans(&db, 600, 600);
+            let t1199 = tids_second[599].to_hex();
+            let (st_reins, _, txt_reins) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    format!("INSERT INTO t (trace_id) VALUES ('{t0}'), ('{t1199}')"),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_reins, 200, "level 3 re-insert failed: {txt_reins}");
+
+            let log_before_1200 = group.status().unwrap().log_len;
+            let (st_1200, v_1200, txt_1200) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, HEAVY_DEL.into(), None),
+                None,
+                5_000,
+            );
+            assert_ne!(
+                st_1200, 200,
+                "level 3 entry with 1,200 spans must exceed 4*T and stop: {txt_1200}"
+            );
+            assert!(
+                !is_leader_trial_refusal_msg(
+                    v_1200.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "without leader_trial key must not return trial refusal: {txt_1200}"
+            );
+            let halted_status = group.status().unwrap();
+            assert!(
+                halted_status.log_len > log_before_1200,
+                "1,200-span entry must be appended to the Raft log"
+            );
+            assert!(
+                group.runtime.lock().unwrap().apply_halted,
+                "1,200-span entry must halt apply at 4*T = 256 KiB"
+            );
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows
+                    .len(),
+                3,
+                "halted 1,200-span DELETE must not delete rows"
+            );
+            let halted_log_len = halted_status.log_len as u64;
+
+            // Raise the setting (128 KiB -> T=128 KiB, 4*T=512 KiB > 307.2 KiB) and reopen:
+            // keeping the 64 KiB test floor proves the raised setting itself unblocks replay.
+            drop(mgr);
+            drop(group);
+            drop(db);
+
+            let raft_dir = dir.join("raft_l3");
+            let mut raised_cfg = DbConfig::new(db_dir);
+            raised_cfg.max_query_memory_bytes = 128 * 1024;
+            let db_reopen = Arc::new(TrajectDb::open(raised_cfg).unwrap());
+            db_reopen.set_test_entry_memory_floor_bytes(Some(64 * 1024));
+            let group_reopen = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                &raft_dir,
+                db_reopen.clone(),
+            ))
+            .unwrap();
+            assert!(group_reopen.trigger_election().unwrap().is_none());
+            group_reopen.apply_committed().unwrap();
+
+            assert!(
+                !group_reopen.runtime.lock().unwrap().apply_halted,
+                "reopen with raised setting must clear apply halt"
+            );
+            assert!(
+                group_reopen.status().unwrap().last_apply_error.is_none(),
+                "reopen must have no apply error: {:?}",
+                group_reopen.status().unwrap().last_apply_error
+            );
+            assert!(
+                group_reopen.last_applied_index() >= halted_log_len,
+                "reopen must apply the previously halted 1,200-span entry"
+            );
+            assert_eq!(
+                db_reopen
+                    .query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::String("keep_trace".into())]],
+                "replayed 1,200-span DELETE must remove matching rows"
+            );
+
+            let mgr_reopen = make_leader_trial_manager(&dir, &group_reopen);
+            let (st_next, v_next, txt_next) = dispatch_propose_cmd(
+                &mgr_reopen,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "INSERT INTO t (trace_id) VALUES ('after_reopen')".into(),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_next, 200, "subsequent INSERT after reopen must apply: {txt_next}");
+            assert_eq!(v_next.get("committed").and_then(|x| x.as_bool()), Some(true));
+            assert_eq!(
+                db_reopen
+                    .query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows,
+                vec![
+                    vec![JsonValue::String("after_reopen".into())],
+                    vec![JsonValue::String("keep_trace".into())],
+                ]
+            );
+        }
+
+        // 2. Levels 1 and 2 with 64 KiB limit, without the leader_trial key: 300 spans stop.
+        for level in [1u32, 2u32] {
+            let mut cfg = DbConfig::new(dir.join(format!("db_l{level}")));
+            cfg.max_query_memory_bytes = 64 * 1024;
+            let (db, group) = open_single_leader_at_level(&dir, &format!("l{level}"), level, cfg);
+            let mgr = make_leader_trial_manager(&dir, &group);
+
+            let (st_ct, _, txt_ct) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    "CREATE TABLE t (trace_id String) ENGINE = MergeTree ORDER BY trace_id".into(),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_ct, 200, "level {level} CREATE TABLE failed: {txt_ct}");
+
+            let tids = seed_unique_heavy_spans(&db, 0, 300);
+            let t0 = tids[0].to_hex();
+            let (st_ins, _, txt_ins) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(
+                    1,
+                    format!("INSERT INTO t (trace_id) VALUES ('{t0}'), ('keep_trace')"),
+                    None,
+                ),
+                None,
+                10_000,
+            );
+            assert_eq!(st_ins, 200, "level {level} seed INSERT failed: {txt_ins}");
+
+            let log_before = group.status().unwrap().log_len;
+            let (st_del, v_del, txt_del) = dispatch_propose_cmd(
+                &mgr,
+                &MultiRaftCmd::execute_ddl(1, HEAVY_DEL.into(), None),
+                None,
+                5_000,
+            );
+            assert_ne!(
+                st_del, 200,
+                "level {level}: 300 spans without key must stop at 64 KiB: {txt_del}"
+            );
+            assert!(
+                !is_leader_trial_refusal_msg(
+                    v_del.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                ),
+                "level {level}: without key must not return leader trial refusal: {txt_del}"
+            );
+            assert!(
+                group.status().unwrap().log_len > log_before,
+                "level {level}: entry must be appended to log"
+            );
+            assert!(
+                group.runtime.lock().unwrap().apply_halted,
+                "level {level}: 300 spans must halt apply"
+            );
+            assert_eq!(
+                db.query("SELECT trace_id FROM t ORDER BY trace_id")
+                    .unwrap()
+                    .rows
+                    .len(),
+                2,
+                "level {level}: halted DELETE must leave rows untouched"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_room_spill_threshold_and_worker_propagation() {
+        let dir = temp_dir("entry_room_spill_workers");
+        let base_t = 64 * 1024;
+        let room_4t = base_t * 4;
+        let spill_half_t = base_t / 2;
+
+        let mut cfg = DbConfig::new(dir.join("db_64k"));
+        cfg.max_query_memory_bytes = base_t;
+        cfg.query_spill_threshold_bytes = None;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.set_test_entry_memory_floor_bytes(Some(base_t));
+
+        // 1. Direct query: plain configured limit T, spill at T/2.
+        let direct = db.test_resolve_select_query_ctx();
+        assert_eq!(direct.max_memory_bytes, base_t);
+        assert_eq!(direct.spill_memory_limit_bytes, None);
+        assert_eq!(direct.effective_spill_threshold_bytes(), Some(spill_half_t));
+
+        // 2. Single-server migration (ReplicatedApplyGuard without ApplyLevelScope): unchanged.
+        {
+            let _repl = crate::engine::ReplicatedApplyGuard::enter(0);
+            let mig = db.test_resolve_select_query_ctx();
+            assert_eq!(mig.max_memory_bytes, base_t);
+            assert_eq!(mig.spill_memory_limit_bytes, None);
+            assert_eq!(mig.effective_spill_threshold_bytes(), Some(spill_half_t));
+        }
+
+        // 3. Replicated apply at levels 1 and 2 (and snapshot install at level 1): plain setting.
+        for lvl in [1u32, 2u32] {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+            let ctx = db.test_resolve_select_query_ctx();
+            assert_eq!(ctx.max_memory_bytes, base_t, "level {lvl} must keep plain setting");
+            assert_eq!(ctx.spill_memory_limit_bytes, None);
+            assert_eq!(ctx.effective_spill_threshold_bytes(), Some(spill_half_t));
+        }
+
+        // 4. Replicated apply at level 3: main thread AND ScopedWorkerPool workers get 4 * T limit
+        //    while keeping spill threshold at T / 2 (NOT 4 * T / 2 = 2 * T).
+        {
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT,
+            );
+            let main_ctx = db.test_resolve_select_query_ctx();
+            assert_eq!(main_ctx.max_memory_bytes, room_4t);
+            assert_eq!(main_ctx.spill_memory_limit_bytes, Some(base_t));
+            assert_eq!(main_ctx.effective_spill_threshold_bytes(), Some(spill_half_t));
+
+            struct WorkerCtxSnapshot {
+                mem: usize,
+                spill_base: Option<usize>,
+                eff_spill: Option<usize>,
+            }
+            let worker_results: Mutex<Vec<WorkerCtxSnapshot>> = Mutex::new(Vec::new());
+            crate::query::morsel::run_scoped(4, |_| {
+                let wctx = db.test_resolve_select_query_ctx();
+                worker_results.lock().unwrap().push(WorkerCtxSnapshot {
+                    mem: wctx.max_memory_bytes,
+                    spill_base: wctx.spill_memory_limit_bytes,
+                    eff_spill: wctx.effective_spill_threshold_bytes(),
+                });
+            });
+            let results = worker_results.into_inner().unwrap();
+            assert_eq!(results.len(), 4);
+            for snap in results {
+                assert_eq!(snap.mem, room_4t, "worker must see 4*T in level-3 entry");
+                assert_eq!(snap.spill_base, Some(base_t));
+                assert_eq!(
+                    snap.eff_spill,
+                    Some(spill_half_t),
+                    "worker spill threshold must stay at T/2"
+                );
+            }
+
+            // 5. LeaderTrial inside level 3 keeps T (NOT 4 * T) on BOTH main thread and workers.
+            let _repl = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _trial = crate::engine::LeaderTrialGuard::enter(crate::engine::LeaderTrial {
+                memory_limit_bytes: base_t,
+                deadline: Some(Instant::now() + Duration::from_secs(5)),
+                cancel: None,
+            });
+            let trial_main = db.test_resolve_select_query_ctx();
+            assert_eq!(trial_main.max_memory_bytes, base_t, "leader trial must keep T");
+            assert_eq!(trial_main.spill_memory_limit_bytes, None);
+            assert_eq!(trial_main.effective_spill_threshold_bytes(), Some(spill_half_t));
+
+            let trial_workers: Mutex<Vec<(usize, Option<usize>)>> = Mutex::new(Vec::new());
+            crate::query::morsel::run_scoped(4, |_| {
+                let wctx = db.test_resolve_select_query_ctx();
+                trial_workers
+                    .lock()
+                    .unwrap()
+                    .push((wctx.max_memory_bytes, wctx.effective_spill_threshold_bytes()));
+            });
+            for (mem, eff_spill) in trial_workers.into_inner().unwrap() {
+                assert_eq!(mem, base_t, "worker inside leader trial must keep T");
+                assert_eq!(eff_spill, Some(spill_half_t));
+            }
+        }
+
+        // 6. Configured 0 stays 0 (unlimited, no automatic spill threshold) even at level 3.
+        {
+            let mut cfg_zero = DbConfig::new(dir.join("db_zero"));
+            cfg_zero.max_query_memory_bytes = 0;
+            cfg_zero.query_spill_threshold_bytes = None;
+            let db_zero = TrajectDb::open(cfg_zero).unwrap();
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ENTRY_MEMORY_LIMIT,
+            );
+            let ctx0 = db_zero.test_resolve_select_query_ctx();
+            assert_eq!(ctx0.max_memory_bytes, 0);
+            assert_eq!(ctx0.effective_spill_threshold_bytes(), None);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
