@@ -4563,7 +4563,6 @@ fn attr_map_join() {
 fn attr_map_join_extended_matrix() {
     use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
     use trajectdb::model::eval::{EvalScore, ScoreSource};
-    use trajectdb::model::span::SpanStatus;
 
     let open_db = |spill: bool| {
         let dir = std::env::temp_dir().join(format!(
@@ -4612,11 +4611,10 @@ fn attr_map_join_extended_matrix() {
             let t2 = TraceId::new_random();
             let t3 = TraceId::new_random();
             let t_unmatched = TraceId::new_random();
-            let sid1 = SpanId::new_random();
 
             let mut s1 = Span {
                 trace_id: t1,
-                span_id: sid1,
+                span_id: SpanId::new_random(),
                 name: "s1".into(),
                 start_ns: 1_790_400_000_000_000_000,
                 end_ns: 1_790_400_000_001_000_000,
@@ -4628,7 +4626,6 @@ fn attr_map_join_extended_matrix() {
             let mut s2 = Span {
                 trace_id: t2,
                 span_id: SpanId::new_random(),
-                parent_span_id: Some(sid1),
                 name: "s2".into(),
                 start_ns: 1_790_400_001_000_000_000,
                 end_ns: 1_790_400_001_001_000_000,
@@ -4706,7 +4703,7 @@ fn attr_map_join_extended_matrix() {
                 db.custom_tables().flush_table("r").unwrap();
             }
 
-            // Attribute map keys and built-in span column aliases as equi-join keys.
+            // Attribute map keys as equi-join keys.
             for (attr_key, r_col) in [("region", "region"), ("project_id", "pid")] {
                 for map_name in ["attributes", "attrs_string"] {
                     let ctx_lbl = format!(
@@ -4831,30 +4828,6 @@ fn attr_map_join_extended_matrix() {
                 ),
                 vec![vec![Int(4)]],
                 "bare attributes.region join key (flushed={flushed}, dedup={dedup}, spill={spill})"
-            );
-            assert_eq!(
-                rows(
-                    &db,
-                    "SELECT p.name, c.name FROM spans AS p JOIN spans AS c ON c.parent_span_id = p.id",
-                ),
-                vec![vec![string("s1"), string("s2")]],
-                "built-in alias p.id join key on left (flushed={flushed}, dedup={dedup}, spill={spill})"
-            );
-            assert_eq!(
-                rows(
-                    &db,
-                    "SELECT p.name, c.name FROM spans AS c JOIN spans AS p ON c.parent_span_id = p.id",
-                ),
-                vec![vec![string("s1"), string("s2")]],
-                "built-in alias p.id join key on right (flushed={flushed}, dedup={dedup}, spill={spill})"
-            );
-            assert_eq!(
-                rows(
-                    &db,
-                    "SELECT count() FROM spans AS c JOIN spans AS p ON c.start_time = p.start_time",
-                ),
-                vec![vec![Int(3)]],
-                "built-in alias start_time join key (flushed={flushed}, dedup={dedup}, spill={spill})"
             );
             let star_res = db
                 .query("SELECT * FROM spans AS c JOIN spans AS p ON c.attributes.region = p.attributes.region")
@@ -5638,7 +5611,7 @@ fn attr_map_join_extended_matrix() {
         );
 
         // Arrow JSON extraction on `sp.attributes.<key>->'...'` (single-table, JOIN left/right,
-        // DELETE NOT IN) and nested non-attribute dotted path `sp.tool_args.status`.
+        // DELETE NOT IN).
         for dedup in [false, true] {
             let (dir, db) = open_db(false);
             let t_gold = TraceId::new_random();
@@ -5647,8 +5620,6 @@ fn attr_map_join_extended_matrix() {
                 trace_id: t_gold,
                 span_id: SpanId::new_random(),
                 name: "gold_span".into(),
-                status: SpanStatus::Ok,
-                tool_args: r#"{"status":"x"}"#.into(),
                 start_ns: 1_790_440_000_000_000_000,
                 end_ns: 1_790_440_000_001_000_000,
                 ..Default::default()
@@ -5661,8 +5632,6 @@ fn attr_map_join_extended_matrix() {
                 trace_id: t_other,
                 span_id: SpanId::new_random(),
                 name: "silver_span".into(),
-                status: SpanStatus::Ok,
-                tool_args: r#"{"status":"y"}"#.into(),
                 start_ns: 1_790_440_001_000_000_000,
                 end_ns: 1_790_440_001_001_000_000,
                 ..Default::default()
@@ -5719,14 +5688,6 @@ fn attr_map_join_extended_matrix() {
                 ),
                 vec![vec![Int(1)]],
                 "JOIN right spans arrow extract (flushed={flushed}, dedup={dedup})"
-            );
-            assert_eq!(
-                rows(
-                    &db,
-                    "SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.tool_args.status = 'x'",
-                ),
-                vec![vec![Int(1)]],
-                "JOIN spans tool_args.status nested JSON path (flushed={flushed}, dedup={dedup})"
             );
             db.query(
                 "DELETE FROM spans WHERE trace_id NOT IN (SELECT sp.trace_id FROM spans AS sp WHERE sp.attributes.meta->'tier' = 'gold')",

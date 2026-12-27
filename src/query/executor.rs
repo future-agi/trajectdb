@@ -108159,20 +108159,6 @@ fn expr_const_i64(expr: &Expr) -> Option<i64> {
 
 #[inline]
 fn canonical_vec_span_col(col: &str) -> String {
-    if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
-        && let Some((prefix, _)) = col.rsplit_once('.')
-        && extract_dotted_attr_col(col).is_none()
-    {
-        let is_table_pfx = if prefix.contains('.') {
-            prefix.split('.').all(|p| !p.is_empty())
-                && prefix.rsplit('.').next().is_some_and(is_spans_table_alias)
-        } else {
-            !spans_known_columns_from_row().contains(&prefix.to_ascii_lowercase())
-        };
-        if !is_table_pfx {
-            return String::new();
-        }
-    }
     let bare = col.rsplit('.').next().unwrap_or(col);
     let low = bare.to_ascii_lowercase();
     canonical_span_alias(&low)
@@ -130798,8 +130784,7 @@ fn try_scan_spans_left_for_join(
                 })
             })
             || left_cols.iter().any(|c| {
-                c.contains('.')
-                    && !extract_dotted_attr_col(c).is_some_and(|k| is_exact_promoted_span_attr(&k))
+                extract_dotted_attr_col(c).is_some_and(|key| !is_exact_promoted_span_attr(&key))
             }))
     {
         return Ok(None);
@@ -131547,16 +131532,14 @@ impl<'a> JoinMemTracker<'a> {
 }
 
 /// The hash joins read keys with `row.get(<written name>)`, but a whole `spans` row holds only
-/// `attributes`. Write the value of a span attribute key (`c.attributes.session`) or built-in
-/// span column alias (`p.id`, `c.start_time`) under its written name into rows that lack it.
-/// Names of other tables are left alone. `attr_maps` is `None` below level 3 and in statements
-/// without `spans`.
+/// `attributes`. Write the value of a span attribute key (`c.attributes.session`) under its
+/// written name into rows that lack it. Names of other tables are left alone. `attr_maps` is
+/// `None` below level 3 and in statements without `spans`.
 fn fill_span_attr_join_keys<'n>(
     left_rows: &mut [RowMap],
     right_rows: &mut [RowMap],
-    pairs: impl Iterator<Item = (&'n str, &'n str, &'n str)>,
+    pairs: impl Iterator<Item = (&'n str, &'n str)>,
     right_is_spans: bool,
-    merge_right: impl Fn(&RowMap) -> RowMap,
     ctx: &EvalContext,
     mem: &JoinMemTracker<'_>,
 ) -> Result<()> {
@@ -131568,16 +131551,6 @@ fn fill_span_attr_join_keys<'n>(
     };
     let is_map_name =
         |c: &str| is_bare_attributes_dotted_col(c) || is_bare_virtual_attr_map_col(c);
-    let is_span_builtin_alias = |col: &str| -> bool {
-        let Some((pfx, bare)) = col.rsplit_once('.') else {
-            return false;
-        };
-        canonical_span_alias(bare).is_some()
-            && scope.span_names.iter().any(|sn| {
-                sn.eq_ignore_ascii_case(pfx)
-                    || (sn.contains('.') && implicit_alias(sn).eq_ignore_ascii_case(pfx))
-            })
-    };
     let fill = |rows: &mut [RowMap],
                 name: &str,
                 eval_name: &str,
@@ -131598,35 +131571,10 @@ fn fill_span_attr_join_keys<'n>(
         }
         Ok(())
     };
-    let fill_alias = |rows: &mut [RowMap],
-                      name: &str,
-                      eval_name: &str,
-                      use_merge_right: bool|
-     -> Result<()> {
-        let expr = Expr::Column(eval_name.to_string());
-        for (i, row) in rows.iter_mut().enumerate() {
-            if (i & 1023) == 0 {
-                mem.check()?;
-            }
-            if row.contains_key(name) {
-                continue;
-            }
-            let val = if use_merge_right {
-                let merged = merge_right(row);
-                eval_expr(&expr, &merged, ctx)
-            } else {
-                eval_expr(&expr, row, ctx)
-            };
-            row.insert(name.to_string(), val);
-        }
-        Ok(())
-    };
     let empty = RowMap::new();
-    for (l_col, r_col, r_bare) in pairs {
-        let mut handled_left = false;
+    for (l_col, r_bare) in pairs {
         if attr_map_key_in_state(l_col, &empty, am).is_some() {
             fill(left_rows, l_col, l_col, am)?;
-            handled_left = true;
         } else if let Some(from) = scope.bare_spans_from.as_deref()
             && let Some(from_name) = scope.span_names.first()
         {
@@ -131641,26 +131589,18 @@ fn fill_span_attr_join_keys<'n>(
             };
             if is_map_name(rest) {
                 fill(left_rows, l_col, &format!("{from_name}.{rest}"), am)?;
-                handled_left = true;
             }
         }
-        if !handled_left && is_span_builtin_alias(l_col) {
-            fill_alias(left_rows, l_col, l_col, false)?;
-        }
-        if right_is_spans {
-            if is_map_name(r_bare) {
-                // Same name and scope as the pushed right projection.
-                let eval_name = if is_bare_attributes_dotted_col(r_bare) {
-                    format!("spans.{r_bare}")
-                } else {
-                    r_bare.to_string()
-                };
-                let mut single = am.clone();
-                single.join_scope = None;
-                fill(right_rows, r_bare, &eval_name, &single)?;
-            } else if is_span_builtin_alias(r_col) {
-                fill_alias(right_rows, r_bare, r_col, true)?;
-            }
+        if right_is_spans && is_map_name(r_bare) {
+            // Same name and scope as the pushed right projection.
+            let eval_name = if is_bare_attributes_dotted_col(r_bare) {
+                format!("spans.{r_bare}")
+            } else {
+                r_bare.to_string()
+            };
+            let mut single = am.clone();
+            single.join_scope = None;
+            fill(right_rows, r_bare, &eval_name, &single)?;
         }
     }
     Ok(())
@@ -132012,12 +131952,8 @@ fn execute_join(
             fill_span_attr_join_keys(
                 &mut left_rows,
                 &mut right_rows,
-                eq_pairs
-                    .iter()
-                    .zip(eq_stripped.iter())
-                    .map(|((l, r_col), (_, r_bare))| (l.as_str(), r_col.as_str(), r_bare.as_str())),
+                eq_stripped.iter().map(|(l, r)| (l.as_str(), r.as_str())),
                 right_spans_qual_only_dotted,
-                |r| merge_into_left(RowMap::new(), r),
                 ctx,
                 &mem,
             )?;
@@ -132384,11 +132320,8 @@ fn execute_join(
             fill_span_attr_join_keys(
                 &mut left_rows,
                 &mut right_rows,
-                oriented
-                    .iter()
-                    .map(|(l, r_col, r_bare, _)| (l.as_str(), r_col.as_str(), r_bare.as_str())),
+                oriented.iter().map(|(l, _, r, _)| (l.as_str(), r.as_str())),
                 right_spans_qual_only_dotted,
-                |r| merge_into_left(RowMap::new(), r),
                 ctx,
                 &mem,
             )?;
@@ -150541,9 +150474,8 @@ mod tests {
         }
 
         // Narrow left scan checks: USING keeps narrow scan when the USING column is already
-        // in left_cols, and falls back when a USING span column is omitted, when a non-promoted
-        // dotted path (such as `tool_args.status`) is referenced, or when bare `attributes.<key>`
-        // appears in the statement.
+        // in left_cols, and falls back when a USING span column is omitted or when bare
+        // `attributes.<key>` appears in the statement.
         {
             let (dir, db, _t1) = open_base("attr_map_join_narrow_using", true, false);
             let guard = db.inner.read().unwrap();
@@ -150579,7 +150511,6 @@ mod tests {
             for fallback_sql in [
                 "SELECT count() FROM spans AS sp JOIN scores AS s USING (trace_id) WHERE sp.attrs_string.project_id = 'p1'",
                 "SELECT sp.name FROM spans AS sp JOIN scores AS s USING (trace_id)",
-                "SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE sp.tool_args.status = 'x'",
                 "SELECT count() FROM spans AS sp JOIN scores AS s ON s.trace_id = sp.trace_id WHERE attributes.region = 'eu'",
             ] {
                 let st = parse_select(fallback_sql);
