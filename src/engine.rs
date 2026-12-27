@@ -11088,8 +11088,7 @@ impl TrajectDb {
         self.stateless_s3().is_some()
     }
 
-    /// Access the incremental rollup view engine in unit tests.
-    #[cfg(test)]
+    /// Access the incremental rollup view engine.
     pub(crate) fn rollup_engine(&self) -> &crate::streaming::incremental_mv::IncrementalRollupEngine {
         &self.rollup_engine
     }
