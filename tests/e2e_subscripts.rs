@@ -3438,110 +3438,365 @@ fn attr_map_fixture_schema_http_ingest() {
             });
         }
 
-        // 3. A span with 3,000 letters in `attrs_string.note`, DELETE and ALTER, flushed and not:
-        //    `coalesce(attrs_string.note, '') = ''`, `attrs_string.note IS NULL`, and
-        //    `attrs_string.note IS NULL AND lower(name) = 'long_note'` keep it;
-        //    `attrs_string.note = '<same 3,000 letters>'` deletes it.
+        fn apply_string_attrs_schema(db: &TrajectDb) {
+            db.query("ALTER TABLE spans ADD COLUMN attrs_string String")
+                .unwrap();
+        }
+
+        // 3. Added `attrs_string` column over HTTP (both fixture Map schema and `attrs_string String`),
+        //    DELETE and ALTER, flushed and unflushed:
+        //    - `$`-prefixed key preservation (`$region`, `$ai_model`, 3,000-char `$ai_input`)
+        //    - 3,000-char `note` under qualified, mixed-case, and `observations` spellings
         let long_note = "a".repeat(3_000);
         let note_eq_where = format!("attrs_string.note = '{long_note}'");
-        for (where_sql, expected_del, expected_rem) in [
-            ("coalesce(attrs_string.note, '') = ''", 0i64, 1i64),
-            ("attrs_string.note IS NULL", 0, 1),
-            ("attrs_string.note IS NULL AND lower(name) = 'long_note'", 0, 1),
-            (note_eq_where.as_str(), 1, 0),
-        ] {
-            for is_alter in [false, true] {
+        type SchemaSetup = fn(&TrajectDb);
+        let schemas: &[(&str, SchemaSetup)] = &[
+            ("fixture_map", apply_fixture_schema),
+            ("alter_string", apply_string_attrs_schema),
+        ];
+        for &(schema_tag, apply_schema) in schemas {
+            let cases: &[(&str, &str, &str, i64, i64)] = &[
+                (
+                    r#""attrs_string":{"region":"eu"}"#,
+                    "spans",
+                    r#"attrs_string."$region" = 'eu'"#,
+                    0,
+                    1,
+                ),
+                (
+                    r#""attrs_string":{"ai_model":"x"}"#,
+                    "spans",
+                    r#"attrs_string."$ai_model" IS NULL"#,
+                    1,
+                    0,
+                ),
+            ];
+            let long_dollar_payload = format!(r#""attrs_string":{{"$ai_input":"{long_note}"}}"#);
+            let long_note_payload = format!(r#""attrs_string":{{"note":"{long_note}"}}"#);
+            let long_cases: Vec<(&str, &str, &str, i64, i64)> = vec![
+                (
+                    long_dollar_payload.as_str(),
+                    "spans",
+                    r#"attrs_string."$ai_input" IS NULL"#,
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "coalesce(attrs_string.note, '') = ''",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "attrs_string.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "attrs_string.note IS NULL AND lower(name) = 'long_note'",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "spans.attrs_string.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "default.spans.attrs_string.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    "Attrs_String.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "observations",
+                    "observations.attrs_string.note IS NULL",
+                    0,
+                    1,
+                ),
+                (
+                    long_note_payload.as_str(),
+                    "spans",
+                    note_eq_where.as_str(),
+                    1,
+                    0,
+                ),
+            ];
+            for &(payload_field, table_name, where_sql, expected_del, expected_rem) in
+                cases.iter().chain(long_cases.iter())
+            {
+                let alter_modes: &[bool] = if table_name == "observations" {
+                    &[true]
+                } else {
+                    &[false, true]
+                };
+                for &is_alter in alter_modes {
+                    with_uncached_db(|db| {
+                        apply_schema(db);
+                        let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+                        let note_rows = vec![format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60021","name":"long_note","start_ns":1790000020000000000,"end_ns":1790000020001000000,{payload_field}}}"#
+                        )];
+                        http_post_spans(&http.addr, &note_rows);
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+                        let del_sql = if is_alter {
+                            format!("ALTER TABLE {table_name} DELETE WHERE {where_sql}")
+                        } else {
+                            format!("DELETE FROM {table_name} WHERE {where_sql}")
+                        };
+                        let affected = db.query(&del_sql).unwrap().rows[0][1].as_i64().unwrap();
+                        assert_eq!(
+                            affected, expected_del,
+                            "{schema_tag} {del_sql} affected (flushed={flushed})"
+                        );
+                        assert_eq!(
+                            rows(db, "SELECT count() FROM spans"),
+                            vec![vec![Int(expected_rem)]],
+                            "{schema_tag} {del_sql} remaining (flushed={flushed})"
+                        );
+                        http.stop();
+                    });
+                }
+            }
+        }
+
+        // 4. ORDER BY attrs_string.note and Attrs_String.note ASC/DESC LIMIT 1 and 2 over three
+        //    3,000-char notes ('a', 'b', 'c') and one short note, flushed and not, with and
+        //    without dedup (for both fixture Map schema and `attrs_string String`):
+        //    must match the same query without LIMIT.
+        for &(schema_tag, apply_schema) in schemas {
+            for dedup in [false, true] {
                 with_uncached_db(|db| {
-                    apply_fixture_schema(db);
+                    apply_schema(db);
                     let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
-                    let note_rows = vec![format!(
-                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60021","name":"long_note","start_ns":1790000020000000000,"end_ns":1790000020001000000,"attrs_string":{{"note":"{long_note}"}}}}"#
-                    )];
+                    let note_a = "a".repeat(3_000);
+                    let note_b = "b".repeat(3_000);
+                    let note_c = "c".repeat(3_000);
+                    let note_short = "bz";
+                    // Deliberately insert in unsorted order (nb, na, nc, ns) so first-span-read fails.
+                    let note_rows = vec![
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60031","name":"nb","start_ns":1790000030000000000,"end_ns":1790000030001000000,"attrs_string":{{"note":"{note_b}"}}}}"#
+                        ),
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60032","name":"na","start_ns":1790000031000000000,"end_ns":1790000031001000000,"attrs_string":{{"note":"{note_a}"}}}}"#
+                        ),
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60033","name":"nc","start_ns":1790000032000000000,"end_ns":1790000032001000000,"attrs_string":{{"note":"{note_c}"}}}}"#
+                        ),
+                        format!(
+                            r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60034","name":"ns","start_ns":1790000033000000000,"end_ns":1790000033001000000,"attrs_string":{{"note":"{note_short}"}}}}"#
+                        ),
+                    ];
                     http_post_spans(&http.addr, &note_rows);
+                    if dedup {
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+                        http_post_spans(&http.addr, &note_rows[..1]);
+                    }
                     if flushed {
                         db.flush().unwrap();
                     }
-                    let del_sql = if is_alter {
-                        format!("ALTER TABLE spans DELETE WHERE {where_sql}")
-                    } else {
-                        format!("DELETE FROM spans WHERE {where_sql}")
-                    };
-                    let affected = db.query(&del_sql).unwrap().rows[0][1].as_i64().unwrap();
-                    assert_eq!(
-                        affected, expected_del,
-                        "fixture 3000-char attrs_string.note {del_sql} affected (flushed={flushed})"
-                    );
-                    assert_eq!(
-                        rows(db, "SELECT count() FROM spans"),
-                        vec![vec![Int(expected_rem)]],
-                        "fixture 3000-char attrs_string.note remaining (flushed={flushed})"
-                    );
+                    for col_expr in ["attrs_string.note", "Attrs_String.note"] {
+                        for (dir, expected_all) in [
+                            (
+                                "ASC",
+                                vec![
+                                    vec![string("na")],
+                                    vec![string("nb")],
+                                    vec![string("ns")],
+                                    vec![string("nc")],
+                                ],
+                            ),
+                            (
+                                "DESC",
+                                vec![
+                                    vec![string("nc")],
+                                    vec![string("ns")],
+                                    vec![string("nb")],
+                                    vec![string("na")],
+                                ],
+                            ),
+                        ] {
+                            let full_sql =
+                                format!("SELECT name FROM spans ORDER BY {col_expr} {dir}");
+                            let full = rows(db, &full_sql);
+                            assert_eq!(
+                                full, expected_all,
+                                "{schema_tag} full ORDER BY {col_expr} {dir} (flushed={flushed}, dedup={dedup})"
+                            );
+                            for lim in [1usize, 2usize] {
+                                let lim_sql = format!(
+                                    "SELECT name FROM spans ORDER BY {col_expr} {dir} LIMIT {lim}"
+                                );
+                                let limited = rows(db, &lim_sql);
+                                assert_eq!(
+                                    limited,
+                                    full[..lim].to_vec(),
+                                    "{schema_tag} ORDER BY {col_expr} {dir} LIMIT {lim} must match without LIMIT (flushed={flushed}, dedup={dedup})"
+                                );
+                            }
+                        }
+                    }
                     http.stop();
                 });
             }
         }
+    }
+}
 
-        // 4. ORDER BY attrs_string.note ASC/DESC LIMIT 1 and 2 over three 3,000-char notes
-        //    ('a', 'b', 'c') and one short note, flushed and not, with and without dedup:
-        //    must match the same query without LIMIT.
-        for dedup in [false, true] {
+#[test]
+fn attr_map_added_col_default_between_and_rollup_having() {
+    // 1. DEFAULT on an added virtual attribute map column does not synthesize attribute keys for
+    //    keyed span DELETE / ALTER DELETE predicates (matching `SELECT count()`).
+    for mode in SPAN_STORAGE_MODES {
+        for is_alter in [false, true] {
             with_uncached_db(|db| {
-                apply_fixture_schema(db);
-                let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
-                let note_a = "a".repeat(3_000);
-                let note_b = "b".repeat(3_000);
-                let note_c = "c".repeat(3_000);
-                let note_short = "bz";
-                // Deliberately insert in unsorted order (nb, na, nc, ns) so first-span-read fails.
-                let note_rows = vec![
-                    format!(
-                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60031","name":"nb","start_ns":1790000030000000000,"end_ns":1790000030001000000,"attrs_string":{{"note":"{note_b}"}}}}"#
-                    ),
-                    format!(
-                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60032","name":"na","start_ns":1790000031000000000,"end_ns":1790000031001000000,"attrs_string":{{"note":"{note_a}"}}}}"#
-                    ),
-                    format!(
-                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60033","name":"nc","start_ns":1790000032000000000,"end_ns":1790000032001000000,"attrs_string":{{"note":"{note_c}"}}}}"#
-                    ),
-                    format!(
-                        r#"{{"trace_id":"{trace}","span_id":"a1b2c3d4e5f60034","name":"ns","start_ns":1790000033000000000,"end_ns":1790000033001000000,"attrs_string":{{"note":"{note_short}"}}}}"#
-                    ),
-                ];
-                http_post_spans(&http.addr, &note_rows);
-                if dedup {
-                    if flushed {
-                        db.flush().unwrap();
-                    }
-                    http_post_spans(&http.addr, &note_rows[..1]);
-                }
-                if flushed {
-                    db.flush().unwrap();
-                }
-                for (dir, expected_all) in [
-                    ("ASC", vec![vec![string("na")], vec![string("nb")], vec![string("ns")], vec![string("nc")]]),
-                    ("DESC", vec![vec![string("nc")], vec![string("ns")], vec![string("nb")], vec![string("na")]]),
-                ] {
-                    let full_sql = format!("SELECT name FROM spans ORDER BY attrs_string.note {dir}");
-                    let full = rows(db, &full_sql);
+                db.query_as_role_clickhouse_dialect(
+                    "ALTER TABLE spans ADD COLUMN attrs_string Map(String, String) DEFAULT map('region', 'eu')",
+                    None,
+                )
+                .unwrap();
+                let sp = make_attr_span("no_attrs", 1_790_000_000_000_000_000, vec![]);
+                ingest_mode(db, &[sp], 0, mode);
+                if matches!(mode, SpanStorageMode::Unflushed | SpanStorageMode::Flushed) {
                     assert_eq!(
-                        full, expected_all,
-                        "full ORDER BY attrs_string.note {dir} (flushed={flushed}, dedup={dedup})"
+                        rows(db, "SELECT count() FROM spans WHERE attrs_string.region = 'eu'"),
+                        vec![vec![Int(0)]],
+                        "count() with DEFAULT map('region','eu') on empty span (mode={mode:?})"
                     );
-                    for lim in [1usize, 2usize] {
-                        let lim_sql = format!(
-                            "SELECT name FROM spans ORDER BY attrs_string.note {dir} LIMIT {lim}"
-                        );
-                        let limited = rows(db, &lim_sql);
-                        assert_eq!(
-                            limited,
-                            full[..lim].to_vec(),
-                            "ORDER BY attrs_string.note {dir} LIMIT {lim} must match without LIMIT (flushed={flushed}, dedup={dedup})"
-                        );
-                    }
                 }
-                http.stop();
+                let del_sql = if is_alter {
+                    "ALTER TABLE spans DELETE WHERE attrs_string.region = 'eu'"
+                } else {
+                    "DELETE FROM spans WHERE attrs_string.region = 'eu'"
+                };
+                let affected = db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap();
+                assert_eq!(
+                    affected, 0,
+                    "{del_sql} with DEFAULT map('region','eu') must remove 0 spans (mode={mode:?})"
+                );
+                assert_eq!(
+                    rows(db, "SELECT count() FROM spans"),
+                    vec![vec![Int(1)]],
+                    "span without attributes must remain after {del_sql} (mode={mode:?})"
+                );
             });
         }
+    }
+
+    // 2. Added JSON column `payload` with `{"attributes":{"count":"n/a"}}`:
+    //    `payload.attributes.count BETWEEN input_tokens AND output_tokens` must report the same
+    //    invalid comparison error as `>=`, not silently suppress it.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            db.query("ALTER TABLE spans ADD COLUMN payload JSON")
+                .unwrap();
+            let payload_val =
+                trajectdb::codec::json::parse(r#"{"attributes":{"count":"n/a"}}"#).unwrap();
+            let mut sp = make_attr_span(
+                "s_payload",
+                1_790_000_000_000_000_000,
+                vec![("payload", payload_val)],
+            );
+            sp.input_tokens = 10;
+            sp.output_tokens = 20;
+            ingest_mode(db, &[sp], 0, mode);
+            assert!(
+                db.query(
+                    "SELECT name FROM spans WHERE payload.attributes.count >= input_tokens"
+                )
+                .is_err(),
+                "payload.attributes.count >= input_tokens must report invalid comparison (mode={mode:?})"
+            );
+            assert!(
+                db.query(
+                    "SELECT name FROM spans WHERE payload.attributes.count BETWEEN input_tokens AND output_tokens"
+                )
+                .is_err(),
+                "payload.attributes.count BETWEEN input_tokens AND output_tokens must report invalid comparison (mode={mode:?})"
+            );
+        });
+    }
+
+    // 3. WITH ROLLUP + HAVING on an attribute map key (and with `attrs_string.region || 'x'` as
+    //    second key): first span 'eu', then 'eu' and 'us' must NOT emit the grand total row.
+    for mode in SPAN_STORAGE_MODES {
+        with_uncached_db(|db| {
+            let spans = vec![
+                make_attr_span(
+                    "eu_1",
+                    1_790_000_000_000_000_000,
+                    vec![("region", string("eu"))],
+                ),
+                make_attr_span(
+                    "eu_2",
+                    1_790_000_001_000_000_000,
+                    vec![("region", string("eu"))],
+                ),
+                make_attr_span(
+                    "us_1",
+                    1_790_000_002_000_000_000,
+                    vec![("region", string("us"))],
+                ),
+            ];
+            ingest_mode(db, &spans, 0, mode);
+
+            let single = rows(
+                db,
+                "SELECT attrs_string.region, count()                  FROM spans                  GROUP BY attrs_string.region WITH ROLLUP                  HAVING attrs_string.region = 'eu'",
+            );
+            assert_eq!(
+                single,
+                vec![vec![string("eu"), Int(2)]],
+                "WITH ROLLUP HAVING attrs_string.region = 'eu' must exclude grand total (mode={mode:?})"
+            );
+
+            let with_expr_having_concat = rows(
+                db,
+                "SELECT attrs_string.region, attrs_string.region || 'x', count()                  FROM spans                  GROUP BY attrs_string.region, attrs_string.region || 'x' WITH ROLLUP                  HAVING attrs_string.region || 'x' = 'eux'",
+            );
+            assert!(
+                !with_expr_having_concat.iter().any(|r| matches!(r[0], Null)),
+                "WITH ROLLUP HAVING attrs_string.region || 'x' = 'eux' must exclude grand total (mode={mode:?}): {with_expr_having_concat:?}"
+            );
+            assert!(
+                with_expr_having_concat.contains(&vec![string("eu"), string("eux"), Int(2)]),
+                "expected detail row ('eu', 'eux', 2) (mode={mode:?}): {with_expr_having_concat:?}"
+            );
+
+            let with_expr_having_key = rows(
+                db,
+                "SELECT attrs_string.region, attrs_string.region || 'x', count()                  FROM spans                  GROUP BY attrs_string.region, attrs_string.region || 'x' WITH ROLLUP                  HAVING attrs_string.region = 'eu'",
+            );
+            assert!(
+                !with_expr_having_key.iter().any(|r| matches!(r[0], Null)),
+                "WITH ROLLUP HAVING attrs_string.region = 'eu' with second key must exclude grand total (mode={mode:?}): {with_expr_having_key:?}"
+            );
+            assert!(
+                with_expr_having_key.contains(&vec![string("eu"), string("eux"), Int(2)]),
+                "expected detail row ('eu', 'eux', 2) with HAVING region = 'eu' (mode={mode:?}): {with_expr_having_key:?}"
+            );
+        });
     }
 }
 
