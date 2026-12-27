@@ -403,7 +403,7 @@ echo "tape_count=$tape_count"
 test "$tape_count" = 1
 ```
 
-`SHOW TIERS` inspects placement. `APPLY RETENTION` runs configured lifecycle policies and can remove data.
+`SHOW TIERS` inspects placement. `APPLY RETENTION` runs configured lifecycle policies and can remove data. When retiring or rewriting segments listed on a shared object-store manifest, `APPLY RETENTION` holds both the publish lock and the engine write lock across replacement uploads and the manifest commit, so reads and writes wait until that commit finishes; Phase 0 retires unpinned empty shared-manifest segments through the shared manifest and leaves partially deleted shared-manifest segments alone.
 
 Tape commands require a persistent local segment store, not stateless S3. `ARCHIVE TO TAPE` replaces partially deleted local segments with live-only segments under new IDs even without `OFFLOAD`. A branch pin that prevents reclamation causes an error before tape creation. `RESTORE FROM TAPE` checks recorded user and trace erasures against each newly registered segment's minimum local WAL position. This can hide later rows in mixed segments and cannot reliably match erasures across databases. A live `chunks/` file that diverges from its tape copy fails the restore before anything is written, except a KMS-rotated `compaction_edges.log` that still contains the tape's edges. If the Merkle index cannot be rebuilt after chunk files were written, the database becomes read-only until restart. See [tape restore and erasure history](../operations/backup-restore-pitr.md).
 

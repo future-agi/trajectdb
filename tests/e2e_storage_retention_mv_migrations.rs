@@ -3056,7 +3056,7 @@ fn apply_retention_mid_loop_replace_failure_rebuilds_indexes_and_rolls_back_zero
 }
 
 #[test]
-fn apply_retention_object_store_primary_deletes_old_remote_like_v1_13_2() {
+fn apply_retention_object_store_primary_retires_old_remote_segment() {
     let dir = temp_dir("ret_osp_deletes_old_remote");
     let now = now_unix_nanos();
     let old_ns = now.saturating_sub(2 * 86_400 * 1_000_000_000);
@@ -3108,8 +3108,8 @@ fn apply_retention_object_store_primary_deletes_old_remote_like_v1_13_2() {
     assert_eq!(query_user_count(&db, "keep"), 5);
     assert_eq!(query_user_count(&db, "old"), 0);
 
-    // Matches v1.13.2: old remote segment object is deleted so expired spans cannot silently
-    // return alongside the rewritten segment until shared-manifest detachment ships separately.
+    // Shared manifest commits the replacement segment before retiring and deleting the old remote
+    // segment object so expired spans cannot silently return alongside the rewritten segment.
     for key in &remote_tseg_keys {
         assert!(
             !mem.exists(key).unwrap(),
