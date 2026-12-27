@@ -10832,7 +10832,9 @@ pub(crate) fn materialize_builtin_insert_for_replication(
     if is_builtin_span_insert_table(table) {
         let eff_branch = branch
             .as_deref()
-            .or(qctx.branch.as_deref())
+            .map(str::trim)
+            .filter(|br| !br.is_empty())
+            .or_else(|| qctx.branch.as_deref().map(str::trim).filter(|br| !br.is_empty()))
             .filter(|br| *br != crate::storage::branching::MAIN_BRANCH)
             .map(str::to_string);
         let eff_tenant = resolve_merkle_tenant_scope(db, None, active_role)?
@@ -13264,6 +13266,9 @@ fn execute_statement_inner_body(
                     // unauthorized or cross-tenant insert fails immediately and never leaves a
                     // partial transaction commit.
                     db.check_span_write_rbac(active_role)?;
+                    if !crate::cluster::apply_level::in_scoped_apply_level() {
+                        crate::engine::reject_reserved_cdc_attr_prefix(&spans)?;
+                    }
                     if let Some(br) = eff_branch
                         && br != crate::storage::branching::MAIN_BRANCH
                     {
@@ -32319,6 +32324,178 @@ where
             }
             _ => pre_check_dml_search_predicates(cur)?,
         }
+    }
+    Ok(())
+}
+
+struct BranchCdcPreCheckCtx<'a> {
+    db: &'a TrajectDb,
+    active_db: &'a str,
+    active_role: Option<&'a str>,
+    request_branch: Option<&'a str>,
+}
+
+const MAX_BRANCH_CDC_PRECHECK_PREPARE_DEPTH: usize = 8;
+
+fn pre_check_branch_span_cdc_prefix_stmt<F>(
+    ctx: &BranchCdcPreCheckCtx<'_>,
+    stmt: &Statement,
+    dialect: super::lexer::SqlDialect,
+    pending_prepared: &mut HashMap<String, Option<(String, super::lexer::SqlDialect)>>,
+    lookup: &mut F,
+    depth: usize,
+) -> Result<()>
+where
+    F: FnMut(&str) -> Option<(String, super::lexer::SqlDialect)>,
+{
+    let mut cur = stmt;
+    while let Statement::ExplainAnalyze(inner) = cur {
+        cur = inner;
+    }
+    match cur {
+        Statement::PrepareStmt { name, sql_template } => {
+            let stored_dialect = if crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT,
+            ) {
+                super::lexer::SqlDialect::Standard
+            } else {
+                dialect
+            };
+            pending_prepared.insert(
+                name.trim().to_ascii_lowercase(),
+                Some((sql_template.clone(), stored_dialect)),
+            );
+        }
+        Statement::DeallocatePrepared { name } => {
+            pending_prepared.insert(name.trim().to_ascii_lowercase(), None);
+        }
+        Statement::ExecutePrepared { name, params } => {
+            if depth >= MAX_BRANCH_CDC_PRECHECK_PREPARE_DEPTH {
+                return Err(DbError::InvalidArgument(format!(
+                    "prepared EXECUTE nesting depth limit ({MAX_BRANCH_CDC_PRECHECK_PREPARE_DEPTH}) exceeded"
+                )));
+            }
+            let key = name.trim().to_ascii_lowercase();
+            let resolved = match pending_prepared.get(&key) {
+                Some(entry) => entry.clone(),
+                None => lookup(name),
+            };
+            if let Some((sql_template, stored_dialect)) = resolved {
+                let exec_dialect = if crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_PREPARED_SET_ROLE_AND_DIALECT,
+                ) {
+                    super::lexer::SqlDialect::Standard
+                } else {
+                    stored_dialect
+                };
+                if let Ok(bound) = crate::security::bind_prepared_params(&sql_template, params) {
+                    let parsed = {
+                        let _legacy = super::lexer::LegacyClickHouseEscapes::enter();
+                        super::parser::parse_query_with_dialect(&bound, exec_dialect)
+                    };
+                    if let Ok(parsed) = parsed {
+                        pre_check_branch_span_cdc_prefix_stmt(
+                            ctx,
+                            &parsed,
+                            exec_dialect,
+                            pending_prepared,
+                            lookup,
+                            depth + 1,
+                        )?;
+                    }
+                }
+            }
+        }
+        Statement::InsertInto {
+            database,
+            table,
+            columns,
+            values,
+            branch,
+        } => {
+            let db_name = database.as_deref().unwrap_or(ctx.active_db);
+            if resolve_custom_table_name(ctx.db, table).is_some()
+                || !(db_name.eq_ignore_ascii_case("default")
+                    || db_name.eq_ignore_ascii_case("public"))
+                || !is_builtin_span_insert_table(table)
+            {
+                return Ok(());
+            }
+            let eff_branch = branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .or_else(|| ctx.request_branch.map(str::trim).filter(|b| !b.is_empty()));
+            if !eff_branch.is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH) {
+                return Ok(());
+            }
+            if values.iter().flatten().any(expr_contains_volatile_function) {
+                return Err(DbError::InvalidArgument(
+                    REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                ));
+            }
+            let qctx = ctx
+                .db
+                .default_query_ctx(None)
+                .with_clickhouse_dialect(matches!(
+                    dialect,
+                    super::lexer::SqlDialect::ClickHouse
+                ))
+                .with_active_database(ctx.active_db);
+            let caller = resolve_caller_identity(ctx.db, ctx.active_role)?;
+            let dict_access = ctx
+                .db
+                .dict_read_scope(ctx.active_role, caller.tenant_scope.clone())?;
+            let empty_ctx = EvalContext {
+                dictionaries: Some(Arc::clone(ctx.db.dictionaries())),
+                caller_tenant: caller.tenant_scope,
+                is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
+                extras: eval_ctx_extras_from_qctx(&qctx),
+                ..EvalContext::default()
+            };
+            let spans =
+                eval_builtin_spans_insert_rows(table, columns, values, &empty_ctx, &[], &qctx)?;
+            crate::engine::reject_reserved_cdc_attr_prefix(&spans)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Check a batch of SQL statements for built-in `spans` branch inserts whose evaluated rows use a
+/// reserved internal FastCDC blob pointer prefix, unwrapping `EXPLAIN ANALYZE` and resolving
+/// `EXECUTE` against in-batch `PREPARE`/`DEALLOCATE` statements or `lookup`.
+pub(crate) fn pre_check_branch_span_cdc_prefix_batch<F>(
+    db: &TrajectDb,
+    stmts: &[Statement],
+    batch_dialect: super::lexer::SqlDialect,
+    active_db: &str,
+    active_role: Option<&str>,
+    request_branch: Option<&str>,
+    mut lookup: F,
+) -> Result<()>
+where
+    F: FnMut(&str) -> Option<(String, super::lexer::SqlDialect)>,
+{
+    let ctx = BranchCdcPreCheckCtx {
+        db,
+        active_db,
+        active_role,
+        request_branch,
+    };
+    let mut pending_prepared: HashMap<String, Option<(String, super::lexer::SqlDialect)>> =
+        HashMap::new();
+    for stmt in stmts {
+        pre_check_branch_span_cdc_prefix_stmt(
+            &ctx,
+            stmt,
+            batch_dialect,
+            &mut pending_prepared,
+            &mut lookup,
+            0,
+        )?;
     }
     Ok(())
 }

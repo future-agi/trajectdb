@@ -16793,9 +16793,16 @@ impl ShardRaftGroup {
                     sql,
                     crate::query::lexer::SqlDialect::Standard,
                 );
-                if crate::query::parser::parse_query(&materialized).is_ok_and(|s| {
-                    crate::query::executor::replicated_write_evaluates_volatile_function(&s)
-                }) {
+                let materialized_stmt = if materialized != *sql {
+                    crate::query::parser::parse_query(&materialized).ok()
+                } else {
+                    None
+                };
+                if materialized_stmt
+                    .as_ref()
+                    .or_else(|| (materialized == *sql).then_some(&stmt))
+                    .is_some_and(crate::query::executor::replicated_write_evaluates_volatile_function)
+                {
                     return Err(DbError::InvalidArgument(
                         crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
                     ));
@@ -16880,6 +16887,32 @@ impl ShardRaftGroup {
                             .flatten()
                     },
                 )?;
+                {
+                    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(kms_level);
+                    let parsed_mat;
+                    let check_stmt = if let Some(s) = materialized_stmt.as_ref() {
+                        s
+                    } else if materialized != *sql {
+                        parsed_mat = crate::query::parser::parse_query(&materialized)?;
+                        &parsed_mat
+                    } else {
+                        &stmt
+                    };
+                    crate::query::executor::pre_check_branch_span_cdc_prefix_batch(
+                        &self.db,
+                        std::slice::from_ref(check_stmt),
+                        crate::query::lexer::SqlDialect::Standard,
+                        "default",
+                        caller_role.as_deref(),
+                        None,
+                        |name| {
+                            self.db
+                                .get_prepared_statement_with_dialect(caller_role.as_deref(), name)
+                                .ok()
+                                .flatten()
+                        },
+                    )?;
+                }
                 let mut ddl_branch_ops = Vec::new();
                 let mut ddl_sim_prepared = HashMap::new();
                 if let Err(e) = self.db.extract_branch_ops_from_statement(
@@ -17566,29 +17599,10 @@ impl ShardRaftGroup {
                                 crate::query::parser::parse_query_with_dialect(&sql_str, dialect)
                             && matches!(stmt, crate::query::ast::Statement::InsertInto { .. })
                         {
-                            let active_db = auth_req
-                                .headers
-                                .get("x-clickhouse-database")
-                                .map(|s| s.trim())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .or_else(|| {
-                                    crate::server::routes::parse_query_param(
-                                        &auth_req.query,
-                                        "database",
-                                    )
-                                })
-                                .or_else(|| {
-                                    std::str::from_utf8(&auth_req.body)
-                                        .ok()
-                                        .and_then(|s| json::parse(s).ok())
-                                        .and_then(|v| {
-                                            v.get("database")
-                                                .and_then(|x| x.as_str())
-                                                .map(str::to_string)
-                                        })
-                                })
-                                .unwrap_or_else(|| "default".to_string());
+                            let active_db =
+                                crate::server::routes::resolve_clickhouse_http_database(&auth_req)
+                                    .map(|(d, _)| d)
+                                    .unwrap_or_else(|_| "default".to_string());
                             if let Err(ref reason) = peers_materialized_insert_support {
                                 if crate::query::executor::builtin_insert_needs_leader_materialization(
                                     &self.db,
@@ -17601,30 +17615,25 @@ impl ShardRaftGroup {
                                     )));
                                 }
                             } else {
-                                let mut qctx = self.db.default_query_ctx(None);
-                                if let Some(br) = auth_req
-                                    .headers
-                                    .get("x-trajectdb-branch")
-                                    .map(|s| s.trim())
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
-                                    .or_else(|| {
-                                        crate::server::routes::parse_query_param(
-                                            &auth_req.query,
-                                            "branch",
-                                        )
-                                    })
-                                    .or_else(|| {
-                                        std::str::from_utf8(&auth_req.body)
-                                            .ok()
-                                            .and_then(|s| json::parse(s).ok())
-                                            .and_then(|v| {
-                                                v.get("branch")
-                                                    .and_then(|x| x.as_str())
-                                                    .map(str::to_string)
-                                            })
-                                    })
-                                {
+                                let mut qctx = self
+                                    .db
+                                    .default_query_ctx(None)
+                                    .with_clickhouse_dialect(matches!(
+                                        dialect,
+                                        crate::query::lexer::SqlDialect::ClickHouse
+                                    ))
+                                    .with_active_database(&active_db);
+                                let parsed_body = if path == "/api/v1/query" {
+                                    std::str::from_utf8(&auth_req.body)
+                                        .ok()
+                                        .and_then(|s| json::parse(s).ok())
+                                } else {
+                                    None
+                                };
+                                if let Some(br) = crate::server::routes::resolve_request_branch_opt(
+                                    &auth_req,
+                                    parsed_body.as_ref(),
+                                ) {
                                     qctx.branch = Some(br);
                                 }
                                 let mat_level = self.effective_apply_level_snapshot();
@@ -17674,6 +17683,11 @@ impl ShardRaftGroup {
                                                 for sp in &mut spans {
                                                     let _ = crate::model::pii::redact_span_pii(sp);
                                                 }
+                                            }
+                                            if branch.is_some() {
+                                                crate::engine::reject_reserved_cdc_attr_prefix(
+                                                    &spans,
+                                                )?;
                                             }
                                             writes_spans = writes_spans || !spans.is_empty();
                                             env.insert(
@@ -17873,6 +17887,7 @@ impl ShardRaftGroup {
                     ) && (keep_iceberg_commit_rules || low != ICEBERG_COMMIT_RULES_HEADER)
                 });
                 *principal = Some(ReplicatedPrincipal::from_principal(&verified));
+                let mut final_body_override: Option<Vec<u8>> = None;
                 if let Some(mat_body) = materialized_builtin_insert_body.as_ref() {
                     *body_b64 = crate::codec::base64::base64_encode(mat_body);
                     if path == "/" {
@@ -17888,12 +17903,14 @@ impl ShardRaftGroup {
                     };
                     if let Some(new_body) = ch_jsoneachrow_body {
                         *body_b64 = crate::codec::base64::base64_encode(&new_body);
+                        final_body_override = Some(new_body);
                     } else if method.eq_ignore_ascii_case("POST")
                         && path == "/api/v1/admin/migrations/record"
                         && let Some(new_body) =
                             materialize_migration_temporal_keywords_body(&self.db, &auth_req.body)
                     {
                         *body_b64 = crate::codec::base64::base64_encode(&new_body);
+                        final_body_override = Some(new_body);
                     } else if method.eq_ignore_ascii_case("POST")
                         && path == "/api/v1/query"
                         && let Ok(raw_str) = std::str::from_utf8(&auth_req.body)
@@ -17926,9 +17943,10 @@ impl ShardRaftGroup {
                                 }
                             }
                             if changed {
-                                *body_b64 = crate::codec::base64::base64_encode(
-                                    JsonValue::Object(obj).to_canonical_string().as_bytes(),
-                                );
+                                let new_body =
+                                    JsonValue::Object(obj).to_canonical_string().into_bytes();
+                                *body_b64 = crate::codec::base64::base64_encode(&new_body);
+                                final_body_override = Some(new_body);
                             }
                         } else {
                             let rw = rewrite_volatile_sql_calls_for_db_in(
@@ -17938,9 +17956,34 @@ impl ShardRaftGroup {
                                 &active_db,
                             );
                             if rw != raw_str {
-                                *body_b64 = crate::codec::base64::base64_encode(rw.as_bytes());
+                                let new_body = rw.into_bytes();
+                                *body_b64 = crate::codec::base64::base64_encode(&new_body);
+                                final_body_override = Some(new_body);
                             }
                         }
+                    }
+                    // Plain built-in span INSERTs materialized above already checked their exact
+                    // redacted spans before envelope construction; check every other write route
+                    // (REST/OTLP/MCP, migrations after temporal/volatile materialization, EXPLAIN
+                    // ANALYZE, EXECUTE, and non-materialized SQL) against the exact logged body.
+                    if let Some(new_body) = final_body_override {
+                        let mut check_req = auth_req.clone();
+                        check_req.body = new_body;
+                        pre_check_http_write_branch_cdc_prefix(
+                            &self.db,
+                            &check_req,
+                            verified.resolved_role.as_deref(),
+                            verified.is_superuser,
+                            effective_level,
+                        )?;
+                    } else {
+                        pre_check_http_write_branch_cdc_prefix(
+                            &self.db,
+                            &auth_req,
+                            verified.resolved_role.as_deref(),
+                            verified.is_superuser,
+                            effective_level,
+                        )?;
                     }
                 }
                 if materialized_builtin_insert_body.is_none()
@@ -29688,6 +29731,434 @@ fn pre_check_http_write_search_predicates(
             .ok()
             .flatten()
     })
+}
+
+/// Fast zero-allocation scan checking whether a JSON body is a top-level object that may contain a
+/// `"branch"` or `"branch_name"` key (including escaped keys via `\`). Avoids full JSON parsing on
+/// main-branch writes even when nested span attributes contain `"branch"` or Unicode escapes.
+fn json_top_level_may_name_branch(body: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < body.len() && body[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= body.len() || body[i] != b'{' {
+        return false;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    let mut expect_key = true;
+    while i < body.len() {
+        let b = body[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            let start = i + 1;
+            i += 1;
+            let mut has_escape = false;
+            while i < body.len() {
+                if body[i] == b'\\' {
+                    has_escape = true;
+                    i += 2;
+                    continue;
+                }
+                if body[i] == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= body.len() {
+                return false;
+            }
+            if depth == 1 && expect_key {
+                let key = &body[start..i];
+                if has_escape || key == b"branch" || key == b"branch_name" {
+                    return true;
+                }
+                expect_key = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' | b'[' => {
+                depth += 1;
+                expect_key = false;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            b',' if depth == 1 => {
+                expect_key = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn pre_check_json_span_body_cdc_prefix(
+    db: &TrajectDb,
+    body: &[u8],
+    require_branch_req: Option<&HttpRequest>,
+) -> Result<()> {
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        return Ok(());
+    };
+    let Ok(val) = json::parse(body_str) else {
+        return Ok(());
+    };
+    if let Some(req) = require_branch_req {
+        let targets_branch = crate::server::routes::resolve_request_branch_opt(req, Some(&val))
+            .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH);
+        if !targets_branch {
+            return Ok(());
+        }
+    }
+    let span_exts = db.builtin_table_extensions("spans");
+    let mut spans = Vec::new();
+    let mut push_item = |item: &JsonValue| {
+        if let Ok(mut s) = Span::from_json(item) {
+            crate::server::routes::apply_span_builtin_extensions_with_exts(
+                &span_exts, item, &mut s,
+            );
+            spans.push(s);
+        }
+    };
+    match &val {
+        JsonValue::Array(arr) => {
+            for item in arr {
+                push_item(item);
+            }
+        }
+        JsonValue::Object(obj) => {
+            if let Some(JsonValue::Array(arr)) = obj.get("spans") {
+                for item in arr {
+                    push_item(item);
+                }
+            } else {
+                push_item(&val);
+            }
+        }
+        _ => {}
+    }
+    crate::engine::reject_reserved_cdc_attr_prefix(&spans)
+}
+
+fn pre_check_mcp_write_spans_cdc_prefix(db: &TrajectDb, args: &JsonValue) -> Result<()> {
+    let span_exts = db.builtin_table_extensions("spans");
+    let mut spans = Vec::new();
+    let mut push_item = |item: &JsonValue| {
+        if let Ok(mut s) = Span::from_json(item) {
+            crate::server::routes::apply_span_builtin_extensions_with_exts(
+                &span_exts, item, &mut s,
+            );
+            spans.push(s);
+        }
+    };
+    if let Some(arr) = args.get("spans").and_then(|v| v.as_array()) {
+        for item in arr {
+            push_item(item);
+        }
+    } else if let Some(single) = args.get("span") {
+        push_item(single);
+    }
+    crate::engine::reject_reserved_cdc_attr_prefix(&spans)
+}
+
+struct HttpSqlBranchCdcOpts<'a> {
+    dialect: crate::query::lexer::SqlDialect,
+    active_db: &'a str,
+    resolved_role: Option<&'a str>,
+    is_superuser: bool,
+    request_branch: Option<&'a str>,
+    apply_level: u32,
+}
+
+fn pre_check_sql_texts_branch_cdc_prefix(
+    db: &TrajectDb,
+    texts: &[String],
+    opts: &HttpSqlBranchCdcOpts<'_>,
+) -> Result<()> {
+    let req_targets_branch = opts
+        .request_branch
+        .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH);
+    let may_target_branch_span = |t: &String| {
+        let b = t.as_bytes();
+        if b.windows(7).any(|w| w.eq_ignore_ascii_case(b"execute")) {
+            return true;
+        }
+        if !b.windows(6).any(|w| w.eq_ignore_ascii_case(b"insert")) {
+            return false;
+        }
+        req_targets_branch || b.windows(6).any(|w| w.eq_ignore_ascii_case(b"branch"))
+    };
+    if !texts.iter().any(may_target_branch_span) {
+        return Ok(());
+    }
+    let mut batch_stmts = Vec::new();
+    {
+        let _legacy = crate::query::lexer::LegacyClickHouseEscapes::enter();
+        for text in texts {
+            match crate::query::parser::parse_query_with_dialect(text, opts.dialect) {
+                Ok(stmt) => batch_stmts.push(stmt),
+                Err(_) => {
+                    let pieces =
+                        crate::storage::migrations::split_migration_sql_at(opts.apply_level, text)
+                            .unwrap_or_else(|_| {
+                                crate::storage::migrations::split_sql_statements(text)
+                            });
+                    for piece in pieces {
+                        if let Ok(stmt) =
+                            crate::query::parser::parse_query_with_dialect(&piece, opts.dialect)
+                        {
+                            batch_stmts.push(stmt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::query::executor::pre_check_branch_span_cdc_prefix_batch(
+        db,
+        &batch_stmts,
+        opts.dialect,
+        opts.active_db,
+        opts.resolved_role,
+        opts.request_branch,
+        |name| {
+            db.get_prepared_statement_with_dialect(opts.resolved_role, name)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    if opts.is_superuser && opts.resolved_role.is_some() {
+                        db.get_prepared_statement_with_dialect(None, name)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    }
+                })
+        },
+    )
+}
+
+/// Pre-check a replicated HTTP or MCP write before it is appended to the Raft log, refusing any
+/// branch span write whose attributes start with a reserved internal FastCDC blob pointer prefix.
+/// Runs at every apply level so leaders refuse new writes before the log while preserving existing
+/// apply semantics for previously committed entries.
+fn pre_check_http_write_branch_cdc_prefix(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resolved_role: Option<&str>,
+    is_superuser: bool,
+    apply_level: u32,
+) -> Result<()> {
+    if crate::engine::in_replicated_apply() || current_raft_apply_entry().is_some() {
+        return Ok(());
+    }
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return Ok(());
+    }
+    let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
+    let trimmed = req.path.trim_end_matches('/');
+
+    // Direct branch span write: POST /api/v1/branches/<name>/spans
+    let segs: Vec<&str> = trimmed
+        .strip_prefix('/')
+        .unwrap_or(trimmed)
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "branches"
+        && segs[4] == "spans"
+    {
+        return pre_check_json_span_body_cdc_prefix(db, &req.body, None);
+    }
+
+    // Native span ingest targeting a non-main branch: POST /api/v1/spans, /api/v1/spans/batch
+    if matches!(trimmed, "/api/v1/spans" | "/api/v1/spans/batch") {
+        if let Some(br) = crate::server::routes::resolve_request_branch_opt(req, None) {
+            if br == crate::storage::branching::MAIN_BRANCH {
+                return Ok(());
+            }
+            return pre_check_json_span_body_cdc_prefix(db, &req.body, None);
+        }
+        if json_top_level_may_name_branch(&req.body) {
+            return pre_check_json_span_body_cdc_prefix(db, &req.body, Some(req));
+        }
+        return Ok(());
+    }
+
+    // OTLP ingest targeting a non-main branch: POST /v1/traces
+    if trimmed == "/v1/traces" {
+        let targets_branch = crate::server::routes::resolve_request_branch_opt(req, None)
+            .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH);
+        if !targets_branch {
+            return Ok(());
+        }
+        let content_encoding = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.as_str());
+        let body_cow: std::borrow::Cow<'_, [u8]> = if let Some(ce) = content_encoding {
+            match crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            ) {
+                Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+                Err(_) => return Ok(()),
+            }
+        } else {
+            std::borrow::Cow::Borrowed(&req.body)
+        };
+        let body_bytes = body_cow.as_ref();
+        let parsed_spans = if req.is_otlp_protobuf() {
+            crate::ingest::otlp::parse_otlp_protobuf(body_bytes).ok()
+        } else {
+            std::str::from_utf8(body_bytes)
+                .ok()
+                .and_then(|s| crate::ingest::otlp::parse_otlp_json(s).ok())
+        };
+        if let Some(spans) = parsed_spans {
+            crate::engine::reject_reserved_cdc_attr_prefix(&spans)?;
+        }
+        return Ok(());
+    }
+
+    // MCP tool calls: manage_branch write_spans and trajectdb_query_sql
+    if trimmed == "/mcp" {
+        let Ok(body_text) = std::str::from_utf8(&req.body) else {
+            return Ok(());
+        };
+        let Ok(val) = json::parse(body_text) else {
+            return Ok(());
+        };
+        if val.get("method").and_then(|v| v.as_str()) != Some("tools/call") {
+            return Ok(());
+        }
+        let Some(params) = val.get("params") else {
+            return Ok(());
+        };
+        let tool = params.get("name").and_then(|v| v.as_str());
+        let Some(args) = params.get("arguments") else {
+            return Ok(());
+        };
+        if tool == Some("manage_branch")
+            && args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("write_spans"))
+        {
+            return pre_check_mcp_write_spans_cdc_prefix(db, args);
+        }
+        if tool == Some("trajectdb_query_sql")
+            && let Some(sql) = args
+                .get("query")
+                .or_else(|| args.get("sql"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            // `/mcp` always executes Standard SQL (`db.query_stateless_as_role`), ignoring any
+            // `X-TrajectDB-SQL-Dialect` header.
+            let texts = [sql.to_string()];
+            let opts = HttpSqlBranchCdcOpts {
+                dialect: crate::query::lexer::SqlDialect::Standard,
+                active_db: "default",
+                resolved_role,
+                is_superuser,
+                request_branch: None,
+                apply_level,
+            };
+            return pre_check_sql_texts_branch_cdc_prefix(db, &texts, &opts);
+        }
+        return Ok(());
+    }
+
+    // SQL endpoints: /api/v1/query, ClickHouse /, and migrations (record & rollback)
+    let (texts, dialect, request_branch) = if req.path == "/" {
+        let req_br = crate::server::routes::resolve_request_branch_opt(req, None);
+        let legacy_param_binding =
+            apply_level < crate::cluster::apply_level::LEVEL_CH_HTTP_PARAM_BINDING;
+        let sql_opt = match crate::server::routes::clickhouse_http_substituted_sql(
+            req,
+            legacy_param_binding,
+        ) {
+            Some(Ok(s)) => Some(s),
+            _ => crate::server::routes::clickhouse_http_handler_sql(req),
+        };
+        (
+            sql_opt.into_iter().collect::<Vec<_>>(),
+            crate::query::lexer::SqlDialect::ClickHouse,
+            req_br,
+        )
+    } else if trimmed == "/api/v1/query" {
+        let hdr_or_query_branch = crate::server::routes::resolve_request_branch_opt(req, None);
+        let hdr_targets_branch = hdr_or_query_branch
+            .as_deref()
+            .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH);
+        let body_may_name_branch_or_exec = req
+            .body
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"branch"))
+            || req
+                .body
+                .windows(7)
+                .any(|w| w.eq_ignore_ascii_case(b"execute"))
+            || req.body.windows(2).any(|w| w == b"\\u")
+            || (hdr_or_query_branch.is_none() && json_top_level_may_name_branch(&req.body));
+        if !hdr_targets_branch && !body_may_name_branch_or_exec {
+            return Ok(());
+        }
+        let Ok(raw_text) = std::str::from_utf8(&req.body) else {
+            return Ok(());
+        };
+        let parsed_body = json::parse(raw_text).ok();
+        let sql = match parsed_body.as_ref() {
+            Some(v) => v
+                .get("query")
+                .or_else(|| v.get("sql"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            None => raw_text.trim().to_string(),
+        };
+        if sql.trim().is_empty() {
+            return Ok(());
+        }
+        let req_br = hdr_or_query_branch
+            .or_else(|| crate::server::routes::resolve_request_branch_opt(req, parsed_body.as_ref()));
+        (vec![sql], replicated_request_sql_dialect(req), req_br)
+    } else {
+        let (texts, dialect) = replicated_http_write_sql_texts(db, req, apply_level)?;
+        (texts, dialect, None)
+    };
+    if texts.is_empty() {
+        return Ok(());
+    }
+    let active_db = crate::server::routes::resolve_clickhouse_http_database(req)
+        .map(|(d, _)| d)
+        .unwrap_or_else(|_| "default".to_string());
+    let opts = HttpSqlBranchCdcOpts {
+        dialect,
+        active_db: &active_db,
+        resolved_role,
+        is_superuser,
+        request_branch: request_branch.as_deref(),
+        apply_level,
+    };
+    pre_check_sql_texts_branch_cdc_prefix(db, &texts, &opts)
 }
 
 /// `Some(true)` when ClickHouse SQL `text` gives a different statement under the current
@@ -47907,6 +48378,1299 @@ mod tests {
 
         drop(leader);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_refuses_branch_span_reserved_cdc_prefix_before_log() {
+        fn expect_cdc_refusal<T: std::fmt::Debug>(res: Result<T>, what: &str) {
+            match res {
+                Err(DbError::InvalidArgument(m))
+                    if m.contains("reserved internal FastCDC blob pointer prefix") => {}
+                other => panic!("{what} must be refused for reserved FastCDC prefix: {other:?}"),
+            }
+        }
+
+        let token = "branch-cdc-leader-token";
+        let (dir, db, leader) =
+            elected_leader_with_admin_key("leader_refuses_branch_cdc_prefix", token);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = 2;
+        }
+        assert_eq!(leader.effective_apply_level_snapshot(), 2);
+
+        let blob = db
+            .put_blob_fastcdc(b"stored attribute text payload for leader pre-check")
+            .unwrap();
+        let hash_hex = blob.blob_hash.to_hex();
+        let cdc_str = format!("__tdb_cdc__:{hash_hex}");
+        let cdc_json = format!("__tdb_cdc_json__:{hash_hex}");
+        db.create_branch("exp", None, "default", "").unwrap();
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let span_json = |val: &str| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"x","start_ns":1760000000000000000,"attributes":{{"x":"{val}"}}}}"#
+            )
+        };
+        let span_str = span_json(&cdc_str);
+        let span_json_pref = span_json(&cdc_json);
+        let otlp_body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"x","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"x","value":{{"stringValue":"{cdc_str}"}}}}]}}]}}]}}]}}"#
+        );
+
+        let http_post_opts = |path: &str, query: &str, extra_hdrs: &[(&str, &str)], body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            for (k, v) in extra_hdrs {
+                headers.insert((*k).to_string(), (*v).to_string());
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+
+        let sql_branch = format!(
+            "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', '{cdc_str}'))"
+        );
+        let sql_plain = format!(
+            "INSERT INTO spans (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', '{cdc_str}'))"
+        );
+        let sql_concat = format!(
+            "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', concat('__tdb_', 'cdc__:{hash_hex}')))"
+        );
+        let sql_meta_concat = format!(
+            "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, metadata) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, concat('{{\"x\":\"__tdb_', 'cdc__:{hash_hex}\"}}'))"
+        );
+
+        db.prepare_statement_as_role_with_dialect(
+            "p_branch_cdc_param",
+            &format!(
+                "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', $1))"
+            ),
+            None,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+        )
+        .unwrap();
+        db.prepare_statement_as_role_with_dialect(
+            "p_branch_cdc_concat",
+            &sql_concat,
+            None,
+            crate::query::lexer::SqlDialect::Standard,
+            false,
+        )
+        .unwrap();
+
+        let query_json = |sql: &str| {
+            JsonValue::Object(BTreeMap::from([("query".into(), JsonValue::String(sql.into()))]))
+                .to_canonical_string()
+        };
+        let mcp_sql_body = |sql: &str| {
+            JsonValue::Object(BTreeMap::from([
+                ("jsonrpc".into(), JsonValue::String("2.0".into())),
+                ("id".into(), JsonValue::Int(1)),
+                ("method".into(), JsonValue::String("tools/call".into())),
+                (
+                    "params".into(),
+                    JsonValue::Object(BTreeMap::from([
+                        ("name".into(), JsonValue::String("trajectdb_query_sql".into())),
+                        (
+                            "arguments".into(),
+                            JsonValue::Object(BTreeMap::from([(
+                                "query".into(),
+                                JsonValue::String(sql.into()),
+                            )])),
+                        ),
+                    ])),
+                ),
+            ]))
+            .to_canonical_string()
+        };
+
+        let log_idx = || leader.runtime.lock().unwrap().node.last_log_index();
+        let before = log_idx();
+
+        // 1. REST /api/v1/branches/<name>/spans (both reserved prefixes)
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                admin_http_post(token, "/api/v1/branches/exp/spans", &span_str),
+                None,
+            ),
+            "REST branch str prefix",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                admin_http_post(token, "/api/v1/branches/exp/spans", &span_json_pref),
+                None,
+            ),
+            "REST branch json prefix",
+        );
+
+        // 2. /api/v1/spans and /api/v1/spans/batch with ?branch=, header, and body branch
+        for path in ["/api/v1/spans", "/api/v1/spans/batch"] {
+            expect_cdc_refusal(
+                leader.propose_cmd_local(http_post_opts(path, "branch=exp", &[], &span_str), None),
+                &format!("{path} ?branch="),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(path, "", &[("x-trajectdb-branch", "exp")], &span_str),
+                    None,
+                ),
+                &format!("{path} header"),
+            );
+        }
+        let body_branch = format!(r#"{{"branch":"exp","spans":[{span_str}]}}"#);
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/api/v1/spans", &body_branch), None),
+            "/api/v1/spans body branch",
+        );
+
+        // 3. OTLP /v1/traces with ?branch= and with header
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                http_post_opts("/v1/traces", "branch=exp", &[], &otlp_body),
+                None,
+            ),
+            "OTLP ?branch=",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                http_post_opts("/v1/traces", "", &[("x-trajectdb-branch", "exp")], &otlp_body),
+                None,
+            ),
+            "OTLP header",
+        );
+
+        // 4. MCP manage_branch write_spans (spans array & single span) and trajectdb_query_sql
+        let mcp_arr = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"manage_branch","arguments":{{"action":"write_spans","branch":"exp","spans":[{span_str}]}}}}}}"#
+        );
+        let mcp_one = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"manage_branch","arguments":{{"action":"write_spans","branch":"exp","span":{span_str}}}}}}}"#
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/mcp", &mcp_arr), None),
+            "MCP write_spans array",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/mcp", &mcp_one), None),
+            "MCP write_spans single",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/mcp", &mcp_sql_body(&sql_branch)), None),
+            "MCP SQL literal",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/mcp", &mcp_sql_body(&sql_concat)), None),
+            "MCP SQL concat",
+        );
+
+        // 5. SQL via /api/v1/query, ClickHouse /, concat, EXECUTE, EXPLAIN ANALYZE
+        let exec_param = format!("EXECUTE p_branch_cdc_param('{cdc_str}')");
+        let exec_concat = "EXECUTE p_branch_cdc_concat".to_string();
+        let explain_ins = format!("EXPLAIN ANALYZE {sql_branch}");
+        let explain_concat = format!("EXPLAIN ANALYZE {sql_concat}");
+        let explain_exec = "EXPLAIN ANALYZE EXECUTE p_branch_cdc_concat".to_string();
+        for (label, sql) in [
+            ("query literal", sql_branch.as_str()),
+            ("query concat", sql_concat.as_str()),
+            ("query metadata concat", sql_meta_concat.as_str()),
+            ("query EXECUTE param", exec_param.as_str()),
+            ("query EXECUTE concat", exec_concat.as_str()),
+            ("query EXPLAIN ANALYZE literal", explain_ins.as_str()),
+            ("query EXPLAIN ANALYZE concat", explain_concat.as_str()),
+            ("query EXPLAIN ANALYZE EXECUTE", explain_exec.as_str()),
+        ] {
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/api/v1/query", &query_json(sql)),
+                    None,
+                ),
+                label,
+            );
+        }
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                http_post_opts("/api/v1/query", "branch=exp", &[], &query_json(&sql_plain)),
+                None,
+            ),
+            "query ?branch=",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                http_post_opts(
+                    "/api/v1/query",
+                    "",
+                    &[("x-trajectdb-branch", "exp")],
+                    &query_json(&sql_plain),
+                ),
+                None,
+            ),
+            "query header",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/", &sql_branch), None),
+            "ClickHouse POST / literal",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(admin_http_post(token, "/", &sql_concat), None),
+            "ClickHouse POST / concat",
+        );
+
+        // 6. Migrations (statements, sql, in-batch PREPARE + EXECUTE, rollback)
+        let mig_stmts = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_1".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![JsonValue::String(sql_concat.clone())]),
+            ),
+        ]))
+        .to_canonical_string();
+        let mig_sql = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_2".into())),
+            (
+                "sql".into(),
+                JsonValue::String(format!(
+                    "CREATE TABLE m_cdc_t (id Int64) ENGINE = MergeTree ORDER BY id; {sql_branch}"
+                )),
+            ),
+        ]))
+        .to_canonical_string();
+        let mig_prep_exec = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_3".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![
+                    JsonValue::String(format!("PREPARE p_mig_cdc AS {sql_concat}")),
+                    JsonValue::String("EXECUTE p_mig_cdc".into()),
+                ]),
+            ),
+        ]))
+        .to_canonical_string();
+        let mig_rollback = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_1".into())),
+            (
+                "inverse_sqls".into(),
+                JsonValue::Array(vec![JsonValue::String(sql_branch.clone())]),
+            ),
+        ]))
+        .to_canonical_string();
+        for (label, path, body) in [
+            ("migration statements", "/api/v1/admin/migrations/record", mig_stmts.as_str()),
+            ("migration sql", "/api/v1/admin/migrations/record", mig_sql.as_str()),
+            ("migration PREPARE+EXECUTE", "/api/v1/admin/migrations/record", mig_prep_exec.as_str()),
+            ("migration rollback", "/api/v1/admin/migrations/rollback", mig_rollback.as_str()),
+        ] {
+            expect_cdc_refusal(
+                leader.propose_cmd_local(admin_http_post(token, path, body), None),
+                label,
+            );
+        }
+
+        // 7. ExecuteDdl (literal, concat, EXECUTE, EXPLAIN ANALYZE)
+        for (label, sql) in [
+            ("ExecuteDdl literal", sql_branch.as_str()),
+            ("ExecuteDdl concat", sql_concat.as_str()),
+            ("ExecuteDdl EXECUTE param", exec_param.as_str()),
+            ("ExecuteDdl EXECUTE concat", exec_concat.as_str()),
+            ("ExecuteDdl EXPLAIN ANALYZE", explain_ins.as_str()),
+            ("ExecuteDdl EXPLAIN ANALYZE EXECUTE", explain_exec.as_str()),
+        ] {
+            expect_cdc_refusal(
+                leader.propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None),
+                label,
+            );
+        }
+
+        // A migration with `down` is already refused earlier on a Multi-Raft cluster before
+        // entering the Raft log (replicas ignore `down` in this release).
+        let mig_down_body = JsonValue::Object(BTreeMap::from([
+            ("version".into(), JsonValue::String("m_cdc_down".into())),
+            (
+                "statements".into(),
+                JsonValue::Array(vec![JsonValue::String(
+                    "CREATE TABLE m_cdc_down_t (id Int64) ENGINE = MergeTree ORDER BY id".into(),
+                )]),
+            ),
+            (
+                "down".into(),
+                JsonValue::Array(vec![JsonValue::String(sql_concat.clone())]),
+            ),
+        ]))
+        .to_canonical_string();
+        match leader.propose_cmd_local(
+            admin_http_post(token, "/api/v1/admin/migrations/record", &mig_down_body),
+            None,
+        ) {
+            Err(DbError::InvalidArgument(m)) if m.contains("'down'") => {}
+            other => panic!("migration with down must be refused earlier on cluster: {other:?}"),
+        }
+
+        // Apply level 1 also refuses before the log (every apply level refuses new writes).
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = 1;
+        }
+        assert_eq!(leader.effective_apply_level_snapshot(), 1);
+        expect_cdc_refusal(
+            leader.propose_cmd_local(
+                admin_http_post(token, "/api/v1/branches/exp/spans", &span_str),
+                None,
+            ),
+            "level 1 REST branch write",
+        );
+        expect_cdc_refusal(
+            leader.propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql_concat.clone(), None), None),
+            "level 1 ExecuteDdl concat",
+        );
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = 2;
+        }
+
+        // Last log index MUST remain unchanged across all refused writes!
+        assert_eq!(
+            log_idx(),
+            before,
+            "refused branch writes must never append to the Raft log"
+        );
+
+        // Control: interior prefix (not at start) IS accepted and advances the Raft log.
+        let ok_body = span_json(&format!("interior {cdc_str} value"));
+        leader
+            .propose_cmd_local(
+                admin_http_post(token, "/api/v1/branches/exp/spans", &ok_body),
+                None,
+            )
+            .expect("interior prefix write must be accepted by leader")
+            .expect("interior prefix write must commit to local log");
+        assert!(
+            log_idx() > before,
+            "accepted branch write must advance the Raft log index"
+        );
+
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_refuses_branch_span_cdc_r2_materialized_dialect_and_precedence() {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+
+        fn expect_cdc_refusal<T: std::fmt::Debug>(res: Result<T>, what: &str) {
+            match res {
+                Err(DbError::InvalidArgument(m))
+                    if m.contains("reserved internal FastCDC blob pointer prefix") => {}
+                other => panic!("{what} must be refused for reserved FastCDC prefix: {other:?}"),
+            }
+        }
+        fn expect_invalid_arg<T: std::fmt::Debug>(res: Result<T>, what: &str) {
+            match res {
+                Err(DbError::InvalidArgument(_)) => {}
+                other => panic!("{what} must be refused with InvalidArgument: {other:?}"),
+            }
+        }
+
+        let token = "branch-cdc-r2-token";
+        let blob_payload = b"stored attribute text payload for branch prefix check";
+        let blob_str = std::str::from_utf8(blob_payload).unwrap();
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+
+        let http_post_opts = |path: &str, query: &str, extra_hdrs: &[(&str, &str)], body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+            for (k, v) in extra_hdrs {
+                headers.insert((*k).to_string(), (*v).to_string());
+            }
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers,
+                auth_token: Some(token.to_string()),
+                principal: None,
+            }
+        };
+        let query_json = |sql: &str| {
+            JsonValue::Object(BTreeMap::from([("query".into(), JsonValue::String(sql.into()))]))
+                .to_canonical_string()
+        };
+        let mig_stmts_body = |ver: &str, sql: &str| {
+            JsonValue::Object(BTreeMap::from([
+                ("version".into(), JsonValue::String(ver.into())),
+                (
+                    "statements".into(),
+                    JsonValue::Array(vec![JsonValue::String(sql.into())]),
+                ),
+            ]))
+            .to_canonical_string()
+        };
+        let mig_sql_body = |ver: &str, sql: &str| {
+            JsonValue::Object(BTreeMap::from([
+                ("version".into(), JsonValue::String(ver.into())),
+                ("sql".into(), JsonValue::String(sql.into())),
+            ]))
+            .to_canonical_string()
+        };
+        let mcp_sql_body = |sql: &str| {
+            JsonValue::Object(BTreeMap::from([
+                ("jsonrpc".into(), JsonValue::String("2.0".into())),
+                ("id".into(), JsonValue::Int(1)),
+                ("method".into(), JsonValue::String("tools/call".into())),
+                (
+                    "params".into(),
+                    JsonValue::Object(BTreeMap::from([
+                        ("name".into(), JsonValue::String("trajectdb_query_sql".into())),
+                        (
+                            "arguments".into(),
+                            JsonValue::Object(BTreeMap::from([(
+                                "query".into(),
+                                JsonValue::String(sql.into()),
+                            )])),
+                        ),
+                    ])),
+                ),
+            ]))
+            .to_canonical_string()
+        };
+
+        for level in [2u32, 3u32] {
+            let dir = temp_dir(&format!("leader_branch_cdc_r2_l{level}"));
+            fs::create_dir_all(&dir).unwrap();
+            let mut db_cfg = crate::DbConfig::new(dir.join("db"));
+            db_cfg.auto_sketch_embeddings = false;
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            db.set_api_key(vec![token.to_string()]).unwrap();
+
+            let raft_dir = dir.join("raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(level),
+            )
+            .unwrap();
+
+            let mut peers = HashMap::new();
+            peers.insert(2u64, "127.0.0.1:19972".to_string());
+            peers.insert(3u64, "127.0.0.1:19973".to_string());
+            let mut rcfg =
+                ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers, raft_dir, db.clone());
+            rcfg.apply_level_max_override = Some(level);
+            let leader = ShardRaftGroup::open(rcfg).unwrap();
+            let rv = leader.trigger_election().unwrap().unwrap();
+            {
+                let mut rt = leader.runtime.lock().unwrap();
+                let _ = rt.node.handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term: rv.term,
+                        vote_granted: true,
+                    },
+                );
+                assert_eq!(rt.node.role, RaftRole::Leader);
+                let all_ops: Vec<String> = MULTI_RAFT_SUPPORTED_OPS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                rt.peer_supported_ops.insert(2, all_ops.clone());
+                rt.peer_supported_ops.insert(3, all_ops);
+            }
+            assert_eq!(leader.effective_apply_level_snapshot(), level);
+
+            let blob = db.put_blob_fastcdc(blob_payload).unwrap();
+            let hash_hex = blob.blob_hash.to_hex();
+            let cdc_str = format!("__tdb_cdc__:{hash_hex}");
+            db.create_branch("exp", None, "default", "").unwrap();
+            db.create_branch("other", None, "default", "").unwrap();
+
+            let log_idx = || leader.runtime.lock().unwrap().node.last_log_index();
+            let commit_and_apply = |idx: u64| {
+                {
+                    let mut rt = leader.runtime.lock().unwrap();
+                    rt.node.commit_index = rt.node.commit_index.max(idx);
+                }
+                leader.apply_committed().unwrap();
+            };
+            let assert_exp_has_no_reserved_prefix = |ctx_label: &str| {
+                let spans = db.list_branch_spans("exp", "default", None).unwrap();
+                for sp in &spans {
+                    if let Some(x) = sp.attributes.get("x").and_then(|v| v.as_str()) {
+                        assert!(
+                            !x.starts_with("__tdb_cdc__:") && x != blob_str,
+                            "level {level} {ctx_label}: reserved prefix value stored in branch exp: {x:?}"
+                        );
+                    }
+                }
+            };
+
+            // Prepare statements for EXECUTE cases
+            let sql_date_today = format!(
+                "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', '{cdc_str}', 'd', DATE 'today'))"
+            );
+            let sql_vol_uuid_always = format!(
+                "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', CASE WHEN length(generateUUIDv4()) > 0 THEN '{cdc_str}' ELSE 'y' END))"
+            );
+            let sql_vol_uuid_coin = format!(
+                "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', CASE WHEN substr(generateUUIDv4(), 1, 1) < '8' THEN '{cdc_str}' ELSE 'y' END))"
+            );
+            let sql_vol_now64_coin = format!(
+                "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', CASE WHEN now64(9) % 2 = 0 THEN '{cdc_str}' ELSE 'y' END))"
+            );
+            let sql_ch_like = format!(
+                "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', CASE WHEN 'a_b' LIKE 'a\\\\_b' THEN '{cdc_str}' ELSE 'y' END))"
+            );
+            let sql_mcp_std_like = format!(
+                "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', CASE WHEN 'a_b' LIKE 'a\\\\_b' THEN 'y' ELSE '{cdc_str}' END))"
+            );
+            let sql_eval_err = format!(
+                "EXPLAIN ANALYZE INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', '{cdc_str}', 'd', DATE 'not-a-date'))"
+            );
+            let sql_plain_reserved = format!(
+                "INSERT INTO spans (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid}', 'x', 1760000000000000000, map('x', '{cdc_str}'))"
+            );
+
+            db.prepare_statement_as_role_with_dialect(
+                "p_r2_today",
+                &sql_date_today,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+            )
+            .unwrap();
+            db.prepare_statement_as_role_with_dialect(
+                "p_r2_vol_always",
+                &sql_vol_uuid_always,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+            )
+            .unwrap();
+            db.prepare_statement_as_role_with_dialect(
+                "p_r2_vol_uuid_coin",
+                &sql_vol_uuid_coin,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+            )
+            .unwrap();
+            db.prepare_statement_as_role_with_dialect(
+                "p_r2_vol_now64_coin",
+                &sql_vol_now64_coin,
+                None,
+                crate::query::lexer::SqlDialect::Standard,
+                false,
+            )
+            .unwrap();
+            db.prepare_statement_as_role_with_dialect(
+                "p_r2_ch_like",
+                &sql_ch_like,
+                None,
+                crate::query::lexer::SqlDialect::ClickHouse,
+                false,
+            )
+            .unwrap();
+            // Linear chain of prepared EXECUTE (7 steps total: p_chain_0..p_chain_5 -> p_r2_ch_like)
+            // stored with ClickHouse dialect so any double-parse per step would blow up as 2^7 = 128.
+            db.prepare_statement_as_role_with_dialect(
+                "p_chain_5",
+                "EXECUTE p_r2_ch_like",
+                None,
+                crate::query::lexer::SqlDialect::ClickHouse,
+                false,
+            )
+            .unwrap();
+            for i in (0..5).rev() {
+                db.prepare_statement_as_role_with_dialect(
+                    &format!("p_chain_{i}"),
+                    &format!("EXECUTE p_chain_{}", i + 1),
+                    None,
+                    crate::query::lexer::SqlDialect::ClickHouse,
+                    false,
+                )
+                .unwrap();
+            }
+
+            let before = log_idx();
+
+            // 1. DATE 'today' with a reserved-prefix attribute across all 5 SQL write surfaces
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/api/v1/query", &query_json(&sql_date_today)),
+                    None,
+                ),
+                &format!("L{level} DATE today plain /api/v1/query"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(admin_http_post(token, "/", &sql_date_today), None),
+                &format!("L{level} DATE today plain CH /"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/query",
+                        &query_json(&format!("EXPLAIN ANALYZE {sql_date_today}")),
+                    ),
+                    None,
+                ),
+                &format!("L{level} DATE today EXPLAIN ANALYZE /api/v1/query"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/", &format!("EXPLAIN ANALYZE {sql_date_today}")),
+                    None,
+                ),
+                &format!("L{level} DATE today EXPLAIN ANALYZE CH /"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/api/v1/query", &query_json("EXECUTE p_r2_today")),
+                    None,
+                ),
+                &format!("L{level} DATE today EXECUTE /api/v1/query"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(admin_http_post(token, "/", "EXECUTE p_r2_today"), None),
+                &format!("L{level} DATE today EXECUTE CH /"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/admin/migrations/record",
+                        &mig_stmts_body(&format!("m_today_s_{level}"), &sql_date_today),
+                    ),
+                    None,
+                ),
+                &format!("L{level} DATE today migration statements"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/admin/migrations/record",
+                        &mig_sql_body(&format!("m_today_q_{level}"), &sql_date_today),
+                    ),
+                    None,
+                ),
+                &format!("L{level} DATE today migration sql"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, sql_date_today.clone(), None),
+                    None,
+                ),
+                &format!("L{level} DATE today ExecuteDdl"),
+            );
+
+            // 2. Volatile CASE selecting a reserved-prefix value across all 5 SQL write surfaces
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/api/v1/query", &query_json(&sql_vol_uuid_always)),
+                    None,
+                ),
+                &format!("L{level} volatile always plain /api/v1/query"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(admin_http_post(token, "/", &sql_vol_uuid_always), None),
+                &format!("L{level} volatile always plain CH /"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/query",
+                        &query_json(&format!("EXPLAIN ANALYZE {sql_vol_uuid_always}")),
+                    ),
+                    None,
+                ),
+                &format!("L{level} volatile always EXPLAIN ANALYZE /api/v1/query"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/", &format!("EXPLAIN ANALYZE {sql_vol_uuid_always}")),
+                    None,
+                ),
+                &format!("L{level} volatile always EXPLAIN ANALYZE CH /"),
+            );
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/query",
+                        &query_json("EXECUTE p_r2_vol_always"),
+                    ),
+                    None,
+                ),
+                &format!("L{level} volatile always EXECUTE"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/admin/migrations/record",
+                        &mig_stmts_body(&format!("m_vol_always_{level}"), &sql_vol_uuid_always),
+                    ),
+                    None,
+                ),
+                &format!("L{level} volatile always migration"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, sql_vol_uuid_always.clone(), None),
+                    None,
+                ),
+                &format!("L{level} volatile always ExecuteDdl"),
+            );
+
+            // 3. ClickHouse-dialect LIKE expression across all 5 SQL write surfaces
+            expect_cdc_refusal(
+                leader.propose_cmd_local(admin_http_post(token, "/", &sql_ch_like), None),
+                &format!("L{level} CH LIKE plain CH /"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/query",
+                        "",
+                        &[("x-trajectdb-sql-dialect", "clickhouse")],
+                        &query_json(&sql_ch_like),
+                    ),
+                    None,
+                ),
+                &format!("L{level} CH LIKE plain /api/v1/query CH header"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/", &format!("EXPLAIN ANALYZE {sql_ch_like}")),
+                    None,
+                ),
+                &format!("L{level} CH LIKE EXPLAIN ANALYZE CH /"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/query",
+                        "",
+                        &[("x-trajectdb-sql-dialect", "clickhouse")],
+                        &query_json(&format!("EXPLAIN ANALYZE {sql_ch_like}")),
+                    ),
+                    None,
+                ),
+                &format!("L{level} CH LIKE EXPLAIN ANALYZE /api/v1/query CH header"),
+            );
+            // EXECUTE stored CH-dialect statement from Standard SQL
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/api/v1/query", &query_json("EXECUTE p_r2_ch_like")),
+                    None,
+                ),
+                &format!("L{level} CH LIKE EXECUTE from Standard /api/v1/query"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(admin_http_post(token, "/", "EXECUTE p_r2_ch_like"), None),
+                &format!("L{level} CH LIKE EXECUTE from CH /"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/admin/migrations/record",
+                        &mig_stmts_body(&format!("m_ch_like_s_{level}"), "EXECUTE p_r2_ch_like"),
+                    ),
+                    None,
+                ),
+                &format!("L{level} CH LIKE migration statements EXECUTE"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(
+                        token,
+                        "/api/v1/admin/migrations/record",
+                        &mig_sql_body(&format!("m_ch_like_q_{level}"), "EXECUTE p_r2_ch_like"),
+                    ),
+                    None,
+                ),
+                &format!("L{level} CH LIKE migration sql EXECUTE"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    MultiRaftCmd::execute_ddl(0, "EXECUTE p_r2_ch_like".into(), None),
+                    None,
+                ),
+                &format!("L{level} CH LIKE ExecuteDdl EXECUTE"),
+            );
+
+            // Chained prepared EXECUTE (7 steps) follows one chain (linear lookups, not 2^N)
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/api/v1/query", &query_json("EXECUTE p_chain_0")),
+                    None,
+                ),
+                &format!("L{level} chained EXECUTE 7 hops"),
+            );
+            {
+                let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(level);
+                let exec_stmt = crate::query::parser::parse_query("EXECUTE p_chain_0").unwrap();
+                let mut lookups = 0usize;
+                let res = crate::query::executor::pre_check_branch_span_cdc_prefix_batch(
+                    &db,
+                    std::slice::from_ref(&exec_stmt),
+                    crate::query::lexer::SqlDialect::Standard,
+                    "default",
+                    None,
+                    None,
+                    |name| {
+                        lookups += 1;
+                        db.get_prepared_statement_with_dialect(None, name)
+                            .ok()
+                            .flatten()
+                    },
+                );
+                expect_cdc_refusal(res, &format!("L{level} direct linear EXECUTE chain"));
+                assert_eq!(
+                    lookups, 7,
+                    "L{level}: chained EXECUTE must follow a single chain (7 lookups, not 2^7)"
+                );
+            }
+            // Fast-path helper avoids full JSON parsing on main-branch writes even with nested keys
+            assert!(!json_top_level_may_name_branch(
+                br#"[{"trace_id":"a","attributes":{"branch":"exp","text":"\u2014"}}]"#
+            ));
+            assert!(!json_top_level_may_name_branch(
+                br#"{"trace_id":"a","attributes":{"branch":"exp","text":"\u2014"}}"#
+            ));
+            assert!(json_top_level_may_name_branch(
+                br#"{"branch":"exp","spans":[]}"#
+            ));
+            assert!(json_top_level_may_name_branch(
+                br#"{"branch_name":"exp","spans":[]}"#
+            ));
+            assert!(json_top_level_may_name_branch(
+                br#"{"\u0062ranch":"exp","spans":[]}"#
+            ));
+
+            // Evaluation errors in branch span SQL refuse the request before the log
+            expect_invalid_arg(
+                leader.propose_cmd_local(
+                    admin_http_post(token, "/api/v1/query", &query_json(&sql_eval_err)),
+                    None,
+                ),
+                &format!("L{level} eval error propagation"),
+            );
+
+            // /mcp always executes Standard SQL regardless of X-TrajectDB-SQL-Dialect
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(
+                        "/mcp",
+                        "",
+                        &[("x-trajectdb-sql-dialect", "clickhouse")],
+                        &mcp_sql_body(&sql_mcp_std_like),
+                    ),
+                    None,
+                ),
+                &format!("L{level} /mcp ignores ClickHouse dialect header"),
+            );
+
+            // URL ?branch= takes precedence over X-TrajectDB-Branch header across all routes
+            let span_reserved_json = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"x","start_ns":1760000000000000000,"attributes":{{"x":"{cdc_str}"}}}}"#
+            );
+            let otlp_reserved = format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{tid}","spanId":"{sid}","name":"x","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"x","value":{{"stringValue":"{cdc_str}"}}}}]}}]}}]}}]}}"#
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/query",
+                        "branch=exp",
+                        &[("x-trajectdb-branch", "main")],
+                        &query_json(&sql_plain_reserved),
+                    ),
+                    None,
+                ),
+                &format!("L{level} URL branch=exp header=main plain query"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/query",
+                        "branch=exp",
+                        &[("x-trajectdb-branch", "main")],
+                        &query_json(&format!("EXPLAIN ANALYZE {sql_plain_reserved}")),
+                    ),
+                    None,
+                ),
+                &format!("L{level} URL branch=exp header=main EXPLAIN ANALYZE"),
+            );
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/query",
+                        "branch=exp",
+                        &[("x-trajectdb-branch", "other")],
+                        &query_json(&sql_plain_reserved),
+                    ),
+                    None,
+                ),
+                &format!("L{level} URL branch=exp header=other plain query"),
+            );
+            for path in ["/api/v1/spans", "/api/v1/spans/batch"] {
+                expect_cdc_refusal(
+                    leader.propose_cmd_local(
+                        http_post_opts(
+                            path,
+                            "branch=exp",
+                            &[("x-trajectdb-branch", "main")],
+                            &span_reserved_json,
+                        ),
+                        None,
+                    ),
+                    &format!("L{level} URL branch=exp header=main {path}"),
+                );
+            }
+            expect_cdc_refusal(
+                leader.propose_cmd_local(
+                    http_post_opts(
+                        "/v1/traces",
+                        "branch=exp",
+                        &[("x-trajectdb-branch", "main")],
+                        &otlp_reserved,
+                    ),
+                    None,
+                ),
+                &format!("L{level} URL branch=exp header=main /v1/traces"),
+            );
+
+            // Every refused request above must have left last_log_index untouched!
+            assert_eq!(
+                log_idx(),
+                before,
+                "L{level}: all refused R2 requests must leave last_log_index unchanged"
+            );
+
+            // Volatile CASE (generateUUIDv4 & now64): 20 iterations per surface against exact logged rows
+            for i in 0..20usize {
+                for (vlabel, sql_v, prep_name) in [
+                    ("uuid", &sql_vol_uuid_coin, "p_r2_vol_uuid_coin"),
+                    ("now64", &sql_vol_now64_coin, "p_r2_vol_now64_coin"),
+                ] {
+                    // EXPLAIN ANALYZE (both /api/v1/query and CH /): always refused, log index stays
+                    let idx_pre = log_idx();
+                    expect_invalid_arg(
+                        leader.propose_cmd_local(
+                            admin_http_post(
+                                token,
+                                "/api/v1/query",
+                                &query_json(&format!("EXPLAIN ANALYZE {sql_v}")),
+                            ),
+                            None,
+                        ),
+                        &format!("L{level} vol {vlabel} EXPLAIN /api/v1/query try {i}"),
+                    );
+                    expect_invalid_arg(
+                        leader.propose_cmd_local(
+                            admin_http_post(token, "/", &format!("EXPLAIN ANALYZE {sql_v}")),
+                            None,
+                        ),
+                        &format!("L{level} vol {vlabel} EXPLAIN CH / try {i}"),
+                    );
+                    // EXECUTE: always refused, log index stays
+                    expect_invalid_arg(
+                        leader.propose_cmd_local(
+                            admin_http_post(
+                                token,
+                                "/api/v1/query",
+                                &query_json(&format!("EXECUTE {prep_name}")),
+                            ),
+                            None,
+                        ),
+                        &format!("L{level} vol {vlabel} EXECUTE try {i}"),
+                    );
+                    assert_eq!(
+                        log_idx(),
+                        idx_pre,
+                        "L{level} vol {vlabel} EXPLAIN/EXECUTE try {i} must not advance log"
+                    );
+
+                    // Plain INSERT, migration, ExecuteDdl: leader materializes once and checks exact logged value.
+                    for (surf, cmd) in [
+                        (
+                            "plain_query",
+                            admin_http_post(token, "/api/v1/query", &query_json(sql_v)),
+                        ),
+                        ("plain_ch", admin_http_post(token, "/", sql_v)),
+                        (
+                            "migration",
+                            admin_http_post(
+                                token,
+                                "/api/v1/admin/migrations/record",
+                                &mig_stmts_body(&format!("m_v_{level}_{vlabel}_{i}"), sql_v),
+                            ),
+                        ),
+                        (
+                            "execute_ddl",
+                            MultiRaftCmd::execute_ddl(0, sql_v.clone(), None),
+                        ),
+                    ] {
+                        let idx_before_try = log_idx();
+                        match leader.propose_cmd_local(cmd, None) {
+                            Err(DbError::InvalidArgument(_)) => {
+                                assert_eq!(
+                                    log_idx(),
+                                    idx_before_try,
+                                    "L{level} vol {vlabel} {surf} try {i}: refused write advanced log"
+                                );
+                            }
+                            Ok(rx_res) => {
+                                rx_res.expect("local propose");
+                                let new_idx = log_idx();
+                                assert!(new_idx > idx_before_try);
+                                commit_and_apply(new_idx);
+                                assert_exp_has_no_reserved_prefix(&format!(
+                                    "vol {vlabel} {surf} try {i}"
+                                ));
+                            }
+                            Err(other) => panic!(
+                                "L{level} vol {vlabel} {surf} try {i}: unexpected error {other:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+
+            // Reverse precedence: URL branch=main + header X-TrajectDB-Branch=exp targets main (never branch exp).
+            let exp_count_before = db.list_branch_spans("exp", "default", None).unwrap().len();
+            let clean_main_sql = format!(
+                "INSERT INTO spans (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '11f067aa0ba902b8', 'clean_main', 1760000000000000000, map('x', 'clean-main-val'))"
+            );
+            leader
+                .propose_cmd_local(
+                    http_post_opts(
+                        "/api/v1/query",
+                        "branch=main",
+                        &[("x-trajectdb-branch", "exp")],
+                        &query_json(&clean_main_sql),
+                    ),
+                    None,
+                )
+                .expect("URL branch=main header=exp clean write must propose")
+                .expect("local propose");
+            commit_and_apply(log_idx());
+            // URL branch=main + header=exp with a reserved prefix also targets main (never branch exp).
+            if let Ok(Ok(_)) = leader.propose_cmd_local(
+                http_post_opts(
+                    "/api/v1/query",
+                    "branch=main",
+                    &[("x-trajectdb-branch", "exp")],
+                    &query_json(&sql_plain_reserved),
+                ),
+                None,
+            ) {
+                commit_and_apply(log_idx());
+            }
+            assert_exp_has_no_reserved_prefix("URL branch=main header=exp");
+            // Ensure branch exp did not gain an extra overlay span from header=exp when URL said branch=main.
+            let exp_overlay_unexpected_count = db
+                .branches
+                .resolve_branch_view("exp", "default", &[], &[])
+                .unwrap()
+                .spans
+                .into_iter()
+                .filter(|s| {
+                    s.name == "clean_main"
+                        || s.attributes
+                            .get("x")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|x| x.starts_with("__tdb_cdc__:"))
+                })
+                .count();
+            assert_eq!(
+                exp_overlay_unexpected_count, 0,
+                "L{level}: URL branch=main must override header X-TrajectDB-Branch=exp (exp before={exp_count_before})"
+            );
+
+            drop(leader);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn preexisting_branch_span_cdc_log_entry_applies_as_v1_13_2_at_levels_1_and_2() {
+        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+
+        let payload = b"preexisting v1.13.2 branch blob payload";
+        let payload_str = std::str::from_utf8(payload).unwrap();
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+        for apply_level in [1u32, 2u32] {
+            let dir = temp_dir(&format!("preexisting_branch_cdc_l{apply_level}"));
+            fs::create_dir_all(&dir).unwrap();
+            let mut db_cfg = crate::DbConfig::new(dir.join("db"));
+            db_cfg.auto_sketch_embeddings = false;
+            let db = Arc::new(TrajectDb::open(db_cfg).unwrap());
+            db.create_branch("exp", None, "default", "").unwrap();
+
+            let blob = db.put_blob_fastcdc(payload).unwrap();
+            let cdc_str = format!("__tdb_cdc__:{}", blob.blob_hash.to_hex());
+
+            let raft_dir = dir.join("raft");
+            let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+            fs::create_dir_all(&persist_dir).unwrap();
+            fs::write(
+                persist_dir.join(APPLY_LEVEL_STATE_FILE),
+                encode_apply_level_state(apply_level),
+            )
+            .unwrap();
+
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:19981".to_string());
+            let mut cfg =
+                ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, raft_dir, db.clone());
+            cfg.apply_level_max_override = Some(apply_level);
+            let group = ShardRaftGroup::open(cfg).unwrap();
+            assert_eq!(group.effective_apply_level_snapshot(), apply_level);
+
+            let admin_rp = ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: true,
+                auth_method: "api_key".into(),
+            };
+
+            let sid1 = "00f067aa0ba902b1";
+            let sid2 = "00f067aa0ba902b2";
+            let sid3 = "00f067aa0ba902b3";
+
+            // Entry 1: pre-existing REST branch span write
+            let rest_body = format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid1}","name":"rest_pre","start_ns":1760000000000000000,"attributes":{{"x":"{cdc_str}"}}}}"#
+            );
+            let e1 = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/branches/exp/spans".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(rest_body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp.clone()),
+                }
+                .to_log_bytes(apply_level),
+            };
+
+            // Entry 2: pre-existing ExecuteDdl branch span SQL insert
+            let ddl_sql = format!(
+                "INSERT INTO spans BRANCH 'exp' (trace_id, span_id, name, start_ns, attributes) VALUES ('{tid}', '{sid2}', 'ddl_pre', 1760000000000000000, map('x', '{cdc_str}'))"
+            );
+            let e2 = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: MultiRaftCmd::execute_ddl(1, ddl_sql, None).to_log_bytes(apply_level),
+            };
+
+            // Entry 3: pre-existing materialized built-in span envelope targeting branch exp
+            let mat_span = Span::from_json(
+                &json::parse(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid3}","name":"mat_pre","start_ns":1760000000000000000,"attributes":{{"x":"{cdc_str}"}}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let mut env = BTreeMap::new();
+            env.insert(
+                "_tdb_raft_materialized_format".into(),
+                JsonValue::String("sql_json".into()),
+            );
+            env.insert(
+                "_tdb_raft_materialized_spans".into(),
+                JsonValue::Array(vec![mat_span.to_internal_json()]),
+            );
+            env.insert(
+                "_tdb_raft_materialized_branch".into(),
+                JsonValue::String("exp".into()),
+            );
+            env.insert(
+                "_tdb_raft_materialized_tenant".into(),
+                JsonValue::String("default".into()),
+            );
+            let mat_body = JsonValue::Object(env).to_canonical_string();
+            let e3 = RaftLogEntry {
+                index: 3,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(mat_body.as_bytes()),
+                    headers: BTreeMap::new(),
+                    auth_token: None,
+                    principal: Some(admin_rp),
+                }
+                .to_log_bytes(apply_level),
+            };
+
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![e1, e2, e3],
+                leader_commit: 3,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&ae).unwrap();
+            assert!(
+                resp.success && should_apply,
+                "L{apply_level}: append preexisting entries failed"
+            );
+            group.apply_committed().unwrap();
+            assert_eq!(
+                group.last_applied_index(),
+                3,
+                "L{apply_level}: preexisting entries must apply cleanly without halting"
+            );
+
+            let spans = db.list_branch_spans("exp", "default", None).unwrap();
+            assert_eq!(
+                spans.len(),
+                3,
+                "L{apply_level}: all 3 preexisting branch spans must be stored"
+            );
+            for sp in &spans {
+                assert_eq!(
+                    sp.attributes.get("x").and_then(|v| v.as_str()),
+                    Some(payload_str),
+                    "L{apply_level}: preexisting entry must preserve v1.13.2 behavior (span {})",
+                    sp.name
+                );
+            }
+
+            drop(group);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
