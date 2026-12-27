@@ -3498,6 +3498,520 @@ fn test_13_multiraft_migrations_refused_during_rebalance_and_applied_after_commi
                 "150",
                 "--raft-peer-token",
                 tok,
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mr shard");
+        ChildGuard::new(child)
+    };
+
+    let _s0 = spawn_mr_shard("mr_s0", 0, 1, &s0_http, &s0_raft);
+    let _s1 = spawn_mr_shard("mr_s1", 1, 2, &s1_http, &s1_raft);
+    wait_until(Duration::from_secs(10), "mr shards healthy", || {
+        [&s0_http, &s1_http]
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+    });
+
+    let proxy1 = FaultProxy::spawn(s1_http.clone());
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let mr_spec = format!("0=1@http://{s0_http}|{s0_raft}");
+    let _coord = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--multi-raft-shards",
+                &mr_spec,
+                "--raft-peer-token",
+                tok,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mr coord"),
+    );
+    wait_until(Duration::from_secs(10), "mr coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    ingest_n_spans(&coord_addr, 60, "u1", 0xBB10_0000_0000_0001u128);
+    let mut ring2 = trajectdb::ConsistentHashRing::new(128);
+    for s in 0..2u32 {
+        ring2.add_shard(s, vec![format!("s{s}")]);
+    }
+    let mut purge_tid = String::new();
+    for i in 0..500u128 {
+        let tid = format!("{:032x}", 0xBB20_0000_0000_0001u128 + i);
+        if ring2.route(&tid).map(|sg| sg.shard_id) == Some(1) {
+            purge_tid = tid;
+            break;
+        }
+    }
+    assert!(!purge_tid.is_empty(), "must find a trace routing to shard 1");
+    let purge_batch = format!(
+        r#"[{{"trace_id":"{purge_tid}","span_id":"{:016x}","name":"mr_purge_sp","user_id":"u_purge","start_ns":1760000000000000000,"end_ns":1760000000000000500}}]"#,
+        0x8800_0000_0000_0001u64
+    );
+    let (pst, pbody) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[],
+        Some(purge_batch.as_bytes()),
+    )
+    .unwrap();
+    assert!((200..300).contains(&pst), "mr ingest purge_tid failed {pst}: {pbody}");
+
+    // Pre-move migration 800 to test the already-recorded exception in Multi-Raft mode.
+    let (pre_st, pre_body) = post_migration_record(
+        &coord_addr,
+        "800",
+        &["CREATE TABLE mr_pre_t (id Int64) ENGINE=MergeTree ORDER BY id"],
+    );
+    assert_eq!(pre_st, 200, "mr pre-move 800 failed: {pre_body}");
+    assert!(
+        json::parse(&pre_body).unwrap().get("not_sent_to").is_none(),
+        "mr pre-move migration must omit not_sent_to: {pre_body}"
+    );
+
+    proxy1.cfg.lock().unwrap().hold_flush = true;
+    let ca_bg = coord_addr.clone();
+    let p1_addr = proxy1.listen_addr.clone();
+    let s1_h = s1_http.clone();
+    let s1_r = s1_raft.clone();
+    let rebal_thread = thread::spawn(move || {
+        let ok_body = format!(
+            r#"{{"shard_id":1,"endpoints":["http://{p1_addr}"],"multi_raft_replicas":["2@http://{s1_h}|{s1_r}"]}}"#
+        );
+        http_req(
+            &ca_bg,
+            "POST",
+            "/api/v1/cluster/rebalance",
+            &[],
+            Some(ok_body.as_bytes()),
+        )
+        .expect("POST mr rebalance")
+    });
+
+    wait_until(Duration::from_secs(10), "mr rebalance held in VERIFYING", || {
+        proxy1.held_flush_waiting.load(Ordering::Acquire) >= 1
+            && rebalance_status_phase_and_id(&coord_addr).0 == "VERIFYING"
+    });
+    let (_, mig_id) = rebalance_status_phase_and_id(&coord_addr);
+    assert!(!mig_id.is_empty());
+
+    // Pre-move recorded version 800 returns 200 during VERIFYING with `not_sent_to` naming shard 1.
+    let (rep_st, rep_body) = post_migration_record(
+        &coord_addr,
+        "800",
+        &["CREATE TABLE mr_pre_t (id Int64) ENGINE=MergeTree ORDER BY id"],
+    );
+    assert_eq!(rep_st, 200, "mr pre-move repeat 800 failed: {rep_body}");
+    let expected_mr_new_ep = format!("http://{}", proxy1.listen_addr);
+    assert_eq!(
+        json::parse(&rep_body)
+            .unwrap()
+            .get("not_sent_to")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|e| e.as_str()).collect::<Vec<_>>()),
+        Some(vec![expected_mr_new_ep.as_str()]),
+        "mr VERIFYING repeat must report new shard in not_sent_to: {rep_body}"
+    );
+
+    // Fresh migrations (DELETE USER, PURGE TRACE, CREATE TABLE) return 409 during VERIFYING.
+    let purge_sql = format!("PURGE TRACE '{purge_tid}'");
+    let create_sql = "CREATE TABLE mr_during_t (id Int64) ENGINE=MergeTree ORDER BY id";
+    for (ver, sql) in [
+        ("900", "DELETE USER 'u1'"),
+        ("901", purge_sql.as_str()),
+        ("902", create_sql),
+    ] {
+        let (st, body) = post_migration_record(&coord_addr, ver, &[sql]);
+        assert_eq!(st, 409, "mr version {ver} must return 409, got {st}: {body}");
+        assert!(body.contains("no migration was run"), "{body}");
+        assert!(
+            body.contains(
+                "a shard is being added; wait until the rebalance has finished or abort it, then send the migration"
+            ),
+            "{body}"
+        );
+        assert!(body.contains("if the move cannot be finished, see scale-out.md"), "{body}");
+        assert!(body.contains("VERIFYING"), "{body}");
+        assert!(body.contains(&mig_id), "{body}");
+        assert!(!shard_lists_migration_version(&s0_http, ver), "mr s0 listed {ver}");
+        assert!(!shard_lists_migration_version(&s1_http, ver), "mr s1 listed {ver}");
+    }
+
+    // Release VERIFYING flush -> COMMITTED.
+    proxy1.release_held_flush.store(true, Ordering::Release);
+    proxy1.cfg.lock().unwrap().hold_flush = false;
+    let (ost, obody) = rebal_thread.join().expect("mr rebalance joined");
+    assert_eq!(ost, 200, "mr rebalance failed {ost}: {obody}");
+    assert!(obody.contains(r#""phase":"COMMITTED""#), "{obody}");
+    assert!(
+        sql_query_count(&s1_http, &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
+            .unwrap()
+            > 0,
+        "mr s1 must have migrated u1 rows before post-commit erasure"
+    );
+
+    // After COMMITTED: all three migrations apply across both Multi-Raft shards.
+    let (st900, b900) = post_migration_record(&coord_addr, "900", &["DELETE USER 'u1'"]);
+    assert_eq!(st900, 200, "mr post-commit 900 failed: {b900}");
+    let v900 = json::parse(&b900).unwrap();
+    assert_eq!(v900.get("replicas_acked").and_then(|v| v.as_i64()), Some(2), "{b900}");
+    assert_eq!(v900.get("total_replicas").and_then(|v| v.as_i64()), Some(2), "{b900}");
+    assert!(v900.get("not_sent_to").is_none(), "mr post-commit must omit not_sent_to: {b900}");
+    for (sid, saddr) in [&s0_http, &s1_http].iter().enumerate() {
+        assert!(shard_lists_migration_version(saddr, "900"), "mr shard {sid} missing 900");
+        assert_eq!(
+            sql_query_count(saddr, &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
+                .unwrap(),
+            0,
+            "mr shard {sid} must have 0 rows of u1"
+        );
+    }
+
+    let (st901, b901) = post_migration_record(&coord_addr, "901", &[purge_sql.as_str()]);
+    assert_eq!(st901, 200, "mr post-commit 901 failed: {b901}");
+    for (sid, saddr) in [&s0_http, &s1_http].iter().enumerate() {
+        assert_eq!(
+            sql_query_count(
+                saddr,
+                &[],
+                &format!("SELECT count() FROM spans WHERE trace_id = '{purge_tid}'")
+            )
+            .unwrap(),
+            0,
+            "mr shard {sid} must have 0 rows of purged trace"
+        );
+    }
+
+    let (st902, b902) = post_migration_record(&coord_addr, "902", &[create_sql]);
+    assert_eq!(st902, 200, "mr post-commit 902 failed: {b902}");
+    for (sid, saddr) in [&s0_http, &s1_http].iter().enumerate() {
+        assert!(
+            shard_has_table(saddr, "mr_during_t"),
+            "mr shard {sid} must have mr_during_t"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_14_in_flight_migration_holds_rebalance_in_preparing_and_times_out_after_15s() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("rebal_mig_preparing_wait");
+
+    let shard_addrs: Vec<String> = (0..4)
+        .map(|_| format!("127.0.0.1:{}", free_port()))
+        .collect();
+    let _shards: Vec<ChildGuard> = (0..4)
+        .map(|i| {
+            spawn_plain_shard(
+                bin,
+                &dir.join(format!("shard_{i}")),
+                &format!("s{i}"),
+                &shard_addrs[i],
+            )
+        })
+        .collect();
+    wait_until(Duration::from_secs(10), "all 4 shards healthy", || {
+        shard_addrs
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+    });
+
+    let proxy0 = FaultProxy::spawn(shard_addrs[0].clone());
+    let shards_spec = format!(
+        "0=http://{},1=http://{},2=http://{}",
+        proxy0.listen_addr, shard_addrs[1], shard_addrs[2]
+    );
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let state_dir = dir.join("coord_state");
+    let _coord = spawn_rebalance_coordinator(bin, &coord_addr, &shards_spec, &state_dir, None);
+    wait_until(Duration::from_secs(10), "coordinator ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    ingest_n_spans(&coord_addr, 60, "u_timeout", 0xCC10_0000_0000_0001u128);
+    ingest_n_spans(&coord_addr, 120, "u1", 0xCC20_0000_0000_0001u128);
+    ingest_n_spans(&coord_addr, 60, "u_keep", 0xCC30_0000_0000_0001u128);
+
+    // Sub-case A: hold a migration at shard 0 for over 15 seconds -> rebalance returns 503, ABORTED.
+    proxy0.cfg.lock().unwrap().hold_migration_record = true;
+    let ca_mig_a = coord_addr.clone();
+    let mig_a = thread::spawn(move || {
+        post_migration_record(&ca_mig_a, "910", &["DELETE USER 'u_timeout'"])
+    });
+    wait_until(
+        Duration::from_secs(5),
+        "migration 910 held at shard 0 proxy",
+        || proxy0.held_migration_waiting.load(Ordering::Acquire) >= 1,
+    );
+
+    let rebal_start = Instant::now();
+    let ca_rb_a = coord_addr.clone();
+    let s3_a = shard_addrs[3].clone();
+    let rebal_a = thread::spawn(move || {
+        let body = format!(r#"{{"shard_id":3,"endpoints":["http://{s3_a}"]}}"#);
+        http_req(
+            &ca_rb_a,
+            "POST",
+            "/api/v1/cluster/rebalance",
+            &[],
+            Some(body.as_bytes()),
+        )
+        .expect("POST rebalance timeout case")
+    });
+
+    wait_until(Duration::from_secs(5), "rebalance waiting in PREPARING", || {
+        rebalance_status_phase_and_id(&coord_addr).0 == "PREPARING"
+    });
+    let (rb_a_st, rb_a_body) = rebal_a.join().expect("rebalance timeout joined");
+    let elapsed = rebal_start.elapsed();
+    assert_eq!(
+        rb_a_st, 503,
+        "rebalance blocked >15s by in-flight migration must return 503, got {rb_a_st}: {rb_a_body}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(14),
+        "rebalance must wait for the 15 s pre-migration quiescence timeout (elapsed {elapsed:?})"
+    );
+    assert_eq!(
+        rebalance_status_phase_and_id(&coord_addr).0,
+        "ABORTED",
+        "timed-out rebalance must settle in ABORTED"
+    );
+
+    // Release migration 910 and reset proxy0.
+    proxy0.release_held_migration.store(true, Ordering::Release);
+    proxy0.cfg.lock().unwrap().hold_migration_record = false;
+    let (mig_a_st, mig_a_body) = mig_a.join().expect("migration 910 joined");
+    assert_eq!(mig_a_st, 200, "released migration 910 failed: {mig_a_body}");
+    proxy0.reset();
+
+    // Sub-case B: hold migration 911 (DELETE USER u1) at shard 0, start rebalance -> stays in
+    // PREPARING until released, then completes COMMITTED with 0 rows of u1 on every shard.
+    proxy0.cfg.lock().unwrap().hold_migration_record = true;
+    let ca_mig_b = coord_addr.clone();
+    let mig_b = thread::spawn(move || {
+        post_migration_record(&ca_mig_b, "911", &["DELETE USER 'u1'"])
+    });
+    wait_until(
+        Duration::from_secs(5),
+        "migration 911 held at shard 0 proxy",
+        || proxy0.held_migration_waiting.load(Ordering::Acquire) >= 1,
+    );
+
+    let ca_rb_b = coord_addr.clone();
+    let s3_b = shard_addrs[3].clone();
+    let rebal_b = thread::spawn(move || {
+        let body = format!(r#"{{"shard_id":3,"endpoints":["http://{s3_b}"]}}"#);
+        http_req(
+            &ca_rb_b,
+            "POST",
+            "/api/v1/cluster/rebalance",
+            &[],
+            Some(body.as_bytes()),
+        )
+        .expect("POST rebalance release case")
+    });
+
+    wait_until(Duration::from_secs(5), "rebalance enters PREPARING", || {
+        rebalance_status_phase_and_id(&coord_addr).0 == "PREPARING"
+    });
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        rebalance_status_phase_and_id(&coord_addr).0,
+        "PREPARING",
+        "rebalance must remain in PREPARING until the held migration finishes"
+    );
+
+    proxy0.release_held_migration.store(true, Ordering::Release);
+    proxy0.cfg.lock().unwrap().hold_migration_record = false;
+
+    let (mig_b_st, mig_b_body) = mig_b.join().expect("migration 911 joined");
+    assert_eq!(mig_b_st, 200, "migration 911 failed: {mig_b_body}");
+    let (rb_b_st, rb_b_body) = rebal_b.join().expect("rebalance release joined");
+    assert_eq!(rb_b_st, 200, "rebalance after migration release failed: {rb_b_body}");
+    assert!(rb_b_body.contains(r#""phase":"COMMITTED""#), "{rb_b_body}");
+
+    assert_eq!(
+        sql_query_count(&coord_addr, &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
+            .unwrap(),
+        0
+    );
+    for (sid, saddr) in shard_addrs.iter().enumerate() {
+        assert_eq!(
+            sql_query_count(saddr, &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
+                .unwrap(),
+            0,
+            "shard {sid} must have 0 rows of u1 after held migration released before backfill"
+        );
+    }
+    assert!(
+        sql_query_count(
+            &shard_addrs[3],
+            &[],
+            "SELECT count() FROM spans WHERE user_id = 'u_keep'"
+        )
+        .unwrap()
+            > 0,
+        "shard 3 must receive keeper spans from backfill"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_15_unresponsive_replica_during_backfilling_does_not_block_rebalance() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("rebal_mig_unresponsive_replica");
+
+    let shard_addrs: Vec<String> = (0..4)
+        .map(|_| format!("127.0.0.1:{}", free_port()))
+        .collect();
+    let _shards: Vec<ChildGuard> = (0..4)
+        .map(|i| {
+            spawn_plain_shard(
+                bin,
+                &dir.join(format!("shard_{i}")),
+                &format!("s{i}"),
+                &shard_addrs[i],
+            )
+        })
+        .collect();
+    wait_until(Duration::from_secs(10), "all 4 shards healthy", || {
+        shard_addrs
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+    });
+
+    let proxy0 = FaultProxy::spawn(shard_addrs[0].clone());
+    let shards_spec = format!(
+        "0=http://{},1=http://{},2=http://{}",
+        proxy0.listen_addr, shard_addrs[1], shard_addrs[2]
+    );
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let state_dir = dir.join("coord_state");
+    let _coord = spawn_rebalance_coordinator(bin, &coord_addr, &shards_spec, &state_dir, None);
+    wait_until(Duration::from_secs(10), "coordinator ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    ingest_n_spans(&coord_addr, 120, "u1", 0xDD10_0000_0000_0001u128);
+
+    // Pause rebalance in BACKFILLING and make shard 0 hang forever on GET /api/v1/admin/migrations.
+    {
+        let mut c = proxy0.cfg.lock().unwrap();
+        c.hold_export = true;
+        c.hold_migrations_get = true;
+    }
+
+    let ca_rb = coord_addr.clone();
+    let s3_addr = shard_addrs[3].clone();
+    let rebal_thread = thread::spawn(move || {
+        let body = format!(
+            r#"{{"shard_id":3,"endpoints":["http://{s3_addr}"],"quiescence_timeout_ms":5000}}"#
+        );
+        http_req(
+            &ca_rb,
+            "POST",
+            "/api/v1/cluster/rebalance",
+            &[],
+            Some(body.as_bytes()),
+        )
+        .expect("POST rebalance")
+    });
+
+    wait_until(Duration::from_secs(10), "rebalance held in BACKFILLING", || {
+        proxy0.held_export_waiting.load(Ordering::Acquire) >= 1
+            && rebalance_status_phase_and_id(&coord_addr).0 == "BACKFILLING"
+    });
+    let (_, mig_id) = rebalance_status_phase_and_id(&coord_addr);
+    assert!(!mig_id.is_empty());
+
+    // Start a migration request during BACKFILLING; its history probe hangs on shard 0.
+    let ca_mig = coord_addr.clone();
+    let mig_thread = thread::spawn(move || {
+        post_migration_record(&ca_mig, "960", &["DELETE USER 'u1'"])
+    });
+    wait_until(
+        Duration::from_secs(5),
+        "migration history probe hanging on unresponsive shard 0",
+        || proxy0.held_migrations_get_waiting.load(Ordering::Acquire) >= 1,
+    );
+
+    // Release BACKFILLING export WHILE the history probe is still unanswered. Because the
+    // coordinator dropped its write-epoch guard before probing shard histories, the rebalance
+    // must advance through cutover + quiescence drain and reach COMMITTED well within budget.
+    let resume_start = Instant::now();
+    proxy0.release_held_export.store(true, Ordering::Release);
+    proxy0.cfg.lock().unwrap().hold_export = false;
+
+    let (rb_st, rb_body) = rebal_thread.join().expect("rebalance joined");
+    let elapsed = resume_start.elapsed();
+    assert_eq!(
+        rb_st, 200,
+        "rebalance must commit even while migration history probe hangs (elapsed {elapsed:?}): {rb_body}"
+    );
+    assert!(rb_body.contains(r#""phase":"COMMITTED""#), "{rb_body}");
+    assert!(
+        proxy0.held_migrations_get_waiting.load(Ordering::Acquire) >= 1,
+        "history probe must still be hanging on shard 0 when rebalance commits"
+    );
+
+    // Now drop the unresponsive connection (returning EOF); the migration thread must still
+    // refuse with 409 (using its pre-cutover snapshot) and never broadcast to the stale 3-shard ring.
+    proxy0
+        .release_held_migrations_get
+        .store(true, Ordering::Release);
+    let (mig_st, mig_body) = mig_thread.join().expect("migration joined");
+    assert_eq!(
+        mig_st, 409,
+        "hanging migration probe that started in BACKFILLING must still refuse with 409: {mig_body}"
+    );
+    assert!(mig_body.contains("no migration was run"), "{mig_body}");
+    assert!(mig_body.contains("BACKFILLING"), "{mig_body}");
+    assert!(mig_body.contains(&mig_id), "{mig_body}");
+    assert!(
+        mig_body.contains("if the move cannot be finished, see scale-out.md"),
+        "{mig_body}"
+    );
+    for (sid, saddr) in shard_addrs.iter().enumerate() {
+        assert!(
+            !shard_lists_migration_version(saddr, "960"),
+            "shard {sid} must not list refused version 960"
+        );
+    }
+    assert!(
+        sql_query_count(&shard_addrs[3], &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
+            .unwrap()
+            > 0,
+        "shard 3 must hold migrated u1 rows"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
 // ── Two-Coordinator Rebalance Erasure Consistency Tests ──────────────────────────────────────────
 
 fn http_req_raw_timeout(
@@ -4070,511 +4584,6 @@ impl TwoCoordCluster {
                 "0",
                 "--scrub-interval-secs",
                 "0",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn mr shard");
-        ChildGuard::new(child)
-    };
-
-    let _s0 = spawn_mr_shard("mr_s0", 0, 1, &s0_http, &s0_raft);
-    let _s1 = spawn_mr_shard("mr_s1", 1, 2, &s1_http, &s1_raft);
-    wait_until(Duration::from_secs(10), "mr shards healthy", || {
-        [&s0_http, &s1_http]
-            .iter()
-            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
-    });
-
-    let proxy1 = FaultProxy::spawn(s1_http.clone());
-    let coord_addr = format!("127.0.0.1:{}", free_port());
-    let mr_spec = format!("0=1@http://{s0_http}|{s0_raft}");
-    let _coord = ChildGuard::new(
-        Command::new(bin)
-            .args([
-                "coordinator",
-                "--bind",
-                &coord_addr,
-                "--multi-raft-shards",
-                &mr_spec,
-                "--raft-peer-token",
-                tok,
-                "--workers",
-                "8",
-                "--drain-secs",
-                "0",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn mr coord"),
-    );
-    wait_until(Duration::from_secs(10), "mr coord ready", || {
-        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
-    });
-
-    ingest_n_spans(&coord_addr, 60, "u1", 0xBB10_0000_0000_0001u128);
-    let mut ring2 = trajectdb::ConsistentHashRing::new(128);
-    for s in 0..2u32 {
-        ring2.add_shard(s, vec![format!("s{s}")]);
-    }
-    let mut purge_tid = String::new();
-    for i in 0..500u128 {
-        let tid = format!("{:032x}", 0xBB20_0000_0000_0001u128 + i);
-        if ring2.route(&tid).map(|sg| sg.shard_id) == Some(1) {
-            purge_tid = tid;
-            break;
-        }
-    }
-    assert!(!purge_tid.is_empty(), "must find a trace routing to shard 1");
-    let purge_batch = format!(
-        r#"[{{"trace_id":"{purge_tid}","span_id":"{:016x}","name":"mr_purge_sp","user_id":"u_purge","start_ns":1760000000000000000,"end_ns":1760000000000000500}}]"#,
-        0x8800_0000_0000_0001u64
-    );
-    let (pst, pbody) = http_req(
-        &coord_addr,
-        "POST",
-        "/api/v1/spans/batch",
-        &[],
-        Some(purge_batch.as_bytes()),
-    )
-    .unwrap();
-    assert!((200..300).contains(&pst), "mr ingest purge_tid failed {pst}: {pbody}");
-
-    // Pre-move migration 800 to test the already-recorded exception in Multi-Raft mode.
-    let (pre_st, pre_body) = post_migration_record(
-        &coord_addr,
-        "800",
-        &["CREATE TABLE mr_pre_t (id Int64) ENGINE=MergeTree ORDER BY id"],
-    );
-    assert_eq!(pre_st, 200, "mr pre-move 800 failed: {pre_body}");
-    assert!(
-        json::parse(&pre_body).unwrap().get("not_sent_to").is_none(),
-        "mr pre-move migration must omit not_sent_to: {pre_body}"
-    );
-
-    proxy1.cfg.lock().unwrap().hold_flush = true;
-    let ca_bg = coord_addr.clone();
-    let p1_addr = proxy1.listen_addr.clone();
-    let s1_h = s1_http.clone();
-    let s1_r = s1_raft.clone();
-    let rebal_thread = thread::spawn(move || {
-        let ok_body = format!(
-            r#"{{"shard_id":1,"endpoints":["http://{p1_addr}"],"multi_raft_replicas":["2@http://{s1_h}|{s1_r}"]}}"#
-        );
-        http_req(
-            &ca_bg,
-            "POST",
-            "/api/v1/cluster/rebalance",
-            &[],
-            Some(ok_body.as_bytes()),
-        )
-        .expect("POST mr rebalance")
-    });
-
-    wait_until(Duration::from_secs(10), "mr rebalance held in VERIFYING", || {
-        proxy1.held_flush_waiting.load(Ordering::Acquire) >= 1
-            && rebalance_status_phase_and_id(&coord_addr).0 == "VERIFYING"
-    });
-    let (_, mig_id) = rebalance_status_phase_and_id(&coord_addr);
-    assert!(!mig_id.is_empty());
-
-    // Pre-move recorded version 800 returns 200 during VERIFYING with `not_sent_to` naming shard 1.
-    let (rep_st, rep_body) = post_migration_record(
-        &coord_addr,
-        "800",
-        &["CREATE TABLE mr_pre_t (id Int64) ENGINE=MergeTree ORDER BY id"],
-    );
-    assert_eq!(rep_st, 200, "mr pre-move repeat 800 failed: {rep_body}");
-    let expected_mr_new_ep = format!("http://{}", proxy1.listen_addr);
-    assert_eq!(
-        json::parse(&rep_body)
-            .unwrap()
-            .get("not_sent_to")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|e| e.as_str()).collect::<Vec<_>>()),
-        Some(vec![expected_mr_new_ep.as_str()]),
-        "mr VERIFYING repeat must report new shard in not_sent_to: {rep_body}"
-    );
-
-    // Fresh migrations (DELETE USER, PURGE TRACE, CREATE TABLE) return 409 during VERIFYING.
-    let purge_sql = format!("PURGE TRACE '{purge_tid}'");
-    let create_sql = "CREATE TABLE mr_during_t (id Int64) ENGINE=MergeTree ORDER BY id";
-    for (ver, sql) in [
-        ("900", "DELETE USER 'u1'"),
-        ("901", purge_sql.as_str()),
-        ("902", create_sql),
-    ] {
-        let (st, body) = post_migration_record(&coord_addr, ver, &[sql]);
-        assert_eq!(st, 409, "mr version {ver} must return 409, got {st}: {body}");
-        assert!(body.contains("no migration was run"), "{body}");
-        assert!(
-            body.contains(
-                "a shard is being added; wait until the rebalance has finished or abort it, then send the migration"
-            ),
-            "{body}"
-        );
-        assert!(body.contains("if the move cannot be finished, see scale-out.md"), "{body}");
-        assert!(body.contains("VERIFYING"), "{body}");
-        assert!(body.contains(&mig_id), "{body}");
-        assert!(!shard_lists_migration_version(&s0_http, ver), "mr s0 listed {ver}");
-        assert!(!shard_lists_migration_version(&s1_http, ver), "mr s1 listed {ver}");
-    }
-
-    // Release VERIFYING flush -> COMMITTED.
-    proxy1.release_held_flush.store(true, Ordering::Release);
-    proxy1.cfg.lock().unwrap().hold_flush = false;
-    let (ost, obody) = rebal_thread.join().expect("mr rebalance joined");
-    assert_eq!(ost, 200, "mr rebalance failed {ost}: {obody}");
-    assert!(obody.contains(r#""phase":"COMMITTED""#), "{obody}");
-    assert!(
-        sql_query_count(&s1_http, &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
-            .unwrap()
-            > 0,
-        "mr s1 must have migrated u1 rows before post-commit erasure"
-    );
-
-    // After COMMITTED: all three migrations apply across both Multi-Raft shards.
-    let (st900, b900) = post_migration_record(&coord_addr, "900", &["DELETE USER 'u1'"]);
-    assert_eq!(st900, 200, "mr post-commit 900 failed: {b900}");
-    let v900 = json::parse(&b900).unwrap();
-    assert_eq!(v900.get("replicas_acked").and_then(|v| v.as_i64()), Some(2), "{b900}");
-    assert_eq!(v900.get("total_replicas").and_then(|v| v.as_i64()), Some(2), "{b900}");
-    assert!(v900.get("not_sent_to").is_none(), "mr post-commit must omit not_sent_to: {b900}");
-    for (sid, saddr) in [&s0_http, &s1_http].iter().enumerate() {
-        assert!(shard_lists_migration_version(saddr, "900"), "mr shard {sid} missing 900");
-        assert_eq!(
-            sql_query_count(saddr, &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
-                .unwrap(),
-            0,
-            "mr shard {sid} must have 0 rows of u1"
-        );
-    }
-
-    let (st901, b901) = post_migration_record(&coord_addr, "901", &[purge_sql.as_str()]);
-    assert_eq!(st901, 200, "mr post-commit 901 failed: {b901}");
-    for (sid, saddr) in [&s0_http, &s1_http].iter().enumerate() {
-        assert_eq!(
-            sql_query_count(
-                saddr,
-                &[],
-                &format!("SELECT count() FROM spans WHERE trace_id = '{purge_tid}'")
-            )
-            .unwrap(),
-            0,
-            "mr shard {sid} must have 0 rows of purged trace"
-        );
-    }
-
-    let (st902, b902) = post_migration_record(&coord_addr, "902", &[create_sql]);
-    assert_eq!(st902, 200, "mr post-commit 902 failed: {b902}");
-    for (sid, saddr) in [&s0_http, &s1_http].iter().enumerate() {
-        assert!(
-            shard_has_table(saddr, "mr_during_t"),
-            "mr shard {sid} must have mr_during_t"
-        );
-    }
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_14_in_flight_migration_holds_rebalance_in_preparing_and_times_out_after_15s() {
-    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("rebal_mig_preparing_wait");
-
-    let shard_addrs: Vec<String> = (0..4)
-        .map(|_| format!("127.0.0.1:{}", free_port()))
-        .collect();
-    let _shards: Vec<ChildGuard> = (0..4)
-        .map(|i| {
-            spawn_plain_shard(
-                bin,
-                &dir.join(format!("shard_{i}")),
-                &format!("s{i}"),
-                &shard_addrs[i],
-            )
-        })
-        .collect();
-    wait_until(Duration::from_secs(10), "all 4 shards healthy", || {
-        shard_addrs
-            .iter()
-            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
-    });
-
-    let proxy0 = FaultProxy::spawn(shard_addrs[0].clone());
-    let shards_spec = format!(
-        "0=http://{},1=http://{},2=http://{}",
-        proxy0.listen_addr, shard_addrs[1], shard_addrs[2]
-    );
-    let coord_addr = format!("127.0.0.1:{}", free_port());
-    let state_dir = dir.join("coord_state");
-    let _coord = spawn_rebalance_coordinator(bin, &coord_addr, &shards_spec, &state_dir, None);
-    wait_until(Duration::from_secs(10), "coordinator ready", || {
-        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
-    });
-
-    ingest_n_spans(&coord_addr, 60, "u_timeout", 0xCC10_0000_0000_0001u128);
-    ingest_n_spans(&coord_addr, 120, "u1", 0xCC20_0000_0000_0001u128);
-    ingest_n_spans(&coord_addr, 60, "u_keep", 0xCC30_0000_0000_0001u128);
-
-    // Sub-case A: hold a migration at shard 0 for over 15 seconds -> rebalance returns 503, ABORTED.
-    proxy0.cfg.lock().unwrap().hold_migration_record = true;
-    let ca_mig_a = coord_addr.clone();
-    let mig_a = thread::spawn(move || {
-        post_migration_record(&ca_mig_a, "910", &["DELETE USER 'u_timeout'"])
-    });
-    wait_until(
-        Duration::from_secs(5),
-        "migration 910 held at shard 0 proxy",
-        || proxy0.held_migration_waiting.load(Ordering::Acquire) >= 1,
-    );
-
-    let rebal_start = Instant::now();
-    let ca_rb_a = coord_addr.clone();
-    let s3_a = shard_addrs[3].clone();
-    let rebal_a = thread::spawn(move || {
-        let body = format!(r#"{{"shard_id":3,"endpoints":["http://{s3_a}"]}}"#);
-        http_req(
-            &ca_rb_a,
-            "POST",
-            "/api/v1/cluster/rebalance",
-            &[],
-            Some(body.as_bytes()),
-        )
-        .expect("POST rebalance timeout case")
-    });
-
-    wait_until(Duration::from_secs(5), "rebalance waiting in PREPARING", || {
-        rebalance_status_phase_and_id(&coord_addr).0 == "PREPARING"
-    });
-    let (rb_a_st, rb_a_body) = rebal_a.join().expect("rebalance timeout joined");
-    let elapsed = rebal_start.elapsed();
-    assert_eq!(
-        rb_a_st, 503,
-        "rebalance blocked >15s by in-flight migration must return 503, got {rb_a_st}: {rb_a_body}"
-    );
-    assert!(
-        elapsed >= Duration::from_secs(14),
-        "rebalance must wait for the 15 s pre-migration quiescence timeout (elapsed {elapsed:?})"
-    );
-    assert_eq!(
-        rebalance_status_phase_and_id(&coord_addr).0,
-        "ABORTED",
-        "timed-out rebalance must settle in ABORTED"
-    );
-
-    // Release migration 910 and reset proxy0.
-    proxy0.release_held_migration.store(true, Ordering::Release);
-    proxy0.cfg.lock().unwrap().hold_migration_record = false;
-    let (mig_a_st, mig_a_body) = mig_a.join().expect("migration 910 joined");
-    assert_eq!(mig_a_st, 200, "released migration 910 failed: {mig_a_body}");
-    proxy0.reset();
-
-    // Sub-case B: hold migration 911 (DELETE USER u1) at shard 0, start rebalance -> stays in
-    // PREPARING until released, then completes COMMITTED with 0 rows of u1 on every shard.
-    proxy0.cfg.lock().unwrap().hold_migration_record = true;
-    let ca_mig_b = coord_addr.clone();
-    let mig_b = thread::spawn(move || {
-        post_migration_record(&ca_mig_b, "911", &["DELETE USER 'u1'"])
-    });
-    wait_until(
-        Duration::from_secs(5),
-        "migration 911 held at shard 0 proxy",
-        || proxy0.held_migration_waiting.load(Ordering::Acquire) >= 1,
-    );
-
-    let ca_rb_b = coord_addr.clone();
-    let s3_b = shard_addrs[3].clone();
-    let rebal_b = thread::spawn(move || {
-        let body = format!(r#"{{"shard_id":3,"endpoints":["http://{s3_b}"]}}"#);
-        http_req(
-            &ca_rb_b,
-            "POST",
-            "/api/v1/cluster/rebalance",
-            &[],
-            Some(body.as_bytes()),
-        )
-        .expect("POST rebalance release case")
-    });
-
-    wait_until(Duration::from_secs(5), "rebalance enters PREPARING", || {
-        rebalance_status_phase_and_id(&coord_addr).0 == "PREPARING"
-    });
-    thread::sleep(Duration::from_millis(600));
-    assert_eq!(
-        rebalance_status_phase_and_id(&coord_addr).0,
-        "PREPARING",
-        "rebalance must remain in PREPARING until the held migration finishes"
-    );
-
-    proxy0.release_held_migration.store(true, Ordering::Release);
-    proxy0.cfg.lock().unwrap().hold_migration_record = false;
-
-    let (mig_b_st, mig_b_body) = mig_b.join().expect("migration 911 joined");
-    assert_eq!(mig_b_st, 200, "migration 911 failed: {mig_b_body}");
-    let (rb_b_st, rb_b_body) = rebal_b.join().expect("rebalance release joined");
-    assert_eq!(rb_b_st, 200, "rebalance after migration release failed: {rb_b_body}");
-    assert!(rb_b_body.contains(r#""phase":"COMMITTED""#), "{rb_b_body}");
-
-    assert_eq!(
-        sql_query_count(&coord_addr, &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
-            .unwrap(),
-        0
-    );
-    for (sid, saddr) in shard_addrs.iter().enumerate() {
-        assert_eq!(
-            sql_query_count(saddr, &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
-                .unwrap(),
-            0,
-            "shard {sid} must have 0 rows of u1 after held migration released before backfill"
-        );
-    }
-    assert!(
-        sql_query_count(
-            &shard_addrs[3],
-            &[],
-            "SELECT count() FROM spans WHERE user_id = 'u_keep'"
-        )
-        .unwrap()
-            > 0,
-        "shard 3 must receive keeper spans from backfill"
-    );
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_15_unresponsive_replica_during_backfilling_does_not_block_rebalance() {
-    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("rebal_mig_unresponsive_replica");
-
-    let shard_addrs: Vec<String> = (0..4)
-        .map(|_| format!("127.0.0.1:{}", free_port()))
-        .collect();
-    let _shards: Vec<ChildGuard> = (0..4)
-        .map(|i| {
-            spawn_plain_shard(
-                bin,
-                &dir.join(format!("shard_{i}")),
-                &format!("s{i}"),
-                &shard_addrs[i],
-            )
-        })
-        .collect();
-    wait_until(Duration::from_secs(10), "all 4 shards healthy", || {
-        shard_addrs
-            .iter()
-            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
-    });
-
-    let proxy0 = FaultProxy::spawn(shard_addrs[0].clone());
-    let shards_spec = format!(
-        "0=http://{},1=http://{},2=http://{}",
-        proxy0.listen_addr, shard_addrs[1], shard_addrs[2]
-    );
-    let coord_addr = format!("127.0.0.1:{}", free_port());
-    let state_dir = dir.join("coord_state");
-    let _coord = spawn_rebalance_coordinator(bin, &coord_addr, &shards_spec, &state_dir, None);
-    wait_until(Duration::from_secs(10), "coordinator ready", || {
-        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
-    });
-
-    ingest_n_spans(&coord_addr, 120, "u1", 0xDD10_0000_0000_0001u128);
-
-    // Pause rebalance in BACKFILLING and make shard 0 hang forever on GET /api/v1/admin/migrations.
-    {
-        let mut c = proxy0.cfg.lock().unwrap();
-        c.hold_export = true;
-        c.hold_migrations_get = true;
-    }
-
-    let ca_rb = coord_addr.clone();
-    let s3_addr = shard_addrs[3].clone();
-    let rebal_thread = thread::spawn(move || {
-        let body = format!(
-            r#"{{"shard_id":3,"endpoints":["http://{s3_addr}"],"quiescence_timeout_ms":5000}}"#
-        );
-        http_req(
-            &ca_rb,
-            "POST",
-            "/api/v1/cluster/rebalance",
-            &[],
-            Some(body.as_bytes()),
-        )
-        .expect("POST rebalance")
-    });
-
-    wait_until(Duration::from_secs(10), "rebalance held in BACKFILLING", || {
-        proxy0.held_export_waiting.load(Ordering::Acquire) >= 1
-            && rebalance_status_phase_and_id(&coord_addr).0 == "BACKFILLING"
-    });
-    let (_, mig_id) = rebalance_status_phase_and_id(&coord_addr);
-    assert!(!mig_id.is_empty());
-
-    // Start a migration request during BACKFILLING; its history probe hangs on shard 0.
-    let ca_mig = coord_addr.clone();
-    let mig_thread = thread::spawn(move || {
-        post_migration_record(&ca_mig, "960", &["DELETE USER 'u1'"])
-    });
-    wait_until(
-        Duration::from_secs(5),
-        "migration history probe hanging on unresponsive shard 0",
-        || proxy0.held_migrations_get_waiting.load(Ordering::Acquire) >= 1,
-    );
-
-    // Release BACKFILLING export WHILE the history probe is still unanswered. Because the
-    // coordinator dropped its write-epoch guard before probing shard histories, the rebalance
-    // must advance through cutover + quiescence drain and reach COMMITTED well within budget.
-    let resume_start = Instant::now();
-    proxy0.release_held_export.store(true, Ordering::Release);
-    proxy0.cfg.lock().unwrap().hold_export = false;
-
-    let (rb_st, rb_body) = rebal_thread.join().expect("rebalance joined");
-    let elapsed = resume_start.elapsed();
-    assert_eq!(
-        rb_st, 200,
-        "rebalance must commit even while migration history probe hangs (elapsed {elapsed:?}): {rb_body}"
-    );
-    assert!(rb_body.contains(r#""phase":"COMMITTED""#), "{rb_body}");
-    assert!(
-        proxy0.held_migrations_get_waiting.load(Ordering::Acquire) >= 1,
-        "history probe must still be hanging on shard 0 when rebalance commits"
-    );
-
-    // Now drop the unresponsive connection (returning EOF); the migration thread must still
-    // refuse with 409 (using its pre-cutover snapshot) and never broadcast to the stale 3-shard ring.
-    proxy0
-        .release_held_migrations_get
-        .store(true, Ordering::Release);
-    let (mig_st, mig_body) = mig_thread.join().expect("migration joined");
-    assert_eq!(
-        mig_st, 409,
-        "hanging migration probe that started in BACKFILLING must still refuse with 409: {mig_body}"
-    );
-    assert!(mig_body.contains("no migration was run"), "{mig_body}");
-    assert!(mig_body.contains("BACKFILLING"), "{mig_body}");
-    assert!(mig_body.contains(&mig_id), "{mig_body}");
-    assert!(
-        mig_body.contains("if the move cannot be finished, see scale-out.md"),
-        "{mig_body}"
-    );
-    for (sid, saddr) in shard_addrs.iter().enumerate() {
-        assert!(
-            !shard_lists_migration_version(saddr, "960"),
-            "shard {sid} must not list refused version 960"
-        );
-    }
-    assert!(
-        sql_query_count(&shard_addrs[3], &[], "SELECT count() FROM spans WHERE user_id = 'u1'")
-            .unwrap()
-            > 0,
-        "shard 3 must hold migrated u1 rows"
-    );
-
-    let _ = fs::remove_dir_all(&dir);
                 "--wal-fsync-every",
                 "1",
             ]);

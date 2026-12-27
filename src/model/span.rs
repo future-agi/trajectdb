@@ -4741,6 +4741,9 @@ mod cost_auto_tests {
         assert_eq!(sp.tool_result_ref, Some(h));
         assert_eq!(sp.input_messages.len(), 1);
         assert_eq!(sp.tool_args, "{}");
+    }
+
+    #[test]
     fn chat_message_dedups_parts_tool_calls_by_non_empty_id_in_linear_time() {
         // 1. Distinct tool calls without an `id` (same name, different arguments) must both be
         //    preserved, while matching non-empty `(id, name)` pairs are deduplicated.

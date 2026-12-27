@@ -3343,6 +3343,9 @@ fn lww_tombstone_multi_batch_lookup_reconciles_across_batch_boundary() {
         assert_eq!(stored_segment_rows(&reopened), expected_live);
         drop(reopened);
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[test]
 fn pin_export_snapshot_after_paused_merge_joins_to_one_new_row() {
     for apply_level in [1u32, 2, 3] {

@@ -38754,6 +38754,10 @@ mod route_fence_http_tests {
         assert!(
             body_admin.contains("read-only"),
             "expected read-only error for admin, got {body_admin}"
+        );
+    }
+
+    #[test]
     fn test_edge_sync_sdag_link_separates_legacy_and_level3_pii_rules() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_OPENAI_CHAT_INPUT};
 
