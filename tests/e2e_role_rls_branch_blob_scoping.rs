@@ -5419,3 +5419,253 @@ fn spanless_trace_delete_erases_linked_records_and_trace_id_rls_policy_parses_fl
         last_entry.outcome
     );
 }
+
+#[test]
+fn delete_user_without_role_isolates_unattributed_branch_copies_across_rls_policies_and_hashed_scopes()
+{
+    let tid = "00000000000000000000000000000011";
+    let sid = "0000000000000011";
+
+    // (a) Policy on `project_id` and (b) policy on `team`:
+    // A (Alice) and B (Bob) share the exact same (trace_id, span_id) on main, and each writes an
+    // unattributed branch row via its own role. `DELETE USER 'alice'` without a role erases A's
+    // branch copy and keeps B's branch copy.
+    for (tag, col, val_a, val_b) in [
+        ("project_id", "project_id", "tenant_a", "tenant_b"),
+        ("team", "team", "team_a", "team_b"),
+    ] {
+        let dir = DirGuard::new(&format!("unattr_rls_copy_{tag}"));
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let now = now_ns();
+        for (role, val) in [("role_a", val_a), ("role_b", val_b)] {
+            db.create_role(RoleDef {
+                role_name: role.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: None,
+                created_ns: now,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: format!("p_{role}_{tag}"),
+                table_name: "spans".into(),
+                role_name: role.into(),
+                filter_column: col.into(),
+                filter_value: val.into(),
+                created_ns: now,
+            })
+            .unwrap();
+        }
+
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name, user_id, {col}, output_text) \
+                 VALUES ('{tid}', '{sid}', 'a_main', 'alice', '{val_a}', 'alice main {tag}')"
+            ),
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name, user_id, {col}, output_text) \
+                 VALUES ('{tid}', '{sid}', 'b_main', 'bob', '{val_b}', 'bob main {tag}')"
+            ),
+            Some("role_b"),
+        )
+        .unwrap();
+
+        db.query_as_role("CREATE BRANCH alt", Some("role_a"))
+            .unwrap();
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, {col}, output_text) \
+                 VALUES ('{tid}', '{sid}', 'a_copy', '{val_a}', 'alice branch copy {tag}')"
+            ),
+            Some("role_a"),
+        )
+        .unwrap();
+
+        db.query_as_role("CREATE BRANCH alt", Some("role_b"))
+            .unwrap();
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, {col}, output_text) \
+                 VALUES ('{tid}', '{sid}', 'b_copy', '{val_b}', 'bob branch copy {tag}')"
+            ),
+            Some("role_b"),
+        )
+        .unwrap();
+
+        // Execute DELETE USER without a role.
+        let del = db.query("DELETE USER 'alice'").unwrap();
+        assert_eq!(
+            del.rows[0][1].as_i64(),
+            Some(2),
+            "{tag}: DELETE USER without a role must erase A's main span and A's branch copy only"
+        );
+
+        let a_branch = db
+            .query_as_role("SELECT output_text FROM spans BRANCH 'alt'", Some("role_a"))
+            .unwrap()
+            .rows;
+        assert!(
+            a_branch.is_empty(),
+            "{tag}: A's unattributed branch copy must be erased: {a_branch:?}"
+        );
+        let b_branch: Vec<String> = db
+            .query_as_role("SELECT output_text FROM spans BRANCH 'alt'", Some("role_b"))
+            .unwrap()
+            .rows
+            .iter()
+            .filter_map(|r| r[0].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            b_branch,
+            vec![format!("bob branch copy {tag}")],
+            "{tag}: B's unattributed branch copy must stay"
+        );
+        let b_main: Vec<String> = db
+            .query_as_role("SELECT output_text FROM spans", Some("role_b"))
+            .unwrap()
+            .rows
+            .iter()
+            .filter_map(|r| r[0].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            b_main,
+            vec![format!("bob main {tag}")],
+            "{tag}: B's main span must stay"
+        );
+    }
+
+    // (c) Scope over 256 bytes (`__rls_b3:` hashed namespace): B's unattributed branch row stays
+    // both when Bob shares the IDs on main and when only Alice has the IDs on main.
+    {
+        let dir = DirGuard::new("unattr_rls_copy_hashed_256");
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let now = now_ns();
+        let long_team_b = format!("team_b_{}", "x".repeat(246)); // `team=...` = 258 bytes > 256
+        let tid_only_a = "00000000000000000000000000000022";
+        let sid_only_a = "0000000000000022";
+
+        for (role, val) in [("role_a", "team_a"), ("role_b_long", long_team_b.as_str())] {
+            db.create_role(RoleDef {
+                role_name: role.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: None,
+                created_ns: now,
+            })
+            .unwrap();
+            db.create_policy(RlsPolicy {
+                policy_name: format!("p_{role}_hash"),
+                table_name: "spans".into(),
+                role_name: role.into(),
+                filter_column: "team".into(),
+                filter_value: val.into(),
+                created_ns: now,
+            })
+            .unwrap();
+        }
+
+        // Shared IDs on main (Alice + Bob) plus a second ID pair where only Alice has a main span.
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name, user_id, team, output_text) \
+                 VALUES ('{tid}', '{sid}', 'a_main', 'alice', 'team_a', 'alice main')"
+            ),
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name, user_id, team, output_text) \
+                 VALUES ('{tid_only_a}', '{sid_only_a}', 'a_only_main', 'alice', 'team_a', 'alice only main')"
+            ),
+            Some("role_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans (trace_id, span_id, name, user_id, team, output_text) \
+                 VALUES ('{tid}', '{sid}', 'b_main', 'bob', '{long_team_b}', 'bob main long')"
+            ),
+            Some("role_b_long"),
+        )
+        .unwrap();
+
+        db.query_as_role("CREATE BRANCH alt", Some("role_a"))
+            .unwrap();
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, team, output_text) \
+                 VALUES ('{tid}', '{sid}', 'a_copy', 'team_a', 'alice copy')"
+            ),
+            Some("role_a"),
+        )
+        .unwrap();
+
+        let created_b = db
+            .query_as_role("CREATE BRANCH alt", Some("role_b_long"))
+            .unwrap();
+        let stored_b_ns = created_b.rows[0]
+            .get(1)
+            .and_then(|v| v.as_str())
+            .expect("hashed branch namespace");
+        assert!(
+            stored_b_ns.starts_with("__rls_b3:"),
+            "scope over 256 bytes must hash to __rls_b3: namespace, got: {stored_b_ns}"
+        );
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, team, output_text) \
+                 VALUES ('{tid}', '{sid}', 'b_copy_shared', '{long_team_b}', 'bob copy shared')"
+            ),
+            Some("role_b_long"),
+        )
+        .unwrap();
+        db.query_as_role(
+            &format!(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, team, output_text) \
+                 VALUES ('{tid_only_a}', '{sid_only_a}', 'b_copy_only_a', '{long_team_b}', 'bob copy hashed only_a')"
+            ),
+            Some("role_b_long"),
+        )
+        .unwrap();
+
+        // Execute DELETE USER without a role.
+        let del = db.query("DELETE USER 'alice'").unwrap();
+        assert_eq!(
+            del.rows[0][1].as_i64(),
+            Some(3),
+            "DELETE USER must erase Alice's two main spans and A's branch copy, keeping both hashed B rows"
+        );
+
+        assert!(
+            db.query_as_role("SELECT output_text FROM spans BRANCH 'alt'", Some("role_a"))
+                .unwrap()
+                .rows
+                .is_empty(),
+            "A's branch copy must be erased"
+        );
+        let b_branch: Vec<String> = db
+            .query_as_role(
+                "SELECT output_text FROM spans BRANCH 'alt' ORDER BY span_id",
+                Some("role_b_long"),
+            )
+            .unwrap()
+            .rows
+            .iter()
+            .filter_map(|r| r[0].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            b_branch,
+            vec!["bob copy shared".to_string(), "bob copy hashed only_a".to_string()],
+            "hashed >256-byte namespace must keep B's unattributed branch rows"
+        );
+    }
+}

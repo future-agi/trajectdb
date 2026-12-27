@@ -1927,3 +1927,211 @@ fn extended_v3_wal_format_flushes_sst_for_rollback_fails_closed_on_dev_v3_decode
     );
     Ok(())
 }
+
+#[test]
+fn delete_user_erases_unattributed_branch_copy_with_and_without_flush() -> Result<()> {
+    for with_flush in [false, true] {
+        let tag = if with_flush { "flush" } else { "no_flush" };
+        let dir = TestDir::new(&format!("unattr_branch_copy_{tag}"));
+        {
+            let db = dir.open()?;
+            db.query(
+                "INSERT INTO spans (trace_id, span_id, name, user_id, output_text) VALUES \
+                 ('00000000000000000000000000000001','0000000000000001','a','alice','first')",
+            )?;
+            if with_flush {
+                db.flush()?;
+            }
+            db.query("CREATE BRANCH alt")?;
+            db.query(
+                "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES \
+                 ('00000000000000000000000000000001','0000000000000001','a','Dear Alice, your diagnosis')",
+            )?;
+            let res = db.query("DELETE USER 'alice'")?;
+            assert_eq!(
+                res.rows[0][1].as_i64(),
+                Some(2),
+                "{tag}: spans_purged must count both main span and unattributed branch copy"
+            );
+            assert!(
+                db.query("SELECT output_text FROM spans BRANCH 'alt'")?
+                    .rows
+                    .is_empty(),
+                "{tag}: branch alt must be empty immediately after DELETE USER"
+            );
+        }
+
+        // Reopen from disk, merge alt into main, and confirm both branch and main stay empty.
+        {
+            let db = dir.open()?;
+            assert!(
+                db.query("SELECT output_text FROM spans BRANCH 'alt'")?
+                    .rows
+                    .is_empty(),
+                "{tag}: branch alt must stay empty after restart"
+            );
+            db.query("MERGE BRANCH alt INTO main WITH CONFLICT SOURCE_WINS")?;
+            assert!(
+                db.query("SELECT output_text FROM spans")?.rows.is_empty(),
+                "{tag}: main must stay empty after restart and MERGE BRANCH"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn delete_user_keeps_other_user_and_branch_only_unattributed_steps_while_erasing_copy() -> Result<()>
+{
+    let dir = TestDir::new("unattr_branch_beta_stays");
+    let db = dir.open()?;
+    db.query(
+        "INSERT INTO spans (trace_id, span_id, name, user_id, output_text) VALUES \
+         ('00000000000000000000000000000001','0000000000000001','a','alice','first')",
+    )?;
+    db.query("CREATE BRANCH alt")?;
+    db.query(
+        "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES \
+         ('00000000000000000000000000000001','0000000000000001','a','Dear Alice, your diagnosis')",
+    )?;
+    db.query("CREATE BRANCH beta")?;
+    db.query(
+        "INSERT INTO spans BRANCH 'beta' (trace_id, span_id, name, user_id, output_text) VALUES \
+         ('00000000000000000000000000000001','0000000000000001','b','bob','bob keeps this')",
+    )?;
+    db.query(
+        "INSERT INTO spans BRANCH 'beta' (trace_id, span_id, name, output_text) VALUES \
+         ('00000000000000000000000000000001','0000000000000002','step2','branch only step')",
+    )?;
+
+    let res = db.query("DELETE USER 'alice'")?;
+    assert_eq!(res.rows[0][1].as_i64(), Some(2), "spans_purged");
+    assert!(
+        db.query("SELECT output_text FROM spans BRANCH 'alt'")?
+            .rows
+            .is_empty(),
+        "unattributed copy on alt must be erased"
+    );
+    let beta_rows = db
+        .query("SELECT output_text FROM spans BRANCH 'beta' ORDER BY span_id")?
+        .rows;
+    let beta_texts: Vec<&str> = beta_rows.iter().filter_map(|r| r[0].as_str()).collect();
+    assert_eq!(
+        beta_texts,
+        vec!["bob keeps this", "branch only step"],
+        "bob's attributed row and the branch-only unattributed step on beta must both stay"
+    );
+    Ok(())
+}
+
+#[test]
+fn delete_user_erases_unattributed_copy_in_main_overlays_after_merge_and_drop() -> Result<()> {
+    let dir = TestDir::new("unattr_main_overlays_merge_drop");
+    let db = dir.open()?;
+    db.query(
+        "INSERT INTO spans (trace_id, span_id, name, user_id, output_text) VALUES \
+         ('00000000000000000000000000000001','0000000000000001','a','alice','first')",
+    )?;
+    db.query("CREATE BRANCH alt")?;
+    db.query(
+        "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES \
+         ('00000000000000000000000000000001','0000000000000001','a','Dear Alice, your diagnosis')",
+    )?;
+    db.query("MERGE BRANCH alt INTO main WITH CONFLICT SOURCE_WINS")?;
+    db.query("DROP BRANCH alt")?;
+    // Restore Alice's live main span at a higher LWW version while `main_overlays` still retains
+    // the merged unattributed copy from `alt`.
+    db.query(
+        "INSERT INTO spans (trace_id, span_id, name, user_id, output_text, _version) VALUES \
+         ('00000000000000000000000000000001','0000000000000001','a','alice','updated',2)",
+    )?;
+
+    let res = db.query("DELETE USER 'alice'")?;
+    assert_eq!(
+        res.rows[0][1].as_i64(),
+        Some(2),
+        "DELETE USER must erase both main span and saved main_overlays unattributed copy"
+    );
+    db.query("CREATE BRANCH fresh")?;
+    assert!(
+        db.query("SELECT output_text FROM spans BRANCH 'fresh'")?
+            .rows
+            .is_empty(),
+        "a new branch created after DELETE USER must not show the merged-and-dropped text"
+    );
+    assert!(
+        db.query("SELECT output_text FROM spans")?.rows.is_empty(),
+        "main must be empty after DELETE USER"
+    );
+    Ok(())
+}
+
+#[test]
+fn follower_batch_span_delete_and_delete_user_keeps_other_users_unattributed_copy() -> Result<()> {
+    let dir_leader = TestDir::new("follower_batch_carol_leader");
+    let dir_follower = TestDir::new("follower_batch_carol_follower");
+    let leader = dir_leader.open()?;
+    let follower = dir_follower.open()?;
+
+    let seed = |db: &TrajectDb| -> Result<()> {
+        db.query(
+            "INSERT INTO spans (trace_id, span_id, name, user_id, output_text) VALUES \
+             ('00000000000000000000000000000001','0000000000000001','a','alice','alice main')",
+        )?;
+        db.query(
+            "INSERT INTO spans (trace_id, span_id, name, user_id, output_text) VALUES \
+             ('00000000000000000000000000000002','0000000000000002','c','carol','carol main')",
+        )?;
+        db.query("CREATE BRANCH alt")?;
+        db.query(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES \
+             ('00000000000000000000000000000001','0000000000000001','a','alice branch copy')",
+        )?;
+        db.query(
+            "INSERT INTO spans BRANCH 'alt' (trace_id, span_id, name, output_text) VALUES \
+             ('00000000000000000000000000000002','0000000000000002','c','carol branch copy')",
+        )?;
+        Ok(())
+    };
+    seed(&leader)?;
+    seed(&follower)?;
+
+    let before_lsn = leader.wal_last_lsn();
+    leader.query("DELETE FROM spans WHERE user_id = 'carol'")?;
+    leader.query("DELETE USER 'alice'")?;
+
+    let batch: Vec<WalEntry> = leader
+        .wal_entries_since(before_lsn, 100)?
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e.record_type,
+                WalRecordType::SpanDelete | WalRecordType::GdprPurgeUser
+            )
+        })
+        .collect();
+    assert!(
+        batch.iter().any(|e| e.record_type == WalRecordType::SpanDelete)
+            && batch.iter().any(|e| e.record_type == WalRecordType::GdprPurgeUser),
+        "replicated batch must include both Carol's SpanDelete and Alice's GdprPurgeUser"
+    );
+
+    follower.apply_replicated_wal_entries(batch)?;
+
+    assert!(
+        follower.query("SELECT output_text FROM spans")?.rows.is_empty(),
+        "follower main must be empty after SpanDelete + DELETE USER batch"
+    );
+    let follower_alt: Vec<String> = follower
+        .query("SELECT output_text FROM spans BRANCH 'alt'")?
+        .rows
+        .iter()
+        .filter_map(|r| r[0].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        follower_alt,
+        vec!["carol branch copy".to_string()],
+        "follower must erase Alice's unattributed copy and keep Carol's unattributed copy"
+    );
+    Ok(())
+}
