@@ -104,16 +104,29 @@ fn spawn_three_nodes(
     addrs: &[(u64, String)],
     level: u32,
 ) -> (Vec<Arc<MultiRaftClusterNode>>, Vec<Arc<TrajectDb>>) {
+    spawn_three_nodes_with_keyrings(dir, addrs, level, None)
+}
+
+fn spawn_three_nodes_with_keyrings(
+    dir: &Path,
+    addrs: &[(u64, String)],
+    level: u32,
+    key_rings: Option<&[trajectdb::crypto::aead::KeyRing]>,
+) -> (Vec<Arc<MultiRaftClusterNode>>, Vec<Arc<TrajectDb>>) {
     let mut nodes = Vec::with_capacity(3);
     let mut dbs = Vec::with_capacity(3);
-    for &(node_id, ref addr) in addrs {
+    for (idx, &(node_id, ref addr)) in addrs.iter().enumerate() {
         let node_dir = dir.join(format!("node_{node_id}"));
         let mut ncfg = MultiRaftNodeConfig::new(node_id, addr, &node_dir);
         ncfg.heartbeat_ms = 35;
         ncfg.election_timeout_ms = 260;
         let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn MultiRaftClusterNode");
         let db_dir = dir.join(format!("db_n{node_id}_s0"));
-        let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).expect("open TrajectDb"));
+        let mut db_cfg = DbConfig::new(&db_dir);
+        if let Some(krs) = key_rings {
+            db_cfg.key_ring = Some(krs[idx].clone());
+        }
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open TrajectDb"));
         let mut scfg = ShardRaftConfig::new(
             0,
             node_id,
@@ -747,5 +760,138 @@ fn test_follower_unreadable_lake_folder_stops_on_external_tables_in_log() {
         drop(nodes);
         drop(dbs);
         drop(chmod_guard);
+    }
+}
+
+#[test]
+fn test_follower_missing_column_key_stops_on_vacuum_in_log() {
+    use trajectdb::crypto::aead::KeyRing;
+    use trajectdb::error::{
+        SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX, VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX,
+    };
+
+    for (stmt, expected_prefix) in [
+        ("VACUUM", VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX),
+        ("SYSTEM COMPACT", SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX),
+    ] {
+        for level in [1u32, 3u32] {
+            let tag = stmt.to_ascii_lowercase().replace(' ', "_");
+            let dir = TempDirGuard::new(&format!("follower_missing_col_key_{tag}_l{level}"));
+            let addrs: Vec<(u64, String)> = (1..=3).map(|id| (id, free_addr())).collect();
+            let key_rings: Vec<KeyRing> = (0..3)
+                .map(|_| {
+                    let kr = KeyRing::new(1, [0x42u8; 32]);
+                    kr.register_named_key("k_col", [0x11u8; 32]).unwrap();
+                    kr
+                })
+                .collect();
+            let (nodes, dbs) =
+                spawn_three_nodes_with_keyrings(dir.path(), &addrs, level, Some(&key_rings));
+
+            let (leader_idx, _) = wait_for_leader(&nodes, Duration::from_secs(10));
+            wait_for_apply_level(&nodes, level, Duration::from_secs(10));
+
+            commit_ddl(
+                &nodes,
+                "CREATE TABLE enc_vac (id Int64, secret String ENCRYPTED WITH KEY 'k_col') ENGINE = MergeTree ORDER BY id",
+            );
+            commit_ddl(&nodes, "INSERT INTO enc_vac VALUES (2, 'beta')");
+            for db in &dbs {
+                db.custom_tables().flush_all().unwrap();
+            }
+            commit_ddl(&nodes, "INSERT INTO enc_vac VALUES (1, 'alpha')");
+            for db in &dbs {
+                db.custom_tables().flush_all().unwrap();
+            }
+
+            let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+            let good_follower = followers[0];
+            let bad_follower = followers[1];
+
+            // Remove the named column key from one follower's in-memory ring without retiring it.
+            assert!(
+                key_rings[bad_follower].shred_named_key("k_col").unwrap(),
+                "{stmt} level {level}: expected k_col to be removed from follower keyring"
+            );
+
+            // Send VACUUM / SYSTEM COMPACT as a replicated HTTP entry via POST /api/v1/query.
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("content-type".into(), "application/json".into());
+            let body = format!(r#"{{"sql":"{stmt}"}}"#);
+            let (entry_idx, status, resp_body) = propose_http_in_log(
+                &nodes,
+                "POST",
+                "/api/v1/query",
+                hdrs,
+                body.as_bytes(),
+            );
+            assert_eq!(
+                status, 200,
+                "{stmt} level {level}: leader with k_col must complete compaction with HTTP 200: {resp_body}"
+            );
+
+            // Healthy follower applies the entry cleanly.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let st_good = nodes[good_follower].shard_status(0).unwrap();
+                if st_good.last_applied >= entry_idx {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{stmt} level {level}: healthy follower did not apply entry {entry_idx}: {st_good:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                nodes[good_follower]
+                    .shard_group(0)
+                    .unwrap()
+                    .apply_halted_index()
+                    .is_none(),
+                "{stmt} level {level}: healthy follower must not halt"
+            );
+
+            // Follower lacking the named column key must halt with an apply error rather than
+            // recording HTTP 400 and skipping the compaction entry.
+            let halt_deadline = Instant::now() + Duration::from_secs(10);
+            let bad_grp = nodes[bad_follower].shard_group(0).unwrap();
+            loop {
+                if bad_grp.apply_halted_index() == Some(entry_idx) {
+                    break;
+                }
+                let st_bad = nodes[bad_follower].shard_status(0).unwrap();
+                assert!(
+                    st_bad.last_applied < entry_idx,
+                    "{stmt} level {level}: follower missing column key skipped entry {entry_idx} (last_applied={})",
+                    st_bad.last_applied
+                );
+                assert!(
+                    Instant::now() < halt_deadline,
+                    "{stmt} level {level}: timed out waiting for follower missing column key to halt at {entry_idx}; halted={:?}, st={st_bad:?}",
+                    bad_grp.apply_halted_index()
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let st_bad = nodes[bad_follower].shard_status(0).unwrap();
+            assert!(
+                st_bad.last_applied < entry_idx,
+                "{stmt} level {level}: halted follower must not advance last_applied past {entry_idx}: {st_bad:?}"
+            );
+            let apply_err = st_bad
+                .last_apply_error
+                .as_deref()
+                .expect("halted follower must report last_apply_error");
+            assert!(
+                apply_err.contains(expected_prefix),
+                "{stmt} level {level}: expected apply error to include {expected_prefix:?}, got {apply_err:?}"
+            );
+
+            for n in &nodes {
+                n.stop();
+            }
+            drop(nodes);
+            drop(dbs);
+        }
     }
 }

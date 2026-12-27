@@ -76,12 +76,22 @@ pub fn is_storage_full_io(e: &io::Error) -> bool {
     )
 }
 
+/// Error prefix emitted when `VACUUM` fails to compact one or more custom tables.
+pub const VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX: &str =
+    "VACUUM failed to compact custom table(s): ";
+
+/// Error prefix emitted when `SYSTEM COMPACT` fails to compact one or more custom tables.
+pub const SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX: &str =
+    "SYSTEM COMPACT failed to compact custom table(s): ";
+
 /// Whether `msg` is a rights-refusal text rather than a client validation message that merely
 /// echoes user input.
 ///
 /// After trimming surrounding whitespace, matches case-insensitively when the text either:
-/// - begins with `"permission denied"` (with or without a trailing colon), or
-/// - ends with `"permission denied (os error 13)"` (inaccessible local external directory).
+/// - begins with `"permission denied"` (with or without a trailing colon),
+/// - ends with `"permission denied (os error 13)"` (inaccessible local external directory), or
+/// - begins with [`VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX`] or
+///   [`SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX`] and contains `"permission denied"`.
 pub fn is_rights_refusal_text(msg: &str) -> bool {
     const PREFIX: &str = "permission denied";
     const OS_ERR_13_SUFFIX: &str = "permission denied (os error 13)";
@@ -89,11 +99,27 @@ pub fn is_rights_refusal_text(msg: &str) -> bool {
     let starts_with_prefix = trimmed
         .get(..PREFIX.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX));
+    if starts_with_prefix {
+        return true;
+    }
     let ends_with_os_err_13 = trimmed.len() >= OS_ERR_13_SUFFIX.len()
         && trimmed
             .get(trimmed.len() - OS_ERR_13_SUFFIX.len()..)
             .is_some_and(|tail| tail.eq_ignore_ascii_case(OS_ERR_13_SUFFIX));
-    starts_with_prefix || ends_with_os_err_13
+    if ends_with_os_err_13 {
+        return true;
+    }
+    let starts_with_custom_compact_prefix = [
+        VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX,
+        SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| {
+        trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    });
+    starts_with_custom_compact_prefix && trimmed.to_ascii_lowercase().contains(PREFIX)
 }
 
 impl DbError {
@@ -774,6 +800,10 @@ mod rights_refusal_text_tests {
             "  PERMISSION DENIED: role 'r' lacks write  \n",
             "  allowed_local_root '/x' is inaccessible: permission denied (os error 13)  \n",
             "permission denied",
+            "VACUUM failed to compact custom table(s): t: Permission denied: encryption key 'k' not found or cryptographically shredded",
+            "SYSTEM COMPACT failed to compact custom table(s): t: Permission denied: encryption key 'k' not found or cryptographically shredded",
+            "  vacuum failed to compact custom table(s): a: invalid ttl; b: PERMISSION DENIED: missing key  \n",
+            "  system compact failed to compact custom table(s): t: permission denied: missing key  \n",
         ] {
             assert!(
                 is_rights_refusal_text(msg),
@@ -789,6 +819,10 @@ mod rights_refusal_text_tests {
             "unsupported trigger condition type 'permission denied'",
             "MCAP unsupported chunk compression 'permission denied'",
             "unsupported dateAdd unit 'permission denied (os error 13)'",
+            "VACUUM failed to compact custom table(s): a_broken: invalid persisted TTL",
+            "SYSTEM COMPACT failed to compact custom table(s): a_broken: invalid persisted TTL",
+            "unsupported value 'VACUUM failed to compact custom table(s): t: Permission denied'",
+            "unsupported value 'SYSTEM COMPACT failed to compact custom table(s): t: Permission denied'",
             "",
             "   ",
             "\u{00c9}permission denied",

@@ -18203,7 +18203,8 @@ fn execute_statement_inner_body(
             let _ = db.mv_catalog().flush();
             if !compact_errors.is_empty() {
                 return Err(DbError::InvalidArgument(format!(
-                    "VACUUM failed to compact custom table(s): {}",
+                    "{}{}",
+                    crate::error::VACUUM_CUSTOM_TABLE_COMPACT_ERR_PREFIX,
                     compact_errors.join("; ")
                 )));
             }
@@ -18705,7 +18706,8 @@ fn execute_statement_inner_body(
                         if !compact_errors.is_empty() {
                             let _ = db.mv_catalog().flush();
                             return Err(DbError::InvalidArgument(format!(
-                                "SYSTEM COMPACT failed to compact custom table(s): {}",
+                                "{}{}",
+                                crate::error::SYSTEM_COMPACT_CUSTOM_TABLE_ERR_PREFIX,
                                 compact_errors.join("; ")
                             )));
                         }

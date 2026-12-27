@@ -7507,6 +7507,9 @@ fn body_may_name_branch(body: &[u8]) -> bool {
 /// - `InvalidArgument` whose message satisfies [`crate::error::is_rights_refusal_text`] also
 ///   becomes `PermissionDenied(err.to_string())`, matching `db_err_to_http_resp`'s 403
 ///   classification (`"Invalid argument: ..."`) before the request enters the Raft log.
+/// - Any other `InvalidArgument` whose message contains `"permission denied"`
+///   (case-insensitively) becomes `InvalidArgument(err.to_string())`, keeping the entry out of the
+///   Raft log ahead of v1.13.2 followers while preserving single-server 400 status and body parity.
 /// - Any other `InvalidArgument` returns `Ok(pass_through)` so normal handler validation answers
 ///   400.
 /// - `NotFound` and all other errors are returned unchanged.
@@ -7521,6 +7524,11 @@ fn map_precheck_db_err(
         crate::error::DbError::InvalidArgument(msg) => {
             if crate::error::is_rights_refusal_text(msg) {
                 Err(crate::error::DbError::PermissionDenied(err.to_string()))
+            } else if msg.to_ascii_lowercase().contains("permission denied") {
+                // Keep requests whose validation error echoes "permission denied" out of the
+                // replicated log so v1.13.2 followers do not classify them as HTTP 403 without an
+                // error class and stop applying.
+                Err(crate::error::DbError::InvalidArgument(err.to_string()))
             } else {
                 Ok(pass_through)
             }
