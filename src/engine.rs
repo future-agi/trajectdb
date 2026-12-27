@@ -5342,6 +5342,7 @@ type OpenedManifestRemoteWithSkipped = (
 
 fn open_manifest_remote_segments_and_catalog(
     store: &Arc<dyn ObjectStore>,
+    prefix: &str,
     manifest: &crate::storage::compactor::ObjectStoreManifest,
     seg_dir: &Path,
     key_ring: &Option<KeyRing>,
@@ -5349,6 +5350,7 @@ fn open_manifest_remote_segments_and_catalog(
 ) -> Result<OpenedManifestRemote> {
     let (cat, segs, _) = open_manifest_remote_segments_and_catalog_excluding(
         store,
+        prefix,
         manifest,
         seg_dir,
         key_ring,
@@ -5360,6 +5362,7 @@ fn open_manifest_remote_segments_and_catalog(
 
 fn open_manifest_remote_segments_and_catalog_excluding(
     store: &Arc<dyn ObjectStore>,
+    prefix: &str,
     manifest: &crate::storage::compactor::ObjectStoreManifest,
     seg_dir: &Path,
     key_ring: &Option<KeyRing>,
@@ -5408,7 +5411,14 @@ fn open_manifest_remote_segments_and_catalog_excluding(
                     entry.file_size_bytes,
                     store.clone(),
                     key_ring.clone(),
-                )?;
+                )
+                .map_err(|e| {
+                    crate::storage::columnar_seg::enrich_missing_manifest_segment_err(
+                        e,
+                        &entry.object_key,
+                        prefix,
+                    )
+                })?;
                 Ok((idx, Arc::new(seg)))
             });
         for item in opened {
@@ -5578,6 +5588,7 @@ fn refresh_primary_manifest_if_newer_with_mode(
         }
         let (new_catalog_v3, swap_plan) = open_manifest_remote_segments_and_catalog(
             &store,
+            &prefix,
             &manifest,
             &seg_dir,
             &key_ring,
@@ -6361,6 +6372,7 @@ impl TrajectDb {
             config.max_mmap_segments,
             config.max_cached_zonemaps,
             read_only,
+            config.object_store_primary && effective_cold_store.is_some(),
         )?;
         columnar.set_compression_profile(config.compression_profile);
         let raft_apply_level_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
@@ -6471,6 +6483,10 @@ impl TrajectDb {
         let mut initial_manifest_created_ns = 0u64;
         let mut initial_mounted_eval_keys: HashSet<String> = HashSet::new();
         let mut initial_ct_manifest_key: Option<String> = None;
+        let mut note_waits = false;
+        let mut initial_mounted_manifest: Option<crate::storage::compactor::ObjectStoreManifest> =
+            None;
+        let mut has_local_wal_at_open = false;
         if let Some(ref cs) = effective_cold_store {
             // Validate and replay the WAL once. A flush marker records a completed
             // checkpoint, not an outstanding write. Use the local watermark only.
@@ -6478,13 +6494,14 @@ impl TrajectDb {
                 entry.record_type != WalRecordType::FlushMarker
                     && entry.lsn > local_manifest_flushed_lsn
             });
+            has_local_wal_at_open = has_local_wal;
             // Local references to a primary prefix are a cache. After a successful
             // compaction and GC, retired objects can disappear before the shard restarts.
             if config.object_store_primary
-                && columnar.has_pending_cold()
-                && !columnar.has_deferred_gdpr_purges()
+                && !read_only
+                && (columnar.has_pending_cold() || columnar.has_deferred_gdpr_purges())
             {
-                columnar.reconcile_primary_references(
+                note_waits = columnar.reconcile_primary_references(
                     cs.clone(),
                     &config.object_store_prefix,
                     &config.node_id,
@@ -6496,7 +6513,9 @@ impl TrajectDb {
                 .iter()
                 .map(|s| (s.zonemap.segment_id, s.path.clone()))
                 .collect();
-            match columnar.attach_cold_store(cs.clone()) {
+            let attach_prefix = (config.object_store_primary || read_only)
+                .then_some(config.object_store_prefix.as_str());
+            match columnar.attach_cold_store_with_prefix(cs.clone(), attach_prefix, note_waits) {
                 Ok(n) => cold_segments_mounted_at_open = n,
                 Err(e) => {
                     // A partial attach may have rewritten/mounted a cold segment before failing on
@@ -6563,6 +6582,7 @@ impl TrajectDb {
                             initial_mounted_eval_keys.insert(es.object_key.clone());
                         }
                     }
+                    initial_mounted_manifest = Some(manifest);
                 }
             }
             // Finish deleting the plaintext remote eval `.tsst` objects that a completed TDE
@@ -8282,14 +8302,30 @@ impl TrajectDb {
                     // would wrongly wipe post-purge spans.
                     if entry.lsn > flushed_lsn {
                         let target = user_target;
-                        columnar.purge_user_during_replay_with(target, entry.lsn, |s| {
-                            let packed = pack_ivf_id(s.trace_id, s.span_id);
-                            replayed_ivf_excluded_ids.insert(packed);
-                            replayed_ivf_excluded_id_lsns
-                                .entry(packed)
-                                .and_modify(|v| *v = (*v).max(entry.lsn))
-                                .or_insert(entry.lsn);
-                        })?;
+                        if note_waits {
+                            columnar.note_waiting_user_erasure(target.id, entry.lsn);
+                            columnar.purge_local_hot_user_for_waiting_replay(
+                                target,
+                                entry.lsn,
+                                |s| {
+                                    let packed = pack_ivf_id(s.trace_id, s.span_id);
+                                    replayed_ivf_excluded_ids.insert(packed);
+                                    replayed_ivf_excluded_id_lsns
+                                        .entry(packed)
+                                        .and_modify(|v| *v = (*v).max(entry.lsn))
+                                        .or_insert(entry.lsn);
+                                },
+                            )?;
+                        } else {
+                            columnar.purge_user_during_replay_with(target, entry.lsn, |s| {
+                                let packed = pack_ivf_id(s.trace_id, s.span_id);
+                                replayed_ivf_excluded_ids.insert(packed);
+                                replayed_ivf_excluded_id_lsns
+                                    .entry(packed)
+                                    .and_modify(|v| *v = (*v).max(entry.lsn))
+                                    .or_insert(entry.lsn);
+                            })?;
+                        }
                         let mut deleted_winner_vers: HashMap<SpanLwwKey, u64> = HashMap::new();
                         span_memtable.retain(|s| {
                             if target.matches(s) {
@@ -8504,7 +8540,12 @@ impl TrajectDb {
                             replay_winner_lsn.retain(|k, _| replay_span_pos.contains_key(k));
                             replay_older_parts
                                 .retain(|k, _| k.trace_id != tid && replay_span_pos.contains_key(k));
-                            columnar.purge_trace_during_replay_at_lsn(tid, entry.lsn)?;
+                            if note_waits {
+                                columnar.note_waiting_trace_erasure(tid, entry.lsn);
+                                columnar.purge_local_hot_trace_for_waiting_replay(tid, entry.lsn)?;
+                            } else {
+                                columnar.purge_trace_during_replay_at_lsn(tid, entry.lsn)?;
+                            }
                             gdpr_replayed = true;
                         } else if entry.lsn > idx_watermark_lsn {
                             gdpr_replayed = true;
@@ -8589,9 +8630,14 @@ impl TrajectDb {
                         replay_winner_lsn.retain(|k, _| replay_span_pos.contains_key(k));
                         replay_older_parts
                             .retain(|k, _| k.trace_id != tid && replay_span_pos.contains_key(k));
-                        let mut one = HashSet::with_capacity(1);
-                        one.insert(tid);
-                        columnar.purge_traces_during_replay_at_lsn(&one, entry.lsn)?;
+                        if note_waits {
+                            columnar.note_waiting_trace_erasure(tid, entry.lsn);
+                            columnar.purge_local_hot_trace_for_waiting_replay(tid, entry.lsn)?;
+                        } else {
+                            let mut one = HashSet::with_capacity(1);
+                            one.insert(tid);
+                            columnar.purge_traces_during_replay_at_lsn(&one, entry.lsn)?;
+                        }
                         gdpr_replayed = true;
                     } else if entry.lsn > idx_watermark_lsn && entry.payload.len() == 16 {
                         gdpr_replayed = true;
@@ -8918,6 +8964,64 @@ impl TrajectDb {
         }
         if needs_tape_archive_backfill {
             write_watermark_atomic(&tape_backfill_marker, "1")?;
+        }
+        if !read_only {
+            // Repair any torn trailing frame left by a prior crash ONCE at open before waiting
+            // erasures or IVF reconciliation append to the exclusion logs, so runtime appends
+            // stay pure O(batch) without re-reading the log.
+            truncate_torn_ivf_exclusions_log_tail(&ivf_exclusions_log_path(&ivf_exclusions_path(
+                &storage_root,
+            )))?;
+            truncate_torn_ivf_exclusions_log_tail(&ivf_exclusions_log_path(
+                &ivf_remote_exclusions_path(&storage_root),
+            ))?;
+        }
+        if note_waits
+            && let Some(ref cs) = effective_cold_store
+        {
+            let updated_manifest = columnar.apply_waiting_erasures(
+                cs.clone(),
+                &config.object_store_prefix,
+                &config.node_id,
+                has_local_wal_at_open,
+                initial_mounted_manifest.take(),
+                |dropped_ids| {
+                    let batch_ids: HashSet<[u8; 24]> =
+                        dropped_ids.iter().map(|&(packed, _)| packed).collect();
+                    record_ivf_exclusions_durable(
+                        &storage_root,
+                        &batch_ids,
+                        &HashSet::new(),
+                        active_master_kr,
+                    )?;
+                    append_osp_secondary_exclusions(&config, &batch_ids)?;
+                    for &(packed, erase_lsn) in dropped_ids {
+                        replayed_ivf_excluded_ids.insert(packed);
+                        replayed_ivf_excluded_id_lsns
+                            .entry(packed)
+                            .and_modify(|v| *v = (*v).max(erase_lsn))
+                            .or_insert(erase_lsn);
+                    }
+                    Ok(())
+                },
+            )?;
+            if let Some(manifest) = updated_manifest {
+                initial_manifest_epoch = manifest.epoch;
+                initial_manifest_created_ns = manifest.created_ns;
+                if let Some(ref cat_root_key) = manifest.catalog_v3_root_key {
+                    let cat = crate::storage::catalog_v3::CatalogV3::open(
+                        cs.clone(),
+                        cat_root_key,
+                        key_ring.clone(),
+                        crate::storage::catalog_v3::DEFAULT_MAX_CACHED_LEAVES,
+                    )?;
+                    initial_catalog_v3 = Some(Arc::new(cat));
+                }
+            }
+            gdpr_replayed = true;
+            mv_replay_invalidated_spans = true;
+            columnar.clear_deferred_gdpr_purges()?;
+            crate::fault_hooks::crash_point("waiting_erasure_after_note_removed");
         }
         // Preserve the LWW watermark of every replayed tombstone. Retain its compact copy in the
         // replayed memtable only while the copy still hides a row:
@@ -9307,14 +9411,17 @@ impl TrajectDb {
             // stale versions before inserting re-embedded updates). In `object_store_primary` mode
             // this touches only local in-memory indexes and WAL-replayed `span_memtable` spans,
             // never remote segments.
-            if gdpr_replayed && config.object_store_primary {
+            let pending_osp_ids = if config.object_store_primary {
+                load_osp_secondary_exclusions(&storage_root, active_master_kr)?
+            } else {
+                HashSet::new()
+            };
+            if config.object_store_primary && (gdpr_replayed || !pending_osp_ids.is_empty()) {
                 // Local segments may already have been soft-deleted or dropped before the crash
                 // while `fulltext.tidx` / `vectors.thnsw` still hold the pre-erasure entries;
                 // merge the dedicated unflushed secondary-exclusion journal (exact span IDs only,
                 // cleared unconditionally on every secondary-index flush) so selector-based user
                 // erasures prune every erased span without ever consulting `ivf_exclusions.bin`.
-                let pending_osp_ids =
-                    load_osp_secondary_exclusions(&storage_root, active_master_kr)?;
                 replayed_ivf_excluded_ids.extend(pending_osp_ids);
                 let mut removed_pairs: HashSet<(TraceId, SpanId)> =
                     HashSet::with_capacity(replayed_ivf_excluded_ids.len());
@@ -9736,16 +9843,6 @@ impl TrajectDb {
 
         let cached_triggers = eval_lsm.all_triggers().unwrap_or_default();
         let tivf_path = idx_dir.join("vectors.tivf");
-        if !read_only {
-            // Repair any torn trailing frame left by a prior crash ONCE at open so runtime
-            // appends stay pure O(batch) without re-reading the log.
-            truncate_torn_ivf_exclusions_log_tail(&ivf_exclusions_log_path(&ivf_exclusions_path(
-                &storage_root,
-            )))?;
-            truncate_torn_ivf_exclusions_log_tail(&ivf_exclusions_log_path(
-                &ivf_remote_exclusions_path(&storage_root),
-            ))?;
-        }
         let active_kr = active_master_kr;
         let ivf_journal = load_ivf_exclusions(&storage_root, active_kr)?;
         let mut restore_delta_candidates: HashSet<[u8; 24]> = HashSet::new();
@@ -14240,7 +14337,11 @@ impl TrajectDb {
                 self.begin_span_view_rebuild(&db)?;
             }
         }
-        let attach_res = db.columnar.attach_cold_store(effective.clone());
+        let attach_prefix = (db.config.object_store_primary || self.read_only)
+            .then(|| db.config.object_store_prefix.clone());
+        let attach_res = db
+            .columnar
+            .attach_cold_store_with_prefix(effective.clone(), attach_prefix.as_deref(), false);
         // Pending cold segments mounted now were never seen by the open-time derive, and an
         // `ingest_spans_lww` that ran while they were pending could not reconcile against them.
         // A mounted segment may therefore hold an older copy of a key whose newer LWW version is
@@ -16314,6 +16415,7 @@ impl TrajectDb {
                 //        `.tidx` handles off-lock in parallel via `ScopedWorkerPool`.
                 let (new_catalog_v3, swap_plan) = open_manifest_remote_segments_and_catalog(
                     &store,
+                    &prefix,
                     &manifest,
                     &seg_dir,
                     &key_ring,
@@ -42405,6 +42507,7 @@ impl TrajectDb {
                     .collect();
                 match open_manifest_remote_segments_and_catalog_excluding(
                     &ctx.store,
+                    &ctx.prefix,
                     manifest,
                     &seg_dir,
                     &key_ring,

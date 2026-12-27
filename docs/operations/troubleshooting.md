@@ -315,6 +315,79 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 
 ---
 
+### Missing manifest segment {#missing-manifest-segment}
+
+**Symptoms:** Startup or manifest refresh in `--object-store-primary` mode (or on a read-only `trajectdb reader`) fails with `NotFound` naming a missing remote segment key and prefix (`missing remote segment '<key>' listed in manifest for prefix '<prefix>'`).
+
+On `v1.13.2`, running `APPLY RETENTION` on an `--object-store-primary` server could remove an expired segment from the local `segments/MANIFEST` and delete its object from the bucket while leaving the object listed in the remote object-store manifest.
+
+**First, keep the local data directory intact.** Do not wipe or replace the node's volume: spans kept by retention rules (such as `never_expire` or longer rule TTLs) can exist only in the local data directory until they are published.
+
+**Use the same store flags, environment, and credentials as the server** when running the `trajectdb gc` commands below — including `--s3-endpoint`, `--s3-region`, `--s3-ca-cert`, `--s3-creds-file`, or a `gs://` address (with its `--gcs-*` flags). When the prefix is encrypted, pass the server's key flags: either `--kms-key-file` / `--kms-key-env`, or the server's `--kms-provider` flags (such as `--kms-provider`, `--kms-key-id`, `--kms-endpoint`, `--kms-ca-cert`, `--kms-client-cert`, `--kms-client-key`, `--kms-local-secret`) together with `--data <dir>` pointing to the server's data directory containing `kms/envelopes.json`.
+
+**On a cluster:** Each server has its own object-store prefix, its own encryption key (and `kms/envelopes.json` when using `--kms-provider`), and its own local `segments/MANIFEST`.
+- After a `v1.13.2` retention run that damaged multiple servers, inspect and repair each affected server against its own prefix and data directory.
+- For any other loss of an object on **one** server, do not use `--drop-missing-segment` and do not empty its data directory: the server would miss rows for good, or acknowledged rows of the whole shard could be lost. Restore the object from a bucket version or a backup. Until then leave this server stopped and keep its directory and its prefix; the other servers hold all rows and go on as long as a majority runs, so do not restart them without need.
+
+#### Step 1: List missing segments without changing the manifest
+
+Inspect every missing listed segment (object key, row count, `first_start_ns`, and `last_start_ns`) first with `--list-missing-segments`. This changes nothing and exits `0`:
+
+<!-- illustrative -->
+```bash
+trajectdb gc \
+  --object-store s3://<bucket>/<prefix> \
+  --object-store-prefix <prefix> \
+  --list-missing-segments
+```
+
+#### Step 2: Classify each missing key before changing the manifest
+
+Determine which case applies to each missing key before running `--drop-missing-segment`:
+
+1. **`segments/MANIFEST` still names the key:** The object was not deleted by retention. Restore the deleted object from bucket versioning or backup before restarting; do not drop it from the manifest while a copy can be recovered. When no bucket version and no backup exists, `trajectdb gc --drop-missing-segment` is the last way out here too, and gives those rows up. Dropping the missing segment does not always bring the server back: if startup then reports `WAL LSN reuse detected ... without a covering segment`, rows of the dropped file are still in this server's WAL — keep the data directory as-is and restore the object or a backup.
+2. **`segments/MANIFEST` does not name the key, the segment's last start timestamp (`last_start_ns` from Step 1) is past the retention expiry, and bucket access logs or delete markers show the object was deleted during `APPLY RETENTION`:** Remove the stale entry from the remote manifest with `trajectdb gc --drop-missing-segment`:
+   <!-- illustrative -->
+   ```bash
+   trajectdb gc \
+     --object-store s3://<bucket>/<prefix> \
+     --object-store-prefix <prefix> \
+     --drop-missing-segment <object_key>
+   ```
+   Pass a comma-separated list (`KEY1,KEY2`) or repeat `--drop-missing-segment` to drop multiple confirmed-missing keys in one manifest commit. The command accepts exactly one prefix, prints every missing listed segment with its row count and first/last start timestamps (`first_start_ns`, `last_start_ns`), drops only the named missing keys, and performs no other garbage collection or manifest pruning. Dropping an entry cannot be undone: any object restored under that key later is deleted by the next `gc`.
+3. **Otherwise:** Restore the object from bucket versioning or backup if you can. Running `trajectdb gc --drop-missing-segment` removes the entry from the remote manifest and gives up the rows stored in that segment.
+
+---
+
+### Waiting erasure refused on startup {#waiting-erasure-on-mount}
+
+**Symptoms:** Starting a server in `--object-store-primary` mode while `segments/deferred_gdpr_purges.ledger` holds one or more waiting erasures fails with one of these errors:
+
+- **Mixed segment spans rows from both before and after a waiting erasure:** `waiting erasure cannot be applied safely to remote segment '<key>' (LSN range <min>..=<max>) because the segment spans rows from both before and after the erasure; stop the server, move segments/deferred_gdpr_purges.ledger aside, start the server, and repeat each waiting erasure at once ...`
+- **Different `--node-id` while an erasure waits:** `cannot apply waiting erasures on object-store prefix '<prefix>' owned by '<owner>' while starting as node '<node_id>'; start the server once with --node-id '<owner>' ...`
+- **Missing `--object-store-primary` or wrong `--object-store-prefix`:** `waiting erasure cannot reconcile cold segment '<key>' against object-store manifest prefix '<prefix>' without primary mode and the matching prefix; restart with --object-store-primary and --object-store-prefix '<prefix>' ...`
+
+#### Recovery for a mixed segment
+
+A remote segment that holds rows from both before and after a waiting erasure (for example after restoring an older data directory whose bucket already compacted newer writes into the same segment) is left unchanged so newer rows are never erased silently. To recover:
+
+1. Stop the server.
+2. Move `segments/deferred_gdpr_purges.ledger` aside (keep a record of the waiting erasures you need to repeat).
+3. Start the server.
+4. Repeat each waiting erasure (`DELETE USER` or `PURGE TRACE`) at once.
+
+> **Important:** Until the repeated erasures run, the previously erased rows are readable. Repeating a `DELETE USER` or `PURGE TRACE` also erases any newer rows written for that user or trace since the original erasure.
+
+#### Recovery for a different `--node-id` (including `trajectdb scrub`)
+
+Starting with another `--node-id` while a waiting erasure exists is refused so another node does not alter the owning node's manifest. Because `trajectdb scrub` opens the directory using the default node ID, start the server once with its own `--node-id` to finish the waiting erasure, then run `scrub`. While an erasure waits in a data directory, do not start an empty directory with the same `--node-id` on the same prefix: when the old directory starts again, rows of the erased user that the new one wrote at lower log positions are removed too.
+
+#### Recovery for wrong flags or prefix
+
+Restart with `--object-store-primary` and the matching `--object-store-prefix` reported in the error message so the waiting erasure runs against the current manifest.
+
+---
+
 ### 4.8 Slow Query Debugging & Runaway Queries
 
 **Symptoms:** High query P99 latency, `CH_ERR_TIMEOUT_EXCEEDED` (`159`), HTTP `504` `ERR_TIMEOUT`, or `TrajectDbColumnCacheHitRatioLow`.

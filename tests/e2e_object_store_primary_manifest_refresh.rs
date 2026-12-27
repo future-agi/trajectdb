@@ -8655,3 +8655,413 @@ fn ambiguous_check_read_fails_forever_returns_error_and_deletes_nothing() {
         drop(reopened);
     }
 }
+
+
+fn encode_waiting_gdpr_user_payload(ver: u64, user_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + 8 + user_id.len());
+    out.extend_from_slice(b"V2\0");
+    out.extend_from_slice(&ver.to_le_bytes());
+    out.extend_from_slice(user_id.as_bytes());
+    out
+}
+
+/// Test 4 of lost-answer-deletes-listed-files.md on an `--object-store-primary` start:
+/// mode 1 (manifest written, write returns error, next readback fails once) must delete nothing
+/// in the bucket, preserve the replacement file with `b`'s 5 spans, and on the next start yield
+/// `a` = 0, `b` = 5 with the retired old file (and its `.tidx`) deleted.
+#[test]
+fn waiting_erasure_osp_mode1_preserves_uploaded_file_and_recovers() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "waiting-erasure-osp/test4-mode1";
+    let writer_dir = TempDir::new("we-osp-t4-w");
+    let reader_dir = TempDir::new("we-osp-t4-r");
+
+    // 1. One file holds 5 spans of `a` and 5 spans of `b`.
+    let old_key = {
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut spans = make_user_spans(1, 5, base_ns, "a");
+        spans.extend(make_user_spans(2, 5, base_ns + 10_000, "b"));
+        writer.ingest_spans(spans).expect("ingest a + b");
+        writer.flush().expect("flush initial segment");
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(mem.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 1);
+        segs[0].object_key.clone()
+    };
+
+    // 2. Detached open notes the waiting erasure of `a` (as in e2e_v110_gdpr_cold_attach_lww:388).
+    {
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        detached
+            .apply_replicated_wal_entries(vec![WalEntry {
+                lsn: 50,
+                record_type: WalRecordType::GdprPurgeUser,
+                payload: encode_waiting_gdpr_user_payload(base_ns + 50_000, "a"),
+            }])
+            .expect("record waiting erasure note");
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+        drop(detached);
+    }
+
+    // 3. Start with --object-store-primary under mode 1 (written, error, one failed check):
+    //    returns Err, deletes NOTHING in the bucket, keeps the uploaded file with `b` and note.
+    hook_store.deleted_keys.lock().unwrap().clear();
+    hook_store
+        .ambiguous_manifest_cas_mode
+        .store(1, Ordering::Release);
+    let mut primary_cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    primary_cfg.cold_store = Some(Arc::clone(&store));
+    primary_cfg.object_store_primary = true;
+    primary_cfg.object_store_prefix = prefix.to_string();
+    primary_cfg.auto_sketch_embeddings = false;
+    primary_cfg.auto_tenant_compaction.enabled = false;
+
+    let first_err = TrajectDb::open(primary_cfg.clone())
+        .err()
+        .expect("mode 1 start must return an error");
+    assert!(
+        matches!(first_err, DbError::Io(_) | DbError::Storage(_)),
+        "expected Io/Storage error on mode 1, got {first_err:?}"
+    );
+    assert!(
+        hook_store.deleted_keys.lock().unwrap().is_empty(),
+        "mode 1 list-write error must delete nothing in the bucket: {:?}",
+        hook_store.deleted_keys.lock().unwrap()
+    );
+    assert!(
+        writer_dir
+            .path()
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists(),
+        "note must remain after mode 1 error"
+    );
+
+    // 4. Start again cleanly: recovers with `a` = 0, `b` = 5, old file gone, note gone!
+    let reopened = TrajectDb::open(primary_cfg.clone()).expect("second start must succeed");
+    assert!(
+        !writer_dir
+            .path()
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists(),
+        "note must be removed after recovery"
+    );
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans"), 5);
+    assert!(
+        !mem.exists(&old_key).unwrap(),
+        "retired old file '{old_key}' must be deleted before removing the note"
+    );
+    assert!(
+        !mem.exists(&tidx_key_for_segment_key(&old_key)).unwrap(),
+        "retired old .tidx must be deleted"
+    );
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    drop(reader);
+    drop(reopened);
+
+    let third = TrajectDb::open(primary_cfg).expect("third start must stay clean");
+    assert_eq!(count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&third, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    drop(third);
+}
+
+/// Test 5 of lost-answer-deletes-listed-files.md on an `--object-store-primary` start:
+/// when a hook runs `compact_once` before the list write, `apply_waiting_erasures` retries
+/// `ListChanged` cleanly with NO error, leaving `a` = 0 and `b` = 5 (each once) with old files gone.
+#[test]
+fn waiting_erasure_osp_compactor_before_list_write_succeeds() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+    use trajectdb::storage::wal::{WalEntry, WalRecordType};
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "waiting-erasure-osp/test5-compact-hook";
+    let writer_dir = TempDir::new("we-osp-t5-w");
+    let reader_dir = TempDir::new("we-osp-t5-r");
+    let comp_dir = TempDir::new("we-osp-t5-c");
+
+    // Seed two files in the same hour totaling 5 spans of `a` and 5 spans of `b`.
+    let old_keys = {
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut batch1 = make_user_spans(1, 3, base_ns, "a");
+        batch1.extend(make_user_spans(2, 3, base_ns + 10_000, "b"));
+        writer.ingest_spans(batch1).expect("ingest batch 1");
+        writer.flush().expect("flush batch 1");
+
+        let mut batch2 = make_user_spans(3, 2, base_ns + 20_000, "a");
+        batch2.extend(make_user_spans(4, 2, base_ns + 30_000, "b"));
+        writer.ingest_spans(batch2).expect("ingest batch 2");
+        writer.flush().expect("flush batch 2");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, prefix);
+        let segs = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(mem.as_ref())
+            .unwrap();
+        assert_eq!(segs.len(), 2);
+        segs.into_iter().map(|s| s.object_key).collect::<Vec<_>>()
+    };
+
+    // Detached open notes the waiting erasure of `a`.
+    {
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        detached
+            .apply_replicated_wal_entries(vec![WalEntry {
+                lsn: 50,
+                record_type: WalRecordType::GdprPurgeUser,
+                payload: encode_waiting_gdpr_user_payload(base_ns + 50_000, "a"),
+            }])
+            .expect("record waiting erasure note");
+        drop(detached);
+    }
+
+    // Hook runs `compact_once` before the first list write.
+    let hook_fired = Arc::new(AtomicBool::new(false));
+    {
+        let fired = Arc::clone(&hook_fired);
+        let mem_ref = Arc::clone(&mem);
+        let pfx = prefix.to_string();
+        let cdir = comp_dir.path().to_path_buf();
+        *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_| {
+            if !fired.swap(true, Ordering::AcqRel) {
+                let raw: Arc<dyn ObjectStore> = Arc::clone(&mem_ref) as Arc<dyn ObjectStore>;
+                let comp =
+                    StatelessCompactor::new("comp-t5", raw, &pfx, &cdir, None).expect("compactor");
+                let rep = comp
+                    .compact_once(8, 250_000)
+                    .expect("compact_once before list write");
+                assert!(rep.committed, "compactor merge must commit");
+            }
+        }));
+    }
+
+    let mut primary_cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    primary_cfg.cold_store = Some(Arc::clone(&store));
+    primary_cfg.object_store_primary = true;
+    primary_cfg.object_store_prefix = prefix.to_string();
+    primary_cfg.auto_sketch_embeddings = false;
+    primary_cfg.auto_tenant_compaction.enabled = false;
+
+    // On `--object-store-primary`, the merge by the compactor gives NO error!
+    let db = TrajectDb::open(primary_cfg.clone())
+        .expect("compactor merge before list write must succeed without error");
+    *hook_store.on_before_manifest_cas.lock().unwrap() = None;
+    assert!(hook_fired.load(Ordering::Acquire), "compact_once hook must have fired");
+    assert!(
+        !writer_dir
+            .path()
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists()
+    );
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(
+        count_rows(&db, "SELECT COUNT(DISTINCT span_id) FROM spans WHERE user_id = 'b'"),
+        5
+    );
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans"), 5);
+    for old_k in &old_keys {
+        assert!(!mem.exists(old_k).unwrap(), "old retired key '{old_k}' must be deleted");
+        assert!(
+            !mem.exists(&tidx_key_for_segment_key(old_k)).unwrap(),
+            "old retired .tidx for '{old_k}' must be deleted"
+        );
+    }
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    drop(reader);
+    drop(db);
+
+    let reopened = TrajectDb::open(primary_cfg).expect("reopen must stay clean");
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    drop(reopened);
+}
+
+/// Test 6 of lost-answer-deletes-listed-files.md:
+/// compactor merges the old files (leaving old files in `retired_segments` without GC), and a
+/// detached start without the bucket notes the waiting erasure and flushes a span so the WAL
+/// purge record is skipped; starting with `--object-store-primary` yields `a` = 0, `b` = 5
+/// (plus the flushed span), and deletes both the merged file and the retired old files.
+#[test]
+fn waiting_erasure_osp_compacted_and_detached_flush_skips_wal_record() {
+    use trajectdb::storage::fst_index::tidx_key_for_segment_key;
+
+    let now = now_unix_nanos();
+    let hour_ns: u64 = 3_600 * 1_000_000_000;
+    let base_ns = ((now.saturating_sub(2 * hour_ns)) / hour_ns) * hour_ns + 1_000_000;
+
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "waiting-erasure-osp/test6-compacted-skip-wal";
+    let writer_dir = TempDir::new("we-osp-t6-w");
+    let reader_dir = TempDir::new("we-osp-t6-r");
+    let comp_dir = TempDir::new("we-osp-t6-c");
+
+    // 1. Flush two files totaling 5 spans of `a` and 5 spans of `b`, then fail reads and run
+    //    `delete_user_data("a")` so the purge is logged in WAL before failing.
+    let old_keys = {
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        let mut batch1 = make_user_spans(1, 3, base_ns, "a");
+        batch1.extend(make_user_spans(2, 3, base_ns + 10_000, "b"));
+        writer.ingest_spans(batch1).expect("ingest batch 1");
+        writer.flush().expect("flush batch 1");
+
+        let mut batch2 = make_user_spans(3, 2, base_ns + 20_000, "a");
+        batch2.extend(make_user_spans(4, 2, base_ns + 30_000, "b"));
+        writer.ingest_spans(batch2).expect("ingest batch 2");
+        writer.flush().expect("flush batch 2");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, prefix);
+        let keys: Vec<String> = catalog
+            .load_latest()
+            .unwrap()
+            .unwrap()
+            .all_segments(mem.as_ref())
+            .unwrap()
+            .into_iter()
+            .map(|s| s.object_key)
+            .collect();
+        assert_eq!(keys.len(), 2);
+
+        hook_store.fail_get_io.store(true, Ordering::Release);
+        assert!(
+            writer.delete_user_data("a").is_err(),
+            "delete_user_data must fail when cold reads fail"
+        );
+        keys
+    };
+
+    // 2. Start without the bucket: persists waiting erasure note and flushes a span so
+    //    local MANIFEST flushed_lsn moves past the WAL purge record (skipping it on next replay).
+    {
+        let mut dcfg = DbConfig::new(writer_dir.path());
+        dcfg.auto_sketch_embeddings = false;
+        dcfg.auto_tenant_compaction.enabled = false;
+        let detached = TrajectDb::open(dcfg).expect("open detached");
+        assert!(
+            writer_dir
+                .path()
+                .join("segments")
+                .join("deferred_gdpr_purges.ledger")
+                .exists()
+        );
+        detached
+            .ingest_spans(make_user_spans(9, 1, base_ns + 90_000, "c"))
+            .expect("ingest post-purge span");
+        detached.flush().expect("flush post-purge span");
+        drop(detached);
+    }
+
+    // 3. Compactor merges the two old files into M (without GC, so old files stay in bucket
+    //    and are named in `retired_segments`).
+    hook_store.fail_get_io.store(false, Ordering::Release);
+    let raw_comp_store: Arc<dyn ObjectStore> = Arc::clone(&mem) as Arc<dyn ObjectStore>;
+    let comp = StatelessCompactor::new("comp-t6", raw_comp_store, prefix, comp_dir.path(), None)
+        .expect("compactor");
+    let rep = comp.compact_once(8, 250_000).expect("compact_once");
+    assert!(rep.committed, "compactor must commit merged file");
+    let catalog = ManifestCatalog::new(Arc::clone(&mem) as Arc<dyn ObjectStore>, prefix);
+    let merged_key = catalog
+        .load_latest()
+        .unwrap()
+        .unwrap()
+        .all_segments(mem.as_ref())
+        .unwrap()[0]
+        .object_key
+        .clone();
+    for k in &old_keys {
+        assert!(mem.exists(k).unwrap(), "old retired key '{k}' still exists before start");
+    }
+
+    // 4. Start with --object-store-primary: cleans M, deletes M AND the retired old files!
+    let mut primary_cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    primary_cfg.cold_store = Some(Arc::clone(&store));
+    primary_cfg.object_store_primary = true;
+    primary_cfg.object_store_prefix = prefix.to_string();
+    primary_cfg.auto_sketch_embeddings = false;
+    primary_cfg.auto_tenant_compaction.enabled = false;
+
+    let db = TrajectDb::open(primary_cfg.clone()).expect("primary open must succeed");
+    assert!(
+        !writer_dir
+            .path()
+            .join("segments")
+            .join("deferred_gdpr_purges.ledger")
+            .exists()
+    );
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM spans WHERE user_id = 'c'"), 1);
+    assert!(
+        !mem.exists(&merged_key).unwrap(),
+        "unpurged merged file '{merged_key}' must be deleted"
+    );
+    for old_k in &old_keys {
+        assert!(
+            !mem.exists(old_k).unwrap(),
+            "old retired file '{old_k}' must be deleted before removing the note"
+        );
+        assert!(
+            !mem.exists(&tidx_key_for_segment_key(old_k)).unwrap(),
+            "old retired .tidx for '{old_k}' must be deleted"
+        );
+    }
+
+    db.flush().expect("publish post-purge span");
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM spans WHERE user_id = 'c'"), 1);
+    drop(reader);
+    drop(db);
+
+    let reopened = TrajectDb::open(primary_cfg).expect("second start must stay clean");
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'a'"), 0);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'b'"), 5);
+    assert_eq!(count_rows(&reopened, "SELECT COUNT(*) FROM spans WHERE user_id = 'c'"), 1);
+    drop(reopened);
+}
