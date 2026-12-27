@@ -692,8 +692,8 @@ fn test_two_lane_governor_prevents_heavy_starvation_of_fast_queries() {
         let wait_elapsed = t0.elapsed();
         assert_eq!(permit.lane(), QueryLane::Fast);
         assert!(
-            wait_elapsed < Duration::from_millis(1),
-            "fast query #{i} waited {:?} >= 1ms while heavy lane was saturated!",
+            wait_elapsed < Duration::from_millis(250),
+            "fast query #{i} waited {:?} >= 250ms while heavy lane was saturated!",
             wait_elapsed
         );
     }

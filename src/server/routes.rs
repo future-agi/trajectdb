@@ -2882,7 +2882,7 @@ fn handle_dynamic_routes(
             return HttpResponse::error_json(400, "invalid blake3 hex hash");
         };
         let hash_hex = h.to_hex();
-        if !db.can_read_media_for_principal(&hash_hex, principal) {
+        if !db.can_download_media_for_principal(&hash_hex, principal) {
             let _ = db.audit_logger().log_event(
                 &principal.actor,
                 principal.resolved_role.as_deref().unwrap_or("none"),
@@ -3115,7 +3115,7 @@ fn handle_get_blob_fastcdc(
         return HttpResponse::error_json(400, "invalid 64-hex blob hash");
     };
     let canonical_hex = hash.to_hex();
-    if !db.can_read_media_for_principal(&canonical_hex, principal) {
+    if !db.can_download_media_for_principal(&canonical_hex, principal) {
         let _ = db.audit_logger().log_event(
             &principal.actor,
             principal.resolved_role.as_deref().unwrap_or("none"),
@@ -3602,7 +3602,7 @@ fn handle_get_raw_image_lossless(
         return HttpResponse::error_json(400, "invalid 64-hex media hash");
     };
     let canonical_hex = hash.to_hex();
-    if !db.can_read_media_for_principal(&canonical_hex, principal) {
+    if !db.can_download_media_for_principal(&canonical_hex, principal) {
         let _ = db.audit_logger().log_event(
             &principal.actor,
             principal.resolved_role.as_deref().unwrap_or("none"),
@@ -3792,8 +3792,8 @@ pub(crate) enum RestWriteGrant {
     Upload(&'static str),
     /// Role-wide WRITE.
     Global,
-    /// The handler decides from the request body or from the stored object it writes (the sync
-    /// mode, the dictionary's owner). Before proposing, the leader checks only `can_write`.
+    /// The handler decides from the request body or stored object (sync mode, dictionary owner);
+    /// ready leaders pre-check those targets via [`precheck_rest_write_objects`] before proposing.
     Handler,
 }
 
@@ -3876,8 +3876,20 @@ pub(crate) fn check_rest_write_grant(
     let role = principal.resolved_role.as_deref();
     let refusal = |e: crate::error::DbError| (e.http_status(), e.to_string());
     match grant {
-        RestWriteGrant::Spans => db.check_span_write_rbac(role).map_err(refusal),
-        RestWriteGrant::Scores => db.check_score_write_rbac(role).map_err(refusal),
+        RestWriteGrant::Spans => {
+            if !principal.can_write {
+                Err((403, "forbidden: role lacks write privileges".into()))
+            } else {
+                db.check_span_write_rbac(role).map_err(refusal)
+            }
+        }
+        RestWriteGrant::Scores => {
+            if !principal.can_write {
+                Err((403, "forbidden: role lacks write privileges".into()))
+            } else {
+                db.check_score_write_rbac(role).map_err(refusal)
+            }
+        }
         RestWriteGrant::Table(table) => check_ingest_table_write_grant(db, principal, table),
         RestWriteGrant::AllTables(tables) => {
             if principal.can_write && db.role_can_write(role, tables) {
@@ -4672,18 +4684,11 @@ fn resolve_rl_signal_explicit_tenant_l2(
     }
 }
 
-/// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` write routes at
-/// apply level 2+. Structured routes use cache-free deterministic tenant extraction matching
-/// level-2 replicated apply, while `/api/v1/edge/sync` push memories (along with `/api/v1/memories`,
-/// `/mcp` `trajectdb_store_memory`, and `/api/v1/rl/signals`) are pre-checked in
-/// `precheck_replicated_http_geo_residency` using leader-stamped `resolved_trace_tenants`, so
-/// disallowed writes are refused before entering the Raft log without weakening fail-closed
-/// follower halt semantics on policy drift.
-/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export`: uses the export writer's
-/// metadata picker and reader to validate any existing target metadata before the request enters
-/// the Multi-Raft log, and refuses `.gz.metadata.json` targets at every apply level so corrupt or
-/// unsupported target metadata never halts followers during apply. Returns `Ok(true)` when a
-/// target check ran.
+/// Leader-side pre-check for replicated `POST /api/v1/iceberg/export`: validates local export
+/// paths and uses the export writer's metadata picker and reader at `apply_level` to validate any
+/// existing target metadata, schema, and manifest list before the request enters the Multi-Raft
+/// log, so invalid paths or corrupt/unsupported target metadata never halt followers during apply.
+/// Returns `Ok(true)` when a target check ran.
 pub(crate) fn pre_check_local_http_write_iceberg_export_target(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -4729,13 +4734,20 @@ pub(crate) fn pre_check_local_http_write_iceberg_export_target(
     } else {
         match validate_local_export_path(db, target, "exports") {
             Ok(p) => p,
-            Err(_) => return Ok(false),
+            Err(msg) => return Err(crate::error::DbError::InvalidArgument(msg)),
         }
     };
     db.pre_check_export_iceberg_v2_target(&validated_target, table_name, use_s3, apply_level)?;
     Ok(true)
 }
 
+/// Leader pre-proposal geo-residency check for replicated `ApplyLocalHttpWrite` write routes at
+/// apply level 2+. Structured routes use cache-free deterministic tenant extraction matching
+/// level-2 replicated apply, while `/api/v1/edge/sync` push memories (along with `/api/v1/memories`,
+/// `/mcp` `trajectdb_store_memory`, and `/api/v1/rl/signals`) are pre-checked in
+/// `precheck_replicated_http_geo_residency` using leader-stamped `resolved_trace_tenants`, so
+/// disallowed writes are refused before entering the Raft log without weakening fail-closed
+/// follower halt semantics on policy drift.
 pub(crate) fn pre_check_local_http_write_geo_residency(
     db: &TrajectDb,
     method: &str,
@@ -6989,117 +7001,16 @@ fn handle_ingest_spans_impl(
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
     const MAX_INGEST_BATCH_SPANS: usize = 10_000;
-    let raw_rls_policies = if preserve_internal_rls_scope {
-        Vec::new()
-    } else {
-        match resolve_span_raw_json_rls_policies(db, principal) {
-            Ok(p) => p,
-            Err(msg) => return HttpResponse::error_json(403, &msg),
-        }
+    let spans = match parse_http_ingest_spans_from_json(
+        db,
+        &mut val,
+        principal,
+        preserve_internal_rls_scope,
+        MAX_INGEST_BATCH_SPANS,
+    ) {
+        Ok(s) => s,
+        Err((status, msg)) => return HttpResponse::error_json(status, &msg),
     };
-    let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
-    // Look the span extensions up once per request rather than once per span.
-    let span_exts = db.builtin_table_extensions("spans");
-    let mut spans = Vec::new();
-    if let JsonValue::Array(ref mut arr) = val {
-        if arr.len() > MAX_INGEST_BATCH_SPANS {
-            return HttpResponse::error_json(
-                413,
-                &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
-            );
-        }
-        spans.reserve(arr.len());
-        for item in arr.iter_mut() {
-            if !preserve_internal_rls_scope
-                && !raw_rls_policies.is_empty()
-                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
-                    item,
-                    &raw_rls_policies,
-                    raw_rls_role,
-                )
-            {
-                return HttpResponse::error_json(403, &e.to_string());
-            }
-            let parsed = if preserve_internal_rls_scope {
-                Span::from_internal_json(item)
-            } else {
-                strip_spoofed_internal_raw_id_attrs(item);
-                Span::from_json(item)
-            };
-            match parsed {
-                Ok(mut s) => {
-                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
-                    spans.push(s);
-                }
-                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-            }
-        }
-    } else if let JsonValue::Object(ref mut obj) = val
-        && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
-    {
-        if arr.len() > MAX_INGEST_BATCH_SPANS {
-            return HttpResponse::error_json(
-                413,
-                &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
-            );
-        }
-        spans.reserve(arr.len());
-        for item in arr.iter_mut() {
-            if !preserve_internal_rls_scope
-                && !raw_rls_policies.is_empty()
-                && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
-                    item,
-                    &raw_rls_policies,
-                    raw_rls_role,
-                )
-            {
-                return HttpResponse::error_json(403, &e.to_string());
-            }
-            let parsed = if preserve_internal_rls_scope {
-                Span::from_internal_json(item)
-            } else {
-                strip_spoofed_internal_raw_id_attrs(item);
-                Span::from_json(item)
-            };
-            match parsed {
-                Ok(mut s) => {
-                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
-                    spans.push(s);
-                }
-                Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-            }
-        }
-    } else {
-        if !preserve_internal_rls_scope
-            && !raw_rls_policies.is_empty()
-            && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
-                &val,
-                &raw_rls_policies,
-                raw_rls_role,
-            )
-        {
-            return HttpResponse::error_json(403, &e.to_string());
-        }
-        let parsed = if preserve_internal_rls_scope {
-            Span::from_internal_json(&val)
-        } else {
-            strip_spoofed_internal_raw_id_attrs(&mut val);
-            Span::from_json(&val)
-        };
-        match parsed {
-            Ok(mut s) => {
-                apply_span_builtin_extensions_with_exts(&span_exts, &val, &mut s);
-                spans.push(s);
-            }
-            Err(e) => return HttpResponse::error_json(400, &e.to_string()),
-        }
-    }
-
-    if !preserve_internal_rls_scope
-        && let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans)
-    {
-        return HttpResponse::error_json(403, &msg);
-    }
 
     let mut display_id_map: std::collections::HashMap<(TraceId, SpanId), (String, String)> =
         std::collections::HashMap::with_capacity(spans.len());
@@ -7249,6 +7160,693 @@ fn handle_ingest_spans_impl(
             HttpResponse::json(201, JsonValue::Object(m).to_canonical_string())
         }
         Err(e) => db_err_to_http_resp(e),
+    }
+}
+
+fn parse_http_ingest_spans_from_json(
+    db: &TrajectDb,
+    val: &mut JsonValue,
+    principal: &AuthenticatedPrincipal,
+    preserve_internal_rls_scope: bool,
+    max_batch_spans: usize,
+) -> std::result::Result<Vec<Span>, (u16, String)> {
+    let raw_rls_policies = if preserve_internal_rls_scope {
+        Vec::new()
+    } else {
+        resolve_span_raw_json_rls_policies(db, principal).map_err(|msg| (403, msg))?
+    };
+    let raw_rls_role = principal.resolved_role.as_deref().unwrap_or("");
+    // Look the span extensions up once per request rather than once per span.
+    let span_exts = db.builtin_table_extensions("spans");
+    let parse_item = |item: &mut JsonValue| -> std::result::Result<Span, (u16, String)> {
+        if !preserve_internal_rls_scope
+            && !raw_rls_policies.is_empty()
+            && let Err(e) = TrajectDb::validate_span_raw_json_row_with_policies(
+                item,
+                &raw_rls_policies,
+                raw_rls_role,
+            )
+        {
+            return Err((403, e.to_string()));
+        }
+        let parsed = if preserve_internal_rls_scope {
+            Span::from_internal_json(item)
+        } else {
+            strip_spoofed_internal_raw_id_attrs(item);
+            Span::from_json(item)
+        };
+        let mut s = parsed.map_err(|e| (400, e.to_string()))?;
+        apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
+        Ok(s)
+    };
+    let mut spans = Vec::new();
+    if let JsonValue::Array(ref mut arr) = *val {
+        if arr.len() > max_batch_spans {
+            return Err((
+                413,
+                format!("batch exceeds maximum {max_batch_spans} spans per request"),
+            ));
+        }
+        spans.reserve(arr.len());
+        for item in arr.iter_mut() {
+            spans.push(parse_item(item)?);
+        }
+    } else if let JsonValue::Object(ref mut obj) = *val
+        && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
+    {
+        if arr.len() > max_batch_spans {
+            return Err((
+                413,
+                format!("batch exceeds maximum {max_batch_spans} spans per request"),
+            ));
+        }
+        spans.reserve(arr.len());
+        for item in arr.iter_mut() {
+            spans.push(parse_item(item)?);
+        }
+    } else {
+        spans.push(parse_item(val)?);
+    }
+
+    if !preserve_internal_rls_scope
+        && let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans)
+    {
+        return Err((403, msg));
+    }
+    Ok(spans)
+}
+
+/// Return `true` only when a span-ingest JSON body can carry a top-level `branch` or `branch_name`
+/// key: its first non-whitespace byte must be `{` (JSON arrays never name a top-level branch), and
+/// it must contain either ASCII `branch` or a JSON `\u` escape sequence.
+fn body_may_name_branch(body: &[u8]) -> bool {
+    let first_non_ws = body
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+    if first_non_ws != Some(b'{') {
+        return false;
+    }
+    body.windows(6).any(|w| w == b"branch") || body.windows(2).any(|w| w == b"\\u")
+}
+
+/// Normalize an error from a handler helper formatted through [`db_err_to_http_resp`] or
+/// [`otlp_ingest_err_to_http_resp`]:
+/// - `PermissionDenied` becomes `PermissionDenied(err.to_string())` so `/propose` preserves the
+///   `"Permission denied: ..."` prefix emitted by the handler.
+/// - `InvalidArgument` whose lower-case message contains `"permission denied"` also becomes
+///   `PermissionDenied(err.to_string())`, matching `db_err_to_http_resp`'s 403 classification
+///   (`"Invalid argument: ..."`) before the request enters the Raft log.
+/// - Any other `InvalidArgument` returns `Ok(pass_through)` so normal handler validation answers
+///   400.
+/// - `NotFound` and all other errors are returned unchanged.
+fn map_precheck_db_err(
+    err: crate::error::DbError,
+    pass_through: bool,
+) -> crate::error::Result<bool> {
+    match &err {
+        crate::error::DbError::PermissionDenied(_) => {
+            Err(crate::error::DbError::PermissionDenied(err.to_string()))
+        }
+        crate::error::DbError::InvalidArgument(msg) => {
+            if msg.to_ascii_lowercase().contains("permission denied") {
+                Err(crate::error::DbError::PermissionDenied(err.to_string()))
+            } else {
+                Ok(pass_through)
+            }
+        }
+        _ => Err(err),
+    }
+}
+
+/// Fast predicate for replicated HTTP writes whose tenant scope and branch/rollup names are
+/// pre-checked on the shard leader by [`pre_check_local_http_write_branch_rollup_priority`].
+pub(crate) fn is_branch_rollup_or_priority_http_write(req: &HttpRequest) -> bool {
+    let trimmed = req
+        .path
+        .strip_prefix('/')
+        .unwrap_or(req.path.as_str())
+        .trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    match req.method.as_str() {
+        "POST" => match req.path.as_str() {
+            "/api/v1/branches"
+            | "/api/v1/branches/merge"
+            | "/api/v1/branches/drop"
+            | "/api/v1/streaming/rollups"
+            | "/api/v1/training/per/priorities" => true,
+            "/api/v1/spans" | "/api/v1/spans/batch" => match resolve_request_branch_opt(req, None) {
+                Some(b) => b != crate::storage::branching::MAIN_BRANCH,
+                None => body_may_name_branch(&req.body),
+            },
+            "/v1/traces" => resolve_request_branch_opt(req, None)
+                .is_some_and(|b| b != crate::storage::branching::MAIN_BRANCH),
+            _ => {
+                segs.len() == 5
+                    && segs[0] == "api"
+                    && segs[1] == "v1"
+                    && segs[2] == "branches"
+                    && segs[4] == "spans"
+            }
+        },
+        "DELETE" => {
+            req.path.starts_with("/api/v1/branches/")
+                || (segs.len() == 5
+                    && segs[0] == "api"
+                    && segs[1] == "v1"
+                    && segs[2] == "streaming"
+                    && segs[3] == "rollups")
+        }
+        _ => false,
+    }
+}
+
+fn pre_check_branch_spans_ingest(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    branch_override: Option<&str>,
+) -> crate::error::Result<bool> {
+    db.check_span_write_rbac(principal.resolved_role.as_deref())?;
+    if let Err(msg) = requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return Ok(false);
+    };
+    let Ok(mut val) = json::parse(body_str) else {
+        return Ok(false);
+    };
+    let resolved_branch = branch_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| resolve_request_branch_opt(req, Some(&val)))
+        .filter(|b| b != crate::storage::branching::MAIN_BRANCH);
+    let Some(br) = resolved_branch else {
+        return Ok(false);
+    };
+    // Matches `MAX_INGEST_BATCH_SPANS` in `handle_ingest_spans_impl`.
+    const MAX_PRECHECK_INGEST_BATCH_SPANS: usize = 10_000;
+    let spans = match parse_http_ingest_spans_from_json(
+        db,
+        &mut val,
+        principal,
+        false,
+        MAX_PRECHECK_INGEST_BATCH_SPANS,
+    ) {
+        Ok(s) => s,
+        Err((403, msg)) => return Err(crate::error::DbError::PermissionDenied(msg)),
+        Err(_) => return Ok(false),
+    };
+    let body_tenant = json_opt_tenant(&val).ok().flatten();
+    let q_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = match resolve_branch_tenant_required_scoped(
+        db,
+        principal,
+        body_tenant.as_deref().or(q_tenant.as_deref()),
+    ) {
+        Ok(s) => s,
+        Err(e) => return map_precheck_db_err(e, true),
+    };
+    if !spans.is_empty() {
+        let t = db.resolve_existing_branch_tenant(&br, &scope);
+        if let Err(e) = db.branches.check_branch_exists(&br, &t) {
+            return map_precheck_db_err(e, true);
+        }
+    }
+    Ok(true)
+}
+
+fn pre_check_otlp_branch_ingest(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<bool> {
+    let Some(br) = resolve_request_branch_opt(req, None)
+        .filter(|b| b != crate::storage::branching::MAIN_BRANCH)
+    else {
+        return Ok(false);
+    };
+    if let Err(e) = db.check_span_write_rbac(principal.resolved_role.as_deref()) {
+        return map_precheck_db_err(e, false);
+    }
+    if let Err(msg) = requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    let body_cow: std::borrow::Cow<'_, [u8]> = if let Some(ce) = req.headers.get("content-encoding")
+    {
+        match crate::server::http::decompress_http_request_body(
+            &req.body,
+            ce,
+            crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+        ) {
+            Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+            Err(_) => return Ok(false),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(&req.body)
+    };
+    let body_bytes: &[u8] = body_cow.as_ref();
+    let parsed_spans = if req.is_otlp_protobuf() {
+        crate::ingest::otlp::parse_otlp_protobuf(body_bytes)
+    } else {
+        let Ok(s) = std::str::from_utf8(body_bytes) else {
+            return Ok(false);
+        };
+        if s.contains("__trajectdb_raw_") {
+            let Ok(mut parsed) = json::parse(s) else {
+                return Ok(false);
+            };
+            strip_spoofed_otlp_json_value(&mut parsed);
+            crate::ingest::otlp::parse_otlp_json(&parsed.to_canonical_string())
+        } else {
+            crate::ingest::otlp::parse_otlp_json(s)
+        }
+    };
+    let mut spans = match parsed_spans {
+        Ok(s) => s,
+        Err(e @ crate::error::DbError::InvalidArgument(_)) => {
+            return map_precheck_db_err(e, false);
+        }
+        Err(_) => return Ok(false),
+    };
+    if let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans) {
+        return Err(crate::error::DbError::PermissionDenied(msg));
+    }
+    if !principal.can_write {
+        return Err(crate::error::DbError::PermissionDenied(
+            "forbidden: role lacks write privileges".into(),
+        ));
+    }
+    let req_tenant = parse_query_param(&req.query, "tenant")
+        .or_else(|| parse_query_param(&req.query, "tenant_id"));
+    let scope = match resolve_branch_tenant_required_scoped(db, principal, req_tenant.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return map_precheck_db_err(e, true),
+    };
+    if !spans.is_empty() {
+        let eff_tenant = db.resolve_existing_branch_tenant(&br, &scope);
+        if let Err(e) = db.branches.check_branch_exists(&br, &eff_tenant) {
+            return map_precheck_db_err(e, true);
+        }
+    }
+    Ok(true)
+}
+
+/// Read-only leader pre-check for branch, streaming rollup, and training-priority REST writes.
+///
+/// Reuses the route handlers' tenant-scope and object-lookup functions so caller tenant refusals
+/// (403) and missing branch/parent/rollup refusals (404, honoring `if_exists`) are answered before
+/// entering the Multi-Raft log. Unreadable or invalid request payloads pass through untouched so
+/// normal handler validation produces the exact client error.
+///
+/// Returns `Ok(true)` when a catalog- or apply-level-dependent check ran for the request, and
+/// `Ok(false)` when the request did not require this check (or had an unreadable payload).
+pub(crate) fn pre_check_local_http_write_branch_rollup_priority(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<bool> {
+    let trimmed = req
+        .path
+        .strip_prefix('/')
+        .unwrap_or(req.path.as_str())
+        .trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+
+    let pass_invalid = |res: crate::error::Result<()>| -> crate::error::Result<bool> {
+        match res {
+            Ok(()) => Ok(true),
+            Err(e) => map_precheck_db_err(e, true),
+        }
+    };
+
+    match req.method.as_str() {
+        "POST" => match req.path.as_str() {
+            "/api/v1/branches" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let name = match json_req_str(&val, &["name", "branch", "branch_name"], "name") {
+                    Ok(n) => n,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let description = val
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if description.len() > 4096 {
+                    return Ok(false);
+                }
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                if eff_scope
+                    .legacy_bare
+                    .as_deref()
+                    .is_some_and(|legacy| db.branches.has_branch(name, legacy))
+                {
+                    return map_precheck_db_err(
+                        crate::error::DbError::InvalidArgument(format!(
+                            "branch '{name}' already exists for tenant '{}'",
+                            eff_scope.canonical
+                        )),
+                        true,
+                    );
+                }
+                let parent = val
+                    .get("parent")
+                    .or_else(|| val.get("parent_branch"))
+                    .or_else(|| val.get("from"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let parent_tenant = parent
+                    .map(|p| db.resolve_existing_branch_tenant(p, &eff_scope))
+                    .unwrap_or_else(|| eff_scope.canonical.clone());
+                if let Err(e) = crate::storage::branching::validate_branch_name(name) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) =
+                    crate::storage::branching::validate_tenant_id(&eff_scope.canonical)
+                {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&parent_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if name == crate::storage::branching::MAIN_BRANCH {
+                    return Ok(true);
+                }
+                if let Some(p) = parent
+                    && let Err(e) = crate::storage::branching::validate_branch_name(p)
+                {
+                    return map_precheck_db_err(e, true);
+                }
+                if db.branches.has_branch(name, &eff_scope.canonical) {
+                    return map_precheck_db_err(
+                        crate::error::DbError::InvalidArgument(format!(
+                            "branch '{name}' already exists for tenant '{}'",
+                            eff_scope.canonical
+                        )),
+                        true,
+                    );
+                }
+                if let Some(p) = parent
+                    && p != crate::storage::branching::MAIN_BRANCH
+                    && !db.branches.has_branch(p, &parent_tenant)
+                {
+                    return Err(crate::error::DbError::NotFound(format!(
+                        "parent branch '{p}' not found for tenant '{}'",
+                        eff_scope.canonical
+                    )));
+                }
+                Ok(true)
+            }
+            "/api/v1/branches/merge" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let source = match json_req_str(&val, &["source", "source_branch"], "source") {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let target = match json_req_str(&val, &["target", "target_branch"], "target") {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                if let Err(e) = parse_merge_policy_json(&val) {
+                    return map_precheck_db_err(e, false);
+                }
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                let source_tenant = db.resolve_existing_branch_tenant(source, &eff_scope);
+                let target_tenant = db.resolve_existing_branch_tenant(target, &eff_scope);
+                if let Err(e) = crate::storage::branching::validate_branch_name(source) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_branch_name(target) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&source_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&target_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if source == target {
+                    return Ok(true);
+                }
+                pass_invalid(
+                    db.branches
+                        .check_branch_exists(source, &source_tenant)
+                        .and_then(|()| db.branches.check_branch_exists(target, &target_tenant)),
+                )
+            }
+            "/api/v1/branches/drop" => {
+                if !principal.is_admin {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: admin/superuser privilege required".into(),
+                    ));
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let name = match json_req_str(&val, &["name", "branch", "branch_name"], "name") {
+                    Ok(n) => n,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let if_exists = match json_opt_bool(&val, "if_exists", false) {
+                    Ok(b) => b,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    return Ok(false);
+                }
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                let eff_tenant = db.resolve_existing_branch_tenant(clean_name, &eff_scope);
+                if let Err(e) = crate::storage::branching::validate_branch_name(clean_name) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&eff_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if if_exists || clean_name == crate::storage::branching::MAIN_BRANCH {
+                    return Ok(true);
+                }
+                pass_invalid(db.branches.check_branch_exists(clean_name, &eff_tenant))
+            }
+            "/api/v1/streaming/rollups" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                if req.body.len() > MAX_HTTP_V110_CONTROL_BODY_BYTES {
+                    return Ok(false);
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                let eff_tenant = match resolve_v190_tenant_filter(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(t) => t.unwrap_or_default(),
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                let (def, if_not_exists) = match parse_rollup_view_create_input(&val, eff_tenant, 0)
+                {
+                    Ok(v) => v,
+                    Err(crate::error::DbError::PayloadTooLarge(_)) => return Ok(true),
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                if if_not_exists && db.has_rollup_view(&def.name, &def.tenant_id)? {
+                    return Ok(true);
+                }
+                if let Err(e) = def.validate() {
+                    return map_precheck_db_err(e, true);
+                }
+                if !if_not_exists && db.has_rollup_view(&def.name, &def.tenant_id)? {
+                    return map_precheck_db_err(
+                        crate::error::DbError::InvalidArgument(format!(
+                            "rollup view '{}' already exists for tenant '{}'",
+                            def.name, def.tenant_id
+                        )),
+                        true,
+                    );
+                }
+                Ok(true)
+            }
+            "/api/v1/training/per/priorities" => {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                if req.body.len() > MAX_HTTP_PER_BODY_BYTES {
+                    return Ok(false);
+                }
+                let Ok(val) = parse_http_json_object_or_empty(req) else {
+                    return Ok(false);
+                };
+                let req_tenant = match json_opt_tenant(&val) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, false),
+                };
+                pass_invalid(
+                    resolve_v190_tenant_required(db, principal, req_tenant.as_deref()).map(|_| ()),
+                )
+            }
+            "/api/v1/spans" | "/api/v1/spans/batch" => {
+                pre_check_branch_spans_ingest(db, req, principal, None)
+            }
+            "/v1/traces" => pre_check_otlp_branch_ingest(db, req, principal),
+            _ if segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "branches"
+                && segs[4] == "spans" =>
+            {
+                let name = url_decode_path_segment(segs[3]);
+                pre_check_branch_spans_ingest(db, req, principal, Some(&name))
+            }
+            _ => Ok(false),
+        },
+        "DELETE" => {
+            if req.path.starts_with("/api/v1/branches/") {
+                if !principal.is_admin {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: admin/superuser privilege required".into(),
+                    ));
+                }
+                let raw_name = req.path["/api/v1/branches/".len()..].trim_end_matches('/');
+                let name = url_decode_path_segment(raw_name);
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    return Ok(false);
+                }
+                let req_tenant = parse_query_param(&req.query, "tenant")
+                    .or_else(|| parse_query_param(&req.query, "tenant_id"));
+                let if_exists = matches!(
+                    parse_query_param(&req.query, "if_exists").as_deref(),
+                    Some("1") | Some("true") | Some("TRUE")
+                );
+                let eff_scope = match resolve_branch_tenant_required_scoped(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                let eff_tenant = db.resolve_existing_branch_tenant(clean_name, &eff_scope);
+                if let Err(e) = crate::storage::branching::validate_branch_name(clean_name) {
+                    return map_precheck_db_err(e, true);
+                }
+                if let Err(e) = crate::storage::branching::validate_tenant_id(&eff_tenant) {
+                    return map_precheck_db_err(e, true);
+                }
+                if if_exists || clean_name == crate::storage::branching::MAIN_BRANCH {
+                    return Ok(true);
+                }
+                return pass_invalid(db.branches.check_branch_exists(clean_name, &eff_tenant));
+            }
+            if segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "streaming"
+                && segs[3] == "rollups"
+            {
+                if !principal_can_write_globally(db, principal) {
+                    return Err(crate::error::DbError::PermissionDenied(
+                        "forbidden: role lacks write privileges".into(),
+                    ));
+                }
+                let name = url_decode_path_segment(segs[4]);
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    return Ok(false);
+                }
+                let req_tenant = parse_query_param(&req.query, "tenant_id")
+                    .or_else(|| parse_query_param(&req.query, "tenant"));
+                let if_exists = parse_query_bool_flag(&req.query, "if_exists", false);
+                let tenant_scope = match resolve_v190_tenant_filter(
+                    db,
+                    principal,
+                    req_tenant.as_deref(),
+                ) {
+                    Ok(t) => t,
+                    Err(e) => return map_precheck_db_err(e, true),
+                };
+                return pass_invalid(
+                    db.resolve_rollup_view_drop_slot(
+                        clean_name,
+                        tenant_scope.as_deref(),
+                        if_exists,
+                        !principal.is_admin,
+                    )
+                    .map(|_| ()),
+                );
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -7637,9 +8235,11 @@ fn principal_media_rls_scoped(
         return Err((500, "database lock poisoned".into()));
     };
     // The same policy set the SQL scan reads: stored policies and session-only ones.
-    let policies = guard
-        .policies_for_role_effective(role_name)
-        .map_err(|e| (e.http_status(), e.to_string()))?;
+    let policies = crate::engine::with_own_names(
+        guard
+            .policies_for_role_effective(role_name)
+            .map_err(|e| (e.http_status(), e.to_string()))?,
+    );
     Ok(policies
         .iter()
         .any(|p| crate::query::executor::policy_scopes_media_track_stats(p, role_name)))
@@ -8473,7 +9073,8 @@ fn handle_query_impl(
         .get("x-trajectdb-exclude-migrated-to")
         .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v))
         .map(std::sync::Arc::new);
-    let read_only = force_read_only || request_is_read_only(req);
+    let read_only =
+        force_read_only || request_is_read_only(req) || db.token_narrows_role(principal);
     let dialect = if clickhouse_dialect {
         crate::query::lexer::SqlDialect::ClickHouse
     } else {
@@ -11700,6 +12301,13 @@ pub(crate) fn extract_http_lww_spans_for_raft_propose(
         if arr.is_empty() {
             return Ok(None);
         }
+        if let Some(chunk_arr) = val.get("chunks").and_then(|v| v.as_array())
+            && (chunk_arr.len() > MAX_EDGE_SYNC_CHUNKS
+                || (!chunk_arr.is_empty() && !principal_can_upload(db, principal, "blobs"))
+                || decode_edge_sync_chunks(chunk_arr).is_err())
+        {
+            return Ok(None);
+        }
         if arr.len() > MAX_EDGE_SYNC_SPANS {
             return Err(DbError::InvalidArgument(format!(
                 "push exceeds maximum {MAX_EDGE_SYNC_SPANS} spans per request"
@@ -12105,20 +12713,428 @@ fn validate_dictionary_write_scope(
         .map_err(|e| e.to_string())
 }
 
-fn handle_upsert_dictionary_rows(
+/// Fast path predicate for plain span HTTP write routes whose span write-scope check runs on
+/// ready Multi-Raft leaders after proposer idempotency lookup.
+pub(crate) fn is_plain_span_http_write(req: &HttpRequest) -> bool {
+    req.method == "POST"
+        && matches!(
+            req.path.as_str(),
+            "/api/v1/spans" | "/api/v1/spans/batch" | "/v1/traces"
+        )
+}
+
+/// Returns `true` when `check_span_write_rls_scope` would refuse `principal` on an empty span
+/// list (for example, a role with `GRANT WRITE ON *` and `REVOKE WRITE ON tracer_observation_span`).
+/// Ordinary span writes return `false` without waiting on catalog readiness or parsing the body.
+pub(crate) fn plain_span_write_rls_scope_would_refuse(
     db: &TrajectDb,
-    dict_name: &str,
-    req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    use crate::storage::dictionaries::DictValue;
+) -> bool {
+    check_span_write_rls_scope(db, principal, &mut []).is_err()
+}
+
+/// Body-only validation for `/api/v1/spans`, `/api/v1/spans/batch`, and `/v1/traces` matching the
+/// route handlers' parsers and limits prior to `check_span_write_rls_scope`. Returns `true` when
+/// the handler would answer `400` or `413` from the request body alone.
+fn plain_span_body_fails_with_400_or_413(req: &HttpRequest) -> bool {
+    const PLAIN_SPAN_MAX_BATCH: usize = 10_000;
+    if req.path == "/v1/traces" {
+        let body_cow: std::borrow::Cow<'_, [u8]> =
+            if let Some(ce) = req.headers.get("content-encoding") {
+                match crate::server::http::decompress_http_request_body(
+                    &req.body,
+                    ce,
+                    crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+                ) {
+                    Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+                    Err((status, _)) => return matches!(status, 400 | 413),
+                }
+            } else {
+                std::borrow::Cow::Borrowed(&req.body)
+            };
+        let body_bytes: &[u8] = body_cow.as_ref();
+        let parsed = if req.is_otlp_protobuf() {
+            crate::ingest::otlp::parse_otlp_protobuf(body_bytes)
+        } else {
+            let Ok(s) = std::str::from_utf8(body_bytes) else {
+                return true;
+            };
+            if s.contains("__trajectdb_raw_") {
+                let Ok(mut val) = json::parse(s) else {
+                    return true;
+                };
+                strip_spoofed_otlp_json_value(&mut val);
+                crate::ingest::otlp::parse_otlp_json(&val.to_canonical_string())
+            } else {
+                crate::ingest::otlp::parse_otlp_json(s)
+            }
+        };
+        return parsed
+            .err()
+            .is_some_and(|e| matches!(e.http_status(), 400 | 413));
+    }
 
     let Ok(body_str) = std::str::from_utf8(&req.body) else {
-        return HttpResponse::error_json(400, "invalid utf8 body");
+        return true;
+    };
+    let Ok(mut val) = json::parse(body_str) else {
+        return true;
+    };
+    if let JsonValue::Array(ref mut arr) = val {
+        if arr.len() > PLAIN_SPAN_MAX_BATCH {
+            return true;
+        }
+        for item in arr.iter_mut() {
+            strip_spoofed_internal_raw_id_attrs(item);
+            if Span::from_json(item).is_err() {
+                return true;
+            }
+        }
+    } else if let JsonValue::Object(ref mut obj) = val
+        && let Some(JsonValue::Array(arr)) = obj.get_mut("spans")
+    {
+        if arr.len() > PLAIN_SPAN_MAX_BATCH {
+            return true;
+        }
+        for item in arr.iter_mut() {
+            strip_spoofed_internal_raw_id_attrs(item);
+            if Span::from_json(item).is_err() {
+                return true;
+            }
+        }
+    } else {
+        strip_spoofed_internal_raw_id_attrs(&mut val);
+        if Span::from_json(&val).is_err() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pre-check `check_span_write_rls_scope` on a ready Multi-Raft leader for `/api/v1/spans`,
+/// `/api/v1/spans/batch`, and `/v1/traces`. Only parses the body when the scope check refuses,
+/// letting requests that the handler would answer `400` or `413` from the body alone pass through.
+pub(crate) fn precheck_plain_span_write_scope(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if !is_plain_span_http_write(req) {
+        return Ok(());
+    }
+    let Err(msg) = check_span_write_rls_scope(db, principal, &mut []) else {
+        return Ok(());
+    };
+    if plain_span_body_fails_with_400_or_413(req) {
+        return Ok(());
+    }
+    Err(crate::error::DbError::PermissionDenied(msg))
+}
+
+fn dictionary_rows_path_name(path: &str) -> Option<String> {
+    let trimmed = path.strip_prefix('/').unwrap_or(path).trim_end_matches('/');
+    let segs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+    if segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "dictionaries"
+        && segs[4] == "rows"
+    {
+        Some(url_decode_path_segment(segs[3]))
+    } else {
+        None
+    }
+}
+
+/// Fast path predicate for REST write routes whose target object or component grants are
+/// pre-checked on ready Multi-Raft leaders by [`precheck_rest_write_objects`].
+pub(crate) fn is_edge_push_or_dictionary_rows(req: &HttpRequest) -> bool {
+    req.method == "POST"
+        && (req.path == "/api/v1/edge/sync" || dictionary_rows_path_name(&req.path).is_some())
+}
+
+fn check_edge_sync_memories_write_grant(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if principal.is_superuser {
+        return Ok(());
+    }
+    match principal_can_access_memories_table(db, principal) {
+        Ok(true) if principal_can_write_table(db, principal, "memories") => Ok(()),
+        Ok(_) => {
+            let role_label = principal.resolved_role.as_deref().unwrap_or("unknown");
+            Err(crate::error::DbError::PermissionDenied(format!(
+                "forbidden: role '{role_label}' is not granted write access to table 'memories'"
+            )))
+        }
+        Err((status, msg)) => Err(match status {
+            403 => crate::error::DbError::PermissionDenied(msg),
+            400 => crate::error::DbError::InvalidArgument(msg),
+            404 => crate::error::DbError::NotFound(msg),
+            503 => crate::error::DbError::ResourceExhausted(msg),
+            _ => crate::error::DbError::Storage(format!("HTTP {status}: {msg}")),
+        }),
+    }
+}
+
+/// Pre-check per-request target objects and component write grants for REST write routes whose
+/// target is chosen by the path or body (`POST /api/v1/edge/sync` pushes and
+/// `POST /api/v1/dictionaries/<name>/rows`), reusing the same checks and order the route handlers
+/// run.
+///
+/// Called on ready Multi-Raft leaders before appending to the Raft log; requests that an earlier
+/// handler check would refuse with `400` or `413` fall through unchanged so the handler returns
+/// its existing first answer.
+pub(crate) fn precheck_rest_write_objects(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<()> {
+    if req.method != "POST" {
+        return Ok(());
+    }
+    if req.path == "/api/v1/edge/sync" {
+        if !principal.can_write {
+            return Err(crate::error::DbError::PermissionDenied(
+                "forbidden: role lacks edge sync privileges".into(),
+            ));
+        }
+        // Superusers pass every edge-sync component authorization check; skip parsing up-to-32 MiB
+        // JSON payloads on the leader.
+        if principal.is_superuser {
+            return Ok(());
+        }
+        if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
+            return Ok(());
+        }
+        let Ok(body_str) = std::str::from_utf8(&req.body) else {
+            return Ok(());
+        };
+        let Ok(val) = json::parse(body_str) else {
+            return Ok(());
+        };
+        if val.get("mode").and_then(|v| v.as_str()) != Some("push") {
+            return Ok(());
+        }
+        let legacy_coord_compat = req
+            .headers
+            .contains_key(crate::server::route_fence::ROUTE_EPOCH_HEADER)
+            && !req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("x-trajectdb-edge-sync-resolution") && v.trim() == "1"
+            });
+        let resolve_blobs = !legacy_coord_compat
+            && crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_EDGE_SYNC_BLOB_RESOLUTION,
+            );
+
+        let chunks_arr = val.get("chunks").and_then(|v| v.as_array());
+        let spans_arr = val.get("spans").and_then(|v| v.as_array());
+        let memories_arr = val.get("memories").and_then(|v| v.as_array());
+
+        let chunks_denied = chunks_arr
+            .is_some_and(|arr| !arr.is_empty() && !principal_can_upload(db, principal, "blobs"));
+        let spans_rbac_err = if spans_arr.is_some_and(|arr| !arr.is_empty()) {
+            db.check_span_write_rbac(principal.resolved_role.as_deref())
+                .err()
+                .map(|e| match e {
+                    crate::error::DbError::PermissionDenied(_) => {
+                        crate::error::DbError::PermissionDenied(e.to_string())
+                    }
+                    other => other,
+                })
+        } else {
+            None
+        };
+        let spans_rls_err = if spans_arr.is_some() {
+            check_span_write_rls_scope(db, principal, &mut [])
+                .err()
+                .map(crate::error::DbError::PermissionDenied)
+        } else {
+            None
+        };
+        let memories_err = if memories_arr.is_some_and(|arr| !arr.is_empty()) {
+            check_edge_sync_memories_write_grant(db, principal).err()
+        } else {
+            None
+        };
+
+        // Fast path: every present component is authorized, so no refusal can occur regardless of
+        // any earlier 400/413 body check.
+        if !chunks_denied
+            && spans_rbac_err.is_none()
+            && spans_rls_err.is_none()
+            && memories_err.is_none()
+        {
+            return Ok(());
+        }
+
+        // At least one authorization check would fail; run the handler's earlier size, chunk,
+        // `derived_chunks`, blob-ref, and span-parse checks in the exact same order so requests
+        // that would first fail with 400/413 pass through to the handler unchanged, and multiple
+        // authorization failures report the same table as the handler.
+        let verified_chunks = if let Some(arr) = chunks_arr {
+            if arr.len() > MAX_EDGE_SYNC_CHUNKS {
+                return Ok(());
+            }
+            if chunks_denied {
+                return Err(crate::error::DbError::PermissionDenied(
+                    "forbidden: role lacks write access to blobs".into(),
+                ));
+            }
+            match decode_edge_sync_chunks(arr) {
+                Ok(v) => v,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            Vec::new()
+        };
+
+        if resolve_blobs && edge_sync_reject_client_derived_chunks(&val).is_err() {
+            return Ok(());
+        }
+
+        if let Some(arr) = spans_arr {
+            if arr.len() > MAX_EDGE_SYNC_SPANS {
+                return Ok(());
+            }
+            if let Some(err) = spans_rbac_err {
+                return Err(err);
+            }
+        }
+
+        // At apply levels 2 and 3 (`resolve_blobs`), the handler checks memories cap/RBAC before
+        // blob resolution and span RLS scope; at level 1, span parse/RLS runs first.
+        if resolve_blobs
+            && let Some(arr) = memories_arr
+        {
+            if arr.len() > MAX_EDGE_SYNC_MEMORIES {
+                return Ok(());
+            }
+            if let Some(err) = memories_err {
+                return Err(err);
+            }
+        }
+
+        if resolve_blobs {
+            // At this point `spans_rls_err` is certain to refuse, so this push must not enter the
+            // Raft log. Return the blob-reference refusal (or a retryable error on store/lock
+            // failure) directly from the leader so an unapplied earlier chunk push cannot allow
+            // this entry into the log where apply would refuse it with 403.
+            let Ok(merkle_handle) = db.inner.read().map(|guard| guard.merkle.read_handle()) else {
+                return Err(crate::error::DbError::ResourceExhausted(
+                    "database lock poisoned".into(),
+                ));
+            };
+            let standalone_stateless_s3 = db.stateless_s3().is_some();
+            let store_err = std::cell::Cell::new(false);
+            let read_stored = |h: &Hash256| -> EdgeSyncResult<Option<Vec<u8>>> {
+                let hex = h.to_hex();
+                if !principal.is_admin && !db.can_read_media_for_principal(&hex, principal) {
+                    return Ok(None);
+                }
+                match merkle_handle.read_blob_capped(*h, MAX_EDGE_SYNC_BLOB_BYTES) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(crate::error::DbError::NotFound(_)) => Ok(None),
+                    Err(e) => {
+                        store_err.set(true);
+                        Err((503, e.to_string()))
+                    }
+                }
+            };
+            let probe_stored_len = |h: &Hash256| -> EdgeSyncResult<Option<usize>> {
+                let hex = h.to_hex();
+                if !principal.is_admin && !db.can_read_media_for_principal(&hex, principal) {
+                    return Ok(None);
+                }
+                match merkle_handle.blob_raw_len(*h) {
+                    Ok(Some(len)) => Ok(Some(len as usize)),
+                    Ok(None) => Ok(None),
+                    Err(e) => {
+                        store_err.set(true);
+                        Err((503, e.to_string()))
+                    }
+                }
+            };
+            let stored_ref: EdgeSyncStoredChunk<'_> = &read_stored;
+            let stored_len_ref: EdgeSyncStoredBlobLen<'_> = &probe_stored_len;
+            if let Err((status, msg)) = verify_edge_sync_blob_refs(
+                &val,
+                &verified_chunks,
+                Some(stored_ref),
+                Some(stored_len_ref),
+                true,
+                standalone_stateless_s3,
+                &[],
+            ) {
+                return Err(if store_err.get() {
+                    crate::error::DbError::ResourceExhausted(msg)
+                } else {
+                    match status {
+                        400 => crate::error::DbError::InvalidArgument(msg),
+                        413 => crate::error::DbError::PayloadTooLarge(msg),
+                        _ => crate::error::DbError::ResourceExhausted(msg),
+                    }
+                });
+            }
+        }
+
+        if let Some(arr) = spans_arr {
+            for item in arr {
+                if Span::from_json(&normalize_edge_sync_span_json(item)).is_err() {
+                    return Ok(());
+                }
+            }
+            if let Some(err) = spans_rls_err {
+                return Err(err);
+            }
+        }
+
+        if !resolve_blobs
+            && let Some(arr) = memories_arr
+        {
+            if arr.len() > MAX_EDGE_SYNC_MEMORIES {
+                return Ok(());
+            }
+            if let Some(err) = memories_err {
+                return Err(err);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(dict_name) = dictionary_rows_path_name(&req.path) {
+        let dict_exists = db.dictionaries().get_dictionary(&dict_name)?.is_some();
+        if dict_exists && principal.is_superuser {
+            return Ok(());
+        }
+        if parse_dictionary_rows_body(&req.body).is_err() {
+            return Ok(());
+        }
+        if !dict_exists {
+            return Err(crate::error::DbError::NotFound(format!(
+                "dictionary '{dict_name}' not found"
+            )));
+        }
+        validate_dictionary_write_scope(db, principal, &dict_name, &mut [])
+            .map_err(crate::error::DbError::PermissionDenied)?;
+    }
+    Ok(())
+}
+
+fn parse_dictionary_rows_body(
+    body: &[u8],
+) -> std::result::Result<Vec<BTreeMap<String, JsonValue>>, String> {
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        return Err("invalid utf8 body".into());
     };
     let trimmed = body_str.trim();
     if trimmed.is_empty() {
-        return HttpResponse::error_json(400, "empty dictionary rows body");
+        return Err("empty dictionary rows body".into());
     }
 
     let mut raw_objects: Vec<BTreeMap<String, JsonValue>> = Vec::new();
@@ -12129,10 +13145,9 @@ fn handle_upsert_dictionary_rows(
                 match item {
                     JsonValue::Object(map) => raw_objects.push(map),
                     _ => {
-                        return HttpResponse::error_json(
-                            400,
-                            &format!("dictionary row at index {idx} must be a JSON object"),
-                        );
+                        return Err(format!(
+                            "dictionary row at index {idx} must be a JSON object"
+                        ));
                     }
                 }
             }
@@ -12144,10 +13159,9 @@ fn handle_upsert_dictionary_rows(
                     match item {
                         JsonValue::Object(map) => raw_objects.push(map),
                         _ => {
-                            return HttpResponse::error_json(
-                                400,
-                                &format!("dictionary row at index {idx} must be a JSON object"),
-                            );
+                            return Err(format!(
+                                "dictionary row at index {idx} must be a JSON object"
+                            ));
                         }
                     }
                 }
@@ -12160,9 +13174,8 @@ fn handle_upsert_dictionary_rows(
             }
         }
         Ok(_) => {
-            return HttpResponse::error_json(
-                400,
-                "dictionary rows payload must be a JSON object, JSON array, or NDJSON",
+            return Err(
+                "dictionary rows payload must be a JSON object, JSON array, or NDJSON".into(),
             );
         }
         Err(_) => {
@@ -12178,23 +13191,35 @@ fn handle_upsert_dictionary_rows(
                         match v {
                             JsonValue::Object(map) => raw_objects.push(map),
                             _ => {
-                                return HttpResponse::error_json(
-                                    400,
-                                    &format!("NDJSON line {} must be a JSON object", lineno + 1),
-                                );
+                                return Err(format!(
+                                    "NDJSON line {} must be a JSON object",
+                                    lineno + 1
+                                ));
                             }
                         }
                     }
                     Err(e) => {
-                        return HttpResponse::error_json(
-                            400,
-                            &format!("NDJSON line {}: {e}", lineno + 1),
-                        );
+                        return Err(format!("NDJSON line {}: {e}", lineno + 1));
                     }
                 }
             }
         }
     }
+    Ok(raw_objects)
+}
+
+fn handle_upsert_dictionary_rows(
+    db: &TrajectDb,
+    dict_name: &str,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    use crate::storage::dictionaries::DictValue;
+
+    let mut raw_objects = match parse_dictionary_rows_body(&req.body) {
+        Ok(rows) => rows,
+        Err(msg) => return HttpResponse::error_json(400, &msg),
+    };
 
     if let Err(msg) = validate_dictionary_write_scope(db, principal, dict_name, &mut raw_objects) {
         return HttpResponse::error_json(403, &msg);
@@ -15278,7 +16303,8 @@ fn handle_clickhouse_http(
                 canon_fmt,
             );
         }
-        let read_only = effective_ro.is_active() || req.method == "GET";
+        let read_only =
+            effective_ro.is_active() || req.method == "GET" || db.token_narrows_role(principal);
         let idemp_key = receipt.key.clone();
         match crate::engine::with_http_idempotency_key(idemp_key.as_deref(), || {
             db.execute_sql_with_database_role_dialect_filter_and_read_only(
@@ -17583,7 +18609,20 @@ fn handle_mcp_rpc(
                     if sql.trim().is_empty() {
                         return mcp_tool_result(id, "missing required 'query' argument".into(), true);
                     }
-                    match super::with_query_permit(sql, || db.query_stateless_as_role(sql, resolved_role)) {
+                    match super::with_query_permit(sql, || {
+                        if db.token_narrows_role(principal) {
+                            db.execute_sql_with_database_role_dialect_filter_and_read_only(
+                                sql,
+                                None,
+                                principal,
+                                crate::query::lexer::SqlDialect::Standard,
+                                None,
+                                true,
+                            )
+                        } else {
+                            db.query_stateless_as_role(sql, resolved_role)
+                        }
+                    }) {
                         Ok(qr) => mcp_tool_result(id, qr.to_json().to_canonical_string(), false),
                         Err(e) => {
                             let msg = e.to_string();
@@ -18532,8 +19571,9 @@ fn handle_admin_compact(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
         && !table.eq_ignore_ascii_case("spans")
     {
         // On a Multi-Raft replica this request runs on one node only, so it must not remove rows
-        // the other replicas keep: it compacts the layout and leaves TTL to compactions applied
-        // through the Raft log (`OPTIMIZE TABLE`, `VACUUM`, `SYSTEM COMPACT`).
+        // or rewrite `SummingMergeTree` / `CollapsingMergeTree` / `VersionedCollapsingMergeTree`
+        // files: it compacts layout only (no TTL) for other engines and leaves those three engines
+        // untouched (`merge_left_to_log: true`) for compactions applied through the Raft log.
         let opts = if db.is_multi_raft_replica_guard()
             && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
         {
@@ -18547,6 +19587,9 @@ fn handle_admin_compact(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
                 m.insert("status".into(), JsonValue::String("compacted".into()));
                 m.insert("table".into(), JsonValue::String(table));
                 m.insert("ttl_skipped".into(), JsonValue::Bool(report.ttl_skipped));
+                if report.merge_left_to_log {
+                    m.insert("merge_left_to_log".into(), JsonValue::Bool(true));
+                }
                 m.insert("details".into(), JsonValue::String(format!("{report:?}")));
                 HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
             }
@@ -30727,22 +31770,14 @@ pub(crate) fn pre_check_rollup_view_json(
     crate::streaming::incremental_mv::validate_rollup_group_by_fields(&group_by_fields)
 }
 
-fn exec_create_rollup_view_json(
-    db: &TrajectDb,
+fn parse_rollup_view_create_input(
     val: &JsonValue,
-    principal: &AuthenticatedPrincipal,
-) -> crate::error::Result<JsonValue> {
+    eff_tenant: String,
+    created_ns: u64,
+) -> crate::error::Result<(crate::streaming::incremental_mv::RollupViewDef, bool)> {
     use crate::streaming::incremental_mv::{
         RollupFilter, RollupViewDef, DEFAULT_MAX_GROUPS_PER_VIEW,
     };
-    if !principal_can_write_globally(db, principal) {
-        return Err(crate::error::DbError::PermissionDenied(
-            "forbidden: role lacks write privileges to create rollup views".into(),
-        ));
-    }
-    let req_tenant = json_opt_tenant(val)?;
-    let eff_tenant = resolve_v190_tenant_filter(db, principal, req_tenant.as_deref())?
-        .unwrap_or_default();
     let name = json_req_str(val, &["name", "view_name"], "name")?.trim().to_string();
     let if_not_exists = json_opt_bool(val, "if_not_exists", false)?;
 
@@ -30823,31 +31858,58 @@ fn exec_create_rollup_view_json(
         1_000_000,
     )?;
 
+    Ok((
+        RollupViewDef {
+            name,
+            tenant_id: eff_tenant,
+            time_bucket_ns,
+            group_by_fields,
+            where_filters,
+            metrics,
+            max_groups_per_view,
+            created_ns,
+        },
+        if_not_exists,
+    ))
+}
+
+fn exec_create_rollup_view_json(
+    db: &TrajectDb,
+    val: &JsonValue,
+    principal: &AuthenticatedPrincipal,
+) -> crate::error::Result<JsonValue> {
+    if !principal_can_write_globally(db, principal) {
+        return Err(crate::error::DbError::PermissionDenied(
+            "forbidden: role lacks write privileges to create rollup views".into(),
+        ));
+    }
+    let req_tenant = json_opt_tenant(val)?;
+    let eff_tenant = resolve_v190_tenant_filter(db, principal, req_tenant.as_deref())?
+        .unwrap_or_default();
+    let (def, if_not_exists) = parse_rollup_view_create_input(
+        val,
+        eff_tenant,
+        crate::model::ids::now_unix_nanos(),
+    )?;
+
     if if_not_exists {
-        let existing = db.list_rollup_views(Some(&eff_tenant))?;
+        let existing = db.list_rollup_views(Some(&def.tenant_id))?;
         if let Some(found) = existing
             .into_iter()
-            .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+            .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(def.name.as_str()))
         {
             let mut m = BTreeMap::new();
             m.insert("status".into(), JsonValue::String("exists".into()));
-            m.insert("name".into(), JsonValue::String(name));
-            m.insert("tenant_id".into(), JsonValue::String(eff_tenant));
+            m.insert("name".into(), JsonValue::String(def.name));
+            m.insert("tenant_id".into(), JsonValue::String(def.tenant_id));
             m.insert("view".into(), found);
             return Ok(JsonValue::Object(m));
         }
     }
 
-    let def = RollupViewDef {
-        name: name.clone(),
-        tenant_id: eff_tenant.clone(),
-        time_bucket_ns,
-        group_by_fields,
-        where_filters,
-        metrics,
-        max_groups_per_view,
-        created_ns: crate::model::ids::now_unix_nanos(),
-    };
+    let name = def.name.clone();
+    let eff_tenant = def.tenant_id.clone();
+    let time_bucket_ns = def.time_bucket_ns;
     let view_json = def.to_json();
     let metrics_count = def.metrics.len();
     db.create_rollup_view(def)?;
@@ -30907,39 +31969,12 @@ fn exec_drop_rollup_view_json(
         ));
     }
     let tenant_scope = resolve_v190_tenant_filter(db, principal, req_tenant)?;
-    let dropped = if let Some(tid) = tenant_scope {
-        let removed = db.drop_rollup_view(clean_name, &tid)?;
-        if !removed && !principal.is_admin {
-            // Fail closed with 403 if a non-admin tries to drop a rollup view owned by another tenant!
-            match db.resolve_rollup_tenant_for_admin(clean_name) {
-                Ok(owner) if owner != tid => {
-                    return Err(crate::error::DbError::PermissionDenied(format!(
-                        "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                    )));
-                }
-                Err(crate::error::DbError::InvalidArgument(_)) => {
-                    return Err(crate::error::DbError::PermissionDenied(format!(
-                        "cross-tenant access denied: cannot drop rollup view '{clean_name}'"
-                    )));
-                }
-                _ => {}
-            }
-        }
-        removed
-    } else if db.drop_rollup_view(clean_name, "")? {
-        true
-    } else {
-        match db.resolve_rollup_tenant_for_admin(clean_name) {
-            Ok(owner_tid) => db.drop_rollup_view(clean_name, &owner_tid)?,
-            Err(crate::error::DbError::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        }
-    };
-    if !dropped && !if_exists {
-        return Err(crate::error::DbError::NotFound(format!(
-            "rollup view '{clean_name}' not found"
-        )));
-    }
+    let dropped = db.drop_rollup_view_resolved(
+        clean_name,
+        tenant_scope.as_deref(),
+        if_exists,
+        !principal.is_admin,
+    )?;
     let mut m = BTreeMap::new();
     m.insert("status".into(), JsonValue::String("ok".into()));
     m.insert("name".into(), JsonValue::String(clean_name.to_string()));
@@ -36598,6 +37633,7 @@ mod admin_compact_tests {
         assert_eq!(resp.status, 200);
         let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
         assert_eq!(body.get("ttl_skipped"), Some(&JsonValue::Bool(true)));
+        assert_eq!(body.get("merge_left_to_log"), None);
         assert_eq!(count(&db), 2, "a node-local compaction on a replica must not apply TTL");
 
         db.set_multi_raft_replica_guard(false);
@@ -36605,8 +37641,76 @@ mod admin_compact_tests {
         assert_eq!(resp.status, 200);
         let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
         assert_eq!(body.get("ttl_skipped"), Some(&JsonValue::Bool(false)));
+        assert_eq!(body.get("merge_left_to_log"), None);
         assert_eq!(count(&db), 1, "a standalone node applies TTL");
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `POST /api/v1/admin/compact` on a Multi-Raft replica must not merge rows for
+    /// `CollapsingMergeTree` or `SummingMergeTree`, so the compacted replica matches an
+    /// uncompacted peer after subsequent writes, `FINAL` queries, `UPDATE`, and `DELETE`.
+    #[test]
+    fn admin_compact_keeps_merging_engine_rows_unmerged_on_a_multi_raft_replica() {
+        let dir = std::env::temp_dir().join(format!(
+            "admin_compact_merge_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db_a = TrajectDb::open(crate::DbConfig::new(dir.join("a"))).unwrap();
+        let db_b = TrajectDb::open(crate::DbConfig::new(dir.join("b"))).unwrap();
+        for db in [&db_a, &db_b] {
+            db.query("CREATE TABLE cmt (id Int64, sign Int8) ENGINE = CollapsingMergeTree(sign) ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO cmt VALUES (1, 1)").unwrap();
+            db.query("INSERT INTO cmt VALUES (1, 1)").unwrap();
+            db.query("CREATE TABLE smt (id Int64, amount Int64) ENGINE = SummingMergeTree(amount) ORDER BY id")
+                .unwrap();
+            db.query("INSERT INTO smt VALUES (1, 10)").unwrap();
+            db.query("INSERT INTO smt VALUES (1, 20)").unwrap();
+        }
+
+        db_a.set_multi_raft_replica_guard(true);
+        let resp_c = handle_admin_compact(&db_a, &compact_request("cmt"));
+        assert_eq!(resp_c.status, 200);
+        let body_c = json::parse(std::str::from_utf8(&resp_c.body).unwrap()).unwrap();
+        assert_eq!(body_c.get("status"), Some(&JsonValue::String("compacted".into())));
+        assert_eq!(body_c.get("merge_left_to_log"), Some(&JsonValue::Bool(true)));
+        let resp_s = handle_admin_compact(&db_a, &compact_request("smt"));
+        assert_eq!(resp_s.status, 200);
+        let body_s = json::parse(std::str::from_utf8(&resp_s.body).unwrap()).unwrap();
+        assert_eq!(body_s.get("status"), Some(&JsonValue::String("compacted".into())));
+        assert_eq!(body_s.get("merge_left_to_log"), Some(&JsonValue::Bool(true)));
+        db_a.set_multi_raft_replica_guard(false);
+
+        assert_eq!(db_a.custom_tables().scan_rows("cmt", false).unwrap().len(), 2);
+        assert_eq!(db_a.custom_tables().scan_rows("smt", false).unwrap().len(), 2);
+
+        for db in [&db_a, &db_b] {
+            db.query("INSERT INTO cmt VALUES (1, -1)").unwrap();
+        }
+        let c_a = db_a.query("SELECT id, sign FROM cmt FINAL ORDER BY id").unwrap().rows;
+        let c_b = db_b.query("SELECT id, sign FROM cmt FINAL ORDER BY id").unwrap().rows;
+        assert_eq!(c_a, vec![vec![JsonValue::Int(1), JsonValue::Int(1)]]);
+        assert_eq!(c_a, c_b);
+
+        for db in [&db_a, &db_b] {
+            db.query("DELETE FROM smt WHERE amount = 10").unwrap();
+        }
+        let s_a = db_a.query("SELECT id, amount FROM smt FINAL ORDER BY id").unwrap().rows;
+        let s_b = db_b.query("SELECT id, amount FROM smt FINAL ORDER BY id").unwrap().rows;
+        assert_eq!(s_a, vec![vec![JsonValue::Int(1), JsonValue::Int(20)]]);
+        assert_eq!(s_a, s_b);
+
+        // Standalone node (guard off) still merges CollapsingMergeTree rows and omits merge_left_to_log.
+        let resp_standalone = handle_admin_compact(&db_a, &compact_request("cmt"));
+        assert_eq!(resp_standalone.status, 200);
+        let body_standalone =
+            json::parse(std::str::from_utf8(&resp_standalone.body).unwrap()).unwrap();
+        assert_eq!(body_standalone.get("merge_left_to_log"), None);
+        assert_eq!(db_a.custom_tables().scan_rows("cmt", false).unwrap().len(), 1);
+
+        drop(db_a);
+        drop(db_b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -37440,6 +38544,126 @@ mod route_fence_http_tests {
 
         drop(stateless_db);
         drop(local_db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branch_span_write_predicate_checks_leading_brace_and_unicode_escapes() {
+        let make_req = |path: &str, query: &str, body: &str, branch_hdr: Option<&str>| {
+            let mut headers = HashMap::new();
+            if let Some(b) = branch_hdr {
+                headers.insert("x-trajectdb-branch".into(), b.into());
+            }
+            HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                query: query.into(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            }
+        };
+
+        // JSON arrays cannot carry a top-level `branch` key, even if `"branch"` appears in a span body.
+        assert!(!is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans/batch",
+            "",
+            r#"[{"trace_id":"01","name":"mentions branch and \u0062ranch"}]"#,
+            None,
+        )));
+        // Header or query branch on an array batch still triggers pre-check (unless main).
+        assert!(is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans/batch",
+            "",
+            r#"[{"trace_id":"01","name":"plain"}]"#,
+            Some("typo"),
+        )));
+        assert!(is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans",
+            "branch=typo",
+            r#"[{"trace_id":"01"}]"#,
+            None,
+        )));
+        assert!(!is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans/batch",
+            "branch=main",
+            r#"{"branch":"typo","spans":[]}"#,
+            None,
+        )));
+        // JSON objects carrying `branch` or a `\u` escape (with optional leading JSON whitespace) trigger pre-check.
+        assert!(is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans",
+            "",
+            r#"{"branch":"typo","trace_id":"01"}"#,
+            None,
+        )));
+        assert!(is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans",
+            "",
+            "  \n\t{\"\\u0062ranch\":\"typo\",\"trace_id\":\"01\"}",
+            None,
+        )));
+        assert!(!is_branch_rollup_or_priority_http_write(&make_req(
+            "/api/v1/spans",
+            "",
+            r#"{"trace_id":"01","name":"plain"}"#,
+            None,
+        )));
+    }
+
+    #[test]
+    fn rollup_drop_checks_tenant_before_read_only_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_rollup_drop_ro_order_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["admin-key".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE ROLE w WRITE API_KEY 'w-key'").unwrap();
+        db.set_forced_read_only_for_test(true);
+
+        let make_delete = |key: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("x-api-key".into(), key.into());
+            HttpRequest {
+                method: "DELETE".into(),
+                path: "/api/v1/streaming/rollups/missing_rv".into(),
+                query: String::new(),
+                headers,
+                body: Vec::new(),
+            }
+        };
+
+        // Non-admin role lacking spans SELECT fails the tenant check BEFORE `ensure_writable()`.
+        let resp_w = handle_request(&db, &make_delete("w-key"));
+        assert_eq!(resp_w.status, 403, "resp_w body={}", String::from_utf8_lossy(&resp_w.body));
+        let body_w = String::from_utf8_lossy(&resp_w.body);
+        assert!(
+            body_w.contains("lacks SELECT privilege on table 'spans'"),
+            "expected tenant RBAC error before read-only error, got {body_w}"
+        );
+
+        // Admin passes tenant check and hits `ensure_writable()` BEFORE searching for the missing view (503, not 404).
+        let resp_admin = handle_request(&db, &make_delete("admin-key"));
+        assert_eq!(
+            resp_admin.status,
+            503,
+            "expected ensure_writable 503 before missing-view 404, got {}",
+            String::from_utf8_lossy(&resp_admin.body)
+        );
+        let body_admin = String::from_utf8_lossy(&resp_admin.body);
+        assert!(
+            body_admin.contains("read-only"),
+            "expected read-only error for admin, got {body_admin}"
+        );
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
