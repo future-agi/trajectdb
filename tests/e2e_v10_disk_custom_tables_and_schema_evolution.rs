@@ -268,7 +268,7 @@ fn test_ctseg_multi_segment_flush_zone_map_pruning_projection_and_recovery() {
         );
     }
 
-    // Corrupt a single `.ctseg` segment header: open() MUST fail closed (TRA-40) instead of
+    // Corrupt a single `.ctseg` segment header: open MUST fail closed instead of
     // silently quarantining the segment and returning partial (470 of 520) rows!
     {
         let seg1 = dir

@@ -167,6 +167,8 @@ impl Drop for DataDirLock {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
+            // SAFETY: `self.lock_file` holds an open file descriptor until `Drop` finishes;
+            // `flock(fd, LOCK_UN)` is a best-effort advisory unlock.
             let _ = unsafe { flock(self.lock_file.as_raw_fd(), LOCK_UN) };
         }
         if let Ok(mut held) = active_data_dir_locks().lock() {
@@ -276,6 +278,149 @@ impl MaterializedView {
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
         let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
         Self::from_json(&json::parse(s)?)
+    }
+
+    /// Extract only `owner_role` from an encoded [`MaterializedView`] JSON object without
+    /// deserializing its `rows` array. Canonical JSON emitted by [`Self::encode_bin`] stores
+    /// top-level keys in lexicographical order, so `"owner_role"` always precedes `"rows"`; when
+    /// canonical ordering is observed and `"rows"` is reached first, scanning stops immediately
+    /// without touching the row payload. Non-canonical JSON falls back to zero-allocation value
+    /// skipping so any trailing `"owner_role"` is still found.
+    pub fn decode_owner_role_header(data: &[u8]) -> Result<Option<String>> {
+        let s = std::str::from_utf8(data).map_err(|e| DbError::Codec(e.to_string()))?;
+        let bytes = s.as_bytes();
+        let skip_ws = |mut i: usize| -> usize {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i
+        };
+        let scan_string_end = |start: usize| -> Result<usize> {
+            if bytes.get(start) != Some(&b'"') {
+                return Err(DbError::Codec("expected JSON string".into()));
+            }
+            let mut i = start + 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => {
+                        i += 2;
+                    }
+                    b'"' => return Ok(i + 1),
+                    _ => i += 1,
+                }
+            }
+            Err(DbError::Codec("unterminated JSON string".into()))
+        };
+        let skip_value = |start: usize| -> Result<usize> {
+            let i = skip_ws(start);
+            let Some(&b) = bytes.get(i) else {
+                return Err(DbError::Codec("unexpected EOF in JSON value".into()));
+            };
+            match b {
+                b'"' => scan_string_end(i),
+                b'{' | b'[' => {
+                    let mut depth = 0usize;
+                    let mut cur = i;
+                    while cur < bytes.len() {
+                        match bytes[cur] {
+                            b'"' => cur = scan_string_end(cur)?,
+                            b'{' | b'[' => {
+                                depth += 1;
+                                cur += 1;
+                            }
+                            b'}' | b']' => {
+                                depth = depth.saturating_sub(1);
+                                cur += 1;
+                                if depth == 0 {
+                                    return Ok(cur);
+                                }
+                            }
+                            _ => cur += 1,
+                        }
+                    }
+                    Err(DbError::Codec("unterminated JSON container".into()))
+                }
+                _ => {
+                    let mut cur = i;
+                    while cur < bytes.len()
+                        && !bytes[cur].is_ascii_whitespace()
+                        && bytes[cur] != b','
+                        && bytes[cur] != b'}'
+                    {
+                        cur += 1;
+                    }
+                    Ok(cur)
+                }
+            }
+        };
+
+        let mut pos = skip_ws(0);
+        if bytes.get(pos) != Some(&b'{') {
+            return Err(DbError::Codec("materialized view header is not a JSON object".into()));
+        }
+        pos += 1;
+        let mut prev_key: Option<String> = None;
+        let mut strictly_sorted = true;
+        let mut canonical_header_mask: u8 = 0;
+        loop {
+            pos = skip_ws(pos);
+            match bytes.get(pos) {
+                Some(&b'}') => return Ok(None),
+                Some(&b'"') => {}
+                _ => return Err(DbError::Codec("malformed materialized view header".into())),
+            }
+            let key_end = scan_string_end(pos)?;
+            let raw_key = &s[pos..key_end];
+            let key = if raw_key.contains('\\') {
+                json::parse(raw_key)?
+                    .as_str()
+                    .ok_or_else(|| DbError::Codec("invalid JSON key".into()))?
+                    .to_string()
+            } else {
+                raw_key[1..raw_key.len() - 1].to_string()
+            };
+            if let Some(ref pk) = prev_key
+                && key.as_str() <= pk.as_str()
+            {
+                strictly_sorted = false;
+            }
+            match key.as_str() {
+                "columns" => canonical_header_mask |= 1 << 0,
+                "created_ns" => canonical_header_mask |= 1 << 1,
+                "last_refreshed_ns" => canonical_header_mask |= 1 << 2,
+                "name" => canonical_header_mask |= 1 << 3,
+                "query_sql" => canonical_header_mask |= 1 << 4,
+                "row_count" => canonical_header_mask |= 1 << 5,
+                _ => {}
+            }
+            pos = skip_ws(key_end);
+            if bytes.get(pos) != Some(&b':') {
+                return Err(DbError::Codec("expected colon in materialized view header".into()));
+            }
+            pos = skip_ws(pos + 1);
+            if key == "owner_role" {
+                let val_end = skip_value(pos)?;
+                let v = json::parse(&s[pos..val_end])?;
+                return Ok(v
+                    .as_str()
+                    .filter(|owner| !owner.is_empty())
+                    .map(|owner| owner.to_ascii_lowercase()));
+            }
+            // In canonical JSON emitted by `encode_bin`, all 6 non-row header keys appear in
+            // lexicographical order before `"rows"`, and `"owner_role"` (when present) precedes
+            // `"query_sql"`, `"row_count"`, and `"rows"`.
+            if key == "rows" && strictly_sorted && canonical_header_mask == 0b11_1111 {
+                return Ok(None);
+            }
+            pos = skip_value(pos)?;
+            pos = skip_ws(pos);
+            prev_key = Some(key);
+            match bytes.get(pos) {
+                Some(&b',') => pos += 1,
+                Some(&b'}') => return Ok(None),
+                _ => return Err(DbError::Codec("expected comma or closing brace in materialized view header".into())),
+            }
+        }
     }
 }
 
@@ -1248,14 +1393,14 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
 #[cfg(test)]
 thread_local! {
     /// Runs once on the copying thread after the first file is published under the
-    /// destination and before `BACKUP_MANIFEST.json` exists (`TRA-242` checks 1-4 and 6).
+    /// destination and before `BACKUP_MANIFEST.json` exists ( checks 1-4 and 6).
     static COPY_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-#[path = "backup_tra242_tests.rs"]
-mod tra242_tests;
+#[path = "backup_online_copy_tests.rs"]
+mod online_copy_tests;
 
 impl BackupSnapshot {
     /// Stream and sync independent copies before publishing the manifest.
@@ -2748,5 +2893,48 @@ mod tests {
             assert!(!should_skip_backup_rel(kept), "{kept}");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_materialized_view_decode_owner_role_header() {
+        let big_rows: Vec<Vec<JsonValue>> = (0..256)
+            .map(|i| {
+                vec![
+                    JsonValue::Int(i),
+                    JsonValue::String(r#"{"owner_role":"decoy_in_row"}"#.into()),
+                ]
+            })
+            .collect();
+        let owned = MaterializedView {
+            name: "mv_owned".into(),
+            query_sql: r#"SELECT 1, "owner_role":"decoy_in_sql""#.into(),
+            columns: vec!["id".into(), "payload".into()],
+            rows: big_rows.clone(),
+            created_ns: 100,
+            last_refreshed_ns: 200,
+            owner_role: Some("Role_Alpha".into()),
+        };
+        let owned_bytes = owned.encode_bin();
+        assert_eq!(
+            MaterializedView::decode_owner_role_header(&owned_bytes).unwrap(),
+            Some("role_alpha".into())
+        );
+
+        let unowned = MaterializedView {
+            owner_role: None,
+            ..owned
+        };
+        let unowned_bytes = unowned.encode_bin();
+        assert_eq!(
+            MaterializedView::decode_owner_role_header(&unowned_bytes).unwrap(),
+            None
+        );
+
+        // Non-canonical JSON with `owner_role` placed after `rows` still decodes accurately.
+        let non_canonical = br#"{"name":"mv_nc","rows":[[1,"{"owner_role":"nested"}"]],"owner_role":"Late_Owner"}"#;
+        assert_eq!(
+            MaterializedView::decode_owner_role_header(non_canonical).unwrap(),
+            Some("late_owner".into())
+        );
     }
 }

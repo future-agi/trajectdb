@@ -80,7 +80,7 @@ SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY n) AS observed,
 FROM (SELECT 1 AS n UNION ALL SELECT 2 AS n UNION ALL SELECT 3 AS n UNION ALL SELECT 4 AS n) t;
 ```
 
-This produces `2` and `2.5` respectively. See [the percentile tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra57_percentile_disc.rs) for ordering, type and spill cases.
+This produces `2` and `2.5` respectively. See [the percentile tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_percentile_disc.rs) for ordering, type and spill cases.
 
 <!-- test -->
 ```sql

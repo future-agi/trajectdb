@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::error::{DbError, Result};
 
-/// Canonical shortest round-trip float-to-text formatter (TRA-49).
+/// Canonical shortest round-trip float-to-text formatter.
 ///
 /// Uses Rust's shortest-representation `f64::Display` (exact IEEE-754 round-trip for every
 /// finite value, including subnormals, `1e-12..1e300`, integers, and negatives; `0.5` -> `"0.5"`).

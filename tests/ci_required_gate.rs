@@ -229,7 +229,7 @@ fn a_required_ci_job_type_checks_every_fuzz_target() {
 fn native_job_runs_the_native_sdk_tests_ignored_by_the_main_job() {
     let ci = ci_workflow();
     let block = job_block(&ci, "native-edge-sdks");
-    let filter = "e2e_v110_redteam_fix_flight_iceberg_sdks::test_10";
+    let filter = "e2e_v110_flight_iceberg_sdks_hardening::test_10";
     let run = block
         .iter()
         .find(|l| l.trim_start().starts_with("run: cargo test") && l.contains(filter))
@@ -246,7 +246,7 @@ fn native_job_runs_the_native_sdk_tests_ignored_by_the_main_job() {
 
     // The filter must keep matching: every split test starts with it, and the two tests that need
     // swiftc, kotlinc or java are #[ignore] with a reason.
-    let path = repo_root().join("tests/e2e_v110_redteam_fix_flight_iceberg_sdks.rs");
+    let path = repo_root().join("tests/e2e_v110_flight_iceberg_sdks_hardening.rs");
     let source =
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let lines: Vec<&str> = source.lines().collect();
@@ -277,7 +277,7 @@ fn native_job_runs_the_native_sdk_tests_ignored_by_the_main_job() {
 
 /// The Studio browser test needs Chrome, and sdk-e2e deletes Chromium from its runner. The
 /// studio-browser job runs that test on a runner that keeps the preinstalled Chrome, with Node 22
-/// for the built-in WebSocket that `studio/tests_js/cdp.mjs` uses (TRA-353).
+/// for the built-in WebSocket that `studio/tests_js/cdp.mjs` uses.
 #[test]
 fn studio_browser_job_runs_the_chrome_bigint_test() {
     let ci = ci_workflow();
@@ -300,7 +300,7 @@ fn studio_browser_job_runs_the_chrome_bigint_test() {
 }
 
 /// windows-embedded passes `--nocapture` after `--` to cargo. Its steps run in Git Bash, as in
-/// windows-build-and-unit-tests, so `--` reaches cargo unchanged (TRA-76).
+/// windows-build-and-unit-tests, so `--` reaches cargo unchanged.
 #[test]
 fn windows_embedded_job_runs_its_steps_in_git_bash() {
     let ci = ci_workflow();
@@ -334,12 +334,12 @@ fn windows_embedded_job_runs_its_steps_in_git_bash() {
     assert!(
         block
             .iter()
-            .any(|l| l.contains("e2e_tra76_embedded_tdb_lock_portable:: -- --nocapture")),
+            .any(|l| l.contains("e2e_embedded_tdb_lock_portable:: -- --nocapture")),
         "windows-embedded must pass --nocapture to the portable lock tests after `--`"
     );
 }
 
-/// The TRA-369 growth and lock-hold bounds hold only in optimized builds, so Rust Gate runs their
+/// The growth and lock-hold bounds hold only in optimized builds, so Rust Gate runs their
 /// integration tests again in release after the release latency gate.
 #[test]
 fn rust_gate_runs_the_oidc_timing_bounds_in_release() {
@@ -347,7 +347,7 @@ fn rust_gate_runs_the_oidc_timing_bounds_in_release() {
     let workflow =
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let step =
-        "cargo test --locked --release --test suite_query e2e_tra369_oidc_onboarding_timing::";
+        "cargo test --locked --release --test suite_query e2e_oidc_onboarding_timing::";
     let runs = workflow
         .lines()
         .any(|l| l.trim_start().starts_with(step) && !l.contains("--skip"));

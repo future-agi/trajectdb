@@ -304,7 +304,7 @@ fn cli_defaults_do_not_undo_scoped_grants_or_explicit_revocation() {
             .expect("grant scores");
         db.grant_role_table("reader", "spans", true)
             .expect("explicit grant on reader");
-        // Separately managed SQL roles must not be silently hijacked by CLI sync (TRA-342).
+        // Separately managed SQL roles must not be silently hijacked by CLI sync.
         sql(&db, "admin_key", "CREATE ROLE sql_only", 200);
         let conflict = [
             (Some("writer".to_string()), "writer_key".to_string()),
@@ -319,8 +319,8 @@ fn cli_defaults_do_not_undo_scoped_grants_or_explicit_revocation() {
     assert!(db.check_span_write_rbac(Some("writer")).is_err());
     db.ingest_score_json_as_role(&[], Some("writer"))
         .expect("kept scoped write");
-    // Explicit SQL grant on a read-only-named CLI role survives restart (TRA-340),
-    // while unrelated tables remain denied (TRA-296).
+    // Explicit SQL grant on a read-only-named CLI role survives restart,
+    // while unrelated tables remain denied.
     db.check_span_write_rbac(Some("reader"))
         .expect("kept explicit spans write on reader");
     assert!(db.ingest_score_json_as_role(&[], Some("reader")).is_err());

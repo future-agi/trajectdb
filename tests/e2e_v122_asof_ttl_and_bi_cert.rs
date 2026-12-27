@@ -347,3 +347,233 @@ fn pgwire_catalog_simple_query_smoke() {
     drop(stream);
     drop(pg);
 }
+
+#[test]
+fn eval_lsm_cold_trace_and_top_created_respect_query_deadline() {
+    use std::time::Instant;
+    use trajectdb::error::DbError;
+    use trajectdb::model::eval::{EvalScore, ScoreSource};
+    use trajectdb::model::ids::TraceId;
+    use trajectdb::query::executor::QueryExecutionContext;
+    use trajectdb::storage::eval_lsm::{EvalLsmStore, EvalScoreFilter, EvalScoreGroupBy};
+
+    let dir = TempDir::new("eval_lsm_cold_deadline");
+    let tid = TraceId([0x42; 16]);
+    {
+        let mut lsm = EvalLsmStore::open(&dir.0, 64 * 1024 * 1024).unwrap();
+        for i in 0..20u64 {
+            let sc = EvalScore {
+                score_id: format!("sc_{i:03}"),
+                trace_id: if i < 10 { tid } else { TraceId([0x43; 16]) },
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some((i as f64) / 20.0),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::LlmJudge,
+                evaluator_version: "v1".into(),
+                rationale: "ok".into(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: 1_700_000_000_000_000_000 + i * 1_000_000,
+                version_ns: 1_700_000_000_000_000_000 + i * 1_000_000,
+            };
+            lsm.put_score(&sc).unwrap();
+            if i == 9 || i == 19 {
+                lsm.flush().unwrap();
+            }
+        }
+    }
+
+    // Reopen so `hot_score_cache` is guaranteed cold and all entries live in flushed SSTs.
+    let lsm = EvalLsmStore::open(&dir.0, 64 * 1024 * 1024).unwrap();
+    let trace_filter = EvalScoreFilter {
+        trace_id: Some(tid),
+        ..EvalScoreFilter::default()
+    };
+    let top_filter = EvalScoreFilter {
+        desc_created_at: true,
+        limit: Some(5),
+        ..EvalScoreFilter::default()
+    };
+
+    // Positive controls without a deadline succeed on both cold fast paths and aggregation.
+    let ok_trace = lsm.query_scores_filtered_until(&trace_filter, None).unwrap();
+    assert_eq!(ok_trace.len(), 10, "cold trace lookup positive control");
+    let ok_top = lsm.query_scores_filtered_until(&top_filter, None).unwrap();
+    assert_eq!(ok_top.len(), 5, "cold top-by-created lookup positive control");
+    let ok_agg = lsm
+        .aggregate_scores_filtered_until(&trace_filter, EvalScoreGroupBy::Name, None)
+        .unwrap();
+    assert_eq!(ok_agg.len(), 1, "cold trace aggregation positive control");
+
+    // Reopen again to ensure the hot score cache remains cold before testing expired deadlines.
+    drop(lsm);
+    let lsm_cold = EvalLsmStore::open(&dir.0, 64 * 1024 * 1024).unwrap();
+    let expired = Some(Instant::now() - Duration::from_secs(1));
+
+    let err_trace = lsm_cold.query_scores_filtered_until(&trace_filter, expired);
+    assert!(
+        matches!(err_trace, Err(DbError::Timeout(_))),
+        "cold trace lookup with expired deadline must return Timeout, got {err_trace:?}"
+    );
+    let err_top = lsm_cold.query_scores_filtered_until(&top_filter, expired);
+    assert!(
+        matches!(err_top, Err(DbError::Timeout(_))),
+        "cold top-by-created lookup with expired deadline must return Timeout, got {err_top:?}"
+    );
+    let err_agg =
+        lsm_cold.aggregate_scores_filtered_until(&trace_filter, EvalScoreGroupBy::Name, expired);
+    assert!(
+        matches!(err_agg, Err(DbError::Timeout(_))),
+        "cold trace aggregation with expired deadline must return Timeout, got {err_agg:?}"
+    );
+    drop(lsm_cold);
+
+    // SQL layer: verify query_with_ctx forwards the query deadline into EvalLsmStore paths.
+    let sql_dir = TempDir::new("eval_lsm_sql_deadline");
+    {
+        let db = TrajectDb::open(DbConfig::new(&sql_dir.0)).unwrap();
+        for i in 0..8u64 {
+            db.put_score(EvalScore {
+                score_id: format!("sql_sc_{i:03}"),
+                trace_id: tid,
+                span_id: None,
+                name: "quality".into(),
+                value_num: Some(0.5),
+                value_bool: None,
+                value_cat: None,
+                source: ScoreSource::LlmJudge,
+                evaluator_version: "v1".into(),
+                rationale: "ok".into(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: 1_700_000_000_000_000_000 + i * 1_000_000,
+                version_ns: 1_700_000_000_000_000_000 + i * 1_000_000,
+            })
+            .unwrap();
+        }
+        db.flush().unwrap();
+    }
+    let db = TrajectDb::open(DbConfig::new(&sql_dir.0)).unwrap();
+    let expired_ctx = QueryExecutionContext {
+        deadline: Some(Instant::now() - Duration::from_secs(1)),
+        ..QueryExecutionContext::default()
+    };
+    let sql_trace = format!(
+        "SELECT score_id FROM scores WHERE trace_id = '{}'",
+        tid.to_hex()
+    );
+    let sql_top = "SELECT score_id FROM scores ORDER BY created_at DESC LIMIT 3";
+    let sql_agg = format!(
+        "SELECT name, COUNT(*) FROM scores WHERE trace_id = '{}' GROUP BY name",
+        tid.to_hex()
+    );
+    assert_eq!(db.query(&sql_trace).unwrap().rows.len(), 8);
+    assert_eq!(db.query(sql_top).unwrap().rows.len(), 3);
+    assert_eq!(db.query(&sql_agg).unwrap().rows.len(), 1);
+    for sql in [sql_trace.as_str(), sql_top, sql_agg.as_str()] {
+        let stmt = trajectdb::query::parser::parse_query(sql).unwrap();
+        let res = trajectdb::query::executor::execute_statement_with_ctx(
+            &db,
+            stmt,
+            None,
+            "default",
+            &expired_ctx,
+        );
+        assert!(
+            matches!(res, Err(DbError::Timeout(_))),
+            "SQL score query with expired deadline must return Timeout for `{sql}`, got {res:?}"
+        );
+    }
+
+    // Human annotations: verify GET /api/v1/annotations and list_annotations_by_str_with_filter_until
+    // honor max_query_ms / query deadlines across both SQL lookup and per-trace cold reads.
+    let ann_dir = TempDir::new("eval_lsm_annotations_deadline");
+    {
+        let ann_db = TrajectDb::open(DbConfig::new(&ann_dir.0)).unwrap();
+        for i in 0..5u64 {
+            ann_db
+                .put_score(EvalScore {
+                    score_id: format!("ann_{i:03}"),
+                    trace_id: tid,
+                    span_id: None,
+                    name: "review".into(),
+                    value_num: Some(1.0),
+                    value_bool: None,
+                    value_cat: Some("pass".into()),
+                    source: ScoreSource::Human,
+                    evaluator_version: "alice".into(),
+                    rationale: "verified".into(),
+                    experiment_id: String::new(),
+                    dataset_item_id: String::new(),
+                    created_ns: 1_700_000_000_000_000_000 + i * 1_000_000,
+                    version_ns: 1_700_000_000_000_000_000 + i * 1_000_000,
+                })
+                .unwrap();
+        }
+        ann_db.flush().unwrap();
+    }
+    {
+        // Positive control with default 30 s deadline succeeds over HTTP GET /api/v1/annotations.
+        let ann_db = TrajectDb::open(DbConfig::new(&ann_dir.0)).unwrap();
+        let ok_resp = trajectdb::server::routes::handle_request(
+            &ann_db,
+            &trajectdb::server::http::HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/annotations".into(),
+                query: format!("trace_id={}&limit=10", tid.to_hex()),
+                headers: std::collections::HashMap::new(),
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(
+            ok_resp.status,
+            200,
+            "GET /api/v1/annotations positive control failed: {}",
+            String::from_utf8_lossy(&ok_resp.body)
+        );
+        let ok_list = trajectdb::codec::json::parse(
+            std::str::from_utf8(&ok_resp.body).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_list.as_array().map(<[_]>::len), Some(5));
+
+        // Explicit expired deadline returns DbError::Timeout on list_annotations_by_str_with_filter_until.
+        let err_ann = ann_db.list_annotations_by_str_with_filter_until(
+            Some(&tid.to_hex()),
+            Some("alice"),
+            10,
+            None,
+            None,
+            Some(Instant::now() - Duration::from_secs(1)),
+        );
+        assert!(
+            matches!(err_ann, Err(DbError::Timeout(_))),
+            "list_annotations_by_str_with_filter_until with expired deadline must return Timeout, got {err_ann:?}"
+        );
+    }
+    {
+        // Configured max_query_ms = Some(0) causes GET /api/v1/annotations to return HTTP 504 Timeout.
+        let mut cfg_timeout = DbConfig::new(&ann_dir.0);
+        cfg_timeout.max_query_ms = Some(0);
+        let ann_db_timeout = TrajectDb::open(cfg_timeout).unwrap();
+        let timeout_resp = trajectdb::server::routes::handle_request(
+            &ann_db_timeout,
+            &trajectdb::server::http::HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/annotations".into(),
+                query: format!("trace_id={}&limit=10", tid.to_hex()),
+                headers: std::collections::HashMap::new(),
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(
+            timeout_resp.status,
+            504,
+            "GET /api/v1/annotations with expired max_query_ms must return HTTP 504, got {} ({})",
+            timeout_resp.status,
+            String::from_utf8_lossy(&timeout_resp.body)
+        );
+    }
+}

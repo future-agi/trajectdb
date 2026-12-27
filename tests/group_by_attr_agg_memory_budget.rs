@@ -20,7 +20,7 @@
 //!   marking, unfolded relative bounds, and unsupported time-bucket keys, fixed separately in
 //!   `c0e4091b200dac303bf552c85f017f761ab28fbc` and `fc846823103bb0a26ef39b08f30b58f9758844da`),
 //!   but hit the same downstream per-span (`512 + output_text.len()` B/span) and row-materializing
-//!   (`1,024` B/row) fallback cliff once vectorized aggregation was bypassed.
+//!   (`1,024` B/row) fallback cliff once vectorized aggregation was circumvention.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

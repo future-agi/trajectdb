@@ -133,7 +133,7 @@ jobs:
             args: --test linked_span_rls_scale
           - name: edge-bins-examples-standalone
             opt_level: "0"
-            args: --bins --examples --test suite_edge --test e2e_tra237_vector_budget --test e2e_tra337_matches_budget_alloc --test e2e_tra337_index_path_control_10k --test e2e_tra42_edge_checkpoint_dir_fsync --test e2e_tra96_ch_tcp_memory_bound --test fd_budget_low_nofile --test http_admission_burst --test open_file_limit_library --test rollup_record_memory_bound
+            args: --bins --examples --test suite_edge --test e2e_vector_budget --test e2e_matches_budget_alloc --test e2e_index_path_control_10k --test e2e_edge_checkpoint_dir_fsync --test e2e_ch_tcp_memory_bound --test fd_budget_low_nofile --test http_admission_burst --test open_file_limit_library --test rollup_record_memory_bound
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -197,14 +197,14 @@ jobs:
       - name: Pre-warm clickhouse-driver + lz4 + clickhouse-cityhash
         run: uv run --with clickhouse-driver --with lz4 --with clickhouse-cityhash python3 -c "import clickhouse_driver, lz4, clickhouse_cityhash"
       - name: Flight SQL snapshot client imports from the pinned venv (pyarrow.flight + protobuf)
-        # tests/e2e_tra269_flight_snapshots.rs runs tests/support/flight_snapshots.py with
+        # tests/e2e_flight_snapshots.rs runs tests/support/flight_snapshots.py with
         # TRAJECTDB_TEST_PYTHON, which the test step sets to this venv's python3, so the client
         # uses the hash-pinned pyarrow and protobuf, not an unpinned uv environment. This step
         # fails early when the venv cannot import what that client uses.
         run: |
           "$RUNNER_TEMP/tdb-test-venv/bin/python3" -c "from google.protobuf import any_pb2, descriptor_pb2, descriptor_pool, message_factory; import pyarrow.flight; message_factory.GetMessageClass"
       # Node.js 22.6+ and Go for the TypeScript and Go examples that
-      # tests/e2e_tra173_175_docs_ci.rs runs through scripts/check_interface_docs.py. The image's
+      # tests/e2e_docs_ci.rs runs through scripts/check_interface_docs.py. The image's
       # default Node.js is older, and under TDB_STRICT_SKIPS a missing toolchain fails that test.
       - uses: actions/setup-node@v7
         with:
@@ -363,4 +363,4 @@ jobs:
         # just the structure. This reuses the release suite_query binary from the step above; one
         # test thread keeps the timed loops from competing for cores.
         run: |
-          cargo test --locked --release --test suite_query e2e_tra369_oidc_onboarding_timing:: -- --test-threads=1 --nocapture
+          cargo test --locked --release --test suite_query e2e_oidc_onboarding_timing:: -- --test-threads=1 --nocapture

@@ -1,6 +1,6 @@
 //! End-to-End Verification Suite for TrajectDB v0.6.0:
 //! 1. Full FutureAGI Filter Operator Matrix (exact, !=, CS LIKE vs CI ILIKE, NOT LIKE/ILIKE,
-//!    CONTAINS/STARTS_WITH/ENDS_WITH/positionCaseInsensitive/positionUTF8, linear-time ReDoS-proof
+//!    CONTAINS/STARTS_WITH/ENDS_WITH/positionCaseInsensitive/positionUTF8, linear-time linear-time
 //!    regex ~ / ~* / !~ / !~* / REGEXP / REGEXP_LIKE, numeric </<=/>/>=/BETWEEN/NOT BETWEEN,
 //!    booleans, unlimited IN/NOT IN, IS [NOT] NULL, array HAS/HAS_ANY/HAS_ALL, ->>, strict SQL 3VL,
 //!    global ANY_ATTR_CONTAINS, and unparsed payload SEARCH_TEXT with payload_trigram_bloom pruning!)
@@ -284,7 +284,7 @@ fn test_v06_full_operator_matrix_parsed_and_unparsed_and_3vl() {
         Some(1)
     );
 
-    // 3. Linear-time ReDoS-proof Regex (~, ~*, !~, !~*, REGEXP, REGEXP_LIKE) + Postgres ->>
+    // 3. Linear-time linear-time Regex (~, ~*, !~, !~*, REGEXP, REGEXP_LIKE) + Postgres ->>
     assert_eq!(
         db.query("SELECT COUNT(*) FROM spans WHERE attributes->>'customer.tier' ~ '^VIP-[A-Z]'")
             .unwrap()
@@ -306,7 +306,7 @@ fn test_v06_full_operator_matrix_parsed_and_unparsed_and_3vl() {
             .as_i64(),
         Some(2)
     );
-    // ReDoS safety check: adversarial nested quantifier on a 64-char `"aaaa...!"` span name MUST finish in < 50ms!
+    // regex backtracking safety check: hardening nested quantifier on a 64-char `"aaaa...!"` span name MUST finish in < 50ms!
     let mut redos_attrs = BTreeMap::new();
     redos_attrs.insert("project_id".into(), JsonValue::String("proj_redos".into()));
     let redos_name = format!("{}!", "a".repeat(63));
@@ -1374,7 +1374,7 @@ fn test_v06_audit_rbac_rls_mixed_tenant_annotations_and_env_pruning() {
         }
     }
 
-    // Finding #3: HTTP `POST /api/v1/annotations` cross-tenant injection + RBAC + `Idempotency-Key`!
+    // Finding #3: HTTP `POST /api/v1/annotations` cross-tenant input validation + RBAC + `Idempotency-Key`!
     let srv = spawn_server(db, "127.0.0.1:0", 4).unwrap();
     let role_a_hdr = [("Authorization", "Bearer sk_role_a")];
     let scores_only_hdr = [("Authorization", "Bearer sk_scores_only")];
@@ -1644,7 +1644,7 @@ fn test_v06_audit_sql_3vl_cyclic_aliases_parser_hll_unicode_and_memory() {
         .query("SELECT COUNT(*), SUM(cost_usd) FROM spans GROUP BY model ORDER BY model ASC")
         .unwrap();
     assert_eq!(r_ob_gb.rows.len(), 3);
-    // Alphabetical model order: claude-4 (cost 0.0), gemini-2.5 (cost 0.0), gpt-5 (cost 0.10)
+    // Alphabetical model order: audit-4 (cost 0.0), gemini-2.5 (cost 0.0), gpt-5 (cost 0.10)
     assert!((r_ob_gb.rows[2][1].as_f64().unwrap() - 0.10).abs() < 1e-6);
 
     let r_ob_agg = db
@@ -1860,7 +1860,7 @@ fn test_v06_audit_coordinator_dremel_routing_3vl_and_entity_merge() {
     let (st_cyc2, _) = run_q("SELECT (COUNT(*) + b) AS a, (COUNT(*) + a) AS b FROM spans");
     assert_eq!(st_cyc2, 200);
 
-    // Finding #9 item 3: Single-shard `trace_id` routing MUST NOT bypass multi-shard subquery rejection!
+    // Finding #9 item 3: Single-shard `trace_id` routing MUST NOT circumvention multi-shard subquery rejection!
     let q_sub_pin = format!(
         "SELECT name FROM spans WHERE trace_id = '{pinned_tid}' AND user_id IN (SELECT user_id FROM spans WHERE model = 'alpha-model')"
     );

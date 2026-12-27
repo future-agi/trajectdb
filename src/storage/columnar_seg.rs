@@ -37,6 +37,62 @@ use crate::storage::fst_index::{
 };
 use crate::storage::object_store::ObjectStore;
 
+/// Verified substring and exact-word row sets returned by [`ColumnarSegment::fst_search_substring_and_exact_verified`].
+pub type FstSubstringVerifiedRows = (Vec<u32>, Vec<u32>, Option<Vec<u32>>);
+
+/// Options controlling how [`ColumnarSegment`] writes a `.tseg` file and optional `.tidx` sidecar.
+#[derive(Clone)]
+pub struct SegmentWriteOptions<'a> {
+    pub min_lsn: u64,
+    pub max_lsn: u64,
+    pub key_ring: Option<KeyRing>,
+    pub merkle_handle: Option<&'a crate::storage::merkle_dag::MerkleReadHandle>,
+    pub allow_mmap: bool,
+    pub build_fst: bool,
+    pub profile: CompressionProfile,
+}
+
+/// Options shared across recursively split bounded segment writes.
+pub(crate) struct BoundedSegmentWriteOptions<'a> {
+    pub min_lsn: u64,
+    pub max_lsn: u64,
+    pub key_ring: Option<KeyRing>,
+    pub merkle_handle: Option<&'a crate::storage::merkle_dag::MerkleReadHandle>,
+    pub profile: CompressionProfile,
+}
+
+#[inline]
+fn le_u16(slice: &[u8]) -> Result<u16> {
+    let arr: [u8; 2] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u16 field in .tseg".into()))?;
+    Ok(u16::from_le_bytes(arr))
+}
+
+#[inline]
+fn le_u32(slice: &[u8]) -> Result<u32> {
+    let arr: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u32 field in .tseg".into()))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+#[inline]
+fn le_u64(slice: &[u8]) -> Result<u64> {
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated u64 field in .tseg".into()))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+#[inline]
+fn le_f64(slice: &[u8]) -> Result<f64> {
+    let arr: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| DbError::Corruption("truncated f64 field in .tseg".into()))?;
+    Ok(f64::from_le_bytes(arr))
+}
+
 const SEG_MAGIC: &[u8; 4] = b"TSEG";
 const SEG_VERSION: u32 = 2;
 /// Independent compressed row-group row limit inside `.tseg` files (enables partial byte-range GETs,
@@ -411,9 +467,9 @@ impl GranuleMark {
             if pos + 48 > data.len() {
                 return Err(DbError::Corruption("truncated granule mark".into()));
             }
-            let min_start_ns = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            let min_start_ns = le_u64(&data[pos..pos + 8])?;
             pos += 8;
-            let max_start_ns = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            let max_start_ns = le_u64(&data[pos..pos + 8])?;
             pos += 8;
             let mut min_t = [0u8; 16];
             min_t.copy_from_slice(&data[pos..pos + 16]);
@@ -509,15 +565,15 @@ impl RowGroupMeta {
             if pos + 92 > data.len() {
                 return Err(DbError::Corruption("truncated rg_dir entry in .tseg".into()));
             }
-            let rg_idx = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
-            let start_row = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-            let row_count = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
-            let min_start_ns = u64::from_le_bytes(data[pos + 12..pos + 20].try_into().unwrap());
-            let max_start_ns = u64::from_le_bytes(data[pos + 20..pos + 28].try_into().unwrap());
-            let min_duration_ns = u64::from_le_bytes(data[pos + 28..pos + 36].try_into().unwrap());
-            let max_duration_ns = u64::from_le_bytes(data[pos + 36..pos + 44].try_into().unwrap());
-            let min_cost_usd = f64::from_le_bytes(data[pos + 44..pos + 52].try_into().unwrap());
-            let max_cost_usd = f64::from_le_bytes(data[pos + 52..pos + 60].try_into().unwrap());
+            let rg_idx = le_u32(&data[pos..pos + 4])?;
+            let start_row = le_u32(&data[pos + 4..pos + 8])?;
+            let row_count = le_u32(&data[pos + 8..pos + 12])?;
+            let min_start_ns = le_u64(&data[pos + 12..pos + 20])?;
+            let max_start_ns = le_u64(&data[pos + 20..pos + 28])?;
+            let min_duration_ns = le_u64(&data[pos + 28..pos + 36])?;
+            let max_duration_ns = le_u64(&data[pos + 36..pos + 44])?;
+            let min_cost_usd = le_f64(&data[pos + 44..pos + 52])?;
+            let max_cost_usd = le_f64(&data[pos + 52..pos + 60])?;
             let mut min_tid = [0u8; 16];
             min_tid.copy_from_slice(&data[pos + 60..pos + 76]);
             let mut max_tid = [0u8; 16];
@@ -779,7 +835,7 @@ fn span_has_upper_case_expansion(sp: &Span) -> bool {
 
 /// Second byte of the TLV tag 9 payload: the upper-fold flag also covers Merkle-offloaded
 /// payload text (`output_text`, `tool_args`, `tool_result`, `input_messages`, FastCDC
-/// attributes), which ingest clears from the spans a segment is built from (TRA-81). A 1-byte
+/// attributes), which ingest clears from the spans a segment is built from. A 1-byte
 /// tag 9 was computed from inline fields only, so readers treat it as `true`.
 const UPPER_FLAG_COVERS_OFFLOADED: u8 = 1;
 
@@ -1468,7 +1524,7 @@ impl ColCacheKey {
     #[inline]
     fn attr(seg_fp: u64, attr_key: &str) -> Self {
         let h = crate::crypto::blake3::hash(attr_key.as_bytes());
-        let hi = u64::from_le_bytes(h[0..8].try_into().unwrap()) | (1u64 << 63);
+        let hi = u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]) | (1u64 << 63);
         Self {
             seg_fp,
             col_hash: hi,
@@ -1481,7 +1537,7 @@ impl ColCacheKey {
         h.update(b"\0plv1\0");
         h.update(tenant_id.as_bytes());
         let digest = h.finalize();
-        let hi = (u64::from_le_bytes(digest[0..8].try_into().unwrap()) & !(1u64 << 63))
+        let hi = (u64::from_le_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]) & !(1u64 << 63))
             | (1u64 << 62);
         Self {
             seg_fp,
@@ -1696,8 +1752,11 @@ impl SegmentFooter {
         tail: &[u8],
     ) -> Self {
         let pending_legacy_crc = (!section_offsets.contains_key("section_crcs")).then(|| {
-            let expected = u32::from_le_bytes(tail[12..16].try_into().unwrap());
-            Arc::new(Mutex::new(Some(expected)))
+            let expected = tail
+                .get(12..16)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map(u32::from_le_bytes);
+            Arc::new(Mutex::new(expected))
         });
         Self {
             section_offsets,
@@ -1719,7 +1778,7 @@ pub fn stats_str_hash128(s: &str) -> [u8; 16] {
 }
 
 /// Cached exact distinct trace/user/conversation IDs for one `.tseg` segment at a given `.tdv`
-/// deletion count (`TRA-377`). Populated at flush time and before cold-tier transition so
+/// deletion count. Populated at flush time and before cold-tier transition so
 /// `/metrics`, `/api/v1/stats`, and SQL `STATS` never decode columns under `DbInner::read()` and
 /// remain exact above 16 segments and across cold remote segments.
 #[derive(Debug, Clone)]
@@ -1884,16 +1943,31 @@ impl ColumnarSegment {
         key_ring: Option<KeyRing>,
         merkle: Option<&crate::storage::merkle_dag::MerkleDagStore>,
     ) -> Result<Self> {
-        Self::write_with_options(
+        let rh = merkle.map(|m| m.read_handle());
+        Self::write_with_segment_options(
             dir,
             segment_id,
-            min_lsn,
-            max_lsn,
             spans_in,
-            key_ring,
-            merkle,
-            true,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring,
+                merkle_handle: rh.as_ref(),
+                allow_mmap: true,
+                build_fst: true,
+                profile: CompressionProfile::Balanced,
+            },
         )
+    }
+
+    /// Write a `.tseg` columnar segment configured via a typed [`SegmentWriteOptions`] bundle.
+    pub fn write_with_segment_options(
+        dir: &Path,
+        segment_id: u64,
+        spans_in: &[Span],
+        opts: SegmentWriteOptions<'_>,
+    ) -> Result<Self> {
+        Self::write_with_options_handle_ext(dir, segment_id, spans_in, opts)
     }
 
     /// Write a `.tseg` file with explicit control over whether the resulting segment maps itself
@@ -1910,15 +1984,19 @@ impl ColumnarSegment {
         allow_mmap: bool,
     ) -> Result<Self> {
         let rh = merkle.map(|m| m.read_handle());
-        Self::write_with_options_handle(
+        Self::write_with_segment_options(
             dir,
             segment_id,
-            min_lsn,
-            max_lsn,
             spans_in,
-            key_ring,
-            rh.as_ref(),
-            allow_mmap,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring,
+                merkle_handle: rh.as_ref(),
+                allow_mmap,
+                build_fst: true,
+                profile: CompressionProfile::Balanced,
+            },
         )
     }
 
@@ -1935,21 +2013,22 @@ impl ColumnarSegment {
         Self::write_with_options_handle_ext(
             dir,
             segment_id,
-            min_lsn,
-            max_lsn,
             spans_in,
-            None,
-            None,
-            false,
-            false,
-            CompressionProfile::Fast,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: false,
+                profile: CompressionProfile::Fast,
+            },
         )
     }
 
     /// Write a `.tseg` columnar segment honoring an explicit [`CompressionProfile`] (`Fast`,
     /// `Balanced`, or `MaxRatio`, enabling `ZDF3` trained Zstd dictionary tiled string blocks on
     /// high-cardinality strings and ALP/Chimp128 float encoding under `Balanced`/`MaxRatio`).
-    #[allow(clippy::too_many_arguments)]
     pub fn write_with_profile(
         dir: &Path,
         segment_id: u64,
@@ -1962,14 +2041,16 @@ impl ColumnarSegment {
         Self::write_with_options_handle_ext(
             dir,
             segment_id,
-            min_lsn,
-            max_lsn,
             spans_in,
-            key_ring,
-            None,
-            true,
-            true,
-            profile,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring,
+                merkle_handle: None,
+                allow_mmap: true,
+                build_fst: true,
+                profile,
+            },
         )
     }
 
@@ -1986,17 +2067,19 @@ impl ColumnarSegment {
         merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
         allow_mmap: bool,
     ) -> Result<Self> {
-        Self::write_with_options_handle_ext(
+        Self::write_with_segment_options(
             dir,
             segment_id,
-            min_lsn,
-            max_lsn,
             spans_in,
-            key_ring,
-            merkle_handle,
-            allow_mmap,
-            true,
-            CompressionProfile::Balanced,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring,
+                merkle_handle,
+                allow_mmap,
+                build_fst: true,
+                profile: CompressionProfile::Balanced,
+            },
         )
     }
 
@@ -2005,59 +2088,35 @@ impl ColumnarSegment {
     /// `.tidx` exceeds the cap, recursively splits the chunk in half while slots remain; if a
     /// single span alone exceeds the cap (or no extra slot is available), writes the segment
     /// without a `.tidx` sidecar so readers can always open it cleanly.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_bounded_segments<F>(
         dir: &Path,
-        min_lsn: u64,
-        max_lsn: u64,
         spans_in: &[Span],
-        key_ring: Option<KeyRing>,
-        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
-        profile: CompressionProfile,
+        opts: BoundedSegmentWriteOptions<'_>,
         alloc_slot: F,
     ) -> Result<Vec<Self>>
     where
         F: FnMut() -> Result<Option<(u64, bool)>>,
     {
-        Self::write_bounded_segments_returning_order(
-            dir,
-            min_lsn,
-            max_lsn,
-            spans_in,
-            key_ring,
-            merkle_handle,
-            profile,
-            alloc_slot,
-        )
-        .map(|pairs| pairs.into_iter().map(|(seg, _)| seg).collect())
+        Self::write_bounded_segments_returning_order(dir, spans_in, opts, alloc_slot)
+            .map(|pairs| pairs.into_iter().map(|(seg, _)| seg).collect())
     }
 
     /// Like [`Self::write_bounded_segments`], also returning for each emitted segment the
     /// index vector `order` mapping each physical output row back to its index in `spans_in`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_bounded_segments_returning_order<F>(
         dir: &Path,
-        min_lsn: u64,
-        max_lsn: u64,
         spans_in: &[Span],
-        key_ring: Option<KeyRing>,
-        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
-        profile: CompressionProfile,
+        opts: BoundedSegmentWriteOptions<'_>,
         mut alloc_slot: F,
     ) -> Result<Vec<(Self, Vec<usize>)>>
     where
         F: FnMut() -> Result<Option<(u64, bool)>>,
     {
-        #[allow(clippy::too_many_arguments)]
         fn write_rec(
             dir: &Path,
-            min_lsn: u64,
-            max_lsn: u64,
             spans: &[Span],
             base_offset: usize,
-            key_ring: &Option<KeyRing>,
-            merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
-            profile: CompressionProfile,
+            opts: &BoundedSegmentWriteOptions<'_>,
             alloc_slot: &mut dyn FnMut() -> Result<Option<(u64, bool)>>,
             out: &mut Vec<(ColumnarSegment, Vec<usize>)>,
         ) -> Result<()> {
@@ -2072,13 +2131,16 @@ impl ColumnarSegment {
             match ColumnarSegment::write_with_options_handle_returning_order(
                 dir,
                 seg_id,
-                min_lsn,
-                max_lsn,
                 spans,
-                key_ring.clone(),
-                merkle_handle,
-                allow_mmap,
-                profile,
+                SegmentWriteOptions {
+                    min_lsn: opts.min_lsn,
+                    max_lsn: opts.max_lsn,
+                    key_ring: opts.key_ring.clone(),
+                    merkle_handle: opts.merkle_handle,
+                    allow_mmap,
+                    build_fst: true,
+                    profile: opts.profile,
+                },
             ) {
                 Ok((seg, mut order)) => {
                     for idx in &mut order {
@@ -2102,32 +2164,19 @@ impl ColumnarSegment {
                             }
                         };
                         let before_len = out.len();
-                        let split_res = write_rec(
-                            dir,
-                            min_lsn,
-                            max_lsn,
-                            left,
-                            base_offset,
-                            key_ring,
-                            merkle_handle,
-                            profile,
-                            &mut next_slot,
-                            out,
-                        )
-                        .and_then(|()| {
-                            write_rec(
-                                dir,
-                                min_lsn,
-                                max_lsn,
-                                right,
-                                base_offset + mid,
-                                key_ring,
-                                merkle_handle,
-                                profile,
-                                &mut next_slot,
-                                out,
-                            )
-                        });
+                        let split_res =
+                            write_rec(dir, left, base_offset, opts, &mut next_slot, out).and_then(
+                                |()| {
+                                    write_rec(
+                                        dir,
+                                        right,
+                                        base_offset + mid,
+                                        opts,
+                                        &mut next_slot,
+                                        out,
+                                    )
+                                },
+                            );
                         match split_res {
                             Ok(()) => Ok(()),
                             Err(split_err) => {
@@ -2141,14 +2190,16 @@ impl ColumnarSegment {
                                         ColumnarSegment::write_with_options_handle_ext_with_order(
                                             dir,
                                             seg_id,
-                                            min_lsn,
-                                            max_lsn,
                                             spans,
-                                            key_ring.clone(),
-                                            merkle_handle,
-                                            allow_mmap,
-                                            false,
-                                            profile,
+                                            SegmentWriteOptions {
+                                                min_lsn: opts.min_lsn,
+                                                max_lsn: opts.max_lsn,
+                                                key_ring: opts.key_ring.clone(),
+                                                merkle_handle: opts.merkle_handle,
+                                                allow_mmap,
+                                                build_fst: false,
+                                                profile: opts.profile,
+                                            },
                                         )?;
                                     for idx in &mut order {
                                         *idx += base_offset;
@@ -2165,14 +2216,16 @@ impl ColumnarSegment {
                             ColumnarSegment::write_with_options_handle_ext_with_order(
                                 dir,
                                 seg_id,
-                                min_lsn,
-                                max_lsn,
                                 spans,
-                                key_ring.clone(),
-                                merkle_handle,
-                                allow_mmap,
-                                false,
-                                profile,
+                                SegmentWriteOptions {
+                                    min_lsn: opts.min_lsn,
+                                    max_lsn: opts.max_lsn,
+                                    key_ring: opts.key_ring.clone(),
+                                    merkle_handle: opts.merkle_handle,
+                                    allow_mmap,
+                                    build_fst: false,
+                                    profile: opts.profile,
+                                },
                             )?;
                         for idx in &mut order {
                             *idx += base_offset;
@@ -2186,18 +2239,7 @@ impl ColumnarSegment {
         }
 
         let mut out = Vec::new();
-        if let Err(e) = write_rec(
-            dir,
-            min_lsn,
-            max_lsn,
-            spans_in,
-            0,
-            &key_ring,
-            merkle_handle,
-            profile,
-            &mut alloc_slot,
-            &mut out,
-        ) {
+        if let Err(e) = write_rec(dir, spans_in, 0, &opts, &mut alloc_slot, &mut out) {
             for (seg, _) in out {
                 seg.mark_unlink_on_drop();
             }
@@ -2209,30 +2251,13 @@ impl ColumnarSegment {
     /// Lock-free segment writer that also returns `order`, where `order[out_row]` is the
     /// index in `spans_in` written at physical row `out_row` of the resulting `.tseg`.
     /// Honors an explicit [`CompressionProfile`] like [`Self::write_with_options_handle_profile`].
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_with_options_handle_returning_order(
         dir: &Path,
         segment_id: u64,
-        min_lsn: u64,
-        max_lsn: u64,
         spans_in: &[Span],
-        key_ring: Option<KeyRing>,
-        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
-        allow_mmap: bool,
-        profile: CompressionProfile,
+        opts: SegmentWriteOptions<'_>,
     ) -> Result<(Self, Vec<usize>)> {
-        Self::write_with_options_handle_ext_with_order(
-            dir,
-            segment_id,
-            min_lsn,
-            max_lsn,
-            spans_in,
-            key_ring,
-            merkle_handle,
-            allow_mmap,
-            true,
-            profile,
-        )
+        Self::write_with_options_handle_ext_with_order(dir, segment_id, spans_in, opts)
     }
 
     /// Lock-free segment writer with explicit [`CompressionProfile`] control.
@@ -2248,61 +2273,47 @@ impl ColumnarSegment {
         allow_mmap: bool,
         profile: CompressionProfile,
     ) -> Result<Self> {
-        Self::write_with_options_handle_ext(
+        Self::write_with_segment_options(
             dir,
             segment_id,
-            min_lsn,
-            max_lsn,
             spans_in,
-            key_ring,
-            merkle_handle,
-            allow_mmap,
-            true,
-            profile,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring,
+                merkle_handle,
+                allow_mmap,
+                build_fst: true,
+                profile,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn write_with_options_handle_ext(
         dir: &Path,
         segment_id: u64,
-        min_lsn: u64,
-        max_lsn: u64,
         spans_in: &[Span],
-        key_ring: Option<KeyRing>,
-        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
-        allow_mmap: bool,
-        build_fst: bool,
-        profile: CompressionProfile,
+        opts: SegmentWriteOptions<'_>,
     ) -> Result<Self> {
-        Self::write_with_options_handle_ext_with_order(
-            dir,
-            segment_id,
+        Self::write_with_options_handle_ext_with_order(dir, segment_id, spans_in, opts)
+            .map(|(seg, _)| seg)
+    }
+
+    fn write_with_options_handle_ext_with_order(
+        dir: &Path,
+        segment_id: u64,
+        spans_in: &[Span],
+        opts: SegmentWriteOptions<'_>,
+    ) -> Result<(Self, Vec<usize>)> {
+        let SegmentWriteOptions {
             min_lsn,
             max_lsn,
-            spans_in,
             key_ring,
             merkle_handle,
             allow_mmap,
             build_fst,
             profile,
-        )
-        .map(|(seg, _)| seg)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_with_options_handle_ext_with_order(
-        dir: &Path,
-        segment_id: u64,
-        min_lsn: u64,
-        max_lsn: u64,
-        spans_in: &[Span],
-        key_ring: Option<KeyRing>,
-        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
-        allow_mmap: bool,
-        build_fst: bool,
-        profile: CompressionProfile,
-    ) -> Result<(Self, Vec<usize>)> {
+        } = opts;
         if spans_in.is_empty() {
             return Err(DbError::InvalidArgument("cannot write empty segment".into()));
         }
@@ -2851,7 +2862,7 @@ impl ColumnarSegment {
         // Ingest clears offloaded payloads (`output_text`, `tool_args`, `tool_result`,
         // `input_messages`) from the spans after interning them, but the `.tidx` indexes that
         // Merkle text. Build the `.tidx` image first so the upper-fold flag covers every byte it
-        // can prune on; it is persisted after the `.tseg` below (TRA-81).
+        // can prune on; it is persisted after the `.tseg` below.
         let prebuilt_tidx = if build_fst {
             Some(SegmentFstIndex::build_bytes_with_handle_workers_flagged(
                 segment_id,
@@ -3177,7 +3188,7 @@ impl ColumnarSegment {
             section_crcs.insert(name, sec_crc);
         }
         // Write per-section CRC32C directory (`section_crcs`) so every section read (local mmap,
-        // local pread, and cold remote range-GET) enforces hardware CRC32C on decode (TRA-80).
+        // local pread, and cold remote range-GET) enforces hardware CRC32C on decode.
         {
             let raw_scrc = encode_section_crcs(&section_crcs);
             let bytes = if let Some(ref kr) = key_ring {
@@ -3391,7 +3402,7 @@ impl ColumnarSegment {
         if &head[0..4] != SEG_MAGIC {
             return Err(DbError::Corruption(format!("invalid .tseg magic in {:?}", path)));
         }
-        let ver = u32::from_le_bytes(head[4..8].try_into().unwrap());
+        let ver = le_u32(&head[4..8])?;
         if ver != SEG_VERSION && ver != SEG_VERSION_ZSTD {
             return Err(DbError::Corruption(format!("unsupported .tseg version {ver}")));
         }
@@ -3401,8 +3412,8 @@ impl ColumnarSegment {
         if &tail[16..20] != SEG_MAGIC {
             return Err(DbError::Corruption(format!("invalid .tseg trailing magic in {:?}", path)));
         }
-        let footer_offset = u64::from_le_bytes(tail[0..8].try_into().unwrap());
-        let footer_len = u32::from_le_bytes(tail[8..12].try_into().unwrap()) as u64;
+        let footer_offset = le_u64(&tail[0..8])?;
+        let footer_len = le_u32(&tail[8..12])? as u64;
         if footer_len == 0 || footer_offset.saturating_add(footer_len) > file_len - 20 {
             return Err(DbError::Corruption("invalid .tseg footer bounds".into()));
         }
@@ -3429,7 +3440,7 @@ impl ColumnarSegment {
             crcs
         } else {
             // Legacy .tseg without `section_crcs`: keep open metadata-only and stream
-            // whole-file CRC32C once on first data read (TRA-80).
+            // whole-file CRC32C once on first data read.
             BTreeMap::new()
         };
 
@@ -3494,7 +3505,7 @@ impl ColumnarSegment {
     ///
     /// GDPR erasure audits byte-scan these buffers next to [`Self::raw_user_ids`], so a purged id
     /// left in any field of any stored row is found even when `col_user` does not carry it
-    /// (`TRA-41`).
+    /// .
     pub fn raw_row_section_payloads(&self) -> Result<Vec<Vec<u8>>> {
         let mut sections: Vec<(String, usize)> = Vec::new();
         if self.has_row_groups() {
@@ -3537,13 +3548,13 @@ impl ColumnarSegment {
         if data.len() < 28 || &data[0..4] != SEG_MAGIC || &data[data.len() - 4..] != SEG_MAGIC {
             return Err(DbError::Corruption(format!("invalid .tseg magic in '{label}'")));
         }
-        let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let ver = le_u32(&data[4..8])?;
         if ver != SEG_VERSION && ver != SEG_VERSION_ZSTD {
             return Err(DbError::Corruption(format!(
                 "unsupported .tseg version {ver} in '{label}'"
             )));
         }
-        let stored_crc = u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap());
+        let stored_crc = le_u32(&data[data.len() - 8..data.len() - 4])?;
         let computed_crc = crc32c(&data[..data.len() - 8]);
         if stored_crc != computed_crc {
             return Err(DbError::Corruption(format!(
@@ -3551,9 +3562,9 @@ impl ColumnarSegment {
             )));
         }
         let footer_offset =
-            u64::from_le_bytes(data[data.len() - 20..data.len() - 12].try_into().unwrap()) as usize;
+            le_u64(&data[data.len() - 20..data.len() - 12])? as usize;
         let footer_len =
-            u32::from_le_bytes(data[data.len() - 12..data.len() - 8].try_into().unwrap()) as usize;
+            le_u32(&data[data.len() - 12..data.len() - 8])? as usize;
         let footer_end = footer_offset
             .checked_add(footer_len)
             .ok_or_else(|| DbError::Corruption(format!("footer offset overflow in '{label}'")))?;
@@ -3590,11 +3601,11 @@ impl ColumnarSegment {
         if data.len() < 28 || &data[0..4] != SEG_MAGIC || &data[data.len() - 4..] != SEG_MAGIC {
             return Err(DbError::Corruption(format!("invalid .tseg magic in {:?}", path)));
         }
-        let ver = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        let ver = le_u32(&data[4..8])?;
         if ver != SEG_VERSION && ver != SEG_VERSION_ZSTD {
             return Err(DbError::Corruption(format!("unsupported .tseg version {ver}")));
         }
-        let stored_crc = u32::from_le_bytes(data[data.len() - 8..data.len() - 4].try_into().unwrap());
+        let stored_crc = le_u32(&data[data.len() - 8..data.len() - 4])?;
         let computed_crc = crc32c(&data[..data.len() - 8]);
         if stored_crc != computed_crc {
             return Err(DbError::Corruption(format!(
@@ -3603,9 +3614,9 @@ impl ColumnarSegment {
             )));
         }
         let footer_offset =
-            u64::from_le_bytes(data[data.len() - 20..data.len() - 12].try_into().unwrap()) as usize;
+            le_u64(&data[data.len() - 20..data.len() - 12])? as usize;
         let footer_len =
-            u32::from_le_bytes(data[data.len() - 12..data.len() - 8].try_into().unwrap()) as usize;
+            le_u32(&data[data.len() - 12..data.len() - 8])? as usize;
         let footer_end = footer_offset
             .checked_add(footer_len)
             .ok_or_else(|| DbError::Corruption("footer offset overflow in .tseg".into()))?;
@@ -3735,8 +3746,8 @@ impl ColumnarSegment {
                 "invalid remote .tseg trailing magic for '{remote_key}'"
             )));
         }
-        let footer_offset = u64::from_le_bytes(tail[0..8].try_into().unwrap());
-        let footer_len = u32::from_le_bytes(tail[8..12].try_into().unwrap()) as u64;
+        let footer_offset = le_u64(&tail[0..8])?;
+        let footer_len = le_u32(&tail[8..12])? as u64;
         if footer_len == 0
             || footer_offset
                 .checked_add(footer_len)
@@ -3822,8 +3833,7 @@ impl ColumnarSegment {
             )));
         }
         let zbuf = combined[..zm_len as usize].to_vec();
-        let sa02_buf_opt = if sa02_in_coalesced {
-            let (s_off, s_len) = sa02_meta.unwrap();
+        let sa02_buf_opt = if let Some((s_off, s_len)) = sa02_meta.filter(|_| sa02_in_coalesced) {
             let rel = (s_off - zm_off) as usize;
             Some(combined[rel..rel + s_len as usize].to_vec())
         } else if let Some((s_off, s_len)) = sa02_meta {
@@ -3844,8 +3854,7 @@ impl ColumnarSegment {
         } else {
             None
         };
-        let gm_buf_opt = if gm_in_coalesced {
-            let (g_off, g_len) = gm_meta.unwrap();
+        let gm_buf_opt = if let Some((g_off, g_len)) = gm_meta.filter(|_| gm_in_coalesced) {
             let rel = (g_off - zm_off) as usize;
             Some(combined[rel..rel + g_len as usize].to_vec())
         } else if let Some((g_off, g_len)) = gm_meta
@@ -3862,7 +3871,7 @@ impl ColumnarSegment {
             None
         };
         // A missing directory denotes the legacy layout. Keep this open
-        // metadata-only and stream its file CRC once on first use (TRA-80).
+        // metadata-only and stream its file CRC once on first use.
         let mut section_crcs = BTreeMap::new();
         let scrc_raw_opt = if let Some(&(sc_off, sc_len)) = section_offsets.get("section_crcs") {
             if sc_len == 0
@@ -4016,7 +4025,7 @@ impl ColumnarSegment {
     }
 
     /// Return the cached exact distinct `(trace_id, user_id, conversation_id)` summary for this
-    /// segment (`TRA-377`). On cache miss (e.g., after restart or `.tdv` soft-delete), reads ONLY
+    /// segment. On cache miss (e.g., after restart or `.tdv` soft-delete), reads ONLY
     /// the 4 tiny identity columns (`col_trace_ids`, `col_user`, `col_conv`, `col_session`) once
     /// and caches the deduplicated result.
     pub fn cardinality_summary(&self) -> Result<Arc<SegmentCardinalitySummary>> {
@@ -4114,7 +4123,7 @@ impl ColumnarSegment {
         rows
     }
 
-    /// 100% mathematically sound substring search over this segment's `.tidx` FST inverted index.
+    /// exact substring search over this segment's `.tidx` FST inverted index.
     ///
     /// - Returns `Ok(None)` if this is a legacy segment without `.tidx` (or `needle` is `< 3` bytes
     ///   or non-ASCII, requiring full segment scan).
@@ -4229,13 +4238,12 @@ impl ColumnarSegment {
     /// Fused single-pass substring + exact whole-word `.tidx` search filtered against `.tdv`
     /// soft-deletes. Eliminates the redundant second `.tidx` round-trip when verifying exact-word
     /// `SEARCH_TEXT` / `ANY_ATTR_CONTAINS` queries!
-    #[allow(clippy::type_complexity)]
     pub fn fst_search_substring_and_exact_verified(
         &self,
         needle: &str,
         scope: FstQueryScope,
         exact_word_low: Option<&str>,
-    ) -> Result<Option<(Vec<u32>, Vec<u32>, Option<Vec<u32>>)>> {
+    ) -> Result<Option<FstSubstringVerifiedRows>> {
         let Some(ref idx) = self.fst_index else {
             return Ok(None);
         };
@@ -4252,7 +4260,7 @@ impl ColumnarSegment {
     }
 
     /// Zero-false-positive exact whole-word posting intersection over `.tidx` (`NS_CORE_WORD ∪ NS_ATTR_WORD`),
-    /// filtered against `.tdv` soft-deletes. Every returned `row_idx` is 100% mathematically guaranteed
+    /// filtered against `.tdv` soft-deletes. Every returned `row_idx` is soundly guaranteed
     /// to contain ALL specified whole ASCII words without reading or decompressing any Merkle payloads!
     /// Returns `Ok(None)` if this segment has no `.tidx` or any needle is not a whole `[a-z0-9_]` word.
     pub fn fst_search_verified_words(
@@ -4493,7 +4501,7 @@ impl ColumnarSegment {
     }
 
     /// [`Self::verify_legacy_crc`] for a read that is about to trust this segment's zonemap or
-    /// Bloom filters to skip it or answer from it (TRA-80). Skipped while a replicated log entry
+    /// Bloom filters to skip it or answer from it. Skipped while a replicated log entry
     /// is applied, so a committed entry does the same on every replica and build.
     pub(crate) fn verify_legacy_crc_before_prune(&self) -> Result<()> {
         if crate::engine::in_replicated_apply()
@@ -4930,8 +4938,8 @@ impl ColumnarSegment {
             if meta_end > sec.len() {
                 return Err(DbError::Corruption("truncated proof_leaves offsets".into()));
             }
-            let block_off = u32::from_le_bytes(sec[pos..pos + 4].try_into().unwrap());
-            let block_len = u32::from_le_bytes(sec[pos + 4..pos + 8].try_into().unwrap());
+            let block_off = le_u32(&sec[pos..pos + 4])?;
+            let block_len = le_u32(&sec[pos + 4..pos + 8])?;
             pos = meta_end;
             if tstr == tenant_id {
                 matched = Some((entry_count, block_off, block_len));
@@ -4978,8 +4986,8 @@ impl ColumnarSegment {
             let mut tid_bytes = [0u8; 16];
             tid_bytes.copy_from_slice(&raw[rpos..rpos + 16]);
             let trace_id = TraceId(tid_bytes);
-            let start_row = u32::from_le_bytes(raw[rpos + 16..rpos + 20].try_into().unwrap());
-            let row_count = u32::from_le_bytes(raw[rpos + 20..rpos + 24].try_into().unwrap());
+            let start_row = le_u32(&raw[rpos + 16..rpos + 20])?;
+            let row_count = le_u32(&raw[rpos + 20..rpos + 24])?;
             rpos = fixed_end;
             let row_end = start_row
                 .checked_add(row_count)
@@ -4996,7 +5004,7 @@ impl ColumnarSegment {
             if tail_end > raw.len() {
                 return Err(DbError::Corruption("truncated proof_leaves hash".into()));
             }
-            let sealed_at_ns = u64::from_le_bytes(raw[rpos..rpos + 8].try_into().unwrap());
+            let sealed_at_ns = le_u64(&raw[rpos..rpos + 8])?;
             let mut content_hash = [0u8; 32];
             content_hash.copy_from_slice(&raw[rpos + 8..rpos + 40]);
             rpos = tail_end;
@@ -5175,7 +5183,7 @@ impl ColumnarSegment {
             buf.extend_from_slice(rk.as_bytes());
         }
         let h = crate::crypto::blake3::hash(&buf);
-        u64::from_le_bytes(h[0..8].try_into().unwrap())
+        u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
     }
 
     /// True column-level projection pushdown + 128 MiB sharded LRU decoded-column buffer pool!
@@ -5793,7 +5801,7 @@ impl ColumnarSegment {
             // Cold ObjectStore zero-amplification `SA02` byte-range sub-column reader:
             // reads ONLY the tiny `SA02` directory (cached once) + coalesced byte ranges of the
             // requested `missing` keys (`~2–16 KiB`) instead of downloading the entire multi-MB
-            // `shredded_attrs` section! When `section_crcs` is active (`TRA-80`), require
+            // `shredded_attrs` section! When `section_crcs` is active, require
             // per-subcolumn CRC32Cs carried inside the CRC-verified `sa02_dir` (`CR01` trailer);
             // otherwise fall back to full `read_section_cow("shredded_attrs")` CRC verification.
             let require_subcol_crc = !self.footer.section_crcs.is_empty();
@@ -5932,7 +5940,7 @@ impl ColumnarSegment {
 
                         if let Some(fetched) = fetched_opt {
                             // Verify per-subcolumn and tail hardware CRC32Cs BEFORE decoding so
-                            // bit flips inside remote SA02 subcolumns fail closed (`TRA-80`).
+                            // bit flips inside remote SA02 subcolumns fail closed.
                             if let Some(ref scrcs) = dir.subcol_crcs {
                                 for (k, buf) in range_keys.iter().zip(fetched.iter()) {
                                     let Some(&expected) = scrcs.get(k.as_str()) else {
@@ -6242,7 +6250,7 @@ impl ColumnarSegment {
         }
         // On cold remote ObjectStore without AEAD encryption, fetch ONLY the tiny `SA02` header +
         // directory prefix instead of pulling the entire multi-MiB attribute subcolumn payload over
-        // GCS/S3. When `section_crcs` is active (`TRA-80`), verify the prefix against `sa02_dir`'s
+        // GCS/S3. When `section_crcs` is active, verify the prefix against `sa02_dir`'s
         // CRC-protected `prefix_crc` (failing closed on mismatch), or fall back to full section CRC.
         if self.mmap.is_none()
             && !self.path.exists()
@@ -6580,7 +6588,7 @@ impl ColumnarSegment {
             let header = compressed
                 .get(1..5)
                 .ok_or_else(|| DbError::Corruption("short span row group frame".into()))?;
-            let size = u32::from_le_bytes(header.try_into().unwrap()) as usize;
+            let size = le_u32(header)? as usize;
             frame.reserve(size)?;
             let raw = decompress_section_bounded(&compressed, size)?;
             let mut pos = 0;
@@ -7016,8 +7024,8 @@ impl ColumnarSegment {
                 ));
             }
             prev_tid = Some(tid);
-            let start_row = u32::from_le_bytes(idx_raw[pos + 16..pos + 20].try_into().unwrap());
-            let count = u32::from_le_bytes(idx_raw[pos + 20..pos + 24].try_into().unwrap());
+            let start_row = le_u32(&idx_raw[pos + 16..pos + 20])?;
+            let count = le_u32(&idx_raw[pos + 20..pos + 24])?;
             pos = entry_end;
             out.push((tid, start_row, count));
         }
@@ -7145,7 +7153,7 @@ impl ColumnarSegment {
     /// Read spans matching a specific `trace_id` using Split-Block Bloom pruning + O(log T) binary
     /// search on the cached `trace_index` + exact single-row-group byte-skipping!
     pub fn read_trace_spans(&self, trace_id: &TraceId) -> Result<Vec<Span>> {
-        // TRA-80: a legacy trace Bloom is covered only by the deferred whole-file CRC32C, so
+        // a legacy trace Bloom is covered only by the deferred whole-file CRC32C, so
         // verify it before a Bloom miss can return no rows.
         self.verify_legacy_crc_before_prune()?;
         if !self.zonemap.may_match_trace(trace_id) {
@@ -7348,7 +7356,7 @@ impl OffLockColumnarPublishPlan {
         }
     }
 
-    /// Phase 2 (ZERO DB LOCK HELD!): upload all staged `.tseg` + `.tidx` files to `ObjectStore`
+    /// Phase 2 (zero DB LOCK HELD!): upload all staged `.tseg` + `.tidx` files to `ObjectStore`
     /// in parallel (up to 8 worker threads) and commit the S3 CAS manifest atomically!
     pub fn upload_and_commit_cas(
         self,
@@ -7530,7 +7538,7 @@ pub struct ColumnarStore {
     pub flushed_lsn: u64,
     /// Highest LSN observed across any mounted remote `ObjectStoreManifest` (both
     /// `manifest.flushed_lsn` and all remote segments' `max_lsn`), regardless of `writer_id`,
-    /// so writable shards always fast-forward local WAL LSNs past remote watermarks (`TRA-17`).
+    /// so writable shards always fast-forward local WAL LSNs past remote watermarks.
     pub remote_manifest_max_lsn: u64,
     cold_store: Option<Arc<dyn ObjectStore>>,
     /// Active remote `ObjectStoreManifest` prefix when mounted/published via `ManifestCatalog`.
@@ -7548,7 +7556,7 @@ pub struct ColumnarStore {
     tape_purges: Option<TapePurges>,
     key_ring: Option<KeyRing>,
     /// Once encryption has been enabled on this store (master key attached or encrypted ledger
-    /// present), refuse to downgrade/write plaintext ledgers or strip the master key (`[T0-1]`).
+    /// present), refuse to downgrade/write plaintext ledgers or strip the master key.
     require_encryption: bool,
     /// Hard cap on concurrently memory-mapped `.tseg` segments (default `4_096`); excess segments
     /// stay unmapped and serve reads via zero-mmap `pread`!
@@ -7561,7 +7569,7 @@ pub struct ColumnarStore {
     merkle_handle: Option<crate::storage::merkle_dag::MerkleReadHandle>,
     /// Active columnar compression profile (`Fast`, `Balanced`, or `MaxRatio`).
     compression_profile: CompressionProfile,
-    /// Plaintext cold-segment objects replaced by a TDE re-encrypt (`TRA-414`). They are deleted
+    /// Plaintext cold-segment objects replaced by a TDE re-encrypt. They are deleted
     /// only once the caller's whole upgrade has succeeded, so a backup taken before the upgrade
     /// can still read them if a later step fails.
     tde_retired_cold_objects: Vec<(Arc<dyn ObjectStore>, String)>,
@@ -8031,7 +8039,7 @@ impl ColumnarStore {
     }
 
     /// Live-rotate the active encryption `KeyRing` for future `.tseg` writes and existing segment handles.
-    /// Fails closed if attempting to strip/lock master encryption once TDE is active (`[T0-1]`),
+    /// Fails closed if attempting to strip/lock master encryption once TDE is active,
     /// Re-encrypts plaintext local and cold-remote segments before switching the active key ring
     /// and resealing both purge ledgers, so a segment rewrite failure (e.g. ENOSPC) never leaves
     /// encrypted ledgers paired with a rolled-back plaintext key ring. The tape purge ledger is
@@ -8111,7 +8119,7 @@ impl ColumnarStore {
     ///
     /// A cold-remote segment is rewritten under a new segment id, uploaded under a new object key
     /// next to its old one and reopened through the new id's placeholder name, so the id its
-    /// sections are sealed with is the id readers derive from that name (`TRA-414`). Its plaintext
+    /// sections are sealed with is the id readers derive from that name. Its plaintext
     /// object is never overwritten: after `MANIFEST` names the new key it is only queued for
     /// `delete_tde_retired_cold_objects`, and on any failure before that commit the new objects
     /// are deleted and the plaintext one is left as it was. A local segment that also has a
@@ -8166,16 +8174,19 @@ impl ColumnarStore {
                     let spans = seg.read_all_spans()?;
                     let stage_id = next_id;
                     next_id += 1;
-                    let ns = ColumnarSegment::write_with_options_handle_profile(
+                    let ns = ColumnarSegment::write_with_segment_options(
                         &self.dir,
                         stage_id,
-                        seg.zonemap.min_lsn,
-                        seg.zonemap.max_lsn,
                         &spans,
-                        Some(ring.clone()),
-                        self.merkle_handle.as_ref(),
-                        false,
-                        self.compression_profile,
+                        SegmentWriteOptions {
+                            min_lsn: seg.zonemap.min_lsn,
+                            max_lsn: seg.zonemap.max_lsn,
+                            key_ring: Some(ring.clone()),
+                            merkle_handle: self.merkle_handle.as_ref(),
+                            allow_mmap: false,
+                            build_fst: true,
+                            profile: self.compression_profile,
+                        },
                     )?;
                     let stage_path = ns.path.clone();
                     created_paths.push(stage_path.clone());
@@ -8186,16 +8197,19 @@ impl ColumnarStore {
                 let new_id = next_id;
                 next_id += 1;
                 let allow_mmap = self.max_mmap_segments > 0 && seg.is_mmapped();
-                let mut ns = ColumnarSegment::write_with_options_handle_profile(
+                let mut ns = ColumnarSegment::write_with_segment_options(
                     &self.dir,
                     new_id,
-                    seg.zonemap.min_lsn,
-                    seg.zonemap.max_lsn,
                     &spans,
-                    Some(ring.clone()),
-                    self.merkle_handle.as_ref(),
-                    allow_mmap,
-                    self.compression_profile,
+                    SegmentWriteOptions {
+                        min_lsn: seg.zonemap.min_lsn,
+                        max_lsn: seg.zonemap.max_lsn,
+                        key_ring: Some(ring.clone()),
+                        merkle_handle: self.merkle_handle.as_ref(),
+                        allow_mmap,
+                        build_fst: true,
+                        profile: self.compression_profile,
+                    },
                 )?;
                 created_paths.push(ns.path.clone());
                 // A local segment that also has a remote copy in an attached store. Never
@@ -8592,18 +8606,19 @@ impl ColumnarStore {
         let mut first_err: Option<DbError> = None;
 
         if pending.len() == 1 {
-            let entry = pending.into_iter().next().unwrap();
-            match ColumnarSegment::open_remote_with_keyring(
-                self.dir.join(&entry.0),
-                entry.1.clone(),
-                entry.2,
-                store.clone(),
-                self.key_ring.clone(),
-            ) {
-                Ok(seg) => opened_entries.push((entry, seg)),
-                Err(e) => {
-                    remaining_pending.push(entry);
-                    first_err = Some(e);
+            if let Some(entry) = pending.into_iter().next() {
+                match ColumnarSegment::open_remote_with_keyring(
+                    self.dir.join(&entry.0),
+                    entry.1.clone(),
+                    entry.2,
+                    store.clone(),
+                    self.key_ring.clone(),
+                ) {
+                    Ok(seg) => opened_entries.push((entry, seg)),
+                    Err(e) => {
+                        remaining_pending.push(entry);
+                        first_err = Some(e);
+                    }
                 }
             }
         } else if pending.len() >= 2 {
@@ -8693,7 +8708,7 @@ impl ColumnarStore {
 
             // Defense-in-depth: purge already-mounted segments eligible under `purge_lsn`
             // (`is_cold_remote() || seg.zonemap.min_lsn <= purge_lsn`) BEFORE mounting new cold
-            // segments so newly ingested post-purge local hot segments are NEVER wiped (`[T0-4]`).
+            // segments so newly ingested post-purge local hot segments are NEVER wiped.
             // On failure, restore ALL pending entries untouched and return Err (zero exposure!).
             if !self.segments.is_empty() {
                 if let Err(e) = self.purge_mounted_segments_matching(
@@ -8777,16 +8792,19 @@ impl ColumnarStore {
                         let new_id = next_id;
                         next_id += 1;
                         let allow_mmap = self.max_mmap_segments > 0;
-                        let ns = ColumnarSegment::write_with_options_handle_profile(
+                        let ns = ColumnarSegment::write_with_segment_options(
                             &self.dir,
                             new_id,
-                            seg.zonemap.min_lsn,
-                            seg.zonemap.max_lsn,
                             &kept,
-                            self.key_ring.clone(),
-                            self.merkle_handle.as_ref(),
-                            allow_mmap,
-                            self.compression_profile,
+                            SegmentWriteOptions {
+                                min_lsn: seg.zonemap.min_lsn,
+                                max_lsn: seg.zonemap.max_lsn,
+                                key_ring: self.key_ring.clone(),
+                                merkle_handle: self.merkle_handle.as_ref(),
+                                allow_mmap,
+                                build_fst: true,
+                                profile: self.compression_profile,
+                            },
                         )?;
                         created_local = Some(ns.path.clone());
                         Some(Arc::new(ns))
@@ -9067,7 +9085,7 @@ impl ColumnarStore {
         };
         let local_path = self.segments[pos].path.clone();
         // Populate exact trace/user/conversation cardinality cache from local mmap/disk BEFORE
-        // unlinking the local file so cold segments keep O(1)-I/O cardinality for `/metrics` & `stats()` (`TRA-377`).
+        // unlinking the local file so cold segments keep O(1)-I/O cardinality for `/metrics` & `stats`.
         let _ = self.segments[pos].cardinality_summary();
         let tidx_remote_key = tidx_key_for_segment_key(&remote_key);
         let remote_tidx_exists = store.exists(&tidx_remote_key).unwrap_or(false);
@@ -9363,16 +9381,19 @@ impl ColumnarStore {
                     }
                     let new_seg_id = next_id;
                     next_id = next_id.saturating_add(1);
-                    let live_seg = ColumnarSegment::write_with_options_handle_profile(
+                    let live_seg = ColumnarSegment::write_with_segment_options(
                         &self.dir,
                         new_seg_id,
-                        seg.zonemap.min_lsn,
-                        seg.zonemap.max_lsn,
                         &live_spans,
-                        self.key_ring.clone(),
-                        self.merkle_handle.as_ref(),
-                        false,
-                        self.compression_profile,
+                        SegmentWriteOptions {
+                            min_lsn: seg.zonemap.min_lsn,
+                            max_lsn: seg.zonemap.max_lsn,
+                            key_ring: self.key_ring.clone(),
+                            merkle_handle: self.merkle_handle.as_ref(),
+                            allow_mmap: false,
+                            build_fst: true,
+                            profile: self.compression_profile,
+                        },
                     )?;
                     materialized_paths.push(live_seg.path.clone());
                     let object_key = catalog.segment_key(live_seg.zonemap.segment_id);
@@ -9803,19 +9824,22 @@ impl ColumnarStore {
         let seg_id = self.next_segment_id;
         let allow_mmap = self.prepare_mmap_slot();
         let rh = merkle.map(|m| m.read_handle());
-        let seg = ColumnarSegment::write_with_options_handle_profile(
+        let seg = ColumnarSegment::write_with_segment_options(
             &self.dir,
             seg_id,
-            min_lsn,
-            max_lsn,
             spans,
-            self.key_ring.clone(),
-            rh.as_ref(),
-            allow_mmap,
-            self.compression_profile,
+            SegmentWriteOptions {
+                min_lsn,
+                max_lsn,
+                key_ring: self.key_ring.clone(),
+                merkle_handle: rh.as_ref(),
+                allow_mmap,
+                build_fst: true,
+                profile: self.compression_profile,
+            },
         )?;
         self.commit_flush_segments(&[Arc::new(seg)], max_lsn)?;
-        Ok(self.segments.last().unwrap().as_ref())
+        self.segments.last().map(Arc::as_ref).ok_or_else(|| DbError::Storage("flushed segment missing after commit".into()))
     }
 
     /// Atomic multi-bucket flush (used by Multi-Tenant Affinity Partitioning):
@@ -9847,16 +9871,19 @@ impl ColumnarStore {
             }
             let allow_mmap = self.prepare_mmap_slot_with_pending(pending_mmaps);
             let rh = merkle.map(|m| m.read_handle());
-            match ColumnarSegment::write_with_options_handle_profile(
+            match ColumnarSegment::write_with_segment_options(
                 &self.dir,
                 next_id,
-                min_lsn,
-                max_lsn,
                 bucket,
-                self.key_ring.clone(),
-                rh.as_ref(),
-                allow_mmap,
-                self.compression_profile,
+                SegmentWriteOptions {
+                    min_lsn,
+                    max_lsn,
+                    key_ring: self.key_ring.clone(),
+                    merkle_handle: rh.as_ref(),
+                    allow_mmap,
+                    build_fst: true,
+                    profile: self.compression_profile,
+                },
             ) {
                 Ok(seg) => {
                     if seg.is_mmapped() {
@@ -10075,7 +10102,7 @@ impl ColumnarStore {
         // Pass 1: Discover exact canonical `Span::lww_tenant_scope()`
         // (`__trajectdb_rls_scope` > `project_id` > `tenant_id` > `org_id` > `workspace_id`)
         // across all local hot segments WITHOUT hydrating full Span structs or Merkle payloads,
-        // ensuring identical `SpanLwwKey`s NEVER split across compaction groups (`[T0-2]`, `TRA-13`)!
+        // ensuring identical `SpanLwwKey`s NEVER split across compaction groups!
         let mut proj_rows_by_seg: BTreeMap<String, Vec<(usize, Vec<u32>)>> = BTreeMap::new();
         let mut proj_total_rows: BTreeMap<String, usize> = BTreeMap::new();
         let scope_key_vec = vec![
@@ -10456,12 +10483,14 @@ impl ColumnarStore {
                     let mut emitted = new_segs.len();
                     let segs = ColumnarSegment::write_bounded_segments(
                         &self.dir,
-                        min_lsn,
-                        max_lsn,
                         &chunk_spans,
-                        self.key_ring.clone(),
-                        self.merkle_handle.as_ref(),
-                        self.compression_profile,
+                        BoundedSegmentWriteOptions {
+                            min_lsn,
+                            max_lsn,
+                            key_ring: self.key_ring.clone(),
+                            merkle_handle: self.merkle_handle.as_ref(),
+                            profile: self.compression_profile,
+                        },
                         || {
                             let seg_id = next_id;
                             next_id += 1;
@@ -10602,7 +10631,7 @@ impl ColumnarStore {
         !self.pending_cold.is_empty()
     }
 
-    /// TRA-80: open-time WAL replay of a delete must not skip a legacy segment on an unverified
+    /// open-time WAL replay of a delete must not skip a legacy segment on an unverified
     /// zonemap or Bloom. Verifies every mounted segment whose deferred whole-file CRC32C is still
     /// pending; the error names the file or object key. A verified segment clears its pending CRC
     /// (check_legacy_crc), so later calls are cheap. No-op under a replicated apply.
@@ -10694,7 +10723,7 @@ impl ColumnarStore {
     }
 
     /// Fallible variant of [`Self::purge_matching_pruned`]: propagates predicate evaluation errors
-    /// before committing any segment replacement or remote object deletion (`TRA-181`, `TRA-12`).
+    /// before committing any segment replacement or remote object deletion.
     pub fn purge_matching_pruned_fallible<P, F>(
         &mut self,
         seg_may_match: P,
@@ -10729,7 +10758,7 @@ impl ColumnarStore {
     /// Startup WAL replay / follower-apply helper for `GdprPurgeUser` scoped to causal `purge_lsn`:
     /// records `(user_id, purge_lsn)` in the deferred GDPR purge ledger when cold segments are
     /// detached so later `attach_cold_store` sweeps cold segments and older mounted segments
-    /// (`min_lsn <= purge_lsn`) WITHOUT wiping post-purge re-ingested hot segments (`[T0-4]`).
+    /// (`min_lsn <= purge_lsn`) WITHOUT wiping post-purge re-ingested hot segments.
     pub fn purge_user_during_replay_at_lsn(
         &mut self,
         user_id: &str,
@@ -10946,7 +10975,7 @@ impl ColumnarStore {
     /// Same as [`Self::purge_mounted_segments_with`], but sets `remote_committed` once an
     /// `ObjectStoreManifest` CAS has retired a purged remote segment. An error returned after
     /// that point leaves those remote rows already removed, so the caller must keep the redo
-    /// and `.tivf` exclusion state written by `before_commit` (`TRA-22`).
+    /// and `.tivf` exclusion state written by `before_commit`.
     pub(crate) fn purge_mounted_segments_with_progress<S>(
         &mut self,
         state: &mut S,
@@ -10980,16 +11009,19 @@ impl ColumnarStore {
                     let new_id = next_id;
                     next_id += 1;
                     let allow_mmap = self.max_mmap_segments > 0 && seg.is_mmapped();
-                    let ns = ColumnarSegment::write_with_options_handle_profile(
+                    let ns = ColumnarSegment::write_with_segment_options(
                         &self.dir,
                         new_id,
-                        seg.zonemap.min_lsn,
-                        seg.zonemap.max_lsn,
                         &kept,
-                        self.key_ring.clone(),
-                        self.merkle_handle.as_ref(),
-                        allow_mmap,
-                        self.compression_profile,
+                        SegmentWriteOptions {
+                            min_lsn: seg.zonemap.min_lsn,
+                            max_lsn: seg.zonemap.max_lsn,
+                            key_ring: self.key_ring.clone(),
+                            merkle_handle: self.merkle_handle.as_ref(),
+                            allow_mmap,
+                            build_fst: true,
+                            profile: self.compression_profile,
+                        },
                     )?;
                     created_paths.push(ns.path.clone());
                     replacements.insert(idx, Some(Arc::new(ns)));
@@ -11999,7 +12031,7 @@ fn load_remote_segment_fst_index(
 }
 
 /// Object key for a cold segment re-encrypted as `stage_name`: the old key's prefix followed by
-/// the new segment file name, so the plaintext object is never overwritten (`TRA-414`).
+/// the new segment file name, so the plaintext object is never overwritten.
 fn reencrypted_remote_segment_key(old_key: &str, stage_name: &str) -> String {
     match old_key.rsplit_once('/') {
         Some((prefix, _)) => format!("{prefix}/{stage_name}"),
@@ -12079,7 +12111,7 @@ fn decode_section_crcs(raw: &[u8]) -> Result<BTreeMap<String, u32>> {
             "invalid or truncated .tseg section_crcs header".into(),
         ));
     }
-    let stored_self = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+    let stored_self = le_u32(&raw[raw.len() - 4..])?;
     let computed_self = crc32c(&raw[..raw.len() - 4]);
     if stored_self != computed_self {
         return Err(DbError::Corruption(format!(
@@ -12087,7 +12119,7 @@ fn decode_section_crcs(raw: &[u8]) -> Result<BTreeMap<String, u32>> {
         )));
     }
     let payload = &raw[..raw.len() - 4];
-    let count = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let count = le_u32(&payload[4..8])? as usize;
     if count > 8192 {
         return Err(DbError::Corruption(
             "excessive section_crcs entry count in .tseg".into(),
@@ -12099,7 +12131,7 @@ fn decode_section_crcs(raw: &[u8]) -> Result<BTreeMap<String, u32>> {
         if pos + 2 > payload.len() {
             return Err(DbError::Corruption("truncated section_crcs name length".into()));
         }
-        let nlen = u16::from_le_bytes(payload[pos..pos + 2].try_into().unwrap()) as usize;
+        let nlen = le_u16(&payload[pos..pos + 2])? as usize;
         pos += 2;
         if pos + nlen + 4 > payload.len() {
             return Err(DbError::Corruption("truncated section_crcs entry".into()));
@@ -12108,7 +12140,7 @@ fn decode_section_crcs(raw: &[u8]) -> Result<BTreeMap<String, u32>> {
             .map_err(|_| DbError::Corruption("non-UTF8 name in section_crcs".into()))?
             .to_string();
         pos += nlen;
-        let crc = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap());
+        let crc = le_u32(&payload[pos..pos + 4])?;
         pos += 4;
         if out.insert(name, crc).is_some() {
             return Err(DbError::Corruption(
@@ -12237,7 +12269,7 @@ fn read_8(data: &[u8], pos: &mut usize) -> Result<[u8; 8]> {
     if end > data.len() {
         return Err(DbError::Corruption("unexpected EOF reading 8 bytes".into()));
     }
-    let arr: [u8; 8] = data[*pos..end].try_into().unwrap();
+    let arr: [u8; 8] = data[*pos..end].try_into().map_err(|_| DbError::Corruption("truncated u64 field in .tseg".into()))?;
     *pos = end;
     Ok(arr)
 }
@@ -12253,7 +12285,7 @@ fn read_u32_le(data: &[u8], pos: &mut usize) -> Result<u32> {
     if end > data.len() {
         return Err(DbError::Corruption("unexpected EOF reading u32".into()));
     }
-    let v = u32::from_le_bytes(data[*pos..end].try_into().unwrap());
+    let v = le_u32(&data[*pos..end])?;
     *pos = end;
     Ok(v)
 }
@@ -12456,7 +12488,7 @@ mod tests {
         Ok(())
     }
 
-    /// TRA-80: open-time replay of a delete verifies every legacy segment whose whole-file
+    /// open-time replay of a delete verifies every legacy segment whose whole-file
     /// CRC32C is still pending. A damaged zonemap that still decodes (empty user and trace
     /// Blooms) must fail the check with an error that names the file, instead of letting the
     /// replayed delete skip the segment. The intact legacy file is the control.
@@ -12986,7 +13018,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// TRA-414: a store that follows a shared `ObjectStoreManifest` refuses to re-encrypt its
+    /// a store that follows a shared `ObjectStoreManifest` refuses to re-encrypt its
     /// mounted plaintext cold segments for a TDE upgrade before writing anything, so no object
     /// that manifest lists is replaced or deleted and the store keeps its plaintext key state.
     #[test]

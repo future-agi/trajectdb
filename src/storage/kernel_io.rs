@@ -142,6 +142,8 @@ pub struct MmapRegion {
 // SAFETY: `MmapRegion` is an immutable `PROT_READ` mapping whose backing inode is held open or
 // guarded for the full lifetime of `MmapRegion`; concurrent read-only slices across threads are safe.
 unsafe impl Send for MmapRegion {}
+// SAFETY: `MmapRegion` exposes only immutable read-only slices over a `PROT_READ` mapping with no
+// interior mutability.
 unsafe impl Sync for MmapRegion {}
 
 impl MmapRegion {
@@ -350,6 +352,8 @@ pub fn hint_column_range_willneed(file: &File, offset: u64, len: u64) {
         return;
     }
     #[cfg(target_os = "linux")]
+    // SAFETY: `file` holds a live open fd and `offset`/`len` are clamped to `0..=i64::MAX`;
+    // `posix_fadvise` is a non-mutating kernel read-ahead advisory hint.
     unsafe {
         let _ = sys::posix_fadvise(
             file.as_raw_fd(),
@@ -370,6 +374,8 @@ pub fn hint_column_range_willneed(file: &File, offset: u64, len: u64) {
             ra_offset: offset.min(i64::MAX as u64) as i64,
             ra_count: len.min(i32::MAX as u64) as i32,
         };
+        // SAFETY: `file` holds a live open fd and `&adv` points to an initialized `Radvisory`
+        // matching Darwin's `struct radvisory` ABI for `F_RDADVISE`.
         unsafe {
             let _ = sys::fcntl(file.as_raw_fd(), F_RDADVISE, &adv as *const Radvisory);
         }
@@ -380,11 +386,13 @@ pub fn hint_column_range_willneed(file: &File, offset: u64, len: u64) {
 #[allow(unused_variables)]
 pub fn hint_segment_read(file: &File) {
     #[cfg(target_os = "linux")]
+    // SAFETY: `file` holds a live open fd; `posix_fadvise` over `[0, EOF)` is an advisory hint.
     unsafe {
         let _ = sys::posix_fadvise(file.as_raw_fd(), 0, 0, sys::POSIX_FADV_SEQUENTIAL);
         let _ = sys::posix_fadvise(file.as_raw_fd(), 0, 0, sys::POSIX_FADV_WILLNEED);
     }
     #[cfg(target_os = "macos")]
+    // SAFETY: `file` holds a live open fd; `F_RDAHEAD` takes an `int` flag (`1`) on Darwin.
     unsafe {
         let _ = sys::fcntl(file.as_raw_fd(), sys::F_RDAHEAD, 1);
     }
@@ -395,6 +403,7 @@ pub fn hint_segment_read(file: &File) {
 #[allow(unused_variables)]
 pub fn hint_drop_page_cache(file: &File) {
     #[cfg(target_os = "linux")]
+    // SAFETY: `file` holds a live open fd; `POSIX_FADV_DONTNEED` is a safe page-cache eviction hint.
     unsafe {
         let _ = sys::posix_fadvise(file.as_raw_fd(), 0, 0, sys::POSIX_FADV_DONTNEED);
     }
