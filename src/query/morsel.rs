@@ -488,6 +488,7 @@ where
     let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
     let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let any_policy = crate::cluster::multi_raft::current_raft_apply_any_policy();
     let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
@@ -526,6 +527,10 @@ where
                                                                     crate::cluster::apply_level::with_forwarded_apply_level(
                                                                         fwd_level,
                                                                         || {
+                                                                            let _any_policy_guard =
+                                                                                crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(
+                                                                                    any_policy,
+                                                                                );
                                                                             crate::query::executor::with_join_exact_int_agg_legacy(
                                                                                 join_legacy,
                                                                                 || {
@@ -569,6 +574,7 @@ where
     let v2_store_blocked = crate::storage::custom_tables::ct_compact_v2_store_blocked();
     let dt_legacy = crate::storage::custom_tables::legacy_ct_temporal_apply();
     let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+    let any_policy = crate::cluster::multi_raft::current_raft_apply_any_policy();
     let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
     let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
@@ -607,6 +613,10 @@ where
                                                                     crate::cluster::apply_level::with_forwarded_apply_level(
                                                                         fwd_level,
                                                                         || {
+                                                                            let _any_policy_guard =
+                                                                                crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(
+                                                                                    any_policy,
+                                                                                );
                                                                             crate::query::executor::with_join_exact_int_agg_legacy(
                                                                                 join_legacy,
                                                                                 || {

@@ -1267,7 +1267,7 @@ fn test_failed_cold_purge_in_ingest_spans_lww_switches_dedup_on_durably() {
     mark_reconciled(&dir);
 
     // Open with FaultyColdStore: mount succeeds, then fail data reads right before Phase 5b
-    // `purge_matching_pruned` runs on the cold segment during `ingest_spans_lww`!
+    // `purge_mounted_segments_with` runs on the cold segment during `ingest_spans_lww`!
     // Actually `ingest_spans_lww` reads the cold segment in Phase 3, so we test `ingest_spans_lww`
     // where Phase 5a succeeds and Phase 5b fails on cold delete — or simpler: fail cold read
     // via a custom ObjectStore that fails on the 2nd full read of the cold segment!
@@ -1295,7 +1295,7 @@ fn test_failed_cold_purge_in_ingest_spans_lww_switches_dedup_on_durably() {
         ) -> trajectdb::Result<Vec<u8>> {
             if self.after_open.load(Ordering::Acquire) {
                 // Phase 3 reads projected trace_id (0), span_id (1), and matched row group (2);
-                // Phase 5b `purge_matching_pruned` calls `read_all_spans()` starting at read #3!
+                // Phase 5b `purge_mounted_segments_with` calls `read_all_spans()` starting at read #3!
                 let n = self.reads_during_lww.fetch_add(1, Ordering::Relaxed);
                 if n >= 3 {
                     self.injected_errors.fetch_add(1, Ordering::Relaxed);

@@ -4,9 +4,10 @@
 //! - wide-integer Top-K ordering in DML subqueries,
 //! - derived-table JSON path merge refusal in DML subqueries,
 //! - SELECT projection alias filter pushdown in DML subqueries,
-//! - LIKE and regex operator rendering in stored definitions.
+//! - LIKE and regex operator rendering in stored definitions,
+//! - negative numeric parameters after `-` in prepared statements.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -15,9 +16,11 @@ use std::time::{Duration, Instant};
 
 use trajectdb::cluster::apply_level::{ApplyLevelScope, APPLY_LEVEL_MAX};
 use trajectdb::cluster::multi_raft::{
-    MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardGroupStatus, ShardRaftConfig,
+    MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ReplicatedPrincipal, ShardGroupStatus,
+    ShardRaftConfig,
 };
 use trajectdb::cluster::raft::RaftRole;
+use trajectdb::codec::base64::base64_encode;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::SpanId;
@@ -130,6 +133,69 @@ fn commit_sql(nodes: &[Option<Arc<MultiRaftClusterNode>>], sql: &str) -> u64 {
         assert!(
             Instant::now() < deadline,
             "failed to commit SQL: {sql} (last_err={last_err})"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn commit_http_write(
+    nodes: &[Option<Arc<MultiRaftClusterNode>>],
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let (leader_idx, _) = wait_for_leader(nodes, Duration::from_secs(6));
+        let group = nodes[leader_idx]
+            .as_ref()
+            .expect("leader present")
+            .shard_group(0)
+            .expect("shard 0 group");
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: base64_encode(body),
+            headers,
+            auth_token: None,
+            principal: Some(ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+                auth_method: "test".into(),
+            }),
+        };
+        let last_err = match group.propose_cmd_local(cmd, None) {
+            Ok(Ok((idx, term, n))) => {
+                match group.wait_for_commit(idx, term, n, Duration::from_secs(5)) {
+                    Ok(res) => {
+                        if let Some(status) = res.http_status {
+                            assert!(
+                                (200..300).contains(&status),
+                                "unexpected HTTP status {status} for {method} {path}: {:?}",
+                                res.http_body_b64
+                            );
+                        }
+                        return idx;
+                    }
+                    Err(e) => format!("wait_for_commit: {e:?}"),
+                }
+            }
+            Ok(Err(e)) => format!("propose inner: {e:?}"),
+            Err(e) => format!("propose outer: {e:?}"),
+        };
+        assert!(
+            Instant::now() < deadline,
+            "failed to commit HTTP write {method} {path} (last_err={last_err})"
         );
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -432,6 +498,28 @@ fn e2e_apply_level_3_rolling_upgrade_parity_and_adoption() {
         );
     }
 
+    // --- 6. Prepared DELETE with `-$1` and negative parameter at level 2 (v1.13.2 parity) ---
+    commit_sql(
+        &nodes,
+        "CREATE TABLE notes_neg_l2 (id Int64, seq Int64, base Int64, owner String) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO notes_neg_l2 VALUES (1, 5, 3, 'alice'), (2, 5, 3, 'bob'), (3, 3, 3, 'alice')",
+    );
+    commit_sql(
+        &nodes,
+        "PREPARE d_neg_l2 AS DELETE FROM notes_neg_l2 WHERE seq >= base-$1 AND owner = $2",
+    );
+    let idx = commit_sql(&nodes, "EXECUTE d_neg_l2(-1, 'alice')");
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert!(
+            query_ids(db, "notes_neg_l2").is_empty(),
+            "node {i}: at apply level 2, prepared DELETE with `-$1` and -1 must preserve v1.13.2 binding and empty notes_neg_l2"
+        );
+    }
+
     // --- Upgrade replica 3 to level 3: cluster must adopt level 3 ---
     if let Some(n3) = nodes[2].take() {
         n3.stop();
@@ -620,6 +708,146 @@ fn e2e_apply_level_3_rolling_upgrade_parity_and_adoption() {
         assert!(
             ren_err.is_err(),
             "apply level 3 must refuse RENAME COLUMN on column referenced by MV bracket subscript, got {ren_err:?}"
+        );
+    }
+
+    // At apply level 3, a fresh table and PREPARE (replica 3 restarted above) separate `-` from a
+    // negative numeric parameter across EXECUTE, -1.5, EXPLAIN ANALYZE EXECUTE, UPDATE,
+    // POST /api/v1/query, and replicated migrations on all three servers.
+    commit_sql(
+        &nodes,
+        "CREATE TABLE notes_neg_l3 (id Int64, seq Int64, base Int64, owner String) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO notes_neg_l3 VALUES (1, 5, 3, 'alice'), (2, 5, 3, 'bob'), (3, 3, 3, 'alice')",
+    );
+    commit_sql(
+        &nodes,
+        "PREPARE d_neg_l3 AS DELETE FROM notes_neg_l3 WHERE seq >= base-$1 AND owner = $2",
+    );
+    let idx = commit_sql(&nodes, "EXECUTE d_neg_l3(-1, 'alice')");
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert_eq!(
+            query_ids(db, "notes_neg_l3"),
+            vec![2, 3],
+            "node {i}: at apply level 3, EXECUTE d_neg_l3(-1, 'alice') must keep rows 2 and 3"
+        );
+    }
+
+    // Floating-point negative parameter (-1.5)
+    commit_sql(&nodes, "INSERT INTO notes_neg_l3 VALUES (1, 5, 3, 'alice')");
+    let idx = commit_sql(&nodes, "EXECUTE d_neg_l3(-1.5, 'alice')");
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert_eq!(
+            query_ids(db, "notes_neg_l3"),
+            vec![2, 3],
+            "node {i}: at apply level 3, EXECUTE d_neg_l3(-1.5, 'alice') must keep rows 2 and 3"
+        );
+    }
+
+    // EXPLAIN ANALYZE EXECUTE
+    commit_sql(&nodes, "INSERT INTO notes_neg_l3 VALUES (1, 5, 3, 'alice')");
+    let idx = commit_sql(&nodes, "EXPLAIN ANALYZE EXECUTE d_neg_l3(-1, 'alice')");
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert_eq!(
+            query_ids(db, "notes_neg_l3"),
+            vec![2, 3],
+            "node {i}: at apply level 3, EXPLAIN ANALYZE EXECUTE must keep rows 2 and 3"
+        );
+    }
+
+    // Prepared UPDATE with `qty-$1` and -5 updates only id=1 by +5.
+    commit_sql(
+        &nodes,
+        "CREATE TABLE stock_neg_l3 (id Int64, qty Int64) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_sql(&nodes, "INSERT INTO stock_neg_l3 VALUES (1, 10), (2, 20)");
+    commit_sql(
+        &nodes,
+        "PREPARE u_neg_l3 AS UPDATE stock_neg_l3 SET qty = qty-$1 WHERE id = $2",
+    );
+    let idx = commit_sql(&nodes, "EXECUTE u_neg_l3(-5, 1)");
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db
+            .query("SELECT id, qty FROM stock_neg_l3 ORDER BY id")
+            .expect("query stock_neg_l3")
+            .rows;
+        assert_eq!(
+            rows,
+            vec![
+                vec![JsonValue::Int(1), JsonValue::Int(15)],
+                vec![JsonValue::Int(2), JsonValue::Int(20)],
+            ],
+            "node {i}: at apply level 3, prepared UPDATE with -5 must add 5 to row 1 only"
+        );
+    }
+
+    // POST /api/v1/query via ApplyLocalHttpWrite
+    commit_sql(
+        &nodes,
+        "CREATE TABLE notes_neg_http_l3 (id Int64, seq Int64, base Int64, owner String) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO notes_neg_http_l3 VALUES (1, 5, 3, 'alice'), (2, 5, 3, 'bob'), (3, 3, 3, 'alice')",
+    );
+    commit_http_write(
+        &nodes,
+        "POST",
+        "/api/v1/query",
+        "",
+        br#"{"query":"PREPARE d_neg_http_l3 AS DELETE FROM notes_neg_http_l3 WHERE seq >= base-$1 AND owner = $2"}"#,
+    );
+    let idx = commit_http_write(
+        &nodes,
+        "POST",
+        "/api/v1/query",
+        "",
+        br#"{"query":"EXECUTE d_neg_http_l3(-1, 'alice')"}"#,
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert_eq!(
+            query_ids(db, "notes_neg_http_l3"),
+            vec![2, 3],
+            "node {i}: at apply level 3, POST /api/v1/query EXECUTE must keep rows 2 and 3"
+        );
+    }
+
+    // Replicated migration at level 3 via POST /api/v1/admin/migrations/record
+    commit_sql(
+        &nodes,
+        "CREATE TABLE notes_neg_mig_l3 (id Int64, seq Int64, base Int64, owner String) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO notes_neg_mig_l3 VALUES (1, 5, 3, 'alice'), (2, 5, 3, 'bob'), (3, 3, 3, 'alice')",
+    );
+    let idx = commit_http_write(
+        &nodes,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        "",
+        br#"{
+            "version": "20261227_01",
+            "name": "prepared_negative_param_l3",
+            "statements": [
+                "PREPARE d_neg_mig_l3 AS DELETE FROM notes_neg_mig_l3 WHERE seq >= base-$1 AND owner = $2",
+                "EXECUTE d_neg_mig_l3(-1, 'alice')"
+            ]
+        }"#,
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        assert_eq!(
+            query_ids(db, "notes_neg_mig_l3"),
+            vec![2, 3],
+            "node {i}: at apply level 3, replicated migration EXECUTE must keep rows 2 and 3"
         );
     }
 
@@ -896,6 +1124,15 @@ fn e2e_standalone_migration_uses_level_3_rules() {
     // `trajectdb migrate up` (`apply_migrations_dir`) runs inside replicated apply without a
     // Multi-Raft shard apply level (`scoped_apply_level() == None`). Standalone migrations MUST
     // execute under level 3 rules (NOT fall back to level-1/2 legacy rules)!
+    db.query(
+        "CREATE TABLE notes_mig (id Int64, seq Int64, base Int64, owner String) ENGINE = MergeTree ORDER BY id",
+    )
+    .expect("create notes_mig");
+    db.query(
+        "INSERT INTO notes_mig VALUES (1, 5, 3, 'alice'), (2, 5, 3, 'bob'), (3, 3, 3, 'alice')",
+    )
+    .expect("insert notes_mig");
+
     let mig_dir = dir.join("migrations");
     fs::create_dir_all(&mig_dir).expect("create migrations dir");
     fs::write(
@@ -905,10 +1142,16 @@ fn e2e_standalone_migration_uses_level_3_rules() {
          CREATE TABLE mig_like (id Int64, tag String, flag Int64 MATERIALIZED (tag LIKE 'a%')) ENGINE = MergeTree ORDER BY id;\n",
     )
     .expect("write migration file");
+    fs::write(
+        mig_dir.join("0002_prepared_negative_param.sql"),
+        "PREPARE d_mig AS DELETE FROM notes_mig WHERE seq >= base-$1 AND owner = $2;\n\
+         EXECUTE d_mig(-1, 'alice');\n",
+    )
+    .expect("write prepared negative param migration file");
     let applied = db
         .apply_migrations_dir(&mig_dir, None)
         .expect("standalone apply_migrations_dir must succeed");
-    assert_eq!(applied.len(), 1);
+    assert_eq!(applied.len(), 2);
 
     let qr = db
         .query("SELECT r, countMerge(c) AS cnt FROM mv_mig_pop GROUP BY r ORDER BY r ASC")
@@ -938,6 +1181,12 @@ fn e2e_standalone_migration_uses_level_3_rules() {
     assert!(
         flag_expr.contains("LIKE"),
         "standalone migration must preserve LIKE in expr_to_sql, got '{flag_expr}'"
+    );
+
+    assert_eq!(
+        query_ids(&db, "notes_mig"),
+        vec![2, 3],
+        "standalone migration with PREPARE + EXECUTE (-1) must leave rows 2 and 3"
     );
 
     drop(db);

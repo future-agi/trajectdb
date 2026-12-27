@@ -34,7 +34,7 @@ pub(super) struct SpanDeletePlan<'a> {
     pub(super) ids: &'a mut HashSet<[u8; 24]>,
     pub(super) frames: Vec<Vec<u8>>,
     pub(super) current: Vec<u8>,
-    pub(super) local_actions: Vec<(u64, Vec<u32>, bool)>,
+    pub(super) local_actions: Vec<(u64, PathBuf, Vec<u32>, bool)>,
     pub(super) prev_journal_snap: Option<IvfExclusionSnapshot>,
 }
 
@@ -285,15 +285,15 @@ impl<'a> SpanDelete<'a> {
                     Ok(())
                 })?;
                 if !rows.is_empty() {
-                    actions.push((seg.zonemap.segment_id, rows));
+                    actions.push((seg.zonemap.segment_id, seg.path.clone(), rows));
                 }
                 Ok((kept, dropped))
             },
             |ids| record_ivf_exclusions_durable(data_dir, ids, &HashSet::new(), key_ring),
         )?;
         // Even a fully deleted file can still be pinned by a CoW branch.
-        for (id, rows) in actions {
-            columnar.soft_delete_rows_in_segment(id, &rows)?;
+        for (id, path, rows) in actions {
+            columnar.soft_delete_rows_in_segment_by_path(id, &path, &rows)?;
         }
         Ok(())
     }

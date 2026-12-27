@@ -979,11 +979,14 @@ pub fn bind_prepared_params(template: &str, params: &[String]) -> Result<String>
             };
             // A `-` before the placeholder must not merge with a negative literal into a `--`
             // line comment (`end_ns-$1` with `-1` binds as `end_ns- -1`). A literal never starts
-            // with `*`, so no `/*` can form. A statement applied from a replicated log binds as
-            // older binaries did, so a committed entry applies the same way on every replica.
+            // with `*`, so no `/*` can form. Multi-Raft entries below level 3 keep the earlier
+            // unspaced binding so mixed-version replicas run the same SQL text; direct statements,
+            // standalone migrations, and level-3 entries insert the space.
             if out.ends_with('-')
                 && safe_lit.starts_with('-')
-                && !crate::engine::in_replicated_apply()
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_PREPARED_NEGATIVE_PARAM,
+                )
             {
                 push_bounded_sql(&mut out, " ")?;
             }
@@ -2001,6 +2004,67 @@ mod tests {
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_bind_negative_param_follows_apply_level_3() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_PREPARED_NEGATIVE_PARAM};
+        use crate::engine::ReplicatedApplyGuard;
+
+        assert_eq!(LEVEL_PREPARED_NEGATIVE_PARAM, 3);
+
+        // Standalone migrations enter ReplicatedApplyGuard without an ApplyLevelScope and
+        // must separate `-` from a negative numeric parameter immediately.
+        {
+            let _rep = ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                "SELECT 1- -5",
+                "ReplicatedApplyGuard without ApplyLevelScope must insert space"
+            );
+            {
+                let _l1 = ApplyLevelScope::enter(1);
+                assert_eq!(
+                    bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                    "SELECT 1--5",
+                    "apply level 1 under ReplicatedApplyGuard must preserve unspaced binding"
+                );
+            }
+            {
+                let _l2 = ApplyLevelScope::enter(2);
+                assert_eq!(
+                    bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                    "SELECT 1--5",
+                    "apply level 2 under ReplicatedApplyGuard must preserve unspaced binding"
+                );
+            }
+            {
+                let _l3 = ApplyLevelScope::enter(LEVEL_PREPARED_NEGATIVE_PARAM);
+                assert_eq!(
+                    bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                    "SELECT 1- -5",
+                    "apply level 3 under ReplicatedApplyGuard must insert space"
+                );
+            }
+        }
+
+        // Leader pre-checks enter ApplyLevelScope without ReplicatedApplyGuard.
+        {
+            let _l2 = ApplyLevelScope::enter(2);
+            assert_eq!(
+                bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                "SELECT 1--5",
+                "ApplyLevelScope(2) alone must preserve unspaced binding"
+            );
+        }
+        {
+            let _l3 = ApplyLevelScope::enter(LEVEL_PREPARED_NEGATIVE_PARAM);
+            assert_eq!(
+                bind_prepared_params("SELECT 1-$1", &["-5".into()]).unwrap(),
+                "SELECT 1- -5",
+                "ApplyLevelScope(3) alone must insert space"
+            );
+        }
     }
 
     #[test]

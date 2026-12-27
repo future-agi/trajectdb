@@ -13035,6 +13035,10 @@ pub struct CustomTableSchema {
     /// Per-`col_id` `write_seq` cutoffs recorded by `CLEAR COLUMN`: rows with
     /// `write_seq < cleared_seq` read as default/null.
     pub col_cleared_before_seq: BTreeMap<u32, u64>,
+    /// `col_id`s of columns modified from `JSON` (including `Nullable(JSON)`) to a
+    /// non-`JSON` type at or above [`crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE`],
+    /// so readers and filters still reconstruct shredded sub-columns from older segments.
+    pub json_fields_col_ids: BTreeSet<u32>,
     /// When `true` (default), undeclared top-level keys on `insert_rows` are
     /// preserved in the row & stored in `EXTRA_COL_ID` in `.ctseg`, and can be
     /// promoted into typed columns via `ADD COLUMN`.
@@ -13079,6 +13083,7 @@ impl CustomTableSchema {
             next_col_id: 1,
             dropped_col_ids: Vec::new(),
             col_cleared_before_seq: BTreeMap::new(),
+            json_fields_col_ids: BTreeSet::new(),
             allow_extra_columns: true,
             database: "default".to_string(),
             partition_by: None,
@@ -13177,6 +13182,11 @@ impl CustomTableSchema {
             }
         }
         for &id in self.col_cleared_before_seq.keys() {
+            if id > max_id && id < WRITE_SEQ_COL_ID {
+                max_id = id;
+            }
+        }
+        for &id in &self.json_fields_col_ids {
             if id > max_id && id < WRITE_SEQ_COL_ID {
                 max_id = id;
             }
@@ -13583,6 +13593,17 @@ impl CustomTableSchema {
             }
             m.insert("col_cleared_before_seq".into(), JsonValue::Object(cleared));
         }
+        if !self.json_fields_col_ids.is_empty() {
+            m.insert(
+                "json_fields_col_ids".into(),
+                JsonValue::Array(
+                    self.json_fields_col_ids
+                        .iter()
+                        .map(|&id| JsonValue::Int(id as i64))
+                        .collect(),
+                ),
+            );
+        }
         m.insert(
             "allow_extra_columns".into(),
             JsonValue::Bool(self.allow_extra_columns),
@@ -13700,6 +13721,15 @@ impl CustomTableSchema {
                 }
             }
         }
+        let json_fields_col_ids: BTreeSet<u32> = v
+            .get("json_fields_col_ids")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let allow_extra_columns = v
             .get("allow_extra_columns")
             .and_then(|x| x.as_bool())
@@ -13779,6 +13809,7 @@ impl CustomTableSchema {
             next_col_id,
             dropped_col_ids,
             col_cleared_before_seq,
+            json_fields_col_ids,
             allow_extra_columns,
             database,
             partition_by,
@@ -18176,6 +18207,11 @@ impl CustomTableStore {
             .is_some_and(|st| st.schema.database_name().eq_ignore_ascii_case(database)))
     }
 
+    /// Return `true` if a custom table with the exact name `name` already exists in any database.
+    pub(crate) fn has_table_exact(&self, name: &str) -> Result<bool> {
+        Ok(self.tables.lookup(name, false)?.is_some())
+    }
+
     /// Pre-check ownership rules for `CREATE TABLE [IF NOT EXISTS]` without mutating
     /// the catalog (used by Multi-Raft leaders before proposing `ExecuteDdl`).
     pub(crate) fn check_create_owner_precheck(
@@ -18435,6 +18471,36 @@ impl CustomTableStore {
             guard.values().map(|s| s.schema.clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// Return `(name, table_uuid)` for every custom table, sorted by `(name, table_uuid)`,
+    /// without cloning full schemas.
+    pub(crate) fn table_name_uuids(&self) -> Result<Vec<(String, String)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<(String, String)> = guard
+            .values()
+            .map(|s| (s.schema.name.clone(), s.schema.table_uuid.clone()))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Return `(table_uuid, schema_version)` for the already-resolved exact custom table name,
+    /// or `Ok(None)` if not registered.
+    pub(crate) fn table_uuid_and_schema_version_exact(
+        &self,
+        actual_name: &str,
+    ) -> Result<Option<(String, u64)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard
+            .get(actual_name)
+            .map(|st| (st.schema.table_uuid.clone(), st.schema.schema_version)))
     }
 
     /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
@@ -35324,6 +35390,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&col.name)?;
         let kr = self.key_ring_clone();
         if self
@@ -35404,6 +35471,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -35529,6 +35597,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -35554,10 +35623,19 @@ impl CustomTableStore {
         let col = &mut state.schema.columns[idx];
         let col_id = col.col_id;
         let type_changed = col.col_type != new_type;
+        let mark_json_fields =
+            matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json)
+                && !matches!(unwrap_custom_col_type_ct(&new_type), CustomColType::Json)
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_JSON_TYPE_CHANGE,
+                );
         col.col_type = new_type;
         if new_default.is_some() || new_default_expr.is_some() {
             col.default_value = new_default;
             col.default_expr = new_default_expr;
+        }
+        if mark_json_fields {
+            state.schema.json_fields_col_ids.insert(col_id);
         }
         if type_changed {
             let new_col_type = &state.schema.columns[idx].col_type;
@@ -35605,6 +35683,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(new_name)?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
@@ -35729,6 +35808,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -36393,6 +36473,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(old_name)?;
         validate_identifier(new_name)?;
         self.ensure_not_unavailable(old_name, "RENAME TABLE")?;
@@ -39014,6 +39095,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&index.name)?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
@@ -39049,6 +39131,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39104,6 +39187,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -39193,6 +39277,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         validate_identifier(&projection.name)?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
@@ -39233,6 +39318,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39271,6 +39357,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let _publish_guard = self
             .publish_gate
@@ -39355,6 +39442,7 @@ impl CustomTableStore {
         caller_tenant: Option<&str>,
         clickhouse: bool,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let trimmed = ttl_expr.trim();
         if trimmed.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -39385,6 +39473,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -39410,6 +39499,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let key_trimmed = key.trim();
         if key_trimmed.is_empty() {
             return Err(DbError::InvalidArgument(
@@ -39447,6 +39537,7 @@ impl CustomTableStore {
         is_admin: bool,
         caller_tenant: Option<&str>,
     ) -> Result<()> {
+        self.ensure_master_unlocked_for_catalog_persist()?;
         let lease = self.tables.lease(table, false)?;
         let mut guard = lease.edit(table)?;
         let state = &mut *guard;
@@ -41545,6 +41636,45 @@ impl CustomTableStore {
         self.persist_entry_with_staging(state, Some(previous), staging_id)
     }
 
+    /// Re-persist the current in-memory catalog entry of `table` after an interrupted migration
+    /// `ALTER TABLE` action finishes on retry. Refuses when a configured master `KeyRing` is
+    /// locked so a plaintext catalog record is never written into an encrypted store.
+    pub(crate) fn repersist_catalog_entry(&self, table: &str) -> Result<()> {
+        let lease = self.tables.lease(table, false)?;
+        let guard = lease.edit(table)?;
+        if self
+            .key_ring_clone()
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            guard.discard();
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
+        let res = self.persist_entry(&guard, None);
+        guard.discard();
+        res?;
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
+    }
+
+    /// Fail closed before taking a table lease or mutating in-memory schema state when the
+    /// configured master KeyRing is locked so catalog-writing ALTER operations never leave an
+    /// unpersisted schema change in memory on retry.
+    fn ensure_master_unlocked_for_catalog_persist(&self) -> Result<()> {
+        if self
+            .key_ring_clone()
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn persist_entry_with_staging(
         &self,
         state: &TableState,
@@ -41555,6 +41685,11 @@ impl CustomTableStore {
         item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
         let path = self.root_dir.join("catalog.json");
         let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
         if !path.try_exists()? {
             let mut root = BTreeMap::new();
             root.insert("version".into(), JsonValue::Int(2));
@@ -41636,11 +41771,17 @@ impl CustomTableStore {
                 }
             }
         }
+        let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to checkpoint custom table catalog".into(),
+            ));
+        }
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(2));
         root.insert("tables".into(), JsonValue::Array(entries));
         self.catalog_log.checkpoint(
-            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", self.key_ring_clone().as_ref(),
+            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", kr.as_ref(),
         )
     }
 }
@@ -44042,6 +44183,49 @@ fn finish_staged_rename_in(
     Ok(())
 }
 
+/// Returns `true` when `dir` folds ASCII letter case on path lookup (for example Windows NTFS
+/// without per-directory case sensitivity, or default macOS APFS). Performs no writes and works on
+/// read-only directories.
+fn dir_is_case_folding(dir: &Path) -> Result<bool> {
+    let mut names: Vec<String> = Vec::new();
+    let mut folded: HashSet<String> = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // Two distinct directory entries with the same ASCII-lowercase spelling can only coexist
+        // in a case-sensitive directory.
+        if !folded.insert(name.to_ascii_lowercase()) {
+            return Ok(false);
+        }
+        names.push(name);
+    }
+    // Every entry has a unique ASCII-lowercase spelling, so toggling the first ASCII letter of any
+    // alphabetic entry produces a name absent from `read_dir`; if path lookup still finds it, the
+    // directory folds ASCII case.
+    for name in &names {
+        let mut alt = String::with_capacity(name.len());
+        let mut toggled = false;
+        for ch in name.chars() {
+            if !toggled && ch.is_ascii_alphabetic() {
+                alt.push(if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+                toggled = true;
+            } else {
+                alt.push(ch);
+            }
+        }
+        if toggled {
+            return Ok(dir.join(alt).try_exists()?);
+        }
+    }
+    Ok(false)
+}
+
 /// Finish, at open and before any table loads, the file work of renames whose catalog record
 /// committed before a crash. `pairs` are the rename records above the catalog checkpoint in
 /// log order, so a chain `a -> b`, `b -> c` is redone step by step.
@@ -44075,13 +44259,44 @@ fn recover_interrupted_renames(
     entries: &mut Vec<(CustomTableSchema, u64)>,
     unavailable: &mut HashMap<String, (String, JsonValue)>,
 ) -> Result<HashMap<String, String>> {
+    let case_folding = dir_is_case_folding(root_dir)?;
+    recover_interrupted_renames_with_case_folding(
+        root_dir,
+        pairs,
+        entries,
+        unavailable,
+        case_folding,
+    )
+}
+
+fn recover_interrupted_renames_with_case_folding(
+    root_dir: &Path,
+    pairs: &[super::catalog_log::ReplayedRename],
+    entries: &mut Vec<(CustomTableSchema, u64)>,
+    unavailable: &mut HashMap<String, (String, JsonValue)>,
+    case_folding: bool,
+) -> Result<HashMap<String, String>> {
+    let same_path_name = |a: &str, b: &str| {
+        if case_folding {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let path_key = |name: &str| -> String {
+        if case_folding {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_owned()
+        }
+    };
     let mut held: HashSet<String> = HashSet::new();
     let mut reserved: HashMap<String, String> = HashMap::new();
     let mut preserved_staging: HashSet<String> = HashSet::new();
     for (idx, rename) in pairs.iter().enumerate() {
         let from = rename.from.as_str();
         let to = rename.to.as_str();
-        if !rename.live || held.contains(from) || held.contains(to) {
+        if !rename.live || held.contains(&path_key(from)) || held.contains(&path_key(to)) {
             continue;
         }
         let later = &pairs[idx + 1..];
@@ -44091,19 +44306,23 @@ fn recover_interrupted_renames(
                 last = next.to.as_str();
             }
         }
-        let listed = |name: &str| {
-            entries.iter().any(|(s, _)| s.name == name)
-                || unavailable.contains_key(&name.to_ascii_lowercase())
-        };
-        if !listed(last) {
+        let last_listed = entries.iter().any(|(s, _)| s.name == last)
+            || unavailable.contains_key(&last.to_ascii_lowercase());
+        if !last_listed {
             // No catalog entry reaches these files any more; leave them alone.
             continue;
         }
-        let from_listed =
-            listed(from) || later.iter().any(|next| next.from == from || next.to == from);
+        // On a case-folding volume, a later table or rename whose name differs from `from` only in
+        // ASCII letter case aliases `from`'s on-disk paths and therefore owns them (the earlier
+        // rename had already moved its files before that later table could be created or renamed).
+        let from_listed = entries.iter().any(|(s, _)| same_path_name(&s.name, from))
+            || unavailable.contains_key(&from.to_ascii_lowercase())
+            || later
+                .iter()
+                .any(|next| same_path_name(&next.from, from) || same_path_name(&next.to, from));
         let mut keep_staging_on_conflict = false;
         let res = if let Some(expected_token) = rename.staging_id.as_deref() {
-            let later_onto_to = later.iter().any(|next| next.to == to);
+            let later_onto_to = later.iter().any(|next| same_path_name(&next.to, to));
             let staging_dir = rename_staging_dir_in(root_dir, to);
             let token_matches = !later_onto_to
                 && staging_dir.try_exists()?
@@ -44146,7 +44365,8 @@ fn recover_interrupted_renames(
                 }
             }
         } else if from_listed {
-            // A later table named `from` owns those paths.
+            // A later table named `from` (or aliasing `from` on a case-folding volume) owns those
+            // paths.
             continue;
         } else {
             // In-place (plaintext) renames never stage `.rename-<to>`.
@@ -44166,15 +44386,15 @@ fn recover_interrupted_renames(
                     unavailable.insert(last.to_ascii_lowercase(), (reason, JsonValue::Object(item)));
                 }
                 if keep_staging_on_conflict {
-                    preserved_staging.insert(to.to_owned());
+                    preserved_staging.insert(path_key(to));
                 }
-                held.insert(from.to_owned());
-                held.insert(to.to_owned());
-                held.insert(last.to_owned());
+                held.insert(path_key(from));
+                held.insert(path_key(to));
+                held.insert(path_key(last));
                 // The paths of `from` (and of `to`, inside a chain) can hold the rows of `last`,
                 // and no catalog entry names them: reserve them against CREATE and RENAME.
                 for name in [from, to] {
-                    let catalogued = entries.iter().any(|(s, _)| s.name == name)
+                    let catalogued = entries.iter().any(|(s, _)| same_path_name(&s.name, name))
                         || unavailable.contains_key(&name.to_ascii_lowercase());
                     if !catalogued {
                         reserved.insert(name.to_ascii_lowercase(), last.to_owned());
@@ -44190,7 +44410,7 @@ fn recover_interrupted_renames(
         let Some(target) = file_name.to_str().and_then(|n| n.strip_prefix(".rename-")) else {
             continue;
         };
-        if preserved_staging.contains(target) || !entry.file_type()?.is_dir() {
+        if preserved_staging.contains(&path_key(target)) || !entry.file_type()?.is_dir() {
             continue;
         }
         // Any remaining `.rename-<target>` directory has no matching committed rename holding
@@ -44541,6 +44761,143 @@ mod rename_recovery_tests {
         assert_eq!(fs::read(ct_dir.join("a.wal")).unwrap(), b"rows of b");
         store.create_table(table("fresh").0, false).unwrap();
         drop(store);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `RENAME TABLE Events TO events_v2`, then `CREATE TABLE events`: on a case-folding volume,
+    /// `events` aliases `Events`'s on-disk paths, so reopening before a catalog checkpoint must
+    /// keep `events_v2` available rather than treating `events`'s files as an interrupted rename.
+    /// On a case-sensitive volume, `Events` and `events` are distinct paths so an interrupted
+    /// `Events -> events_v2` still moves `Events` when `events` is a separate table.
+    #[test]
+    fn case_folding_reused_source_name_keeps_renamed_table_available() {
+        // Case-folding volume: `Events` on disk aliases live catalog table `events`.
+        let root_cf = scratch("case_fold_reuse");
+        write_table_files(&root_cf, "Events", b"rows of events");
+        write_table_files(&root_cf, "events_v2", b"rows of events_v2");
+        let pairs = [pair("Events", "events_v2")];
+        let mut entries = vec![table("events"), table("events_v2")];
+        let mut unavailable = HashMap::new();
+        let reserved = recover_interrupted_renames_with_case_folding(
+            &root_cf,
+            &pairs,
+            &mut entries,
+            &mut unavailable,
+            true,
+        )
+        .unwrap();
+        assert!(reserved.is_empty(), "{reserved:?}");
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(fs::read(root_cf.join("Events").join("seg.bin")).unwrap(), b"rows of events");
+        assert_eq!(
+            fs::read(root_cf.join("events_v2").join("seg.bin")).unwrap(),
+            b"rows of events_v2"
+        );
+        let _ = fs::remove_dir_all(&root_cf);
+
+        // Case-sensitive volume: `Events` and `events` are separate directories; interrupted
+        // `Events -> events_v2` must still move `Events` to `events_v2` without touching `events`.
+        let root_cs = scratch("case_sens_reuse");
+        write_table_files(&root_cs, "Events", b"rows of events_v2");
+        if !dir_is_case_folding(&root_cs).unwrap() {
+            write_table_files(&root_cs, "events", b"rows of events");
+            let mut entries_cs = vec![table("events"), table("events_v2")];
+            let mut unavail_cs = HashMap::new();
+            let res_cs = recover_interrupted_renames_with_case_folding(
+                &root_cs,
+                &pairs,
+                &mut entries_cs,
+                &mut unavail_cs,
+                false,
+            )
+            .unwrap();
+            assert!(res_cs.is_empty(), "{res_cs:?}");
+            assert!(unavail_cs.is_empty(), "{unavail_cs:?}");
+            assert!(!root_cs.join("Events").exists());
+            assert_eq!(
+                fs::read(root_cs.join("events_v2").join("seg.bin")).unwrap(),
+                b"rows of events_v2"
+            );
+            assert_eq!(
+                fs::read(root_cs.join("events").join("seg.bin")).unwrap(),
+                b"rows of events"
+            );
+        }
+        let _ = fs::remove_dir_all(&root_cs);
+    }
+
+    /// Two-hop case change (`events -> events_tmp -> Events`) and chained case-reused rename
+    /// (`Events -> events_v2`, `CREATE TABLE events`, `events -> events_v3`) recover cleanly on
+    /// case-folding volumes for both plaintext and encrypted renames.
+    #[test]
+    fn case_folding_two_hop_case_rename_and_chained_reuse_recover_cleanly() {
+        // 1. Completed plaintext + encrypted two-hop rename `events -> events_tmp -> Events`:
+        //    `events` on disk is actually the final `Events` directory and must not be moved back
+        //    to `events_tmp`.
+        let root_2hop = scratch("case_fold_2hop");
+        write_table_files(&root_2hop, "events", b"final Events rows");
+        let pairs_2hop = [
+            pair("events", "events_tmp"),
+            staged_pair("events_tmp", "Events", "tok-2hop"),
+        ];
+        let mut entries = vec![table("Events")];
+        let mut unavailable = HashMap::new();
+        let reserved = recover_interrupted_renames_with_case_folding(
+            &root_2hop,
+            &pairs_2hop,
+            &mut entries,
+            &mut unavailable,
+            true,
+        )
+        .unwrap();
+        assert!(reserved.is_empty(), "{reserved:?}");
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            fs::read(root_2hop.join("events").join("seg.bin")).unwrap(),
+            b"final Events rows"
+        );
+        assert!(!root_2hop.join("events_tmp").exists());
+        let _ = fs::remove_dir_all(&root_2hop);
+
+        // 2. `Events -> events_v2`, `CREATE TABLE events`, `events -> events_v3` interrupted
+        //    before moving `events` to `events_v3`: first pair skips, second pair moves `events`.
+        let root_chain = scratch("case_fold_chain_reuse");
+        write_table_files(&root_chain, "events", b"rows of events_v3");
+        write_table_files(&root_chain, "events_v2", b"rows of events_v2");
+        let pairs_chain = [pair("Events", "events_v2"), pair("events", "events_v3")];
+        let mut entries_c = vec![table("events_v2"), table("events_v3")];
+        let mut unavailable_c = HashMap::new();
+        let reserved_c = recover_interrupted_renames_with_case_folding(
+            &root_chain,
+            &pairs_chain,
+            &mut entries_c,
+            &mut unavailable_c,
+            true,
+        )
+        .unwrap();
+        assert!(reserved_c.is_empty(), "{reserved_c:?}");
+        assert!(unavailable_c.is_empty(), "{unavailable_c:?}");
+        assert_eq!(entries_c.len(), 2);
+        assert!(!root_chain.join("events").exists());
+        assert_eq!(
+            fs::read(root_chain.join("events_v2").join("seg.bin")).unwrap(),
+            b"rows of events_v2"
+        );
+        assert_eq!(
+            fs::read(root_chain.join("events_v3").join("seg.bin")).unwrap(),
+            b"rows of events_v3"
+        );
+        let _ = fs::remove_dir_all(&root_chain);
+    }
+
+    #[test]
+    fn dir_is_case_folding_matches_filesystem_probe() {
+        let root = scratch("case_fold_probe");
+        fs::write(root.join("Probe"), b"1").unwrap();
+        let expected = root.join("probe").exists();
+        assert_eq!(dir_is_case_folding(&root).unwrap(), expected);
         let _ = fs::remove_dir_all(&root);
     }
 }
@@ -71506,6 +71863,36 @@ fn filter_segment_surviving_rows(
                         if active_indices.is_empty() {
                             return Ok(Vec::new());
                         }
+                        if schema.json_fields_col_ids.contains(&col_def.col_id)
+                            && seg.json_subcols.keys().any(|(pid, _)| *pid == col_def.col_id)
+                        {
+                            let mut req_names = HashSet::with_capacity(1);
+                            req_names.insert(col_def.name.clone());
+                            let mut local_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+                            let rows = read_segment_rows_selected(
+                                file,
+                                seg,
+                                schema,
+                                &active_indices,
+                                Some(&req_names),
+                                false,
+                                &mut local_cache,
+                                key_ring,
+                                block_cache,
+                            )?;
+                            let mut next = Vec::with_capacity(active_indices.len());
+                            for ((_, row), row_idx) in rows.into_iter().zip(active_indices) {
+                                let effective = row.get(&col_def.name).unwrap_or(&JsonValue::Null);
+                                if group.ops.iter().all(|op| op.matches_json(effective)) {
+                                    next.push(row_idx);
+                                    if group_limit == Some(next.len()) {
+                                        break;
+                                    }
+                                }
+                            }
+                            surviving = Some(next);
+                            continue;
+                        }
                         if !raw_cache.contains_key(&col_def.col_id)
                             && let Some(loaded) = read_ctseg_single_raw_block(
                                 file,
@@ -75880,14 +76267,12 @@ fn read_segment_rows_selected_ctx(
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             need_extra = true;
@@ -126807,14 +127192,12 @@ fn read_segment_rows_evolved_opts(
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             // Newly added column might promote a matching key from `__extra`!
@@ -127035,14 +127418,12 @@ where
         }
         if seg.cols_by_id.contains_key(&col.col_id) {
             req_col_ids.push(col.col_id);
-            if matches!(unwrap_custom_col_type_ct(&col.col_type), CustomColType::Json) {
-                let subcols = seg_jshred_subcols_for_parent(seg, col.col_id);
-                if !subcols.is_empty() {
-                    for &(_, scid) in &subcols {
-                        req_col_ids.push(scid);
-                    }
-                    jshred_parents.push((col.col_id, subcols));
+            let subcols = seg_jshred_subcols_for_col(seg, schema, col);
+            if !subcols.is_empty() {
+                for &(_, scid) in &subcols {
+                    req_col_ids.push(scid);
                 }
+                jshred_parents.push((col.col_id, subcols));
             }
         } else if seg.cols_by_id.contains_key(&EXTRA_COL_ID) {
             need_extra = true;
@@ -131217,11 +131598,13 @@ pub(crate) fn scrub_custom_tables_dir(
         corruptions_found,
         &mut ignored_shredded,
         cancel,
+        None,
     )
 }
 
 /// Scrub every custom table under `data_dir/custom_tables/`, recognizing columns whose named
 /// encryption key is recorded as retired in the authenticated erasure ledger.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scrub_custom_tables_dir_with_shredded(
     data_dir: &Path,
     key_ring: Option<&KeyRing>,
@@ -131230,7 +131613,15 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     corruptions_found: &mut Vec<String>,
     shredded_columns: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
+    deadline: Option<std::time::Instant>,
 ) -> bool {
+    let is_stopped = || {
+        cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire))
+            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+    };
+    if is_stopped() {
+        return true;
+    }
     let custom_root = data_dir.join("custom_tables");
     let entries = match fs::read_dir(&custom_root) {
         Ok(rd) => rd,
@@ -131279,7 +131670,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
     root_items.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (fname, path) in root_items {
-        if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+        if is_stopped() {
             return true;
         }
         if fname.contains(".corrupt.") {
@@ -131372,7 +131763,7 @@ pub(crate) fn scrub_custom_tables_dir_with_shredded(
 
         let schema_opt = schemas_by_table.get(&table_name);
         for (seg_id, seg_path) in ctsegs {
-            if cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire)) {
+            if is_stopped() {
                 return true;
             }
             *segments_checked += 1;
@@ -131448,12 +131839,20 @@ fn atomic_write_bytes_with_sync_dir(path: &Path, bytes: &[u8], do_sync_dir: bool
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-    {
+    let write_res: std::io::Result<()> = (|| {
         let mut f = File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     if do_sync_dir && let Some(parent) = path.parent() {
         let _ = crate::storage::kernel_io::sync_dir(parent);
     }
@@ -159479,6 +159878,191 @@ mod fdbp_storage_compact_tests {
             )
             .is_err()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_modify_column_below_level3_and_single_statement_recovery() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JSON_TYPE_CHANGE};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        for level in [1u32, 2u32] {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb_json_mod_lvl{level}_recover_{}",
+                crate::SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+                    .unwrap();
+                db.query(
+                    r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+                )
+                .unwrap();
+
+                // ALTER below level 3 must not mark json_fields_col_ids and must omit the key.
+                with_raft_apply_entry_for_test(1, 10, || {
+                    let _scope = ApplyLevelScope::enter(level);
+                    db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+                });
+                let schema = db.custom_tables().describe_table("t").unwrap();
+                assert!(
+                    schema.json_fields_col_ids.is_empty(),
+                    "level {level} ALTER must leave json_fields_col_ids empty"
+                );
+                assert!(
+                    schema.to_json().get("json_fields_col_ids").is_none(),
+                    "empty json_fields_col_ids must be omitted from schema JSON"
+                );
+
+                // Reading at level 3 keeps v1.13.2 unmarked behavior (residual only).
+                with_raft_apply_entry_for_test(1, 11, || {
+                    let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                    let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(rows[0][1], JsonValue::String(r#"{"list":[1,2]}"#.into()));
+                    assert_eq!(rows[1][1], JsonValue::String("{}".into()));
+                    let cnt = db
+                        .query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                        .unwrap()
+                        .rows;
+                    assert_eq!(cnt, vec![vec![JsonValue::Int(0)]]);
+                });
+
+                // Insert a newer row with non-canonical spacing while column is String.
+                db.query(r#"INSERT INTO t VALUES (3, '{"b": 2}')"#).unwrap();
+
+                // Single-statement recovery at level 3 marks the column without re-parsing newer text.
+                with_raft_apply_entry_for_test(1, 12, || {
+                    let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                    db.query("ALTER TABLE t MODIFY COLUMN j JSON, MODIFY COLUMN j String")
+                        .unwrap();
+                });
+                let recovered_schema = db.custom_tables().describe_table("t").unwrap();
+                let j_col_id = recovered_schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == "j")
+                    .unwrap()
+                    .col_id;
+                assert!(recovered_schema.json_fields_col_ids.contains(&j_col_id));
+
+                let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    rows[0][1],
+                    JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+                );
+                assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+                assert_eq!(
+                    rows[2][1],
+                    JsonValue::String(r#"{"b": 2}"#.into()),
+                    "newer String row must keep its exact text"
+                );
+                assert_eq!(
+                    db.query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                        .unwrap()
+                        .rows,
+                    vec![vec![JsonValue::Int(2)]]
+                );
+            }
+
+            // Reopen from disk and confirm recovered fields and newer text persist.
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+                let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    rows[0][1],
+                    JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+                );
+                assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+                assert_eq!(rows[2][1], JsonValue::String(r#"{"b": 2}"#.into()));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn json_modify_column_level3_replay_and_batched_scan_reader() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JSON_TYPE_CHANGE};
+        use crate::cluster::multi_raft::with_raft_apply_entry_for_test;
+        use crate::{DbConfig, TrajectDb};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_json_mod_lvl3_replay_batched_{}",
+            crate::SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE t (id Int64, j JSON) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(
+                r#"INSERT INTO t VALUES (1, '{"n":1,"a":{"b":"x"},"list":[1,2]}'), (2, '{"n":2}')"#,
+            )
+            .unwrap();
+
+            // Run the same level-3 ALTER twice (simulating crash replay where the second run
+            // already sees String): json_fields_col_ids must retain the column mark.
+            with_raft_apply_entry_for_test(1, 20, || {
+                let _scope = ApplyLevelScope::enter(LEVEL_JSON_TYPE_CHANGE);
+                db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+                db.query("ALTER TABLE t MODIFY COLUMN j String").unwrap();
+            });
+            let schema = db.custom_tables().describe_table("t").unwrap();
+            let j_col_id = schema.columns.iter().find(|c| c.name == "j").unwrap().col_id;
+            assert!(schema.json_fields_col_ids.contains(&j_col_id));
+        }
+
+        // Restart and verify both normal queries and the third reader (`scan_rows_after_write_seq_batched`).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let rows = db.query("SELECT id, j FROM t ORDER BY id").unwrap().rows;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[0][1],
+                JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into())
+            );
+            assert_eq!(rows[1][1], JsonValue::String(r#"{"n":2}"#.into()));
+            assert_eq!(
+                db.query(r#"SELECT count() FROM t WHERE j LIKE '%"n"%'"#)
+                    .unwrap()
+                    .rows,
+                vec![vec![JsonValue::Int(2)]]
+            );
+
+            let mut collected: Vec<(i64, JsonValue)> = Vec::new();
+            let mut batch_count = 0usize;
+            db.custom_tables()
+                .scan_rows_after_write_seq_batched("t", 0, None, 1, |batch| {
+                    batch_count += 1;
+                    assert_eq!(batch.len(), 1);
+                    let row = &batch[0].1;
+                    let id = row.get("id").and_then(|v| v.as_i64()).unwrap();
+                    let j = row.get("j").cloned().unwrap_or(JsonValue::Null);
+                    collected.push((id, j));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(batch_count, 2);
+            collected.sort_by_key(|(id, _)| *id);
+            assert_eq!(
+                collected,
+                vec![
+                    (
+                        1,
+                        JsonValue::String(r#"{"a":{"b":"x"},"list":[1,2],"n":1}"#.into()),
+                    ),
+                    (2, JsonValue::String(r#"{"n":2}"#.into())),
+                ]
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

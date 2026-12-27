@@ -431,7 +431,8 @@ impl HotMergePlan {
                              spans: &[Span],
                              sources: Vec<(u64, u32)>,
                              min_lsn: u64,
-                             max_lsn: u64|
+                             max_lsn: u64,
+                             replaces_segment_id: Option<u64>|
          -> Result<Vec<u64>> {
             debug_assert_eq!(spans.len(), sources.len());
             check_shutdown()?;
@@ -445,6 +446,7 @@ impl HotMergePlan {
                     key_ring: self.key_ring.clone(),
                     merkle_handle: self.merkle.as_ref(),
                     profile: self.compression_profile,
+                    replaces_segment_id,
                 },
                 || {
                     if *next_off >= self.reserved_ids {
@@ -630,6 +632,7 @@ impl HotMergePlan {
                     chunk_sources,
                     min_lsn,
                     max_lsn,
+                    None,
                 )?;
             }
                 }
@@ -648,6 +651,9 @@ impl HotMergePlan {
                         Ok(())
                     })?;
                     if !live.is_empty() {
+                        let replaces_segment_id = self
+                            .write_order
+                            .then(|| seg.zonemap.replaces_segment_id.unwrap_or(seg_id));
                         let ids = write_bounded(
                             &mut output,
                             &mut next_offset,
@@ -655,6 +661,7 @@ impl HotMergePlan {
                             sources,
                             seg.zonemap.min_lsn,
                             seg.zonemap.max_lsn,
+                            replaces_segment_id,
                         )?;
                         for id in ids {
                             output.reclaimed_from.insert(id, seg_id);
@@ -681,10 +688,10 @@ impl HotMergeOutput {
         store: &ColumnarStore,
         pinned: impl Fn(u64) -> bool,
     ) -> Result<Option<bool>> {
-        let current: HashMap<u64, &Arc<ColumnarSegment>> = store
+        let current: HashMap<(u64, &Path), &Arc<ColumnarSegment>> = store
             .segments
             .iter()
-            .map(|s| (s.zonemap.segment_id, s))
+            .map(|s| ((s.zonemap.segment_id, s.path.as_path()), s))
             .collect();
         let mut lww_mutated: HashMap<u64, &ColumnarSegment> = HashMap::new();
         for old in &self.inputs {
@@ -692,7 +699,7 @@ impl HotMergeOutput {
             if pinned(id) {
                 return Ok(None);
             }
-            let Some(&cur) = current.get(&id) else {
+            let Some(&cur) = current.get(&(id, old.path.as_path())) else {
                 return Ok(None);
             };
             if Arc::ptr_eq(old, cur) {
@@ -787,10 +794,22 @@ impl HotMergeOutput {
         if self.inputs.is_empty() {
             return Ok(());
         }
-        let ids: Vec<_> = self.inputs.iter().map(|s| s.zonemap.segment_id).collect();
+        // Match inputs by `(segment_id, path)` rather than `Arc::ptr_eq` or numeric ID alone:
+        // a concurrent LWW update during the merge clones the local segment's `Arc` (accepted by
+        // `prepare_commit`), while a remote bucket segment can share the same numeric `segment_id`
+        // under a different path and must stay mounted.
+        let targets: HashSet<(u64, &Path)> = self
+            .inputs
+            .iter()
+            .map(|s| (s.zonemap.segment_id, s.path.as_path()))
+            .collect();
         let staged = std::mem::take(&mut self.segments);
         let paths: Vec<_> = staged.iter().map(|s| s.path.clone()).collect();
-        if let Err(e) = store.swap_segments(staged, &ids, store.flushed_lsn) {
+        if let Err(e) = store.swap_segments_matching(
+            staged,
+            |seg| targets.contains(&(seg.zonemap.segment_id, seg.path.as_path())),
+            store.flushed_lsn,
+        ) {
             for path in paths {
                 let _ = fs::remove_file(&path);
                 let _ = fs::remove_file(tidx_path_for_segment(&path));
