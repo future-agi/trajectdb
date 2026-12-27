@@ -49,7 +49,18 @@ pub(crate) fn bind_statement(
     active: &str,
     wire_catalog: bool,
 ) -> Result<()> {
-    Binder { db, active, wire_catalog, allow_missing: false, ctes: Vec::new() }.statement(stmt)
+    bind_statement_in_session(db, stmt, active, wire_catalog, "")
+}
+
+pub(crate) fn bind_statement_in_session(
+    db: &TrajectDb,
+    stmt: &mut Statement,
+    active: &str,
+    wire_catalog: bool,
+    session_id: &str,
+) -> Result<()> {
+    Binder { db, active, wire_catalog, allow_missing: false, session_id, ctes: Vec::new() }
+        .statement(stmt)
 }
 
 /// Bind SQL names while allowing `NotFound` table lookups (for example, pre-checking a
@@ -60,7 +71,8 @@ pub(crate) fn bind_statement_allow_missing(
     active: &str,
     wire_catalog: bool,
 ) -> Result<()> {
-    Binder { db, active, wire_catalog, allow_missing: true, ctes: Vec::new() }.statement(stmt)
+    Binder { db, active, wire_catalog, allow_missing: true, session_id: "", ctes: Vec::new() }
+        .statement(stmt)
 }
 
 struct Binder<'a> {
@@ -68,6 +80,7 @@ struct Binder<'a> {
     active: &'a str,
     wire_catalog: bool,
     allow_missing: bool,
+    session_id: &'a str,
     ctes: Vec<String>,
 }
 
@@ -193,28 +206,43 @@ impl Binder<'_> {
             }
             Statement::UpdateTable { database, table, assignments, where_clause } => {
                 self.check(table, database.as_deref())?;
-                for (_, value) in assignments { self.expr(value)?; }
+                for (_, value) in assignments.iter_mut() { self.expr(value)?; }
                 self.filter(where_clause)?;
+                if !crate::cluster::apply_level::legacy_pre_projection_limit_active() {
+                    let prefixes = self.dml_table_col_prefixes(database.as_deref(), table, &[]);
+                    if !prefixes.is_empty() {
+                        for (_, value) in assignments.iter_mut() {
+                            strip_dml_expr_col_prefixes(value, &prefixes);
+                        }
+                        if let Some(where_clause) = where_clause {
+                            strip_dml_expr_col_prefixes(where_clause, &prefixes);
+                        }
+                    }
+                }
             }
             Statement::DeleteFrom { database, table, where_clause } => {
                 self.check(table, database.as_deref())?;
                 self.filter(where_clause)?;
-                if table.eq_ignore_ascii_case("spans")
-                    && !crate::cluster::apply_level::legacy_pre_projection_limit_active()
+                if !crate::cluster::apply_level::legacy_pre_projection_limit_active()
                     && let Some(where_clause) = where_clause
                 {
-                    let prefixes = self.dml_table_col_prefixes(database.as_deref(), table);
-                    strip_dml_expr_col_prefixes(where_clause, &prefixes);
+                    let prefixes = self.dml_table_col_prefixes(database.as_deref(), table, &[]);
+                    if !prefixes.is_empty() {
+                        strip_dml_expr_col_prefixes(where_clause, &prefixes);
+                    }
                 }
             }
             Statement::AlterTable { database, table, actions } => {
                 self.check(table, database.as_deref())?;
-                let spans_delete_prefixes =
-                    (!crate::cluster::apply_level::legacy_pre_projection_limit_active()
-                        && self.db.custom_tables().sql_table_name(table).is_none()
-                        && super::executor::normalize_builtin_extensible_table(table)
-                            == Some("spans"))
-                    .then(|| self.dml_table_col_prefixes(database.as_deref(), table));
+                let dml_prefixes = (!crate::cluster::apply_level::legacy_pre_projection_limit_active()
+                    && actions.iter().any(|action| {
+                        matches!(
+                            action,
+                            AlterTableAction::Update { .. } | AlterTableAction::DeleteWhere { .. }
+                        )
+                    }))
+                .then(|| self.dml_table_col_prefixes(database.as_deref(), table, actions))
+                .filter(|prefixes| !prefixes.is_empty());
                 for action in actions {
                     match action {
                         AlterTableAction::AddColumn { column, .. } => self.column(column)?,
@@ -226,12 +254,18 @@ impl Binder<'_> {
                             self.filter(alias_expr)?;
                         }
                         AlterTableAction::Update { assignments, where_clause } => {
-                            for (_, value) in assignments { self.expr(value)?; }
+                            for (_, value) in assignments.iter_mut() { self.expr(value)?; }
                             self.expr(where_clause)?;
+                            if let Some(ref prefixes) = dml_prefixes {
+                                for (_, value) in assignments.iter_mut() {
+                                    strip_dml_expr_col_prefixes(value, prefixes);
+                                }
+                                strip_dml_expr_col_prefixes(where_clause, prefixes);
+                            }
                         }
                         AlterTableAction::DeleteWhere { where_clause } => {
                             self.expr(where_clause)?;
-                            if let Some(ref prefixes) = spans_delete_prefixes {
+                            if let Some(ref prefixes) = dml_prefixes {
                                 strip_dml_expr_col_prefixes(where_clause, prefixes);
                             }
                         }
@@ -248,6 +282,7 @@ impl Binder<'_> {
                     active: "default",
                     wire_catalog: false,
                     allow_missing: self.allow_missing,
+                    session_id: self.session_id,
                     ctes: Vec::new(),
                 }
                 .select(select)?;
@@ -501,24 +536,194 @@ impl Binder<'_> {
         Ok(())
     }
 
-    fn dml_table_col_prefixes(&self, database: Option<&str>, table: &str) -> Vec<DbColPrefixRule> {
+    fn dml_shadows_db_object_col(
+        &self,
+        table: &str,
+        eff_db: &str,
+        alter_actions: &[AlterTableAction],
+    ) -> bool {
+        use crate::storage::custom_tables::CustomColType;
+
+        let root_pfx = eff_db.split('.').next().unwrap_or(eff_db);
+        let matches_db = |name: &str| {
+            name.eq_ignore_ascii_case(eff_db) || name.eq_ignore_ascii_case(root_pfx)
+        };
+        let custom_schema = self
+            .db
+            .custom_tables()
+            .sql_table_name(table)
+            .and_then(|actual| self.db.custom_tables().describe_table(&actual).ok());
+        let user_cols = if custom_schema.is_none() {
+            self.db
+                .inner
+                .read()
+                .ok()
+                .and_then(|g| {
+                    crate::engine::load_effective_table_columns_in(
+                        &g,
+                        self.session_id,
+                        &table.to_ascii_lowercase(),
+                    )
+                    .ok()
+                })
+                .flatten()
+        } else {
+            None
+        };
+        let builtin_exts = if custom_schema.is_none() && user_cols.is_none() {
+            super::executor::normalize_builtin_extensible_table(table)
+                .map(|b| self.db.builtin_table_extensions(b))
+        } else {
+            None
+        };
+        let existing_has_nested = |pred: &dyn Fn(&str) -> bool| -> bool {
+            if let Some(ref schema) = custom_schema {
+                schema
+                    .columns
+                    .iter()
+                    .any(|c| c.col_type.can_have_nested_field() && pred(&c.name))
+            } else if let Some(ref cols) = user_cols {
+                cols.iter().any(|c| {
+                    pred(&c.name)
+                        && CustomColType::parse_ch_type(&c.col_type)
+                            .is_ok_and(|t| t.can_have_nested_field())
+                })
+            } else if let Some(ref exts) = builtin_exts {
+                exts.iter()
+                    .any(|c| c.col_type.can_have_nested_field() && pred(&c.name))
+            } else {
+                false
+            }
+        };
+        if existing_has_nested(&matches_db) {
+            return true;
+        }
+        let alter_defines_nested = |name: &str| -> bool {
+            alter_actions.iter().any(|a| match a {
+                AlterTableAction::AddColumn { column, .. } => {
+                    column.name.eq_ignore_ascii_case(name)
+                        && CustomColType::parse_ch_type(&column.ch_type)
+                            .is_ok_and(|t| t.can_have_nested_field())
+                }
+                AlterTableAction::ModifyColumn {
+                    name: col_name,
+                    ch_type,
+                    ..
+                } => {
+                    col_name.eq_ignore_ascii_case(name)
+                        && CustomColType::parse_ch_type(ch_type)
+                            .is_ok_and(|t| t.can_have_nested_field())
+                }
+                _ => false,
+            })
+        };
+        alter_actions.iter().any(|action| match action {
+            AlterTableAction::AddColumn { column, .. } => {
+                matches_db(&column.name)
+                    && CustomColType::parse_ch_type(&column.ch_type)
+                        .is_ok_and(|t| t.can_have_nested_field())
+            }
+            AlterTableAction::ModifyColumn { name, ch_type, .. } => {
+                matches_db(name)
+                    && CustomColType::parse_ch_type(ch_type)
+                        .is_ok_and(|t| t.can_have_nested_field())
+            }
+            AlterTableAction::RenameColumn {
+                old_name, new_name, ..
+            } => {
+                (matches_db(old_name) || matches_db(new_name))
+                    && (existing_has_nested(&|n| {
+                        n.eq_ignore_ascii_case(old_name) || n.eq_ignore_ascii_case(new_name)
+                    }) || alter_defines_nested(old_name)
+                        || alter_defines_nested(new_name))
+            }
+            AlterTableAction::DropColumn { name, .. } => matches_db(name),
+            _ => false,
+        })
+    }
+
+    fn dml_table_col_prefixes(
+        &self,
+        database: Option<&str>,
+        table: &str,
+        alter_actions: &[AlterTableAction],
+    ) -> DmlColPrefixRules {
+        if table.is_empty() {
+            return DmlColPrefixRules::default();
+        }
         let eff_db = database.unwrap_or(self.active);
+
+        // Read columns with the active session so relational tables created or altered in the
+        // same open transaction are visible; if no list of columns can be read, do not strip.
+        let Some(existing_cols) =
+            super::executor::resolve_outer_dml_cols_in(self.db, self.session_id, table)
+        else {
+            return DmlColPrefixRules::default();
+        };
+
+        let mut alter_changed_cols = std::collections::HashSet::new();
+        for action in alter_actions {
+            match action {
+                AlterTableAction::AddColumn { column, .. } => {
+                    alter_changed_cols.insert(column.name.to_ascii_lowercase());
+                }
+                AlterTableAction::RenameColumn {
+                    old_name, new_name, ..
+                } => {
+                    alter_changed_cols.insert(old_name.to_ascii_lowercase());
+                    alter_changed_cols.insert(new_name.to_ascii_lowercase());
+                }
+                AlterTableAction::DropColumn { name, .. } => {
+                    alter_changed_cols.insert(name.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+
+        // Preserve any reference whose whole name is a declared column (e.g. `` `ev.kind` ``)
+        // before applying any stripping rule.
+        let mut declared_whole_cols: Vec<String> = existing_cols.iter().cloned().collect();
+        for col in &alter_changed_cols {
+            if !existing_cols.contains(col) {
+                declared_whole_cols.push(col.clone());
+            }
+        }
+
+        // When a column has the table's own name (including one added, renamed, or dropped by
+        // the same ALTER), restrict `<table>.` stripping to existing declared columns that are
+        // NOT added, renamed (old or new name), or dropped by the same ALTER statement so both
+        // the initial run and a post-crash replay resolve the JSON field identically.
+        let table_low = table.to_ascii_lowercase();
+        let has_table_named_col =
+            existing_cols.contains(&table_low) || alter_changed_cols.contains(&table_low);
+        let table_declared_cols: Option<Vec<String>> = if has_table_named_col {
+            Some(
+                existing_cols
+                    .into_iter()
+                    .filter(|c| !alter_changed_cols.contains(c))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
         let mut rules = Vec::with_capacity(2);
-        if !eff_db.is_empty() && !table.is_empty() {
+        if !eff_db.is_empty() && !self.dml_shadows_db_object_col(table, eff_db, alter_actions) {
             rules.push(DbColPrefixRule {
                 from_prefix: format!("{eff_db}.{table}."),
                 to_prefix: String::new(),
                 declared_cols: None,
             });
         }
-        if !table.is_empty() {
-            rules.push(DbColPrefixRule {
-                from_prefix: format!("{table}."),
-                to_prefix: String::new(),
-                declared_cols: None,
-            });
+        rules.push(DbColPrefixRule {
+            from_prefix: format!("{table}."),
+            to_prefix: String::new(),
+            declared_cols: table_declared_cols,
+        });
+        DmlColPrefixRules {
+            rules,
+            declared_whole_cols,
         }
-        rules
     }
 
     fn filter(&mut self, expr: &mut Option<Expr>) -> Result<()> {
@@ -579,6 +784,18 @@ struct DbColPrefixRule {
     declared_cols: Option<Vec<String>>,
 }
 
+#[derive(Default)]
+struct DmlColPrefixRules {
+    rules: Vec<DbColPrefixRule>,
+    declared_whole_cols: Vec<String>,
+}
+
+impl DmlColPrefixRules {
+    fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
 fn first_ident_part(col: &str) -> &str {
     col.split('.').next().unwrap_or(col)
 }
@@ -590,9 +807,16 @@ fn is_lambda_param(ident: &str, lambda_params: &[String]) -> bool {
 fn strip_db_prefix_from_col(
     col: &mut String,
     prefixes: &[DbColPrefixRule],
+    declared_whole_cols: &[String],
     lambda_params: &[String],
 ) {
     if !lambda_params.is_empty() && is_lambda_param(first_ident_part(col), lambda_params) {
+        return;
+    }
+    if declared_whole_cols
+        .iter()
+        .any(|declared| declared.eq_ignore_ascii_case(col))
+    {
         return;
     }
     for rule in prefixes {
@@ -628,33 +852,46 @@ fn strip_db_prefix_from_col(
 }
 
 fn strip_expr_db_col_prefixes(expr: &mut Expr, prefixes: &[DbColPrefixRule]) {
-    strip_expr_db_col_prefixes_inner(expr, prefixes, None);
+    strip_expr_db_col_prefixes_inner(expr, prefixes, &[], None);
 }
 
-fn strip_dml_expr_col_prefixes(expr: &mut Expr, prefixes: &[DbColPrefixRule]) {
+fn strip_dml_expr_col_prefixes(expr: &mut Expr, prefixes: &DmlColPrefixRules) {
     let mut lambda_params = Vec::new();
-    strip_expr_db_col_prefixes_inner(expr, prefixes, Some(&mut lambda_params));
+    strip_expr_db_col_prefixes_inner(
+        expr,
+        &prefixes.rules,
+        &prefixes.declared_whole_cols,
+        Some(&mut lambda_params),
+    );
 }
 
 fn strip_expr_db_col_prefixes_inner(
     expr: &mut Expr,
     prefixes: &[DbColPrefixRule],
+    declared_whole_cols: &[String],
     mut lambda_params: Option<&mut Vec<String>>,
 ) {
     match expr {
         Expr::Column(c) => strip_db_prefix_from_col(
             c,
             prefixes,
+            declared_whole_cols,
             lambda_params.as_deref().map_or(&[], Vec::as_slice),
         ),
         Expr::JsonExtract { column, .. } => strip_db_prefix_from_col(
             column,
             prefixes,
+            declared_whole_cols,
             lambda_params.as_deref().map_or(&[], Vec::as_slice),
         ),
         Expr::Function { args, .. } => {
             for arg in args {
-                strip_expr_db_col_prefixes_inner(arg, prefixes, lambda_params.as_deref_mut());
+                strip_expr_db_col_prefixes_inner(
+                    arg,
+                    prefixes,
+                    declared_whole_cols,
+                    lambda_params.as_deref_mut(),
+                );
             }
         }
         Expr::Window {
@@ -666,32 +903,52 @@ fn strip_expr_db_col_prefixes_inner(
         } => {
             let active = lambda_params.as_deref().map_or(&[][..], Vec::as_slice);
             for p in partition_by {
-                strip_db_prefix_from_col(p, prefixes, active);
+                strip_db_prefix_from_col(p, prefixes, declared_whole_cols, active);
             }
             for ob in &mut *order_by {
-                strip_db_prefix_from_col(&mut ob.column, prefixes, active);
+                strip_db_prefix_from_col(&mut ob.column, prefixes, declared_whole_cols, active);
             }
             for arg in args.iter_mut().chain(partition_by_exprs) {
-                strip_expr_db_col_prefixes_inner(arg, prefixes, lambda_params.as_deref_mut());
+                strip_expr_db_col_prefixes_inner(
+                    arg,
+                    prefixes,
+                    declared_whole_cols,
+                    lambda_params.as_deref_mut(),
+                );
             }
             for ob in order_by {
                 if let Some(ref mut e) = ob.expr {
-                    strip_expr_db_col_prefixes_inner(e, prefixes, lambda_params.as_deref_mut());
+                    strip_expr_db_col_prefixes_inner(
+                        e,
+                        prefixes,
+                        declared_whole_cols,
+                        lambda_params.as_deref_mut(),
+                    );
                 }
             }
         }
         Expr::Binary { left, right, .. } => {
-            strip_expr_db_col_prefixes_inner(left, prefixes, lambda_params.as_deref_mut());
-            strip_expr_db_col_prefixes_inner(right, prefixes, lambda_params.as_deref_mut());
+            strip_expr_db_col_prefixes_inner(
+                left,
+                prefixes,
+                declared_whole_cols,
+                lambda_params.as_deref_mut(),
+            );
+            strip_expr_db_col_prefixes_inner(
+                right,
+                prefixes,
+                declared_whole_cols,
+                lambda_params.as_deref_mut(),
+            );
         }
         Expr::Lambda { params, body } => {
             if let Some(stack) = lambda_params.as_deref_mut() {
                 let saved = stack.len();
                 stack.extend(params.iter().cloned());
-                strip_expr_db_col_prefixes_inner(body, prefixes, Some(stack));
+                strip_expr_db_col_prefixes_inner(body, prefixes, declared_whole_cols, Some(stack));
                 stack.truncate(saved);
             } else {
-                strip_expr_db_col_prefixes_inner(body, prefixes, None);
+                strip_expr_db_col_prefixes_inner(body, prefixes, declared_whole_cols, None);
             }
         }
         Expr::Not(e)
@@ -701,12 +958,27 @@ fn strip_expr_db_col_prefixes_inner(
         | Expr::IsNull { expr: e, .. }
         | Expr::InList { expr: e, .. }
         | Expr::NotInList { expr: e, .. } => {
-            strip_expr_db_col_prefixes_inner(e, prefixes, lambda_params);
+            strip_expr_db_col_prefixes_inner(e, prefixes, declared_whole_cols, lambda_params);
         }
         Expr::Between { expr, low, high, .. } => {
-            strip_expr_db_col_prefixes_inner(expr, prefixes, lambda_params.as_deref_mut());
-            strip_expr_db_col_prefixes_inner(low, prefixes, lambda_params.as_deref_mut());
-            strip_expr_db_col_prefixes_inner(high, prefixes, lambda_params.as_deref_mut());
+            strip_expr_db_col_prefixes_inner(
+                expr,
+                prefixes,
+                declared_whole_cols,
+                lambda_params.as_deref_mut(),
+            );
+            strip_expr_db_col_prefixes_inner(
+                low,
+                prefixes,
+                declared_whole_cols,
+                lambda_params.as_deref_mut(),
+            );
+            strip_expr_db_col_prefixes_inner(
+                high,
+                prefixes,
+                declared_whole_cols,
+                lambda_params.as_deref_mut(),
+            );
         }
         Expr::Case {
             operand,
@@ -714,20 +986,40 @@ fn strip_expr_db_col_prefixes_inner(
             else_expr,
         } => {
             if let Some(e) = operand {
-                strip_expr_db_col_prefixes_inner(e, prefixes, lambda_params.as_deref_mut());
+                strip_expr_db_col_prefixes_inner(
+                    e,
+                    prefixes,
+                    declared_whole_cols,
+                    lambda_params.as_deref_mut(),
+                );
             }
             for (cond, value) in branches {
-                strip_expr_db_col_prefixes_inner(cond, prefixes, lambda_params.as_deref_mut());
-                strip_expr_db_col_prefixes_inner(value, prefixes, lambda_params.as_deref_mut());
+                strip_expr_db_col_prefixes_inner(
+                    cond,
+                    prefixes,
+                    declared_whole_cols,
+                    lambda_params.as_deref_mut(),
+                );
+                strip_expr_db_col_prefixes_inner(
+                    value,
+                    prefixes,
+                    declared_whole_cols,
+                    lambda_params.as_deref_mut(),
+                );
             }
             if let Some(e) = else_expr {
-                strip_expr_db_col_prefixes_inner(e, prefixes, lambda_params.as_deref_mut());
+                strip_expr_db_col_prefixes_inner(
+                    e,
+                    prefixes,
+                    declared_whole_cols,
+                    lambda_params.as_deref_mut(),
+                );
             }
         }
         // Strip only the outer LHS expression; do not descend into subqueries because they bind
         // and rewrite their own FROM scope.
         Expr::InSubquery { expr, .. } | Expr::NotInSubquery { expr, .. } => {
-            strip_expr_db_col_prefixes_inner(expr, prefixes, lambda_params);
+            strip_expr_db_col_prefixes_inner(expr, prefixes, declared_whole_cols, lambda_params);
         }
         Expr::Exists(_)
         | Expr::ScalarSubquery(_)
@@ -758,7 +1050,7 @@ fn strip_select_db_col_prefixes(sel: &mut SelectStmt, prefixes: &[DbColPrefixRul
         strip_expr_db_col_prefixes(w, prefixes);
     }
     for g in &mut sel.group_by {
-        strip_db_prefix_from_col(g, prefixes, &[]);
+        strip_db_prefix_from_col(g, prefixes, &[], &[]);
     }
     for ge in &mut sel.group_by_exprs {
         strip_expr_db_col_prefixes(ge, prefixes);
@@ -767,7 +1059,7 @@ fn strip_select_db_col_prefixes(sel: &mut SelectStmt, prefixes: &[DbColPrefixRul
         strip_expr_db_col_prefixes(h, prefixes);
     }
     for ob in &mut sel.order_by {
-        strip_db_prefix_from_col(&mut ob.column, prefixes, &[]);
+        strip_db_prefix_from_col(&mut ob.column, prefixes, &[], &[]);
         if let Some(ref mut e) = ob.expr {
             strip_expr_db_col_prefixes(e, prefixes);
         }
@@ -1038,6 +1330,279 @@ mod tests {
                 assert_eq!(
                     bound_where(sql),
                     raw_where("DELETE FROM spans WHERE environment IS NULL"),
+                    "level 3 must strip `{sql}`"
+                );
+            }
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn other_table_dml_strips_prefixes_and_guards_table_and_db_json_cols() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+        use crate::engine::DbConfig;
+        use crate::model::ids::SpanId;
+        use crate::query::parser::parse_query;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_ns_other_dml_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        db.query("CREATE TABLE items (id Int64, val Nullable(Int64), tags Array(Int64)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE items_legacy (id INT, val INT)").unwrap();
+        db.query("CREATE TABLE ev (id Int64, ev JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("CREATE DATABASE events").unwrap();
+        db.query("CREATE TABLE events.raw (events JSON)").unwrap();
+
+        let extract_dml = |stmt: Statement| -> (Vec<Expr>, Option<Expr>) {
+            match stmt {
+                Statement::DeleteFrom { where_clause, .. } => (Vec::new(), where_clause),
+                Statement::UpdateTable {
+                    assignments,
+                    where_clause,
+                    ..
+                } => (assignments.into_iter().map(|(_, v)| v).collect(), where_clause),
+                Statement::AlterTable { actions, .. } => match actions.into_iter().find(|a| matches!(a, AlterTableAction::DeleteWhere { .. } | AlterTableAction::Update { .. })) {
+                    Some(AlterTableAction::DeleteWhere { where_clause }) => {
+                        (Vec::new(), Some(where_clause))
+                    }
+                    Some(AlterTableAction::Update {
+                        assignments,
+                        where_clause,
+                    }) => (
+                        assignments.into_iter().map(|(_, v)| v).collect(),
+                        Some(where_clause),
+                    ),
+                    other => panic!("expected DeleteWhere or Update action, got {other:?}"),
+                },
+                other => panic!("expected DML statement, got {other:?}"),
+            }
+        };
+        let raw_dml = |sql: &str| extract_dml(parse_query(sql).unwrap());
+        let bound_dml = |sql: &str| {
+            let mut stmt = parse_query(sql).unwrap();
+            bind_statement(&db, &mut stmt, "default", false).unwrap();
+            extract_dml(stmt)
+        };
+
+        // Custom table + legacy table: DELETE, UPDATE (values & WHERE), ALTER TABLE DELETE/UPDATE.
+        for (qualified, bare) in [
+            (
+                "DELETE FROM items WHERE items.val IS NULL",
+                "DELETE FROM items WHERE val IS NULL",
+            ),
+            (
+                "DELETE FROM default.items WHERE default.items.val IS NULL",
+                "DELETE FROM items WHERE val IS NULL",
+            ),
+            (
+                "UPDATE items SET val = items.val + 1 WHERE id = 1",
+                "UPDATE items SET val = val + 1 WHERE id = 1",
+            ),
+            (
+                "UPDATE items SET val = default.items.val + 1 WHERE default.items.id = 1",
+                "UPDATE items SET val = val + 1 WHERE id = 1",
+            ),
+            (
+                "ALTER TABLE items DELETE WHERE items.val IS NULL",
+                "ALTER TABLE items DELETE WHERE val IS NULL",
+            ),
+            (
+                "ALTER TABLE items UPDATE val = items.val + 1 WHERE items.id = 1",
+                "ALTER TABLE items UPDATE val = val + 1 WHERE id = 1",
+            ),
+            (
+                "DELETE FROM items_legacy WHERE items_legacy.val IS NULL",
+                "DELETE FROM items_legacy WHERE val IS NULL",
+            ),
+            (
+                "UPDATE items_legacy SET val = items_legacy.val + 1 WHERE items_legacy.id = 1",
+                "UPDATE items_legacy SET val = val + 1 WHERE id = 1",
+            ),
+            (
+                "ALTER TABLE items_legacy UPDATE val = items_legacy.val + 1 WHERE items_legacy.id = 1",
+                "ALTER TABLE items_legacy UPDATE val = val + 1 WHERE id = 1",
+            ),
+            // Non-shadowed lambda in custom table DELETE & UPDATE strips cleanly.
+            (
+                "DELETE FROM items WHERE arrayExists(t -> t = items.val, items.tags)",
+                "DELETE FROM items WHERE arrayExists(t -> t = val, tags)",
+            ),
+            (
+                "UPDATE items SET val = arrayExists(t -> t = items.val, items.tags) WHERE items.id = 1",
+                "UPDATE items SET val = arrayExists(t -> t = val, tags) WHERE id = 1",
+            ),
+            // Shadowed lambda parameter preserved in SET value while WHERE still strips.
+            (
+                "UPDATE items SET val = arrayExists(val -> val = items.val, items.tags) WHERE items.id = 1",
+                "UPDATE items SET val = arrayExists(val -> val = items.val, tags) WHERE id = 1",
+            ),
+            // Table `ev (id Int64, ev JSON)`: declared cols strip, JSON paths stay intact.
+            (
+                "DELETE FROM ev WHERE ev.id = 1",
+                "DELETE FROM ev WHERE id = 1",
+            ),
+            (
+                "DELETE FROM ev WHERE ev.ev.status = 'x'",
+                "DELETE FROM ev WHERE ev.status = 'x'",
+            ),
+            (
+                "UPDATE ev SET id = ev.id + 1 WHERE ev.status = 'x'",
+                "UPDATE ev SET id = id + 1 WHERE ev.status = 'x'",
+            ),
+            // Same-ALTER on `ev (id, ev JSON)`: untouched declared column `ev.id` still strips,
+            // while columns added, renamed (old or new name), or dropped in the same ALTER stay
+            // unstripped so both run 1 and post-crash replay resolve the JSON field.
+            (
+                "ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a', UPDATE id = ev.id + 1 WHERE ev.kind = 'a'",
+                "ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a', UPDATE id = id + 1 WHERE ev.kind = 'a'",
+            ),
+            (
+                "ALTER TABLE ev DELETE WHERE ev.id = 1, ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a'",
+                "ALTER TABLE ev DELETE WHERE id = 1, ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a'",
+            ),
+        ] {
+            assert_eq!(
+                bound_dml(qualified),
+                raw_dml(bare),
+                "bound DML for `{qualified}` must equal bare `{bare}`"
+            );
+        }
+
+        // Guarded cases stay unchanged: shadowed lambda params, non-declared `ev.status`,
+        // columns added/renamed/dropped in the same ALTER on a table with a column named like
+        // the table, and JSON column named like the database (`events.raw.id` on `events.raw (events JSON)`).
+        for unchanged in [
+            "DELETE FROM items WHERE arrayExists(val -> val = items.val, tags)",
+            "DELETE FROM items WHERE arrayExists(items -> items.val = 1, tags)",
+            "DELETE FROM ev WHERE ev.status = 'x'",
+            "ALTER TABLE ev DELETE WHERE ev.kind IS NULL, ADD COLUMN kind String",
+            "ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a', DELETE WHERE ev.kind = 'a'",
+            "ALTER TABLE ev RENAME COLUMN IF EXISTS id TO item_id, DELETE WHERE ev.item_id = 1",
+            "ALTER TABLE ev RENAME COLUMN IF EXISTS id TO item_id, DELETE WHERE ev.id = 1",
+            "ALTER TABLE ev DELETE WHERE ev.ghost = 'a', DROP COLUMN IF EXISTS ghost",
+            "DELETE FROM events.raw WHERE events.raw.id = 7",
+            "UPDATE events.raw SET events = events.raw.id WHERE events.raw.id = 7",
+            "ALTER TABLE events.raw DELETE WHERE events.raw.id = 7",
+            "ALTER TABLE events.raw UPDATE events = events.raw.id WHERE events.raw.id = 7",
+        ] {
+            assert_eq!(
+                bound_dml(unchanged),
+                raw_dml(unchanged),
+                "bound DML for `{unchanged}` must stay unchanged"
+            );
+        }
+
+        // 1. Column whose own name begins with the table's name (and case-insensitive match):
+        //    left intact before any prefix rule runs, while qualified regular columns still strip.
+        db.query("CREATE TABLE ev_dotted (id Int64, `ev_dotted.kind` Nullable(String), `default.ev_dotted.full` Nullable(String)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        for unchanged in [
+            "DELETE FROM ev_dotted WHERE `ev_dotted.kind` IS NULL",
+            "DELETE FROM ev_dotted WHERE `EV_DOTTED.KIND` IS NULL",
+            "UPDATE ev_dotted SET `ev_dotted.kind` = `ev_dotted.kind` WHERE `ev_dotted.kind` IS NULL",
+            "DELETE FROM ev_dotted WHERE `default.ev_dotted.full` IS NULL",
+        ] {
+            assert_eq!(
+                bound_dml(unchanged),
+                raw_dml(unchanged),
+                "dotted whole column name `{unchanged}` must stay unchanged"
+            );
+        }
+        assert_eq!(
+            bound_dml("DELETE FROM ev_dotted WHERE ev_dotted.id = 1"),
+            raw_dml("DELETE FROM ev_dotted WHERE id = 1"),
+        );
+
+        // 2. Relational table created in an open transaction:
+        //    - with the active session, `tx_ev` sees column `tx_ev` (strips `tx_ev.id`, keeps `tx_ev.status`);
+        //    - without the session (no column list readable), neither `tx_ev.status` nor `tx_ev.id` strips.
+        let tx_sess = "ns_open_tx_sess";
+        db.query_in_session("BEGIN", None, tx_sess).unwrap();
+        db.query_in_session("CREATE TABLE tx_ev (id INT, tx_ev TEXT)", None, tx_sess)
+            .unwrap();
+        let bound_in_sess = |sql: &str, sess: &str| {
+            let mut stmt = parse_query(sql).unwrap();
+            bind_statement_in_session(&db, &mut stmt, "default", false, sess).unwrap();
+            extract_dml(stmt)
+        };
+        assert_eq!(
+            bound_in_sess("DELETE FROM tx_ev WHERE tx_ev.status IS NULL", tx_sess),
+            raw_dml("DELETE FROM tx_ev WHERE tx_ev.status IS NULL"),
+            "open-tx session must see column `tx_ev` and preserve `tx_ev.status`"
+        );
+        assert_eq!(
+            bound_in_sess("DELETE FROM tx_ev WHERE tx_ev.id = 1", tx_sess),
+            raw_dml("DELETE FROM tx_ev WHERE id = 1"),
+            "open-tx session must still strip declared column `tx_ev.id`"
+        );
+        assert_eq!(
+            bound_in_sess("DELETE FROM tx_ev WHERE tx_ev.status IS NULL", ""),
+            raw_dml("DELETE FROM tx_ev WHERE tx_ev.status IS NULL"),
+            "missing column list must not strip `tx_ev.status`"
+        );
+        assert_eq!(
+            bound_in_sess("DELETE FROM tx_ev WHERE tx_ev.id = 1", ""),
+            raw_dml("DELETE FROM tx_ev WHERE tx_ev.id = 1"),
+            "missing column list must not strip `tx_ev.id`"
+        );
+        db.query_in_session("ROLLBACK", None, tx_sess).unwrap();
+
+        // 3. Added or dropped column with the table's own name still counts for `has_table_named_col`.
+        db.query("CREATE TABLE ev_self (id Int64, note String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            bound_dml("ALTER TABLE ev_self ADD COLUMN IF NOT EXISTS ev_self JSON, DELETE WHERE ev_self.status = 'x'"),
+            raw_dml("ALTER TABLE ev_self ADD COLUMN IF NOT EXISTS ev_self JSON, DELETE WHERE ev_self.status = 'x'"),
+        );
+        assert_eq!(
+            bound_dml("ALTER TABLE ev_self ADD COLUMN IF NOT EXISTS ev_self JSON, DELETE WHERE ev_self.id = 1"),
+            raw_dml("ALTER TABLE ev_self ADD COLUMN IF NOT EXISTS ev_self JSON, DELETE WHERE id = 1"),
+        );
+        assert_eq!(
+            bound_dml("ALTER TABLE ev_self DELETE WHERE ev_self.status = 'x', DROP COLUMN IF EXISTS ev_self"),
+            raw_dml("ALTER TABLE ev_self DELETE WHERE ev_self.status = 'x', DROP COLUMN IF EXISTS ev_self"),
+        );
+
+        // Apply-level gating: levels 1 and 2 do not strip; level 3 strips.
+        for (sql, bare) in [
+            (
+                "DELETE FROM items WHERE items.val IS NULL",
+                "DELETE FROM items WHERE val IS NULL",
+            ),
+            (
+                "UPDATE items SET val = items.val + 1 WHERE items.id = 1",
+                "UPDATE items SET val = val + 1 WHERE id = 1",
+            ),
+            (
+                "ALTER TABLE items UPDATE val = items.val + 1 WHERE items.id = 1",
+                "ALTER TABLE items UPDATE val = val + 1 WHERE id = 1",
+            ),
+            (
+                "ALTER TABLE ev DELETE WHERE ev.id = 1, ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a'",
+                "ALTER TABLE ev DELETE WHERE id = 1, ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a'",
+            ),
+        ] {
+            for level in [1u32, 2u32] {
+                let _lvl = ApplyLevelScope::enter(level);
+                assert_eq!(
+                    bound_dml(sql),
+                    raw_dml(sql),
+                    "level {level} must not strip `{sql}`"
+                );
+            }
+            {
+                let _lvl = ApplyLevelScope::enter(3);
+                assert_eq!(
+                    bound_dml(sql),
+                    raw_dml(bare),
                     "level 3 must strip `{sql}`"
                 );
             }

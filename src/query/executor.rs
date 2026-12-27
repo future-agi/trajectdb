@@ -11831,8 +11831,12 @@ fn execute_statement_inner_body(
     ensure_set_role_supported(session_id, qctx, &stmt)?;
     let active_db = qctx.active_database.as_deref().unwrap_or("default");
     if !matches!(binding, BindMode::Bound)
-        && let Err(err) = super::namespace::bind_statement(
-            db, &mut stmt, active_db, matches!(binding, BindMode::WireCatalog),
+        && let Err(err) = super::namespace::bind_statement_in_session(
+            db,
+            &mut stmt,
+            active_db,
+            matches!(binding, BindMode::WireCatalog),
+            session_id,
         )
     {
         if matches!(err, DbError::NotFound(_)) {
@@ -32570,7 +32574,11 @@ fn spans_known_columns_from_row() -> &'static HashSet<String> {
     })
 }
 
-fn resolve_outer_dml_cols(db: &TrajectDb, table: &str) -> Option<HashSet<String>> {
+pub(super) fn resolve_outer_dml_cols_in(
+    db: &TrajectDb,
+    session_id: &str,
+    table: &str,
+) -> Option<HashSet<String>> {
     let low = table.to_ascii_lowercase();
     if is_spans_table_alias(&low) {
         let mut s = spans_known_columns_from_row().clone();
@@ -32592,7 +32600,7 @@ fn resolve_outer_dml_cols(db: &TrajectDb, table: &str) -> Option<HashSet<String>
         );
     }
     if let Ok(guard) = db.inner.read()
-        && let Ok(Some(ut_cols)) = guard.eval_lsm.get_user_table_columns(&low)
+        && let Ok(Some(ut_cols)) = load_effective_table_columns_in(&guard, session_id, &low)
         && !ut_cols.is_empty()
     {
         return Some(
@@ -32603,6 +32611,10 @@ fn resolve_outer_dml_cols(db: &TrajectDb, table: &str) -> Option<HashSet<String>
         );
     }
     None
+}
+
+pub(super) fn resolve_outer_dml_cols(db: &TrajectDb, table: &str) -> Option<HashSet<String>> {
+    resolve_outer_dml_cols_in(db, "", table)
 }
 
 fn resolve_table_ref_known_cols_dml(
@@ -144964,6 +144976,358 @@ mod tests {
         .unwrap();
         db.apply_migrations_dir(&mig_dir, None).unwrap();
         assert_eq!(remaining_names(), vec!["s1".to_string()]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_other_table_qualified_dml_follows_apply_level_and_migration() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let dir = test_temp_dir("apply_level_other_table_qualified_dml");
+        let mig_dir = dir.join("migrations");
+        std::fs::create_dir_all(&mig_dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+
+        db.query("CREATE TABLE items (id Int64, val Nullable(Int64)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+
+        let seed_items = || {
+            let _ = db.query("DELETE FROM items");
+            db.query("INSERT INTO items (id, val) VALUES (1, 10), (2, NULL)")
+                .unwrap();
+        };
+
+        let fetch_items = || -> Vec<(i64, Option<i64>)> {
+            db.query("SELECT id, val FROM items ORDER BY id")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| (r[0].as_i64().unwrap(), r[1].as_i64()))
+                .collect()
+        };
+
+        // 1. DELETE FROM items and ALTER TABLE items DELETE WHERE with qualified column.
+        for (stmt_idx, sql) in [
+            "DELETE FROM items WHERE items.val IS NULL",
+            "ALTER TABLE items DELETE WHERE items.val IS NULL",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base_idx = 800 + (stmt_idx as u64) * 10;
+            for level in [1u32, 2u32] {
+                seed_items();
+                let removed = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    base_idx + u64::from(level),
+                    || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                    },
+                );
+                assert_eq!(removed, 2, "level {level} `{sql}` must preserve v1.13.2 (remove 2)");
+                assert!(fetch_items().is_empty());
+            }
+
+            seed_items();
+            let removed_l3 =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, base_idx + 3, || {
+                    let _lvl = ApplyLevelScope::enter(3);
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                });
+            assert_eq!(removed_l3, 1, "level 3 `{sql}` must remove 1");
+            assert_eq!(fetch_items(), vec![(1, Some(10))]);
+
+            seed_items();
+            let removed_mig = {
+                let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+            };
+            assert_eq!(removed_mig, 1, "migration `{sql}` must remove 1");
+            assert_eq!(fetch_items(), vec![(1, Some(10))]);
+        }
+
+        // 2. UPDATE assignment value and WHERE expression parity across apply levels.
+        for level in [1u32, 2u32] {
+            seed_items();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                830 + u64::from(level),
+                || {
+                    let _lvl = ApplyLevelScope::enter(level);
+                    db.query("UPDATE items SET val = items.val + 1 WHERE id = 1")
+                        .unwrap();
+                },
+            );
+            assert_eq!(
+                fetch_items(),
+                vec![(1, None), (2, None)],
+                "level {level} UPDATE value must preserve v1.13.2 (writes NULL)"
+            );
+        }
+        seed_items();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 833, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query("UPDATE items SET val = items.val + 1 WHERE id = 1")
+                .unwrap();
+        });
+        assert_eq!(fetch_items(), vec![(1, Some(11)), (2, None)]);
+
+        for (stmt_idx, sql) in [
+            "UPDATE items SET val = items.val + 1 WHERE items.id = 1",
+            "ALTER TABLE items UPDATE val = items.val + 1 WHERE items.id = 1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base_idx = 840 + (stmt_idx as u64) * 10;
+            for level in [1u32, 2u32] {
+                seed_items();
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    base_idx + u64::from(level),
+                    || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        db.query(sql).unwrap();
+                    },
+                );
+                assert_eq!(
+                    fetch_items(),
+                    vec![(1, Some(10)), (2, None)],
+                    "level {level} `{sql}` must preserve v1.13.2 (matches 0 rows)"
+                );
+            }
+            seed_items();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, base_idx + 3, || {
+                let _lvl = ApplyLevelScope::enter(3);
+                db.query(sql).unwrap();
+            });
+            assert_eq!(fetch_items(), vec![(1, Some(11)), (2, None)]);
+        }
+
+        let fetch_ids = |tbl: &str| -> Vec<i64> {
+            db.query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // 3. Multi-action ALTER TABLE on `ev (id Int64, ev JSON)`:
+        //    columns added, renamed (old or new name), or dropped in the same ALTER are NOT
+        //    stripped of `ev.`, so both the first run and a replay after a crash behind the first
+        //    action read the JSON field identically to v1.13.2.
+        db.query("CREATE TABLE ev (id Int64, ev JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let alter_del_add_sql =
+            "ALTER TABLE ev DELETE WHERE ev.kind IS NULL, ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a'";
+        db.query(r#"INSERT INTO ev (id, ev) VALUES (1, '{"kind":"keep"}'), (2, '{}')"#)
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 871, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_del_add_sql).unwrap();
+        });
+        assert_eq!(
+            fetch_ids("ev"),
+            vec![1],
+            "level 3 DELETE+ADD must read JSON ev.kind and remove only row 2"
+        );
+        // Crash behind action 1 / replay when `kind` already exists as a column:
+        // row 3 has JSON `ev.kind = "keep"` and column `kind = "a"`, row 4 has no JSON `ev.kind`
+        // and column `kind = "a"`; replay still reads JSON `ev.kind` and removes only row 4.
+        db.query(r#"INSERT INTO ev (id, ev, kind) VALUES (3, '{"kind":"keep"}', 'a'), (4, '{}', 'a')"#)
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 872, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_del_add_sql).unwrap();
+        });
+        assert_eq!(
+            fetch_ids("ev"),
+            vec![1, 3],
+            "level 3 DELETE+ADD replay must read JSON ev.kind and remove only row 4"
+        );
+
+        // ADD + UPDATE in one statement at level 3 (both before `kind2` exists and after crash
+        // behind ADD so `kind2` already exists) reads the JSON field `ev.kind2`.
+        let alter_add_upd_sql =
+            "ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind2 String DEFAULT 'a', UPDATE id = ev.id + 100 WHERE ev.kind2 = 'a'";
+        db.query("DELETE FROM ev").unwrap();
+        db.query(r#"INSERT INTO ev (id, ev) VALUES (1, '{"kind2":"a"}'), (2, '{"kind2":"b"}')"#)
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 873, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_add_upd_sql).unwrap();
+        });
+        assert_eq!(
+            fetch_ids("ev"),
+            vec![2, 101],
+            "level 3 ADD+UPDATE must read JSON ev.kind2 and update only row 1"
+        );
+        // Replay after ADD already committed (`kind2` column is 'a' on both rows):
+        db.query("DELETE FROM ev").unwrap();
+        db.query(r#"INSERT INTO ev (id, ev, kind2) VALUES (3, '{"kind2":"a"}', 'a'), (4, '{"kind2":"b"}', 'a')"#)
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 874, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_add_upd_sql).unwrap();
+        });
+        assert_eq!(
+            fetch_ids("ev"),
+            vec![4, 103],
+            "level 3 ADD+UPDATE replay must still read JSON ev.kind2 and update only row 3"
+        );
+
+        // RENAME + DELETE at level 3 (before rename and replay after crash behind RENAME):
+        // old and new names stay unstripped and read JSON.
+        db.query("DROP TABLE ev").unwrap();
+        db.query("CREATE TABLE ev (id Int64, ev JSON, old_tag String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO ev (id, ev, old_tag) VALUES (1, '{"new_tag":"keep"}', 'a'), (2, '{"new_tag":"a"}', 'b')"#,
+        )
+        .unwrap();
+        let alter_rename_del_sql =
+            "ALTER TABLE ev RENAME COLUMN IF EXISTS old_tag TO new_tag, DELETE WHERE ev.new_tag = 'a'";
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 875, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_rename_del_sql).unwrap();
+        });
+        assert_eq!(
+            fetch_ids("ev"),
+            vec![1],
+            "level 3 RENAME+DELETE must read JSON ev.new_tag and remove only row 2"
+        );
+        db.query(
+            r#"INSERT INTO ev (id, ev, new_tag) VALUES (3, '{"new_tag":"keep"}', 'a'), (4, '{"new_tag":"a"}', 'b')"#,
+        )
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 876, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_rename_del_sql).unwrap();
+        });
+        assert_eq!(
+            fetch_ids("ev"),
+            vec![1, 3],
+            "level 3 RENAME+DELETE replay must still read JSON ev.new_tag and remove only row 4"
+        );
+
+        // DELETE + DROP at level 3 (before drop and replay after crash behind action 1):
+        db.query("DROP TABLE ev").unwrap();
+        db.query("CREATE TABLE ev (id Int64, ev JSON, tag String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(
+            r#"INSERT INTO ev (id, ev, tag) VALUES (1, '{"tag":"keep"}', 'a'), (2, '{"tag":"a"}', 'b')"#,
+        )
+        .unwrap();
+        let alter_del_drop_sql =
+            "ALTER TABLE ev DELETE WHERE ev.tag = 'a', DROP COLUMN IF EXISTS tag";
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 877, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_del_drop_sql).unwrap();
+        });
+        assert_eq!(
+            fetch_ids("ev"),
+            vec![1],
+            "level 3 DELETE+DROP must read JSON ev.tag and remove only row 2"
+        );
+        db.query(r#"INSERT INTO ev (id, ev) VALUES (3, '{"tag":"keep"}'), (4, '{"tag":"a"}')"#)
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 878, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_del_drop_sql).unwrap();
+        });
+        assert_eq!(
+            fetch_ids("ev"),
+            vec![1, 3],
+            "level 3 DELETE+DROP replay must still read JSON ev.tag and remove only row 4"
+        );
+
+        // 3b. Column whose own name begins with the table's name (`ev_dot.kind`) at level 3:
+        //     left intact before any prefix rule runs, removing only NULL rows and preserving UPDATE values.
+        db.query("CREATE TABLE ev_dot (id Int64, `ev_dot.kind` Nullable(String)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO ev_dot (id, `ev_dot.kind`) VALUES (1, 'ok'), (2, NULL)")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 879, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query("DELETE FROM ev_dot WHERE `ev_dot.kind` IS NULL")
+                .unwrap();
+        });
+        assert_eq!(
+            fetch_ids("ev_dot"),
+            vec![1],
+            "level 3 DELETE on `ev_dot.kind` must remove only row 2"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 880, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query("UPDATE ev_dot SET `ev_dot.kind` = concat(`ev_dot.kind`, '_u') WHERE id = 1")
+                .unwrap();
+        });
+        assert_eq!(
+            db.query("SELECT `ev_dot.kind` FROM ev_dot WHERE id = 1")
+                .unwrap()
+                .rows[0][0]
+                .as_str(),
+            Some("ok_u"),
+            "level 3 UPDATE on `ev_dot.kind` must preserve the column value, not write NULL"
+        );
+
+        // 3c. Relational table created in the same open transaction at level 3:
+        //     session-aware column lookup sees column `tx_ev` so `tx_ev.status IS NULL` removes
+        //     only the row without JSON `status`, while `tx_ev.id` still strips.
+        let tx_sess = "l3_open_tx_ev";
+        db.query_in_session("BEGIN", None, tx_sess).unwrap();
+        db.query_in_session("CREATE TABLE tx_ev (id INT, tx_ev TEXT)", None, tx_sess)
+            .unwrap();
+        db.query_in_session(
+            r#"INSERT INTO tx_ev (id, tx_ev) VALUES (1, '{"status":"ok"}'), (2, '{}')"#,
+            None,
+            tx_sess,
+        )
+        .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 881, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query_in_session("DELETE FROM tx_ev WHERE tx_ev.status IS NULL", None, tx_sess)
+                .unwrap();
+        });
+        let tx_ids: Vec<i64> = db
+            .query_in_session("SELECT id FROM tx_ev ORDER BY id", None, tx_sess)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            tx_ids,
+            vec![1],
+            "level 3 open-tx DELETE WHERE tx_ev.status IS NULL must remove only row 2"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 882, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query_in_session("DELETE FROM tx_ev WHERE tx_ev.id = 1", None, tx_sess)
+                .unwrap();
+        });
+        assert!(
+            db.query_in_session("SELECT id FROM tx_ev", None, tx_sess)
+                .unwrap()
+                .rows
+                .is_empty(),
+            "level 3 open-tx DELETE WHERE tx_ev.id = 1 must strip declared column and remove row 1"
+        );
+        db.query_in_session("COMMIT", None, tx_sess).unwrap();
+
+        // 4. File-based migration directory applies level-3 stripping for UPDATE and DELETE.
+        seed_items();
+        std::fs::write(
+            mig_dir.join("0001_other_tables_qualified_dml.sql"),
+            "UPDATE items SET val = items.val + 1 WHERE items.id = 1;\nDELETE FROM items WHERE items.val IS NULL;\n",
+        )
+        .unwrap();
+        db.apply_migrations_dir(&mig_dir, None).unwrap();
+        assert_eq!(fetch_items(), vec![(1, Some(11))]);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
