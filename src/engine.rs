@@ -19282,7 +19282,13 @@ impl TrajectDb {
         let require_existing_trace = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_STRICT_SCORE_TRACE_RLS,
         );
-        self.validate_score_write_scope_with_trace_mode(scores, role, require_existing_trace)
+        let merge_copies = !crate::cluster::apply_level::in_scoped_apply_level();
+        self.validate_score_write_scope_with_trace_mode(
+            scores,
+            role,
+            require_existing_trace,
+            merge_copies,
+        )
     }
 
     pub(crate) fn validate_score_write_scope_with_trace_mode(
@@ -19290,6 +19296,7 @@ impl TrajectDb {
         scores: &mut [EvalScore],
         role: Option<&str>,
         require_existing_trace: bool,
+        merge_copies: bool,
     ) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
@@ -19378,19 +19385,39 @@ impl TrajectDb {
         if !tenant_span_policies.is_empty() && !scores.is_empty() {
             let trace_ids: HashSet<TraceId> = scores.iter().map(|s| s.trace_id).collect();
             let mut spans_by_trace: HashMap<TraceId, Vec<Span>> = HashMap::new();
-            let (segments_snap, has_pending_cold): (Vec<Arc<ColumnarSegment>>, bool) = {
+            let mut mem_spans: Vec<Span> = Vec::new();
+            let (segments_snap, has_pending_cold, tomb_state) = {
                 let db = self
                     .inner
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                for sp in db.span_memtable.spans_for_traces(&trace_ids) {
-                    spans_by_trace
-                        .entry(sp.trace_id)
-                        .or_default()
-                        .push((*sp).clone());
+                if merge_copies {
+                    for sp in db.span_memtable.spans_for_traces(&trace_ids) {
+                        mem_spans.push((*sp).clone());
+                    }
+                    (
+                        db.columnar.in_write_order(),
+                        db.columnar.has_pending_cold(),
+                        Some((
+                            db.active_lww_tombstone_snapshot(),
+                            db.config.resolved_key_ring(),
+                        )),
+                    )
+                } else {
+                    for sp in db.span_memtable.spans_for_traces(&trace_ids) {
+                        spans_by_trace
+                            .entry(sp.trace_id)
+                            .or_default()
+                            .push((*sp).clone());
+                    }
+                    (
+                        db.columnar.segments.clone(),
+                        db.columnar.has_pending_cold(),
+                        None,
+                    )
                 }
-                (db.columnar.segments.clone(), db.columnar.has_pending_cold())
             };
+            let mut file_spans: Vec<Span> = Vec::new();
             // Probe segments completely off-lock using Split-Block Bloom + O(log T) `trace_index`.
             // Remote `stateless_s3` reads depend on each node's remote manifest view, so a miss
             // there is treated as uncertain (halting Storage error rather than a recorded client
@@ -19401,7 +19428,11 @@ impl TrajectDb {
                         .read_trace_spans(tid)
                         .map_err(map_replicated_hydration_error)?;
                     if !found.is_empty() {
-                        spans_by_trace.entry(tid).or_default().extend(found);
+                        if merge_copies {
+                            file_spans.extend(found);
+                        } else {
+                            spans_by_trace.entry(tid).or_default().extend(found);
+                        }
                     }
                 }
                 true
@@ -19421,7 +19452,53 @@ impl TrajectDb {
                             .read_trace_spans(&tid)
                             .map_err(map_replicated_hydration_error)?;
                         if !found.is_empty() {
-                            spans_by_trace.entry(tid).or_default().extend(found);
+                            if merge_copies {
+                                file_spans.extend(found);
+                            } else {
+                                spans_by_trace.entry(tid).or_default().extend(found);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((tomb_snap, tomb_kr)) = tomb_state {
+                let mut merged: HashMap<SpanLwwKey, crate::model::span::SpanLwwMerger> =
+                    HashMap::new();
+                let mut rank = 0u128;
+                let mut consider = |sp: Span| {
+                    rank += 1;
+                    let key = sp.lww_key();
+                    let in_ver = span_lww_version(&sp);
+                    let in_del = span_is_deleted(&sp);
+                    match merged.get_mut(&key) {
+                        Some(merger) => {
+                            merger.push(in_ver, in_del, rank, sp);
+                        }
+                        None => {
+                            merged.insert(
+                                key,
+                                crate::model::span::SpanLwwMerger::new(in_ver, in_del, rank, sp),
+                            );
+                        }
+                    }
+                };
+                for sp in file_spans {
+                    consider(sp);
+                }
+                for sp in mem_spans {
+                    consider(sp);
+                }
+                if !merged.is_empty() {
+                    let tombs = tomb_snap
+                        .lookup_many(merged.keys(), tomb_kr.as_ref())
+                        .map_err(map_replicated_hydration_error)?;
+                    for (k, mut merger) in merged {
+                        if let Some(&tv) = tombs.get(&k) {
+                            merger.push(tv, true, u128::MAX, Span::default());
+                        }
+                        let (ver, del, _, sp) = merger.finalize();
+                        if !del && tombs.get(&k).is_none_or(|&tv| ver > tv) {
+                            spans_by_trace.entry(sp.trace_id).or_default().push(sp);
                         }
                     }
                 }

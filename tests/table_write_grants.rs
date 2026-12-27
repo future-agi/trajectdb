@@ -529,3 +529,249 @@ fn revoke_write_preserves_reads_and_other_writes_under_broad_grants() {
         count(&db, &key, "spans", 0);
     }
 }
+
+fn score_count_for_trace(db: &TrajectDb, trace_id: &str) -> i64 {
+    let text = sql(
+        db,
+        "admin_key",
+        &format!("SELECT COUNT(*) AS n FROM scores WHERE trace_id = '{trace_id}'"),
+        200,
+    );
+    let result = json::parse(&text).expect("trace score count JSON");
+    result
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .and_then(|r| r.first())
+        .and_then(|row| row.get("n"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or_else(|| panic!("missing count for {trace_id}: {text}"))
+}
+
+fn assert_score_paths(
+    db: &TrajectDb,
+    key: &str,
+    trace_id: &str,
+    span_id: Option<&str>,
+    expect_store: bool,
+    tag: &str,
+) {
+    let before = score_count_for_trace(db, trace_id);
+    let post_status = if expect_store { 201 } else { 403 };
+    let sql_status = if expect_store { 200 } else { 403 };
+    let (post_body, sql_stmt) = match span_id {
+        Some(sid) => (
+            format!(
+                r#"{{"trace_id":"{trace_id}","span_id":"{sid}","name":"post_{tag}","value":0.9}}"#
+            ),
+            format!(
+                "INSERT INTO scores (trace_id, span_id, name, value) VALUES ('{trace_id}', '{sid}', 'sql_{tag}', 0.8)"
+            ),
+        ),
+        None => (
+            format!(r#"{{"trace_id":"{trace_id}","name":"post_{tag}","value":0.9}}"#),
+            format!(
+                "INSERT INTO scores (trace_id, name, value) VALUES ('{trace_id}', 'sql_{tag}', 0.8)"
+            ),
+        ),
+    };
+    post(db, key, "/api/v1/scores", &post_body, post_status);
+    sql(db, key, &sql_stmt, sql_status);
+    let expected_after = if expect_store { before + 2 } else { before };
+    assert_eq!(
+        score_count_for_trace(db, trace_id),
+        expected_after,
+        "{tag}: unexpected score count for trace {trace_id} (span_id={span_id:?})"
+    );
+}
+
+#[test]
+fn score_write_scope_merges_two_part_spans_and_respects_tombstones_and_isolation() {
+    let tid = |n: u32| format!("{n:032x}");
+    let sid = |n: u32| format!("{n:016x}");
+
+    for (mode_idx, (flush_between, flush_after)) in
+        [(false, false), (true, false), (true, true)]
+            .into_iter()
+            .enumerate()
+    {
+        let dir = DataDir::new();
+        let db = dir.open();
+        for q in [
+            "CREATE ROLE ann API_KEY 'k_ann'",
+            "GRANT SELECT ON spans TO ann",
+            "GRANT WRITE ON scores TO ann",
+            "CREATE POLICY p ON spans FOR ann USING (user_id = 'alice')",
+        ] {
+            sql(&db, "admin_key", q, 200);
+        }
+
+        let send_parts = |parts: &[String]| {
+            for (idx, body) in parts.iter().enumerate() {
+                post(&db, "admin_key", "/api/v1/spans", body, 201);
+                if flush_between && idx + 1 < parts.len() {
+                    db.flush().expect("flush between span parts");
+                }
+            }
+            if flush_after {
+                db.flush().expect("flush after span parts");
+            }
+        };
+
+        let check_all = |t: &str, s: &str, expect_store: bool, label: &str| {
+            let tag = format!("m{mode_idx}_{label}");
+            assert_score_paths(&db, "k_ann", t, Some(s), expect_store, &format!("{tag}_with_sid"));
+            assert_score_paths(&db, "k_ann", t, None, expect_store, &format!("{tag}_no_sid"));
+        };
+
+        // Stored 1: alice then no user_id (and verify SELECT matches).
+        let (t1, s1) = (tid(1), sid(1));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t1}","span_id":"{s1}","name":"call","user_id":"alice"}}"#),
+            format!(r#"{{"trace_id":"{t1}","span_id":"{s1}","status":"OK"}}"#),
+        ]);
+        let sel = sql(
+            &db,
+            "k_ann",
+            &format!("SELECT user_id, status FROM spans WHERE trace_id = '{t1}'"),
+            200,
+        );
+        assert!(sel.contains("alice") && sel.contains("OK"), "unexpected SELECT: {sel}");
+        check_all(&t1, &s1, true, "alice_then_none");
+
+        // Stored 2: no user_id then alice.
+        let (t2, s2) = (tid(2), sid(2));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t2}","span_id":"{s2}","status":"OK"}}"#),
+            format!(r#"{{"trace_id":"{t2}","span_id":"{s2}","name":"call","user_id":"alice"}}"#),
+        ]);
+        check_all(&t2, &s2, true, "none_then_alice");
+
+        // Stored 3: bob then alice.
+        let (t3, s3) = (tid(3), sid(3));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t3}","span_id":"{s3}","name":"call","user_id":"bob"}}"#),
+            format!(r#"{{"trace_id":"{t3}","span_id":"{s3}","user_id":"alice"}}"#),
+        ]);
+        check_all(&t3, &s3, true, "bob_then_alice");
+
+        // Stored 4: trace with a live alice span and a deleted span.
+        let (t4, s4_live, s4_del) = (tid(4), sid(40), sid(41));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t4}","span_id":"{s4_live}","name":"call","user_id":"alice"}}"#),
+            format!(r#"{{"trace_id":"{t4}","span_id":"{s4_del}","name":"gone","user_id":"bob"}}"#),
+            format!(r#"{{"trace_id":"{t4}","span_id":"{s4_del}","is_deleted":true}}"#),
+        ]);
+        check_all(&t4, &s4_live, true, "alice_plus_deleted");
+        assert_score_paths(
+            &db,
+            "k_ann",
+            &t4,
+            Some(&s4_del),
+            false,
+            &format!("m{mode_idx}_deleted_sibling_span"),
+        );
+
+        // Refused 1: bob + no user_id (both orders).
+        let (t5, s5) = (tid(5), sid(5));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t5}","span_id":"{s5}","name":"call","user_id":"bob"}}"#),
+            format!(r#"{{"trace_id":"{t5}","span_id":"{s5}","status":"OK"}}"#),
+        ]);
+        check_all(&t5, &s5, false, "bob_then_none");
+
+        let (t6, s6) = (tid(6), sid(6));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t6}","span_id":"{s6}","status":"OK"}}"#),
+            format!(r#"{{"trace_id":"{t6}","span_id":"{s6}","name":"call","user_id":"bob"}}"#),
+        ]);
+        check_all(&t6, &s6, false, "none_then_bob");
+
+        // Refused 2: alice then bob.
+        let (t7, s7) = (tid(7), sid(7));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t7}","span_id":"{s7}","name":"call","user_id":"alice"}}"#),
+            format!(r#"{{"trace_id":"{t7}","span_id":"{s7}","user_id":"bob"}}"#),
+        ]);
+        check_all(&t7, &s7, false, "alice_then_bob");
+
+        // Refused 3: alice then explicit empty user_id.
+        let (t8, s8) = (tid(8), sid(8));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t8}","span_id":"{s8}","name":"call","user_id":"alice"}}"#),
+            format!(r#"{{"trace_id":"{t8}","span_id":"{s8}","user_id":""}}"#),
+        ]);
+        check_all(&t8, &s8, false, "alice_then_empty_user");
+
+        // Refused 4: bob with _version 2 then alice with _version 1.
+        let (t9, s9) = (tid(9), sid(9));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t9}","span_id":"{s9}","name":"call","user_id":"bob","_version":2}}"#),
+            format!(r#"{{"trace_id":"{t9}","span_id":"{s9}","user_id":"alice","_version":1}}"#),
+        ]);
+        check_all(&t9, &s9, false, "bob_v2_then_alice_v1");
+
+        // Refused 5: a deleted span (only span in trace).
+        let (t10, s10) = (tid(10), sid(10));
+        send_parts(&[
+            format!(r#"{{"trace_id":"{t10}","span_id":"{s10}","name":"call","user_id":"alice"}}"#),
+            format!(r#"{{"trace_id":"{t10}","span_id":"{s10}","is_deleted":true}}"#),
+        ]);
+        check_all(&t10, &s10, false, "deleted_only_span");
+
+        // Refused 6: ann and a second role (own policy, both WRITE on spans) each wrote T and S.
+        for q in [
+            "GRANT WRITE ON spans TO ann",
+            "CREATE ROLE ben API_KEY 'k_ben'",
+            "GRANT SELECT ON spans TO ben",
+            "GRANT WRITE ON spans TO ben",
+            "CREATE POLICY p_ben ON spans FOR ben USING (user_id = 'bob')",
+        ] {
+            sql(&db, "admin_key", q, 200);
+        }
+        let (t11, s11) = (tid(11), sid(11));
+        post(
+            &db,
+            "k_ben",
+            "/api/v1/spans",
+            &format!(r#"{{"trace_id":"{t11}","span_id":"{s11}","name":"b","user_id":"bob"}}"#),
+            201,
+        );
+        if flush_between {
+            db.flush().expect("flush between role writes");
+        }
+        post(
+            &db,
+            "k_ann",
+            "/api/v1/spans",
+            &format!(r#"{{"trace_id":"{t11}","span_id":"{s11}","name":"a","user_id":"alice"}}"#),
+            201,
+        );
+        if flush_after {
+            db.flush().expect("flush after role writes");
+        }
+        check_all(&t11, &s11, false, "two_roles_ben_then_ann");
+
+        let (t12, s12) = (tid(12), sid(12));
+        post(
+            &db,
+            "k_ann",
+            "/api/v1/spans",
+            &format!(r#"{{"trace_id":"{t12}","span_id":"{s12}","name":"a","user_id":"alice"}}"#),
+            201,
+        );
+        if flush_between {
+            db.flush().expect("flush between role writes reverse");
+        }
+        post(
+            &db,
+            "k_ben",
+            "/api/v1/spans",
+            &format!(r#"{{"trace_id":"{t12}","span_id":"{s12}","name":"b","user_id":"bob"}}"#),
+            201,
+        );
+        if flush_after {
+            db.flush().expect("flush after role writes reverse");
+        }
+        check_all(&t12, &s12, false, "two_roles_ann_then_ben");
+    }
+}
