@@ -110802,7 +110802,7 @@ mod routed_replication_tests {
         // write, while the follower with the corrupt disk propagates the read error and halts
         // instead of recording a policy refusal.
         let write_body = r#"{"query":"CREATE MATERIALIZED VIEW mv_disk_write AS SELECT name FROM zzz_outer_disk"}"#;
-        let l = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
+        let l = wait_stable_leader_excluding(&groups, follower_idx, Duration::from_secs(15));
         let (idx_w, term_w, spans_w) = groups[l]
             .propose_cmd_local(
                 MultiRaftCmd::ApplyLocalHttpWrite {
@@ -110889,6 +110889,27 @@ mod routed_replication_tests {
             n.stop();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn wait_stable_leader_excluding(
+        groups: &[Arc<ShardRaftGroup>],
+        excluded_idx: usize,
+        timeout: Duration,
+    ) -> usize {
+        let dl = Instant::now() + timeout;
+        loop {
+            let rem = dl.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for a stable leader excluding node {excluded_idx}"
+            );
+            let l = super::tests::wait_stable_leader(groups, None, rem);
+            if l != excluded_idx {
+                return l;
+            }
+            groups[l].step_down_for_transfer();
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     #[test]
@@ -111062,7 +111083,7 @@ mod routed_replication_tests {
 
             // Inside a level-3 replicated entry over `/api/v1/query` and `/`, `Codec` is mapped to
             // `Corruption` (HTTP 500), so ONLY the damaged follower stops while healthy nodes go on.
-            let l = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
+            let l = wait_stable_leader_excluding(&groups, follower_idx, Duration::from_secs(15));
             let (idx_w, term_w, spans_w) = groups[l]
                 .propose_cmd_local(
                     MultiRaftCmd::ApplyLocalHttpWrite {
@@ -111462,6 +111483,7 @@ mod routed_replication_tests {
                 .unwrap();
         });
 
+        let _ = wait_stable_leader_excluding(&groups, follower_idx, Duration::from_secs(15));
         let mismatch_before = crate::cluster::apply_results::apply_results_mismatch_total();
         let q_body = r#"{"query":"DELETE FROM own_gm WHERE id IN (SELECT name FROM datasets)"}"#;
         let idx = commit_all(MultiRaftCmd::ApplyLocalHttpWrite {
@@ -111505,7 +111527,7 @@ mod routed_replication_tests {
         let dl = Instant::now() + Duration::from_secs(15);
         loop {
             let cur_total = crate::cluster::apply_results::apply_results_mismatch_total();
-            let cur_leader = super::tests::wait_stable_leader(&groups, None, Duration::from_secs(15));
+            let cur_leader = wait_stable_leader_excluding(&groups, follower_idx, Duration::from_secs(15));
             let mismatched = groups[cur_leader].status().unwrap().apply_results_mismatch_peers;
             if cur_total > mismatch_before && mismatched.contains(&follower_node_id) {
                 break;
