@@ -42101,6 +42101,17 @@ fn eval_derived_leaf_agg(
     Ok(eval_derived_leaf_agg_inner(&upper, args, group, ctx))
 }
 
+/// Extract a numeric value for `SUM`/`SUMORNULL`/`SUMIF`/`SUMORNULLIF`/`AVG`/`AVGIF` in
+/// coordinator derived-table aggregation, counting stored `JsonValue::Bool` as `1.0`/`0.0` when
+/// `count_bool` is `true` while leaving `SUMKAHAN`, `MEDIAN`, and `STDDEV` unchanged.
+#[inline]
+fn derived_sum_avg_f64(v: &JsonValue, count_bool: bool) -> Option<f64> {
+    if count_bool && let JsonValue::Bool(b) = v {
+        return Some(if *b { 1.0 } else { 0.0 });
+    }
+    v.as_f64()
+}
+
 fn eval_derived_leaf_agg_inner(
     upper: &str,
     args: &[crate::query::ast::Expr],
@@ -42108,6 +42119,7 @@ fn eval_derived_leaf_agg_inner(
     ctx: &DerivedEvalCtx<'_>,
 ) -> JsonValue {
     use crate::query::ast::{Expr, Literal};
+    let sum_avg_stored_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
     match upper {
         "COUNT" => {
             if args.is_empty() || matches!(args.first(), Some(Expr::Column(c)) if c == "*") {
@@ -42141,6 +42153,7 @@ fn eval_derived_leaf_agg_inner(
             let Some(arg) = args.first() else {
                 return JsonValue::Null;
             };
+            let count_bool = sum_avg_stored_bool && upper != "SUMKAHAN";
             let mut has_val = false;
             let mut all_int = true;
             let mut int_sum: i64 = 0;
@@ -42160,7 +42173,7 @@ fn eval_derived_leaf_agg_inner(
                         float_sum += i as f64;
                     }
                     other => {
-                        if let Some(f) = other.as_f64() {
+                        if let Some(f) = derived_sum_avg_f64(&other, count_bool) {
                             has_val = true;
                             all_int = false;
                             float_sum += f;
@@ -42180,12 +42193,15 @@ fn eval_derived_leaf_agg_inner(
             let (Some(val_e), Some(cond_e)) = (args.first(), args.get(1)) else {
                 return JsonValue::Null;
             };
+            let count_bool = sum_avg_stored_bool && upper != "SUMKAHANIF";
             let mut has_val = false;
             let mut sum = 0.0f64;
             for r in group {
                 if json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0))
-                    && let Some(f) =
-                        eval_derived_row_expr(val_e, r, ctx, 0).as_f64()
+                    && let Some(f) = derived_sum_avg_f64(
+                        &eval_derived_row_expr(val_e, r, ctx, 0),
+                        count_bool,
+                    )
                 {
                     has_val = true;
                     sum += f;
@@ -42205,7 +42221,10 @@ fn eval_derived_leaf_agg_inner(
             let mut sum = 0.0f64;
             for r in group {
                 if json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0))
-                    && let Some(f) = eval_derived_row_expr(val_e, r, ctx, 0).as_f64()
+                    && let Some(f) = derived_sum_avg_f64(
+                        &eval_derived_row_expr(val_e, r, ctx, 0),
+                        sum_avg_stored_bool,
+                    )
                 {
                     has_val = true;
                     sum += f;
@@ -42224,7 +42243,10 @@ fn eval_derived_leaf_agg_inner(
             let mut cnt = 0u64;
             let mut sum = 0.0f64;
             for r in group {
-                if let Some(f) = eval_derived_row_expr(arg, r, ctx, 0).as_f64() {
+                if let Some(f) = derived_sum_avg_f64(
+                    &eval_derived_row_expr(arg, r, ctx, 0),
+                    sum_avg_stored_bool,
+                ) {
                     cnt += 1;
                     sum += f;
                 }
@@ -42243,8 +42265,10 @@ fn eval_derived_leaf_agg_inner(
             let mut sum = 0.0f64;
             for r in group {
                 if json_val_is_truthy(&eval_derived_row_expr(cond_e, r, ctx, 0))
-                    && let Some(f) =
-                        eval_derived_row_expr(val_e, r, ctx, 0).as_f64()
+                    && let Some(f) = derived_sum_avg_f64(
+                        &eval_derived_row_expr(val_e, r, ctx, 0),
+                        sum_avg_stored_bool,
+                    )
                 {
                     cnt += 1;
                     sum += f;

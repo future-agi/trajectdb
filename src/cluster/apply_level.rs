@@ -716,10 +716,11 @@ pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 /// behavior and ignores extra timezone arguments.
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
 
-/// First level at which `SUM`, `SUMIF`, `AVG`, and `AVGIF` over stored `Bool` values in `spans`
-/// count `true` as `1.0` and `false` as `0.0` across vectorized span scans and legacy fallback
-/// branches (matching whole-row evaluation). Below it (levels 1 and 2, including on scoped worker
-/// pool threads), Multi-Raft apply preserves the `v1.13.2` behaviour that skips stored booleans on
+/// First level at which `SUM`, `SUMIF`, `AVG`, `AVGIF`, `AVG_DISTINCT`, and `AVG_DISTINCT_IF`
+/// over stored `Bool` values in `spans` count `true` as `1.0` and `false` as `0.0` across
+/// vectorized span scans, coordinator derived-table aggregates, and legacy fallback branches
+/// (matching whole-row evaluation). Below it (levels 1 and 2, including on scoped worker pool
+/// threads), Multi-Raft apply preserves the `v1.13.2` behaviour that skips stored booleans on
 /// those paths. Direct statements and standalone single-server migrations always use level 3.
 pub const LEVEL_SUM_AVG_STORED_BOOL: u32 = 3;
 
@@ -2363,8 +2364,9 @@ pub fn apply_semantics_at_least_forwarded(level: u32) -> bool {
     forwarded_apply_level().is_none_or(|l| l >= level)
 }
 
-/// Returns `true` when `SUM`, `SUMIF`, `AVG`, and `AVGIF` over stored `Bool` values count `true`
-/// as `1.0` and `false` as `0.0`: outside a Multi-Raft apply entry (including direct queries and
+/// Returns `true` when `SUM`, `SUMIF`, `AVG`, `AVGIF`, `AVG_DISTINCT`, and `AVG_DISTINCT_IF` over
+/// stored `Bool` values count `true` as `1.0` and `false` as `0.0`: outside a Multi-Raft apply
+/// entry (including direct queries and
 /// standalone single-server migrations) and inside Multi-Raft entries at or above
 /// [`LEVEL_SUM_AVG_STORED_BOOL`], including on scoped worker pool threads.
 ///

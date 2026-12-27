@@ -2953,6 +2953,68 @@ fn coordinator_avg_and_sum_over_span_bool_attr_across_two_shards() {
         "coordinator median(cache_hit) must remain NULL"
     );
 
+    // Derived-table aggregates evaluated by the coordinator itself must match single-server
+    // semantics for stored Bool while keeping SUMKAHAN, median, and stddev unchanged.
+    let sql_derived = "SELECT sum(c), avg(c), sumIf(c, k >= 0), avgIf(c, k >= 0)                        FROM (SELECT cache_hit AS c, cost_usd AS k FROM spans)";
+    let doc_derived = run_sql_ok(&coord, sql_derived);
+    let rows_derived = extract_rows(&doc_derived, sql_derived);
+    assert_eq!(rows_derived.len(), 1);
+    assert!(
+        (rows_derived[0][0].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator derived sum(c) expected 2, got {:?}",
+        rows_derived[0][0]
+    );
+    assert!(
+        (rows_derived[0][1].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator derived avg(c) expected 2/3, got {:?}",
+        rows_derived[0][1]
+    );
+    assert!(
+        (rows_derived[0][2].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator derived sumIf(c, k >= 0) expected 2, got {:?}",
+        rows_derived[0][2]
+    );
+    assert!(
+        (rows_derived[0][3].as_f64().unwrap_or(f64::NAN) - 2.0 / 3.0).abs() < 1e-6,
+        "coordinator derived avgIf(c, k >= 0) expected 2/3, got {:?}",
+        rows_derived[0][3]
+    );
+
+    let sql_derived_extra = "SELECT sumOrNull(c), sumOrNullIf(c, k >= 0),                                     sumKahan(c), sumKahanIf(c, k >= 0), median(c), stddev(c)                              FROM (SELECT cache_hit AS c, cost_usd AS k FROM spans)";
+    let doc_extra = run_sql_ok(&coord, sql_derived_extra);
+    let rows_extra = extract_rows(&doc_extra, sql_derived_extra);
+    assert_eq!(rows_extra.len(), 1);
+    assert!(
+        (rows_extra[0][0].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator derived sumOrNull(c) expected 2, got {:?}",
+        rows_extra[0][0]
+    );
+    assert!(
+        (rows_extra[0][1].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-6,
+        "coordinator derived sumOrNullIf(c, k >= 0) expected 2, got {:?}",
+        rows_extra[0][1]
+    );
+    assert_eq!(
+        rows_extra[0][2],
+        JsonValue::Null,
+        "coordinator derived sumKahan(c) must remain NULL"
+    );
+    assert!(
+        (rows_extra[0][3].as_f64().unwrap_or(f64::NAN) - 0.0).abs() < 1e-6,
+        "coordinator derived sumKahanIf(c, k >= 0) must remain 0.0, got {:?}",
+        rows_extra[0][3]
+    );
+    assert_eq!(
+        rows_extra[0][4],
+        JsonValue::Null,
+        "coordinator derived median(c) must remain NULL"
+    );
+    assert_eq!(
+        rows_extra[0][5],
+        JsonValue::Null,
+        "coordinator derived stddev(c) must remain NULL"
+    );
+
     // Add NULL and false-only groups across shards and verify GROUP BY parity.
     ingest(&a0, 4, "m2", 0.1, None);
     ingest(&a1, 5, "m2", 0.2, Some(false));

@@ -139575,6 +139575,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Spilled `SUM`/`SUMIF`/`AVG`/`AVGIF` (`GeneralSpillLeaf`) and `AVG_DISTINCT`/
+    /// `AVG_DISTINCT_IF` over stored `Bool` span attributes must count `true`/`false` as
+    /// `1.0`/`0.0` in direct queries, standalone single-server migrations (legacy path with
+    /// `sum_avg_stored_bool == true`), and Multi-Raft level 3, while Multi-Raft level 1 keeps the
+    /// `v1.13.2` behaviour that skips stored booleans.
+    #[test]
+    fn sum_avg_stored_bool_spilled_and_avg_distinct_legacy_arms() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_SUM_AVG_STORED_BOOL};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::{Span, SpanKind, SpanStatus};
+
+        let dir = test_temp_dir("sum_avg_stored_bool_spilled_and_avg_distinct");
+        let spill_dir = dir.join("spill");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        cfg.max_query_memory_bytes = 64 * 1024 * 1024;
+        cfg.query_spill_threshold_bytes = None;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let pad = "p".repeat(64);
+        let g0 = format!("g000_{pad}");
+        let make_span = |seed: u64, model: String, cost_usd: f64, cache_hit: bool| {
+            let mut b = [0u8; 16];
+            b[8..].copy_from_slice(&seed.to_be_bytes());
+            let mut sp = Span {
+                trace_id: TraceId(b),
+                span_id: SpanId(seed.to_be_bytes()),
+                name: format!("sp_{seed}"),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                model,
+                cost_usd,
+                start_ns: 1_700_000_000_000_000_000 + seed * 1_000,
+                end_ns: 1_700_000_000_000_000_500 + seed * 1_000,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("cache_hit".to_string(), JsonValue::Bool(cache_hit));
+            sp
+        };
+
+        let mut spans = vec![
+            make_span(1, g0.clone(), 0.10, true),
+            make_span(2, g0.clone(), 0.20, true),
+            make_span(3, g0.clone(), 0.30, false),
+        ];
+        for i in 1..100u64 {
+            spans.push(make_span(10 + i, format!("g{i:03}_{pad}"), 0.10, true));
+        }
+        db.ingest_spans(spans).unwrap();
+
+        let spill_sql = "SELECT g,                                 sum(c) AS s,                                 sumIf(c, k >= 0.15) AS sif,                                 avg(c) AS a,                                 avgIf(c, k >= 0.15) AS aif                          FROM (SELECT model AS g, cache_hit AS c, cost_usd AS k FROM spans)                          GROUP BY g ORDER BY g ASC LIMIT 1";
+        let spill_stmt = crate::query::parser::parse_query(spill_sql).unwrap();
+
+        let distinct_sql = format!(
+            "SELECT avg(DISTINCT c), avg(DISTINCT c) FILTER (WHERE k < 0.25)              FROM (SELECT cache_hit AS c, cost_usd AS k FROM spans WHERE model = '{g0}')"
+        );
+        let distinct_stmt = crate::query::parser::parse_query(&distinct_sql).unwrap();
+
+        let assert_near = |label: &str, val: &JsonValue, expected: f64| {
+            let got = val
+                .as_f64()
+                .unwrap_or_else(|| panic!("{label}: expected numeric {expected}, got {val:?}"));
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "{label}: expected {expected}, got {got}"
+            );
+        };
+
+        let run_both = |label: &str| -> (Vec<JsonValue>, Vec<JsonValue>) {
+            let qctx_spill = QueryExecutionContext::new(None, 64 * 1024 * 1024, None)
+                .with_spill(spill_dir.clone(), 4 * 1024);
+            let res_spill = execute_statement_with_ctx(
+                &db,
+                spill_stmt.clone(),
+                None,
+                label,
+                &qctx_spill,
+            )
+            .unwrap();
+            assert!(
+                qctx_spill.exec_stats.agg_spill_flushes() > 0,
+                "{label}: forced-spill run must flush to disk to exercise GeneralSpillLeaf"
+            );
+            assert_eq!(res_spill.rows.len(), 1);
+            assert_eq!(res_spill.rows[0][0], JsonValue::String(g0.clone()));
+
+            let qctx_dist = QueryExecutionContext::new(None, 64 * 1024 * 1024, None);
+            let res_dist = execute_statement_with_ctx(
+                &db,
+                distinct_stmt.clone(),
+                None,
+                label,
+                &qctx_dist,
+            )
+            .unwrap();
+            assert_eq!(res_dist.rows.len(), 1);
+            (res_spill.rows[0].clone(), res_dist.rows[0].clone())
+        };
+
+        let check_enabled = |label: &str, spill_row: &[JsonValue], dist_row: &[JsonValue]| {
+            assert_near(&format!("{label} sum"), &spill_row[1], 2.0);
+            assert_near(&format!("{label} sumIf"), &spill_row[2], 1.0);
+            assert_near(&format!("{label} avg"), &spill_row[3], 2.0 / 3.0);
+            assert_near(&format!("{label} avgIf"), &spill_row[4], 0.5);
+            assert_near(&format!("{label} avg_distinct"), &dist_row[0], 0.5);
+            assert_near(&format!("{label} avg_distinct_if"), &dist_row[1], 1.0);
+        };
+
+        // 1. Direct query (ExactSumAcc spill + non-legacy AVG_DISTINCT).
+        let (dir_spill, dir_dist) = run_both("direct");
+        check_enabled("direct", &dir_spill, &dir_dist);
+
+        // 2. Standalone single-server migration: hits join_exact_int_agg_legacy() == true with
+        //    sum_avg_stored_bool_enabled() == true in both GeneralSpillLeaf and AVG_DISTINCT.
+        let (mig_spill, mig_dist) = {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            run_both("standalone_mig")
+        };
+        check_enabled("standalone_mig", &mig_spill, &mig_dist);
+
+        // 3. Multi-Raft level 1: hits the same legacy spill & AVG_DISTINCT arms with
+        //    sum_avg_stored_bool_enabled() == false (v1.13.2 skips stored Bool).
+        let (l1_spill, l1_dist) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 74, || {
+                let _lvl = ApplyLevelScope::enter(1);
+                run_both("raft_l1")
+            });
+        assert_eq!(l1_spill[1], JsonValue::Null, "raft_l1 spilled sum must be NULL");
+        assert_near("raft_l1 spilled sumIf", &l1_spill[2], 0.0);
+        assert_eq!(l1_spill[3], JsonValue::Null, "raft_l1 spilled avg must be NULL");
+        assert_eq!(l1_spill[4], JsonValue::Null, "raft_l1 spilled avgIf must be NULL");
+        assert_eq!(l1_dist[0], JsonValue::Null, "raft_l1 avg_distinct must be NULL");
+        assert_eq!(l1_dist[1], JsonValue::Null, "raft_l1 avg_distinct_if must be NULL");
+
+        // 4. Multi-Raft level 3: counts stored Bool across spilled and distinct paths.
+        let (l3_spill, l3_dist) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 75, || {
+                let _lvl = ApplyLevelScope::enter(LEVEL_SUM_AVG_STORED_BOOL);
+                run_both("raft_l3")
+            });
+        check_enabled("raft_l3", &l3_spill, &l3_dist);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn datetime64_dml_instant_compare_follows_the_entry_apply_level() {
         use crate::cluster::apply_level::{
