@@ -579,3 +579,197 @@ fn test_edge_sync_push_where_observation_type_matches_raw_value() {
 fn test_edge_sync_push_limit_by_observation_type_uses_raw_value() {
     run_limit_by_test(Route::EdgeSyncPush, "edge_limit_by");
 }
+
+fn assert_attrs_string_long_and_nested_queries(
+    db: &TrajectDb,
+    route: &str,
+    phase: &str,
+    expected_notes: &[String],
+) {
+    let ctx = format!("{route} ({phase})");
+
+    let notes = first_column_strings(
+        db,
+        "SELECT attrs_string['note'] FROM spans ORDER BY span_id ASC",
+    );
+    assert_eq!(
+        notes, expected_notes,
+        "{ctx}: SELECT attrs_string['note'] must return exact values (including 2047, 2048, 3000 bytes)"
+    );
+
+    assert_eq!(
+        count(
+            db,
+            "SELECT count() FROM spans WHERE attrs_string.note IS NULL"
+        ),
+        Some(0),
+        "{ctx}: attrs_string.note IS NULL must match 0 spans"
+    );
+
+    let cfgs = first_column_strings(
+        db,
+        "SELECT attrs_string['cfg'] FROM spans ORDER BY span_id ASC",
+    );
+    assert_eq!(
+        cfgs,
+        vec![r#"{"a":1}"#.to_string(); expected_notes.len()],
+        "{ctx}: SELECT attrs_string['cfg'] must return serialized object"
+    );
+
+    let items = first_column_strings(
+        db,
+        "SELECT attrs_string['items'] FROM spans ORDER BY span_id ASC",
+    );
+    assert_eq!(
+        items,
+        vec!["[1,2]".to_string(); expected_notes.len()],
+        "{ctx}: SELECT attrs_string['items'] must return serialized list"
+    );
+
+    db.query("DELETE FROM spans WHERE attrs_string['note'] IS NULL")
+        .unwrap_or_else(|e| panic!("{ctx}: DELETE failed: {e}"));
+    assert_eq!(
+        count(db, "SELECT count() FROM spans"),
+        Some(expected_notes.len() as i64),
+        "{ctx}: DELETE WHERE attrs_string['note'] IS NULL must remove 0 spans"
+    );
+    assert_eq!(
+        first_column_strings(
+            db,
+            "SELECT attrs_string['note'] FROM spans ORDER BY span_id ASC"
+        ),
+        expected_notes,
+        "{ctx}: attrs_string['note'] must still read back after DELETE ... IS NULL"
+    );
+}
+
+fn run_attrs_string_long_text_test(route: Route, label: &str) {
+    let tdb = TempDb::open(label);
+    let db = &tdb.db;
+    db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+        .expect("add attrs_string column");
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let note_2047 = "a".repeat(2047);
+    let note_2048 = "b".repeat(2048);
+    let note_3000 = "c".repeat(3000);
+    let expected_notes = vec![note_2047.clone(), note_2048.clone(), note_3000.clone()];
+    let rows = vec![
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_LLM}","name":"s2047","start_ns":{START_LLM_NS},"attrs_string":{{"note":"{note_2047}","cfg":{{"a":1}},"items":[1,2]}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_RERANK}","name":"s2048","start_ns":{START_RERANK_NS},"attrs_string":{{"note":"{note_2048}","cfg":{{"a":1}},"items":[1,2]}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"{SPAN_GEN}","name":"s3000","start_ns":{START_GEN_NS},"attrs_string":{{"note":"{note_3000}","cfg":{{"a":1}},"items":[1,2]}}}}"#
+        ),
+    ];
+
+    route.post(&http.addr, &rows);
+    assert_attrs_string_long_and_nested_queries(db, route.label(), "memtable", &expected_notes);
+    flush_to_segments(&tdb, route.label());
+    assert_attrs_string_long_and_nested_queries(db, route.label(), "flushed", &expected_notes);
+
+    http.stop();
+}
+
+fn assert_attrs_string_survives_metadata_note(
+    db: &TrajectDb,
+    route: &str,
+    phase: &str,
+    expected_notes: &[String],
+) {
+    let ctx = format!("{route} ({phase})");
+    assert_eq!(
+        first_column_strings(
+            db,
+            "SELECT attrs_string['note'] FROM spans ORDER BY span_id ASC"
+        ),
+        expected_notes,
+        "{ctx}: attrs_string['note'] must read the attrs_string value alongside a long metadata note"
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT count() FROM spans WHERE attrs_string.note IS NULL"
+        ),
+        Some(0),
+        "{ctx}: attrs_string.note IS NULL must match 0 spans"
+    );
+    db.query("DELETE FROM spans WHERE attrs_string['note'] IS NULL")
+        .unwrap_or_else(|e| panic!("{ctx}: DELETE failed: {e}"));
+    assert_eq!(
+        count(db, "SELECT count() FROM spans"),
+        Some(expected_notes.len() as i64),
+        "{ctx}: DELETE WHERE attrs_string['note'] IS NULL must remove 0 spans"
+    );
+}
+
+fn run_attrs_string_metadata_coexistence_test(route: Route, label: &str) {
+    let tdb = TempDb::open(label);
+    let db = &tdb.db;
+    db.query(
+        "ALTER TABLE spans \
+         ADD COLUMN attrs_string Map(String, String), \
+         ADD COLUMN metadata String DEFAULT '{}'",
+    )
+    .expect("add attrs_string and metadata columns");
+    let http = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("spawn http");
+
+    let long_a = "a".repeat(3000);
+    let short_a = "short-obj-note".to_string();
+    let long_b = "b".repeat(3000);
+    let short_b = "short-text-note".to_string();
+    let long_meta = "m".repeat(3000);
+    let meta_json_text = format!(r#"{{\"note\":\"{long_meta}\"}}"#);
+    let expected_notes = vec![
+        long_a.clone(),
+        short_a.clone(),
+        long_b.clone(),
+        short_b.clone(),
+    ];
+
+    let rows = vec![
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"a1b2c3d4e5f60011","name":"long_obj","start_ns":{START_LLM_NS},"attrs_string":{{"note":"{long_a}"}},"metadata":{{"note":"{long_meta}"}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"a1b2c3d4e5f60012","name":"short_obj","start_ns":{START_RERANK_NS},"attrs_string":{{"note":"{short_a}"}},"metadata":{{"note":"{long_meta}"}}}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"a1b2c3d4e5f60013","name":"long_text","start_ns":{START_GEN_NS},"attrs_string":{{"note":"{long_b}"}},"metadata":"{meta_json_text}"}}"#
+        ),
+        format!(
+            r#"{{"trace_id":"{TRACE}","span_id":"a1b2c3d4e5f60014","name":"short_text","start_ns":{},"attrs_string":{{"note":"{short_b}"}},"metadata":"{meta_json_text}"}}"#,
+            START_GEN_NS + 1_000_000_000
+        ),
+    ];
+
+    route.post(&http.addr, &rows);
+    assert_attrs_string_survives_metadata_note(db, route.label(), "memtable", &expected_notes);
+    flush_to_segments(&tdb, route.label());
+    assert_attrs_string_survives_metadata_note(db, route.label(), "flushed", &expected_notes);
+
+    http.stop();
+}
+
+#[test]
+fn test_json_route_attrs_string_long_text_and_nested_values() {
+    run_attrs_string_long_text_test(Route::Json, "json_attrs_string_long");
+}
+
+#[test]
+fn test_jsoneachrow_route_attrs_string_long_text_and_nested_values() {
+    run_attrs_string_long_text_test(Route::JsonEachRow, "jer_attrs_string_long");
+}
+
+#[test]
+fn test_json_route_attrs_string_note_survives_long_metadata_note() {
+    run_attrs_string_metadata_coexistence_test(Route::Json, "json_attrs_string_meta");
+}
+
+#[test]
+fn test_jsoneachrow_route_attrs_string_note_survives_long_metadata_note() {
+    run_attrs_string_metadata_coexistence_test(Route::JsonEachRow, "jer_attrs_string_meta");
+}
