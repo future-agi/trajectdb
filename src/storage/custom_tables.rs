@@ -43878,33 +43878,6 @@ fn finish_staged_rename_in(
     Ok(())
 }
 
-/// Finish, at open and before any table loads, the file work of renames whose catalog record
-/// committed before a crash. `pairs` are the rename records above the catalog checkpoint in
-/// log order, so a chain `a -> b`, `b -> c` is redone step by step.
-///
-/// A record is redone only while its table has not been dropped and the catalog holds the table
-/// at the end of its chain:
-/// - A staged (encrypted) rename carries a `staging_id` token in its committed catalog record.
-///   It promotes `.rename-<to>` only when no later rename targets `to` AND `.rename-<to>`
-///   carries the exact matching `.rename_token`. Otherwise, if `to`'s directory is already
-///   installed or a later rename moved `to` onward, the staged rename already completed and any
-///   unmatched `.rename-<to>` on disk is uncommitted and left to the cleanup sweep.
-/// - An in-place (plaintext) rename carries `staging_id: None` and never promotes a staging
-///   directory: unless `from` is in use again, `from`'s directory, WAL and snapshot move to
-///   `to`'s paths.
-///
-/// The name `from` is in use again when the catalog lists it or when a later pending rename
-/// renames out of or onto it (for example `RENAME t TO t_1`, `CREATE TABLE t`,
-/// `RENAME t TO t_2`). Then this pair's moves finished before that later table existed, and
-/// the files now under `from` are the later table's, redone by the later pair.
-///
-/// When an artifact exists under both names, nothing is moved or deleted: the table at the end
-/// of the chain is held unavailable with an error naming both paths, and later pairs touching
-/// those names are skipped. Running it again changes nothing. Every remaining `.rename-<table>`
-/// directory that is not preserved for a held committed rename is uncommitted and removed.
-///
-/// Returns the uncatalogued names of each held rename (lower-case), mapped to the held table:
-/// their paths can hold that table's rows, so the store refuses to create or rename onto them.
 /// Returns `true` when `dir` folds ASCII letter case on path lookup (for example Windows NTFS
 /// without per-directory case sensitivity, or default macOS APFS). Performs no writes and works on
 /// read-only directories.
@@ -43948,6 +43921,33 @@ fn dir_is_case_folding(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Finish, at open and before any table loads, the file work of renames whose catalog record
+/// committed before a crash. `pairs` are the rename records above the catalog checkpoint in
+/// log order, so a chain `a -> b`, `b -> c` is redone step by step.
+///
+/// A record is redone only while its table has not been dropped and the catalog holds the table
+/// at the end of its chain:
+/// - A staged (encrypted) rename carries a `staging_id` token in its committed catalog record.
+///   It promotes `.rename-<to>` only when no later rename targets `to` AND `.rename-<to>`
+///   carries the exact matching `.rename_token`. Otherwise, if `to`'s directory is already
+///   installed or a later rename moved `to` onward, the staged rename already completed and any
+///   unmatched `.rename-<to>` on disk is uncommitted and left to the cleanup sweep.
+/// - An in-place (plaintext) rename carries `staging_id: None` and never promotes a staging
+///   directory: unless `from` is in use again, `from`'s directory, WAL and snapshot move to
+///   `to`'s paths.
+///
+/// The name `from` is in use again when the catalog lists it or when a later pending rename
+/// renames out of or onto it (for example `RENAME t TO t_1`, `CREATE TABLE t`,
+/// `RENAME t TO t_2`). Then this pair's moves finished before that later table existed, and
+/// the files now under `from` are the later table's, redone by the later pair.
+///
+/// When an artifact exists under both names, nothing is moved or deleted: the table at the end
+/// of the chain is held unavailable with an error naming both paths, and later pairs touching
+/// those names are skipped. Running it again changes nothing. Every remaining `.rename-<table>`
+/// directory that is not preserved for a held committed rename is uncommitted and removed.
+///
+/// Returns the uncatalogued names of each held rename (lower-case), mapped to the held table:
+/// their paths can hold that table's rows, so the store refuses to create or rename onto them.
 fn recover_interrupted_renames(
     root_dir: &Path,
     pairs: &[super::catalog_log::ReplayedRename],

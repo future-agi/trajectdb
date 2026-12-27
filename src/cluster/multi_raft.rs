@@ -62509,7 +62509,8 @@ mod tests {
     /// (for example Windows NTFS or default macOS APFS).
     fn test_temp_dir_is_case_folding() -> bool {
         let dir = temp_dir("case_folding_probe");
-        let _ = fs::write(dir.join("Probe"), b"1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Probe"), b"1").unwrap();
         let folding = dir.join("probe").exists();
         let _ = fs::remove_dir_all(&dir);
         folding
