@@ -100,11 +100,17 @@ fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
                 .strip_prefix("attributes.")
                 .or_else(|| c.strip_prefix("attrs."))
             {
-                let clean = rest.trim().to_ascii_lowercase();
+                let trimmed = rest.trim();
+                if !crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+                    && trimmed.contains('.')
+                {
+                    return None;
+                }
+                let clean = trimmed.to_ascii_lowercase();
                 if is_promoted_tenant_key(&clean) {
                     Some(CanonKey::Col(clean))
                 } else {
-                    Some(CanonKey::Attr(rest.trim().to_string()))
+                    Some(CanonKey::Attr(trimmed.to_string()))
                 }
             } else if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
                 && crate::query::executor::extract_dotted_attr_col(c).is_some()
@@ -1503,6 +1509,27 @@ mod tests {
         {
             let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_level3("standalone_migration");
+        }
+    }
+
+    #[test]
+    fn dotted_nested_attr_key_does_not_match_flat_mv_at_level_3() {
+        let nested = Expr::Column("attributes.user.name".into());
+        let flat = Expr::Column("attributes.region".into());
+        // At level 3 (standalone default): nested dotted attribute key returns None, flat matches.
+        assert_eq!(canonical_expr_key(&nested), None);
+        assert_eq!(
+            canonical_expr_key(&flat),
+            Some(CanonKey::Attr("region".into()))
+        );
+        // At levels 1 and 2 (replicated apply below level 3): keeps legacy matching.
+        for lvl in [1u32, 2u32] {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+            assert_eq!(
+                canonical_expr_key(&nested),
+                Some(CanonKey::Attr("user.name".into()))
+            );
         }
     }
 }
