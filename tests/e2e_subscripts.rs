@@ -1606,21 +1606,29 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
             if flush {
                 db.flush().unwrap();
             }
+            let res1 = db
+                .query("SELECT upper(s.name) AS name, s.attributes['region'], count() FROM (SELECT name, attributes FROM spans) AS s GROUP BY s.attributes['region'], s.name")
+                .unwrap();
+            assert_eq!(res1.columns[0], "name", "visible column name preserved (flushed={flush})");
             assert_eq!(
-                rows(
-                    db,
-                    "SELECT upper(s.name) AS name, s.attributes['region'], count() FROM (SELECT name, attributes FROM spans) AS s GROUP BY s.attributes['region'], s.name",
-                ),
-                vec![vec![string("A"), string("eu"), Int(2)]],
-                "GROUP BY s.attributes['region'], s.name with outer alias name matches v1.13.2 (flushed={flush})"
+                res1.rows,
+                vec![
+                    vec![string("A"), string("eu"), Int(1)],
+                    vec![string("A"), string("eu"), Int(1)],
+                ],
+                "GROUP BY s.attributes['region'], s.name separates distinct span names (flushed={flush})"
             );
+            let res2 = db
+                .query("SELECT upper(s.name) AS name, count() FROM (SELECT name, start_ns, attributes, attributes_extra FROM spans) AS s WHERE s.attributes_extra['region'] = 'eu' GROUP BY s.name")
+                .unwrap();
+            assert_eq!(res2.columns, vec!["name", "COUNT()"], "visible columns preserved (flushed={flush})");
             assert_eq!(
-                rows(
-                    db,
-                    "SELECT upper(s.name) AS name, count() FROM (SELECT name, start_ns, attributes, attributes_extra FROM spans) AS s WHERE s.attributes_extra['region'] = 'eu' GROUP BY s.name",
-                ),
-                vec![vec![string("A"), Int(2)]],
-                "attributes_extra lookup with inner attributes and outer alias name matches v1.13.2 (flushed={flush})"
+                res2.rows,
+                vec![
+                    vec![string("A"), Int(1)],
+                    vec![string("A"), Int(1)],
+                ],
+                "attributes_extra lookup with inner attributes separates distinct span names (flushed={flush})"
             );
         }
     });
@@ -2366,7 +2374,7 @@ fn derived_dotted_and_lookup_matrix_flushed_and_unflushed() {
             assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.status {I} ORDER BY s.attributes.status")), vec![vec![string("n1"), string("a")], vec![string("n2"), string("b")], vec![string("n3"), string("c")]], "case 32 (flushed={flush})");
             assert_eq!(rows(db, &format!("SELECT s.name, s.attributes.status {I} ORDER BY status")), vec![vec![string("n1"), string("a")], vec![string("n2"), string("b")], vec![string("n3"), string("c")]], "case 33 (flushed={flush})");
             assert_eq!(rows(db, &format!("SELECT s.attributes.status, s.name {I} ORDER BY s.start_ns LIMIT 1 BY s.attributes.status")).len(), 3, "case 34 (flushed={flush})");
-            assert_eq!(rows(db, &format!("SELECT s.name {I} ORDER BY s.start_ns LIMIT 1 BY s.attributes.status")).len(), 2, "case 35 as v1.13.2 (flushed={flush})");
+            assert_eq!(rows(db, &format!("SELECT s.name {I} ORDER BY s.start_ns LIMIT 1 BY s.attributes.status")).len(), 3, "case 35 (flushed={flush})");
             assert_eq!(sorted_rows(rows(db, &format!("SELECT concat(s.attributes.status, s.status), count() {I} GROUP BY s.attributes.status, s.status"))), vec![vec![string("aOK"), Int(1)], vec![string("bERROR"), Int(1)], vec![string("cOK"), Int(1)]], "case 36 (flushed={flush})");
             assert_eq!(sorted_rows(rows(db, &format!("SELECT s.attributes.status AS x, s.status, count() {I} GROUP BY s.attributes.status, s.status"))), vec![vec![string("a"), string("OK"), Int(1)], vec![string("b"), string("ERROR"), Int(1)], vec![string("c"), string("OK"), Int(1)]], "case 37 (flushed={flush})");
 
@@ -2394,8 +2402,8 @@ fn derived_dotted_and_lookup_matrix_flushed_and_unflushed() {
             assert_eq!(sorted_rows(rows(db, &format!("SELECT attributes.status, status, count() {I} GROUP BY attributes.status, status"))), st_groups, "case 53 (flushed={flush})");
             // 54: as v1.13.2
             let _ = rows(db, &format!("SELECT attributes.status, status, count() {IP} GROUP BY attributes.status, status"));
-            // 55: as v1.13.2 (3 rows)
-            assert_eq!(rows(db, &format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status LIMIT 1 BY s.status")).len(), 3, "case 55 as v1.13.2 (flushed={flush})");
+            // 55: 2 rows
+            assert_eq!(rows(db, &format!("SELECT s.attributes.status, s.status, count() {I} GROUP BY s.attributes.status, s.status LIMIT 1 BY s.status")).len(), 2, "case 55 (flushed={flush})");
 
             // 56-65
             let qp_groups = vec![
