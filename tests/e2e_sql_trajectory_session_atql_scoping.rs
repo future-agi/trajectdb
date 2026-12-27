@@ -5,12 +5,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::ports::{
+    ManagedChild, reserve_bound_ports, retry_on_addr_in_use, wait_ready_or_addr_in_use,
+};
 
 use trajectdb::cluster::apply_level::{
     encode_apply_level_state, APPLY_LEVEL_STATE_FILE,
@@ -47,20 +51,6 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
 }
 
 fn query_count(db: &TrajectDb, sql: &str) -> i64 {
@@ -129,24 +119,22 @@ fn send_http(
     (status, resp_body.to_string())
 }
 
-fn wait_for_http_ready(addr: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if let Ok(mut s) = TcpStream::connect(addr) {
-            let _ = s.write_all(
-                b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            );
-            let mut buf = [0u8; 64];
-            if let Ok(n) = s.read(&mut buf)
-                && n > 0
-                && String::from_utf8_lossy(&buf[..n]).contains("200")
-            {
-                return;
-            }
+fn http_health_ok(addr: &str) -> bool {
+    if let Ok(mut s) = TcpStream::connect(addr) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = s.write_all(
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let mut buf = [0u8; 64];
+        if let Ok(n) = s.read(&mut buf)
+            && n > 0
+            && String::from_utf8_lossy(&buf[..n]).contains("200")
+        {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("server at {addr} did not become ready in time");
+    false
 }
 
 fn write_varuint(buf: &mut Vec<u8>, v: u64) {
@@ -1050,27 +1038,38 @@ fn test_spans_clear_column_masks_by_write_order_across_flush_restart_protocols_a
 
     // 2. End-to-end HTTP protocols: POST /api/v1/spans, OTLP /v1/traces, ClickHouse HTTP, ClickHouse Native TCP.
     let srv_dir = TempDirGuard::new("clear_col_protocols");
-    let http_port = free_port();
-    let ch_tcp_port = free_port();
-    let http_addr = format!("127.0.0.1:{http_port}");
-    let ch_tcp_port_str = ch_tcp_port.to_string();
-    let ch_tcp_addr = format!("127.0.0.1:{ch_tcp_port}");
-    let child = Command::new(env!("CARGO_BIN_EXE_trajectdb"))
-        .args([
-            "serve",
-            "--data",
-            srv_dir.0.to_str().unwrap(),
-            "--bind",
-            &http_addr,
-            "--clickhouse-tcp-port",
-            &ch_tcp_port_str,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn trajectdb serve");
-    let _child_guard = ChildGuard(child);
-    wait_for_http_ready(&http_addr);
+    let (_child_guard, http_addr, ch_tcp_addr) =
+        retry_on_addr_in_use(4, "clear_col_protocols serve", |attempt| {
+            let bound = reserve_bound_ports(2);
+            let http_port = bound[0].0;
+            let ch_tcp_port = bound[1].0;
+            let http_addr = format!("127.0.0.1:{http_port}");
+            let ch_tcp_port_str = ch_tcp_port.to_string();
+            let ch_tcp_addr = format!("127.0.0.1:{ch_tcp_port}");
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_trajectdb"));
+            cmd.args([
+                "serve",
+                "--data",
+                srv_dir.0.to_str().unwrap(),
+                "--bind",
+                &http_addr,
+                "--clickhouse-tcp-port",
+                &ch_tcp_port_str,
+            ]);
+            let stderr_path = srv_dir.0.join(format!("serve_try{attempt}.stderr"));
+            drop(bound);
+            let mut children = vec![
+                ManagedChild::spawn("clear_col_protocols_serve", &mut cmd, stderr_path)
+                    .expect("spawn trajectdb serve"),
+            ];
+            wait_ready_or_addr_in_use(
+                Duration::from_secs(15),
+                &format!("trajectdb serve on {http_addr}"),
+                &mut children,
+                || http_health_ok(&http_addr),
+            )?;
+            Ok((children.pop().unwrap(), http_addr, ch_tcp_addr))
+        });
 
     let run_sql = |sql: &str| -> JsonValue {
         let body = format!(r#"{{"sql":{}}}"#, JsonValue::String(sql.into()).to_canonical_string());
@@ -1275,15 +1274,15 @@ fn test_spans_clear_column_masks_by_write_order_across_flush_restart_protocols_a
         }
     };
 
-    let rt0 = now_unix_nanos();
-    let rt_clear = rt0 + 1_000_000;
+    let sec = now_unix_nanos();
+    let rt_clear = sec + 1_000_000;
     let cmds = vec![
         MultiRaftCmd::execute_ddl(
             0,
             "ALTER TABLE spans ADD COLUMN cc Int64 DEFAULT 7".into(),
             None,
         ),
-        span_write("raft-before-inflight", rt0, rt0 + 3_600_000_000_000, 301),
+        span_write("raft-before-inflight", sec, sec + 3_600_000_000_000, 301),
         MultiRaftCmd::execute_ddl(0, "ALTER TABLE spans CLEAR COLUMN cc".into(), None),
         span_write(
             "raft-after-backfill",

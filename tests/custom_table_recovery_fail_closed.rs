@@ -17,7 +17,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_tra40_{tag}_{}_{}",
+            "trajectdb_e2e_{tag}_{}_{}",
             std::process::id(),
             nanos
         ));
@@ -87,7 +87,7 @@ fn has_corrupt_quarantine(dir: &Path) -> bool {
 }
 
 #[test]
-fn test_tra40_clean_dir_positive_control_opens_ok() {
+fn test_clean_dir_positive_control_opens_ok() {
     let dir = TempDir::new("clean_ctl");
     {
         let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
@@ -125,7 +125,7 @@ fn five_frame_wal_fixture(tag: &str) -> (TempDir, PathBuf, Vec<u8>, Vec<(usize, 
 /// Case (a), first half: a payload bit flip in frame 2 of 5. Runs on its own fixture so it is
 /// checked even when the length-overrun half fails.
 #[test]
-fn test_tra40_case_a_midfile_wal_bitflip_fails_closed() {
+fn test_case_a_midfile_wal_bitflip_fails_closed() {
     // Mid-file payload CRC32C bit flip
     let (dir, wal_path, orig_bytes, frames) = five_frame_wal_fixture("case_a_crc");
 
@@ -164,7 +164,7 @@ fn test_tra40_case_a_midfile_wal_bitflip_fails_closed() {
 /// Case (a), second half: a length overrun in frame 2 of 5, on its own fixture so it is checked
 /// even when the bit-flip half fails.
 #[test]
-fn test_tra40_case_a_midfile_wal_length_overrun_fails_closed() {
+fn test_case_a_midfile_wal_length_overrun_fails_closed() {
     let (dir, wal_path, orig_bytes, frames) = five_frame_wal_fixture("case_a_len");
     let (f2_off, _) = frames[1];
 
@@ -190,7 +190,7 @@ fn test_tra40_case_a_midfile_wal_length_overrun_fails_closed() {
 }
 
 #[test]
-fn test_tra40_case_b_invalid_wal_opcode_fails_closed_no_quarantine() {
+fn test_case_b_invalid_wal_opcode_fails_closed_no_quarantine() {
     let dir = TempDir::new("case_b");
     {
         let store = CustomTableStore::open(&dir.0).unwrap();
@@ -248,7 +248,7 @@ fn flushed_segment_fixture(tag: &str) -> (TempDir, PathBuf, PathBuf) {
 /// Case (c), first half: `manifest.json = {}`. Runs on its own fixture so it is checked even
 /// when the deleted-segment half fails.
 #[test]
-fn test_tra40_case_c_empty_manifest_fails_closed_without_orphan_sweep() {
+fn test_case_c_empty_manifest_fails_closed_without_orphan_sweep() {
     let (dir, tbl_dir, seg1) = flushed_segment_fixture("case_c_empty_manifest");
     let manifest_path = tbl_dir.join("manifest.json");
 
@@ -272,7 +272,7 @@ fn test_tra40_case_c_empty_manifest_fails_closed_without_orphan_sweep() {
 /// fixture, with the manifest never touched, so it is checked even when the empty-manifest half
 /// fails.
 #[test]
-fn test_tra40_case_c_deleted_manifest_segment_fails_closed() {
+fn test_case_c_deleted_manifest_segment_fails_closed() {
     let (dir, _tbl_dir, seg1) = flushed_segment_fixture("case_c_deleted_seg");
 
     // Delete seg1 while manifest.json still lists it -> missing segment MUST fail closed!
@@ -298,7 +298,7 @@ fn test_tra40_case_c_deleted_manifest_segment_fails_closed() {
 
 #[cfg(unix)]
 #[test]
-fn test_tra40_case_d_chmod_000_segment_and_table_dir_fail_closed_and_recover_after_restore() {
+fn test_case_d_chmod_000_segment_and_table_dir_fail_closed_and_recover_after_restore() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new("case_d");
@@ -375,7 +375,7 @@ fn test_tra40_case_d_chmod_000_segment_and_table_dir_fail_closed_and_recover_aft
 }
 
 #[test]
-fn test_tra40_case_e_corrupt_catalog_and_bad_entry_protect_data() {
+fn test_case_e_corrupt_catalog_and_bad_entry_protect_data() {
     let dir = TempDir::new("case_e");
     {
         let store = CustomTableStore::open(&dir.0).unwrap();
@@ -436,7 +436,7 @@ fn test_tra40_case_e_corrupt_catalog_and_bad_entry_protect_data() {
 }
 
 #[test]
-fn test_tra40_genuine_torn_tail_and_zero_tail_still_recover_committed_rows() {
+fn test_genuine_torn_tail_and_zero_tail_still_recover_committed_rows() {
     let dir = TempDir::new("torn_tail");
     {
         let store = CustomTableStore::open(&dir.0).unwrap();
@@ -477,7 +477,7 @@ fn test_tra40_genuine_torn_tail_and_zero_tail_still_recover_committed_rows() {
 }
 
 #[test]
-fn test_tra40_corrupt_length_landing_exactly_at_eof_preserves_later_frames() {
+fn test_corrupt_length_landing_exactly_at_eof_preserves_later_frames() {
     let dir = TempDir::new("exact_eof_len");
     {
         let store = CustomTableStore::open(&dir.0).unwrap();
@@ -512,7 +512,7 @@ fn test_tra40_corrupt_length_landing_exactly_at_eof_preserves_later_frames() {
 }
 
 #[test]
-fn test_tra40_unavailable_table_blocks_queries_rename_export_and_import() {
+fn test_unavailable_table_blocks_queries_rename_export_and_import() {
     let dir = TempDir::new("unavail_guards");
     {
         let db = trajectdb::TrajectDb::open(trajectdb::DbConfig::new(&dir.0)).unwrap();
@@ -580,14 +580,14 @@ fn test_tra40_unavailable_table_blocks_queries_rename_export_and_import() {
     );
     // Control: names that never existed keep the generic not-found error.
     let missing_sel = db
-        .query("SELECT count() FROM never_created_tra40")
+        .query("SELECT count() FROM never_created_tdb")
         .expect_err("SELECT on a table that never existed must error");
     assert!(
         !missing_sel.to_string().contains("unavailable"),
         "a never-created table must not be reported unavailable, got: {missing_sel}"
     );
     let missing_ins = db
-        .query("INSERT INTO never_created_tra40 VALUES (3)")
+        .query("INSERT INTO never_created_tdb VALUES (3)")
         .expect_err("INSERT into a table that never existed must error");
     assert!(
         !missing_ins.to_string().contains("unavailable"),
@@ -603,7 +603,7 @@ fn test_tra40_unavailable_table_blocks_queries_rename_export_and_import() {
     // fails the same way on every replica. The apply path writes nothing to t.wal.
     for sql in ["SELECT count() FROM t", "INSERT INTO t VALUES (3)"] {
         let apply_err = db
-            .query_in_session_replicated_apply(sql, None, "tra40_apply")
+            .query_in_session_replicated_apply(sql, None, "tdb_apply")
             .expect_err("apply-path statement on an unavailable table must error");
         assert!(
             matches!(apply_err, trajectdb::error::DbError::NotFound(_)),
@@ -813,7 +813,7 @@ fn file_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 /// (followers then delete it), and a follower whose own entry is unavailable wipes the table's
 /// files and re-persists the raw corrupt entry, so the table reopens unavailable and empty.
 #[test]
-fn test_tra40_unavailable_table_blocks_multi_raft_snapshot_export_and_install() {
+fn test_unavailable_table_blocks_multi_raft_snapshot_export_and_install() {
     // Healthy source with table `t` (3 rows), used for the install half.
     let src_dir = TempDir::new("snap_src");
     let src = CustomTableStore::open(&src_dir.0).unwrap();

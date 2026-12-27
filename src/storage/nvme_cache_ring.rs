@@ -582,7 +582,7 @@ impl NvmeDiskCache {
     /// Invalidate every tracked cached byte range whose object key is not in `live`, advancing
     /// the generation fence of each dropped object like [`Self::invalidate_object`]. Entries
     /// reloaded from disk by [`Self::open`] are covered, so a restarted stateless reader can drop
-    /// segments retired while it was down (`TRA-203`). Returns the number of entries removed.
+    /// segments retired while it was down. Returns the number of entries removed.
     pub fn retain_objects(&self, live: &HashSet<String>) -> Result<usize> {
         let keep: HashSet<[u8; 32]> = live.iter().map(|k| object_key_hash(k.as_str())).collect();
         let mut g = self

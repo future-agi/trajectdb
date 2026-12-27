@@ -2,7 +2,7 @@
 //!
 //! `%` matches any sequence of characters and `_` matches one character. An optional escape
 //! character makes the next pattern character literal; it is resolved on the raw pattern before
-//! any case folding, so `ILIKE 'AX_B' ESCAPE 'X'` treats `X` as the escape (`TRA-118`). An
+//! any case folding, so `ILIKE 'AX_B' ESCAPE 'X'` treats `X` as the escape. An
 //! escape at the very end of the pattern is a literal escape character. `None` disables escaping.
 //!
 //! The matcher keeps one rolling row of booleans per pattern atom, so memory is

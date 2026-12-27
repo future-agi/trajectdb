@@ -575,7 +575,7 @@ pub trait ObjectStore: Send + Sync {
     }
     /// Probe an object's server-side or filesystem last-modified Unix timestamp in seconds
     /// without downloading payload bytes (HTTP `Last-Modified` on S3, JSON `updated` on GCS,
-    /// `stat(2)` mtime on local FS). Returns `Ok(None)` when absent or unsupported (`TRA-20`).
+    /// `stat(2)` mtime on local FS). Returns `Ok(None)` when absent or unsupported.
     fn last_modified_secs(&self, _key: &str) -> Result<Option<u64>> {
         Ok(None)
     }
@@ -635,13 +635,13 @@ pub trait ObjectStore: Send + Sync {
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
     /// Drop any bytes for `key` held by a local cache layer (NVMe range cache, block LRU cache,
     /// RAM range cache) WITHOUT touching the backing object. Caching wrappers evict their own
-    /// entries and forward to their inner store; stores with no cache do nothing (`TRA-203`:
+    /// entries and forward to their inner store; stores with no cache do nothing (
     /// retired stateless segments must leave local caches once a refreshed manifest drops them).
     fn invalidate_cached(&self, _key: &str) {}
     /// Drop the bytes of every object whose key is not in `live` from any local cache layer that
     /// keeps entries across restarts (the NVMe range cache), WITHOUT touching backing objects.
     /// Caching wrappers forward to their inner store; stores with no such cache do nothing
-    /// (`TRA-203`: a stateless reader calls this on its first manifest install, which has no
+    /// ( a stateless reader calls this on its first manifest install, which has no
     /// previous manifest to diff against, so segments retired while the process was down
     /// cannot stay in a reloaded NVMe cache).
     fn retain_cached_objects(&self, _live: &std::collections::HashSet<String>) {}
@@ -2630,7 +2630,7 @@ impl ObjectStore for S3HttpObjectStore {
 }
 
 /// Parse an RFC 7231 IMF-fixdate HTTP `Last-Modified` header (`"Sun, 06 Nov 1994 08:49:37 GMT"`)
-/// into Unix epoch seconds without external crates (`TRA-20`).
+/// into Unix epoch seconds without external crates.
 pub(crate) fn parse_http_date_unix_secs(header: &str) -> Option<u64> {
     let mut parts = header.split_whitespace();
     let _dow = parts.next()?;
@@ -3963,26 +3963,9 @@ mod tests {
                     }
                     Err(error) => panic!("accept failed: {error}"),
                 };
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 1024];
-                loop {
-                    let n = sock.read(&mut buf).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let first_line = String::from_utf8_lossy(&raw)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let mut fields = first_line.split_whitespace();
-                let method = fields.next().unwrap_or("");
-                let target = fields.next().unwrap_or("");
+                let req = read_mock_http_request(&mut sock);
+                let method = req.method.as_str();
+                let target = req.target.as_str();
                 match request_no {
                     0 => {
                         assert_eq!(method, "POST");

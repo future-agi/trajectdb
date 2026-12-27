@@ -1283,7 +1283,7 @@ fn test_04_four_shard_skew_proof_cluster_and_full_query_parity() {
     }
 
     // Q4: `uniq()` via HLL++ merge + `COUNT(DISTINCT ...)` via exact distinct-set merge across
-    // 4 shards (`TRA-151`)
+    // 4 shards
     let q4 = format!(
         "SELECT project_id, count() AS spans, uniq(trace_id) AS approx_traces, COUNT(DISTINCT user_id) AS approx_users \
          FROM spans WHERE project_id IN ('{proj_elephant}', '{proj_large_1}') GROUP BY project_id ORDER BY spans DESC"

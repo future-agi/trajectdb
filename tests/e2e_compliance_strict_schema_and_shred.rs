@@ -491,7 +491,7 @@ fn compliance_and_integrity_succeed_after_shred_with_all_null_string_tiles() {
     // Insert 33,056 rows in a single segment: first 32,768 rows have NULL `s` (producing an
     // entire empty sealed tile in `CTSEG_CODEC_STRING_TILED_AEAD`), followed by 288 distinct
     // strings in tile 1 (`non_null_count == 288 >= 256` and 100% distinct >= 95% threshold) so
-    // the encoder bypasses dictionary encoding and writes `COL_ENC_STRING_TILED_ZSTD` ->
+    // the encoder circumvention dictionary encoding and writes `COL_ENC_STRING_TILED_ZSTD` ->
     // `CTSEG_CODEC_STRING_TILED_AEAD` (codec 6).
     let pad = "x".repeat(256);
     let mut rows = Vec::with_capacity(33_056);

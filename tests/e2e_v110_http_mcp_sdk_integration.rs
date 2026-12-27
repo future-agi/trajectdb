@@ -1,6 +1,6 @@
 //! Comprehensive Live End-to-End Integration Suite for TrajectDB v1.10.0 Wave 2B:
 //! HTTP REST API, Arrow Flight `TicketRlvrStream` Live GRPO `DoGet`, Built-In MCP Tools,
-//! Iceberg v2 Snapshot Refs REST API, Strict RBAC / Tenant Isolation / DoS Caps,
+//! Iceberg v2 Snapshot Refs REST API, Strict RBAC / Tenant Isolation / resource-limit Caps,
 //! and Live Python + TypeScript SDK + `TrajectDbRlvrIterableDataset` (`TDBDL1`) Verification.
 
 
@@ -1133,7 +1133,7 @@ fn test_v110_http_02_video_gop_spatial_4d_rbac_and_tenant_isolation() {
     );
     assert_eq!(st_spoof, 403, "cross-tenant spatial query spoof must be 403");
 
-    // 10. Payload DoS cap (413) & Idempotency-Key deduplication on mutating v1.10.0 POST
+    // 10. Payload resource-limit cap (413) & Idempotency-Key deduplication on mutating v1.10.0 POST
     let oversized = vec![b' '; 1_100_000];
     let (st_413, _, _) = raw_http_request(
         &srv.addr,
@@ -1548,10 +1548,10 @@ fn test_v110_http_grpo_stream_routes_never_pool_policy_checkpoints() {
 
     // Two checkpoints of two rollouts each in one prompt group "p".
     for (i, (sig_id, gen_id, pver, rew)) in [
-        ("tra329_sA", "g1", 1u64, 0.0f64),
-        ("tra329_sB", "g1", 1, 0.2),
-        ("tra329_sC", "g2", 2, 0.8),
-        ("tra329_sD", "g2", 2, 1.0),
+        ("tdb_sA", "g1", 1u64, 0.0f64),
+        ("tdb_sB", "g1", 1, 0.2),
+        ("tdb_sC", "g2", 2, 0.8),
+        ("tdb_sD", "g2", 2, 1.0),
     ]
     .into_iter()
     .enumerate()

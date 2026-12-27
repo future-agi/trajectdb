@@ -57,6 +57,12 @@ differently from the Unix build.
 - **Stopping the server.** The graceful drain that `SIGTERM` and `SIGINT` start on Unix has no
   Windows trigger yet: Ctrl+C or stopping the process ends it without the drain and the final
   memtable flush. The next start recovers from the WAL as it does after any crash.
+- **Table and dictionary names differing only in letter case.** Custom tables are stored under
+  `<data_dir>\custom_tables\<name>` and dictionaries under `<data_dir>\dictionaries\<name>.json`,
+  so table names or dictionary names that differ only in letter case cannot coexist on
+  case-insensitive filesystems (Windows and default macOS APFS), and a direct case-only
+  `RENAME TABLE` is rejected (rename through an intermediate name with a different spelling
+  instead).
 - **Commands that are Unix-only:** `embedded-open`, `embedded-pack`, and `embedded-retire` (they take the bundle lock
   over an inherited descriptor).
 

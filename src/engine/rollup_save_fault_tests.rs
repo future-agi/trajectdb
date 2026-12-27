@@ -68,7 +68,7 @@ fn dirty_batches(db: &TrajectDb) -> usize {
     db.rollup_batches_since_checkpoint.load(Ordering::Acquire)
 }
 
-/// `TRA-279`: when the save after open-time replay fails, the replayed batches live only in
+/// when the save after open-time replay fails, the replayed batches live only in
 /// memory. The rollups must start dirty, so the next `FLUSH` saves them before it prunes the WAL
 /// and moves the replay watermark. A clean start would let that `FLUSH` prune the WAL without a
 /// save, and the reopen below would find the rollup empty.
@@ -112,7 +112,7 @@ fn successful_save_after_open_time_replay_starts_clean() {
     assert_eq!(dirty_batches(&db), 0);
 }
 
-/// `TRA-282`: an object-store primary `FLUSH` whose rollup save is over the snapshot limit logs
+/// an object-store primary `FLUSH` whose rollup save is over the snapshot limit logs
 /// it and succeeds, like local mode, and must then keep the WAL. Pruning it would lose every
 /// rollup update since the last save when the process stops before the next save.
 #[test]

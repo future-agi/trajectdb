@@ -520,8 +520,16 @@ impl DbInner {
         if !staged.is_empty() {
             self.merkle.invalidate_visibility();
         }
+        let apply_stamp = super::current_tape_apply_stamp();
         for (record, hash) in staged {
             self.tier_manager.tape_hashes.insert(record.segment_id, hash);
+            if let Some(stamp) = apply_stamp {
+                self.tier_manager
+                    .tape_apply_steps
+                    .insert(record.segment_id, stamp);
+            } else {
+                self.tier_manager.tape_apply_steps.remove(&record.segment_id);
+            }
             self.tier_manager.records.insert(record.segment_id, record);
         }
     }
@@ -1254,7 +1262,7 @@ impl TrajectDb {
                 self.inner.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?
             };
         }
-        // TRA-19: the caller's writability check ran before this lock. A failed tape restore or
+        // the caller's writability check ran before this lock. A failed tape restore or
         // repack publish latches `forced_read_only` under this lock, so re-check on the guard
         // that the compaction-log append will actually use.
         self.ensure_writable()?;
@@ -1579,7 +1587,7 @@ impl TrajectDb {
             let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
             #[cfg(test)]
             let _lock_guard = reclaim_lock_audit::LockHoldGuard::enter();
-            // TRA-19: VACUUM's writability check ran before this lock; every latch setter runs
+            // VACUUM's writability check ran before this lock; every latch setter runs
             // under it, so re-check before `prepare_repack` syncs through the store's handles.
             self.ensure_writable()?;
             if !db.merkle.needs_reclaim() {
@@ -1870,7 +1878,7 @@ impl TrajectDb {
             let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
             #[cfg(test)]
             let _lock_guard = reclaim_lock_audit::LockHoldGuard::enter();
-            // TRA-19: the read-only latch can be set while the repack is built off-lock (failed
+            // the read-only latch can be set while the repack is built off-lock (failed
             // tape restore, failed TDE transition). Never swap `chunks/` for a latched store.
             if let Err(e) = self.ensure_writable() {
                 // Preserve the latch error even if cleanup must wait for recovery.

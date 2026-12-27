@@ -2640,13 +2640,14 @@ impl DictionaryStore {
             .dicts
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let existed = guard.remove(name).is_some();
-        if existed {
-            remove_file_if_exists(&self.dict_path(name))?;
-            self.recompute_next_expiry_locked(&guard);
-            self.bump_generation();
+        if !guard.contains_key(name) {
+            return Ok(false);
         }
-        Ok(existed)
+        remove_file_if_exists(&self.dict_path(name))?;
+        guard.remove(name);
+        self.recompute_next_expiry_locked(&guard);
+        self.bump_generation();
+        Ok(true)
     }
 
     /// Drop a dictionary after enforcing `check_owner_access` (P0 #6).
@@ -2670,8 +2671,8 @@ impl DictionaryStore {
         } else {
             return Ok(false);
         }
-        guard.remove(name);
         remove_file_if_exists(&self.dict_path(name))?;
+        guard.remove(name);
         self.recompute_next_expiry_locked(&guard);
         self.bump_generation();
         Ok(true)
@@ -3390,7 +3391,6 @@ impl DictionaryStore {
     /// Background `LIFETIME` auto-refresh variant of
     /// [`Self::reload_dictionary_from_table_with_rls`]. Yields without installing when a
     /// concurrent mutation commits first.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reload_dictionary_from_table_with_rls_auto(
         &self,
         dict_name: &str,
@@ -3548,6 +3548,27 @@ impl DictionaryStore {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         Ok(guard.get(name).map(|d| d.def.clone()))
+    }
+
+    /// Return whether a dictionary named `name` is present for migration checkpoint hashing.
+    /// When `require_loaded` is `true` (level-1 `CREATE DICTIONARY ... SOURCE(TABLE(...))`,
+    /// which saves an empty definition before loading the table), returns `true` only once the
+    /// table load has completed (`data_version > def_version`, `last_reloaded_ns > created_ns`,
+    /// or loaded entries are present).
+    pub(crate) fn migration_dict_present(&self, name: &str, require_loaded: bool) -> Result<bool> {
+        let guard = self
+            .dicts
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(loaded) = guard.get(name) else {
+            return Ok(false);
+        };
+        if !require_loaded {
+            return Ok(true);
+        }
+        Ok(loaded.data_version > loaded.def_version
+            || loaded.def.last_reloaded_ns > loaded.def.created_ns
+            || !loaded.entries.is_empty())
     }
 
     /// Number of keys currently loaded in `dict_name`.
@@ -3854,8 +3875,8 @@ fn populate_loaded_dict_from_table(
         target.upsert_row(&dict_row)?;
     }
     let now = now_unix_nanos();
-    target.def.last_reloaded_ns = now;
-    target.def.last_loaded_epoch_secs = now / 1_000_000_000;
+    target.def.last_reloaded_ns = now.max(target.def.created_ns.saturating_add(1));
+    target.def.last_loaded_epoch_secs = target.def.last_reloaded_ns / 1_000_000_000;
     target.last_failed_refresh_epoch_secs = 0;
     Ok(())
 }
@@ -4098,6 +4119,18 @@ mod state_parts_tests {
             })
             .unwrap();
         (defs.expect("the definitions document is always emitted"), parts)
+    }
+
+    #[test]
+    fn migration_dict_present_is_exact_case_without_restart() {
+        let (dir, store) = temp_store("case_present");
+        store.create_dictionary(hashed_def("Geo"), false).unwrap();
+        assert!(store.migration_dict_present("Geo", false).unwrap());
+        assert!(!store.migration_dict_present("geo", false).unwrap());
+        store.create_dictionary(hashed_def("geo"), false).unwrap();
+        assert!(store.migration_dict_present("geo", false).unwrap());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

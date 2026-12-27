@@ -177,7 +177,8 @@ pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {
         Ok(_) => "allow",
         Err(DbError::PermissionDenied(_)) => "deny",
         Err(DbError::InvalidArgument(msg) | DbError::QueryExec(msg))
-            if msg.to_ascii_lowercase().contains("permission denied") =>
+            if msg.to_ascii_lowercase().contains("permission denied")
+                || msg.contains(crate::query::executor::REPLICATED_POLICY_REFUSAL_MSG) =>
         {
             "deny"
         }
@@ -188,7 +189,7 @@ pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {
 pub(crate) fn requires_intent(stmt: &crate::query::ast::Statement) -> bool {
     // COMMIT is permitted in a read-only session but can publish staged writes.
     matches!(stmt, crate::query::ast::Statement::CommitTx { .. })
-        || !crate::query::executor::is_read_only_sql_stmt(stmt)
+        || !crate::query::executor::stmt_never_writes(stmt)
 }
 
 impl TrajectDb {

@@ -1,4 +1,4 @@
-"""End-to-end CLI and server-side path sandbox coverage for TRA-161.
+"""End-to-end CLI and server-side path sandbox coverage.
 
 All inputs and outputs live inside a single temporary directory.
 Verifies:
@@ -165,7 +165,7 @@ def exercise(root):
 
     # 1. Default sandbox (no --copy-allowed-dir, no env): reject all outside admin/export paths.
     with server(data, keys) as (client, api, _):
-        body = json.dumps({"trace_id": "1" * 32, "span_id": "2" * 16, "name": "tra161-row"})
+        body = json.dumps({"trace_id": "1" * 32, "span_id": "2" * 16, "name": "backup-path-row"})
         curl(
             api + "/api/v1/spans",
             "-H",
@@ -210,7 +210,7 @@ def exercise(root):
 
     # 2. Flag overrides env var, accepts explicit path inside flag root, rejects outside path.
     with server(data, keys, flag=primary, env_root=secondary) as (client, api, health):
-        assert "tra161-row" in cli("query", *client, "SELECT name FROM spans")
+        assert "backup-path-row" in cli("query", *client, "SELECT name FROM spans")
         metrics = curl(health + "/metrics")
         lsn = re.search(r"^trajectdb_wal_last_lsn (\d+)$", metrics, re.M)[1]
         assert int(lsn) > 0
@@ -246,7 +246,7 @@ def exercise(root):
         assert copy.is_dir(), copy
         with server(copy, keys) as (client, _, _):
             rows = cli("query", *client, "SELECT name FROM spans")
-            assert rows.count("tra161-row") == 1, rows
+            assert rows.count("backup-path-row") == 1, rows
 
     assert "--copy-allowed-dir DIR" in cli("--help")
     assert "TRAJECTDB_COPY_ALLOWED_DIR" in cli("serve", "--help")
@@ -255,5 +255,5 @@ def exercise(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="tra161-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="backup-paths-") as tmp:
         exercise(Path(tmp).resolve())

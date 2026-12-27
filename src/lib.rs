@@ -2,6 +2,8 @@
 //! for AI Agent Telemetry, Prefix-Deduplicated Trajectories, Evals, Datasets, Replay,
 //! and ultra-compact zero-dependency Edge/Mobile/WASM Local-AI deployments.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(feature = "full")]
 pub mod cluster;
 pub mod codec;

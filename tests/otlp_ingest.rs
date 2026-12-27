@@ -135,7 +135,7 @@ fn ingest_numeric_id(
     Ok(tid)
 }
 
-/// TRA-421: with span PII redaction on, card detection must not collapse a Luhn-valid numeric
+/// with span PII redaction on, card detection must not collapse a Luhn-valid numeric
 /// user ID in `user_id` or in the OTLP alias attributes, so `DELETE USER` still finds that user
 /// and only that user.
 #[test]
@@ -203,7 +203,7 @@ fn pii_redaction_keeps_luhn_valid_numeric_user_ids_erasable() -> trajectdb::Resu
     Ok(())
 }
 
-/// TRA-402: with span PII redaction on, an identifier value that contains whitespace is free
+/// with span PII redaction on, an identifier value that contains whitespace is free
 /// text and gets card detection, in the attribute and in every column filled from it, while a
 /// single-token numeric ID stays as received.
 #[test]
@@ -1243,7 +1243,7 @@ fn send_otlp_grpc_export(addr: &str, proto_body: &[u8]) {
     }
 }
 
-fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool) {
+fn run_tdb_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool) {
     use std::sync::Arc;
     use trajectdb::engine::{AuthenticatedPrincipal, DbConfig};
     use trajectdb::server::clickhouse_tcp::{ClickHouseTcpHandler, LocalDbClickHouseHandler};
@@ -1257,7 +1257,7 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
         if enable_pii_redaction { "redact" } else { "control" }
     );
     let base_dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra59_pii_{mode}_{}",
+        "trajectdb_pii_{mode}_{}",
         SpanId::new_random().to_hex()
     ));
     let data_dir = base_dir.join("data");
@@ -1272,7 +1272,7 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
         fs::create_dir_all(&bucket_dir).unwrap();
         fs::create_dir_all(&scratch_dir).unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
-        let s3_cfg = StatelessS3Config::new("tra59/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
+        let s3_cfg = StatelessS3Config::new("tdb/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
         cfg = cfg.with_stateless_s3(store, s3_cfg);
     }
 
@@ -1666,28 +1666,28 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
 }
 
 #[test]
-fn test_tra59_pii_redaction_local() {
-    run_tra59_pii_redaction_suite(false, true);
+fn test_pii_redaction_local() {
+    run_tdb_pii_redaction_suite(false, true);
 }
 
 #[test]
-fn test_tra59_pii_redaction_stateless_s3() {
-    run_tra59_pii_redaction_suite(true, true);
+fn test_pii_redaction_stateless_s3() {
+    run_tdb_pii_redaction_suite(true, true);
 }
 
 #[test]
-fn test_tra59_pii_redaction_disabled_positive_control_local() {
-    run_tra59_pii_redaction_suite(false, false);
+fn test_pii_redaction_disabled_positive_control_local() {
+    run_tdb_pii_redaction_suite(false, false);
 }
 
 #[test]
-fn test_tra59_pii_redaction_disabled_positive_control_stateless_s3() {
-    run_tra59_pii_redaction_suite(true, false);
+fn test_pii_redaction_disabled_positive_control_stateless_s3() {
+    run_tdb_pii_redaction_suite(true, false);
 }
 
-/// One ingest path for the per-path TRA-59 tests below.
+/// One ingest path for the per-path tests below.
 #[derive(Clone, Copy, Debug)]
-enum Tra59Path {
+enum RedactionPath {
     NativeJson,
     ClickHouseJsonEachRow,
     ClickHouseJsonEachRowVersioned,
@@ -1698,11 +1698,11 @@ enum Tra59Path {
     KafkaNats,
 }
 
-/// TRA-59 per ingest path: plant the email and the SSN through `path` alone with redaction on,
+/// per ingest path: plant the email and the SSN through `path` alone with redaction on,
 /// flush, then check that SELECT returns the one span with only the redaction markers, that the
 /// LIKE searches find nothing, and that a byte grep of the data dir (and of the bucket in
 /// stateless S3 mode) finds no raw value. A path that skips redaction fails its own test.
-fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
+fn run_tdb_single_path(path: RedactionPath, stateless_s3: bool) {
     use std::sync::Arc;
     use trajectdb::engine::DbConfig;
     use trajectdb::server::grpc::{spawn_grpc_server, GrpcServerConfig};
@@ -1711,7 +1711,7 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
 
     let mode = format!("{path:?}_{}", if stateless_s3 { "stateless_s3" } else { "local" });
     let base_dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra59_path_{mode}_{}",
+        "trajectdb_path_{mode}_{}",
         SpanId::new_random().to_hex()
     ));
     let data_dir = base_dir.join("data");
@@ -1724,7 +1724,7 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
         fs::create_dir_all(&bucket_dir).unwrap();
         fs::create_dir_all(&scratch_dir).unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
-        let s3_cfg = StatelessS3Config::new("tra59/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
+        let s3_cfg = StatelessS3Config::new("tdb/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
         cfg = cfg.with_stateless_s3(store, s3_cfg);
     }
     let db = TrajectDb::open(cfg).unwrap();
@@ -1743,8 +1743,8 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
     };
 
     match path {
-        Tra59Path::NativeJson | Tra59Path::Dedup => {
-            let url = if matches!(path, Tra59Path::Dedup) {
+        RedactionPath::NativeJson | RedactionPath::Dedup => {
+            let url = if matches!(path, RedactionPath::Dedup) {
                 "/api/v1/spans?dedup_span_id=1"
             } else {
                 "/api/v1/spans"
@@ -1755,8 +1755,8 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
             let r = http_post(&handle.addr, url, "application/json", body.as_bytes());
             assert!(r.contains("201 ") || r.contains("200 "), "{mode}: {r}");
         }
-        Tra59Path::ClickHouseJsonEachRow | Tra59Path::ClickHouseJsonEachRowVersioned => {
-            let extra = if matches!(path, Tra59Path::ClickHouseJsonEachRowVersioned) {
+        RedactionPath::ClickHouseJsonEachRow | RedactionPath::ClickHouseJsonEachRowVersioned => {
+            let extra = if matches!(path, RedactionPath::ClickHouseJsonEachRowVersioned) {
                 format!(r#","_version":2,"attributes":{{"custom_lww":"lww attr {pii}"}}"#)
             } else {
                 String::new()
@@ -1769,7 +1769,7 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
             );
             assert!(r.contains("200 OK"), "{mode}: {r}");
         }
-        Tra59Path::OtlpJson => {
+        RedactionPath::OtlpJson => {
             let body = format!(
                 r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
                   "traceId":"{}","spanId":"{}","name":"otlp_json_pii",
@@ -1788,7 +1788,7 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
             let r = http_post(&handle.addr, "/v1/traces", "application/json", body.as_bytes());
             assert!(r.contains("200 OK") && r.contains("\"acceptedSpans\":1"), "{mode}: {r}");
         }
-        Tra59Path::OtlpProtobuf | Tra59Path::Grpc => {
+        RedactionPath::OtlpProtobuf | RedactionPath::Grpc => {
             let mut sp = ProtoWriter::new();
             sp.write_bytes(1, &tid.0);
             sp.write_bytes(2, &sid.0);
@@ -1807,14 +1807,14 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
             rs.write_message(2, &ss.buf);
             let mut req = ProtoWriter::new();
             req.write_message(1, &rs.buf);
-            if matches!(path, Tra59Path::Grpc) {
+            if matches!(path, RedactionPath::Grpc) {
                 send_otlp_grpc_export(&grpc.addr, &req.buf);
             } else {
                 let r = http_post(&handle.addr, "/v1/traces", "application/x-protobuf", &req.buf);
                 assert_otlp_protobuf_success(&r);
             }
         }
-        Tra59Path::KafkaNats => {
+        RedactionPath::KafkaNats => {
             let spans = trajectdb::streaming::kafka_nats::decode_stream_payload_to_spans(
                 json_row("").as_bytes(),
                 trajectdb::streaming::kafka_nats::PayloadFormat::TrajectJson,
@@ -1868,63 +1868,63 @@ fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_native_json() {
+fn test_pii_redaction_path_native_json() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::NativeJson, stateless_s3);
+        run_tdb_single_path(RedactionPath::NativeJson, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_clickhouse_json_each_row() {
+fn test_pii_redaction_path_clickhouse_json_each_row() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::ClickHouseJsonEachRow, stateless_s3);
+        run_tdb_single_path(RedactionPath::ClickHouseJsonEachRow, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_clickhouse_json_each_row_with_version() {
+fn test_pii_redaction_path_clickhouse_json_each_row_with_version() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::ClickHouseJsonEachRowVersioned, stateless_s3);
+        run_tdb_single_path(RedactionPath::ClickHouseJsonEachRowVersioned, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_otlp_json() {
+fn test_pii_redaction_path_otlp_json() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::OtlpJson, stateless_s3);
+        run_tdb_single_path(RedactionPath::OtlpJson, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_otlp_protobuf() {
+fn test_pii_redaction_path_otlp_protobuf() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::OtlpProtobuf, stateless_s3);
+        run_tdb_single_path(RedactionPath::OtlpProtobuf, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_dedup() {
+fn test_pii_redaction_path_dedup() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::Dedup, stateless_s3);
+        run_tdb_single_path(RedactionPath::Dedup, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_grpc() {
+fn test_pii_redaction_path_grpc() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::Grpc, stateless_s3);
+        run_tdb_single_path(RedactionPath::Grpc, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_pii_redaction_path_kafka_nats() {
+fn test_pii_redaction_path_kafka_nats() {
     for stateless_s3 in [false, true] {
-        run_tra59_single_path(Tra59Path::KafkaNats, stateless_s3);
+        run_tdb_single_path(RedactionPath::KafkaNats, stateless_s3);
     }
 }
 
 #[test]
-fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
+fn test_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1935,7 +1935,7 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     use trajectdb::engine::DbConfig;
 
     let base_dir = std::env::temp_dir().join(format!(
-        "trajectdb_tra59_deep_{}",
+        "trajectdb_deep_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&base_dir);
@@ -2673,6 +2673,265 @@ fn stateless_proof_binds_inline_prompt_with_identical_versions_and_span_ids() {
     let hashes = ids.map(|tid| db.prove_trace(&tid.to_hex(), "default").unwrap().content_hash);
     assert_eq!(hashes[0], hashes[2]);
     assert_ne!(hashes[0], hashes[1]);
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn otlp_openllmetry_underscore_cache_tokens_and_auto_cost() {
+    use std::collections::HashMap;
+    use trajectdb::cluster::apply_level::ApplyLevelScope;
+    use trajectdb::server::http::HttpRequest;
+    use trajectdb::server::routes::handle_request;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_otlp_openllmetry_cache_{}_{}",
+        std::process::id(),
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let db = TrajectDb::open(trajectdb::DbConfig::new(&dir)).unwrap();
+
+    // Span 1: OpenLLMetry underscore cache_read_input_tokens (claude-sonnet-4-5:
+    // 10k uncached @ $3/M = $0.030, 90k cache_read @ $0.30/M = $0.027 -> $0.057).
+    // Span 2: Positive control using dotted OTel GenAI gen_ai.usage.cache_read.input_tokens.
+    // Span 3: OpenLLMetry underscore cache_creation_input_tokens (20k uncached @ $3/M = $0.060,
+    // 80k cache_write @ $3.75/M = $0.300 -> $0.360).
+    let payload = r#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [
+            {
+              "traceId": "11111111111111111111111111111111",
+              "spanId": "1111111111111111",
+              "name": "ol_cache_read",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read_input_tokens", "value": {"intValue": "90000"}}
+              ]
+            },
+            {
+              "traceId": "22222222222222222222222222222222",
+              "spanId": "2222222222222222",
+              "name": "otel_cache_read",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read.input_tokens", "value": {"intValue": "90000"}}
+              ]
+            },
+            {
+              "traceId": "33333333333333333333333333333333",
+              "spanId": "3333333333333333",
+              "name": "ol_cache_write",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_creation_input_tokens", "value": {"intValue": "80000"}}
+              ]
+            }
+          ]
+        }]
+      }]
+    }"#;
+
+    let mut headers = HashMap::new();
+    headers.insert("content-type".into(), "application/json".into());
+    let resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: headers.clone(),
+            body: payload.as_bytes().to_vec(),
+        },
+    );
+    assert_eq!(resp.status, 200, "OTLP ingest failed: {}", String::from_utf8_lossy(&resp.body));
+
+    let res = db
+        .query("SELECT name, cache_read_tokens, cache_write_tokens, cost_usd FROM spans ORDER BY name")
+        .unwrap();
+    assert_eq!(res.rows.len(), 3);
+
+    // Positive control: otel_cache_read (row 2)
+    assert_eq!(res.rows[2][0].as_str(), Some("otel_cache_read"));
+    assert_eq!(res.rows[2][1].as_i64(), Some(90_000));
+    let otel_cost = res.rows[2][3].as_f64().unwrap();
+    assert!((otel_cost - 0.057).abs() < 1e-6, "otel control cost={otel_cost}");
+
+    // OpenLLMetry underscore cache_read_input_tokens (row 0)
+    assert_eq!(res.rows[0][0].as_str(), Some("ol_cache_read"));
+    assert_eq!(
+        res.rows[0][1].as_i64(),
+        Some(90_000),
+        "gen_ai.usage.cache_read_input_tokens must map to cache_read_tokens"
+    );
+    let ol_read_cost = res.rows[0][3].as_f64().unwrap();
+    assert!(
+        (ol_read_cost - 0.057).abs() < 1e-6,
+        "ol_cache_read cost must be $0.057, got {ol_read_cost}"
+    );
+
+    // OpenLLMetry underscore cache_creation_input_tokens (row 1)
+    assert_eq!(res.rows[1][0].as_str(), Some("ol_cache_write"));
+    assert_eq!(
+        res.rows[1][2].as_i64(),
+        Some(80_000),
+        "gen_ai.usage.cache_creation_input_tokens must map to cache_write_tokens"
+    );
+    let ol_write_cost = res.rows[1][3].as_f64().unwrap();
+    assert!(
+        (ol_write_cost - 0.360).abs() < 1e-6,
+        "ol_cache_write cost must be $0.360, got {ol_write_cost}"
+    );
+
+    // Rolling-upgrade parity: under apply level 2, underscore aliases stay ignored (0 tokens, $0.30);
+    // under apply level 3, they map to cache_read_tokens = 90_000 and $0.057.
+    let l2_payload = r#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [
+            {
+              "traceId": "44444444444444444444444444444444",
+              "spanId": "4444444444444444",
+              "name": "ol_l2_compat",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read_input_tokens", "value": {"intValue": "90000"}}
+              ]
+            }
+          ]
+        }]
+      }]
+    }"#;
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let r2 = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/v1/traces".into(),
+                query: String::new(),
+                headers: headers.clone(),
+                body: l2_payload.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(r2.status, 200);
+    }
+    let l3_payload = l2_payload
+        .replace("44444444444444444444444444444444", "55555555555555555555555555555555")
+        .replace("4444444444444444", "5555555555555555")
+        .replace("ol_l2_compat", "ol_l3_active");
+    {
+        let _lvl3 = ApplyLevelScope::enter(3);
+        let r3 = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/v1/traces".into(),
+                query: String::new(),
+                headers,
+                body: l3_payload.as_bytes().to_vec(),
+            },
+        );
+        assert_eq!(r3.status, 200);
+    }
+    let qr_l2 = db
+        .query("SELECT cache_read_tokens, cost_usd FROM spans WHERE name = 'ol_l2_compat'")
+        .unwrap();
+    assert_eq!(qr_l2.rows[0][0].as_i64(), Some(0));
+    assert!((qr_l2.rows[0][1].as_f64().unwrap() - 0.30).abs() < 1e-6);
+    let qr_l3 = db
+        .query("SELECT cache_read_tokens, cost_usd FROM spans WHERE name = 'ol_l3_active'")
+        .unwrap();
+    assert_eq!(qr_l3.rows[0][0].as_i64(), Some(90_000));
+    assert!((qr_l3.rows[0][1].as_f64().unwrap() - 0.057).abs() < 1e-6);
+
+    // Synthetic OpenLLMetry-shaped Anthropic fixture (matching opentelemetry-instrumentation-anthropic 0.64.2
+    // __init__.py lines 229-237 & 296-309 where gen_ai.usage.input_tokens = uncached + cache_read + cache_write):
+    // 10k uncached @ $3/M ($0.030) + 80k cache_read @ $0.30/M ($0.024) + 10k cache_write @ $3.75/M ($0.0375) = $0.0915.
+    // Also verify dotted OTel GenAI takes precedence over underscore alias when both are present.
+    let anthropic_and_precedence = r#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [
+            {
+              "traceId": "66666666666666666666666666666666",
+              "spanId": "6666666666666666",
+              "name": "ol_anthropic_combined",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.system", "value": {"stringValue": "Anthropic"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read_input_tokens", "value": {"intValue": "80000"}},
+                {"key": "gen_ai.usage.cache_creation_input_tokens", "value": {"intValue": "10000"}}
+              ]
+            },
+            {
+              "traceId": "77777777777777777777777777777777",
+              "spanId": "7777777777777777",
+              "name": "ol_dotted_precedence",
+              "startTimeUnixNano": "1760000000000000000",
+              "endTimeUnixNano": "1760000001000000000",
+              "attributes": [
+                {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100000"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "0"}},
+                {"key": "gen_ai.usage.cache_read.input_tokens", "value": {"intValue": "60000"}},
+                {"key": "gen_ai.usage.cache_read_input_tokens", "value": {"intValue": "90000"}}
+              ]
+            }
+          ]
+        }]
+      }]
+    }"#;
+    let mut h2 = HashMap::new();
+    h2.insert("content-type".into(), "application/json".into());
+    let r_comb = handle_request(
+        &db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: h2,
+            body: anthropic_and_precedence.as_bytes().to_vec(),
+        },
+    );
+    assert_eq!(r_comb.status, 200);
+    let qr_comb = db
+        .query("SELECT cache_read_tokens, cache_write_tokens, cost_usd FROM spans WHERE name = 'ol_anthropic_combined'")
+        .unwrap();
+    assert_eq!(qr_comb.rows[0][0].as_i64(), Some(80_000));
+    assert_eq!(qr_comb.rows[0][1].as_i64(), Some(10_000));
+    assert!((qr_comb.rows[0][2].as_f64().unwrap() - 0.0915).abs() < 1e-6);
+
+    let qr_prec = db
+        .query("SELECT cache_read_tokens FROM spans WHERE name = 'ol_dotted_precedence'")
+        .unwrap();
+    assert_eq!(
+        qr_prec.rows[0][0].as_i64(),
+        Some(60_000),
+        "dotted OTel GenAI cache attribute must take precedence over underscore alias"
+    );
+
     drop(db);
     let _ = fs::remove_dir_all(dir);
 }

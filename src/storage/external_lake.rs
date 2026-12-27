@@ -8164,6 +8164,18 @@ impl ExternalTableCatalog {
     }
 
     /// List external tables visible to `caller_tenant` (admins see all; tenants see ONLY their own).
+    /// Metadata-only check for whether any tenant has registered an external lake table with `name`.
+    pub fn has_table_name_ci(&self, name: &str) -> Result<bool> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DbError::LockPoisoned("ExternalTableCatalog lock poisoned".into()))?;
+        Ok(guard
+            .entries
+            .values()
+            .any(|e| e.name.eq_ignore_ascii_case(name)))
+    }
+
     pub fn list_tables(
         &self,
         caller_tenant: &str,
@@ -8180,6 +8192,15 @@ impl ExternalTableCatalog {
             .filter(|e| is_admin || e.tenant_id.eq_ignore_ascii_case(caller_tenant))
             .cloned()
             .collect())
+    }
+
+    /// Return all registered external lake tables without tenant filtering or identifier checks.
+    pub(crate) fn list_all_tables(&self) -> Result<Vec<ExternalTableEntry>> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| DbError::LockPoisoned("ExternalTableCatalog lock poisoned".into()))?;
+        Ok(guard.entries.values().cloned().collect())
     }
 }
 

@@ -131,7 +131,7 @@ fn test_01_materialized_views_ddl_merge_combinators_and_rbac() {
     .expect("IF NOT EXISTS should succeed");
 
     // Ingest spans across TWO distinct hours for `gpt-4o` (hour 1: 3 spans with lat 10, 20, 30ms,
-    // users u1, u2; hour 2: 1 span with lat 100ms, user u1 [overlaps u1!], ERROR) and 2 spans for `claude-4`.
+    // users u1, u2; hour 2: 1 span with lat 100ms, user u1 [overlaps u1!], ERROR) and 2 spans for `audit-4`.
     let hour1_ns: u64 = 1_700_000_000_000_000_000;
     let hour2_ns: u64 = hour1_ns + 3_600_000_000_000;
     let tid = TraceId::new_random();
@@ -145,7 +145,7 @@ fn test_01_materialized_views_ddl_merge_combinators_and_rbac() {
     ])
     .expect("ingest spans");
 
-    // 1. Direct query on MV target table returns finalized rows (3 groups: gpt-4o h1, gpt-4o h2, claude-4 h1, claude-4 h2 = 4 rows)
+    // 1. Direct query on MV target table returns finalized rows (3 groups: gpt-4o h1, gpt-4o h2, audit-4 h1, audit-4 h2 = 4 rows)
     let direct = db
         .query("SELECT model, hour, cnt, total_cost, err_cnt FROM model_hourly_agg ORDER BY model, hour")
         .expect("direct MV query");
@@ -182,7 +182,7 @@ fn test_01_materialized_views_ddl_merge_combinators_and_rbac() {
         .expect("MV *Merge query");
     assert_eq!(merged.rows.len(), 2);
 
-    // Row 0: claude-4
+    // Row 0: audit-4
     assert_eq!(merged.rows[0][0].as_str(), Some("claude-4"));
     assert_eq!(merged.rows[0][1].as_i64(), Some(2));
     assert!((merged.rows[0][2].as_f64().unwrap() - 0.20).abs() < 1e-6);

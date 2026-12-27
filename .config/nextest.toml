@@ -11,25 +11,41 @@ filter = '''
   binary(suite_cluster)
   | test(/^cluster::multi_raft::/)
   | test(/^cluster::coordinator::.*coordinator_http_multiraft_omitted_start_/)
+  | test(/^cluster::coordinator::lww_scope_tests::coordinator_lww_scope_stamps_multi_raft_rows_/)
+  | test(/^cluster::coordinator::tests::test_tra74_coordinator_read_only_header_enforced$/)
+  | test(/^cluster::coordinator::route_fence_cutover_tests::coordinator_three_replicas_/)
+  | test(/^cluster::raft_net::tests::raft_net_listener_recovers_from_accept_error_/)
   | test(/^e2e_mcap_robotics_pgwire_experiments_geo::multiraft_/)
-  | test(/^e2e_tra13_span_lww_rls_isolation::/)
-  | test(/^e2e_tra197_custom_idempotency::/)
-  | test(/^e2e_tra290_dynamic_defaults::/)
-  | test(/^e2e_tra347_reader_audit_log::/)
-  | test(/^e2e_tra18_rebalance_consistency::/)
-  | test(/^e2e_tra66_live_rebalance::/)
+  | test(/^e2e_span_lww_rls_isolation::/)
+  | test(/^e2e_custom_idempotency::/)
+  | test(/^e2e_dynamic_defaults::/)
+  | test(/^e2e_reader_audit_log::/)
+  | test(/^e2e_rebalance_consistency::/)
+  | test(/^e2e_live_rebalance::/)
   | test(/^e2e_v08_scale_and_security_hardening::/)
   | test(/^e2e_v09_stateless_and_tcp_cli::/)
   | test(/^e2e_v10_deep_audit_hardening::/)
   | test(/^e2e_v111_http_mcp_sdk_integration::/)
-  | test(/^e2e_v111_redteam_fix_shuffle_split_helm::/)
+  | test(/^e2e_v111_shuffle_split_and_helm_hardening::/)
   | test(/^e2e_v112_ecosystem_ch_pg_wire::/)
-  | test(/^e2e_v112_wave2_cli_reader_drain::/)
+  | test(/^e2e_v112_cli_reader_drain::/)
   | test(/^e2e_v113_pg_mirror_cdc::/)
-  | test(/^e2e_v180_redteam_security::/)
-  | test(/^frontier_v3_holistic_e2e::/)
+  | test(/^e2e_v180_security_isolation_hardening::/)
+  | test(/^e2e_wire_protocol_and_coordinator_parity::/)
 '''
 test-group = 'spawned-clusters'
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = '''
+  test(/^cluster::coordinator::.*coordinator_http_multiraft_omitted_start_/)
+  | test(/^cluster::coordinator::lww_scope_tests::coordinator_lww_scope_stamps_multi_raft_rows_/)
+  | test(/^cluster::coordinator::tests::test_tra74_coordinator_read_only_header_enforced$/)
+  | test(/^cluster::coordinator::route_fence_cutover_tests::coordinator_three_replicas_/)
+  | test(/^cluster::raft_net::tests::raft_net_listener_recovers_from_accept_error_/)
+  | test(/^cluster::multi_raft::.*::(test_mtls_multi_raft_quorum_replication|test_mixed_version_gate_|halted_leader_hands_off_|restart_after_apply_level_2_adoption_|test_multiraft_3node_|test_multiraft_missing_object_|leader_never_ships_non_legacy_|three_node_|level_2_legacy_file_dict_|leader_killed_after_|ambiguous_row_mutation_|extended_score_sources_mixed_|snapshot_install_waiting_replica_|snapshot_install_failing_repair_|snapshot_install_new_leader_|test_multi_raft_listener_recovers_|snapshot_export_conflict_aborts_)/)
+'''
+threads-required = 'num-test-threads'
 
 [profile.ci]
 fail-fast = false

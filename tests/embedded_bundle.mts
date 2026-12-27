@@ -338,7 +338,7 @@ with trajectdb.open("runs.tdb", lib_path=sys.argv[2]) as db:
   });
 }
 
-// TRA-293: a sidecar left by any earlier client (native open, pack, Node) never blocks an open.
+// A sidecar left by any earlier client (native open, pack, Node) never blocks an open.
 test("a sidecar left behind by an earlier client is reusable", (t) => {
   const { dir, open } = fixture(t);
   fs.writeFileSync(path.join(dir, ".runs.tdb.lock"), "pid=123456789\n");

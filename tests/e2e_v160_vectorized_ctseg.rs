@@ -1779,7 +1779,7 @@ fn test_audit_p0_2_1_direct_join_rls_non_superuser_can_admin_and_extra_col() {
     let dir = temp_test_dir("p0_2_1_join_rls");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
 
-    // Non-superuser role WITH `can_admin = true` (previously bypassed `r_rls_policies` on direct join!)
+    // Non-superuser role WITH `can_admin = true` (previously circumvention `r_rls_policies` on direct join!)
     db.create_role(RoleDef {
         role_name: "ops_admin".into(),
         is_superuser: false,

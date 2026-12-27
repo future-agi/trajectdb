@@ -121,7 +121,7 @@ flowchart LR
 
 ## Simulation coverage {#simulation-coverage}
 
-The [fault-injection suite](https://github.com/future-agi/trajectdb/blob/main/tests/dst_fault_injection.rs) runs 120 seeded Raft schedules on five nodes. Seeds 1 through 20 restart crashed nodes from disk. The process state is dropped, but the operating-system page cache survives, so [power loss](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra125_fsync_power_loss.rs) is tested separately. The remaining schedules simulate pauses or partitions with in-memory state. The separate object-store and WAL tests (25 seeds each) also depend on wall-clock time or operating-system randomness, for example compactor timestamps and nonces, so a seed alone cannot reproduce their full execution order. The [local restart harness](../operations/production-deployment.md#testing-local-recovery) is not seeded.
+The [fault-injection suite](https://github.com/future-agi/trajectdb/blob/main/tests/dst_fault_injection.rs) runs 120 seeded Raft schedules on five nodes. Seeds 1 through 20 restart crashed nodes from disk. The process state is dropped, but the operating-system page cache survives, so [power loss](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_fsync_power_loss.rs) is tested separately. The remaining schedules simulate pauses or partitions with in-memory state. The separate object-store and WAL tests (25 seeds each) also depend on wall-clock time or operating-system randomness, for example compactor timestamps and nonces, so a seed alone cannot reproduce their full execution order. The [local restart harness](../operations/production-deployment.md#testing-local-recovery) is not seeded.
 
 ## Limits {#limits}
 

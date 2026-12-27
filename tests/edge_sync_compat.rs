@@ -1,4 +1,4 @@
-//! TRA-258 regressions, usable against an earlier revision without new page helpers.
+//! Regressions, usable against an earlier revision without new page helpers.
 use trajectdb::edge::{EdgeSpan, EdgeSpanMeta, TrajectEdgeDb};
 
 fn send(from: &TrajectEdgeDb, to: &mut TrajectEdgeDb) -> usize {

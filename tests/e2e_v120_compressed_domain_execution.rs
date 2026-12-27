@@ -538,7 +538,7 @@ fn test_pillar2_fsst_compressed_domain_core_and_shredded_attr_parity() {
         );
     }
 
-    // 3. Adversarial `STARTSWITH` across every prefix length 0..=34 (straddling 8-byte FSST lookahead!)
+    // 3. Hardening `STARTSWITH` across every prefix length 0..=34 (straddling 8-byte FSST lookahead!)
     let sample_url = "https://api.example.com/v2/traces/";
     for len in 0..=sample_url.len() {
         let pfx = &sample_url[..len];

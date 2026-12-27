@@ -1055,6 +1055,10 @@ struct SearchScratch {
 /// stream cluster blocks in bounded working sets instead of loading an entire tier at once.
 const MAX_FETCH_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
+/// Upper bound on decoded cluster-block bytes held in memory during a single remote IVF
+/// multi-range fetch batch outside replicated apply.
+const MAX_REMOTE_FETCH_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
 struct QctxReservationGuard<'a> {
     qctx: Option<&'a crate::query::executor::QueryExecutionContext>,
     bytes: usize,
@@ -2066,7 +2070,7 @@ impl IvfVectorIndex {
 
     /// Physically compact this local `.tivf` index by removing ONLY entries whose `(trace_id, span_id)`
     /// appears in `excluded_ids` (or in `self.deleted_ids`) or whose `trace_id` appears in
-    /// `excluded_traces` (`TRA-22`).
+    /// `excluded_traces`.
     ///
     /// Preserves EVERY surviving vector (including admin-built vectors with no backing span, their
     /// exact IDs and inline `tenant_hash`, centroids, quantization parameters, exact `TV01` blocks,
@@ -3250,7 +3254,7 @@ impl IvfVectorIndex {
             )
     }
 
-    /// Rebalance-filtered [`IvfIndexSummary`] (`TRA-18`): counts only live vectors whose
+    /// Rebalance-filtered [`IvfIndexSummary`]: counts only live vectors whose
     /// `trace_id` satisfies `!should_exclude(&trace_id)`.
     pub fn summary_excluding(
         &self,
@@ -3359,7 +3363,7 @@ impl IvfVectorIndex {
     /// Compute a fast O(1) 32-byte BLAKE3 fingerprint over a local `.tivf` file's byte length,
     /// leading 128 bytes (magic/header/header_crc/total_vectors), and trailing 128 bytes
     /// (meta_crc + trailing magic) so durable exclusion journals detect stale/restored `.tivf`
-    /// files after a crash (`TRA-22`).
+    /// files after a crash.
     pub fn file_fingerprint(path: &Path) -> Result<[u8; 32]> {
         let mut f = File::open(path)?;
         let len = f.metadata()?.len();
@@ -3405,7 +3409,7 @@ impl IvfVectorIndex {
         added
     }
 
-    /// Logically tombstone pre-packed 24-byte `[trace_id | span_id]` entries in memory (`TRA-22`).
+    /// Logically tombstone pre-packed 24-byte `[trace_id | span_id]` entries in memory.
     pub fn mark_deleted_packed(&self, ids: &HashSet<[u8; 24]>) -> usize {
         if ids.is_empty() {
             return 0;
@@ -3425,7 +3429,7 @@ impl IvfVectorIndex {
         added
     }
 
-    /// Logically tombstone entire `TraceId`s in memory (`TRA-22`).
+    /// Logically tombstone entire `TraceId`s in memory.
     pub fn mark_deleted_traces(&self, traces: &HashSet<TraceId>) -> usize {
         if traces.is_empty() {
             return 0;
@@ -4250,7 +4254,7 @@ impl IvfVectorIndex {
             q_lut_ready = true;
         }
         // Fail-closed tenant hash: `Some(t)` with blank/whitespace `t` returns 0 hits
-        // BEFORE hashing so it NEVER matches untenanted vectors hashed to 0 (`TRA-149`).
+        // BEFORE hashing so it NEVER matches untenanted vectors hashed to 0.
         if tenant_id.is_some_and(|t| t.trim().is_empty()) {
             stats.stage0_us = t0.elapsed().as_secs_f64() * 1e6;
             return Ok((Vec::new(), stats));
@@ -4415,7 +4419,7 @@ impl IvfVectorIndex {
                     &scratch.probe_cids,
                     rq_batch_start,
                     0,
-                    MAX_FETCH_BATCH_BYTES,
+                    self.fetch_batch_bytes(qctx),
                 );
                 let _rq_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
                 let rq_blocks = self.fetch_cluster_blocks(
@@ -4693,7 +4697,7 @@ impl IvfVectorIndex {
                     &scratch.needed_cids,
                     sq8_batch_start,
                     1,
-                    MAX_FETCH_BATCH_BYTES,
+                    self.fetch_batch_bytes(qctx),
                 );
                 let _sq8_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
                 let sq8_blocks = self.fetch_cluster_blocks(
@@ -4774,7 +4778,7 @@ impl IvfVectorIndex {
                 &scratch.needed_cids,
                 sq8_batch_start,
                 1,
-                MAX_FETCH_BATCH_BYTES,
+                self.fetch_batch_bytes(qctx),
             );
             let _sq8_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
             let sq8_blocks = self.fetch_cluster_blocks(
@@ -4910,7 +4914,7 @@ impl IvfVectorIndex {
                         &scratch.exact_cids,
                         seed_start,
                         2,
-                        MAX_FETCH_BATCH_BYTES,
+                        self.fetch_batch_bytes(qctx),
                     );
                     let _seed_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
                     let batch_cids = &scratch.exact_cids[seed_start..seed_end];
@@ -5308,31 +5312,6 @@ impl IvfVectorIndex {
         Ok((scratch.scored.clone(), stats))
     }
 
-    /// SIGMOD 2025 Extended Multi-Bit RaBitQ++ (`B = 2` / `B = 4`) search path:
-    /// - Single-stage zero-rerank when `!self.has_exact_tv01` (ZERO SQ8, ZERO TV01 disk I/O!)
-    /// - Direct sparse `TV01` rerank (`rerank_k = (2*k).max(16)` for `B=4`, skipping SQ8!) when `self.has_exact_tv01`.
-    #[allow(dead_code)]
-    fn search_multibit_with_scratch(
-        &self,
-        query_vec: &[f32],
-        k: usize,
-        nprobe: usize,
-        rerank_k_arg: usize,
-        tenant_id: Option<&str>,
-        scratch: &mut SearchScratch,
-    ) -> Result<(Vec<VectorHit>, IvfSearchStats)> {
-        self.search_multibit_with_scratch_filtered(
-            query_vec,
-            k,
-            nprobe,
-            rerank_k_arg,
-            tenant_id,
-            &EvalPrefilter::None,
-            scratch,
-            None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn search_multibit_with_scratch_filtered(
         &self,
@@ -5384,7 +5363,7 @@ impl IvfVectorIndex {
             set.contains(&key)
         };
         let q_norm_sq = simd_dot_f32(&scratch.q, &scratch.q);
-        // Fail-closed tenant hash: blank/whitespace `Some(t)` returns 0 hits before hashing (`TRA-149`).
+        // Fail-closed tenant hash: blank/whitespace `Some(t)` returns 0 hits before hashing.
         if tenant_id.is_some_and(|t| t.trim().is_empty()) {
             stats.stage0_us = t0.elapsed().as_secs_f64() * 1e6;
             return Ok((Vec::new(), stats));
@@ -5587,7 +5566,7 @@ impl IvfVectorIndex {
                     &scratch.probe_cids,
                     rq_batch_start,
                     0,
-                    MAX_FETCH_BATCH_BYTES,
+                    self.fetch_batch_bytes(qctx),
                 );
                 let _rq_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
                 let rq_blocks = self.fetch_cluster_blocks(
@@ -6062,7 +6041,7 @@ impl IvfVectorIndex {
         stats.stage1_us = t1.elapsed().as_secs_f64() * 1e6;
 
         // Pure single-stage Multi-Bit RaBitQ++ mode (`has_exact_tv01 == false`):
-        // ZERO SQ8 blocks, ZERO TV01 blocks, direct Top-K return from Stage 1!
+        // zero SQ8 blocks, zero TV01 blocks, direct Top-K return from Stage 1!
         if !self.has_exact_tv01 {
             scratch.stage1.sort_unstable_by(cmp_stage1_cand);
             scratch.stage1.truncate(k);
@@ -6151,7 +6130,7 @@ impl IvfVectorIndex {
                         &scratch.exact_cids,
                         ex_start,
                         2,
-                        MAX_FETCH_BATCH_BYTES,
+                        self.fetch_batch_bytes(qctx),
                     );
                     let _ex_guard = QctxReservationGuard::acquire(qctx, batch_bytes)?;
                     let batch_cids = &scratch.exact_cids[ex_start..ex_end];
@@ -6638,6 +6617,32 @@ impl IvfVectorIndex {
         decoded.max(on_wire).max(1)
     }
 
+    /// Return the decoded-byte batch cap for a single cluster-block fetch.
+    ///
+    /// Local indexes and replicated apply paths stay at `MAX_FETCH_BATCH_BYTES` (8 MiB).
+    /// Remote indexes outside replicated apply use half of the remaining query memory budget
+    /// clamped to `[8 MiB, 64 MiB]`, or `64 MiB` when the query has no memory limit (`0`) or
+    /// no execution context.
+    fn fetch_batch_bytes(
+        &self,
+        qctx: Option<&crate::query::executor::QueryExecutionContext>,
+    ) -> usize {
+        if !matches!(self.backing, IvfBacking::Remote { .. })
+            || crate::cluster::apply_level::skip_eval_budget_active()
+        {
+            return MAX_FETCH_BATCH_BYTES;
+        }
+        let Some(ctx) = qctx else {
+            return MAX_REMOTE_FETCH_BATCH_BYTES;
+        };
+        if ctx.max_memory_bytes == 0 {
+            return MAX_REMOTE_FETCH_BATCH_BYTES;
+        }
+        let used = ctx.used_bytes.load(AtomicOrdering::Relaxed);
+        let remaining = ctx.max_memory_bytes.saturating_sub(used);
+        (remaining / 2).clamp(MAX_FETCH_BATCH_BYTES, MAX_REMOTE_FETCH_BATCH_BYTES)
+    }
+
     fn next_fetch_batch_end(
         &self,
         cids: &[u32],
@@ -6883,6 +6888,7 @@ fn default_worker_count() -> usize {
 }
 
 /// Scalar 4-way unrolled dot product reference kernel.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
@@ -6907,6 +6913,7 @@ fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Scalar 4-way unrolled squared Euclidean distance reference kernel.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn l2_sq_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
@@ -8572,20 +8579,20 @@ pub fn simd_rabitq_b2_fastscan_16(
     lut_lo: &[[u8; 16]],
     lut_hi: &[[u8; 16]],
 ) -> [u32; 16] {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::fastscan_b2_16_neon(transposed_codes, lut_lo, lut_hi) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::fastscan_b2_16_avx2(transposed_codes, lut_lo, lut_hi) };
         }
+        scalar_rabitq_b2_fastscan_16(transposed_codes, lut_lo, lut_hi)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::fastscan_b2_16_neon(transposed_codes, lut_lo, lut_hi) };
-    }
-    #[allow(unreachable_code)]
-    scalar_rabitq_b2_fastscan_16(transposed_codes, lut_lo, lut_hi)
 }
 
 /// Scalar reference 4-bit RaBitQ++ `u4 × i8` dot product.
@@ -8604,13 +8611,6 @@ pub fn scalar_rabitq_b4_dot_i8(codes: &[u8], q_lo: &[i8], q_hi: &[i8]) -> i32 {
 /// 4-bit RaBitQ++ `u4 × i8` dot product (exact integer parity with `scalar_rabitq_b4_dot_i8`).
 #[inline]
 pub fn simd_rabitq_b4_dot_i8(codes: &[u8], q_lo: &[i8], q_hi: &[i8]) -> i32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 verified at runtime.
-            return unsafe { simd_vec::u4_dot_i8_avx2(codes, q_lo, q_hi) };
-        }
-    }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
@@ -8618,10 +8618,17 @@ pub fn simd_rabitq_b4_dot_i8(codes: &[u8], q_lo: &[i8], q_hi: &[i8]) -> i32 {
             return unsafe { simd_vec::u4_dot_i8_dotprod(codes, q_lo, q_hi) };
         }
         // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::u4_dot_i8_neon(codes, q_lo, q_hi) };
+        unsafe { simd_vec::u4_dot_i8_neon(codes, q_lo, q_hi) }
     }
-    #[allow(unreachable_code)]
-    scalar_rabitq_b4_dot_i8(codes, q_lo, q_hi)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified at runtime.
+            return unsafe { simd_vec::u4_dot_i8_avx2(codes, q_lo, q_hi) };
+        }
+        scalar_rabitq_b4_dot_i8(codes, q_lo, q_hi)
+    }
 }
 
 /// Hardware SIMD 4-way batched 4-bit RaBitQ++ `u4 × i8` dot product.
@@ -8634,13 +8641,6 @@ pub fn simd_rabitq_b4_dot_i8_4(
     q_lo: &[i8],
     q_hi: &[i8],
 ) -> [i32; 4] {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 verified at runtime.
-            return unsafe { simd_vec::u4_dot_i8_4_avx2(c0, c1, c2, c3, q_lo, q_hi) };
-        }
-    }
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
@@ -8648,17 +8648,25 @@ pub fn simd_rabitq_b4_dot_i8_4(
             return unsafe { simd_vec::u4_dot_i8_4_dotprod(c0, c1, c2, c3, q_lo, q_hi) };
         }
         // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::u4_dot_i8_4_neon(c0, c1, c2, c3, q_lo, q_hi) };
+        unsafe { simd_vec::u4_dot_i8_4_neon(c0, c1, c2, c3, q_lo, q_hi) }
     }
-    #[allow(unreachable_code)]
-    [
-        scalar_rabitq_b4_dot_i8(c0, q_lo, q_hi),
-        scalar_rabitq_b4_dot_i8(c1, q_lo, q_hi),
-        scalar_rabitq_b4_dot_i8(c2, q_lo, q_hi),
-        scalar_rabitq_b4_dot_i8(c3, q_lo, q_hi),
-    ]
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified at runtime.
+            return unsafe { simd_vec::u4_dot_i8_4_avx2(c0, c1, c2, c3, q_lo, q_hi) };
+        }
+        [
+            scalar_rabitq_b4_dot_i8(c0, q_lo, q_hi),
+            scalar_rabitq_b4_dot_i8(c1, q_lo, q_hi),
+            scalar_rabitq_b4_dot_i8(c2, q_lo, q_hi),
+            scalar_rabitq_b4_dot_i8(c3, q_lo, q_hi),
+        ]
+    }
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn sq8_dot_stats_scalar(q: &[f32], codes: &[u8]) -> (f32, u32, u32) {
     let n = q.len().min(codes.len());
@@ -8679,8 +8687,14 @@ fn simd_sq8_dot_and_stats(q: &[f32], codes: &[u8]) -> (f32, u32, u32) {
     let n = q.len().min(codes.len());
     let q = &q[..n];
     let codes = &codes[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::sq8_dot_stats_neon(q, codes) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -8689,17 +8703,12 @@ fn simd_sq8_dot_and_stats(q: &[f32], codes: &[u8]) -> (f32, u32, u32) {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::sq8_dot_stats_avx2(q, codes) };
         }
+        sq8_dot_stats_scalar(q, codes)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::sq8_dot_stats_neon(q, codes) };
-    }
-    #[allow(unreachable_code)]
-    sq8_dot_stats_scalar(q, codes)
 }
 
 /// Scalar 4-way unrolled raw SQ8 inner product: `sum_i q[i] * (codes[i] as f32)`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn sq8_dot_raw_scalar(q: &[f32], codes: &[u8]) -> f32 {
     let n = q.len().min(codes.len());
@@ -8724,6 +8733,7 @@ fn sq8_dot_raw_scalar(q: &[f32], codes: &[u8]) -> f32 {
 }
 
 /// Scalar 4-way unrolled SQ8 squared Euclidean distance: `sum_i (q[i] - (min + codes[i] * scale))^2`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn sq8_l2_sq_scalar(q: &[f32], codes: &[u8], min: f32, scale: f32) -> f32 {
     let n = q.len().min(codes.len());
@@ -8759,8 +8769,14 @@ pub fn simd_sq8_dot_raw(q: &[f32], codes: &[u8]) -> f32 {
     let n = q.len().min(codes.len());
     let q = &q[..n];
     let codes = &codes[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::sq8_dot_raw_neon(q, codes) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -8769,14 +8785,8 @@ pub fn simd_sq8_dot_raw(q: &[f32], codes: &[u8]) -> f32 {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::sq8_dot_raw_avx2(q, codes) };
         }
+        sq8_dot_raw_scalar(q, codes)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::sq8_dot_raw_neon(q, codes) };
-    }
-    #[allow(unreachable_code)]
-    sq8_dot_raw_scalar(q, codes)
 }
 
 /// Hardware SIMD SQ8 dot product `sum_i q[i] * (min + codes[i] * scale)` using algebraic
@@ -8798,8 +8808,14 @@ pub fn simd_sq8_l2_sq(q: &[f32], codes: &[u8], min: f32, scale: f32) -> f32 {
     let n = q.len().min(codes.len());
     let q = &q[..n];
     let codes = &codes[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::sq8_l2_sq_neon(q, codes, min, scale) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -8808,14 +8824,8 @@ pub fn simd_sq8_l2_sq(q: &[f32], codes: &[u8], min: f32, scale: f32) -> f32 {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::sq8_l2_sq_avx2(q, codes, min, scale) };
         }
+        sq8_l2_sq_scalar(q, codes, min, scale)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::sq8_l2_sq_neon(q, codes, min, scale) };
-    }
-    #[allow(unreachable_code)]
-    sq8_l2_sq_scalar(q, codes, min, scale)
 }
 
 /// Compute `(sq8_distance, provable_exact_distance_lower_bound)` for an SQ8 vector!
@@ -9025,8 +9035,14 @@ pub fn simd_dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let a = &a[..n];
     let b = &b[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::dot_f32_neon(a, b) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -9035,14 +9051,8 @@ pub fn simd_dot_f32(a: &[f32], b: &[f32]) -> f32 {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::dot_f32_avx2(a, b) };
         }
+        dot_f32_scalar(a, b)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::dot_f32_neon(a, b) };
-    }
-    #[allow(unreachable_code)]
-    dot_f32_scalar(a, b)
 }
 
 /// Hardware SIMD (AVX2+FMA / AVX2 / ARM64 NEON / scalar fallback) `f32` squared L2 distance.
@@ -9051,8 +9061,14 @@ pub fn simd_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let a = &a[..n];
     let b = &b[..n];
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64.
+        unsafe { simd_vec::l2_sq_f32_neon(a, b) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             if std::arch::is_x86_feature_detected!("fma") {
                 // SAFETY: AVX2 + FMA verified at runtime.
@@ -9061,14 +9077,8 @@ pub fn simd_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
             // SAFETY: AVX2 verified at runtime.
             return unsafe { simd_vec::l2_sq_f32_avx2(a, b) };
         }
+        l2_sq_f32_scalar(a, b)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64.
-        return unsafe { simd_vec::l2_sq_f32_neon(a, b) };
-    }
-    #[allow(unreachable_code)]
-    l2_sq_f32_scalar(a, b)
 }
 
 #[inline]
@@ -9077,27 +9087,27 @@ fn simd_dot_4x1_f32(v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32], c: &[f32]) -
     debug_assert_eq!(v1.len(), c.len());
     debug_assert_eq!(v2.len(), c.len());
     debug_assert_eq!(v3.len(), c.len());
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64 and all slice lengths equal `c.len()`.
+        unsafe { simd_vec::dot_4x1_f32_neon(v0, v1, v2, v3, c) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2 + FMA verified at runtime and all slice lengths equal `c.len()`.
             return unsafe { simd_vec::dot_4x1_f32_avx2_fma(v0, v1, v2, v3, c) };
         }
+        [
+            simd_dot_f32(v0, c),
+            simd_dot_f32(v1, c),
+            simd_dot_f32(v2, c),
+            simd_dot_f32(v3, c),
+        ]
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64 and all slice lengths equal `c.len()`.
-        return unsafe { simd_vec::dot_4x1_f32_neon(v0, v1, v2, v3, c) };
-    }
-    #[allow(unreachable_code)]
-    [
-        simd_dot_f32(v0, c),
-        simd_dot_f32(v1, c),
-        simd_dot_f32(v2, c),
-        simd_dot_f32(v3, c),
-    ]
 }
 
 #[inline]
@@ -9106,27 +9116,27 @@ fn simd_l2_sq_4x1_f32(v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32], c: &[f32])
     debug_assert_eq!(v1.len(), c.len());
     debug_assert_eq!(v2.len(), c.len());
     debug_assert_eq!(v3.len(), c.len());
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on AArch64 and all slice lengths equal `c.len()`.
+        unsafe { simd_vec::l2_sq_4x1_f32_neon(v0, v1, v2, v3, c) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2 + FMA verified at runtime and all slice lengths equal `c.len()`.
             return unsafe { simd_vec::l2_sq_4x1_f32_avx2_fma(v0, v1, v2, v3, c) };
         }
+        [
+            simd_l2_sq_f32(v0, c),
+            simd_l2_sq_f32(v1, c),
+            simd_l2_sq_f32(v2, c),
+            simd_l2_sq_f32(v3, c),
+        ]
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on AArch64 and all slice lengths equal `c.len()`.
-        return unsafe { simd_vec::l2_sq_4x1_f32_neon(v0, v1, v2, v3, c) };
-    }
-    #[allow(unreachable_code)]
-    [
-        simd_l2_sq_f32(v0, c),
-        simd_l2_sq_f32(v1, c),
-        simd_l2_sq_f32(v2, c),
-        simd_l2_sq_f32(v3, c),
-    ]
 }
 
 // ── Internal Math, Compression & Serialization Helpers ───────────────────────────────────────────
@@ -13512,6 +13522,9 @@ mod tests {
                 rlim_cur: as_bytes,
                 rlim_max: as_bytes,
             };
+            // SAFETY: `stack_lim` and `as_lim` are valid, aligned `#[repr(C)]` `RLimit`
+            // structs matching Linux `struct rlimit` passed by valid non-null pointer to
+            // libc `setrlimit` inside this isolated test child process.
             unsafe {
                 assert_eq!(setrlimit(RLIMIT_STACK, &stack_lim), 0);
                 assert_eq!(setrlimit(RLIMIT_AS, &as_lim), 0);
@@ -13622,4 +13635,498 @@ mod tests {
         assert_eq!(reopened.len(), 2_399);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    type RecordedRangeCalls = Arc<Mutex<Vec<Vec<ByteRange>>>>;
+
+    struct RecordingRangeObjectStore {
+        inner: LocalFsObjectStore,
+        range_calls: RecordedRangeCalls,
+    }
+
+    impl RecordingRangeObjectStore {
+        fn new(inner: LocalFsObjectStore) -> (Self, RecordedRangeCalls) {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    inner,
+                    range_calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl ObjectStore for RecordingRangeObjectStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn get_ranges_coalesced(
+            &self,
+            key: &str,
+            ranges: &[ByteRange],
+            max_gap_bytes: u64,
+            max_merged_bytes: u64,
+        ) -> Result<Vec<Vec<u8>>> {
+            self.range_calls.lock().unwrap().push(ranges.to_vec());
+            self.inner
+                .get_ranges_coalesced(key, ranges, max_gap_bytes, max_merged_bytes)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    fn classify_remote_range_calls(
+        idx: &IvfVectorIndex,
+        calls: &[Vec<ByteRange>],
+    ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let mut stage1 = Vec::new();
+        let mut sq8 = Vec::new();
+        let mut exact = Vec::new();
+        for batch in calls {
+            assert!(!batch.is_empty(), "recorded empty get_ranges_coalesced call");
+            let mut batch_tier: Option<u8> = None;
+            for r in batch {
+                let tier = idx
+                    .directory
+                    .iter()
+                    .find_map(|d| {
+                        if d.rabitq_len > 0 && d.rabitq_off == r.offset {
+                            Some(0u8)
+                        } else if d.sq8_len > 0 && d.sq8_off == r.offset {
+                            Some(1u8)
+                        } else if d.exact_len > 0 && d.exact_off == r.offset {
+                            Some(2u8)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("unrecognized range offset {} len {}", r.offset, r.len)
+                    });
+                if let Some(prev) = batch_tier {
+                    assert_eq!(prev, tier, "mixed tiers in a single range batch");
+                } else {
+                    batch_tier = Some(tier);
+                }
+            }
+            match batch_tier.unwrap() {
+                0 => stage1.push(batch.len()),
+                1 => sq8.push(batch.len()),
+                2 => exact.push(batch.len()),
+                _ => unreachable!(),
+            }
+        }
+        (stage1, sq8, exact)
+    }
+
+    fn assert_identical_hits(lhs: &[VectorHit], rhs: &[VectorHit], label: &str) {
+        assert_eq!(lhs.len(), rhs.len(), "{label}: hit count mismatch");
+        for (i, (a, b)) in lhs.iter().zip(rhs.iter()).enumerate() {
+            assert_eq!(
+                (a.trace_id, a.span_id, a.node_id, a.distance.to_bits()),
+                (b.trace_id, b.span_id, b.node_id, b.distance.to_bits()),
+                "{label}: hit mismatch at rank {i}"
+            );
+        }
+    }
+
+    fn make_four_equal_orthogonal_clusters_1024d() -> (Vec<IvfVectorItem>, Vec<f32>) {
+        let dim = 1_024usize;
+        let clusters = 4usize;
+        let pairs_per_cluster = 2_500usize;
+        let total = clusters * pairs_per_cluster * 2;
+        let mut items = Vec::with_capacity(total);
+        let mut next_id = 0u64;
+
+        for c in 0..clusters {
+            let mut rng = Rng64::from_seed(0x4C10_57E4_0000_0001u64.wrapping_add((c as u64) * 97));
+            let base_start = c * 256;
+            let base_end = base_start + 64;
+            for pair in 0..pairs_per_cluster {
+                let scale = 0.05 + 0.50 * (pair as f32 / pairs_per_cluster as f32);
+                let mut eps = vec![0.0f32; dim];
+                for (d, slot) in eps.iter_mut().enumerate() {
+                    if d < base_start || d >= base_end {
+                        *slot = (rng.next_f64() as f32 - 0.5) * scale;
+                    }
+                }
+                for sign in [1.0f32, -1.0f32] {
+                    let mut v = vec![0.0f32; dim];
+                    for slot in &mut v[base_start..base_end] {
+                        *slot = 2.0;
+                    }
+                    for (dst, &delta) in v.iter_mut().zip(&eps) {
+                        *dst += sign * delta;
+                    }
+                    l2_normalize(&mut v);
+                    let mut tid = [0u8; 16];
+                    tid[0..8].copy_from_slice(&next_id.to_be_bytes());
+                    tid[8..16].copy_from_slice(&(c as u64).to_be_bytes());
+                    let mut sid = [0u8; 8];
+                    sid.copy_from_slice(
+                        &next_id.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes(),
+                    );
+                    next_id += 1;
+                    items.push(IvfVectorItem {
+                        trace_id: TraceId(tid),
+                        span_id: SpanId(sid),
+                        tenant_id: "tenant_a".to_string(),
+                        vector: v,
+                    });
+                }
+            }
+        }
+
+        // Query equally far from all 4 orthogonal cluster centres.
+        let mut query = vec![0.0f32; dim];
+        for c in 0..clusters {
+            for slot in &mut query[c * 256..c * 256 + 64] {
+                *slot = 1.0;
+            }
+        }
+        l2_normalize(&mut query);
+        (items, query)
+    }
+
+    #[test]
+    fn test_fetch_batch_bytes_policy_local_remote_budget_and_replicated_apply() {
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_batch_policy_test_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tivf_path = dir.join("vectors.tivf");
+        let items = make_clustered_dataset(64, 32, 2, 0xB47C_0000_0001);
+        let cfg = IvfBuildConfig {
+            dim: 32,
+            metric: DistanceMetric::Cosine,
+            nlist: 4,
+            kmeans_iters: 4,
+            store_exact_f32: true,
+            seed: 7,
+            ..IvfBuildConfig::default()
+        };
+        let local = IvfVectorIndex::build_and_save(&items, &cfg, &tivf_path).unwrap();
+        let obj_root = dir.join("obj");
+        let base_store = LocalFsObjectStore::new(&obj_root).unwrap();
+        let file_len =
+            IvfVectorIndex::publish_file_to_object_store(&tivf_path, &base_store, "vectors.tivf")
+                .unwrap();
+        let remote = IvfVectorIndex::open_remote(
+            "vectors.tivf",
+            file_len,
+            Arc::new(LocalFsObjectStore::new(&obj_root).unwrap()),
+        )
+        .unwrap();
+
+        let qctx_unlimited = crate::query::executor::QueryExecutionContext::new(None, 0, None);
+        let qctx_large =
+            crate::query::executor::QueryExecutionContext::new(None, 256 * 1024 * 1024, None);
+        let qctx_mid =
+            crate::query::executor::QueryExecutionContext::new(None, 80 * 1024 * 1024, None);
+        qctx_mid.reserve_memory(20 * 1024 * 1024).unwrap();
+        let qctx_tight =
+            crate::query::executor::QueryExecutionContext::new(None, 12 * 1024 * 1024, None);
+        let qctx_almost_full =
+            crate::query::executor::QueryExecutionContext::new(None, 100 * 1024 * 1024, None);
+        qctx_almost_full.reserve_memory(95 * 1024 * 1024).unwrap();
+
+        // Local index always uses 8 MiB regardless of query budget.
+        assert_eq!(local.fetch_batch_bytes(None), MAX_FETCH_BATCH_BYTES);
+        assert_eq!(
+            local.fetch_batch_bytes(Some(&qctx_unlimited)),
+            MAX_FETCH_BATCH_BYTES
+        );
+        assert_eq!(
+            local.fetch_batch_bytes(Some(&qctx_large)),
+            MAX_FETCH_BATCH_BYTES
+        );
+
+        // Remote index outside replicated apply uses 64 MiB without a limit/context,
+        // or half of remaining query memory clamped to [8 MiB, 64 MiB].
+        assert_eq!(remote.fetch_batch_bytes(None), MAX_REMOTE_FETCH_BATCH_BYTES);
+        assert_eq!(
+            remote.fetch_batch_bytes(Some(&qctx_unlimited)),
+            MAX_REMOTE_FETCH_BATCH_BYTES
+        );
+        assert_eq!(
+            remote.fetch_batch_bytes(Some(&qctx_large)),
+            MAX_REMOTE_FETCH_BATCH_BYTES
+        );
+        assert_eq!(
+            remote.fetch_batch_bytes(Some(&qctx_mid)),
+            30 * 1024 * 1024
+        );
+        assert_eq!(
+            remote.fetch_batch_bytes(Some(&qctx_tight)),
+            MAX_FETCH_BATCH_BYTES
+        );
+        assert_eq!(
+            remote.fetch_batch_bytes(Some(&qctx_almost_full)),
+            MAX_FETCH_BATCH_BYTES
+        );
+
+        // Inside replicated apply, remote index stays at 8 MiB.
+        crate::cluster::apply_level::with_worker_skip_eval_budget(true, || {
+            assert_eq!(remote.fetch_batch_bytes(None), MAX_FETCH_BATCH_BYTES);
+            assert_eq!(
+                remote.fetch_batch_bytes(Some(&qctx_unlimited)),
+                MAX_FETCH_BATCH_BYTES
+            );
+            assert_eq!(
+                remote.fetch_batch_bytes(Some(&qctx_large)),
+                MAX_FETCH_BATCH_BYTES
+            );
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remote_ivf_search_batches_cluster_ranges_within_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_remote_batch_test_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (items, query) = make_four_equal_orthogonal_clusters_1024d();
+        let k = 1_000usize;
+        let nprobe = 4usize;
+        let qctx_unlimited = crate::query::executor::QueryExecutionContext::new(None, 0, None);
+
+        let verify_centres_and_counts = |idx: &IvfVectorIndex, label: &str| {
+            assert_eq!(idx.directory.len(), 4, "{label}: expected 4 clusters");
+            for (c, d) in idx.directory.iter().enumerate() {
+                assert_eq!(
+                    d.count, 5_000,
+                    "{label}: cluster {c} expected 5,000 vectors, got {}",
+                    d.count
+                );
+            }
+            let dists: Vec<f32> = (0..4)
+                .map(|c| {
+                    let centroid = &idx.centroids[c * idx.dim..(c + 1) * idx.dim];
+                    dist_f32(&query, centroid, DistanceMetric::Cosine)
+                })
+                .collect();
+            for &dist in &dists[1..] {
+                assert!(
+                    (dist - dists[0]).abs() < 1e-4,
+                    "{label}: query not equidistant from centroids: {dists:?}"
+                );
+            }
+        };
+
+        let run_remote_cold =
+            |obj_root: &Path,
+             key: &str,
+             file_len: u64,
+             qctx: &crate::query::executor::QueryExecutionContext,
+             replicated: bool| {
+                let (rec_store, calls) =
+                    RecordingRangeObjectStore::new(LocalFsObjectStore::new(obj_root).unwrap());
+                let remote =
+                    IvfVectorIndex::open_remote(key, file_len, Arc::new(rec_store)).unwrap();
+                calls.lock().unwrap().clear();
+                let (hits, _stats) = if replicated {
+                    crate::cluster::apply_level::with_worker_skip_eval_budget(true, || {
+                        remote.search_with_stats_budgeted(&query, k, nprobe, None, Some(qctx))
+                    })
+                    .unwrap()
+                } else {
+                    remote
+                        .search_with_stats_budgeted(&query, k, nprobe, None, Some(qctx))
+                        .unwrap()
+                };
+                let recorded = calls.lock().unwrap().clone();
+                let classified = classify_remote_range_calls(&remote, &recorded);
+                (hits, classified)
+            };
+
+        // 1. SQ8 without exact vectors (1-bit RaBitQ + SQ8, store_exact_f32 = false).
+        {
+            let tivf_path = dir.join("sq8_only.tivf");
+            let obj_root = dir.join("obj_sq8_only");
+            let cfg = IvfBuildConfig {
+                dim: 1_024,
+                metric: DistanceMetric::Cosine,
+                nlist: 4,
+                kmeans_iters: 4,
+                store_exact_f32: false,
+                seed: 101,
+                rabitq_bits: IvfQuantBits::Bits1,
+                ..IvfBuildConfig::default()
+            };
+            let local = IvfVectorIndex::build_and_save(&items, &cfg, &tivf_path).unwrap();
+            verify_centres_and_counts(&local, "sq8_only");
+            let (local_hits, _) = local
+                .search_with_stats_budgeted(&query, k, nprobe, None, Some(&qctx_unlimited))
+                .unwrap();
+            assert_eq!(local_hits.len(), k);
+
+            let base_store = LocalFsObjectStore::new(&obj_root).unwrap();
+            let file_len =
+                IvfVectorIndex::publish_file_to_object_store(&tivf_path, &base_store, "sq8.tivf")
+                    .unwrap();
+
+            let (hits_new, (_, sq8_new, exact_new)) =
+                run_remote_cold(&obj_root, "sq8.tivf", file_len, &qctx_unlimited, false);
+            assert_identical_hits(&hits_new, &local_hits, "sq8_only remote vs local");
+            assert_eq!(sq8_new, vec![4], "SQ8 without exact should batch all 4 ranges");
+            assert!(exact_new.is_empty());
+
+            // Replicated apply clamps back to 8 MiB (1 SQ8 block per call).
+            let (hits_repl, (_, sq8_repl, _)) =
+                run_remote_cold(&obj_root, "sq8.tivf", file_len, &qctx_unlimited, true);
+            assert_identical_hits(&hits_repl, &local_hits, "sq8_only replicated vs local");
+            assert_eq!(
+                sq8_repl,
+                vec![1, 1, 1, 1],
+                "replicated apply must keep 8 MiB batching for SQ8"
+            );
+
+            // Tight query memory budget (16 MiB -> half is 8 MiB) clamps to 8 MiB (1 per call).
+            let qctx_16m =
+                crate::query::executor::QueryExecutionContext::new(None, 16 * 1024 * 1024, None);
+            let (hits_16m, (_, sq8_16m, _)) =
+                run_remote_cold(&obj_root, "sq8.tivf", file_len, &qctx_16m, false);
+            assert_identical_hits(&hits_16m, &local_hits, "sq8_only tight 16MiB vs local");
+            assert_eq!(
+                sq8_16m,
+                vec![1, 1, 1, 1],
+                "16 MiB query budget (8 MiB batch) must fetch 1 SQ8 cluster per call"
+            );
+
+            // Mid query memory budget (32 MiB -> half is 16 MiB) batches 3 clusters (~14.8 MiB), then 1.
+            let qctx_32m =
+                crate::query::executor::QueryExecutionContext::new(None, 32 * 1024 * 1024, None);
+            let (hits_32m, (_, sq8_32m, _)) =
+                run_remote_cold(&obj_root, "sq8.tivf", file_len, &qctx_32m, false);
+            assert_identical_hits(&hits_32m, &local_hits, "sq8_only mid 32MiB vs local");
+            assert_eq!(
+                sq8_32m,
+                vec![3, 1],
+                "32 MiB query budget (16 MiB batch) must fetch 3 then 1 SQ8 clusters"
+            );
+
+            let _ = fs::remove_file(&tivf_path);
+            let _ = fs::remove_dir_all(&obj_root);
+        }
+
+        // 2. Default index (1-bit RaBitQ + SQ8 + exact TV01).
+        {
+            let tivf_path = dir.join("default_exact.tivf");
+            let obj_root = dir.join("obj_default_exact");
+            let cfg = IvfBuildConfig {
+                dim: 1_024,
+                metric: DistanceMetric::Cosine,
+                nlist: 4,
+                kmeans_iters: 4,
+                store_exact_f32: true,
+                seed: 102,
+                rabitq_bits: IvfQuantBits::Bits1,
+                ..IvfBuildConfig::default()
+            };
+            let local = IvfVectorIndex::build_and_save(&items, &cfg, &tivf_path).unwrap();
+            verify_centres_and_counts(&local, "default_exact");
+            let (local_hits, _) = local
+                .search_with_stats_budgeted(&query, k, nprobe, None, Some(&qctx_unlimited))
+                .unwrap();
+            assert_eq!(local_hits.len(), k);
+
+            let base_store = LocalFsObjectStore::new(&obj_root).unwrap();
+            let file_len =
+                IvfVectorIndex::publish_file_to_object_store(&tivf_path, &base_store, "def.tivf")
+                    .unwrap();
+
+            let (hits_new, (_, sq8_new, exact_new)) =
+                run_remote_cold(&obj_root, "def.tivf", file_len, &qctx_unlimited, false);
+            assert_identical_hits(&hits_new, &local_hits, "default remote vs local");
+            assert_eq!(sq8_new, vec![4], "default index SQ8 should batch all 4 ranges");
+            assert_eq!(
+                exact_new,
+                vec![3, 1],
+                "default index exact calls should batch 3, then 1"
+            );
+
+            let (hits_repl, (_, sq8_repl, exact_repl)) =
+                run_remote_cold(&obj_root, "def.tivf", file_len, &qctx_unlimited, true);
+            assert_identical_hits(&hits_repl, &local_hits, "default replicated vs local");
+            assert_eq!(sq8_repl, vec![1, 1, 1, 1]);
+            assert_eq!(exact_repl, vec![1, 1, 1, 1]);
+
+            let _ = fs::remove_file(&tivf_path);
+            let _ = fs::remove_dir_all(&obj_root);
+        }
+
+        // 3. 4-bit index (4-bit RaBitQ++ + exact TV01).
+        {
+            let tivf_path = dir.join("bits4_exact.tivf");
+            let obj_root = dir.join("obj_bits4_exact");
+            let cfg = IvfBuildConfig {
+                dim: 1_024,
+                metric: DistanceMetric::Cosine,
+                nlist: 4,
+                kmeans_iters: 4,
+                store_exact_f32: true,
+                seed: 103,
+                rabitq_bits: IvfQuantBits::Bits4,
+                ..IvfBuildConfig::default()
+            };
+            let local = IvfVectorIndex::build_and_save(&items, &cfg, &tivf_path).unwrap();
+            verify_centres_and_counts(&local, "bits4_exact");
+            let (local_hits, _) = local
+                .search_with_stats_budgeted(&query, k, nprobe, None, Some(&qctx_unlimited))
+                .unwrap();
+            assert_eq!(local_hits.len(), k);
+
+            let base_store = LocalFsObjectStore::new(&obj_root).unwrap();
+            let file_len =
+                IvfVectorIndex::publish_file_to_object_store(&tivf_path, &base_store, "b4.tivf")
+                    .unwrap();
+
+            let (hits_new, (stage1_new, sq8_new, exact_new)) =
+                run_remote_cold(&obj_root, "b4.tivf", file_len, &qctx_unlimited, false);
+            assert_identical_hits(&hits_new, &local_hits, "4-bit remote vs local");
+            assert_eq!(
+                stage1_new,
+                vec![4],
+                "4-bit first-stage call should batch all 4 ranges"
+            );
+            assert!(sq8_new.is_empty());
+            assert_eq!(
+                exact_new,
+                vec![3, 1],
+                "4-bit exact calls should batch 3, then 1"
+            );
+
+            let (hits_repl, (stage1_repl, _, exact_repl)) =
+                run_remote_cold(&obj_root, "b4.tivf", file_len, &qctx_unlimited, true);
+            assert_identical_hits(&hits_repl, &local_hits, "4-bit replicated vs local");
+            assert_eq!(stage1_repl, vec![2, 2]);
+            assert_eq!(exact_repl, vec![1, 1, 1, 1]);
+
+            let _ = fs::remove_file(&tivf_path);
+            let _ = fs::remove_dir_all(&obj_root);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
+
