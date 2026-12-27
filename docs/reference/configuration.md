@@ -80,6 +80,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `cold_store` | `None` |
 | `object_store_primary` | `false` |
 | `multi_raft_member` | `false` |
+| `single_server` | `false` |
 | `object_store_prefix` | `"trajectdb".to_string()` |
 | `block_cache_bytes` | `64 * 1024 * 1024` |
 | `nvme_cache_dir` | `None` |

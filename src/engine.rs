@@ -305,6 +305,9 @@ pub struct DbConfig {
     /// True when this database is opened as a Multi-Raft cluster shard member (so first-start
     /// ordering and startup logging use legacy segment-ID order immediately before Raft opens).
     pub multi_raft_member: bool,
+    /// This process serves the folder alone, without a Multi-Raft group. Views are then replayed
+    /// by the rules direct writes use, also when the folder once belonged to a shard.
+    pub single_server: bool,
     /// ObjectStore namespace prefix for Object-Store-First manifests and segments (default `"trajectdb"`).
     pub object_store_prefix: String,
     /// Bounded local RAM LRU cache budget in bytes for remote ObjectStore byte-range reads (default 64 MiB; 0 disables).
@@ -450,6 +453,7 @@ impl DbConfig {
             cold_store: None,
             object_store_primary: false,
             multi_raft_member: false,
+            single_server: false,
             object_store_prefix: "trajectdb".to_string(),
             block_cache_bytes: 64 * 1024 * 1024,
             nvme_cache_dir: None,
@@ -5897,6 +5901,12 @@ impl TrajectDb {
         columnar.set_compression_profile(config.compression_profile);
         let raft_apply_level_path = storage_root.join(RAFT_APPLY_LEVEL_STATE_FILE);
         let replay_apply_level = load_replay_apply_level(&storage_root);
+        let single_server = config.single_server;
+        let view_replay_level = if single_server {
+            None
+        } else {
+            replay_apply_level
+        };
         rollup_engine.set_shard_apply_level(replay_apply_level);
         let raft_apply_level = Arc::new(std::sync::atomic::AtomicU32::new(
             replay_apply_level.unwrap_or(u32::MAX),
@@ -7076,6 +7086,8 @@ impl TrajectDb {
         let has_rollups_at_open = has_rollup_views.load(Ordering::Acquire);
         let belongs_to_shard = replay_apply_level.is_some() || raft_checkpoint.get().is_some();
         let allow_replay_eqver = replay_apply_level
+            .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
+        let view_replay_eqver = view_replay_level
             .is_none_or(|l| l >= crate::cluster::apply_level::LEVEL_EQUAL_VERSION_SPAN_REPLACE);
         let mut mv_replay_spans: Vec<Span> = Vec::new();
         let mut rollup_replay_spans: Vec<Span> = Vec::new();
@@ -9077,12 +9089,13 @@ impl TrajectDb {
             || mv_replay_invalidated_spans
             || columnar.has_deferred_gdpr_purges()
             || mv_catalog.has_legacy_invalidated_spans()?;
-        // Open-time rollup WAL replay honours the database's recorded Multi-Raft apply level for
-        // equal-version live replacement and global MV retraction via `LegacyEqverViewReplayGuard`,
-        // while the `has_mvs_at_open` MV replay block below enters `ApplyLevelScope::enter` at the
-        // shard's saved `replay_apply_level`.
+        // Open-time view WAL replay honours `view_replay_eqver` (standalone direct-write rules
+        // when `single_server` is set, otherwise the database's recorded Multi-Raft apply level)
+        // for equal-version live replacement and global MV retraction via
+        // `LegacyEqverViewReplayGuard`, while the `has_mvs_at_open` MV replay block below enters
+        // `ApplyLevelScope::enter` at `view_replay_level`.
         let _legacy_eqver_view_replay_guard =
-            crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!allow_replay_eqver);
+            crate::cluster::apply_level::LegacyEqverViewReplayGuard::enter(!view_replay_eqver);
         let replay_ingest_flags = IngestPrepFlags {
             enable_pii_redaction: config.enable_pii_redaction,
             auto_cost_estimation: config.auto_cost_estimation,
@@ -9091,12 +9104,12 @@ impl TrajectDb {
         };
         if has_mvs_at_open && !read_only {
             let _mv_replay_level_scope =
-                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
+                view_replay_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let wal_had_mv_replay_spans = !mv_replay_spans.is_empty();
             // Replay collects inserts before it sees later erasures. Never feed
             // those rows back into the MV when the final snapshot is authoritative.
             if !rebuild_views && !mv_replay_spans.is_empty() {
-                if allow_replay_eqver {
+                if view_replay_eqver {
                     let mv_kr = key_ring.as_ref().filter(|kr| kr.has_master_key());
                     let seen_ok = mv_catalog.spans_with_live_seen_in_all_mvs(&mv_replay_spans, mv_kr);
                     if !seen_ok.is_empty() {
@@ -9107,7 +9120,7 @@ impl TrajectDb {
                             &seen_ok,
                             &merkle.read_handle(),
                             replay_ingest_flags,
-                            replay_apply_level.is_some(),
+                            view_replay_level.is_some(),
                         );
                     }
                 }
@@ -10274,7 +10287,7 @@ impl TrajectDb {
             opened.mv_catalog.set_span_rebuild_pending(true);
         } else if rebuild_views {
             let _mv_rebuild_level_scope =
-                replay_apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
+                view_replay_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let (_gate, db) = opened.quiesce_bg_flush_and_lock_write()?;
             opened.mv_catalog.set_span_rebuild_pending(pending_rebuild);
             opened.begin_span_view_rebuild(&db)?;
@@ -10364,12 +10377,16 @@ impl TrajectDb {
             if max_seq <= min_seq && !has_unbridged_updates {
                 continue;
             }
-            let table_replay_level = load_custom_table_replay_apply_level(
-                &opened.storage_root,
-                &opened.custom_tables,
-                &table_name,
-                replay_apply_level,
-            );
+            let table_replay_level = if single_server {
+                None
+            } else {
+                load_custom_table_replay_apply_level(
+                    &opened.storage_root,
+                    &opened.custom_tables,
+                    &table_name,
+                    view_replay_level,
+                )
+            };
             let _mv_reconcile_level_scope =
                 table_replay_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
             let table_schema = opened.custom_tables.describe_table(&table_name).ok();
@@ -88390,6 +88407,93 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn single_server_matches_non_single_server_on_shard_storage_and_rollup_state_across_levels()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_SPAN_WRITE_ORDER,
+        };
+        use crate::streaming::incremental_mv::RollupBudgetMode;
+
+        for level in [1u32, 2, 3] {
+            let root = std::env::temp_dir().join(format!(
+                "tdb_single_server_case10_l{level}_{}",
+                SpanId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let dir_false = root.join("single_false");
+            let dir_true = root.join("single_true");
+            for dir in [&dir_false, &dir_true] {
+                let s0 = dir.join("multi_raft").join("shard_0");
+                fs::create_dir_all(&s0)?;
+                fs::write(
+                    dir.join(RAFT_APPLY_LEVEL_STATE_FILE),
+                    encode_apply_level_state(level),
+                )?;
+                fs::write(s0.join(APPLY_LEVEL_STATE_FILE), encode_apply_level_state(level))?;
+            }
+
+            let mut cfg_false = DbConfig::new(&dir_false);
+            cfg_false.single_server = false;
+            let db_false = TrajectDb::open(cfg_false)?;
+
+            let mut cfg_true = DbConfig::new(&dir_true);
+            cfg_true.single_server = true;
+            let db_true = TrajectDb::open(cfg_true)?;
+
+            let (wo_false, in_shard_false) = {
+                let g = db_false.inner.read().unwrap();
+                (g.columnar.stores_in_write_order(), g.columnar.in_shard())
+            };
+            let (wo_true, in_shard_true) = {
+                let g = db_true.inner.read().unwrap();
+                (g.columnar.stores_in_write_order(), g.columnar.in_shard())
+            };
+
+            assert_eq!(
+                wo_true, wo_false,
+                "level {level}: stores_in_write_order must agree between single_server true and false"
+            );
+            assert_eq!(
+                wo_true,
+                level >= LEVEL_SPAN_WRITE_ORDER,
+                "level {level}: stores_in_write_order must follow saved shard level"
+            );
+            assert_eq!(
+                in_shard_true, in_shard_false,
+                "level {level}: in_shard must agree between single_server true and false"
+            );
+            assert!(
+                in_shard_true,
+                "level {level}: shard folder must keep in_shard() == true"
+            );
+            assert_eq!(
+                db_true.belongs_to_shard(),
+                db_false.belongs_to_shard(),
+                "level {level}: belongs_to_shard must agree between single_server true and false"
+            );
+            assert!(
+                db_true.belongs_to_shard(),
+                "level {level}: shard folder must keep belongs_to_shard() == true"
+            );
+            assert_eq!(
+                db_true.rollup_engine.budget_mode(),
+                db_false.rollup_engine.budget_mode(),
+                "level {level}: rollup budget_mode must agree between single_server true and false"
+            );
+            assert_eq!(
+                db_true.rollup_engine.budget_mode(),
+                RollupBudgetMode::Replicated,
+                "level {level}: shard folder must keep replicated rollup budget mode"
+            );
+
+            drop(db_true);
+            drop(db_false);
+            let _ = fs::remove_dir_all(&root);
+        }
         Ok(())
     }
 }

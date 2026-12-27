@@ -560,9 +560,14 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
     Ok(policy)
 }
 
-fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
+fn open_local_sql(
+    parsed: &ParsedArgs,
+    data_dir: &Path,
+    single_server: bool,
+) -> Result<TrajectDb> {
     let mut cfg = DbConfig::new(data_dir).with_external_access_policy(lake_policy(parsed)?);
     cfg.wal_sync_mode = trajectdb::storage::wal::SyncMode::Always;
+    cfg.single_server = single_server;
     let db = TrajectDb::open(cfg)?;
     // Statements run here (including migration files) on one node only. On a Multi-Raft
     // replica's directory, custom-table compaction therefore compacts layout only (no TTL, delete
@@ -4507,6 +4512,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     };
 
     cfg.multi_raft_member = multi_raft_setup.is_some();
+    cfg.single_server = multi_raft_setup.is_none();
     let db = match TrajectDb::open_with_canonical_mv_non_finite(
         cfg,
         canonical_mv_non_finite_on_open,
@@ -8811,7 +8817,7 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                 println!("Applied {applied_count} migration(s) cleanly against {url}.");
                 Ok(())
             } else {
-                let db = open_local_sql(&parsed, &data_dir)?;
+                let db = open_local_sql(&parsed, &data_dir, false)?;
                 let applied_now = db.apply_migrations_dir(&dir, None)?;
                 db.flush()?;
                 if applied_now.is_empty() {
@@ -9621,7 +9627,7 @@ fn cmd_query(args: &[String]) -> Result<()> {
         }
         Ok(())
     } else {
-        let db = open_local_sql(&parsed, &data_dir)?;
+        let db = open_local_sql(&parsed, &data_dir, false)?;
         for stmt in &statements {
             let qres = db.query(stmt)?;
             let res = CliTableResult {
@@ -10800,7 +10806,7 @@ fn cmd_shell(args: &[String]) -> Result<()> {
     let (url_opt, data_dir) = resolve_cli_target_url_or_dir(&parsed)?;
     let http = CliHttpOpts::from_parsed(&parsed, 60)?;
     let local_db = if url_opt.is_none() {
-        Some(open_local_sql(&parsed, &data_dir)?)
+        Some(open_local_sql(&parsed, &data_dir, false)?)
     } else {
         None
     };
@@ -11702,7 +11708,7 @@ fn cmd_quickstart(args: &[String]) -> Result<()> {
         ));
     }
 
-    let db = open_local_sql(&parsed, &data_dir)?;
+    let db = open_local_sql(&parsed, &data_dir, true)?;
     if parsed.bool_or_env(
         "--allow-private-stream-brokers",
         "TRAJECTDB_ALLOW_PRIVATE_STREAM_BROKERS",
@@ -12679,6 +12685,7 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
         {
             let mut db_cfg = DbConfig::new(&data_dir);
             db_cfg.key_ring = keyring_opt;
+            db_cfg.single_server = true;
             Arc::new(LocalTrajectDbSink::new(Arc::new(TrajectDb::open(db_cfg)?)))
         } else {
             return Err(DbError::InvalidArgument(
@@ -13176,7 +13183,7 @@ mod tests {
             // `trajectdb query` / `trajectdb migrate --data-dir <dir>`.
             let sql_left = {
                 let parsed = ParsedArgs::parse(&[], &[], &[])?;
-                let db = open_local_sql(&parsed, &dir)?;
+                let db = open_local_sql(&parsed, &dir, false)?;
                 db.query(&format!("INSERT INTO ev VALUES (3, {old_ts})"))?;
                 db.query("OPTIMIZE TABLE ev FINAL")?;
                 db.query("SELECT id FROM ev")?.rows.len()
@@ -13220,7 +13227,7 @@ mod tests {
             // `trajectdb query` / `trajectdb migrate --data-dir <dir>` running `OPTIMIZE TABLE`.
             let (sql_stored, final_after_neg) = {
                 let parsed = ParsedArgs::parse(&[], &[], &[])?;
-                let db = open_local_sql(&parsed, &dir)?;
+                let db = open_local_sql(&parsed, &dir, false)?;
                 let res = db.query("OPTIMIZE TABLE cmt FINAL")?;
                 let extra_flag = res
                     .extra_json
