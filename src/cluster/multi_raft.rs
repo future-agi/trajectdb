@@ -10048,14 +10048,6 @@ fn resolve_default_dict_name<'a>(name: &'a str, active_db: &str) -> Option<&'a s
     }
 }
 
-/// Returns `true` when `sql`'s first whitespace-delimited keyword is `INSERT`, matching
-/// `sql_catalog_effect` so large `INSERT` payloads are never re-parsed during read detection.
-fn sql_starts_with_insert(sql: &str) -> bool {
-    sql.split_whitespace()
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("insert"))
-}
-
 /// Parse the SQL text that `handle_request_with_principal` will execute for an HTTP SQL request
 /// (`POST /api/v1/query`, `GET /api/v1/query`, or ClickHouse `POST`/`GET /`), without entering
 /// an `ApplyLevelScope`. Skips parsing statements whose first word is `INSERT`.
@@ -14916,7 +14908,6 @@ impl ShardRaftGroup {
                 | "ingest_score_batch"
                 | INGEST_SCORE_BATCH_EXT_OP
                 | "insert_custom_rows"
-                | "delete_by_filter"
                 | "epoch_fence"
                 | "noop"
                 | "activate_feature"
@@ -14947,6 +14938,7 @@ impl ShardRaftGroup {
                 "execute_ddl"
                 | EXECUTE_DDL_AT_OP
                 | EXECUTE_DDL_EXT_SCORES_OP
+                | "delete_by_filter"
                 | "apply_local_http_write"
                 | APPLY_LOCAL_HTTP_WRITE_AT_OP
                 | APPLY_LOCAL_HTTP_WRITE_EXT_SCORES_OP => {}
@@ -14961,6 +14953,7 @@ impl ShardRaftGroup {
                     MultiRaftCmd::ExecuteDdl { sql, .. } => {
                         sql_ends_apply_pass(sql, crate::query::lexer::SqlDialect::Standard)
                     }
+                    MultiRaftCmd::DeleteByFilter { user_id, .. } => user_id.is_some(),
                     MultiRaftCmd::ApplyLocalHttpWrite {
                         method,
                         path,
@@ -84021,6 +84014,55 @@ mod tests {
         let custom_batch = vec![part1, del_custom, part2];
         assert_eq!(group.next_apply_pass_slice(&custom_batch), (3, false));
 
+
+        // Verify DeleteByFilter isolation: user_id isolates the pass while catalog_effect stays None;
+        // trace_id-only stays unisolated.
+        let dbf_user_only = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: None,
+            user_id: Some("u-erased".into()),
+        };
+        let dbf_user_and_trace = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+            user_id: Some("u-erased".into()),
+        };
+        let dbf_trace_only = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".into()),
+            user_id: None,
+        };
+        for (label, cmd) in [
+            ("delete_by_filter user_id only", &dbf_user_only),
+            ("delete_by_filter user_id + trace_id", &dbf_user_and_trace),
+        ] {
+            assert_eq!(
+                catalog_effect(cmd),
+                CatalogEffect::None,
+                "{label}: catalog_effect must remain None"
+            );
+            for level in [1u32, 2, 3] {
+                let raw = cmd.to_log_bytes(level);
+                assert!(
+                    group.entry_may_change_catalog(&raw),
+                    "{label} (level {level}): entry_may_change_catalog must return true"
+                );
+            }
+        }
+        assert_eq!(
+            catalog_effect(&dbf_trace_only),
+            CatalogEffect::None,
+            "delete_by_filter trace_id only: catalog_effect must remain None"
+        );
+        for level in [1u32, 2, 3] {
+            let raw = dbf_trace_only.to_log_bytes(level);
+            assert!(
+                !group.entry_may_change_catalog(&raw),
+                "delete_by_filter trace_id only (level {level}): entry_may_change_catalog must return false"
+            );
+        }
+
+
         drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
@@ -121772,6 +121814,19 @@ mod routed_replication_tests {
                         rows.is_empty(),
                         "{mode_tag} ({variant}): deleted span must not reappear, got {rows:?}"
                     );
+                } else {
+                    // Plain `/api/v1/spans` (without `?dedup_span_id=1`) leaves part two present
+                    // at every level until step 2 (`LEVEL_DELETE_BY_VISIBLE_SPAN`) changes level 3.
+                    assert_eq!(
+                        rows.len(),
+                        1,
+                        "{mode_tag} ({variant}): plain mode expects one row with output '4', got {rows:?}"
+                    );
+                    assert_eq!(
+                        rows[0][1],
+                        JsonValue::String("4".into()),
+                        "{mode_tag} ({variant}): plain mode expects output '4', got {rows:?}"
+                    );
                 }
                 assert!(
                     String::from_utf8_lossy(&before_delete).contains("applied_index=2"),
@@ -121783,6 +121838,250 @@ mod routed_replication_tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn delete_by_filter_user_checkpoints_applied_index_before_and_after_entry() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_dbf_user_checkpoint_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let admin_rp = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        let tid = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "00f067aa0ba902b7";
+        let q = format!(
+            "SELECT name, output_text, status FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+        );
+        let part1_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"u-erased","status":"UNSET","start_ns":1760000000000000000}}"#
+        );
+        let part2_no_user_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"output":"4","status":"OK"}}"#
+        );
+        let part2_with_user_body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","user_id":"u-erased","start_ns":1760000000000000000,"output":"4","status":"OK"}}"#
+        );
+        let erase_cmd = MultiRaftCmd::DeleteByFilter {
+            fencing_term: 1,
+            trace_id: None,
+            user_id: Some("u-erased".into()),
+        };
+
+        let make_span_cmd = |body: &str, dedup: bool| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 1,
+            method: "POST".into(),
+            path: "/api/v1/spans".into(),
+            query: if dedup { "dedup_span_id=1".into() } else { String::new() },
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(admin_rp.clone()),
+        };
+
+        let run_crash_replay = |tag: &str,
+                                apply_level: u32,
+                                dedup: bool,
+                                entry2: &MultiRaftCmd,
+                                entry3: &MultiRaftCmd|
+         -> (Vec<Vec<JsonValue>>, Vec<u8>) {
+            let db_dir = root.join(format!("{tag}_db"));
+            let raft_dir = root.join(format!("{tag}_raft"));
+            fs::create_dir_all(&db_dir).unwrap();
+            fs::create_dir_all(&raft_dir).unwrap();
+            fs::write(
+                raft_dir.join(crate::cluster::apply_level::APPLY_LEVEL_STATE_FILE),
+                crate::cluster::apply_level::encode_apply_level_state(apply_level),
+            )
+            .unwrap();
+
+            let make_db_cfg = || {
+                let mut cfg = DbConfig::new(&db_dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg.span_memtable_flush_rows = 10_000_000;
+                cfg.span_memtable_flush_bytes = usize::MAX;
+                cfg
+            };
+            let open_group = |db: Arc<TrajectDb>| {
+                let mut cfg = ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    HashMap::from([(1u64, "127.0.0.1:19996".to_string())]),
+                    &raft_dir,
+                    db,
+                );
+                cfg.apply_level_max_override = Some(apply_level);
+                ShardRaftGroup::open(cfg).unwrap()
+            };
+
+            let part1_cmd = make_span_cmd(&part1_body, dedup);
+            let watermark;
+            let before_e3: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::new(std::sync::Mutex::new(None));
+            {
+                let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+                let group = open_group(db.clone());
+                watermark = group.persist_dir.join("applied_index.state");
+                let ae1 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: part1_cmd.to_log_bytes(apply_level),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae1).unwrap();
+                assert!(resp.success && should_apply);
+                group.apply_committed().unwrap();
+                assert_eq!(group.last_applied_index(), 1);
+                db.flush().unwrap();
+
+                let ae23 = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: vec![
+                        RaftLogEntry {
+                            index: 2,
+                            term: 1,
+                            command: entry2.to_log_bytes(apply_level),
+                        },
+                        RaftLogEntry {
+                            index: 3,
+                            term: 1,
+                            command: entry3.to_log_bytes(apply_level),
+                        },
+                    ],
+                    leader_commit: 3,
+                };
+                let (resp, should_apply) = group.handle_append_entries_deferred(&ae23).unwrap();
+                assert!(resp.success && should_apply);
+
+                let cap = Arc::clone(&before_e3);
+                with_before_apply_entry_hook(
+                    move |idx, persist_dir| {
+                        if idx == 3 {
+                            let bytes = fs::read(persist_dir.join("applied_index.state")).unwrap();
+                            *cap.lock().unwrap() = Some(bytes);
+                        }
+                    },
+                    || group.apply_committed().unwrap(),
+                );
+                assert_eq!(group.last_applied_index(), 3);
+                db.flush().unwrap();
+            }
+
+            let saved = before_e3
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("before-entry-3 hook must capture applied_index.state");
+            fs::write(&watermark, &saved).unwrap();
+
+            let db = Arc::new(TrajectDb::open(make_db_cfg()).unwrap());
+            let group = open_group(db.clone());
+            let hb = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 3,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: 3,
+            };
+            let (resp, should_apply) = group.handle_append_entries_deferred(&hb).unwrap();
+            assert!(resp.success && should_apply);
+            group.apply_committed().unwrap();
+            assert_eq!(group.last_applied_index(), 3);
+            (db.query(&q).unwrap().rows, saved)
+        };
+
+        let modes: &[(u32, bool, &str)] = &[
+            (1, false, "l1_parts"),
+            (2, false, "l2_parts"),
+            (3, false, "l3_parts"),
+            (2, true, "l2_dedup"),
+            (3, true, "l3_dedup"),
+        ];
+
+        for &(apply_level, dedup, mode_tag) in modes {
+            let part2_no_user = make_span_cmd(&part2_no_user_body, dedup);
+            let part2_with_user = make_span_cmd(&part2_with_user_body, dedup);
+
+            // Order 1: [part two (without user_id), erase(user_id)].
+            let (rows, before_erase) = run_crash_replay(
+                &format!("part2_then_erase_{mode_tag}"),
+                apply_level,
+                dedup,
+                &part2_no_user,
+                &erase_cmd,
+            );
+            assert!(
+                String::from_utf8_lossy(&before_erase).contains("applied_index=2"),
+                "{mode_tag}: applied_index.state before delete_by_filter(user_id) must be 2, got {}",
+                String::from_utf8_lossy(&before_erase)
+            );
+            if dedup {
+                assert!(
+                    rows.is_empty(),
+                    "{mode_tag}: erased user's joined part two must not survive crash replay, got {rows:?}"
+                );
+            } else {
+                // Plain `/api/v1/spans` stores part two without `user_id` separately from part one,
+                // so user-scoped `DeleteByFilter` erases part one while leaving unjoined part two.
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "{mode_tag}: expected unjoined part two to remain in plain mode, got {rows:?}"
+                );
+                assert_eq!(rows[0][0].as_str(), Some(""), "{mode_tag}: name");
+                assert_eq!(rows[0][1].as_str(), Some("4"), "{mode_tag}: output");
+                assert_eq!(rows[0][2].as_str(), Some("OK"), "{mode_tag}: status");
+            }
+
+            // Order 2: [erase(user_id), part two (arriving after erasure with user_id)].
+            let (rows, before_part2) = run_crash_replay(
+                &format!("erase_then_part2_{mode_tag}"),
+                apply_level,
+                dedup,
+                &erase_cmd,
+                &part2_with_user,
+            );
+            assert!(
+                String::from_utf8_lossy(&before_part2).contains("applied_index=2"),
+                "{mode_tag}: applied_index.state after delete_by_filter(user_id) must be 2, got {}",
+                String::from_utf8_lossy(&before_part2)
+            );
+            assert_eq!(
+                rows.len(),
+                1,
+                "{mode_tag}: post-erasure part two must survive crash replay, got {rows:?}"
+            );
+            assert_eq!(rows[0][1].as_str(), Some("4"), "{mode_tag}: output");
+            assert_eq!(rows[0][2].as_str(), Some("OK"), "{mode_tag}: status");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+
     #[test]
     fn follower_apply_allows_large_migration_savepoints_and_staged_bytes_at_levels_1_and_2() {
         let dir = temp_dir("mig_tx_limits_replicated_apply");
