@@ -1956,12 +1956,12 @@ fn pin_export_snapshot_after_paused_merge_joins_to_one_new_row() {
         let total = db.pin_export_snapshot("paused-merge-export").unwrap();
         assert_eq!(total, 3);
         let mut exported = Vec::new();
-        let stats = {
-            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
-            db.export_pinned_spans_joined(
+        let stats = db
+            .export_pinned_spans_joined(
                 "paused-merge-export",
                 None,
                 None,
+                apply_level,
                 || false,
                 |ev| {
                     if let crate::engine::JoinedSpanEvent::Batch(b) = ev {
@@ -1970,8 +1970,7 @@ fn pin_export_snapshot_after_paused_merge_joins_to_one_new_row() {
                     Ok(())
                 },
             )
-            .unwrap()
-        };
+            .unwrap();
         db.release_export_snapshot("paused-merge-export");
 
         assert_eq!(stats.rows_read, 3);

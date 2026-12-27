@@ -40491,6 +40491,7 @@ impl TrajectDb {
         export_id: &str,
         owned_traces: Option<&HashSet<TraceId>>,
         tomb_snap: Option<(&LwwTombstoneSnapshot, Option<&KeyRing>)>,
+        apply_level: u32,
         stop: S,
         emit: F,
     ) -> Result<visible_delete::JoinedVisitStats>
@@ -40502,18 +40503,21 @@ impl TrajectDb {
             export_id,
             owned_traces,
             tomb_snap,
+            apply_level,
             None,
             stop,
             emit,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn export_pinned_spans_joined_with_limit<S, F>(
         &self,
         export_id: &str,
         owned_traces: Option<&HashSet<TraceId>>,
         tomb_snap: Option<(&LwwTombstoneSnapshot, Option<&KeyRing>)>,
+        apply_level: u32,
         max_joined_span_bytes: Option<usize>,
         mut stop: S,
         emit: F,
@@ -40565,6 +40569,7 @@ impl TrajectDb {
             spill: visible_delete::SpillOptions::default(),
             max_joined_span_bytes: max_joined_span_bytes
                 .unwrap_or(visible_delete::MAX_JOINED_SPAN_BYTES),
+            apply_level: Some(apply_level),
         };
         let stats = visible_delete::visit_joined_rows(
             &self.storage_root,

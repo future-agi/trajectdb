@@ -31733,8 +31733,6 @@ fn compact_snapshot_io(
     let mut hook_fired = false;
 
     let export_res = {
-        let _fold_level =
-            crate::cluster::apply_level::ApplyLevelScope::enter(snapshot_apply_level);
         let tomb_ref = durable_tombstone_snapshot
             .as_ref()
             .map(|(snap, kr)| (snap, kr.as_ref()));
@@ -31839,6 +31837,7 @@ fn compact_snapshot_io(
                     &export_key,
                     Some(&owned_traces),
                     tomb_ref,
+                    snapshot_apply_level,
                     Some(limit),
                     &mut stop_cb,
                     &mut emit_cb,
@@ -31848,6 +31847,7 @@ fn compact_snapshot_io(
                     &export_key,
                     Some(&owned_traces),
                     tomb_ref,
+                    snapshot_apply_level,
                     &mut stop_cb,
                     &mut emit_cb,
                 )
@@ -31859,6 +31859,7 @@ fn compact_snapshot_io(
                 &export_key,
                 Some(&owned_traces),
                 tomb_ref,
+                snapshot_apply_level,
                 &mut stop_cb,
                 &mut emit_cb,
             )
@@ -38831,6 +38832,325 @@ mod tests {
             drop((leader, db));
             let _ = fs::remove_dir_all(&dir);
         }
+        Ok(())
+    }
+
+    /// When a multi-row joined span exceeds the joined size limit and sits above a stored delete
+    /// row (V version 1 `chat`/`alice`, delete version 2, 33 partial parts versions 3..=35), the
+    /// stored-row fallback must still emit the delete row in its own place so an empty server
+    /// leaves `name` and `user_id` empty and keeps all parts at levels 1, 2, and 3, live and
+    /// reopened.
+    #[test]
+    fn copy_sends_oversized_span_above_delete_preserves_deleted_fields() -> Result<()> {
+        let tid = "7bf92f3577b34da6a3ce929d0e0e4736";
+        let sid = "30f067aa0ba902b7";
+        let part_count = 33usize;
+
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("copy_oversized_above_delete_l{apply_level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+
+            let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+
+            // V (version 1): sets name = "chat" and user_id = "alice".
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"chat","user_id":"alice","start_ns":1760000000000000000,"_version":1}}"#
+                )),
+            )?;
+            leader_db.flush()?;
+
+            // Delete (version 2).
+            commit_cmd_at_level(
+                &leader,
+                apply_level,
+                post_spans_http_cmd(&format!(
+                    r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"_version":2,"is_deleted":true}}"#
+                )),
+            )?;
+            leader_db.flush()?;
+
+            // 33 partial parts above the delete (versions 3..=35); combined hydrated size exceeds
+            // the small test cap (4,096 bytes) while each individual row stays small.
+            let mut expected_parts: Vec<(String, String)> = Vec::with_capacity(part_count);
+            for idx in 0..part_count {
+                let ver = 3 + idx;
+                let key = format!("part_{ver:02}");
+                let val = format!("p{ver:02}_{}", "v".repeat(196));
+                commit_cmd_at_level(
+                    &leader,
+                    apply_level,
+                    post_spans_http_cmd(&format!(
+                        r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1760000000000000000,"_version":{ver},"attributes":{{"{key}":"{val}"}}}}"#
+                    )),
+                )?;
+                expected_parts.push((key, val));
+                if idx % 10 == 9 {
+                    leader_db.flush()?;
+                }
+            }
+            leader_db.flush()?;
+
+            let check_server = |db: &TrajectDb, stage: &str| -> Result<()> {
+                let mut cols = vec!["name".to_string(), "user_id".to_string()];
+                for (k, _) in &expected_parts {
+                    cols.push(format!("attributes->'{k}'"));
+                }
+                let sql = format!(
+                    "SELECT {} FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'",
+                    cols.join(", ")
+                );
+                let rows = db.query(&sql)?.rows;
+                assert_eq!(rows.len(), 1, "l{apply_level} {stage}: expected 1 row");
+                assert_eq!(
+                    rows[0][0].as_str(),
+                    Some(""),
+                    "l{apply_level} {stage}: deleted name must stay empty"
+                );
+                assert_eq!(
+                    rows[0][1].as_str(),
+                    Some(""),
+                    "l{apply_level} {stage}: deleted user_id must stay empty"
+                );
+                for (i, (k, expected_val)) in expected_parts.iter().enumerate() {
+                    assert_eq!(
+                        rows[0][2 + i].as_str(),
+                        Some(expected_val.as_str()),
+                        "l{apply_level} {stage}: missing or mismatched {k}"
+                    );
+                }
+                Ok(())
+            };
+            check_server(&leader_db, "leader")?;
+
+            leader.set_test_max_joined_span_bytes(Some(4_096));
+            leader.force_compact_snapshot()?;
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+
+            // Verify the oversized span emitted the stored delete row twice (once in Phase A's
+            // leading delete piece and a second time in its own place in Phase C's stored rows),
+            // totaling 1 + (1 + 1 + 33) = 36 emitted rows for this span.
+            let mut emitted_versions: Vec<(usize, u64, bool)> = Vec::new();
+            for (seq, chunk, _) in &chunks {
+                for sp in &chunk.spans {
+                    if sp.trace_id.to_hex() == tid && sp.span_id.to_hex() == sid {
+                        emitted_versions.push((*seq, sp.lww_version(), sp.is_lww_deleted()));
+                    }
+                }
+            }
+            assert_eq!(
+                emitted_versions.len(),
+                1 + 2 + part_count,
+                "l{apply_level}: expected Phase A delete + all stored rows (including delete again), got {emitted_versions:?}"
+            );
+            assert!(
+                emitted_versions[0].1 == 2 && emitted_versions[0].2,
+                "l{apply_level}: first emitted row must be Phase A delete (v2)"
+            );
+            assert!(
+                emitted_versions[1].0 > emitted_versions[0].0,
+                "l{apply_level}: Phase A delete piece must end before stored-row fallback starts"
+            );
+            let fallback_rows = &emitted_versions[1..];
+            assert_eq!(
+                fallback_rows.iter().filter(|(_, v, d)| *v == 2 && *d).count(),
+                1,
+                "l{apply_level}: Phase C fallback must keep the delete row (v2) in its own place"
+            );
+            assert_eq!(
+                (fallback_rows[0].1, fallback_rows[0].2),
+                (1, false),
+                "l{apply_level}: Phase C fallback must start with V (v1)"
+            );
+            assert_eq!(
+                (fallback_rows[1].1, fallback_rows[1].2),
+                (2, true),
+                "l{apply_level}: Phase C fallback must keep delete (v2) directly after V (v1)"
+            );
+
+            {
+                let (follower_db, follower) =
+                    open_test_follower_at_level(&follower_dir, apply_level)?;
+                install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+                assert_eq!(follower.status()?.snapshot_index, manifest.applied_index);
+                check_server(&follower_db, "follower_live")?;
+            }
+            {
+                let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                check_server(&reopened, "follower_reopen")?;
+            }
+
+            drop((leader, leader_db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Snapshot export at apply level 1 must enter `ApplyLevelScope` only around the join in
+    /// `finish_joined`, never around hydration of long values or writing, so a 3,000-byte JSON
+    /// attribute holding an integer above `i64::MAX` keeps its exact `u64` value on the new server
+    /// instead of turning into a float.
+    #[test]
+    fn copy_sends_level1_snapshot_preserves_long_json_u64_attribute() -> Result<()> {
+        const BIG_U64: u64 = 10_000_000_000_000_000_001;
+        let tid = "8bf92f3577b34da6a3ce929d0e0e4736";
+        let sid_unique = "40f067aa0ba902b7";
+        let sid_joined = "40f067aa0ba902b8";
+        let pad_unique = "u".repeat(3_000);
+        let pad_joined = "j".repeat(3_000);
+
+        let dir = temp_dir("copy_level1_long_json_u64");
+        let leader_dir = dir.join("leader");
+        let follower_dir = dir.join("follower");
+
+        let (leader_db, leader, _term) = open_test_leader_at_level(&leader_dir, 1)?;
+
+        // Seed both a single-row span and part 1 of a joined span directly into the leader store
+        // outside level-1 JSON parsing so their 3,000-byte JSON attributes hold exact `UInt(BIG_U64)`
+        // interned via FastCDC (`__tdb_cdc_json__:`).
+        let unique_span = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_unique}","name":"solo","start_ns":1760000000000000000,"attributes":{{"payload":{{"big":{BIG_U64},"pad":"{pad_unique}"}}}}}}"#
+        ))?)?;
+        let joined_p1 = Span::from_json(&json::parse(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid_joined}","name":"chat","start_ns":1760000000000000000,"attributes":{{"payload":{{"big":{BIG_U64},"pad":"{pad_joined}"}}}}}}"#
+        ))?)?;
+        leader_db.ingest_spans(vec![unique_span, joined_p1])?;
+        leader_db.flush()?;
+
+        // Commit part 2 of `sid_joined` via Raft at level 1 (also registering `tid` in owned_traces).
+        commit_cmd_at_level(
+            &leader,
+            1,
+            post_spans_http_cmd(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid_joined}","output":"done","status":"OK","start_ns":1760000000000000000,"end_ns":1760000001000000000}}"#
+            )),
+        )?;
+        leader_db.flush()?;
+
+        // Confirm both spans interned their 3,000-byte JSON attribute as `__tdb_cdc_json__:` on disk.
+        {
+            let inner = leader_db.inner.read().unwrap();
+            let mut interned = 0usize;
+            for seg in inner.columnar.in_write_order_or_id() {
+                seg.visit_live_span_bytes(|_, row| {
+                    let sp = Span::decode_bin(row)?;
+                    if sp.trace_id.to_hex() == tid
+                        && let Some(JsonValue::String(s)) = sp.attributes.get("payload")
+                        && s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                    {
+                        interned += 1;
+                    }
+                    Ok(())
+                })?;
+            }
+            assert_eq!(
+                interned, 2,
+                "both spans must store their 3,000-byte JSON attribute as an interned FastCDC JSON blob"
+            );
+        }
+
+        let snap_idx = leader.force_compact_snapshot()?;
+        assert!(snap_idx > 0);
+        let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&leader)?;
+
+        // Confirm the exported snapshot chunks carry apply level 1 and exact `JsonValue::UInt(BIG_U64)`.
+        let mut saw_unique = false;
+        let mut saw_joined = false;
+        for (_, chunk, raw_bytes) in &chunks {
+            let (_, stamped_level) =
+                SnapshotStreamChunk::decode_with_level(raw_bytes, manifest.shard_id)
+                    .map_err(DbError::from)?
+                    .ok_or_else(|| DbError::Corruption("missing snapshot chunk".into()))?;
+            assert_eq!(stamped_level, Some(1), "snapshot must be stamped at apply level 1");
+            for sp in &chunk.spans {
+                if sp.trace_id.to_hex() != tid {
+                    continue;
+                }
+                let big = sp
+                    .attributes
+                    .get("payload")
+                    .and_then(|p| p.get("big"));
+                assert_eq!(
+                    big,
+                    Some(&JsonValue::UInt(BIG_U64)),
+                    "exported span {} must retain exact u64 integer, got {big:?}",
+                    sp.span_id.to_hex()
+                );
+                if sp.span_id.to_hex() == sid_unique {
+                    saw_unique = true;
+                } else if sp.span_id.to_hex() == sid_joined {
+                    saw_joined = true;
+                }
+            }
+        }
+        assert!(saw_unique && saw_joined, "both spans must appear in snapshot chunks");
+
+        let check_follower = |db: &TrajectDb, stage: &str| -> Result<()> {
+            let hydrated = db.get_trace_spans_hydrated_by_str(tid)?;
+            assert_eq!(
+                hydrated.len(),
+                2,
+                "{stage}: expected 2 hydrated spans on new server"
+            );
+            for (sid_hex, expected_pad_len) in [
+                (sid_unique, 3_000usize),
+                (sid_joined, 3_000usize),
+            ] {
+                let sp = hydrated
+                    .iter()
+                    .find(|s| s.span_id.to_hex() == sid_hex)
+                    .unwrap_or_else(|| panic!("{stage}: missing span {sid_hex}"));
+                let payload = sp
+                    .attributes
+                    .get("payload")
+                    .unwrap_or_else(|| panic!("{stage}: missing payload on {sid_hex}"));
+                assert_eq!(
+                    payload.get("big"),
+                    Some(&JsonValue::UInt(BIG_U64)),
+                    "{stage} {sid_hex}: hydrated attribute must keep exact u64, got {:?}",
+                    payload.get("big")
+                );
+                assert_eq!(
+                    payload.get("pad").and_then(|v| v.as_str()).map(str::len),
+                    Some(expected_pad_len),
+                    "{stage} {sid_hex}: pad length mismatch"
+                );
+                if sid_hex == sid_joined {
+                    assert_eq!(sp.name, "chat", "{stage}: joined name");
+                    assert_eq!(sp.output_text, "done", "{stage}: joined output");
+                }
+                let rows = db
+                    .query(&format!(
+                        "SELECT attributes->'payload'->'big' FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid_hex}'"
+                    ))?
+                    .rows;
+                assert_eq!(rows.len(), 1, "{stage} {sid_hex}: expected 1 SQL row");
+                assert_eq!(
+                    rows[0][0],
+                    JsonValue::UInt(BIG_U64),
+                    "{stage} {sid_hex}: SQL query must return exact u64, got {:?}",
+                    rows[0][0]
+                );
+            }
+            Ok(())
+        };
+
+        {
+            let (follower_db, follower) = open_test_follower_at_level(&follower_dir, 1)?;
+            install_real_chunks_onto(&follower, &manifest, snap_term, &chunks)?;
+            assert_eq!(follower.status()?.snapshot_index, manifest.applied_index);
+            check_follower(&follower_db, "live")?;
+        }
+        {
+            let reopened = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+            check_follower(&reopened, "reopen")?;
+        }
+
+        drop((leader, leader_db));
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 

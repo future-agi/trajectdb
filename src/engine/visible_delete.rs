@@ -81,6 +81,7 @@ pub(crate) enum JoinedSpanEvent {
 pub(super) struct JoinedExportOptions {
     pub(super) spill: SpillOptions,
     pub(super) max_joined_span_bytes: usize,
+    pub(super) apply_level: Option<u32>,
 }
 
 impl Default for JoinedExportOptions {
@@ -88,6 +89,7 @@ impl Default for JoinedExportOptions {
         Self {
             spill: SpillOptions::default(),
             max_joined_span_bytes: MAX_JOINED_SPAN_BYTES,
+            apply_level: None,
         }
     }
 }
@@ -614,6 +616,7 @@ impl MultiRowPartitions {
         tomb_snap: Option<(&LwwTombstoneSnapshot, Option<&KeyRing>)>,
         merkle_handle: &MerkleReadHandle,
         max_joined_span_bytes: usize,
+        apply_level: Option<u32>,
         check_stop: &mut impl FnMut() -> Result<ControlFlow<()>>,
         batcher: &mut JoinedSpanBatcher<'_, F>,
     ) -> Result<(u64, u64, usize, bool)>
@@ -624,8 +627,8 @@ impl MultiRowPartitions {
             first_ord: u64,
             merger: SpanLwwMerger,
             /// Highest-precedence stored delete row seen for this key:
-            /// `(version, rank, source_order, row_ordinal, span)`.
-            best_stored_delete: Option<(u64, u128, u64, u64, Span)>,
+            /// `(version, rank, span)`.
+            best_stored_delete: Option<(u64, u128, Span)>,
             stored_rows: usize,
         }
 
@@ -663,12 +666,13 @@ impl MultiRowPartitions {
                         let key = sp.lww_key();
                         let ver = span_lww_version(&sp);
                         let del = span_is_deleted(&sp);
+                        let _fold_level =
+                            apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
                         match entries.entry(key) {
                             std::collections::hash_map::Entry::Vacant(e) => {
                                 let ord = *first_ord;
                                 *first_ord = first_ord.saturating_add(1);
-                                let best_stored_delete =
-                                    del.then(|| (ver, rank, source_order, row_ordinal, sp.clone()));
+                                let best_stored_delete = del.then(|| (ver, rank, sp.clone()));
                                 e.insert(JoinedMergerEntry {
                                     first_ord: ord,
                                     merger: SpanLwwMerger::new(ver, del, rank, sp),
@@ -682,10 +686,9 @@ impl MultiRowPartitions {
                                     let replace = slot
                                         .best_stored_delete
                                         .as_ref()
-                                        .is_none_or(|(pv, pr, _, _, _)| (ver, rank) > (*pv, *pr));
+                                        .is_none_or(|(pv, pr, _)| (ver, rank) > (*pv, *pr));
                                     if replace {
-                                        slot.best_stored_delete =
-                                            Some((ver, rank, source_order, row_ordinal, sp.clone()));
+                                        slot.best_stored_delete = Some((ver, rank, sp.clone()));
                                     }
                                 }
                                 slot.merger.push(ver, del, rank, sp);
@@ -743,6 +746,8 @@ impl MultiRowPartitions {
                     return Ok((rows_in, rows_out, spilled_frames, true));
                 }
                 let resolved = tombs.lookup_many(entries.keys(), tomb_kr)?;
+                let _fold_level =
+                    apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
                 for (k, entry) in &mut entries {
                     // Push a durable delete mark ONLY strictly below `best_ver()` so it acts as a
                     // backfill barrier while its placeholder `Span::default()` can never become the
@@ -766,7 +771,6 @@ impl MultiRowPartitions {
                 key: SpanLwwKey,
                 span: Span,
                 stored_rows: usize,
-                emitted_del_loc: Option<(u64, u64)>,
             }
             let mut partition_deletes: Vec<Span> = Vec::new();
             let mut joined: Vec<JoinedSpanCandidate> = Vec::with_capacity(ordered.len());
@@ -774,22 +778,22 @@ impl MultiRowPartitions {
                 if idx > 0 && (idx & 1023) == 0 && check_stop()?.is_break() {
                     return Ok((rows_in, rows_out, spilled_frames, true));
                 }
-                let (win_ver, win_del, _win_rank, win_sp) = entry.merger.finalize();
-                let mut emitted_del_loc = None;
+                let (win_ver, win_del, _win_rank, win_sp) = {
+                    let _fold_level =
+                        apply_level.map(crate::cluster::apply_level::ApplyLevelScope::enter);
+                    entry.merger.finalize()
+                };
                 if !win_del
                     && win_sp.has_incomplete_partial_mask()
-                    && let Some((del_ver, _del_rank, del_so, del_ord, del_sp)) =
-                        entry.best_stored_delete
+                    && let Some((del_ver, _del_rank, del_sp)) = entry.best_stored_delete
                     && del_ver < win_ver
                 {
                     partition_deletes.push(del_sp);
-                    emitted_del_loc = Some((del_so, del_ord));
                 }
                 joined.push(JoinedSpanCandidate {
                     key,
                     span: win_sp,
                     stored_rows: entry.stored_rows,
-                    emitted_del_loc,
                 });
             }
 
@@ -811,12 +815,11 @@ impl MultiRowPartitions {
 
             // Phase B: hydrate joined rows one by one and emit in bounded batches; fall back to
             // stored rows for any multi-row joined span exceeding `max_joined_span_bytes`.
-            let mut oversized: HashMap<SpanLwwKey, Option<(u64, u64)>> = HashMap::new();
+            let mut oversized: HashSet<SpanLwwKey> = HashSet::new();
             for JoinedSpanCandidate {
                 key,
                 span: mut win_sp,
                 stored_rows,
-                emitted_del_loc,
             } in joined
             {
                 hydrate_span_with_handle(&mut win_sp, merkle_handle)?;
@@ -826,7 +829,7 @@ impl MultiRowPartitions {
                         "[trajectdb][snapshot-export] joined span size ({loaded_bytes} bytes from {stored_rows} stored rows) exceeds {max_joined_span_bytes} byte limit; sending stored rows separately"
                     );
                     drop(win_sp);
-                    oversized.insert(key, emitted_del_loc);
+                    oversized.insert(key);
                     continue;
                 }
                 if batcher.push(win_sp, check_stop)?.is_break() {
@@ -835,6 +838,9 @@ impl MultiRowPartitions {
             }
 
             // Phase C: emit stored rows one by one for oversized joined spans in this partition.
+            // Keep any stored delete row in its own place even if it was already sent in Phase A so
+            // rows below and above the delete never sit side by side in the same piece on a new
+            // server; the receiver ignores the repeated delete.
             if !oversized.is_empty() {
                 if batcher.flush(check_stop)?.is_break() {
                     return Ok((rows_in, rows_out, spilled_frames, true));
@@ -849,13 +855,10 @@ impl MultiRowPartitions {
                         bytes,
                         rescan_checked,
                         &mut || check_stop(),
-                        |source_order, row_ordinal, row_bytes, stop_fn| {
+                        |_source_order, _row_ordinal, row_bytes, stop_fn| {
                             let mut sp = Span::decode_bin(row_bytes)?;
                             let key = sp.lww_key();
-                            if let Some(emitted_del_loc) = oversized.get(&key) {
-                                if *emitted_del_loc == Some((source_order, row_ordinal)) {
-                                    return Ok(ControlFlow::Continue(()));
-                                }
+                            if oversized.contains(&key) {
                                 hydrate_span_with_handle(&mut sp, merkle_handle)?;
                                 if batcher.emit_single(sp, stop_fn)?.is_break() {
                                     return Ok(ControlFlow::Break(()));
@@ -1630,6 +1633,7 @@ pub(super) fn visit_joined_rows(
             tomb_snap,
             merkle_handle,
             opts.max_joined_span_bytes,
+            opts.apply_level,
             &mut check_stop,
             &mut batcher,
         )?;
@@ -2203,6 +2207,7 @@ mod tests {
                     JoinedExportOptions {
                         spill,
                         max_joined_span_bytes: MAX_JOINED_SPAN_BYTES,
+                        apply_level: None,
                     },
                     || Ok(ControlFlow::Continue(())),
                     |ev| {
