@@ -2244,6 +2244,56 @@ struct ClassifiedProposal {
 /// earlier (`ShardRaftGroup::wait_catalog_changes_applied`).
 const CATALOG_CHANGE_NOT_APPLIED_MSG: &str =
     "the leader has not yet applied an earlier schema change";
+/// Text of the refusal a leader returns when its catalog reads are not current within the
+/// catalog wait budget (`ShardRaftGroup::wait_leader_catalog_reads_current`).
+const LEADER_CATALOG_NOT_CURRENT_MSG: &str = "leader catalog state is not current";
+/// Text of the refusal a leader returns when all per-server leader-local read slots are busy.
+const LEADER_LOCAL_READ_SATURATED_MSG: &str = "too many concurrent leader-local reads; retry";
+/// Upper bound on the JSON wrapper fields around `http_body_b64` in a propose reply.
+const PROPOSE_RECEIPT_ENVELOPE_BYTES: usize = 1024;
+/// Maximum concurrent leader-local read proposals per server (half of the 8 propose workers).
+const MAX_CONCURRENT_LEADER_LOCAL_READS: usize = 4;
+
+/// Returns `true` when `raw_len` bytes, once base64-encoded inside a propose receipt JSON
+/// envelope, fit within [`MAX_RPC_BODY_BYTES`].
+fn leader_local_body_fits_rpc_limit(raw_len: usize) -> bool {
+    raw_len
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(PROPOSE_RECEIPT_ENVELOPE_BYTES)
+        <= MAX_RPC_BODY_BYTES
+}
+/// Active leader-local read proposals currently executing on this server.
+static ACTIVE_LEADER_LOCAL_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII slot guard bounding concurrent leader-local reads per server.
+struct LeaderLocalReadSlotGuard;
+
+impl LeaderLocalReadSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_LEADER_LOCAL_READS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_LEADER_LOCAL_READS {
+                return None;
+            }
+            match ACTIVE_LEADER_LOCAL_READS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for LeaderLocalReadSlotGuard {
+    fn drop(&mut self) {
+        ACTIVE_LEADER_LOCAL_READS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 /// Text of the refusal a leader returns, without a class, while its apply is halted before a
 /// schema change it appended (`ShardRaftGroup::leader_apply_halted_refusal`).
 const LEADER_APPLY_HALTED_MSG: &str = "apply on the leader is halted";
@@ -2273,8 +2323,10 @@ const PROPOSE_ERROR_CLASS_KEY: &str = "error_class";
 enum ProposeRefusalClass {
     /// The write was refused before anything was appended, and the leader can take it once it
     /// catches up: its propose worker pool is full, it has not yet applied an earlier schema
-    /// change, or fewer than a quorum of replicas have reported support for the command in the
-    /// current term.
+    /// change, its catalog reads are not current yet (including leader-local reads and
+    /// below-level-3 `CREATE TABLE IF NOT EXISTS` no-op receipts for an existing relational table
+    /// or view), too many leader-local reads are running, or fewer than a quorum of replicas have
+    /// reported support for the command in the current term.
     Unavailable,
     /// A replica has reported that it does not support the command. A retry cannot succeed until
     /// that replica runs a build that does.
@@ -2304,6 +2356,8 @@ impl ProposeRefusalClass {
         if msg.contains(OP_UNSUPPORTED_BY_PEER_MSG) {
             Some(Self::FeatureNotFinalized)
         } else if msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG)
+            || msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG)
+            || msg.contains(LEADER_LOCAL_READ_SATURATED_MSG)
             || msg.contains(OP_SUPPORT_UNCONFIRMED_MSG)
         {
             Some(Self::Unavailable)
@@ -9380,6 +9434,92 @@ fn resolve_default_dict_name<'a>(name: &'a str, active_db: &str) -> Option<&'a s
     }
 }
 
+/// Returns `true` when `sql`'s first whitespace-delimited keyword is `INSERT`, matching
+/// `sql_catalog_effect` so large `INSERT` payloads are never re-parsed during read detection.
+fn sql_starts_with_insert(sql: &str) -> bool {
+    sql.split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("insert"))
+}
+
+/// Parse the SQL text that `handle_request_with_principal` will execute for an HTTP SQL request
+/// (`POST /api/v1/query`, `GET /api/v1/query`, or ClickHouse `POST`/`GET /`), without entering
+/// an `ApplyLevelScope`. Skips parsing statements whose first word is `INSERT`.
+fn extract_leader_local_sql_stmt(req: &HttpRequest) -> Option<crate::query::ast::Statement> {
+    let method = req.method.to_ascii_uppercase();
+    let norm_path = req.path.trim_end_matches('/');
+    if (method == "POST" || method == "GET") && req.path == "/" {
+        let (_, prepared) = crate::server::routes::clickhouse_http_request_sql(req)?;
+        let sql = prepared?;
+        let trimmed = sql.trim();
+        if trimmed.is_empty() || sql_starts_with_insert(trimmed) {
+            return None;
+        }
+        return crate::query::parser::parse_query_with_dialect(
+            trimmed,
+            crate::query::lexer::SqlDialect::ClickHouse,
+        )
+        .ok();
+    }
+    if method == "POST" && norm_path == "/api/v1/query" {
+        let s = std::str::from_utf8(&req.body).ok()?;
+        if sql_starts_with_insert(s) {
+            return None;
+        }
+        let mut sql = match json::parse(s) {
+            Ok(v) => v
+                .get("query")
+                .or_else(|| v.get("sql"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            Err(_) => s.trim().to_string(),
+        };
+        if sql.is_empty() || sql_starts_with_insert(&sql) {
+            return None;
+        }
+        let clickhouse_dialect = req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                && v.trim().eq_ignore_ascii_case("clickhouse")
+        });
+        if let Ok((active_db, true)) = crate::server::routes::resolve_clickhouse_http_database(req)
+            && !active_db.eq_ignore_ascii_case("default")
+        {
+            let qualified =
+                crate::server::routes::qualify_create_table_with_database(&sql, &active_db);
+            sql = crate::server::routes::replace_current_database_calls(
+                &qualified,
+                &active_db,
+                clickhouse_dialect,
+            );
+        }
+        let dialect = if clickhouse_dialect {
+            crate::query::lexer::SqlDialect::ClickHouse
+        } else {
+            crate::query::lexer::SqlDialect::Standard
+        };
+        return crate::query::parser::parse_query_with_dialect(sql.trim(), dialect).ok();
+    }
+    if method == "GET" && norm_path == "/api/v1/query" {
+        let raw = crate::server::routes::parse_query_param(&req.query, "query")
+            .or_else(|| crate::server::routes::parse_query_param(&req.query, "sql"))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || sql_starts_with_insert(trimmed) {
+            return None;
+        }
+        let dialect = if req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                && v.trim().eq_ignore_ascii_case("clickhouse")
+        }) {
+            crate::query::lexer::SqlDialect::ClickHouse
+        } else {
+            crate::query::lexer::SqlDialect::Standard
+        };
+        return crate::query::parser::parse_query_with_dialect(trimmed, dialect).ok();
+    }
+    None
+}
+
 /// Returns `true` when `pre_check_ddl_authorization` should evaluate the statement under the
 /// shard's active apply level (`ANALYZE TABLE` and `LISTEN`, directly or under `EXPLAIN*`).
 /// Other admin checks such as `KILL QUERY`, `SHOW PROCESSES`, and `SHOW QUERIES` stay at the
@@ -9920,6 +10060,8 @@ enum LocalProposeResult {
     NotLeader(NotLeader),
 }
 
+type LeaderLocalReadTestHook = Arc<dyn Fn(&ShardRaftGroup) + Send + Sync>;
+
 /// Independent per-shard Raft consensus group backed by durable `RaftNode`, local `TrajectDb`,
 /// and crash-atomic `FencingGuard`.
 pub struct ShardRaftGroup {
@@ -9979,6 +10121,7 @@ pub struct ShardRaftGroup {
     /// Set by `apply_committed_slice` when a leader publishes a refusal or raises `R`, and
     /// consumed by the applier thread right behind `group.apply_committed()` to wake peer workers.
     apply_published_wake: AtomicBool,
+    test_leader_local_read_hook: Mutex<Option<LeaderLocalReadTestHook>>,
     #[cfg(test)]
     test_after_span_export_page_hook: SpanExportPageHook,
     #[cfg(test)]
@@ -10527,6 +10670,7 @@ impl ShardRaftGroup {
             preserve_downgrade: cfg.preserve_downgrade,
             noted_db_apply_level: std::sync::atomic::AtomicU32::new(active_apply_level),
             apply_published_wake: AtomicBool::new(false),
+            test_leader_local_read_hook: Mutex::new(None),
             #[cfg(test)]
             test_after_span_export_page_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -15857,6 +16001,17 @@ impl ShardRaftGroup {
         Ok(())
     }
 
+    #[doc(hidden)]
+    pub fn set_test_leader_local_read_hook(
+        &self,
+        hook: Option<LeaderLocalReadTestHook>,
+    ) {
+        *self
+            .test_leader_local_read_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_after_span_export_page_hook(
         &self,
@@ -16993,7 +17148,7 @@ impl ShardRaftGroup {
         }
         if !rt.catalog_reads_are_current(self.election_timeout_ms) {
             return Err(DbError::ResourceExhausted(format!(
-                "shard {}: leader catalog state is not current (applied={}, noop={}, catalog_change={}); retry the write",
+                "shard {}: {LEADER_CATALOG_NOT_CURRENT_MSG} (applied={}, noop={}, catalog_change={}); retry the write",
                 self.shard_id,
                 rt.persisted_applied_index,
                 rt.leader_noop_index,
@@ -17128,6 +17283,91 @@ impl ShardRaftGroup {
             }
             // Wake at least every 50 ms: a halt is recorded without a notification on
             // `commit_cv`.
+            rt = self
+                .commit_cv
+                .wait_timeout(rt, (deadline - now).min(Duration::from_millis(50)))
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .0;
+        }
+    }
+
+    /// Wait until this node is the current leader with current catalog reads (applied no-op,
+    /// applied catalog changes, active catalog read lease) and valid fencing term, at most
+    /// until `deadline`. Called after the proposal has released its `catalog_order` guards so
+    /// waiting on a slow follower never stalls SQL writes.
+    fn wait_leader_catalog_reads_current(
+        &self,
+        expected_fencing_term: Option<u64>,
+        deadline: Instant,
+    ) -> Result<std::result::Result<u64, NotLeader>> {
+        let mut rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        loop {
+            if rt.node.role != RaftRole::Leader {
+                return Ok(Err(NotLeader {
+                    shard_id: self.shard_id,
+                    leader_id: rt.node.leader_id,
+                    leader_hint: self.leader_addr_hint(rt.node.leader_id),
+                    current_term: rt.node.current_term,
+                }));
+            }
+            let cur_term = rt.node.current_term;
+            if let Some(ft) = expected_fencing_term
+                && ft < cur_term
+            {
+                return Err(DbError::Storage(format!(
+                    "{STALE_FENCING_MSG}: shard {} expected_fencing_term={ft} < current_term={cur_term}",
+                    self.shard_id
+                )));
+            }
+            if self
+                .validate_fencing_term(cur_term, Some(self.node_id))
+                .is_err()
+            {
+                let highest = self.fencing_guard.highest_term(self.shard_id).max(
+                    self.external_fencing_guard
+                        .as_ref()
+                        .map(|g| g.highest_term(self.shard_id))
+                        .unwrap_or(0),
+                );
+                rt.node.step_down_quorum_lost();
+                rt.cancel_pre_vote();
+                self.commit_cv.notify_all();
+                rt.node.observe_higher_term(highest).map_err(|err| {
+                    DbError::Storage(format!("cannot record superseding fence: {err}"))
+                })?;
+                let hint_lid = self
+                    .external_fencing_guard
+                    .as_ref()
+                    .and_then(|g| g.highest_observed(self.shard_id))
+                    .or_else(|| self.fencing_guard.highest_observed(self.shard_id))
+                    .map(|t| t.leader_id)
+                    .filter(|&lid| lid != 0 && lid != self.node_id);
+                return Ok(Err(NotLeader {
+                    shard_id: self.shard_id,
+                    leader_id: hint_lid,
+                    leader_hint: self.leader_addr_hint(hint_lid),
+                    current_term: rt.node.current_term.max(highest),
+                }));
+            }
+            if rt.apply_halted {
+                return Err(self.leader_apply_halted_refusal(&rt));
+            }
+            if rt.catalog_reads_are_current(self.election_timeout_ms) {
+                return Ok(Ok(cur_term));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(DbError::ResourceExhausted(format!(
+                    "shard {}: {LEADER_CATALOG_NOT_CURRENT_MSG} (applied={}, noop={}, catalog_change={}); retry the write",
+                    self.shard_id,
+                    rt.persisted_applied_index,
+                    rt.leader_noop_index,
+                    rt.last_catalog_change_index,
+                )));
+            }
             rt = self
                 .commit_cv
                 .wait_timeout(rt, (deadline - now).min(Duration::from_millis(50)))
@@ -17279,6 +17519,35 @@ impl ShardRaftGroup {
             | Statement::ExplainEstimate(_) => {
                 let is_direct_analyze = matches!(stmt, Statement::AnalyzeTable { .. });
                 if self.leader_ready_for_catalog_check()? {
+                    let mut cur = stmt;
+                    for _ in 0..=crate::query::executor::MAX_PREPARED_ANALYZE_UNWRAP_DEPTH {
+                        match cur {
+                            Statement::ExplainAnalyze(inner) => cur = inner,
+                            Statement::ExecutePrepared { name, .. } => {
+                                if self.db.get_prepared_statement(active_role, name)?.is_none() {
+                                    let is_superuser = match active_role {
+                                        Some(rn) => self
+                                            .db
+                                            .inner
+                                            .read()
+                                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                                            .get_role_effective(rn)?
+                                            .is_some_and(|r| r.is_superuser),
+                                        None => false,
+                                    };
+                                    let found_fallback = is_superuser
+                                        && self.db.get_prepared_statement(None, name)?.is_some();
+                                    if !found_fallback {
+                                        return Err(DbError::NotFound(format!(
+                                            "prepared statement '{name}' not found"
+                                        )));
+                                    }
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
                     let _level = crate::cluster::apply_level::ApplyLevelScope::enter(apply_level);
                     if crate::query::executor::pre_check_resolved_analyze_table(
                         &self.db,
@@ -18084,6 +18353,7 @@ impl ShardRaftGroup {
         reached_log: &mut bool,
         enable_http_idemp: bool,
     ) -> Result<LocalProposeResult> {
+        let propose_deadline = Instant::now() + catalog_wait.max(Duration::from_secs(30));
         self.propose_cmd_local_within_with_hints(
             cmd,
             expected_fencing_term,
@@ -18091,6 +18361,7 @@ impl ShardRaftGroup {
             issuer,
             &[],
             catalog_wait,
+            propose_deadline,
             reached_log,
             enable_http_idemp,
         )
@@ -18105,10 +18376,11 @@ impl ShardRaftGroup {
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
+        propose_deadline: Instant,
         reached_log: &mut bool,
         enable_http_idemp: bool,
     ) -> Result<LocalProposeResult> {
-        let catalog_deadline = Instant::now() + catalog_wait;
+        let catalog_deadline = (Instant::now() + catalog_wait).min(propose_deadline);
         // Only clone `cmd` while the shard is still below `APPLY_LEVEL_MAX`, so steady-state
         // proposals avoid extra allocation while a proposal whose apply level advances between
         // pre-check and append repeats its pre-checks once at the adopted level before refusing.
@@ -18122,6 +18394,7 @@ impl ShardRaftGroup {
             issuer,
             rpc_omitted_start_hints,
             catalog_wait,
+            propose_deadline,
             reached_log,
             enable_http_idemp,
             &mut level_changed,
@@ -18138,6 +18411,7 @@ impl ShardRaftGroup {
                 issuer,
                 rpc_omitted_start_hints,
                 catalog_deadline.saturating_duration_since(Instant::now()),
+                propose_deadline,
                 reached_log,
                 enable_http_idemp,
                 &mut ignored,
@@ -18155,12 +18429,13 @@ impl ShardRaftGroup {
         issuer: Option<&ProposalIssuer>,
         rpc_omitted_start_hints: &[(usize, bool)],
         catalog_wait: Duration,
+        propose_deadline: Instant,
         reached_log: &mut bool,
         enable_http_idemp: bool,
         apply_level_changed: &mut bool,
     ) -> Result<LocalProposeResult> {
         // The wait for `catalog_order` below counts against `catalog_wait` as well.
-        let catalog_deadline = Instant::now() + catalog_wait;
+        let catalog_deadline = (Instant::now() + catalog_wait).min(propose_deadline);
         // Hard-reject stale explicit fencing token EVEN on followers!
         if let Some(ft) = expected_fencing_term {
             self.check_proposal_fence(ft)?;
@@ -18910,6 +19185,143 @@ impl ShardRaftGroup {
                         };
                         return self.existing_relation_noop_receipt(Some((200, resp_body)));
                     }
+                }
+                // Execute non-mutating SQL statements, RL mining endpoints, and safe HTTP
+                // methods (`GET`/`HEAD`/`OPTIONS`) directly on the current leader without
+                // appending a Raft log entry. Check method and path before parsing SQL.
+                let norm_method = auth_req.method.to_ascii_uppercase();
+                let norm_path = auth_req.path.trim_end_matches('/');
+                let is_safe_method = matches!(norm_method.as_str(), "GET" | "HEAD" | "OPTIONS");
+                let is_rl_mine = norm_method == "POST"
+                    && matches!(norm_path, "/api/v1/rl/mine/dpo" | "/api/v1/rl/mine/grpo");
+                let is_sql_endpoint = (norm_method == "POST" || norm_method == "GET")
+                    && (norm_path == "/api/v1/query" || auth_req.path == "/");
+                let parsed_local_stmt = if is_sql_endpoint {
+                    extract_leader_local_sql_stmt(&auth_req)
+                } else {
+                    None
+                };
+                let run_on_leader_without_log = is_safe_method
+                    || is_rl_mine
+                    || (norm_method == "POST"
+                        && is_sql_endpoint
+                        && parsed_local_stmt
+                            .as_ref()
+                            .is_some_and(crate::query::executor::stmt_never_writes));
+                if run_on_leader_without_log {
+                    // (a) Release both catalog guards before waiting so a slow follower does
+                    // not stall SQL writes while this read waits for current catalog reads.
+                    drop(_catalog_shared);
+                    drop(_catalog_exclusive);
+                    // (b) Wait until this leader's catalog reads are current and its fencing
+                    // term is valid, then remember the term.
+                    let leader_term = match self.wait_leader_catalog_reads_current(
+                        expected_fencing_term,
+                        catalog_deadline,
+                    )? {
+                        Ok(term) => term,
+                        Err(nl) => return Ok(LocalProposeResult::NotLeader(nl)),
+                    };
+                    // (c) Bound concurrent leader-local reads to half the propose worker pool.
+                    let Some(_local_read_slot) = LeaderLocalReadSlotGuard::try_acquire() else {
+                        return Err(DbError::ResourceExhausted(format!(
+                            "shard {}: {LEADER_LOCAL_READ_SATURATED_MSG}",
+                            self.shard_id
+                        )));
+                    };
+                    // (d) Run outside any apply context with permit wait and statement
+                    // deadlines capped by what remains of the proposal budget.
+                    debug_assert!(
+                        !crate::engine::in_replicated_apply()
+                            && current_raft_apply_entry().is_none()
+                    );
+                    let use_shard_level = parsed_local_stmt
+                        .as_ref()
+                        .is_some_and(stmt_uses_shard_level_for_ddl_auth);
+                    let (resp_status, resp_body) = {
+                        let _permit_cap =
+                            crate::server::QueryPermitWaitDeadlineScope::enter(propose_deadline);
+                        let _query_cap =
+                            crate::query::executor::QueryDeadlineCapScope::enter(propose_deadline);
+                        let _apply_level = use_shard_level.then(|| {
+                            crate::cluster::apply_level::ApplyLevelScope::enter(effective_level)
+                        });
+                        let mut resp = crate::server::routes::handle_request_with_principal(
+                            &self.db,
+                            &auth_req,
+                            verified,
+                        );
+                        // (e) Drain any streamed response to completion, propagating chunk
+                        // errors and enforcing MAX_RPC_BODY_BYTES after base64 + JSON envelope.
+                        let body = if let Some(stream) = resp.stream.take() {
+                            let mut buf = Vec::new();
+                            for chunk in stream {
+                                let bytes = chunk?;
+                                if !leader_local_body_fits_rpc_limit(
+                                    buf.len().saturating_add(bytes.len()),
+                                ) {
+                                    return Err(DbError::PayloadTooLarge(format!(
+                                        "leader-local response exceeded {MAX_RPC_BODY_BYTES} byte RPC limit"
+                                    )));
+                                }
+                                buf.extend_from_slice(&bytes);
+                            }
+                            buf
+                        } else {
+                            if !leader_local_body_fits_rpc_limit(resp.body.len()) {
+                                return Err(DbError::PayloadTooLarge(format!(
+                                    "leader-local response exceeded {MAX_RPC_BODY_BYTES} byte RPC limit"
+                                )));
+                            }
+                            resp.body
+                        };
+                        (resp.status, body)
+                    };
+                    let local_read_hook = self
+                        .test_leader_local_read_hook
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(hook) = local_read_hook {
+                        hook(self);
+                    }
+                    // (f) Re-verify leadership and term before returning the answer.
+                    let (applied_index, cur_term) = {
+                        let rt = self
+                            .runtime
+                            .lock()
+                            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                        if rt.node.role != RaftRole::Leader
+                            || rt.node.current_term != leader_term
+                            || self
+                                .validate_fencing_term(rt.node.current_term, Some(self.node_id))
+                                .is_err()
+                        {
+                            return Ok(LocalProposeResult::NotLeader(NotLeader {
+                                shard_id: self.shard_id,
+                                leader_id: rt.node.leader_id,
+                                leader_hint: self.leader_addr_hint(rt.node.leader_id),
+                                current_term: rt.node.current_term,
+                            }));
+                        }
+                        (rt.persisted_applied_index, rt.node.current_term)
+                    };
+                    // (g) Return the handler status and body as a leader-local replay receipt.
+                    return Ok(LocalProposeResult::Replayed(ProposeReceipt {
+                        shard_id: self.shard_id,
+                        index: applied_index,
+                        term: cur_term,
+                        leader_id: self.node_id,
+                        fencing_token: FencingToken {
+                            term: cur_term,
+                            leader_id: self.node_id,
+                            commit_index: applied_index,
+                        },
+                        applied_spans: 0,
+                        http_status: Some(resp_status),
+                        http_body_b64: Some(crate::codec::base64::base64_encode(&resp_body)),
+                        idempotency_replayed: false,
+                    }));
                 }
                 if enable_http_idemp {
                     http_idemp_key = crate::server::routes::proposer_http_idempotency_key(
@@ -22053,6 +22465,7 @@ impl MultiRaftManager {
             issuer,
             omitted_start_hints,
             catalog_change_wait_within(timeout),
+            deadline,
             &mut reached_log,
             true,
         ) {
@@ -46392,6 +46805,16 @@ mod tests {
                 "{reason}"
             );
         }
+        for retryable in [
+            format!("shard 0: {LEADER_CATALOG_NOT_CURRENT_MSG} (applied=1, noop=2, catalog_change=1); retry the write"),
+            format!("shard 0: {LEADER_LOCAL_READ_SATURATED_MSG}"),
+        ] {
+            assert_eq!(
+                ProposeRefusalClass::of_refusal(&retryable),
+                Some(ProposeRefusalClass::Unavailable),
+                "{retryable}"
+            );
+        }
         for other in [
             "Resource exhausted: query governor busy",
             "node network partitioned",
@@ -46930,6 +47353,192 @@ mod tests {
         drop(leader);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Below apply level 3, a `CREATE TABLE IF NOT EXISTS` collision with an existing relational
+    /// table or view returns a leader-local no-op receipt only when the leader's catalog reads are
+    /// current. When no peer has acknowledged the leader yet (for example right after a leader
+    /// change), `/raft/group/0/propose` must answer HTTP 503 with `error_class: "unavailable"`
+    /// and no `reason` (so `classify_propose_503` returns `Classed(Unavailable)` and routers retry
+    /// instead of treating it as exhausted), leaving `log_len` unchanged. Once a quorum peer
+    /// answers, the same proposals answer HTTP 200 without appending to the log.
+    #[test]
+    fn existing_relation_noop_stale_catalog_lease_answers_503_unavailable_until_peer_acks() {
+        let dir = temp_dir("existing_rel_noop_unavailable");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.query("CREATE TABLE orders (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_keep ENGINE = SummingMergeTree ORDER BY model AS SELECT model, count() AS cnt FROM spans GROUP BY model",
+        )
+        .unwrap();
+
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("leader_raft"),
+            db.clone(),
+        );
+        cfg.election_timeout_ms = 10_000;
+        let leader = ShardRaftGroup::open(cfg).unwrap();
+        leader.trigger_election().unwrap();
+        leader
+            .propose_cmd_local(MultiRaftCmd::Noop, None)
+            .unwrap()
+            .unwrap();
+        leader.apply_committed().unwrap();
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.role = RaftRole::Leader;
+            rt.node.leader_id = Some(1);
+            rt.node.peers = vec![2, 3];
+            rt.peer_last_ack.clear();
+            rt.active_apply_level = 2;
+            rt.last_catalog_change_index = rt.persisted_applied_index;
+        }
+        assert!(!leader.leader_catalog_reads_are_current());
+
+        let mgr = Arc::new(MultiRaftManager::new(1, dir.join("mgr"), "127.0.0.1:0"));
+        mgr.add_shard_group(leader.clone()).unwrap();
+        let log_len_before = leader.status().unwrap().log_len;
+
+        let orders_sql =
+            "CREATE TABLE IF NOT EXISTS orders (id Int64, v String) ENGINE = MergeTree ORDER BY id";
+        let mv_sql =
+            "CREATE TABLE IF NOT EXISTS mv_keep (model String, cnt UInt64) ENGINE = MergeTree ORDER BY model";
+        let mut json_hdrs = BTreeMap::new();
+        json_hdrs.insert("content-type".into(), "application/json".into());
+        let mut text_hdrs = BTreeMap::new();
+        text_hdrs.insert("content-type".into(), "text/plain".into());
+
+        let proposals: [(&str, MultiRaftCmd); 3] = [
+            (
+                "execute_ddl orders",
+                MultiRaftCmd::execute_ddl(0, orders_sql.into(), None),
+            ),
+            (
+                "POST /api/v1/query orders",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        format!(r#"{{"query":"{orders_sql}"}}"#).as_bytes(),
+                    ),
+                    headers: json_hdrs,
+                    auth_token: None,
+                    principal: None,
+                },
+            ),
+            (
+                "POST / mv_keep",
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(mv_sql.as_bytes()),
+                    headers: text_hdrs,
+                    auth_token: None,
+                    principal: None,
+                },
+            ),
+        ];
+
+        let send_propose = |cmd: &MultiRaftCmd| -> HttpResponse {
+            let mut body_map = BTreeMap::new();
+            body_map.insert("cmd".into(), cmd.to_json());
+            body_map.insert("timeout_ms".into(), JsonValue::Int(2_000));
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/raft/group/0/propose".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: JsonValue::Object(body_map)
+                    .to_canonical_string()
+                    .into_bytes(),
+            };
+            MultiRaftTransport::dispatch_http_request(&mgr, &req)
+        };
+
+        // Without a peer ack, all three must return 503 with error_class=unavailable, no reason,
+        // log_len unchanged, and classify_propose_503 -> Classed(Unavailable).
+        for (label, cmd) in &proposals {
+            let resp = send_propose(cmd);
+            let body_str = String::from_utf8_lossy(&resp.body).into_owned();
+            assert_eq!(resp.status, 503, "{label}: expected 503, got: {body_str}");
+            let v = parse_json_bytes(&resp.body).expect("503 JSON");
+            assert_eq!(
+                v.get(PROPOSE_ERROR_CLASS_KEY).and_then(JsonValue::as_str),
+                Some("unavailable"),
+                "{label}: expected error_class=unavailable: {body_str}"
+            );
+            assert!(
+                v.get("reason").is_none(),
+                "{label}: must not carry a reason tag: {body_str}"
+            );
+            let err_msg = v.get("error").and_then(JsonValue::as_str).unwrap_or("");
+            assert!(
+                err_msg.contains(LEADER_CATALOG_NOT_CURRENT_MSG),
+                "{label}: expected LEADER_CATALOG_NOT_CURRENT_MSG: {body_str}"
+            );
+            assert_eq!(
+                classify_propose_503(&v, err_msg),
+                Propose503::Classed(ProposeRefusalClass::Unavailable),
+                "{label}: classify_propose_503 mismatch: {body_str}"
+            );
+            assert_eq!(
+                leader.status().unwrap().log_len,
+                log_len_before,
+                "{label}: log_len must remain unchanged"
+            );
+        }
+
+        // Good case: once server 2 answers (with election_timeout_ms = 10_000), all three
+        // return 200 without appending anything to the log.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.peer_last_ack.insert(2, Instant::now());
+        }
+        assert!(leader.leader_catalog_reads_are_current());
+        for (label, cmd) in &proposals {
+            let resp = send_propose(cmd);
+            let body_str = String::from_utf8_lossy(&resp.body).into_owned();
+            assert_eq!(resp.status, 200, "{label}: expected 200 after peer ack: {body_str}");
+            let v = parse_json_bytes(&resp.body).expect("200 JSON");
+            assert_eq!(
+                v.get("committed").and_then(JsonValue::as_bool),
+                Some(true),
+                "{label}: expected committed=true: {body_str}"
+            );
+            assert_eq!(
+                leader.status().unwrap().log_len,
+                log_len_before,
+                "{label}: good-case no-op must not append to the log"
+            );
+        }
+
+        drop(mgr);
+        drop(leader);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leader_local_body_size_limit_accounts_for_base64_and_json_envelope() {
+        let max_b64_bytes = MAX_RPC_BODY_BYTES - PROPOSE_RECEIPT_ENVELOPE_BYTES;
+        let max_raw_bytes = (max_b64_bytes / 4) * 3;
+        assert!(leader_local_body_fits_rpc_limit(0));
+        assert!(leader_local_body_fits_rpc_limit(max_raw_bytes));
+        assert!(!leader_local_body_fits_rpc_limit(max_raw_bytes + 1));
+        assert!(!leader_local_body_fits_rpc_limit(MAX_RPC_BODY_BYTES));
+        assert!(sql_starts_with_insert("INSERT INTO t VALUES (1)"));
+        assert!(sql_starts_with_insert("  insert\tinto t values (1)"));
+        assert!(!sql_starts_with_insert("EXPLAIN INSERT INTO t VALUES (1)"));
+        assert!(!sql_starts_with_insert("SELECT 1"));
     }
 
     /// A refusal for a command a replica does not support, a 503 without a class (as an earlier
@@ -100586,23 +101195,38 @@ mod routed_replication_tests {
         };
         assert_decoded_log_absent(&group, &["marker"]);
 
-        // Must-pass controls at level 1: plain `EXPLAIN CREATE ENCRYPTION KEY k` runs nothing and
+        // Must-pass controls at level 1: plain `EXPLAIN CREATE ENCRYPTION KEY k` runs nothing
+        // (and executes directly on the leader without appending to the Raft log), while
         // `PREPARE p AS SELECT 'CREATE ENCRYPTION KEY k'` only holds a string literal.
-        let (exp_idx, exp_term, _) = group
-            .propose_cmd_local(
+        let mut exp_reached_log = false;
+        let exp_res = group
+            .propose_cmd_local_within(
                 make_http_post(
                     "/api/v1/query",
                     "",
                     make_query_json("EXPLAIN CREATE ENCRYPTION KEY k_explain_only").as_bytes(),
                 ),
                 None,
+                None,
+                None,
+                Duration::from_secs(5),
+                &mut exp_reached_log,
+                false,
             )
-            .expect("plain EXPLAIN CREATE ENCRYPTION KEY must remain allowed at level 1")
-            .expect("leader accepted");
-        let exp_rec = group
-            .wait_for_commit(exp_idx, exp_term, 1, Duration::from_secs(5))
-            .unwrap();
+            .expect("plain EXPLAIN CREATE ENCRYPTION KEY must remain allowed at level 1");
+        assert!(
+            !exp_reached_log,
+            "plain EXPLAIN must answer directly on the leader without reaching the Raft log"
+        );
+        let LocalProposeResult::Replayed(exp_rec) = exp_res else {
+            panic!("plain EXPLAIN must return a direct leader-local receipt, got {exp_res:?}");
+        };
         assert_eq!(exp_rec.http_status, Some(200));
+        assert_eq!(
+            group.status().unwrap().log_len,
+            log_len_before,
+            "plain EXPLAIN must not append anything to the Raft log"
+        );
         assert!(
             db.list_named_encryption_keys().unwrap().is_empty(),
             "plain EXPLAIN must not create any encryption key"
@@ -101596,24 +102220,40 @@ mod routed_replication_tests {
             }
         }
 
-        // Must-pass controls at level 2: plain `EXPLAIN CREATE ENCRYPTION KEY` and `PREPARE` of a
-        // SELECT with a string literal containing key DDL text.
+        // Must-pass controls at level 2: plain `EXPLAIN CREATE ENCRYPTION KEY` (which executes
+        // directly on the leader without appending to the Raft log) and `PREPARE` of a SELECT
+        // with a string literal containing key DDL text.
         let keys_before_explain_l2 = db.list_named_encryption_keys().unwrap().len();
-        let (exp2_idx, exp2_term, _) = group2
-            .propose_cmd_local(
+        let log_before_explain_l2 = group2.status().unwrap().log_len;
+        let mut exp2_reached_log = false;
+        let exp2_res = group2
+            .propose_cmd_local_within(
                 make_l2_post(
                     "/api/v1/query",
                     "",
                     make_l2_query("EXPLAIN CREATE ENCRYPTION KEY k_explain_l2").as_bytes(),
                 ),
                 None,
+                None,
+                None,
+                Duration::from_secs(5),
+                &mut exp2_reached_log,
+                false,
             )
-            .expect("plain EXPLAIN CREATE ENCRYPTION KEY must remain allowed at level 2")
-            .expect("leader accepted");
-        let exp2_rec = group2
-            .wait_for_commit(exp2_idx, exp2_term, 1, Duration::from_secs(5))
-            .unwrap();
+            .expect("plain EXPLAIN CREATE ENCRYPTION KEY must remain allowed at level 2");
+        assert!(
+            !exp2_reached_log,
+            "plain EXPLAIN must answer directly on the leader without reaching the Raft log at level 2"
+        );
+        let LocalProposeResult::Replayed(exp2_rec) = exp2_res else {
+            panic!("plain EXPLAIN must return a direct leader-local receipt at level 2, got {exp2_res:?}");
+        };
         assert_eq!(exp2_rec.http_status, Some(200));
+        assert_eq!(
+            group2.status().unwrap().log_len,
+            log_before_explain_l2,
+            "plain EXPLAIN must not append anything to the Raft log at level 2"
+        );
         assert_eq!(
             db.list_named_encryption_keys().unwrap().len(),
             keys_before_explain_l2,

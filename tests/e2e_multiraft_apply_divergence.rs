@@ -4187,13 +4187,15 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
             ("content-type".into(), "application/json".into()),
         ])
     };
-    let statements = [
+    let leader_local_statements = [
         "USE 'read-only replica'",
         "USE 'key ring is locked'",
         "CHECK TABLE 'read-only replica'",
         "CHECK TABLE 'keyring is locked'",
         "PROVE TRACE 'read-only replica'",
         "PROVE TRACE 'key ring is locked'",
+    ];
+    let statements = [
         "SYSTEM RELOAD DICTIONARY 'read-only replica'",
         "SYSTEM RELOAD DICTIONARY 'key ring is locked'",
         "REFRESH MATERIALIZED VIEW 'read-only replica'",
@@ -4299,6 +4301,40 @@ fn test_multiraft_missing_name_phrases_leader_continues_and_repairs_followers() 
 
     let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(5));
     let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+
+    // USE, CHECK TABLE, and PROVE TRACE execute directly on the leader without appending to the
+    // Raft log, returning HTTP 400 and leaving commit_index unchanged.
+    for sql in leader_local_statements {
+        let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
+        let body = format!(
+            r#"{{"query":{}}}"#,
+            JsonValue::String(sql.to_string()).to_canonical_string()
+        );
+        let receipt = router
+            .propose_local_http_write_quorum(
+                0,
+                "POST".into(),
+                "/api/v1/query".into(),
+                String::new(),
+                body.as_bytes(),
+                admin_headers(),
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| {
+                panic!("leader-local missing-name statement `{sql}` must return HTTP 400, got {e:?}")
+            });
+        assert_eq!(
+            receipt.http_status,
+            Some(400),
+            "leader-local missing-name statement `{sql}` must return HTTP 400"
+        );
+        assert_eq!(
+            nodes[leader_idx].shard_status(0).unwrap().commit_index,
+            before_commit,
+            "leader-local missing-name statement `{sql}` must leave commit_index unchanged"
+        );
+    }
 
     for (stmt_i, sql) in statements.iter().enumerate() {
         let before_commit = nodes[leader_idx].shard_status(0).unwrap().commit_index;
