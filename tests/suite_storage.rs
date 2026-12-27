@@ -42,6 +42,8 @@ mod e2e_merkle_crash_gap_ram_cap_multipart;
 mod e2e_merkle_pack_rotation_fault;
 #[path = "e2e_gc_retired_segments_delete_errors.rs"]
 mod e2e_gc_retired_segments_delete_errors;
+#[path = "e2e_unreferenced_segment_gc.rs"]
+mod e2e_unreferenced_segment_gc;
 #[path = "e2e_gcs_conditional_create_keepalive.rs"]
 mod e2e_gcs_conditional_create_keepalive;
 #[path = "e2e_non_finite_float_preservation.rs"]
