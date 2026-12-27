@@ -16681,3 +16681,1003 @@ fn vacuum_leftovers_keeps_span_reingested_between_scan_and_lock() {
     let _ = fs::remove_dir_all(&dir_reopen);
     let _ = fs::remove_dir_all(&store_reopen);
 }
+
+
+#[test]
+fn bucket_index_repair_drops_stale_entry_and_local_delete_above_bucket_version() {
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("bucket-idx-stale-del-t5-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("bucket-idx-stale-del-t5-store-{nonce}"));
+    let now = crate::model::ids::now_unix_nanos();
+
+    let open_osp = |d: &std::path::Path, s: &std::path::Path| {
+        let mut cfg = DbConfig::new(d);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.manifest_poll_interval_ms = 60_000;
+        cfg.cold_store = Some(Arc::new(
+            crate::storage::object_store::LocalFsObjectStore::new(s).unwrap(),
+        ));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = format!("bucket-idx-t5-{nonce}");
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let k_tid = TraceId::new_random();
+    let k_sid = SpanId::new_random();
+    let d_tid = TraceId::new_random();
+    let d_sid = SpanId::new_random();
+    let phantom_tid = TraceId::new_random();
+    let phantom_sid = SpanId::new_random();
+    let phantom_part_tid = TraceId::new_random();
+    let phantom_part_sid = SpanId::new_random();
+
+    {
+        let db = open_osp(&dir, &store_dir);
+        let mut sp_k = Span {
+            trace_id: k_tid,
+            span_id: k_sid,
+            user_id: "bob".into(),
+            name: "k".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+            ..Span::default()
+        };
+        sp_k.attributes.insert("_version".into(), JsonValue::Int(1));
+        let mut sp_d = Span {
+            trace_id: d_tid,
+            span_id: d_sid,
+            user_id: "bob".into(),
+            name: "d_v1".into(),
+            start_ns: now + 100,
+            end_ns: now + 600,
+            embedding: Some(vec![0.0, 0.0, 1.0, 0.0]),
+            ..Span::default()
+        };
+        sp_d.attributes.insert("_version".into(), JsonValue::Int(1));
+        db.ingest_spans(vec![sp_k, sp_d]).unwrap();
+        db.flush().unwrap();
+
+        // Inject loaded HNSW entries without any stored row (primary and dim-2 partition).
+        {
+            let inner = db.inner.read().unwrap();
+            let mut idx = inner.indexes.write().unwrap();
+            idx.vector
+                .insert(phantom_tid, phantom_sid, &[1.0, 0.0, 0.0, 0.0]);
+            let mut part = HnswIndex::new(2, DistanceMetric::Cosine);
+            part.insert(phantom_part_tid, phantom_part_sid, &[1.0, 0.0]);
+            idx.vector_partitions.insert(2, part);
+            idx.vector_partition_dims
+                .insert((phantom_part_tid, phantom_part_sid), 2);
+            idx.dirty = true;
+        }
+        db.flush().unwrap();
+    }
+
+    let synth_stamp = dir.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+    assert!(synth_stamp.exists());
+    fs::remove_file(&synth_stamp).unwrap();
+
+    {
+        let db = open_osp(&dir, &store_dir);
+        // Write a local delete row above the older bucket version of D (without an IVF index or
+        // durable tombstone so Sources::collect_exclusions must collect the delete marker), and
+        // restore D in the loaded HNSW graph before Scenario A triggers the rebuild.
+        let mut d_del = Span {
+            trace_id: d_tid,
+            span_id: d_sid,
+            user_id: "bob".into(),
+            name: "d_del".into(),
+            start_ns: now + 200,
+            end_ns: now + 700,
+            ..Span::default()
+        };
+        d_del.attributes.insert("_version".into(), JsonValue::Int(2));
+        d_del
+            .attributes
+            .insert("is_deleted".into(), JsonValue::Bool(true));
+        db.ingest_spans(vec![d_del]).unwrap();
+        {
+            let inner = db.inner.read().unwrap();
+            let mut idx = inner.indexes.write().unwrap();
+            assert!(idx.ivf_vector.is_none(), "fixture must have no IVF index");
+            idx.vector.insert(d_tid, d_sid, &[0.0, 0.0, 1.0, 0.0]);
+            assert!(idx.vector.contains(phantom_tid, phantom_sid));
+            assert!(idx.vector.contains(d_tid, d_sid));
+        }
+
+        db.delete_user_data("nobody").unwrap();
+
+        let inner = db.inner.read().unwrap();
+        let idx = inner.indexes.read().unwrap();
+        assert!(
+            idx.vector.contains(k_tid, k_sid),
+            "living bucket span K must stay in HNSW"
+        );
+        assert!(
+            !idx.vector.contains(phantom_tid, phantom_sid),
+            "stale loaded entry without a row must be removed from primary HNSW"
+        );
+        assert!(
+            !idx.vector_partition_dims
+                .contains_key(&(phantom_part_tid, phantom_part_sid)),
+            "stale loaded partition entry without a row must be removed from vector_partition_dims"
+        );
+        assert!(
+            idx.vector_partitions
+                .get(&2)
+                .is_none_or(|p| !p.contains(phantom_part_tid, phantom_part_sid)),
+            "stale loaded partition entry without a row must be removed from vector_partitions"
+        );
+        assert!(
+            !idx.vector.contains(d_tid, d_sid),
+            "entry with a local delete row above an older bucket version must be removed"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn bucket_index_delete_user_level2_loses_k_level3_keeps_k() {
+    use crate::cluster::apply_level::ApplyLevelScope;
+
+    let now = crate::model::ids::now_unix_nanos();
+    for (label, level, expect_kept) in [("level_2", 2u32, false), ("level_3", 3u32, true)] {
+        let nonce = TraceId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("bucket-idx-{label}-t6-{nonce}"));
+        let store_dir = std::env::temp_dir().join(format!("bucket-idx-{label}-t6-store-{nonce}"));
+
+        let open_osp = |d: &std::path::Path, s: &std::path::Path| {
+            let mut cfg = DbConfig::new(d);
+            cfg.vector_dim = 4;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.manifest_poll_interval_ms = 60_000;
+            cfg.cold_store = Some(Arc::new(
+                crate::storage::object_store::LocalFsObjectStore::new(s).unwrap(),
+            ));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = format!("bucket-idx-t6-{label}-{nonce}");
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+
+        {
+            let db = open_osp(&dir, &store_dir);
+            db.ingest_spans(vec![Span {
+                trace_id: k_tid,
+                span_id: k_sid,
+                user_id: "bob".into(),
+                name: "k".into(),
+                start_ns: now,
+                end_ns: now + 500,
+                embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                ..Span::default()
+            }])
+            .unwrap();
+            db.flush().unwrap();
+        }
+
+        let synth_stamp = dir.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+        assert!(synth_stamp.exists());
+        fs::remove_file(&synth_stamp).unwrap();
+
+        {
+            let db = open_osp(&dir, &store_dir);
+            {
+                let _scope = ApplyLevelScope::enter(level);
+                db.delete_user_data("nobody").unwrap();
+            }
+            let hits = db.search_vector_raw(&[0.0, 1.0, 0.0, 0.0], 5).unwrap();
+            let found = hits
+                .iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99);
+            assert_eq!(
+                found, expect_kept,
+                "{label}: expected K presence={expect_kept}, got hits={hits:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+}
+
+#[test]
+fn bucket_index_follower_without_store_replicated_delete_user_hides_mounted_and_detached() {
+    use crate::storage::tiering::RetentionPolicy;
+
+    let nonce = TraceId::new_random().to_hex();
+    let leader_dir = std::env::temp_dir().join(format!("bucket-idx-foll-ldr-t8-{nonce}"));
+    let follower_dir = std::env::temp_dir().join(format!("bucket-idx-foll-flw-t8-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("bucket-idx-foll-store-t8-{nonce}"));
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+
+    let open_plain = |d: &std::path::Path, store: Option<&std::path::Path>| {
+        let mut cfg = DbConfig::new(d);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.cold_store = store.map(|s| {
+            Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap())
+                as Arc<dyn crate::storage::object_store::ObjectStore>
+        });
+        cfg.object_store_primary = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let alice_det_tid = TraceId::new_random();
+    let alice_det_sid = SpanId::new_random();
+    let bob_det_tid = TraceId::new_random();
+    let bob_det_sid = SpanId::new_random();
+    let alice_mnt_tid = TraceId::new_random();
+    let alice_mnt_sid = SpanId::new_random();
+    let bob_mnt_tid = TraceId::new_random();
+    let bob_mnt_sid = SpanId::new_random();
+
+    let v_alice_det = vec![1.0_f32, 0.0, 0.0, 0.0];
+    let v_alice_mnt = vec![0.0_f32, 1.0, 0.0, 0.0];
+    let v_bob_mnt = vec![0.0_f32, 0.0, 1.0, 0.0];
+
+    let leader = open_plain(&leader_dir, None);
+    let mut replicated_lsn;
+
+    {
+        let follower = open_plain(&follower_dir, Some(&store_dir));
+
+        // 1. Alice span 1 + Bob cold span -> replicate -> follower flushes and moves them to the bucket.
+        leader
+            .ingest_spans(vec![
+                Span {
+                    trace_id: alice_det_tid,
+                    span_id: alice_det_sid,
+                    user_id: "alice".into(),
+                    name: "alice_detached".into(),
+                    start_ns: cold_ns,
+                    end_ns: cold_ns + 500,
+                    embedding: Some(v_alice_det.clone()),
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: bob_det_tid,
+                    span_id: bob_det_sid,
+                    user_id: "bob".into(),
+                    name: "bob_detached".into(),
+                    start_ns: cold_ns + 100,
+                    end_ns: cold_ns + 600,
+                    embedding: Some(vec![0.0, 0.0, 0.0, 1.0]),
+                    ..Span::default()
+                },
+            ])
+            .unwrap();
+        let batch1 = leader.wal_entries_since(0, 1_000).unwrap();
+        replicated_lsn = batch1.last().map(|e| e.lsn).unwrap_or(0);
+        follower.apply_replicated_wal_entries(batch1).unwrap();
+        follower.flush().unwrap();
+        follower
+            .set_retention_policy(RetentionPolicy {
+                policy_id: "move_cold".into(),
+                warm_after_secs: None,
+                cold_after_secs: Some(3_600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: vec![],
+                created_ns: now,
+            })
+            .unwrap();
+        follower.apply_retention(None, None, Some(now)).unwrap();
+
+        // 2. Alice span 2 + Bob span -> replicate -> follower flushes into a local mounted file.
+        leader
+            .ingest_spans(vec![
+                Span {
+                    trace_id: alice_mnt_tid,
+                    span_id: alice_mnt_sid,
+                    user_id: "alice".into(),
+                    name: "alice_mounted".into(),
+                    start_ns: now,
+                    end_ns: now + 500,
+                    embedding: Some(v_alice_mnt.clone()),
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: bob_mnt_tid,
+                    span_id: bob_mnt_sid,
+                    user_id: "bob".into(),
+                    name: "bob_mounted".into(),
+                    start_ns: now + 100,
+                    end_ns: now + 600,
+                    embedding: Some(v_bob_mnt.clone()),
+                    ..Span::default()
+                },
+            ])
+            .unwrap();
+        let batch2 = leader.wal_entries_since(replicated_lsn, 1_000).unwrap();
+        replicated_lsn = batch2.last().map(|e| e.lsn).unwrap_or(replicated_lsn);
+        follower.apply_replicated_wal_entries(batch2).unwrap();
+        follower.flush().unwrap();
+    }
+
+    // Reopen follower WITHOUT the cold store so alice's first file is detached and second is mounted.
+    let follower = open_plain(&follower_dir, None);
+    assert!(
+        follower.has_pending_cold_segments().unwrap(),
+        "follower must have detached pending cold segment"
+    );
+    assert!(
+        follower
+            .search_vector_raw(&v_alice_det, 5)
+            .unwrap()
+            .iter()
+            .any(|h| h.span_id == alice_det_sid),
+        "before purge, detached alice span is in loaded HNSW"
+    );
+    assert!(
+        follower
+            .search_vector_raw(&v_alice_mnt, 5)
+            .unwrap()
+            .iter()
+            .any(|h| h.span_id == alice_mnt_sid),
+        "before purge, mounted alice span is in loaded HNSW"
+    );
+
+    // Leader runs DELETE USER 'alice'; replicate WAL purge to follower without the store.
+    leader.delete_user_data("alice").unwrap();
+    let purge_entries = leader.wal_entries_since(replicated_lsn, 1_000).unwrap();
+    assert!(!purge_entries.is_empty(), "leader must emit GdprPurgeUser WAL record");
+    follower.apply_replicated_wal_entries(purge_entries).unwrap();
+
+    let assert_alice_gone = |db: &TrajectDb, stage: &str| {
+        let hits_det = db.search_vector_raw(&v_alice_det, 5).unwrap();
+        assert!(
+            hits_det.iter().all(|h| h.span_id != alice_det_sid),
+            "{stage}: detached alice span must not be found in vector search: {hits_det:?}"
+        );
+        let hits_mnt = db.search_vector_raw(&v_alice_mnt, 5).unwrap();
+        assert!(
+            hits_mnt.iter().all(|h| h.span_id != alice_mnt_sid),
+            "{stage}: mounted alice span must not be found in vector search: {hits_mnt:?}"
+        );
+        let hits_bob = db.search_vector_raw(&v_bob_mnt, 5).unwrap();
+        assert!(
+            hits_bob
+                .iter()
+                .any(|h| h.trace_id == bob_mnt_tid && h.span_id == bob_mnt_sid && h.similarity > 0.99),
+            "{stage}: bob's mounted span must remain searchable: {hits_bob:?}"
+        );
+        let sql = db
+            .query("SELECT span_id FROM spans WHERE user_id = 'alice'")
+            .unwrap();
+        assert!(
+            sql.rows.is_empty(),
+            "{stage}: SQL must return zero rows for alice, got {:?}",
+            sql.rows
+        );
+    };
+
+    assert_alice_gone(&follower, "before_attach");
+
+    let mounted = follower
+        .attach_cold_object_store(Arc::new(
+            crate::storage::object_store::LocalFsObjectStore::new(&store_dir).unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(mounted, 1, "expected 1 detached cold segment to mount on attach");
+    assert!(
+        !follower.has_pending_cold_segments().unwrap(),
+        "no pending cold segments should remain after attach"
+    );
+    assert_alice_gone(&follower, "after_attach");
+    let bob_det_sql = follower
+        .query(&format!(
+            "SELECT span_id FROM spans WHERE span_id = '{}'",
+            bob_det_sid.to_hex()
+        ))
+        .unwrap();
+    assert_eq!(
+        bob_det_sql.rows.len(),
+        1,
+        "bob span in the reattached cold file must remain queryable in SQL"
+    );
+
+    drop(follower);
+    drop(leader);
+    let _ = fs::remove_dir_all(&leader_dir);
+    let _ = fs::remove_dir_all(&follower_dir);
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn bucket_index_follower_replicated_delete_user_removes_linked_voice_turn_vectors() {
+    use crate::VoiceSpeaker;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::tiering::RetentionPolicy;
+
+    let now = crate::model::ids::now_unix_nanos();
+    let cold_ns = now.saturating_sub(2 * 3_600 * 1_000_000_000);
+
+    let cases = [
+        ("same_dim_with_alice_span", 4usize, false, true),
+        ("same_dim_without_alice_span", 4usize, false, false),
+        ("other_dim_no_ivf_with_alice_span", 8usize, false, true),
+        ("other_dim_no_ivf_without_alice_span", 8usize, false, false),
+        ("other_dim_with_s_vec_ivf_with_alice_span", 8usize, true, true),
+        ("other_dim_with_s_vec_ivf_without_alice_span", 8usize, true, false),
+    ];
+
+    for (label, turn_dim, s_has_own_vec_with_ivf, alice_has_living_span) in cases {
+        let nonce = TraceId::new_random().to_hex();
+        let leader_dir =
+            std::env::temp_dir().join(format!("bucket-idx-foll-vt-ldr-{label}-{nonce}"));
+        let follower_dir =
+            std::env::temp_dir().join(format!("bucket-idx-foll-vt-flw-{label}-{nonce}"));
+        let store_dir =
+            std::env::temp_dir().join(format!("bucket-idx-foll-vt-store-{label}-{nonce}"));
+
+        let open_plain = |d: &std::path::Path, store: Option<&std::path::Path>| {
+            let mut cfg = DbConfig::new(d);
+            cfg.vector_dim = 4;
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            cfg.cold_store = store.map(|s| {
+                Arc::new(crate::storage::object_store::LocalFsObjectStore::new(s).unwrap())
+                    as Arc<dyn crate::storage::object_store::ObjectStore>
+            });
+            cfg.object_store_primary = false;
+            TrajectDb::open(cfg).unwrap()
+        };
+
+        let s_tid = TraceId::new_random();
+        let s_sid = SpanId::new_random();
+        let k_tid = TraceId::new_random();
+        let k_sid = SpanId::new_random();
+        let a_tid = TraceId::new_random();
+        let a_sid = SpanId::new_random();
+
+        let v_s = vec![0.0_f32, 1.0, 0.0, 0.0];
+        let v_k = vec![0.0_f32, 0.0, 1.0, 0.0];
+        let v_a = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let v_vt: Vec<f32> = if turn_dim == 4 {
+            vec![0.0_f32, 0.0, 0.0, 1.0]
+        } else {
+            vec![1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        };
+
+        let leader = open_plain(&leader_dir, None);
+        let follower = open_plain(&follower_dir, Some(&store_dir));
+
+        // 1. Ingest Bob's spans S and K, replicate to follower, flush, and move the segment to
+        //    the mounted bucket store so S lives in a mounted bucket file.
+        leader
+            .ingest_spans(vec![
+                Span {
+                    trace_id: s_tid,
+                    span_id: s_sid,
+                    user_id: "bob".into(),
+                    name: "bob_s".into(),
+                    start_ns: cold_ns,
+                    end_ns: cold_ns + 500,
+                    embedding: s_has_own_vec_with_ivf.then(|| v_s.clone()),
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: k_tid,
+                    span_id: k_sid,
+                    user_id: "bob".into(),
+                    name: "bob_k".into(),
+                    start_ns: cold_ns + 100,
+                    end_ns: cold_ns + 600,
+                    embedding: Some(v_k.clone()),
+                    ..Span::default()
+                },
+            ])
+            .unwrap();
+        let batch1 = leader.wal_entries_since(0, 1_000).unwrap();
+        let mut replicated_lsn = batch1.last().map(|e| e.lsn).unwrap_or(0);
+        follower.apply_replicated_wal_entries(batch1).unwrap();
+        follower.flush().unwrap();
+        follower
+            .set_retention_policy(RetentionPolicy {
+                policy_id: "move_cold".into(),
+                warm_after_secs: None,
+                cold_after_secs: Some(3_600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                rules: vec![],
+                created_ns: now,
+            })
+            .unwrap();
+        follower.apply_retention(None, None, Some(now)).unwrap();
+
+        {
+            let inner = follower.inner.read().unwrap();
+            assert!(
+                !inner.columnar.has_pending_cold(),
+                "{label}: bucket segment must stay mounted"
+            );
+            assert!(
+                inner.columnar.segments.iter().any(|s| s.is_cold_remote())
+                    && inner.columnar.segments.iter().all(|s| s.is_cold_remote()),
+                "{label}: bob's S and K must reside only in a mounted bucket segment"
+            );
+        }
+
+        // 2. Write Alice's voice turn naming Bob's span S, plus an optional living span for Alice,
+        //    and replicate to the follower.
+        leader
+            .put_voice_turn(VoiceTurn {
+                turn_id: format!("alice_turn_{label}"),
+                session_id: format!("sess_alice_{label}"),
+                trace_id: s_tid,
+                span_id: Some(s_sid),
+                user_id: "alice".into(),
+                turn_index: 0,
+                speaker: VoiceSpeaker::User,
+                speech_start_ns: now,
+                speech_end_ns: now + 500,
+                spoken_text: "alice linked voice turn".into(),
+                embedding: Some(v_vt.clone()),
+                ..VoiceTurn::default()
+            })
+            .unwrap();
+        if alice_has_living_span {
+            leader
+                .ingest_spans(vec![Span {
+                    trace_id: a_tid,
+                    span_id: a_sid,
+                    user_id: "alice".into(),
+                    name: "alice_living".into(),
+                    start_ns: now,
+                    end_ns: now + 500,
+                    embedding: Some(v_a.clone()),
+                    ..Span::default()
+                }])
+                .unwrap();
+        }
+        let batch2 = leader.wal_entries_since(replicated_lsn, 1_000).unwrap();
+        replicated_lsn = batch2.last().map(|e| e.lsn).unwrap_or(replicated_lsn);
+        follower.apply_replicated_wal_entries(batch2).unwrap();
+
+        if s_has_own_vec_with_ivf {
+            let mut ivf_items = vec![
+                IvfVectorItem {
+                    trace_id: s_tid,
+                    span_id: s_sid,
+                    tenant_id: String::new(),
+                    vector: v_s.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: k_tid,
+                    span_id: k_sid,
+                    tenant_id: String::new(),
+                    vector: v_k.clone(),
+                },
+            ];
+            if alice_has_living_span {
+                ivf_items.push(IvfVectorItem {
+                    trace_id: a_tid,
+                    span_id: a_sid,
+                    tenant_id: String::new(),
+                    vector: v_a.clone(),
+                });
+            }
+            follower
+                .build_ivf_vector_index(
+                    &ivf_items,
+                    &IvfBuildConfig {
+                        dim: 4,
+                        metric: DistanceMetric::Cosine,
+                        nlist: 1,
+                        store_exact_f32: true,
+                        ..IvfBuildConfig::default()
+                    },
+                )
+                .unwrap();
+        }
+
+        // Confirm pre-erasure search visibility on the follower.
+        let pre_vt = follower.search_vector_raw(&v_vt, 5).unwrap();
+        assert!(
+            pre_vt
+                .iter()
+                .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+            "{label}: before purge, alice's linked voice turn vector must be searchable: {pre_vt:?}"
+        );
+        if s_has_own_vec_with_ivf {
+            let pre_s = follower.search_vector_raw(&v_s, 5).unwrap();
+            assert!(
+                pre_s
+                    .iter()
+                    .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+                "{label}: before purge, bob's S must be searchable by its own vector: {pre_s:?}"
+            );
+        }
+
+        // 3. Replicate DELETE USER 'alice' from leader to follower.
+        leader.delete_user_data("alice").unwrap();
+        let purge_entries = leader.wal_entries_since(replicated_lsn, 1_000).unwrap();
+        assert!(
+            !purge_entries.is_empty(),
+            "{label}: leader must emit GdprPurgeUser WAL record"
+        );
+        follower.apply_replicated_wal_entries(purge_entries).unwrap();
+
+        // 4. Verify Alice's voice turn vector finds nothing, Alice's living span (if any) is gone,
+        //    Bob's bucket span K remains in HNSW, and S remains findable by its own vector when it
+        //    has one without adding extra_lsm_ids to IVF exclusions.
+        let post_vt = follower.search_vector_raw(&v_vt, 5).unwrap();
+        if turn_dim == 4 {
+            assert!(
+                post_vt
+                    .iter()
+                    .all(|h| h.span_id != s_sid && h.similarity < 0.5),
+                "{label}: erased alice voice turn vector must find nothing: {post_vt:?}"
+            );
+        } else {
+            assert!(
+                post_vt.is_empty(),
+                "{label}: erased alice other-dim voice turn vector must find nothing: {post_vt:?}"
+            );
+        }
+
+        let post_k = follower.search_vector_raw(&v_k, 5).unwrap();
+        assert!(
+            post_k
+                .iter()
+                .any(|h| h.trace_id == k_tid && h.span_id == k_sid && h.similarity > 0.99),
+            "{label}: bob's mounted bucket span K must remain searchable: {post_k:?}"
+        );
+
+        if s_has_own_vec_with_ivf {
+            let post_s_raw = follower.search_vector_raw(&v_s, 5).unwrap();
+            assert!(
+                post_s_raw
+                    .iter()
+                    .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+                "{label}: bob's S must stay searchable by its own vector (raw): {post_s_raw:?}"
+            );
+            let (post_s_ivf, _, which) = follower
+                .search_vector_ivf_reporting_index(&v_s, 5, 0, None)
+                .unwrap();
+            assert_eq!(which, "ivf", "{label}: IVF index must answer for S");
+            assert!(
+                post_s_ivf
+                    .iter()
+                    .any(|h| h.trace_id == s_tid && h.span_id == s_sid && h.similarity > 0.99),
+                "{label}: bob's S must stay searchable by its own vector (ivf): {post_s_ivf:?}"
+            );
+        }
+
+        if alice_has_living_span {
+            let post_a = follower.search_vector_raw(&v_a, 5).unwrap();
+            assert!(
+                post_a.iter().all(|h| h.span_id != a_sid),
+                "{label}: erased alice living span must not be searchable: {post_a:?}"
+            );
+            if s_has_own_vec_with_ivf {
+                let (post_a_ivf, _) = follower.search_vector_ivf(&v_a, 5, 0, None).unwrap();
+                assert!(
+                    post_a_ivf.iter().all(|h| h.span_id != a_sid),
+                    "{label}: erased alice living span must be excluded from IVF: {post_a_ivf:?}"
+                );
+            }
+        }
+
+        {
+            let inner = follower.inner.read().unwrap();
+            let idx = inner.indexes.read().unwrap();
+            assert!(
+                idx.vector.contains(k_tid, k_sid),
+                "{label}: bucket span K must remain in primary HNSW"
+            );
+            assert!(
+                !idx.vector.contains(s_tid, s_sid),
+                "{label}: linked voice turn ID must be removed from primary HNSW"
+            );
+            if turn_dim != 4 {
+                assert!(
+                    idx.vector_partitions
+                        .get(&turn_dim)
+                        .is_none_or(|p| !p.contains(s_tid, s_sid)),
+                    "{label}: linked voice turn ID must be removed from width-{turn_dim} partition"
+                );
+                assert!(
+                    !idx.vector_partition_dims.contains_key(&(s_tid, s_sid)),
+                    "{label}: vector_partition_dims must drop linked voice turn ID"
+                );
+            }
+            if alice_has_living_span {
+                assert!(
+                    !idx.vector.contains(a_tid, a_sid),
+                    "{label}: erased alice living span must be removed from primary HNSW"
+                );
+            }
+            if s_has_own_vec_with_ivf {
+                let ivf = idx.ivf_vector.as_ref().expect("IVF index must stay attached");
+                assert!(
+                    !ivf.is_deleted(s_tid, s_sid),
+                    "{label}: extra_lsm_ids must not be added to IVF exclusions"
+                );
+                assert!(
+                    !ivf.is_deleted(k_tid, k_sid),
+                    "{label}: living K must not be excluded from IVF"
+                );
+            }
+        }
+
+        let alice_sql = follower
+            .query("SELECT span_id FROM spans WHERE user_id = 'alice'")
+            .unwrap();
+        assert!(
+            alice_sql.rows.is_empty(),
+            "{label}: SQL must return zero rows for alice: {:?}",
+            alice_sql.rows
+        );
+        let bob_s_sql = follower
+            .query(&format!(
+                "SELECT span_id FROM spans WHERE span_id = '{}'",
+                s_sid.to_hex()
+            ))
+            .unwrap();
+        assert_eq!(
+            bob_s_sql.rows.len(),
+            1,
+            "{label}: bob's bucket span S must remain queryable in SQL"
+        );
+
+        drop(follower);
+        drop(leader);
+        let _ = fs::remove_dir_all(&leader_dir);
+        let _ = fs::remove_dir_all(&follower_dir);
+        let _ = fs::remove_dir_all(&store_dir);
+    }
+}
+
+#[test]
+fn bucket_index_delete_user_removes_extra_lsm_ids_without_adding_ivf_exclusions() {
+    use crate::VoiceSpeaker;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+
+    let nonce = TraceId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("bucket-idx-extra-lsm-{nonce}"));
+    let store_dir = std::env::temp_dir().join(format!("bucket-idx-extra-lsm-store-{nonce}"));
+    let now = crate::model::ids::now_unix_nanos();
+
+    let open_osp = |d: &std::path::Path, s: &std::path::Path| {
+        let mut cfg = DbConfig::new(d);
+        cfg.vector_dim = 4;
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        cfg.manifest_poll_interval_ms = 60_000;
+        cfg.cold_store = Some(Arc::new(
+            crate::storage::object_store::LocalFsObjectStore::new(s).unwrap(),
+        ));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = format!("bucket-idx-extra-lsm-{nonce}");
+        TrajectDb::open(cfg).unwrap()
+    };
+
+    let k_tid = TraceId::new_random();
+    let k_sid = SpanId::new_random();
+    let vt_tid = TraceId::new_random();
+    let vt_turn_id = "alice_voice_turn_1";
+    let vt_synth_sid = synthetic_multimodal_span_id("voice", vt_turn_id);
+    let v_k = vec![0.0_f32, 1.0, 0.0, 0.0];
+    let v_vt = vec![1.0_f32, 0.0, 0.0, 0.0];
+
+    {
+        let db = open_osp(&dir, &store_dir);
+        db.ingest_spans(vec![Span {
+            trace_id: k_tid,
+            span_id: k_sid,
+            user_id: "bob".into(),
+            name: "k".into(),
+            start_ns: now,
+            end_ns: now + 500,
+            embedding: Some(v_k.clone()),
+            ..Span::default()
+        }])
+        .unwrap();
+        db.put_voice_turn(VoiceTurn {
+            turn_id: vt_turn_id.into(),
+            session_id: "sess_alice".into(),
+            trace_id: vt_tid,
+            span_id: None,
+            user_id: "alice".into(),
+            turn_index: 0,
+            speaker: VoiceSpeaker::User,
+            speech_start_ns: now,
+            speech_end_ns: now + 500,
+            spoken_text: "alice voice turn".into(),
+            embedding: Some(v_vt.clone()),
+            ..VoiceTurn::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        // Build an IVF index carrying both K and the synthetic voice-turn ID so we can confirm
+        // DELETE USER removes `extra_lsm_ids` from HNSW without adding them to IVF exclusions.
+        db.build_ivf_vector_index(
+            &[
+                IvfVectorItem {
+                    trace_id: k_tid,
+                    span_id: k_sid,
+                    tenant_id: String::new(),
+                    vector: v_k.clone(),
+                },
+                IvfVectorItem {
+                    trace_id: vt_tid,
+                    span_id: vt_synth_sid,
+                    tenant_id: String::new(),
+                    vector: v_vt.clone(),
+                },
+            ],
+            &IvfBuildConfig {
+                dim: 4,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                store_exact_f32: true,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let synth_stamp = dir.join("indexes").join(MULTIMODAL_SYNTH_ID_STAMP_FILE);
+    assert!(synth_stamp.exists());
+    fs::remove_file(&synth_stamp).unwrap();
+
+    {
+        let db = open_osp(&dir, &store_dir);
+        db.delete_user_data("alice").unwrap();
+
+        let inner = db.inner.read().unwrap();
+        let idx = inner.indexes.read().unwrap();
+        assert!(
+            idx.vector.contains(k_tid, k_sid),
+            "bucket span K must remain in HNSW"
+        );
+        assert!(
+            !idx.vector.contains(vt_tid, vt_synth_sid),
+            "erased user's extra_lsm_ids entry must be removed from HNSW"
+        );
+        let ivf = idx.ivf_vector.as_ref().expect("IVF index must stay attached");
+        assert!(
+            !ivf.is_deleted(vt_tid, vt_synth_sid),
+            "extra_lsm_ids must not be added to IVF exclusions"
+        );
+        assert!(
+            !ivf.is_deleted(k_tid, k_sid),
+            "living K must not be excluded from IVF"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&store_dir);
+}
+
+#[test]
+fn bucket_index_legacy_crc_pending_leaves_synth_stamp_false_and_blocks_strict_repair() {
+    use crate::storage::columnar_seg::{ColumnarSegment, SegmentWriteOptions};
+    use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+    let nonce = TraceId::new_random().to_hex();
+    let base = std::env::temp_dir().join(format!("bucket-idx-leg-crc-{nonce}"));
+    let build_dir = base.join("build");
+    let db_dir = base.join("db");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::create_dir_all(&db_dir).unwrap();
+
+    let now = crate::model::ids::now_unix_nanos();
+    let k_tid = TraceId::new_random();
+    let k_sid = SpanId::new_random();
+    let k_span = Span {
+        trace_id: k_tid,
+        span_id: k_sid,
+        user_id: "bob".into(),
+        name: "k_legacy".into(),
+        start_ns: now,
+        end_ns: now + 500,
+        embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
+        ..Span::default()
+    };
+
+    let built = ColumnarSegment::write_with_segment_options(
+        &build_dir,
+        7,
+        std::slice::from_ref(&k_span),
+        SegmentWriteOptions {
+            min_lsn: 1,
+            max_lsn: 10,
+            key_ring: None,
+            merkle_handle: None,
+            allow_mmap: false,
+            build_fst: false,
+            profile: crate::codec::compress::CompressionProfile::Fast,
+            replaces_segment_id: None,
+        },
+    )
+    .unwrap();
+    let legacy_bytes = built.strip_section_crcs_bytes_for_test().unwrap();
+    let _ = fs::remove_file(&built.path);
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let key = "cold/seg_00000007.tseg".to_string();
+    store.put(&key, &legacy_bytes).unwrap();
+
+    let mut cfg = DbConfig::new(&db_dir);
+    cfg.vector_dim = 4;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    let cold_seg = Arc::new(
+        ColumnarSegment::open_remote_with_keyring(
+            db_dir.join("segments").join("seg_00000007.tseg"),
+            key,
+            legacy_bytes.len() as u64,
+            Arc::clone(&store),
+            None,
+        )
+        .unwrap(),
+    );
+    assert!(cold_seg.is_cold_remote());
+    assert!(cold_seg.legacy_crc_pending());
+
+    {
+        let mut inner = db.inner.write().unwrap();
+        inner.columnar.segments.push(Arc::clone(&cold_seg));
+        inner.columnar.reserve_segment_id_past(8);
+        let mut idx = inner.indexes.write().unwrap();
+        idx.vector.insert(k_tid, k_sid, &[0.0, 1.0, 0.0, 0.0]);
+        idx.sketches_current = false;
+        idx.multimodal_synth_ids_current = false;
+    }
+
+    {
+        let inner = db.inner.read().unwrap();
+        assert!(
+            db.should_preserve_bucket_vectors_on_rebuild(&inner, false),
+            "non-strict rebuild (open/explicit) should still repair with legacy_crc_pending bucket file"
+        );
+        assert!(
+            !db.should_preserve_bucket_vectors_on_rebuild(&inner, true),
+            "DELETE USER / WAL follower must keep local-only rebuild while a bucket file has legacy_crc_pending"
+        );
+    }
+
+    db.rebuild_secondary_indexes().unwrap();
+
+    {
+        let inner = db.inner.read().unwrap();
+        let idx = inner.indexes.read().unwrap();
+        assert!(
+            idx.vector.contains(k_tid, k_sid),
+            "explicit rebuild must keep K from legacy_crc_pending bucket file"
+        );
+        assert!(
+            !idx.sketches_current,
+            "sketches_current must remain unchanged when bucket file kept an entry"
+        );
+        assert!(
+            !idx.multimodal_synth_ids_current,
+            "multimodal_synth_ids_current must remain unchanged when a bucket file has legacy_crc_pending"
+        );
+        assert!(
+            cold_seg.legacy_crc_pending(),
+            "rebuild must not download the bucket file"
+        );
+    }
+
+    drop(db);
+    let _ = fs::remove_dir_all(&base);
+}

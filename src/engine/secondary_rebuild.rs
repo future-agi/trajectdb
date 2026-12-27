@@ -17,7 +17,7 @@ pub(super) struct Sources {
     budget: usize,
     dim: usize,
     profile: crate::codec::compress::CompressionProfile,
-    collect_exclusions: bool,
+    pub(super) collect_exclusions: bool,
     span_clear_epoch: u64,
     tombstones: lww_tombstones::LwwTombstoneSnapshot,
 }
@@ -431,6 +431,188 @@ impl Sources {
             })?;
         }
         Ok(())
+    }
+}
+
+pub(super) struct VectorRepairOutcome {
+    pub kept_by_bucket_or_detached: bool,
+}
+
+fn same_exact_vector(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
+    match (a, b) {
+        (Some(va), Some(vb)) => {
+            va.len() == vb.len()
+                && va.iter().zip(vb).all(|(x, y)| x.to_bits() == y.to_bits())
+        }
+        _ => false,
+    }
+}
+
+/// Repair loaded HNSW vector graphs in place during a secondary-index rebuild when bucket-only or
+/// detached cold segments exist, without downloading any bucket files:
+/// 1. Remove erased IDs, erased traces, and IDs with active delete markers across all widths.
+/// 2. Keep remaining loaded entries that `ids_with_live_segment_rows` (asked with bucket files
+///    only) reports, or keep all remaining entries when a cold file is detached.
+/// 3. Remove other loaded entries that the newly rebuilt local graph lacks or holds with a
+///    different vector, pruning empty partitions and keeping `loaded_partition_dims` in step.
+/// 4. Insert missing vectors from the newly rebuilt local graphs via
+///    `insert_multimodal_vector_for_dim(..., own_id = false)` and merge `skipped_explicit_dims`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn repair_loaded_vectors(
+    loaded_vector: &mut HnswIndex,
+    loaded_partitions: &mut BTreeMap<usize, HnswIndex>,
+    loaded_partition_dims: &mut HashMap<(TraceId, SpanId), usize>,
+    loaded_skipped_dims: &mut HashSet<usize>,
+    new_vector: &HnswIndex,
+    new_partitions: &BTreeMap<usize, HnswIndex>,
+    new_skipped_dims: HashSet<usize>,
+    removed_ids: &HashSet<(TraceId, SpanId)>,
+    excluded_traces: &HashSet<TraceId>,
+    bucket_segments: &[Arc<ColumnarSegment>],
+    has_detached: bool,
+    compression_profile: crate::codec::compress::CompressionProfile,
+) -> VectorRepairOutcome {
+    if !excluded_traces.is_empty() {
+        loaded_vector.remove_traces(excluded_traces);
+        for part in loaded_partitions.values_mut() {
+            part.remove_traces(excluded_traces);
+        }
+        loaded_partition_dims.retain(|(tid, _), _| !excluded_traces.contains(tid));
+    }
+    for &(tid, sid) in removed_ids {
+        loaded_vector.remove(tid, sid);
+        loaded_partition_dims.remove(&(tid, sid));
+        for part in loaded_partitions.values_mut() {
+            part.remove(tid, sid);
+        }
+    }
+    loaded_partitions.retain(|_, p| !p.is_empty());
+
+    let bucket_live: HashSet<(TraceId, SpanId)> = if has_detached || bucket_segments.is_empty() {
+        HashSet::new()
+    } else {
+        let mut probe_ids: HashSet<(TraceId, SpanId)> = loaded_vector.live_ids().collect();
+        for part in loaded_partitions.values() {
+            probe_ids.extend(part.live_ids());
+        }
+        if probe_ids.is_empty() {
+            HashSet::new()
+        } else {
+            ids_with_live_segment_rows(bucket_segments, &probe_ids)
+        }
+    };
+
+    let mut kept_by_bucket_or_detached = false;
+    if has_detached {
+        if !loaded_vector.is_empty() {
+            kept_by_bucket_or_detached = true;
+        }
+    } else {
+        let mut to_remove = Vec::new();
+        for (tid, sid) in loaded_vector.live_ids() {
+            if bucket_live.contains(&(tid, sid)) {
+                kept_by_bucket_or_detached = true;
+                continue;
+            }
+            if !same_exact_vector(
+                loaded_vector.get_exact_vector_for_span(tid, sid),
+                new_vector.get_exact_vector_for_span(tid, sid),
+            ) {
+                to_remove.push((tid, sid));
+            }
+        }
+        for (tid, sid) in to_remove {
+            loaded_vector.remove(tid, sid);
+        }
+    }
+
+    for (&dim, part) in loaded_partitions.iter_mut() {
+        if has_detached {
+            if !part.is_empty() {
+                kept_by_bucket_or_detached = true;
+            }
+            continue;
+        }
+        let new_part = new_partitions.get(&dim);
+        let mut to_remove = Vec::new();
+        for (tid, sid) in part.live_ids() {
+            if bucket_live.contains(&(tid, sid)) {
+                kept_by_bucket_or_detached = true;
+                continue;
+            }
+            let same = new_part.is_some_and(|np| {
+                same_exact_vector(
+                    part.get_exact_vector_for_span(tid, sid),
+                    np.get_exact_vector_for_span(tid, sid),
+                )
+            });
+            if !same {
+                to_remove.push((tid, sid));
+            }
+        }
+        for (tid, sid) in to_remove {
+            part.remove(tid, sid);
+            if loaded_partition_dims.get(&(tid, sid)) == Some(&dim) {
+                loaded_partition_dims.remove(&(tid, sid));
+            }
+        }
+    }
+    loaded_partitions.retain(|_, p| !p.is_empty());
+    loaded_partition_dims.retain(|&(tid, sid), &mut dim| {
+        loaded_partitions
+            .get(&dim)
+            .is_some_and(|p| p.contains(tid, sid))
+    });
+    for (&dim, part) in loaded_partitions.iter() {
+        for id in part.live_ids() {
+            loaded_partition_dims.entry(id).or_insert(dim);
+        }
+    }
+
+    loaded_skipped_dims.extend(new_skipped_dims);
+
+    for (tid, sid) in new_vector.live_ids() {
+        if !loaded_vector.contains(tid, sid)
+            && let Some(emb) = new_vector.get_exact_vector_for_span(tid, sid)
+            && insert_multimodal_vector_for_dim(
+                tid,
+                sid,
+                emb,
+                false,
+                loaded_vector,
+                loaded_partitions,
+                loaded_partition_dims,
+                compression_profile,
+            ) == MultimodalVectorInsert::Skipped
+        {
+            loaded_skipped_dims.insert(emb.len());
+        }
+    }
+    for (&dim, new_part) in new_partitions {
+        for (tid, sid) in new_part.live_ids() {
+            let already_in_dim = loaded_partitions
+                .get(&dim)
+                .is_some_and(|p| p.contains(tid, sid));
+            if !already_in_dim
+                && let Some(emb) = new_part.get_exact_vector_for_span(tid, sid)
+                && insert_multimodal_vector_for_dim(
+                    tid,
+                    sid,
+                    emb,
+                    false,
+                    loaded_vector,
+                    loaded_partitions,
+                    loaded_partition_dims,
+                    compression_profile,
+                ) == MultimodalVectorInsert::Skipped
+            {
+                loaded_skipped_dims.insert(emb.len());
+            }
+        }
+    }
+
+    VectorRepairOutcome {
+        kept_by_bucket_or_detached,
     }
 }
 
