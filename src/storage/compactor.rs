@@ -615,6 +615,14 @@ enum ManifestCommitOutcome {
     Unknown,
 }
 
+/// Kept state for an earlier CAS round whose commit outcome was `ManifestCommitOutcome::Unknown`.
+struct UnknownCommitRound {
+    epoch: u64,
+    commit_nonce: String,
+    manifest: ObjectStoreManifest,
+    published_catv3: Option<(CatalogV3, u64)>,
+}
+
 impl ManifestCatalog {
     pub fn normalize_prefix(prefix: &str) -> String {
         let clean = prefix.trim_matches('/');
@@ -1070,6 +1078,100 @@ impl ManifestCatalog {
         Ok(self.try_commit_outcome(manifest)? == ManifestCommitOutcome::Written)
     }
 
+    fn finalize_written_manifest(
+        &self,
+        manifest: ObjectStoreManifest,
+        published_catv3: Option<&(CatalogV3, u64)>,
+    ) -> ObjectStoreManifest {
+        // Both hints are strictly monotonic and never regress if a higher epoch already won.
+        self.advance_latest_hint_monotonic(manifest.epoch);
+        if let Some((cat, _)) = published_catv3 {
+            CatalogV3::publish_latest_hint(
+                self.store.as_ref(),
+                &self.prefix,
+                manifest.epoch,
+                cat.root_key(),
+            );
+        }
+        manifest
+    }
+
+    /// Re-check every kept `Unknown` round of the current CAS call by reading `manifest_key(epoch)`:
+    /// - Our `commit_nonce`: treat as `Written` (advance both hints monotonically) and return its manifest.
+    /// - Another `commit_nonce`: treat as `Taken`, delete that attempt's own `CatalogV3` parts, and forget it.
+    /// - Missing or unreadable: keep it in `unknown_rounds`.
+    fn resolve_unknown_rounds(
+        &self,
+        unknown_rounds: &mut Vec<UnknownCommitRound>,
+    ) -> Option<ObjectStoreManifest> {
+        if unknown_rounds.is_empty() {
+            return None;
+        }
+        let mut kept = Vec::with_capacity(unknown_rounds.len());
+        let mut committed: Option<ObjectStoreManifest> = None;
+        for round in unknown_rounds.drain(..) {
+            if round.commit_nonce.is_empty() {
+                kept.push(round);
+                continue;
+            }
+            let key = self.manifest_key(round.epoch);
+            match self
+                .store
+                .get(&key)
+                .and_then(|bytes| ObjectStoreManifest::from_json_bytes(&bytes))
+            {
+                Ok(existing) if existing.epoch == round.epoch => {
+                    if existing.commit_nonce == round.commit_nonce {
+                        let published = round.published_catv3;
+                        let manifest =
+                            self.finalize_written_manifest(round.manifest, published.as_ref());
+                        if committed.is_none() {
+                            committed = Some(manifest);
+                        }
+                    } else if let Some((ref cat, cat_nonce)) = round.published_catv3 {
+                        cat.delete_attempt_artifacts(round.epoch, cat_nonce);
+                    }
+                }
+                _ => {
+                    kept.push(round);
+                }
+            }
+        }
+        *unknown_rounds = kept;
+        committed
+    }
+
+    /// In-memory check of kept `Unknown` rounds against a freshly loaded `base` manifest (zero extra reads).
+    fn resolve_unknown_rounds_against_base(
+        &self,
+        base: &ObjectStoreManifest,
+        unknown_rounds: &mut Vec<UnknownCommitRound>,
+    ) -> Option<ObjectStoreManifest> {
+        if unknown_rounds.is_empty() {
+            return None;
+        }
+        let mut kept = Vec::with_capacity(unknown_rounds.len());
+        let mut committed: Option<ObjectStoreManifest> = None;
+        for round in unknown_rounds.drain(..) {
+            if round.epoch == base.epoch && !round.commit_nonce.is_empty() {
+                if base.commit_nonce == round.commit_nonce {
+                    let published = round.published_catv3;
+                    let manifest =
+                        self.finalize_written_manifest(round.manifest, published.as_ref());
+                    if committed.is_none() {
+                        committed = Some(manifest);
+                    }
+                } else if let Some((ref cat, cat_nonce)) = round.published_catv3 {
+                    cat.delete_attempt_artifacts(round.epoch, cat_nonce);
+                }
+            } else {
+                kept.push(round);
+            }
+        }
+        *unknown_rounds = kept;
+        committed
+    }
+
     /// Atomically append newly uploaded remote segments using a CAS retry loop.
     pub fn append_segments_cas(
         &self,
@@ -1138,10 +1240,19 @@ impl ManifestCatalog {
         max_retries: usize,
     ) -> Result<ObjectStoreManifest> {
         let empty_removed: HashSet<String> = HashSet::new();
+        let mut unknown_rounds: Vec<UnknownCommitRound> = Vec::new();
         for _attempt in 0..max_retries.max(1) {
+            if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+                return Ok(committed);
+            }
             let base = self
                 .load_latest()?
                 .unwrap_or_else(|| ObjectStoreManifest::empty(writer_id));
+            if let Some(committed) =
+                self.resolve_unknown_rounds_against_base(&base, &mut unknown_rounds)
+            {
+                return Ok(committed);
+            }
             if let Some(prev) = base.raft_checkpoint {
                 prev.validate_successor(self.raft_publish.map(|(cp, _)| cp))?;
             }
@@ -1160,13 +1271,30 @@ impl ManifestCatalog {
             }
             let next_epoch = base.epoch + 1;
             let mut merged = base.segments.clone();
-            let existing_keys: HashSet<&str> =
-                base.segments.iter().map(|s| s.object_key.as_str()).collect();
+            let mut existing_keys: HashSet<String> = base
+                .segments
+                .iter()
+                .map(|s| s.object_key.clone())
+                .collect();
+            if !unknown_rounds.is_empty() && !base.segment_list_refs.is_empty() {
+                for seg in base.all_segments(self.store.as_ref())? {
+                    existing_keys.insert(seg.object_key);
+                }
+            }
+            let retired_keys: HashSet<&str> = base
+                .retired_segments
+                .iter()
+                .map(|r| r.object_key.as_str())
+                .collect();
             let mut next_seg_id = base.next_segment_id;
             let mut max_lsn = base.flushed_lsn.max(flushed_lsn);
+            let mut added_segments: Vec<&ManifestSegmentEntry> = Vec::new();
             for ns in new_segments {
-                if !existing_keys.contains(ns.object_key.as_str()) {
+                if !existing_keys.contains(ns.object_key.as_str())
+                    && !retired_keys.contains(ns.object_key.as_str())
+                {
                     merged.push(ns.clone());
+                    added_segments.push(ns);
                 }
                 next_seg_id = next_seg_id.max(ns.segment_id + 1);
                 max_lsn = max_lsn.max(ns.max_lsn);
@@ -1188,8 +1316,20 @@ impl ManifestCatalog {
             // Incrementally publish `CatalogV3` epoch reusing unchanged prior super-block leaves,
             // tagged with a fresh random 64-bit commit nonce so concurrent CAS losers NEVER
             // overwrite the winning writer's `CATV3` root or `CATL3` leaves!
+            let filtered_catalog_inputs: Vec<SegmentCatalogInput> = new_catalog_inputs
+                .iter()
+                .filter(|c| {
+                    !existing_keys.contains(c.object_key.as_str())
+                        && !retired_keys.contains(c.object_key.as_str())
+                })
+                .cloned()
+                .collect();
             let mut published_catv3: Option<(CatalogV3, u64)> = None;
-            let catalog_v3_root_key = if !new_catalog_inputs.is_empty() || !new_segments.is_empty() {
+            let catalog_v3_root_key = if !filtered_catalog_inputs.is_empty()
+                || !added_segments.is_empty()
+                || (base.catalog_v3_root_key.is_none()
+                    && (!new_catalog_inputs.is_empty() || !new_segments.is_empty()))
+            {
                 let prior_cat = match base.catalog_v3_root_key.as_deref() {
                     Some(rk) => Some(CatalogV3::open(
                         self.store.clone(),
@@ -1203,10 +1343,10 @@ impl ManifestCatalog {
                 if prior_cat.is_none() {
                     // Seed pre-existing segments from `base` so the new `CatalogV3` covers 100%
                     // of live segments on first upgrade from a pre-CatalogV3 manifest!
-                    let new_key_set: HashSet<&str> = new_catalog_inputs
+                    let new_key_set: HashSet<&str> = filtered_catalog_inputs
                         .iter()
                         .map(|c| c.object_key.as_str())
-                        .chain(new_segments.iter().map(|s| s.object_key.as_str()))
+                        .chain(added_segments.iter().map(|s| s.object_key.as_str()))
                         .collect();
                     let base_all = base.all_segments(self.store.as_ref())?;
                     for seg in base_all {
@@ -1216,9 +1356,9 @@ impl ManifestCatalog {
                     }
                 }
                 if !new_catalog_inputs.is_empty() {
-                    inputs_to_add.extend(new_catalog_inputs.iter().cloned());
+                    inputs_to_add.extend(filtered_catalog_inputs);
                 } else {
-                    for ns in new_segments {
+                    for ns in &added_segments {
                         inputs_to_add.push(manifest_entry_to_catalog_input(ns));
                     }
                 }
@@ -1278,8 +1418,24 @@ impl ManifestCatalog {
                         cat.delete_attempt_artifacts(next_epoch, cat_nonce);
                     }
                 }
-                ManifestCommitOutcome::Unknown => {}
+                ManifestCommitOutcome::Unknown => {
+                    unknown_rounds.push(UnknownCommitRound {
+                        epoch: next_epoch,
+                        commit_nonce: next.commit_nonce.clone(),
+                        manifest: next,
+                        published_catv3,
+                    });
+                }
             }
+        }
+        if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+            return Ok(committed);
+        }
+        if !unknown_rounds.is_empty() {
+            return Err(DbError::Storage(format!(
+                "manifest CAS append commit outcome is not known after {max_retries} retries ({} unresolved attempt(s))",
+                unknown_rounds.len()
+            )));
         }
         Err(DbError::Storage(format!(
             "manifest CAS append exceeded {max_retries} retries due to contention"
@@ -1343,13 +1499,22 @@ impl ManifestCatalog {
             .iter()
             .map(|s| s.object_key.as_str())
             .collect();
+        let mut unknown_rounds: Vec<UnknownCommitRound> = Vec::new();
         for _attempt in 0..max_retries.max(1) {
+            if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+                return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(committed)));
+            }
             let Some(base) = self.load_latest()? else {
                 return Err(DbError::NotFound(format!(
                     "ObjectStoreManifest not found under prefix '{}'",
                     self.prefix
                 )));
             };
+            if let Some(committed) =
+                self.resolve_unknown_rounds_against_base(&base, &mut unknown_rounds)
+            {
+                return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(committed)));
+            }
             let next_epoch = base.epoch + 1;
             let now_ns = now_unix_nanos();
             let mut kept_part_refs: Vec<String> = Vec::with_capacity(base.segment_list_refs.len());
@@ -1405,6 +1570,17 @@ impl ManifestCatalog {
                             );
                         }
                         return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(base)));
+                    }
+                    if !unknown_rounds.is_empty() {
+                        if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+                            return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(committed)));
+                        }
+                        if !unknown_rounds.is_empty() {
+                            return Err(DbError::Storage(format!(
+                                "manifest CAS replace_segments commit outcome is not known ({} unresolved attempt(s))",
+                                unknown_rounds.len()
+                            )));
+                        }
                     }
                     return Ok(ReplaceSegmentsCasOutcome::ListChanged);
                 }
@@ -1522,8 +1698,24 @@ impl ManifestCatalog {
                         cat.delete_attempt_artifacts(next_epoch, cat_nonce);
                     }
                 }
-                ManifestCommitOutcome::Unknown => {}
+                ManifestCommitOutcome::Unknown => {
+                    unknown_rounds.push(UnknownCommitRound {
+                        epoch: next_epoch,
+                        commit_nonce: next.commit_nonce.clone(),
+                        manifest: next,
+                        published_catv3,
+                    });
+                }
             }
+        }
+        if let Some(committed) = self.resolve_unknown_rounds(&mut unknown_rounds) {
+            return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(committed)));
+        }
+        if !unknown_rounds.is_empty() {
+            return Err(DbError::Storage(format!(
+                "manifest CAS replace_segments commit outcome is not known after {max_retries} retries ({} unresolved attempt(s))",
+                unknown_rounds.len()
+            )));
         }
         Err(DbError::Storage(format!(
             "manifest CAS replace_segments exceeded {max_retries} retries due to contention"
@@ -5395,7 +5587,13 @@ mod tests {
         put_mode: AtomicU64,
         fail_next_manifest_get: AtomicBool,
         arm_fail_get_after_cas: AtomicBool,
+        fail_get_for_key_forever: Mutex<Option<String>>,
+        delay_next_put_mode2: AtomicBool,
+        pending_delayed_put: Mutex<Option<(String, Vec<u8>)>>,
+        delayed_put_seen_gets: AtomicU64,
+        delayed_put_land_on_get_count: AtomicU64,
         before_cas: Mutex<Option<CommitHookFn>>,
+        on_failing_get: Mutex<Option<CommitHookFn>>,
     }
 
     impl CommitOutcomeHookStore {
@@ -5405,7 +5603,13 @@ mod tests {
                 put_mode: AtomicU64::new(0),
                 fail_next_manifest_get: AtomicBool::new(false),
                 arm_fail_get_after_cas: AtomicBool::new(false),
+                fail_get_for_key_forever: Mutex::new(None),
+                delay_next_put_mode2: AtomicBool::new(false),
+                pending_delayed_put: Mutex::new(None),
+                delayed_put_seen_gets: AtomicU64::new(0),
+                delayed_put_land_on_get_count: AtomicU64::new(0),
                 before_cas: Mutex::new(None),
+                on_failing_get: Mutex::new(None),
             }
         }
 
@@ -5427,6 +5631,18 @@ mod tests {
             if Self::is_manifest_version_key(key) {
                 if let Some(ref f) = *self.before_cas.lock().unwrap() {
                     f(key);
+                }
+                if self.delayed_put_seen_gets.load(Ordering::Acquire) >= 2 {
+                    let pending = self.pending_delayed_put.lock().unwrap().take();
+                    if let Some((stashed_key, stashed_bytes)) = pending {
+                        let _ = self.inner.put_if_none_match(&stashed_key, &stashed_bytes)?;
+                    }
+                }
+                if self.delay_next_put_mode2.swap(false, Ordering::AcqRel) {
+                    *self.pending_delayed_put.lock().unwrap() =
+                        Some((key.to_string(), bytes.to_vec()));
+                    self.delayed_put_seen_gets.store(0, Ordering::Release);
+                    return Ok(false);
                 }
                 let mode = self.put_mode.swap(0, Ordering::AcqRel);
                 if self.arm_fail_get_after_cas.swap(false, Ordering::AcqRel) {
@@ -5451,10 +5667,39 @@ mod tests {
         }
 
         fn get(&self, key: &str) -> Result<Vec<u8>> {
-            if Self::is_manifest_version_key(key)
-                && self.fail_next_manifest_get.swap(false, Ordering::AcqRel)
-            {
-                return Err(DbError::Io(std::io::Error::other("simulated readback err")));
+            if Self::is_manifest_version_key(key) {
+                let matches_pending = self
+                    .pending_delayed_put
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(k, _)| k == key);
+                if matches_pending {
+                    let seen = self.delayed_put_seen_gets.fetch_add(1, Ordering::AcqRel) + 1;
+                    let land_at = self.delayed_put_land_on_get_count.load(Ordering::Acquire);
+                    if land_at > 0 && seen == land_at {
+                        let res = self.inner.get(key);
+                        if let Some((stashed_key, stashed_bytes)) =
+                            self.pending_delayed_put.lock().unwrap().take()
+                        {
+                            let _ = self.inner.put_if_none_match(&stashed_key, &stashed_bytes);
+                        }
+                        return res;
+                    }
+                }
+                let fail_once = self.fail_next_manifest_get.swap(false, Ordering::AcqRel);
+                let fail_forever = self
+                    .fail_get_for_key_forever
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    == Some(key);
+                if fail_once || fail_forever {
+                    if let Some(ref f) = *self.on_failing_get.lock().unwrap() {
+                        f(key);
+                    }
+                    return Err(DbError::Io(std::io::Error::other("simulated readback err")));
+                }
             }
             self.inner.get(key)
         }
@@ -5660,7 +5905,7 @@ mod tests {
         assert_eq!(after_taken.epoch, 3);
         let catv3_keys = mem.list(&format!("{prefix}/catalog_v3/")).unwrap();
         assert!(
-            !catv3_keys.iter().any(|k| k.contains("_e0000000000000002_")),
+            !catv3_keys.iter().any(|k| k.contains("e0000000000000002_")),
             "loser epoch-2 CatalogV3 attempt artifacts should be deleted on Taken: {catv3_keys:?}"
         );
 
@@ -5689,5 +5934,401 @@ mod tests {
             .expect("epoch 4 catalog_v3 root");
         CatalogV3::open(Arc::clone(&store), root4, None, DEFAULT_MAX_CACHED_LEAVES)
             .expect("epoch-4 CatalogV3 root must remain intact after Unknown");
+    }
+
+    #[test]
+    fn test_append_skips_retired_and_partitioned_segments_under_unknown() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let prefix = "append-unknown-retired-and-partitioned";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let make_seg = |id: u64, name: &str| ManifestSegmentEntry {
+            segment_id: id,
+            filename: format!("{name}.tseg"),
+            object_key: format!("{prefix}/segments/{name}.tseg"),
+            file_size_bytes: 128,
+            row_count: 5,
+            min_start_ns: 100 * id,
+            max_start_ns: 100 * id + 50,
+            min_lsn: id,
+            max_lsn: id,
+        };
+
+        // Part A: Second guard in append — even when round 1's manifest cannot be read,
+        // a key already present in `base.retired_segments` is never re-added to manifest or CatalogV3.
+        let seg1 = make_seg(1, "seg_1");
+        let seg2 = make_seg(2, "seg_2");
+        let seg_merged = make_seg(3, "seg_merged");
+        cat.append_entries_cas_with_catalog_v3(
+            "w1",
+            std::slice::from_ref(&seg1),
+            &[],
+            &[],
+            1,
+            None,
+            4,
+        )
+        .expect("seed epoch 1");
+
+        let compacted = Arc::new(AtomicBool::new(false));
+        {
+            let compacted_ref = Arc::clone(&compacted);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.to_string();
+            let remove_keys = vec![seg1.object_key.clone(), seg2.object_key.clone()];
+            let add_seg = seg_merged.clone();
+            *hook.on_failing_get.lock().unwrap() = Some(Box::new(move |_key| {
+                if compacted_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let raw_cat =
+                    ManifestCatalog::new(Arc::clone(&mem_ref) as Arc<dyn ObjectStore>, &pfx);
+                let out = raw_cat
+                    .replace_segments_cas_with_catalog_v3(
+                        None,
+                        &remove_keys,
+                        std::slice::from_ref(&add_seg),
+                        &[],
+                        20,
+                        4,
+                        true,
+                    )
+                    .expect("compaction commits v3");
+                assert!(matches!(out, ReplaceSegmentsCasOutcome::Committed(m) if m.epoch == 3));
+            }));
+        }
+        hook.put_mode.store(2, Ordering::Release);
+        *hook.fail_get_for_key_forever.lock().unwrap() = Some(cat.manifest_key(2));
+
+        let committed = cat
+            .append_entries_cas_with_catalog_v3(
+                "w1",
+                std::slice::from_ref(&seg2),
+                &[],
+                &[],
+                2,
+                None,
+                4,
+            )
+            .expect("append must skip retired seg_2 rather than re-adding it");
+        *hook.on_failing_get.lock().unwrap() = None;
+        *hook.fail_get_for_key_forever.lock().unwrap() = None;
+        assert!(compacted.load(Ordering::Acquire));
+
+        let live_keys: Vec<String> = committed
+            .all_segments(store.as_ref())
+            .unwrap()
+            .into_iter()
+            .map(|s| s.object_key)
+            .collect();
+        assert_eq!(
+            live_keys,
+            vec![seg_merged.object_key.clone()],
+            "retired seg_2 must never be re-added"
+        );
+        let root = committed.catalog_v3_root_key.as_deref().expect("catalog_v3 root");
+        let cat_v3 = CatalogV3::open(Arc::clone(&store), root, None, DEFAULT_MAX_CACHED_LEAVES)
+            .expect("open catalog_v3");
+        assert_eq!(cat_v3.root().total_segments, 1);
+
+        // Part B: Partitioned manifest (> INLINE_MANIFEST_SEGMENTS_LIMIT) under Unknown recognizes
+        // landed round 1 with zero duplicate segments and no extra manifest epoch.
+        let part_prefix = "append-unknown-partitioned";
+        let part_cat = ManifestCatalog::new(Arc::clone(&store), part_prefix);
+        let make_pseg = |id: u64| ManifestSegmentEntry {
+            segment_id: id,
+            filename: format!("seg_{id:04}.tseg"),
+            object_key: format!("{part_prefix}/segments/seg_{id:04}.tseg"),
+            file_size_bytes: 128,
+            row_count: 5,
+            min_start_ns: 100 * id,
+            max_start_ns: 100 * id + 50,
+            min_lsn: id,
+            max_lsn: id,
+        };
+        let seed_segs: Vec<ManifestSegmentEntry> = (1..=(INLINE_MANIFEST_SEGMENTS_LIMIT as u64))
+            .map(make_pseg)
+            .collect();
+        part_cat
+            .append_entries_cas_with_catalog_v3(
+                "w1",
+                &seed_segs,
+                &[],
+                &[],
+                INLINE_MANIFEST_SEGMENTS_LIMIT as u64,
+                None,
+                4,
+            )
+            .expect("seed 256 inline segments");
+        let extra = make_pseg((INLINE_MANIFEST_SEGMENTS_LIMIT + 1) as u64);
+        hook.put_mode.store(2, Ordering::Release);
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let part_committed = part_cat
+            .append_entries_cas_with_catalog_v3(
+                "w1",
+                std::slice::from_ref(&extra),
+                &[],
+                &[],
+                (INLINE_MANIFEST_SEGMENTS_LIMIT + 1) as u64,
+                None,
+                4,
+            )
+            .expect("partitioned append under Unknown must recognize landed v2");
+        assert_eq!(part_committed.epoch, 2);
+        assert!(!mem.exists(&part_cat.manifest_key(3)).unwrap());
+        let all = part_committed.all_segments(store.as_ref()).unwrap();
+        assert_eq!(all.len(), INLINE_MANIFEST_SEGMENTS_LIMIT + 1);
+        let unique: HashSet<&str> = all.iter().map(|s| s.object_key.as_str()).collect();
+        assert_eq!(unique.len(), INLINE_MANIFEST_SEGMENTS_LIMIT + 1);
+    }
+
+    #[test]
+    fn test_unknown_round_post_loop_resolution_slow_put_and_taken_cleanup() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let prefix = "unknown-round-post-loop-and-slow-put";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let make_seg = |id: u64, name: &str| ManifestSegmentEntry {
+            segment_id: id,
+            filename: format!("{name}.tseg"),
+            object_key: format!("{prefix}/segments/{name}.tseg"),
+            file_size_bytes: 128,
+            row_count: 5,
+            min_start_ns: 100 * id,
+            max_start_ns: 100 * id + 50,
+            min_lsn: id,
+            max_lsn: id,
+        };
+        let seg1 = make_seg(1, "seg_1");
+        let seg2 = make_seg(2, "seg_2");
+        let seg3 = make_seg(3, "seg_3");
+        let seg4 = make_seg(4, "seg_4");
+
+        cat.append_entries_cas_with_catalog_v3(
+            "w1",
+            std::slice::from_ref(&seg1),
+            &[],
+            &[],
+            1,
+            None,
+            4,
+        )
+        .expect("seed epoch 1");
+
+        // Subcase 1: max_retries == 1 and round 1 returns Unknown (written + single failed readback);
+        // the post-loop check reads v2.json, confirms our nonce, updates both hints, and returns Committed!
+        hook.put_mode.store(2, Ordering::Release);
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let res1 = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg1.object_key),
+                std::slice::from_ref(&seg2),
+                &[],
+                2,
+                1,
+                true,
+            )
+            .expect("post-loop check must resolve landed round 1 with max_retries = 1");
+        let ReplaceSegmentsCasOutcome::Committed(m2) = res1 else {
+            panic!("expected Committed from post-loop resolution");
+        };
+        assert_eq!(m2.epoch, 2);
+        assert_eq!(
+            std::str::from_utf8(&mem.get(&cat.latest_hint_key()).unwrap())
+                .unwrap()
+                .trim(),
+            "2"
+        );
+        let root2 = m2.catalog_v3_root_key.as_deref().expect("v2 catalog_v3 root");
+        assert_eq!(
+            std::str::from_utf8(&mem.get(&CatalogV3::latest_hint_key(prefix)).unwrap())
+                .unwrap()
+                .trim(),
+            root2
+        );
+
+        // Subcase 2: slow PUT of round 1 lands right after round 2 has looked (before round 2's
+        // load_latest) -> single list v3.json, no v4.json, catalog intact.
+        hook.delay_next_put_mode2.store(true, Ordering::Release);
+        hook.delayed_put_land_on_get_count
+            .store(2, Ordering::Release);
+        let res2 = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg2.object_key),
+                std::slice::from_ref(&seg3),
+                &[],
+                3,
+                4,
+                true,
+            )
+            .expect("slow PUT landing right after round 2 check must return v3 cleanly");
+        hook.delayed_put_land_on_get_count
+            .store(0, Ordering::Release);
+        let ReplaceSegmentsCasOutcome::Committed(m3) = res2 else {
+            panic!("expected Committed for slow PUT v3");
+        };
+        assert_eq!(m3.epoch, 3);
+        assert!(!mem.exists(&cat.manifest_key(4)).unwrap());
+
+        // Subcase 3: another writer wins v4.json while round 1's readback fails (Unknown); round 2's
+        // start check sees another nonce at v4.json, cleans up round 1's epoch-4 CatalogV3 parts,
+        // forgets round 1, and commits cleanly at v5.json.
+        let raced = Arc::new(AtomicBool::new(false));
+        {
+            let raced_ref = Arc::clone(&raced);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.to_string();
+            *hook.before_cas.lock().unwrap() = Some(Box::new(move |_key| {
+                if raced_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let raw_cat =
+                    ManifestCatalog::new(Arc::clone(&mem_ref) as Arc<dyn ObjectStore>, &pfx);
+                let mut m4 = raw_cat.load_latest().unwrap().unwrap();
+                m4.parent_epoch = m4.epoch;
+                m4.epoch = 4;
+                m4.commit_nonce = "other-writer-v4-nonce".to_string();
+                assert!(
+                    mem_ref
+                        .put_if_none_match(&raw_cat.manifest_key(4), &m4.to_json_bytes())
+                        .unwrap()
+                );
+            }));
+        }
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let m5 = cat
+            .append_entries_cas_with_catalog_v3(
+                "w1",
+                std::slice::from_ref(&seg4),
+                &[],
+                &[],
+                5,
+                None,
+                4,
+            )
+            .expect("append must prune Taken unknown round and commit v5");
+        *hook.before_cas.lock().unwrap() = None;
+        assert!(raced.load(Ordering::Acquire));
+        assert_eq!(m5.epoch, 5);
+        let cat_keys = mem.list(&format!("{prefix}/catalog_v3/")).unwrap();
+        assert!(
+            !cat_keys.iter().any(|k| k.contains("e0000000000000004_")),
+            "unknown round proven Taken must have its epoch-4 CatalogV3 parts deleted: {cat_keys:?}"
+        );
+    }
+
+    #[test]
+    fn test_replace_empty_add_require_listed_and_unresolved_never_returns_list_changed() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let prefix = "replace-empty-add-and-unresolved-storage-err";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let make_seg = |id: u64, name: &str| ManifestSegmentEntry {
+            segment_id: id,
+            filename: format!("{name}.tseg"),
+            object_key: format!("{prefix}/segments/{name}.tseg"),
+            file_size_bytes: 128,
+            row_count: 5,
+            min_start_ns: 100 * id,
+            max_start_ns: 100 * id + 50,
+            min_lsn: id,
+            max_lsn: id,
+        };
+        let seg1 = make_seg(1, "seg_1");
+        let seg2 = make_seg(2, "seg_2");
+        let seg3 = make_seg(3, "seg_3");
+        cat.append_entries_cas_with_catalog_v3(
+            "w1",
+            &[seg1.clone(), seg2.clone()],
+            &[],
+            &[],
+            2,
+            None,
+            4,
+        )
+        .expect("seed epoch 1");
+
+        // Subcase 1: empty add_segments + require_listed=true + mode 2 -> Committed (not ListChanged).
+        hook.put_mode.store(2, Ordering::Release);
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let out = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg1.object_key),
+                &[],
+                &[],
+                3,
+                4,
+                true,
+            )
+            .expect("empty-add replace under Unknown must succeed");
+        let ReplaceSegmentsCasOutcome::Committed(m2) = out else {
+            panic!("expected Committed, never ListChanged");
+        };
+        assert_eq!(m2.epoch, 2);
+        assert!(!mem.exists(&cat.manifest_key(3)).unwrap());
+
+        // Subcase 2: v3.json written under mode 2, v3.json check read fails FOREVER, concurrent
+        // writer advances to v4.json (removing seg_2 from list) -> MUST return DbError::Storage
+        // stating outcome is not known, NEVER ListChanged, and preserve epoch-3 CatalogV3 parts.
+        let advanced = Arc::new(AtomicBool::new(false));
+        {
+            let advanced_ref = Arc::clone(&advanced);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.to_string();
+            let add_seg = seg3.clone();
+            *hook.on_failing_get.lock().unwrap() = Some(Box::new(move |_key| {
+                if advanced_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let raw_cat =
+                    ManifestCatalog::new(Arc::clone(&mem_ref) as Arc<dyn ObjectStore>, &pfx);
+                let m4 = raw_cat
+                    .append_entries_cas_with_catalog_v3(
+                        "w2",
+                        std::slice::from_ref(&add_seg),
+                        &[],
+                        &[],
+                        10,
+                        None,
+                        4,
+                    )
+                    .expect("concurrent writer commits v4");
+                assert_eq!(m4.epoch, 4);
+            }));
+        }
+        hook.put_mode.store(2, Ordering::Release);
+        *hook.fail_get_for_key_forever.lock().unwrap() = Some(cat.manifest_key(3));
+        let err = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg2.object_key),
+                &[],
+                &[],
+                4,
+                4,
+                true,
+            )
+            .expect_err("unresolved unknown round must return Storage error, never ListChanged");
+        *hook.on_failing_get.lock().unwrap() = None;
+        *hook.fail_get_for_key_forever.lock().unwrap() = None;
+        assert!(advanced.load(Ordering::Acquire));
+        assert!(
+            matches!(err, DbError::Storage(ref msg) if msg.contains("not known")),
+            "expected Storage error stating outcome is not known, got {err:?}"
+        );
+        let cat_keys = mem.list(&format!("{prefix}/catalog_v3/")).unwrap();
+        assert!(
+            cat_keys.iter().any(|k| k.contains("e0000000000000003_")),
+            "epoch-3 CatalogV3 artifacts must remain intact when outcome is unknown: {cat_keys:?}"
+        );
     }
 }
