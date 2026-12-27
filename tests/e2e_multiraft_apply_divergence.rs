@@ -7249,3 +7249,555 @@ fn test_coordinator_scoped_key_rejects_foreign_branch_tenant() {
     drop(db1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_geo_residency_snapshot_copies_missed_set_policy_across_restart() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_copy_set", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+    let f2_node_id = nodes[f2_idx].node_id();
+    let f2_db_dir = dir.join(format!("db_n{f2_node_id}_s0"));
+
+    // Partition f2 before the leader sets policy P forbidding `acme` in `us-east-1`.
+    nodes[f2_idx].set_partitioned(true);
+    let r_pol = router
+        .propose_ddl_quorum(0, GEO_POLICY_ACME_EU.to_string(), None, Duration::from_secs(5))
+        .expect("propose SET GEO RESIDENCY POLICY on active quorum");
+    let s_allowed = make_geo_span(0x601, "copy_set_allowed", Some("us_co"));
+    let r_span = router
+        .propose_span_batch_quorum(0, vec![s_allowed.clone()], Duration::from_secs(5))
+        .expect("propose allowed span after policy set");
+    assert!(r_span.index > r_pol.index);
+    assert!(
+        dbs[f2_idx].list_geo_residency_policies().unwrap().is_empty(),
+        "partitioned follower must start with zero geo policies"
+    );
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r_span.index,
+        Duration::from_secs(15),
+        "missed SET GEO RESIDENCY POLICY snapshot catchup",
+    );
+
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted(), "follower halted");
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "unexpected follower apply error"
+    );
+    let (cur_leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let leader_policies = dbs[cur_leader_idx].list_geo_residency_policies().unwrap();
+    let follower_policies = dbs[f2_idx].list_geo_residency_policies().unwrap();
+    assert_eq!(leader_policies.len(), 1);
+    assert_eq!(
+        follower_policies, leader_policies,
+        "follower must receive exact geo-residency policy set via snapshot"
+    );
+    assert_forbidden_span_refused(
+        &dbs[f2_idx],
+        make_geo_span(0x602, "copy_set_forbidden_acme", Some("acme")),
+        "post-install missed SET policy",
+    );
+
+    // Stop cluster and reopen follower DB from disk to verify durable TGEO01 persistence.
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+
+    let reopened = TrajectDb::open(DbConfig::new(&f2_db_dir).with_region_id("us-east-1"))
+        .expect("reopen follower db");
+    assert_eq!(
+        reopened.list_geo_residency_policies().unwrap(),
+        leader_policies,
+        "reopened follower must retain snapshot-installed geo-residency policies"
+    );
+    assert_forbidden_span_refused(
+        &reopened,
+        make_geo_span(0x603, "copy_set_forbidden_acme_reopen", Some("acme")),
+        "post-restart missed SET policy",
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_geo_residency_snapshot_copies_missed_drop_policy_across_restart() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_copy_drop", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+    let f2_node_id = nodes[f2_idx].node_id();
+    let f2_db_dir = dir.join(format!("db_n{f2_node_id}_s0"));
+
+    // All three replicas apply policy P forbidding `acme` in `us-east-1`.
+    let r_set = router
+        .propose_ddl_quorum(0, GEO_POLICY_ACME_EU.to_string(), None, Duration::from_secs(5))
+        .expect("propose initial SET GEO RESIDENCY POLICY");
+    wait_all_replicas_applied(&nodes, r_set.index, Duration::from_secs(5));
+    assert_eq!(dbs[f2_idx].list_geo_residency_policies().unwrap().len(), 1);
+    assert_forbidden_span_refused(
+        &dbs[f2_idx],
+        make_geo_span(0x700, "pre_drop_forbidden", Some("acme")),
+        "pre-drop",
+    );
+
+    // Partition f2, drop policy on active quorum, then write `acme` + untenanted spans.
+    nodes[f2_idx].set_partitioned(true);
+    let r_drop = router
+        .propose_ddl_quorum(0, GEO_POLICY_DROP_ACME.to_string(), None, Duration::from_secs(5))
+        .expect("propose DROP GEO RESIDENCY POLICY on active quorum");
+    let s_acme_1 = make_geo_span(0x701, "post_drop_acme_1", Some("acme"));
+    let s_untenanted_1 = make_geo_span(0x702, "post_drop_untenanted_1", None);
+    let r_span_1 = router
+        .propose_span_batch_quorum(
+            0,
+            vec![s_acme_1.clone(), s_untenanted_1.clone()],
+            Duration::from_secs(5),
+        )
+        .expect("propose post-drop spans on active quorum");
+    assert!(r_span_1.index > r_drop.index);
+    assert!(dbs[leader_idx].list_geo_residency_policies().unwrap().is_empty());
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r_span_1.index,
+        Duration::from_secs(15),
+        "missed DROP GEO RESIDENCY POLICY snapshot catchup",
+    );
+
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted(), "follower halted");
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "unexpected follower apply error"
+    );
+    assert!(
+        dbs[f2_idx].list_geo_residency_policies().unwrap().is_empty(),
+        "follower must clear stale dropped policy after snapshot install"
+    );
+
+    // Subsequent replicated log writes for `acme` and untenanted spans apply cleanly on f2
+    // without halting or needing another snapshot repair.
+    let snap_before_followup = nodes[f2_idx].shard_status(0).unwrap().snapshot_index;
+    let s_acme_2 = make_geo_span(0x703, "post_catchup_acme_2", Some("acme"));
+    let s_untenanted_2 = make_geo_span(0x704, "post_catchup_untenanted_2", None);
+    let r_followup = router
+        .propose_span_batch_quorum(
+            0,
+            vec![s_acme_2.clone(), s_untenanted_2.clone()],
+            Duration::from_secs(5),
+        )
+        .expect("propose post-catchup allowed spans");
+    wait_all_replicas_applied(&nodes, r_followup.index, Duration::from_secs(5));
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted(), "follower halted on follow-up write");
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "unexpected follow-up apply error on follower"
+    );
+    assert_eq!(
+        nodes[f2_idx].shard_status(0).unwrap().snapshot_index,
+        snap_before_followup,
+        "follow-up write must apply via log without triggering snapshot repair"
+    );
+    assert_eq!(query_count(&dbs[f2_idx], "spans"), 4);
+
+    // Restart follower from disk and confirm stale policy did not return.
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+
+    let reopened = TrajectDb::open(DbConfig::new(&f2_db_dir).with_region_id("us-east-1"))
+        .expect("reopen follower db after missed DROP");
+    assert!(
+        reopened.list_geo_residency_policies().unwrap().is_empty(),
+        "reopened follower must stay clear of dropped policy"
+    );
+    reopened
+        .ingest_spans(vec![
+            make_geo_span(0x705, "reopen_acme_ok", Some("acme")),
+            make_geo_span(0x706, "reopen_untenanted_ok", None),
+        ])
+        .expect("reopened follower must accept writes after policy drop");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_geo_residency_snapshot_copies_updated_policy_across_restart() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_copy_update", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+    let f2_node_id = nodes[f2_idx].node_id();
+    let f2_db_dir = dir.join(format!("db_n{f2_node_id}_s0"));
+
+    // All three replicas start with P1 (`acme` allowed in `us-east-1`).
+    let r_p1 = router
+        .propose_ddl_quorum(0, GEO_POLICY_ACME_US.to_string(), None, Duration::from_secs(5))
+        .expect("propose P1");
+    let s_old = make_geo_span(0x801, "pre_move_acme", Some("acme"));
+    let r_s1 = router
+        .propose_span_batch_quorum(0, vec![s_old.clone()], Duration::from_secs(5))
+        .expect("propose pre-move acme span");
+    assert!(r_s1.index > r_p1.index);
+    wait_all_replicas_applied(&nodes, r_s1.index, Duration::from_secs(5));
+
+    // Partition f2, update P1 -> P2 (`acme` pinned to `eu-west-1`), write an allowed span.
+    nodes[f2_idx].set_partitioned(true);
+    let r_p2 = router
+        .propose_ddl_quorum(0, GEO_POLICY_ACME_EU.to_string(), None, Duration::from_secs(5))
+        .expect("propose P2 update");
+    let s_other = make_geo_span(0x802, "post_move_other", Some("other_us"));
+    let r_s2 = router
+        .propose_span_batch_quorum(0, vec![s_other.clone()], Duration::from_secs(5))
+        .expect("propose post-move allowed span");
+    assert!(r_s2.index > r_p2.index);
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r_s2.index,
+        Duration::from_secs(15),
+        "updated policy P1->P2 snapshot catchup",
+    );
+
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted(), "follower halted");
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "unexpected follower apply error"
+    );
+    assert_eq!(query_count(&dbs[f2_idx], "spans"), 2);
+    let (cur_leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let leader_policies = dbs[cur_leader_idx].list_geo_residency_policies().unwrap();
+    let follower_policies = dbs[f2_idx].list_geo_residency_policies().unwrap();
+    assert_eq!(leader_policies.len(), 1);
+    assert_eq!(
+        leader_policies[0].get("home_region").and_then(|v| v.as_str()),
+        Some("eu-west-1")
+    );
+    assert_eq!(
+        leader_policies[0].get("policy_version").and_then(|v| v.as_u64()),
+        Some(2)
+    );
+    assert_eq!(
+        follower_policies, leader_policies,
+        "follower must update stale P1 to exact P2 via snapshot"
+    );
+    assert_forbidden_span_refused(
+        &dbs[f2_idx],
+        make_geo_span(0x803, "post_move_forbidden_acme", Some("acme")),
+        "post-install updated policy P2",
+    );
+
+    // Restart follower from disk and confirm P2 persisted durably.
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+
+    let reopened = TrajectDb::open(DbConfig::new(&f2_db_dir).with_region_id("us-east-1"))
+        .expect("reopen follower db after P1->P2");
+    assert_eq!(
+        reopened.list_geo_residency_policies().unwrap(),
+        leader_policies,
+        "reopened follower must retain updated P2 policy"
+    );
+    assert_forbidden_span_refused(
+        &reopened,
+        make_geo_span(0x804, "post_move_forbidden_acme_reopen", Some("acme")),
+        "post-restart updated policy P2",
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn test_geo_residency_snapshot_drop_if_exists_on_leader_without_policy_clears_follower() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_drop_if_exists_absent", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+    let f2_node_id = nodes[f2_idx].node_id();
+    let f2_db_dir = dir.join(format!("db_n{f2_node_id}_s0"));
+
+    // Partition f2 and give ONLY f2 a stale local policy for `acme` while the active quorum has
+    // zero geo-residency policies (simulating pre-upgrade skew across replicas).
+    nodes[f2_idx].set_partitioned(true);
+    dbs[f2_idx]
+        .query(GEO_POLICY_ACME_EU)
+        .expect("set local policy on follower f2");
+    assert_eq!(dbs[f2_idx].list_geo_residency_policies().unwrap().len(), 1);
+    assert!(
+        dbs[leader_idx].list_geo_residency_policies().unwrap().is_empty(),
+        "leader must hold no policy before DROP IF EXISTS"
+    );
+    assert_forbidden_span_refused(
+        &dbs[f2_idx],
+        make_geo_span(0x900, "pre_drop_if_exists_acme", Some("acme")),
+        "pre-drop-if-exists",
+    );
+
+    // Ensure leader's DROP timestamp is strictly later than f2's direct local SET.
+    std::thread::sleep(Duration::from_millis(5));
+    let r_drop = router
+        .propose_ddl_quorum(
+            0,
+            "DROP GEO RESIDENCY POLICY IF EXISTS 'acme'".to_string(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("propose DROP GEO RESIDENCY POLICY IF EXISTS on leader without policy");
+    let s_acme = make_geo_span(0x901, "post_drop_if_exists_acme", Some("acme"));
+    let r_span = router
+        .propose_span_batch_quorum(0, vec![s_acme], Duration::from_secs(5))
+        .expect("propose acme span after DROP IF EXISTS");
+    assert!(r_span.index > r_drop.index);
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r_span.index,
+        Duration::from_secs(15),
+        "DROP IF EXISTS on leader without policy snapshot catchup",
+    );
+
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted(), "follower halted");
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "unexpected follower apply error"
+    );
+    assert!(
+        dbs[f2_idx].list_geo_residency_policies().unwrap().is_empty(),
+        "follower must drop stale policy after receiving leader DROP IF EXISTS watermark"
+    );
+    dbs[f2_idx]
+        .ingest_spans(vec![make_geo_span(0x902, "after_drop_if_exists_ok", Some("acme"))])
+        .expect("follower must accept acme writes without restart after DROP IF EXISTS snapshot");
+
+    // Restart follower from disk and confirm the dropped policy stays gone.
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+
+    let reopened = TrajectDb::open(DbConfig::new(&f2_db_dir).with_region_id("us-east-1"))
+        .expect("reopen follower db after DROP IF EXISTS");
+    assert!(reopened.list_geo_residency_policies().unwrap().is_empty());
+    reopened
+        .ingest_spans(vec![make_geo_span(0x903, "reopen_drop_if_exists_ok", Some("acme"))])
+        .expect("reopened follower must continue accepting acme writes");
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_geo_residency_snapshot_from_leader_without_policy_preserves_follower_policy() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_preserve_local", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let f2_idx = (0..3).find(|&i| i != leader_idx).expect("follower");
+
+    // Partition f2 and configure policy P on f2 while the active quorum holds no policy and
+    // executes no DROP for `acme`.
+    nodes[f2_idx].set_partitioned(true);
+    dbs[f2_idx]
+        .query(GEO_POLICY_ACME_EU)
+        .expect("set local policy on follower f2");
+    assert_eq!(dbs[f2_idx].list_geo_residency_policies().unwrap().len(), 1);
+    assert!(dbs[leader_idx].list_geo_residency_policies().unwrap().is_empty());
+
+    let s_other = make_geo_span(0x950, "leader_no_policy_other", Some("us_co"));
+    let r_span = router
+        .propose_span_batch_quorum(0, vec![s_other], Duration::from_secs(5))
+        .expect("propose span on leader without policy");
+
+    compact_and_catchup_partitioned_follower(
+        &nodes,
+        f2_idx,
+        r_span.index,
+        Duration::from_secs(15),
+        "leader without policy snapshot catchup",
+    );
+
+    assert!(!dbs[f2_idx].is_multi_raft_apply_halted(), "follower halted");
+    assert!(
+        nodes[f2_idx].shard_status(0).unwrap().last_apply_error.is_none(),
+        "unexpected follower apply error"
+    );
+    // WITHOUT restart: follower keeps its local policy and continues refusing `acme` writes.
+    assert_eq!(
+        dbs[f2_idx].list_geo_residency_policies().unwrap().len(),
+        1,
+        "snapshot from leader without policy must preserve follower's unnamed local policy"
+    );
+    assert_forbidden_span_refused(
+        &dbs[f2_idx],
+        make_geo_span(0x951, "still_refused_without_restart", Some("acme")),
+        "post-install preserved local policy",
+    );
+    let audit_events = dbs[f2_idx]
+        .audit_logger()
+        .query_logs(100, Some("geo.residency.snapshot_merge"))
+        .expect("query snapshot merge audit events");
+    assert!(
+        audit_events.iter().any(|ev| {
+            ev.actor == "raft_snapshot"
+                && ev.resource.contains("local_kept_diff=1 [acme]")
+                && ev.resource.contains("GET /api/v1/cluster/geo/policies")
+                && ev.resource.contains("POST /api/v1/cluster/geo/policies")
+                && ev.resource.contains("apply_level >= 2")
+                && ev.resource.contains("DROP ... IF EXISTS")
+        }),
+        "expected raft_snapshot audit event naming preserved local policy: {audit_events:?}"
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_geo_residency_drop_without_if_exists_then_set_repairs_all_three_nodes() {
+    let (dir, nodes, dbs, router) =
+        spawn_three_node_geo_shard_with_router("geo_snap_drop_no_if_exists_set", "us-east-1");
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let other_indices: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
+    let f1_idx = other_indices[0];
+    let f2_idx = other_indices[1];
+    let f2_node_id = nodes[f2_idx].node_id();
+    let f2_db_dir = dir.join(format!("db_n{f2_node_id}_s0"));
+
+    // Simulate pre-upgrade skew where leader + f1 hold `acme` while f2 has no policy for `acme`.
+    dbs[leader_idx]
+        .query(GEO_POLICY_ACME_EU)
+        .expect("seed local policy on leader");
+    dbs[f1_idx]
+        .query(GEO_POLICY_ACME_EU)
+        .expect("seed local policy on f1");
+    assert!(dbs[f2_idx].list_geo_residency_policies().unwrap().is_empty());
+
+    // Partition f2 briefly while leader + f1 commit DROP (without IF EXISTS) immediately followed
+    // by SET, so when f2 rejoins and attempts DROP its local wall clock is strictly later than SET.
+    nodes[f2_idx].set_partitioned(true);
+    let r_drop = router
+        .propose_ddl_quorum(
+            0,
+            "DROP GEO RESIDENCY POLICY 'acme'".to_string(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("propose DROP GEO RESIDENCY POLICY without IF EXISTS on leader+f1");
+    let r_set = router
+        .propose_ddl_quorum(
+            0,
+            GEO_POLICY_ACME_EU.to_string(),
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("propose SET GEO RESIDENCY POLICY immediately after DROP");
+    assert!(r_set.index > r_drop.index);
+
+    let active_indices = [leader_idx, f1_idx];
+    let apply_deadline = Instant::now() + Duration::from_secs(15);
+    while !active_indices.iter().all(|&i| {
+        nodes[i]
+            .shard_status(0)
+            .is_ok_and(|st| st.last_applied >= r_set.index)
+    }) {
+        assert!(
+            Instant::now() < apply_deadline,
+            "active replicas did not apply SET at index {}",
+            r_set.index
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Ensure f2 attempts DROP at a strictly later timestamp than SET on the leader.
+    std::thread::sleep(Duration::from_millis(30));
+    nodes[f2_idx].set_partitioned(false);
+
+    // Wait for f2 to halt on DROP without IF EXISTS (recording the DROP watermark at r_drop.index
+    // with a later wall clock than SET).
+    let halt_deadline = Instant::now() + Duration::from_secs(10);
+    while !dbs[f2_idx].is_multi_raft_apply_halted() {
+        assert!(
+            Instant::now() < halt_deadline,
+            "f2 did not halt on DROP GEO RESIDENCY POLICY without IF EXISTS"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Let the halted applier retry at least twice (25 ms tick) before snapshot repair.
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(dbs[f2_idx].is_multi_raft_apply_halted());
+    assert!(dbs[f2_idx].list_geo_residency_policies().unwrap().is_empty());
+
+    // Compact active replicas so the leader sends a repair snapshot carrying the SET at r_set.index
+    // (above f2's applied index before install).
+    let mut snap_idx = u64::MAX;
+    for &i in &active_indices {
+        let sidx = nodes[i]
+            .force_compact_snapshot(0)
+            .expect("compact active replica snapshot for repair");
+        snap_idx = snap_idx.min(sidx);
+    }
+    assert!(snap_idx >= r_set.index);
+
+    crate::raft_snapshot::wait_follower_snapshot_installed(
+        &nodes,
+        &active_indices,
+        0,
+        &nodes[f2_idx],
+        snap_idx,
+        r_set.index,
+        Duration::from_secs(15),
+        "repair halted follower after DROP without IF EXISTS then SET",
+    );
+
+    // All three servers must now be unhalted, hold `acme`, and refuse forbidden `acme` writes.
+    for (idx, db) in dbs.iter().enumerate() {
+        assert!(!db.is_multi_raft_apply_halted(), "node {idx} still halted");
+        assert!(
+            nodes[idx].shard_status(0).unwrap().last_apply_error.is_none(),
+            "unexpected apply error on node {idx}"
+        );
+        assert_eq!(
+            db.list_geo_residency_policies().unwrap().len(),
+            1,
+            "node {idx} must hold the acme geo-residency policy after repair"
+        );
+        assert_forbidden_span_refused(
+            db,
+            make_geo_span(0x980 + idx as u64, "after_drop_set_repair", Some("acme")),
+            &format!("node {idx} post-repair policy check"),
+        );
+    }
+
+    for n in &nodes {
+        n.stop();
+    }
+    drop(dbs);
+    drop(nodes);
+
+    let reopened = TrajectDb::open(DbConfig::new(&f2_db_dir).with_region_id("us-east-1"))
+        .expect("reopen repaired follower db");
+    assert_eq!(reopened.list_geo_residency_policies().unwrap().len(), 1);
+    assert_forbidden_span_refused(
+        &reopened,
+        make_geo_span(0x990, "after_drop_set_repair_reopen", Some("acme")),
+        "reopened follower post-repair policy check",
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}

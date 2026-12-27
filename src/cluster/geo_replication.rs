@@ -1367,9 +1367,42 @@ fn decode_hex_32(hex: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
+/// Maximum number of `last_change` entries retained for tenants that currently have no active
+/// geo-residency policy (drop watermarks). Active policies are never evicted from `last_change`.
+const MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES: usize = 10_000;
+
+/// Snapshot payload for tenant geo-residency state carried by Multi-Raft snapshots:
+/// active policies plus per-tenant `(raft_log_index, updated_unix_ns)` change watermarks
+/// (including dropped tenants).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GeoResidencySnapshot {
+    pub(crate) policies: Vec<GeoResidencyPolicy>,
+    pub(crate) last_change: BTreeMap<String, (Option<u64>, u64)>,
+}
+
+impl GeoResidencySnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.policies.is_empty() && self.last_change.is_empty()
+    }
+}
+
+/// Summary returned by [`GeoResidencyRegistry::merge_snapshot_persisting`] describing the merged
+/// policy set and any differences between the local merged view and the incoming snapshot copy.
+#[derive(Debug, Clone)]
+pub(crate) struct GeoSnapshotMergeOutcome {
+    pub(crate) merged_policies: Vec<GeoResidencyPolicy>,
+    pub(crate) has_last_change: bool,
+    pub(crate) changed_or_removed: Vec<String>,
+    pub(crate) local_kept_diff: Vec<String>,
+    pub(crate) kept_diff_from_copy: bool,
+}
+
 #[derive(Clone)]
 struct GeoRegistryInner {
     policies: BTreeMap<String, GeoResidencyPolicy>,
+    /// Per-tenant latest mutation watermark: `tenant_id -> (raft_log_index, unix_ns)`.
+    /// Populated by every SET and DROP (including DROP of an absent tenant).
+    last_change: BTreeMap<String, (Option<u64>, u64)>,
     violations: VecDeque<GeoViolationEvent>,
     chain_anchor_hash: [u8; 32],
     last_audit_hash: [u8; 32],
@@ -1378,15 +1411,211 @@ struct GeoRegistryInner {
     key_ring: Option<KeyRing>,
 }
 
-fn serialize_geo_registry_with_eviction(
+pub(crate) fn encode_geo_last_change_json(
+    last_change: &BTreeMap<String, (Option<u64>, u64)>,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    for (tenant, &(raft_idx, ts_ns)) in last_change {
+        let mut entry = BTreeMap::new();
+        if let Some(idx) = raft_idx {
+            entry.insert("raft_index".into(), u64_to_json_int(idx));
+        }
+        entry.insert("ts_ns".into(), u64_to_json_int(ts_ns));
+        m.insert(tenant.clone(), JsonValue::Object(entry));
+    }
+    JsonValue::Object(m)
+}
+
+pub(crate) fn decode_geo_last_change_json(
+    raw: &JsonValue,
+    what: &str,
+) -> Result<BTreeMap<String, (Option<u64>, u64)>> {
+    let obj = raw.as_object().ok_or_else(|| {
+        DbError::Corruption(format!("{what} field 'last_change' is not an object"))
+    })?;
+    let mut out = BTreeMap::new();
+    for (raw_tenant, val) in obj {
+        let tenant = validate_tenant_id(raw_tenant)?;
+        let entry = val.as_object().ok_or_else(|| {
+            DbError::Corruption(format!(
+                "{what} last_change entry for tenant '{tenant}' is not an object"
+            ))
+        })?;
+        let raft_index = match entry.get("raft_index") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "{what} last_change raft_index for tenant '{tenant}' must be a non-negative integer"
+                ))
+            })?),
+        };
+        let ts_ns = entry
+            .get("ts_ns")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "{what} last_change ts_ns for tenant '{tenant}' must be a non-negative integer"
+                ))
+            })?;
+        if out.insert(tenant.clone(), (raft_index, ts_ns)).is_some() {
+            return Err(DbError::Corruption(format!(
+                "{what} carries duplicate last_change entry for tenant '{tenant}'"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_geo_policy_map(
+    policies: Vec<GeoResidencyPolicy>,
+) -> Result<BTreeMap<String, GeoResidencyPolicy>> {
+    let mut next_policies = BTreeMap::new();
+    for mut policy in policies {
+        policy.tenant_id = validate_tenant_id(&policy.tenant_id)?;
+        policy.mode = policy.mode.normalize()?;
+        if policy.policy_version == 0 {
+            policy.policy_version = 1;
+        }
+        if next_policies.contains_key(&policy.tenant_id) {
+            return Err(DbError::Corruption(format!(
+                "duplicate geo-residency policy for tenant '{}'",
+                policy.tenant_id
+            )));
+        }
+        next_policies.insert(policy.tenant_id.clone(), policy);
+    }
+    Ok(next_policies)
+}
+
+fn normalize_geo_last_change_map(
+    last_change: BTreeMap<String, (Option<u64>, u64)>,
+) -> Result<BTreeMap<String, (Option<u64>, u64)>> {
+    let mut out = BTreeMap::new();
+    for (raw_tenant, val) in last_change {
+        let tenant = validate_tenant_id(&raw_tenant)?;
+        if out.insert(tenant.clone(), val).is_some() {
+            return Err(DbError::Corruption(format!(
+                "duplicate geo-residency last_change entry for tenant '{tenant}'"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// Compare two normalized geo-residency policies by their effective rule only:
+/// `mode` (including regions), `require_tls`, and sorted `compliance_tags` (ignoring
+/// `created_ns`, `updated_ns`, and `policy_version`).
+fn geo_policy_rule_eq(a: &GeoResidencyPolicy, b: &GeoResidencyPolicy) -> bool {
+    if a.mode != b.mode || a.require_tls != b.require_tls {
+        return false;
+    }
+    if a.compliance_tags.len() != b.compliance_tags.len() {
+        return false;
+    }
+    if a.compliance_tags == b.compliance_tags {
+        return true;
+    }
+    let mut a_tags = a.compliance_tags.clone();
+    let mut b_tags = b.compliance_tags.clone();
+    a_tags.sort();
+    b_tags.sort();
+    a_tags == b_tags
+}
+
+fn geo_policy_opt_rule_eq(
+    a: Option<&GeoResidencyPolicy>,
+    b: Option<&GeoResidencyPolicy>,
+) -> bool {
+    match (a, b) {
+        (Some(pa), Some(pb)) => geo_policy_rule_eq(pa, pb),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Retain at most `max_dropped` `last_change` entries for tenants that have no active policy,
+/// dropping the oldest timestamps first and keeping `keep_last` (the mark just written) last.
+fn enforce_dropped_last_change_cap(
+    state: &mut GeoRegistryInner,
+    max_dropped: usize,
+    keep_last: Option<&str>,
+) {
+    let mut dropped: Vec<(bool, u64, Option<u64>, String)> = state
+        .last_change
+        .iter()
+        .filter(|(k, _)| !state.policies.contains_key(*k))
+        .map(|(k, &(idx, ts))| (keep_last == Some(k.as_str()), ts, idx, k.clone()))
+        .collect();
+    if dropped.len() <= max_dropped {
+        return;
+    }
+    dropped.sort();
+    let to_remove = dropped.len() - max_dropped;
+    for (_, _, _, tenant) in dropped.into_iter().take(to_remove) {
+        state.last_change.remove(&tenant);
+    }
+}
+
+/// Evict the oldest quarter (at least one) by timestamp of `last_change` marks matching
+/// `has_policy`, excluding `keep_last`. Returns `true` if at least one entry was removed.
+fn evict_oldest_last_change_group(
+    state: &mut GeoRegistryInner,
+    has_policy: bool,
+    keep_last: Option<&str>,
+) -> bool {
+    let mut entries: Vec<(u64, Option<u64>, String)> = state
+        .last_change
+        .iter()
+        .filter(|(k, _)| {
+            keep_last != Some(k.as_str()) && state.policies.contains_key(*k) == has_policy
+        })
+        .map(|(k, &(idx, ts))| (ts, idx, k.clone()))
+        .collect();
+    if entries.is_empty() {
+        return false;
+    }
+    entries.sort();
+    let evict_count = (entries.len() / 4).max(1);
+    for (_, _, tenant) in entries.into_iter().take(evict_count) {
+        state.last_change.remove(&tenant);
+    }
+    true
+}
+
+/// Evict `last_change` marks when `TGEO01` exceeds `max_bytes`:
+/// 1. marks of tenants with an active policy (oldest timestamp first, excluding `keep_last`);
+/// 2. DROP marks of tenants without a policy (oldest timestamp first, excluding `keep_last`);
+/// 3. `keep_last` (the mark just written), last of all.
+fn evict_last_change_marks_for_size(
+    state: &mut GeoRegistryInner,
+    keep_last: Option<&str>,
+) -> bool {
+    if evict_oldest_last_change_group(state, true, keep_last) {
+        return true;
+    }
+    if evict_oldest_last_change_group(state, false, keep_last) {
+        return true;
+    }
+    if let Some(tenant) = keep_last
+        && state.last_change.remove(tenant).is_some()
+    {
+        return true;
+    }
+    false
+}
+
+fn serialize_geo_registry_with_eviction_max_bytes(
     state: &mut GeoRegistryInner,
     violations_blocked: u64,
+    max_bytes: usize,
+    keep_last: Option<&str>,
 ) -> Result<Vec<u8>> {
     while state.violations.len() > MAX_VIOLATION_AUDIT_ENTRIES {
         if let Some(evicted) = state.violations.pop_front() {
             state.chain_anchor_hash = evicted.entry_hash;
         }
     }
+    enforce_dropped_last_change_cap(state, MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES, keep_last);
     loop {
         let mut root = BTreeMap::new();
         root.insert("format".into(), JsonValue::String("TGEO01".into()));
@@ -1407,6 +1636,12 @@ fn serialize_geo_registry_with_eviction(
             "policies".into(),
             JsonValue::Array(state.policies.values().map(|p| p.to_json()).collect()),
         );
+        if !state.last_change.is_empty() {
+            root.insert(
+                "last_change".into(),
+                encode_geo_last_change_json(&state.last_change),
+            );
+        }
         root.insert(
             "violations".into(),
             JsonValue::Array(state.violations.iter().map(|v| v.to_json()).collect()),
@@ -1417,11 +1652,13 @@ fn serialize_geo_registry_with_eviction(
             TGEO_AEAD_AAD,
             &plaintext,
             state.key_ring.as_ref(),
-            MAX_GEO_CATALOG_BYTES,
+            max_bytes,
         );
         zeroize_bytes(&mut plaintext);
         match sealed_res {
             Ok(sealed) => return Ok(sealed),
+            Err(DbError::PayloadTooLarge(_))
+                if evict_last_change_marks_for_size(state, keep_last) => {}
             Err(DbError::PayloadTooLarge(_)) if !state.violations.is_empty() => {
                 // Evict oldest audit entries and advance chain_anchor_hash so TGEO01 stays bounded
                 // without ever breaking cryptographic hash-chain continuity!
@@ -1444,6 +1681,7 @@ pub struct GeoResidencyRegistry {
     catalog_path: Option<PathBuf>,
     violations_blocked: AtomicU64,
     policy_gen: AtomicU64,
+    max_catalog_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl fmt::Debug for GeoResidencyRegistry {
@@ -1476,6 +1714,7 @@ impl GeoResidencyRegistry {
         Self {
             inner: RwLock::new(GeoRegistryInner {
                 policies: BTreeMap::new(),
+                last_change: BTreeMap::new(),
                 violations: VecDeque::new(),
                 chain_anchor_hash: GEO_AUDIT_GENESIS_HASH,
                 last_audit_hash: GEO_AUDIT_GENESIS_HASH,
@@ -1486,7 +1725,27 @@ impl GeoResidencyRegistry {
             catalog_path: None,
             violations_blocked: AtomicU64::new(0),
             policy_gen: AtomicU64::new(1),
+            max_catalog_bytes: std::sync::atomic::AtomicUsize::new(MAX_GEO_CATALOG_BYTES),
         }
+    }
+
+    fn serialize_with_eviction(
+        &self,
+        state: &mut GeoRegistryInner,
+        keep_last: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        serialize_geo_registry_with_eviction_max_bytes(
+            state,
+            self.violations_blocked.load(AtomicOrdering::Relaxed),
+            self.max_catalog_bytes.load(AtomicOrdering::Relaxed),
+            keep_last,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_catalog_bytes_for_test(&self, max_bytes: usize) {
+        self.max_catalog_bytes
+            .store(max_bytes, AtomicOrdering::Relaxed);
     }
 
     /// Open or create a durable `TGEO01` residency catalog at `catalog_path` with optional KMS
@@ -1524,6 +1783,10 @@ impl GeoResidencyRegistry {
                     policies.insert(pol.tenant_id.clone(), pol);
                 }
             }
+            let last_change = match root.get("last_change") {
+                Some(raw) => decode_geo_last_change_json(raw, "TGEO01")?,
+                None => BTreeMap::new(),
+            };
             let mut violations = VecDeque::new();
             let mut expected_prev = chain_anchor_hash;
             let mut max_seq = 0u64;
@@ -1558,24 +1821,33 @@ impl GeoResidencyRegistry {
                 .unwrap_or(max_seq.saturating_add(1))
                 .max(max_seq.saturating_add(1));
 
+            let mut loaded = GeoRegistryInner {
+                policies,
+                last_change,
+                violations,
+                chain_anchor_hash,
+                last_audit_hash: expected_prev,
+                next_audit_seq,
+                default_deny_unregistered: default_deny,
+                key_ring,
+            };
+            enforce_dropped_last_change_cap(
+                &mut loaded,
+                MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+                None,
+            );
             Ok(Self {
-                inner: RwLock::new(GeoRegistryInner {
-                    policies,
-                    violations,
-                    chain_anchor_hash,
-                    last_audit_hash: expected_prev,
-                    next_audit_seq,
-                    default_deny_unregistered: default_deny,
-                    key_ring,
-                }),
+                inner: RwLock::new(loaded),
                 catalog_path: Some(path),
                 violations_blocked: AtomicU64::new(total_blocked),
                 policy_gen: AtomicU64::new(1),
+                max_catalog_bytes: std::sync::atomic::AtomicUsize::new(MAX_GEO_CATALOG_BYTES),
             })
         } else {
             let reg = Self {
                 inner: RwLock::new(GeoRegistryInner {
                     policies: BTreeMap::new(),
+                    last_change: BTreeMap::new(),
                     violations: VecDeque::new(),
                     chain_anchor_hash: GEO_AUDIT_GENESIS_HASH,
                     last_audit_hash: GEO_AUDIT_GENESIS_HASH,
@@ -1586,6 +1858,7 @@ impl GeoResidencyRegistry {
                 catalog_path: Some(path),
                 violations_blocked: AtomicU64::new(0),
                 policy_gen: AtomicU64::new(1),
+                max_catalog_bytes: std::sync::atomic::AtomicUsize::new(MAX_GEO_CATALOG_BYTES),
             };
             reg.save()?;
             Ok(reg)
@@ -1604,10 +1877,7 @@ impl GeoResidencyRegistry {
         let mut staged = g.clone();
         staged.key_ring = Some(key_ring);
         if let Some(ref path) = self.catalog_path {
-            let sealed = serialize_geo_registry_with_eviction(
-                &mut staged,
-                self.violations_blocked.load(AtomicOrdering::Relaxed),
-            )?;
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
             atomic_write_file_0600(path, &sealed)?;
         }
         *g = staged;
@@ -1635,6 +1905,27 @@ impl GeoResidencyRegistry {
             .unwrap_or(true)
     }
 
+    /// Return whether at least one `last_change` watermark is recorded.
+    pub(crate) fn has_last_change(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| !g.last_change.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// Export active policies (sorted by `tenant_id`) and the `last_change` watermark map
+    /// atomically under one read lock for Multi-Raft snapshot replication.
+    pub(crate) fn export_snapshot(&self) -> Result<GeoResidencySnapshot> {
+        let g = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(GeoResidencySnapshot {
+            policies: g.policies.values().cloned().collect(),
+            last_change: g.last_change.clone(),
+        })
+    }
+
     /// Configure whether tenants without an explicit registered policy are denied (default `true`).
     /// Validates and persists `TGEO01` BEFORE mutating in-memory state.
     pub fn set_default_deny_unregistered(&self, deny: bool) -> Result<()> {
@@ -1645,10 +1936,7 @@ impl GeoResidencyRegistry {
         let mut staged = g.clone();
         staged.default_deny_unregistered = deny;
         if let Some(ref path) = self.catalog_path {
-            let sealed = serialize_geo_registry_with_eviction(
-                &mut staged,
-                self.violations_blocked.load(AtomicOrdering::Relaxed),
-            )?;
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
             atomic_write_file_0600(path, &sealed)?;
         }
         *g = staged;
@@ -1662,6 +1950,7 @@ impl GeoResidencyRegistry {
         policy.tenant_id = validate_tenant_id(&policy.tenant_id)?;
         policy.mode = policy.mode.normalize()?;
         let now = now_unix_nanos();
+        let raft_index = crate::cluster::multi_raft::current_raft_apply_entry().map(|(_, idx)| idx);
         let mut g = self
             .inner
             .write()
@@ -1680,11 +1969,11 @@ impl GeoResidencyRegistry {
         }
         policy.updated_ns = now;
         staged.policies.insert(policy.tenant_id.clone(), policy.clone());
+        staged
+            .last_change
+            .insert(policy.tenant_id.clone(), (raft_index, now));
         if let Some(ref path) = self.catalog_path {
-            let sealed = serialize_geo_registry_with_eviction(
-                &mut staged,
-                self.violations_blocked.load(AtomicOrdering::Relaxed),
-            )?;
+            let sealed = self.serialize_with_eviction(&mut staged, Some(&policy.tenant_id))?;
             atomic_write_file_0600(path, &sealed)?;
         }
         *g = staged;
@@ -1692,28 +1981,331 @@ impl GeoResidencyRegistry {
         Ok(policy)
     }
 
-    /// Remove a tenant's geo-residency policy and persist `TGEO01` BEFORE mutating in-memory state.
+    /// Remove a tenant's geo-residency policy, record the `last_change` drop watermark when the
+    /// registry is disk-backed (even when no policy existed, keeping return value `false`), and
+    /// persist `TGEO01` BEFORE mutating in-memory state.
     pub fn remove_policy(&self, tenant_id: &str) -> Result<bool> {
         let canonical = tenant_id.trim().to_ascii_lowercase();
+        let now = now_unix_nanos();
+        let raft_index = crate::cluster::multi_raft::current_raft_apply_entry().map(|(_, idx)| idx);
         let mut g = self
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if !g.policies.contains_key(&canonical) {
-            return Ok(false);
+        let existed = g.policies.contains_key(&canonical);
+        if !existed {
+            if self.catalog_path.is_none() || validate_tenant_id(&canonical).is_err() {
+                return Ok(false);
+            }
+            if raft_index.is_some()
+                && g.last_change
+                    .get(&canonical)
+                    .is_some_and(|(idx, _)| *idx == raft_index)
+            {
+                return Ok(false);
+            }
         }
         let mut staged = g.clone();
         staged.policies.remove(&canonical);
+        staged.last_change.insert(canonical.clone(), (raft_index, now));
+        enforce_dropped_last_change_cap(
+            &mut staged,
+            MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+            Some(&canonical),
+        );
         if let Some(ref path) = self.catalog_path {
-            let sealed = serialize_geo_registry_with_eviction(
-                &mut staged,
-                self.violations_blocked.load(AtomicOrdering::Relaxed),
-            )?;
+            let sealed = self.serialize_with_eviction(&mut staged, Some(&canonical))?;
+            atomic_write_file_0600(path, &sealed)?;
+        }
+        *g = staged;
+        if existed {
+            self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        }
+        Ok(existed)
+    }
+
+    /// Remove a tenant's geo-residency policy and record its `last_change` watermark, optionally
+    /// attaching a durable `TGEO01` path and KMS [`KeyRing`] in one atomic write.
+    pub(crate) fn remove_policy_persisting(
+        &mut self,
+        tenant_id: &str,
+        override_default_deny: Option<bool>,
+        attach_disk: Option<(PathBuf, Option<KeyRing>)>,
+    ) -> Result<(bool, bool)> {
+        let canonical = tenant_id.trim().to_ascii_lowercase();
+        let now = now_unix_nanos();
+        let raft_index = crate::cluster::multi_raft::current_raft_apply_entry().map(|(_, idx)| idx);
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let existed = g.policies.contains_key(&canonical);
+        if !existed {
+            if validate_tenant_id(&canonical).is_err() {
+                return Ok((false, false));
+            }
+            if raft_index.is_some()
+                && g.last_change
+                    .get(&canonical)
+                    .is_some_and(|(idx, _)| *idx == raft_index)
+            {
+                return Ok((false, false));
+            }
+        }
+        let mut staged = g.clone();
+        if let Some(deny) = override_default_deny {
+            staged.default_deny_unregistered = deny;
+        }
+        staged.policies.remove(&canonical);
+        staged.last_change.insert(canonical.clone(), (raft_index, now));
+        enforce_dropped_last_change_cap(
+            &mut staged,
+            MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+            Some(&canonical),
+        );
+        let mut attached = false;
+        if let Some(ref path) = self.catalog_path {
+            let sealed = self.serialize_with_eviction(&mut staged, Some(&canonical))?;
+            atomic_write_file_0600(path, &sealed)?;
+        } else if let Some((path, key_ring)) = attach_disk {
+            staged.key_ring = key_ring;
+            let sealed = self.serialize_with_eviction(&mut staged, Some(&canonical))?;
+            atomic_write_file_0600(&path, &sealed)?;
+            self.catalog_path = Some(path);
+            attached = true;
+        }
+        let gen_changed = existed || staged.default_deny_unregistered != g.default_deny_unregistered;
+        *g = staged;
+        if gen_changed {
+            self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        }
+        Ok((existed, attached))
+    }
+
+    /// Atomically replace the full set of tenant geo-residency policies, preserving
+    /// `default_deny_unregistered`, violation audit chain continuity, and counters.
+    /// Validates and persists `TGEO01` BEFORE mutating in-memory state.
+    pub fn replace_policies(&self, policies: Vec<GeoResidencyPolicy>) -> Result<()> {
+        let next_policies = normalize_geo_policy_map(policies)?;
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut staged = g.clone();
+        staged.policies = next_policies;
+        if let Some(ref path) = self.catalog_path {
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
             atomic_write_file_0600(path, &sealed)?;
         }
         *g = staged;
         self.policy_gen.fetch_add(1, AtomicOrdering::Release);
-        Ok(true)
+        Ok(())
+    }
+
+    /// Merge a Multi-Raft snapshot's geo-residency policies and `last_change` watermarks into this
+    /// registry per tenant and persist `TGEO01` atomically before mutating in-memory state.
+    ///
+    /// Merge rule per tenant named by the copy (either in `snapshot.policies` or in
+    /// `snapshot.last_change`), with `applied_index_before` (`a`) being this server's applied Raft
+    /// log index before the snapshot install:
+    /// - when the effective rule is identical on both sides, take the copy's entry except when the
+    ///   local Raft log index is `<= a` and higher than the copy's index (or the copy has none);
+    /// - otherwise:
+    ///   1. copy index `> a` -> copy wins (this server has not applied that change yet);
+    ///   2. both sides have a Raft log index -> higher wins (tie goes to the copy);
+    ///   3. else later timestamp wins (tie goes to the copy);
+    /// - tenants not named by the copy remain untouched (including their stored watermarks).
+    pub(crate) fn merge_snapshot_persisting(
+        &mut self,
+        snapshot: GeoResidencySnapshot,
+        applied_index_before: u64,
+        override_default_deny: Option<bool>,
+        attach_disk_if_non_empty: Option<(PathBuf, Option<KeyRing>)>,
+    ) -> Result<(GeoSnapshotMergeOutcome, bool)> {
+        let copy_policies = normalize_geo_policy_map(snapshot.policies)?;
+        let copy_last_change = normalize_geo_last_change_map(snapshot.last_change)?;
+
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut staged = g.clone();
+        if let Some(deny) = override_default_deny {
+            staged.default_deny_unregistered = deny;
+        }
+        let before_policies = staged.policies.clone();
+
+        let named_tenants: BTreeSet<String> = copy_policies
+            .keys()
+            .chain(copy_last_change.keys())
+            .cloned()
+            .collect();
+
+        for tenant in &named_tenants {
+            let copy_pol = copy_policies.get(tenant);
+            let copy_lc = copy_last_change.get(tenant).copied();
+            let (copy_idx, copy_ts) = match (copy_lc, copy_pol) {
+                (Some((idx, ts)), _) => (idx, ts),
+                (None, Some(p)) => (None, p.updated_ns),
+                (None, None) => unreachable!("tenant in named_tenants must appear in copy"),
+            };
+
+            let local_pol = staged.policies.get(tenant);
+            let local_lc = staged.last_change.get(tenant).copied();
+            let (local_idx, local_ts) = match (local_lc, local_pol) {
+                (Some((idx, ts)), _) => (idx, ts),
+                (None, Some(p)) => (None, p.updated_ns),
+                (None, None) => (None, 0),
+            };
+
+            let copy_wins = if local_lc.is_none() && local_pol.is_none() {
+                true
+            } else if geo_policy_opt_rule_eq(local_pol, copy_pol) {
+                !local_idx.is_some_and(|li| {
+                    li <= applied_index_before && copy_idx.is_none_or(|ci| li > ci)
+                })
+            } else if copy_idx.is_some_and(|ci| ci > applied_index_before) {
+                true
+            } else {
+                match (local_idx, copy_idx) {
+                    (Some(li), Some(ci)) => ci >= li,
+                    _ => copy_ts >= local_ts,
+                }
+            };
+
+            if copy_wins {
+                match copy_pol {
+                    Some(p) => {
+                        staged.policies.insert(tenant.clone(), p.clone());
+                    }
+                    None => {
+                        staged.policies.remove(tenant);
+                    }
+                }
+                match copy_lc {
+                    Some(lc) => {
+                        staged.last_change.insert(tenant.clone(), lc);
+                    }
+                    None => {
+                        staged.last_change.remove(tenant);
+                    }
+                }
+            }
+        }
+
+        enforce_dropped_last_change_cap(
+            &mut staged,
+            MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+            None,
+        );
+
+        let all_policy_tenants: BTreeSet<&String> = before_policies
+            .keys()
+            .chain(staged.policies.keys())
+            .chain(copy_policies.keys())
+            .collect();
+        let mut changed_or_removed = Vec::new();
+        let mut local_kept_diff = Vec::new();
+        for tenant in all_policy_tenants {
+            let before = before_policies.get(tenant);
+            let after = staged.policies.get(tenant);
+            let copy = copy_policies.get(tenant);
+            if !geo_policy_opt_rule_eq(after, before) {
+                changed_or_removed.push(tenant.clone());
+            }
+            if !geo_policy_opt_rule_eq(after, copy) {
+                local_kept_diff.push(tenant.clone());
+            }
+        }
+        let kept_diff_from_copy = !local_kept_diff.is_empty()
+            || staged.policies != copy_policies
+            || staged.last_change != copy_last_change;
+
+        let state_changed = staged.policies != g.policies
+            || staged.last_change != g.last_change
+            || staged.default_deny_unregistered != g.default_deny_unregistered;
+        let has_any_state = !staged.policies.is_empty() || !staged.last_change.is_empty();
+
+        let mut attached = false;
+        if let Some(ref path) = self.catalog_path {
+            if state_changed || override_default_deny.is_some() {
+                let sealed = self.serialize_with_eviction(&mut staged, None)?;
+                atomic_write_file_0600(path, &sealed)?;
+            }
+        } else if has_any_state
+            && let Some((path, key_ring)) = attach_disk_if_non_empty
+        {
+            staged.key_ring = key_ring;
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
+            atomic_write_file_0600(&path, &sealed)?;
+            self.catalog_path = Some(path);
+            attached = true;
+        }
+
+        let merged_policies: Vec<GeoResidencyPolicy> = staged.policies.values().cloned().collect();
+        let has_last_change = !staged.last_change.is_empty();
+        let gen_changed = staged.policies != g.policies
+            || staged.default_deny_unregistered != g.default_deny_unregistered;
+        *g = staged;
+        if gen_changed {
+            self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        }
+        Ok((
+            GeoSnapshotMergeOutcome {
+                merged_policies,
+                has_last_change,
+                changed_or_removed,
+                local_kept_diff,
+                kept_diff_from_copy,
+            },
+            attached,
+        ))
+    }
+
+    /// Test helper: inspect the current `last_change` map.
+    #[cfg(test)]
+    pub(crate) fn last_change_for_test(&self) -> BTreeMap<String, (Option<u64>, u64)> {
+        self.inner
+            .read()
+            .map(|g| g.last_change.clone())
+            .unwrap_or_default()
+    }
+
+    /// Test helper: seed fixed policy and `last_change` entries directly (and persist if
+    /// disk-backed) without depending on wall-clock timestamps.
+    #[cfg(test)]
+    pub(crate) fn seed_snapshot_state_for_test(
+        &mut self,
+        policies: Vec<GeoResidencyPolicy>,
+        last_change: BTreeMap<String, (Option<u64>, u64)>,
+        attach_disk: Option<(PathBuf, Option<KeyRing>)>,
+    ) -> Result<()> {
+        let next_policies = normalize_geo_policy_map(policies)?;
+        let next_lc = normalize_geo_last_change_map(last_change)?;
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut staged = g.clone();
+        staged.policies = next_policies;
+        staged.last_change = next_lc;
+        enforce_dropped_last_change_cap(
+            &mut staged,
+            MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+            None,
+        );
+        if let Some(ref path) = self.catalog_path {
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
+            atomic_write_file_0600(path, &sealed)?;
+        } else if let Some((path, key_ring)) = attach_disk {
+            staged.key_ring = key_ring;
+            let sealed = self.serialize_with_eviction(&mut staged, None)?;
+            atomic_write_file_0600(&path, &sealed)?;
+            self.catalog_path = Some(path);
+        }
+        *g = staged;
+        self.policy_gen.fetch_add(1, AtomicOrdering::Release);
+        Ok(())
     }
 
     /// Lookup a tenant's registered geo-residency policy (canonical case-insensitive lookup).
@@ -2286,10 +2878,7 @@ impl GeoResidencyRegistry {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let sealed = serialize_geo_registry_with_eviction(
-            &mut g,
-            self.violations_blocked.load(AtomicOrdering::Relaxed),
-        )?;
+        let sealed = self.serialize_with_eviction(&mut g, None)?;
         atomic_write_file_0600(path, &sealed)
     }
 }
@@ -14380,5 +14969,407 @@ mod tests {
         drop(db_b);
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn geo_registry_last_change_drop_absent_cap_eviction_and_v1132_roundtrip() {
+        let dir = tra85_dir("geo_last_change_v1132");
+        let path = dir.join("geo_residency.tgeo");
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+
+        // 1. SET records Raft index when inside Raft apply and None outside.
+        //    DROP of an absent tenant records last_change and still returns Ok(false).
+        {
+            let reg = GeoResidencyRegistry::open(&path, None).unwrap();
+            let p_acme = GeoResidencyPolicy::strict_pinned("acme", us.clone(), vec![us.clone()]).unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 11, || {
+                reg.upsert_policy(p_acme.clone()).unwrap();
+            });
+            let p_beta = GeoResidencyPolicy::strict_pinned("beta", eu.clone(), vec![eu.clone()]).unwrap();
+            reg.upsert_policy(p_beta.clone()).unwrap();
+
+            let removed = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 12, || {
+                reg.remove_policy("never_existed").unwrap()
+            });
+            assert!(!removed, "remove_policy on absent tenant must still return false");
+
+            let lc = reg.last_change_for_test();
+            assert_eq!(lc.get("acme").map(|v| v.0), Some(Some(11)));
+            assert_eq!(lc.get("beta").map(|v| v.0), Some(None));
+            assert_eq!(lc.get("never_existed").map(|v| v.0), Some(Some(12)));
+        }
+
+        // Reopen from disk and confirm last_change persisted cleanly.
+        {
+            let reg = GeoResidencyRegistry::open(&path, None).unwrap();
+            let lc = reg.last_change_for_test();
+            assert_eq!(lc.get("acme").map(|v| v.0), Some(Some(11)));
+            assert_eq!(lc.get("beta").map(|v| v.0), Some(None));
+            assert_eq!(lc.get("never_existed").map(|v| v.0), Some(Some(12)));
+        }
+
+        // 2. v1.13.2 roundtrip: a TGEO01 file with "last_change", opened by v1.13.2 code
+        //    (which reads known keys by name and ignores "last_change") and written again
+        //    without "last_change": the policies stay intact on reopen.
+        {
+            let raw = fs::read(&path).unwrap();
+            let pt = unseal_state_file(
+                TGEO_CATALOG_MAGIC,
+                TGEO_AEAD_AAD,
+                &raw,
+                None,
+                MAX_GEO_CATALOG_BYTES,
+            )
+            .unwrap();
+            let parsed = json::parse(std::str::from_utf8(&pt).unwrap()).unwrap();
+            assert!(
+                parsed.get("last_change").is_some(),
+                "new build must persist last_change key in TGEO01"
+            );
+            // Re-serialize exactly as v1.13.2 does (without "last_change").
+            let mut v1132_root = BTreeMap::new();
+            for key in [
+                "format",
+                "default_deny_unregistered",
+                "chain_anchor_hash",
+                "next_audit_seq",
+                "violations_blocked",
+                "policies",
+                "violations",
+            ] {
+                if let Some(val) = parsed.get(key) {
+                    v1132_root.insert(key.to_string(), val.clone());
+                }
+            }
+            let v1132_pt = JsonValue::Object(v1132_root)
+                .to_canonical_string()
+                .into_bytes();
+            let v1132_sealed = seal_state_file(
+                TGEO_CATALOG_MAGIC,
+                TGEO_AEAD_AAD,
+                &v1132_pt,
+                None,
+                MAX_GEO_CATALOG_BYTES,
+            )
+            .unwrap();
+            atomic_write_file_0600(&path, &v1132_sealed).unwrap();
+
+            let reopened = GeoResidencyRegistry::open(&path, None).unwrap();
+            let pols = reopened.list_policies().unwrap();
+            assert_eq!(pols.len(), 2, "policies must stay after v1.13.2 rewrite");
+            assert!(reopened.get_policy("acme").unwrap().is_some());
+            assert!(reopened.get_policy("beta").unwrap().is_some());
+            assert!(
+                reopened.last_change_for_test().is_empty(),
+                "rewritten v1.13.2 file has no last_change key"
+            );
+        }
+
+        // 3. 10,000 cap on dropped last_change entries keeps the newest 10,000 while never
+        //    evicting active policies' last_change entries.
+        {
+            let cap_path = dir.join("geo_cap.tgeo");
+            let mut reg = GeoResidencyRegistry::open(&cap_path, None).unwrap();
+            let active_a =
+                GeoResidencyPolicy::strict_pinned("active_a", us.clone(), vec![us.clone()]).unwrap();
+            let active_b =
+                GeoResidencyPolicy::strict_pinned("active_b", eu.clone(), vec![eu.clone()]).unwrap();
+            let mut lc = BTreeMap::new();
+            lc.insert("active_a".to_string(), (Some(1), 100));
+            lc.insert("active_b".to_string(), (Some(2), 200));
+            for i in 1u64..=10_050u64 {
+                lc.insert(format!("drop_{i:05}"), (Some(i), 1_000 + i));
+            }
+            reg.seed_snapshot_state_for_test(vec![active_a, active_b], lc, None)
+                .unwrap();
+
+            let reopened = GeoResidencyRegistry::open(&cap_path, None).unwrap();
+            let kept = reopened.last_change_for_test();
+            assert_eq!(kept.get("active_a"), Some(&(Some(1), 100)));
+            assert_eq!(kept.get("active_b"), Some(&(Some(2), 200)));
+            let dropped_kept = kept
+                .keys()
+                .filter(|k| k.starts_with("drop_"))
+                .count();
+            assert_eq!(dropped_kept, MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES);
+            assert!(
+                !kept.contains_key("drop_00001") && !kept.contains_key("drop_00050"),
+                "oldest 50 dropped entries must be evicted"
+            );
+            assert!(
+                kept.contains_key("drop_00051") && kept.contains_key("drop_10050"),
+                "newest 10,000 dropped entries must be retained"
+            );
+        }
+
+        // 4. serialize_geo_registry_with_eviction_max_bytes drops marks in order:
+        //    (a) active-policy marks (oldest time first), (b) DROP marks (oldest time first),
+        //    (c) keep_last last of all, and ONLY THEN audit violations.
+        {
+            let active =
+                GeoResidencyPolicy::strict_pinned("active_keep", us.clone(), vec![us.clone()])
+                    .unwrap();
+            let mut state = GeoRegistryInner {
+                policies: BTreeMap::from([("active_keep".to_string(), active)]),
+                last_change: BTreeMap::from([("active_keep".to_string(), (Some(1), 100))]),
+                violations: VecDeque::new(),
+                chain_anchor_hash: GEO_AUDIT_GENESIS_HASH,
+                last_audit_hash: GEO_AUDIT_GENESIS_HASH,
+                next_audit_seq: 1,
+                default_deny_unregistered: false,
+                key_ring: None,
+            };
+            for i in 1u64..=200u64 {
+                state
+                    .last_change
+                    .insert(format!("evict_{i:04}"), (Some(i), 1_000 + i));
+            }
+            let full_size = serialize_geo_registry_with_eviction_max_bytes(
+                &mut state.clone(),
+                0,
+                MAX_GEO_CATALOG_BYTES,
+                None,
+            )
+            .unwrap()
+            .len();
+            let tight_cap = full_size / 2;
+            let sealed = serialize_geo_registry_with_eviction_max_bytes(
+                &mut state,
+                0,
+                tight_cap,
+                None,
+            )
+            .unwrap();
+            assert!(sealed.len() <= tight_cap);
+            assert!(state.policies.contains_key("active_keep"));
+            assert!(
+                !state.last_change.contains_key("active_keep"),
+                "active-policy mark must be evicted before DROP marks under tight cap"
+            );
+            assert!(
+                !state.last_change.contains_key("evict_0001"),
+                "oldest dropped entry must be evicted under tight cap"
+            );
+            assert!(
+                state.last_change.contains_key("evict_0200"),
+                "newest dropped entry must survive eviction"
+            );
+            // If even without marks and violations it exceeds the cap, it gives up with PayloadTooLarge.
+            assert!(matches!(
+                serialize_geo_registry_with_eviction_max_bytes(&mut state, 0, 32, None),
+                Err(DbError::PayloadTooLarge(_))
+            ));
+        }
+
+        // 5. 10,000-entry dropped cap sorts by timestamp (not Raft index) and preserves keep_last.
+        {
+            let mut state = GeoRegistryInner {
+                policies: BTreeMap::new(),
+                last_change: BTreeMap::new(),
+                violations: VecDeque::new(),
+                chain_anchor_hash: GEO_AUDIT_GENESIS_HASH,
+                last_audit_hash: GEO_AUDIT_GENESIS_HASH,
+                next_audit_seq: 1,
+                default_deny_unregistered: false,
+                key_ring: None,
+            };
+            // High index but oldest timestamp: must be evicted.
+            state
+                .last_change
+                .insert("high_idx_old_time".into(), (Some(999_999), 50));
+            // Just-written mark with earliest timestamp: must be kept.
+            state
+                .last_change
+                .insert("just_written".into(), (None, 1));
+            for i in 1u64..=MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES as u64 {
+                state
+                    .last_change
+                    .insert(format!("d_{i:05}"), (None, 10_000 + i));
+            }
+            enforce_dropped_last_change_cap(
+                &mut state,
+                MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES,
+                Some("just_written"),
+            );
+            assert_eq!(state.last_change.len(), MAX_GEO_DROPPED_LAST_CHANGE_ENTRIES);
+            assert!(
+                !state.last_change.contains_key("high_idx_old_time"),
+                "oldest-time entry must be evicted regardless of higher Raft index"
+            );
+            assert!(
+                state.last_change.contains_key("just_written"),
+                "just-written mark must survive 10,000 cap even with earliest timestamp"
+            );
+        }
+
+        // 6. Small max_bytes equal to the size without marks: SET is stored (preserving audit
+        //    violations) and DROP IF EXISTS returns Ok(false) without an error.
+        {
+            let tight_path = dir.join("geo_tight_no_marks.tgeo");
+            let reg = GeoResidencyRegistry::open(&tight_path, None).unwrap();
+            let p1 = GeoResidencyPolicy::strict_pinned("tenant_one", us.clone(), vec![us.clone()])
+                .unwrap();
+            reg.upsert_policy(p1.clone()).unwrap();
+            // Record one violation so we also prove marks are dropped before audit records.
+            let _ = reg.authorize_write("tenant_one", &eu);
+            assert_eq!(reg.inner.read().unwrap().violations.len(), 1);
+
+            let p2 = GeoResidencyPolicy::strict_pinned("tenant_two", eu.clone(), vec![eu.clone()])
+                .unwrap();
+            // Compute the exact sealed size of `{p1, p2}` with its violation and ZERO last_change
+            // marks, accounting for upsert_policy's updated_ns/created_ns decimal digit length.
+            let exact_no_marks_size = {
+                let mut probe = reg.inner.read().unwrap().clone();
+                let mut p2_sized = p2.clone();
+                let ts_sample = now_unix_nanos();
+                p2_sized.created_ns = ts_sample;
+                p2_sized.updated_ns = ts_sample;
+                p2_sized.policy_version = 1;
+                probe.policies.insert(p2_sized.tenant_id.clone(), p2_sized);
+                probe.last_change.clear();
+                serialize_geo_registry_with_eviction_max_bytes(
+                    &mut probe,
+                    reg.violations_blocked.load(AtomicOrdering::Relaxed),
+                    MAX_GEO_CATALOG_BYTES,
+                    None,
+                )
+                .unwrap()
+                .len()
+            };
+
+            reg.set_max_catalog_bytes_for_test(exact_no_marks_size);
+            let stored = reg.upsert_policy(p2.clone()).expect(
+                "SET must succeed at exact size without marks by dropping all last_change marks",
+            );
+            assert_eq!(stored.tenant_id, "tenant_two");
+            assert!(reg.get_policy("tenant_two").unwrap().is_some());
+            assert!(
+                reg.last_change_for_test().is_empty(),
+                "marks must be dropped when even the last mark does not fit"
+            );
+            assert_eq!(
+                reg.inner.read().unwrap().violations.len(),
+                1,
+                "audit records must not be dropped before marks"
+            );
+
+            // DROP IF EXISTS on absent tenant at exact size without marks returns Ok(false).
+            let dropped = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 77, || {
+                reg.remove_policy("never_existed")
+                    .expect("DROP IF EXISTS must return Ok(false) without error under tight cap")
+            });
+            assert!(!dropped);
+            assert!(reg.get_policy("tenant_one").unwrap().is_some());
+            assert!(reg.get_policy("tenant_two").unwrap().is_some());
+            assert_eq!(reg.inner.read().unwrap().violations.len(), 1);
+        }
+
+        // 7. Identical rule with differing timestamps/versions/tag order produces empty
+        //    changed_or_removed and local_kept_diff lists in GeoSnapshotMergeOutcome.
+        {
+            let mut reg = GeoResidencyRegistry::new();
+            let mut p_local =
+                GeoResidencyPolicy::strict_pinned("acme", eu.clone(), vec![eu.clone()])
+                    .unwrap()
+                    .with_require_tls(true)
+                    .with_compliance_tags(vec!["HIPAA".into(), "GDPR".into()]);
+            p_local.created_ns = 100;
+            p_local.updated_ns = 5_000;
+            p_local.policy_version = 1;
+            let mut p_copy =
+                GeoResidencyPolicy::strict_pinned("acme", eu.clone(), vec![eu.clone()])
+                    .unwrap()
+                    .with_require_tls(true)
+                    .with_compliance_tags(vec!["GDPR".into(), "HIPAA".into()]);
+            p_copy.created_ns = 200;
+            p_copy.updated_ns = 9_000;
+            p_copy.policy_version = 3;
+            reg.seed_snapshot_state_for_test(
+                vec![p_local],
+                BTreeMap::from([("acme".into(), (Some(10), 5_000))]),
+                None,
+            )
+            .unwrap();
+            let (outcome, _) = reg
+                .merge_snapshot_persisting(
+                    GeoResidencySnapshot {
+                        policies: vec![p_copy],
+                        last_change: BTreeMap::from([("acme".into(), (Some(10), 9_000))]),
+                    },
+                    10,
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(outcome.changed_or_removed.is_empty());
+            assert!(outcome.local_kept_diff.is_empty());
+            assert!(!outcome.kept_diff_from_copy);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_registry_drop_same_index_is_idempotent_without_write() {
+        let dir = tra85_dir("geo_drop_same_index_idempotent");
+        let path = dir.join("geo_residency.tgeo");
+        let reg = GeoResidencyRegistry::open(&path, None).unwrap();
+
+        let removed1 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 50, || {
+            reg.remove_policy("acme").unwrap()
+        });
+        assert!(!removed1);
+        let lc1 = reg.last_change_for_test();
+        assert_eq!(lc1.get("acme").map(|v| v.0), Some(Some(50)));
+        let bytes1 = fs::read(&path).unwrap();
+        let mtime1 = fs::metadata(&path).unwrap().modified().unwrap();
+
+        std::thread::sleep(Duration::from_millis(15));
+        let removed2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 50, || {
+            reg.remove_policy("acme").unwrap()
+        });
+        assert!(!removed2);
+        assert_eq!(
+            reg.last_change_for_test(),
+            lc1,
+            "repeating the same DROP log index must leave last_change map unchanged"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes1,
+            "repeating the same DROP log index must leave file bytes unchanged"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            mtime1,
+            "repeating the same DROP log index must not rewrite the file"
+        );
+
+        // Same idempotence for remove_policy_persisting.
+        let path2 = dir.join("geo_residency_persisting.tgeo");
+        let mut reg2 = GeoResidencyRegistry::new();
+        let (r1, attached1) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 55, || {
+                reg2.remove_policy_persisting("beta", Some(false), Some((path2.clone(), None)))
+                    .unwrap()
+            });
+        assert!(!r1 && attached1);
+        let lc2_1 = reg2.last_change_for_test();
+        let bytes2_1 = fs::read(&path2).unwrap();
+        let mtime2_1 = fs::metadata(&path2).unwrap().modified().unwrap();
+
+        std::thread::sleep(Duration::from_millis(15));
+        let (r2, attached2) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 55, || {
+                reg2.remove_policy_persisting("beta", Some(false), None)
+                    .unwrap()
+            });
+        assert!(!r2 && !attached2);
+        assert_eq!(reg2.last_change_for_test(), lc2_1);
+        assert_eq!(fs::read(&path2).unwrap(), bytes2_1);
+        assert_eq!(fs::metadata(&path2).unwrap().modified().unwrap(), mtime2_1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
