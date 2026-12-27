@@ -45653,7 +45653,7 @@ impl TrajectDb {
                                 && del_ver == ex.max_ver
                                 && !ex.in_memtable
                                 && ex.local_seg_rows.is_empty()
-                                && ex.cold_seg_ids.is_empty()
+                                && ex.cold_segs.is_empty()
                                 && !has_pending_cold_snap);
                         if del_wins {
                             if sp
