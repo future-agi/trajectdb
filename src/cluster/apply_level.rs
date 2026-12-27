@@ -771,6 +771,14 @@ pub const LEVEL_ICEBERG_GZIP_METADATA: u32 = 3;
 /// running `v1.13.2`), replicated apply keeps `v1.13.2` `ANALYZE TABLE` parsing, admin-only gate,
 /// and unscoped scan/stats behavior so rolling upgrades never diverge or halt.
 pub const LEVEL_ANALYZE_TABLE_SCOPED_ROLE: u32 = 3;
+
+/// First level at which Multi-Raft leaders stamp their row-policy existence state (`none`,
+/// `some`, or `some_not_caller`) into non-migration `execute_ddl` and `apply_local_http_write`
+/// log envelopes so every replica evaluates `has_any_policy_effective` identically without
+/// consulting node-local OIDC policies, accepts matching `some_not_caller` refusals without
+/// halting, and ignores `oidc_rls_*` policies in `legacy_admin_dict_has_ambiguous_rls`. Below
+/// level 3 (levels 1 and 2), no key is written and replicated apply keeps `v1.13.2` semantics.
+pub const LEVEL_ANY_POLICY_IN_ENTRY: u32 = 3;
 /// First level at which Multi-Raft apply validates `*Merge` aggregate combinators against both
 /// stored materialized-view `AggregateState`s and inline `__ch_state__` partial states during
 /// replicated SQL DML. Below it, replicated SQL DML preserves `v1.13.2` (level-2) apply semantics,
