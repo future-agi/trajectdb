@@ -3190,6 +3190,11 @@ impl PlannedTenantRepack {
                     valid = false;
                     break;
                 }
+                // Do not change this lookup to match local files by path without also changing
+                // the removal in `store.swap_segments(...)` below to match by `(segment_id, path)`.
+                // Today, when a bucket segment sharing `meta.segment_id` sits first, this lookup
+                // finds it and aborts the cycle cleanly; matching only the local segment here
+                // while still removing by numeric ID below would remove both files.
                 let Some(cur) = store
                     .segments
                     .iter()

@@ -43,7 +43,7 @@
 //! - [`LEVEL_DECIMAL_STRING_ROW_FALLBACK`]: row-path fallback for string-encoded `Decimal` column blocks.
 //! - [`LEVEL_DERIVED_JSON_NO_MERGE`]: refusing derived-subquery merges when outer clauses carry unrewritable JSON path or dotted derived references.
 //! - [`LEVEL_DML_SEARCH_PREDICATE_REFUSAL`]: refusing `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` predicates directly in `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE`.
-//! - [`LEVEL_EXPIRY_BY_FILE`]: choosing, logging, and removing expired span segments by file path during `APPLY RETENTION` (atomic mixed-segment replacement and replay of a logged `SpanDelete` match by file path at every apply level and so differ from `v1.13.2` when two mounted files share a numeric `segment_id`).
+//! - [`LEVEL_EXPIRY_BY_FILE`]: choosing, logging, and removing expired span segments by file path during `APPLY RETENTION` (atomic mixed-segment replacement, replay of a logged `SpanDelete`, and local hot-segment compaction in `OPTIMIZE TABLE spans` and `VACUUM` match by file path at every apply level and so differ from `v1.13.2` when two mounted files share a numeric `segment_id`).
 //! - [`LEVEL_EXPR_TO_SQL_LIKE_REGEX`]: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql` for stored view and column definitions.
 //! - [`LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`]: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
 //! - [`LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE`]: trace-linked media byte and ACL erasure on `DELETE USER`.
@@ -943,10 +943,12 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// record to `Expired` only when every mounted file with that number expires, and logs Phase 0
 /// zero-live cold remote delete errors without aborting the run. Below this level (levels 1 and
 /// 2), replicated apply keeps the `v1.13.2` numeric `segment_id` expiry selection, row logging,
-/// removal, tier-record, and Phase 0 error rules. Two operations match by exact file path at
+/// removal, tier-record, and Phase 0 error rules. Three operations match by exact file path at
 /// **every** apply level and therefore differ from `v1.13.2` when two mounted files share a
-/// numeric `segment_id`: (1) atomic exchange of a mixed segment (`replace_segment_by_path`), and
-/// (2) replay of a logged `SpanDelete` (`SpanDelete::replay_segments`).
+/// numeric `segment_id`: (1) atomic exchange of a mixed segment (`replace_segment_by_path`),
+/// (2) replay of a logged `SpanDelete` (`SpanDelete::replay_segments`), and (3) local
+/// hot-segment compaction in `OPTIMIZE TABLE spans` and `VACUUM` (`HotMergeOutput::prepare_commit`
+/// and `HotMergeOutput::commit`).
 pub const LEVEL_EXPIRY_BY_FILE: u32 = 3;
 
 /// First level at which Multi-Raft apply blocks custom-table extra-column predicate pushdown when
