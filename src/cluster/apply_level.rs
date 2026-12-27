@@ -1184,10 +1184,15 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    keys and split plain objects keep their shredded columnar prefilter, while a `JOIN` of
 ///    `spans` on a real array and `LIKE` on a whole array element remain exceptions.
 ///
+/// 3. Retains HTTP-ingested `attrs_string` entries (including values of 2,048 bytes or more,
+///    objects, and lists, as well as keys also present in `metadata`, `resource_attrs`, or
+///    `attributes_extra`) in span `attributes` alongside the added `attrs_string` column.
+///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
 /// the v1.13.2 planner hint, fast-path, segment-prefilter, materialized view rewrite,
-/// prefix-priority dotted attribute extraction, and row-only span `DELETE` behaviour so entries
-/// committed under earlier builds produce identical results across mixed-version replicas.
+/// prefix-priority dotted attribute extraction, row-only span `DELETE`, and HTTP span extension
+/// pruning behaviour so entries committed under earlier builds produce identical results across
+/// mixed-version replicas.
 /// Standalone single-node migrations use level-3 behaviour.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
@@ -1851,11 +1856,11 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
 }
 
 /// Returns `true` when dotted span attribute names (`attributes.<key>`, `attrs_string.<key>`,
-/// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) must
-/// preserve pre-level-3 (`v1.13.2`) planner hint, flushed-segment prefilter, materialized view
-/// auto-rewrite, prefix-priority dotted attribute extraction, and span `DELETE` /
-/// `ALTER TABLE ... DELETE WHERE` row-only behaviour on this thread or on a scoped worker
-/// executing on its behalf.
+/// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) and
+/// HTTP-ingested `attrs_string` extension pruning must preserve pre-level-3 (`v1.13.2`)
+/// planner hint, flushed-segment prefilter, materialized view auto-rewrite, prefix-priority
+/// dotted attribute extraction, span `DELETE` / `ALTER TABLE ... DELETE WHERE` row-only, and
+/// extension pruning behaviour on this thread or on a scoped worker executing on its behalf.
 ///
 /// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
 /// and Multi-Raft entries at or above [`LEVEL_DOTTED_ATTR_ROW_PATH`].
