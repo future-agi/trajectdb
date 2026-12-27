@@ -5705,7 +5705,9 @@ mod tests {
         let selected = select_mixed_segments_for_cycle(&snap, &cfg);
         assert_eq!(selected.len(), 2);
         let seg0_id = selected[0].zonemap.segment_id;
+        let seg0_path = selected[0].path.clone();
         let seg1_id = selected[1].zonemap.segment_id;
+        let seg1_path = selected[1].path.clone();
         let deleted_sids: HashSet<SpanId> = [
             selected[0].read_span_at(0).unwrap().unwrap().span_id,
             selected[0].read_span_at(5).unwrap().unwrap().span_id,
@@ -5728,10 +5730,10 @@ mod tests {
 
         // Concurrent LWW supersession `.tdv` updates mutate both input segments before commit.
         store
-            .soft_delete_lww_superseded_rows_in_segment(seg0_id, &[0, 5])
+            .soft_delete_lww_superseded_rows_in_segment_by_path(seg0_id, &seg0_path, &[0, 5])
             .unwrap();
         store
-            .soft_delete_lww_superseded_rows_in_segment(seg1_id, &[3])
+            .soft_delete_lww_superseded_rows_in_segment_by_path(seg1_id, &seg1_path, &[3])
             .unwrap();
         drop(selected);
         drop(snap);

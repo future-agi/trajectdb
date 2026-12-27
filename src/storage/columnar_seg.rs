@@ -11382,25 +11382,6 @@ impl ColumnarStore {
         Arc::make_mut(&mut self.segments[pos]).mark_deleted_rows(rows)
     }
 
-    /// Apply LWW-superseded row masks to a local segment's `.tdv` sidecar without bumping
-    /// its non-LWW delete revision, so concurrent off-lock compactions can carry forward
-    /// those delta masks onto newly built output segments instead of aborting.
-    #[cfg(test)]
-    pub(crate) fn soft_delete_lww_superseded_rows_in_segment(
-        &mut self,
-        segment_id: u64,
-        rows: &[u32],
-    ) -> Result<u64> {
-        let Some(pos) = self
-            .segments
-            .iter()
-            .position(|s| s.zonemap.segment_id == segment_id)
-        else {
-            return Ok(0);
-        };
-        Arc::make_mut(&mut self.segments[pos]).mark_lww_superseded_rows(rows)
-    }
-
     /// Apply LWW-superseded row masks to the exact mounted segment matching `(segment_id, path)`
     /// without bumping its non-LWW delete revision, so concurrent off-lock compactions can carry
     /// forward those delta masks onto newly built output segments instead of aborting.
@@ -12160,8 +12141,8 @@ impl ColumnarStore {
             drop(staged_refs);
             let old_segs = std::mem::take(&mut self.segments);
             let mut final_segs = Vec::with_capacity(final_cap);
-            let mut removed_old_sids: Vec<u64> = Vec::with_capacity(replacements.len());
-            let mut newly_inserted_segs: Vec<Arc<ColumnarSegment>> = Vec::new();
+            let mut removed_old_sids: HashSet<u64> = HashSet::with_capacity(replacements.len());
+            let mut newly_inserted_ids: HashSet<u64> = HashSet::new();
             let mut pairs: Vec<PurgedSegmentPair> = Vec::with_capacity(replacements.len());
             for (idx, seg) in old_segs.into_iter().enumerate() {
                 match replacements.remove(&idx) {
@@ -12169,7 +12150,7 @@ impl ColumnarStore {
                     Some(Some(new_seg)) => {
                         let old_sid = seg.zonemap.segment_id;
                         let old_path = seg.path.clone();
-                        removed_old_sids.push(old_sid);
+                        removed_old_sids.insert(old_sid);
                         if for_retention || !seg.is_cold_remote() {
                             seg.mark_unlink_on_drop();
                         }
@@ -12180,13 +12161,13 @@ impl ColumnarStore {
                                 new_segment: Some(Arc::clone(&new_seg)),
                             });
                         }
-                        newly_inserted_segs.push(Arc::clone(&new_seg));
+                        newly_inserted_ids.insert(new_seg.zonemap.segment_id);
                         final_segs.push(new_seg);
                     }
                     Some(None) => {
                         let old_sid = seg.zonemap.segment_id;
                         let old_path = seg.path.clone();
-                        removed_old_sids.push(old_sid);
+                        removed_old_sids.insert(old_sid);
                         if for_retention || !seg.is_cold_remote() {
                             seg.mark_unlink_on_drop();
                         }
@@ -12204,7 +12185,7 @@ impl ColumnarStore {
                 .iter()
                 .map(|s| s.zonemap.segment_id)
                 .collect();
-            for old_sid in removed_old_sids {
+            for &old_sid in &removed_old_sids {
                 if !surviving_ids.contains(&old_sid) {
                     self.record_catalog_remove(old_sid);
                 } else {
@@ -12215,8 +12196,12 @@ impl ColumnarStore {
                     }
                 }
             }
-            for seg in &newly_inserted_segs {
-                self.record_catalog_insert(&seg.zonemap);
+            for seg in &final_segs {
+                if newly_inserted_ids.contains(&seg.zonemap.segment_id)
+                    && !removed_old_sids.contains(&seg.zonemap.segment_id)
+                {
+                    self.record_catalog_insert(&seg.zonemap);
+                }
             }
             self.segments = final_segs;
             self.next_segment_id = next_id;

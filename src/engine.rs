@@ -44384,7 +44384,7 @@ impl TrajectDb {
             let segs = db.columnar.in_write_order();
             let snap_keys: HashSet<(u64, PathBuf, bool)> = segs
                 .iter()
-                .map(|s| (s.zonemap.segment_id, s.path.clone(), s.is_cold_remote()))
+                .map(|s| (s.zonemap.segment_id, s.path.clone(), s.remote_key.is_some()))
                 .collect();
             let has_pending = db.columnar.has_pending_cold();
             break (segs, snap_keys, has_pending, merkle, use_wo);
@@ -44985,13 +44985,14 @@ impl TrajectDb {
             }
 
             if !prune_threshold.is_empty() {
+                let second_look_res: Result<()> = (|| {
                 let prune_id_pairs: HashSet<(TraceId, SpanId)> = prune_threshold
                     .keys()
                     .map(|k| (k.trace_id, k.span_id))
                     .collect();
                 for seg in &db.columnar.segments {
                     let seg_id = seg.zonemap.segment_id;
-                    if snap_segs.contains(&(seg_id, seg.path.clone(), seg.is_cold_remote())) {
+                    if snap_segs.contains(&(seg_id, seg.path.clone(), seg.remote_key.is_some())) {
                         continue;
                     }
                     let n = seg.zonemap.row_count as usize;
@@ -45096,6 +45097,15 @@ impl TrajectDb {
                             }
                         }
                     }
+                }
+                Ok(())
+                })();
+                if let Err(e) = second_look_res {
+                    if !live_updates_to_prune.is_empty() || !tombstone_spans_by_key.is_empty() {
+                        set_lww_dedup_needed_durable(&db);
+                    }
+                    db.data_generation.fetch_add(1, Ordering::Relaxed);
+                    return Err(e);
                 }
             }
 
@@ -45380,13 +45390,13 @@ impl TrajectDb {
                     Ok(()) => db.columnar.purge_mounted_segments_with(
                         &mut (),
                         |_, seg| {
-                            if !seg.is_cold_remote() {
-                                return Ok((Vec::new(), 0));
-                            }
                             let seg_key = (seg.zonemap.segment_id, seg.path.clone());
                             let Some(seg_keys) = cold_delete_keys.get(&seg_key) else {
                                 return Ok((Vec::new(), 0));
                             };
+                            if !seg.is_cold_remote() {
+                                return Ok((Vec::new(), 0));
+                            }
                             let pre_phase5a =
                                 snap_segs.contains(&(seg_key.0, seg_key.1.clone(), true))
                                     || snap_segs.contains(&(seg_key.0, seg_key.1.clone(), false))

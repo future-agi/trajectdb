@@ -912,7 +912,7 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// rewritten as mixed in the run, and logs Phase 0 zero-live cold remote delete errors without
 /// aborting the run. Below this level (levels 1 and 2), replicated apply keeps the `v1.13.2`
 /// numeric `segment_id` expiry selection, row logging, removal, tier-record, and Phase 0 error
-/// rules. Six operations stay active at **every** apply level without a level gate and therefore
+/// rules. Seven operations stay active at **every** apply level without a level gate and therefore
 /// differ from `v1.13.2` when two mounted files share a numeric `segment_id` (rows are selected by
 /// content at every level and segment numbers differ per server anyway): (1) atomic exchange of a
 /// mixed segment by exact file path (`replace_segment_by_path`), (2) replay of a logged
@@ -923,8 +923,8 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// by path at every apply level, with refused deletes of their retired bucket objects only logged;
 /// for non-manifest expired files, levels 1 and 2 keep removing the first mounted file with that
 /// number as in `v1.13.2`, while Phase 0 retires unpinned empty shared-manifest files by path at
-/// every level), and (6) `DELETE FROM spans`, `DELETE USER`, `PURGE TRACE`, and post-shard-move
-/// cleanup.
+/// every level), (6) `DELETE FROM spans`, `DELETE USER`, `PURGE TRACE`, and post-shard-move
+/// cleanup, and (7) last-write-wins supersession when writing newer versions of a span.
 pub const LEVEL_EXPIRY_BY_FILE: u32 = 3;
 
 /// First level at which Multi-Raft apply blocks custom-table extra-column predicate pushdown when

@@ -603,4 +603,83 @@ fn lww_cold_purge_after_pause_flush_preserves_same_id_v2_segment() {
         let reader = TrajectDb::open(reader_cfg).unwrap();
         assert_ok(&reader, "new_reader");
     }
+
+    // Third mode: v1 upload fails (stays local), write v2 and pause right after Phase 5a, then run
+    // a flush that succeeds (uploading v1 to the bucket before Phase 5b runs) and resume: exactly
+    // one row (version 2) must remain visible immediately, after flush, after reopen, and in a reader.
+    {
+        let tag = "v1_upload_fail_then_v2_flush";
+        let writer_dir = TempDir::new(&format!("cold_purge_race_{tag}"));
+        let reader_dir = TempDir::new(&format!("cold_purge_reader_{tag}"));
+        let toggle_store = Arc::new(TogglePutFailStore::new());
+        let store: Arc<dyn ObjectStore> = toggle_store.clone();
+        let prefix = format!("wan-race/cold-purge-dup-id-{tag}");
+
+        let open_writer = || {
+            let mut cfg = DbConfig::new(&writer_dir.0).with_manifest_poll_interval_ms(60_000);
+            cfg.cold_store = Some(Arc::clone(&store));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = prefix.clone();
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+
+        let db = open_writer();
+        db.ingest_spans_lww(vec![lww_span(1, 1, "u1", "trace1_v1", "T1_V1", 1)])
+            .unwrap();
+        toggle_store.fail_puts.store(true, AtomicOrdering::SeqCst);
+        assert!(db.flush().is_err(), "{tag}: v1 upload must fail");
+        toggle_store.fail_puts.store(false, AtomicOrdering::SeqCst);
+
+        let (committed_rx, resume_tx) = pause_next_lww_live_commit(&db);
+        let db_writer = Arc::clone(&db);
+        let writer = std::thread::spawn(move || {
+            db_writer
+                .ingest_spans_lww(vec![lww_span(1, 1, "u1", "trace1_v2", "T1_V2", 2)])
+                .unwrap()
+        });
+        committed_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("LWW writer must reach post-commit pause hook");
+
+        // Flush succeeds while paused, uploading the local v1 file to the bucket.
+        db.flush().unwrap();
+
+        resume_tx.send(()).unwrap();
+        writer.join().unwrap();
+
+        let assert_v2_only = |check_db: &TrajectDb, stage: &str| {
+            let t1_hex = TraceId([1u8; 16]).to_hex();
+            assert_eq!(
+                count_query(check_db, "SELECT COUNT(*) FROM spans"),
+                1,
+                "{tag}/{stage}: expected exactly 1 span (v2)"
+            );
+            let r1 = check_db
+                .query(&format!(
+                    "SELECT name, output_text FROM spans WHERE trace_id = '{t1_hex}'"
+                ))
+                .unwrap();
+            assert_eq!(r1.rows.len(), 1, "{tag}/{stage}: got {:?}", r1.rows);
+            assert_eq!(r1.rows[0][0], JsonValue::String("trace1_v2".into()));
+            assert_eq!(r1.rows[0][1], JsonValue::String("T1_V2".into()));
+        };
+
+        assert_v2_only(&db, "immediate");
+        db.flush().unwrap();
+        assert_v2_only(&db, "after_flush");
+        drop(db);
+
+        let reopened = open_writer();
+        assert_v2_only(&reopened, "after_reopen");
+        drop(reopened);
+
+        let mut reader_cfg = DbConfig::new(&reader_dir.0)
+            .with_read_only(true)
+            .with_manifest_poll_interval_ms(60_000);
+        reader_cfg.cold_store = Some(Arc::clone(&store));
+        reader_cfg.object_store_primary = true;
+        reader_cfg.object_store_prefix = prefix.clone();
+        let reader = TrajectDb::open(reader_cfg).unwrap();
+        assert_v2_only(&reader, "new_reader");
+    }
 }

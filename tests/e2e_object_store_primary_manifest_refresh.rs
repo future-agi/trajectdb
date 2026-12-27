@@ -1230,7 +1230,7 @@ fn concurrent_cold_lww_purge_not_overwritten_by_flush_reconcile() {
     let matched = blocking_store.wait_paused(Duration::from_secs(10));
     assert_eq!(matched, comp_output_key);
 
-    // Pure cold-remote batch 3 segment: LWW tombstone triggers `purge_matching_pruned`, which
+    // Pure cold-remote batch 3 segment: LWW tombstone triggers `purge_mounted_segments_with`, which
     // uploads a purged replacement segment, CAS-commits a newer manifest, and deletes the old key.
     writer
         .ingest_spans_lww(vec![make_lww_span(3, 0, base_ns, 2, true)])
@@ -4118,7 +4118,9 @@ fn lww_new_version_targets_duplicate_id_local_segment_by_path() {
         assert_eq!(rep.retired_keys.len(), 2);
         let deleted = compactor.gc_retired_segments(0).expect("gc retired");
         assert_eq!(deleted.len(), 2);
-        let deleted_before_lww = inner_store.deleted_tseg_count();
+        let compacted_key = rep
+            .output_key
+            .expect("compactor must report compacted segment 3 key");
 
         // Mount compacted remote seg 3 first, ahead of local unpublished seg 3.
         writer
@@ -4138,10 +4140,19 @@ fn lww_new_version_targets_duplicate_id_local_segment_by_path() {
             .ingest_spans_lww(update_batch)
             .expect("ingest v2 LWW update");
 
-        assert_eq!(
-            inner_store.deleted_tseg_count(),
-            deleted_before_lww,
-            "{tag}: local LWW supersede must never delete the remote bucket object sharing segment_id 3"
+        assert!(
+            store.exists(&compacted_key).unwrap(),
+            "{tag}: remote compacted bucket segment 3 must stay present in store"
+        );
+        let tier_ids: Vec<u64> = writer
+            .tier_records()
+            .expect("tier records")
+            .into_iter()
+            .map(|r| r.segment_id)
+            .collect();
+        assert!(
+            tier_ids.contains(&3),
+            "{tag}: tier record for segment_id 3 must remain while bucket file 3 is still mounted (got {tier_ids:?})"
         );
 
         let expected: Vec<(u64, &str, &str)> = if full_local_supersede {
@@ -4562,4 +4573,115 @@ fn apply_retention_ambiguous_manifest_ivf_excludes_expired_spans_after_retry_and
         assert_no_expired_hits(&reopened, "after_reopen");
         drop(reopened);
     }
+}
+
+#[test]
+fn duplicate_segment_id_delete_then_lww_update_in_local_preserves_bucket_spans_1_to_4() {
+    use trajectdb::storage::compactor::StatelessCompactor;
+
+    let inner_store = Arc::new(TogglePutFailStore::new());
+    let store: Arc<dyn ObjectStore> = Arc::clone(&inner_store) as Arc<dyn ObjectStore>;
+    let prefix = "lww-delete-then-v2-dup-seg3";
+    let writer_dir = TempDir::new("lww-del-v2-w");
+    let comp_dir = TempDir::new("lww-del-v2-c");
+    let reader_dir = TempDir::new("lww-del-v2-r");
+    let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    let make_span = |n: u64, ver: u64, name: &str| -> Span {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("_version".into(), JsonValue::Int(ver as i64));
+        Span {
+            trace_id: TraceId((n as u128).to_be_bytes()),
+            span_id: SpanId(n.to_be_bytes()),
+            name: name.into(),
+            user_id: format!("u{n}"),
+            start_ns: base_ns + n * 1_000,
+            end_ns: base_ns + n * 1_000 + 500,
+            attributes: attrs,
+            ..Span::default()
+        }
+    };
+
+    let open_writer = || {
+        let mut cfg = DbConfig::new(writer_dir.path());
+        cfg.cold_store = Some(Arc::clone(&store));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = prefix.to_string();
+        cfg.manifest_poll_interval_ms = 60_000;
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_tenant_compaction.enabled = false;
+        TrajectDb::open(cfg).expect("open writer")
+    };
+
+    let writer = open_writer();
+    writer
+        .ingest_spans_lww(vec![make_span(1, 1, "s1-v1"), make_span(2, 1, "s2-v1")])
+        .expect("ingest 1-2");
+    writer.flush().expect("flush 1-2");
+    writer
+        .ingest_spans_lww(vec![make_span(3, 1, "s3-v1"), make_span(4, 1, "s4-v1")])
+        .expect("ingest 3-4");
+    writer.flush().expect("flush 3-4");
+
+    // Local segment 3 holds spans 5 & 6 when upload fails.
+    writer
+        .ingest_spans_lww(vec![make_span(5, 1, "s5-v1"), make_span(6, 1, "s6-v1")])
+        .expect("ingest 5-6");
+    inner_store.set_fail_puts(true);
+    assert!(writer.flush().is_err());
+    inner_store.set_fail_puts(false);
+
+    // Compactor merges bucket segs 1 & 2 into bucket seg 3 (spans 1..=4).
+    let compactor = StatelessCompactor::new(
+        "comp-del-v2",
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let rep = compactor.compact_once(8, 100_000).expect("compact 1+2");
+    assert!(rep.committed);
+    let _ = compactor.gc_retired_segments(0).expect("gc");
+    writer.refresh_object_store_manifest().expect("refresh");
+
+    // Step 1: DELETE span 5 in local file 3.
+    let del_res = writer
+        .query("DELETE FROM spans WHERE user_id = 'u5'")
+        .expect("delete span 5");
+    assert_eq!(del_res.rows[0][1].as_i64(), Some(1));
+
+    // Step 2: write LWW version 2 of span 6 (the last surviving span in local file 3).
+    writer
+        .ingest_spans_lww(vec![make_span(6, 2, "s6-v2")])
+        .expect("ingest span 6 v2");
+
+    let assert_state = |db: &TrajectDb, stage: &str| {
+        let res = db
+            .query("SELECT name FROM spans ORDER BY name")
+            .expect("query surviving spans");
+        let names: Vec<String> = res
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["s1-v1", "s2-v1", "s3-v1", "s4-v1", "s6-v2"],
+            "{stage}: spans 1..=4 and span 6 v2 must all stay visible"
+        );
+    };
+
+    assert_state(&writer, "immediate");
+    writer.flush().expect("flush after delete+v2");
+    assert_state(&writer, "after_flush");
+    drop(writer);
+
+    let reopened = open_writer();
+    assert_state(&reopened, "after_reopen");
+    drop(reopened);
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_state(&reader, "new_reader");
+    drop(reader);
 }
