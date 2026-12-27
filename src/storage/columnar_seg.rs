@@ -618,11 +618,18 @@ impl RowGroupMeta {
 /// Refcounted deferred unlink guard: keeps a retired local `.tseg` file alive on disk while any
 /// concurrent lock-free reader still holds an `Arc<ColumnarSegment>`, and unlinks it immediately
 /// once the last reference drops!
+#[derive(Default)]
+struct SegmentGuardState {
+    count: usize,
+    retired: bool,
+}
+
 static ACTIVE_SEGMENT_GUARDS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<(PathBuf, String), usize>>,
+    std::sync::Mutex<HashMap<(PathBuf, String), SegmentGuardState>>,
 > = std::sync::OnceLock::new();
 
-fn active_segment_guards() -> &'static std::sync::Mutex<HashMap<(PathBuf, String), usize>> {
+fn active_segment_guards(
+) -> &'static std::sync::Mutex<HashMap<(PathBuf, String), SegmentGuardState>> {
     ACTIVE_SEGMENT_GUARDS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -638,46 +645,117 @@ fn segment_guard_key(path: &Path) -> Option<(PathBuf, String)> {
 /// outputs or deferred-unlink retired segments as orphaned `.tseg` files).
 pub(crate) fn is_active_segment_guard(dir: &Path, fname: &str) -> bool {
     let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let Ok(guard) = active_segment_guards().lock() else {
-        return false;
-    };
-    guard.get(&(canon_dir, fname.to_string())).is_some_and(|&n| n > 0)
+    let guard = active_segment_guards()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(&(canon_dir, fname.to_string()))
+        .is_some_and(|state| state.count > 0)
 }
 
-struct SegmentDropGuard {
+fn remove_segment_files(path: &Path) {
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    let tdv = tdv_path_for_segment(path);
+    if tdv.exists() {
+        let _ = fs::remove_file(&tdv);
+    }
+    let staged_tdv = staged_tdv_path_for_segment(path);
+    if staged_tdv.exists() {
+        let _ = fs::remove_file(&staged_tdv);
+    }
+    let tidx = tidx_path_for_segment(path);
+    if tidx.exists() {
+        let _ = fs::remove_file(&tidx);
+    }
+}
+
+pub(crate) struct SegmentDropGuard {
     path: PathBuf,
     guard_key: Option<(PathBuf, String)>,
     unlink_on_drop: AtomicBool,
 }
 
-impl Drop for SegmentDropGuard {
-    fn drop(&mut self) {
-        if self.unlink_on_drop.load(Ordering::Acquire) {
-            if self.path.exists() {
-                let _ = fs::remove_file(&self.path);
-            }
-            let tdv = tdv_path_for_segment(&self.path);
-            if tdv.exists() {
-                let _ = fs::remove_file(&tdv);
-            }
-            let staged_tdv = staged_tdv_path_for_segment(&self.path);
-            if staged_tdv.exists() {
-                let _ = fs::remove_file(&staged_tdv);
-            }
-            let tidx = tidx_path_for_segment(&self.path);
-            if tidx.exists() {
-                let _ = fs::remove_file(&tidx);
+impl SegmentDropGuard {
+    pub(crate) fn acquire(path: &Path) -> Self {
+        Self::acquire_with_clear(path, false)
+    }
+
+    fn acquire_clearing_retired(path: &Path) -> Self {
+        Self::acquire_with_clear(path, true)
+    }
+
+    fn acquire_with_clear(path: &Path, clear_retired: bool) -> Self {
+        let guard_key = segment_guard_key(path);
+        if let Some(ref key) = guard_key {
+            let mut reg = active_segment_guards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = reg.entry(key.clone()).or_default();
+            state.count += 1;
+            if clear_retired {
+                state.retired = false;
             }
         }
-        if let Some(ref key) = self.guard_key
-            && let Ok(mut reg) = active_segment_guards().lock()
-            && let Some(cnt) = reg.get_mut(key)
-        {
-            if *cnt <= 1 {
-                reg.remove(key);
-            } else {
-                *cnt -= 1;
+        Self {
+            path: path.to_path_buf(),
+            guard_key,
+            unlink_on_drop: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn mark_retired(&self) {
+        if let Some(ref key) = self.guard_key {
+            let mut reg = active_segment_guards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = reg.get_mut(key) {
+                state.retired = true;
             }
+        } else {
+            self.unlink_on_drop.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn clear_retired(&self) {
+        if let Some(ref key) = self.guard_key {
+            let mut reg = active_segment_guards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = reg.get_mut(key) {
+                state.retired = false;
+            }
+        } else {
+            self.unlink_on_drop.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for SegmentDropGuard {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.guard_key {
+            let mut reg = active_segment_guards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let should_unlink = if let Some(state) = reg.get_mut(key) {
+                if state.count <= 1 {
+                    let retired = state.retired;
+                    reg.remove(key);
+                    retired
+                } else {
+                    state.count -= 1;
+                    false
+                }
+            } else {
+                false
+            };
+            if should_unlink {
+                remove_segment_files(&self.path);
+            }
+            drop(reg);
+        } else if self.unlink_on_drop.load(Ordering::Acquire) {
+            remove_segment_files(&self.path);
         }
     }
 }
@@ -2126,17 +2204,11 @@ impl std::fmt::Debug for ColumnarSegment {
 
 impl ColumnarSegment {
     fn new_drop_guard(path: &Path) -> Arc<SegmentDropGuard> {
-        let guard_key = segment_guard_key(path);
-        if let Some(ref key) = guard_key
-            && let Ok(mut reg) = active_segment_guards().lock()
-        {
-            *reg.entry(key.clone()).or_insert(0) += 1;
-        }
-        Arc::new(SegmentDropGuard {
-            path: path.to_path_buf(),
-            guard_key,
-            unlink_on_drop: AtomicBool::new(false),
-        })
+        Arc::new(SegmentDropGuard::acquire(path))
+    }
+
+    fn new_drop_guard_clearing_retired(path: &Path) -> Arc<SegmentDropGuard> {
+        Arc::new(SegmentDropGuard::acquire_clearing_retired(path))
     }
 
     pub(crate) fn non_lww_tdv_revision(&self) -> u64 {
@@ -2144,7 +2216,7 @@ impl ColumnarSegment {
     }
 
     pub(crate) fn mark_unlink_on_drop(&self) {
-        self.drop_guard.unlink_on_drop.store(true, Ordering::Release);
+        self.drop_guard.mark_retired();
     }
 
     pub(crate) fn has_remote_store(&self) -> bool {
@@ -3523,7 +3595,7 @@ impl ColumnarSegment {
             f.write_all(&file_buf)?;
             f.sync_data()?;
         }
-        let drop_guard = Self::new_drop_guard(&final_path);
+        let drop_guard = Self::new_drop_guard_clearing_retired(&final_path);
         remove_file_ignoring_not_found(&tdv_path_for_segment(&final_path))?;
         remove_file_ignoring_not_found(&staged_tdv_path_for_segment(&final_path))?;
         fs::rename(&tmp_path, &final_path)?;
@@ -10319,7 +10391,7 @@ impl ColumnarStore {
         if let Err(e) =
             self.swap_segments_matching(vec![seg], |s| Arc::ptr_eq(s, &old_seg), commit_max_lsn)
         {
-            new_drop_guard.unlink_on_drop.store(true, Ordering::Release);
+            new_drop_guard.mark_retired();
             drop(new_drop_guard);
             return Err(e);
         }
@@ -12577,6 +12649,19 @@ impl ColumnarStore {
 
     /// Re-attach a `.tseg` segment restored from cold storage or `.ttape` archive into active queryable storage!
     pub fn register_restored_segment(&mut self, path: &Path) -> Result<u64> {
+        let is_known_file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|fname| {
+                self.segments
+                    .iter()
+                    .any(|s| s.path.file_name().and_then(|n| n.to_str()) == Some(fname))
+                    || self.pending_cold.iter().any(|(f, _, _)| f == fname)
+            });
+        if !is_known_file {
+            remove_file_ignoring_not_found(&tdv_path_for_segment(path))?;
+            remove_file_ignoring_not_found(&staged_tdv_path_for_segment(path))?;
+        }
         let allow_mmap = self.prepare_mmap_slot();
         let mut seg = ColumnarSegment::open_footer_only_with_options(
             path,
@@ -12599,6 +12684,7 @@ impl ColumnarStore {
             let mut proposed: Vec<_> = self.segments.iter().map(Arc::as_ref).collect();
             proposed[pos] = seg.as_ref();
             self.write_manifest_refs(&proposed, self.next_segment_id, self.flushed_lsn)?;
+            seg.drop_guard.clear_retired();
             self.record_catalog_insert(&seg.zonemap);
             self.segments[pos] = seg;
             if let Some(catalog) = &self.lazy_catalog {
@@ -12606,6 +12692,7 @@ impl ColumnarStore {
             }
         } else {
             self.append_manifest_segments(std::slice::from_ref(&seg), seg.zonemap.max_lsn)?;
+            seg.drop_guard.clear_retired();
         }
         Ok(sid)
     }
@@ -15992,6 +16079,208 @@ mod tests {
             )
             .unwrap();
         assert_eq!(missing, 0);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn segment_drop_guard_retired_with_second_handle_deletes_when_last_closes() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-guard-retired-last-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let spans = vec![
+            mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a".into()))),
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("b".into()))),
+        ];
+        let seg1 = ColumnarSegment::write(&dir, 1, 1, 2, &spans).unwrap();
+        let path = seg1.path.clone();
+        let tdv = tdv_path_for_segment(&path);
+        let staged_tdv = staged_tdv_path_for_segment(&path);
+        let tidx = tidx_path_for_segment(&path);
+        let dv = DeletionVector::from_rows(1, &[0]);
+        fs::write(&tdv, dv.encode()).unwrap();
+        assert!(path.exists());
+        assert!(tdv.exists());
+
+        let seg2 = ColumnarSegment::open_footer_only(&path).unwrap();
+        fs::write(&staged_tdv, b"staged").unwrap();
+        assert!(staged_tdv.exists());
+        seg1.mark_unlink_on_drop();
+        drop(seg1);
+
+        assert!(path.exists(), "file must stay while second handle is open");
+        assert!(tdv.exists(), ".tdv must stay while second handle is open");
+        assert!(is_active_segment_guard(&dir, "seg_00000001.tseg"));
+
+        drop(seg2);
+
+        assert!(!path.exists(), "retired .tseg must be deleted when last handle closes");
+        assert!(!tdv.exists(), "retired .tdv must be deleted when last handle closes");
+        assert!(!staged_tdv.exists(), "retired .tdv.staged must be deleted when last handle closes");
+        assert!(!tidx.exists(), "retired .tidx must be deleted when last handle closes");
+        assert!(!is_active_segment_guard(&dir, "seg_00000001.tseg"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_drop_guard_rewritten_name_clears_retired_and_keeps_new_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "cs-guard-rewrite-keep-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let old_spans = vec![mk_span(
+            TraceId::new_random(),
+            1,
+            Some(JsonValue::String("old".into())),
+        )];
+        let seg1 = ColumnarSegment::write(&dir, 1, 1, 1, &old_spans).unwrap();
+        let path = seg1.path.clone();
+        let seg2 = ColumnarSegment::open_footer_only(&path).unwrap();
+
+        seg1.mark_unlink_on_drop();
+        drop(seg1);
+        assert!(path.exists(), "old file stays while second handle is open");
+
+        // Rewriting the same segment filename before the last old handle drops must clear
+        // `retired` so neither the old handle nor the new handle deletes the new file.
+        let new_spans = vec![
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("new1".into()))),
+            mk_span(TraceId::new_random(), 3, Some(JsonValue::String("new2".into()))),
+        ];
+        let seg3 = ColumnarSegment::write(&dir, 1, 2, 3, &new_spans).unwrap();
+        drop(seg2);
+        assert!(path.exists(), "dropping old retired handle must not delete rewritten file");
+        drop(seg3);
+        assert!(path.exists(), "dropping new handle must keep rewritten file");
+        assert!(!is_active_segment_guard(&dir, "seg_00000001.tseg"));
+
+        let reopened = ColumnarSegment::open(&path).unwrap();
+        assert_eq!(reopened.read_all_spans().unwrap().len(), 2);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_drop_guard_held_for_restore_deletes_unmounted_and_keeps_mounted() {
+        // Case A: retired file held by a restore guard and never mounted is deleted at release.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "cs-guard-hold-unmounted-{}",
+                TraceId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            let spans = vec![
+                mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a".into()))),
+                mk_span(TraceId::new_random(), 2, Some(JsonValue::String("b".into()))),
+            ];
+            let path = store.flush_spans(&spans, 1, 2).unwrap().path.clone();
+            let reader = Arc::clone(&store.segments[0]);
+            assert!(store.remove_segment_by_id(1).unwrap());
+
+            let hold = SegmentDropGuard::acquire(&path);
+            drop(reader);
+            assert!(path.exists(), "retired file must remain while restore guard holds it");
+
+            drop(hold);
+            assert!(!path.exists(), "unmounted retired file must be deleted when restore guard releases");
+            assert!(!is_active_segment_guard(&dir, "seg_00000001.tseg"));
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case B: retired file held by a restore guard and mounted stays after release.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "cs-guard-hold-mounted-{}",
+                TraceId::new_random().to_hex()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            let spans = vec![
+                mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a".into()))),
+                mk_span(TraceId::new_random(), 2, Some(JsonValue::String("b".into()))),
+            ];
+            let path = store.flush_spans(&spans, 1, 2).unwrap().path.clone();
+            let reader = Arc::clone(&store.segments[0]);
+            assert!(store.remove_segment_by_id(1).unwrap());
+
+            let hold = SegmentDropGuard::acquire(&path);
+            drop(reader);
+            assert!(path.exists(), "retired file must remain while restore guard holds it");
+
+            let sid = store.register_restored_segment(&path).unwrap();
+            assert_eq!(sid, 1);
+            drop(hold);
+            assert!(path.exists(), "mounted segment must stay after restore guard releases");
+
+            drop(store);
+            assert!(path.exists(), "mounted segment must remain on disk after store drop");
+            assert!(!is_active_segment_guard(&dir, "seg_00000001.tseg"));
+
+            let reopened = ColumnarStore::open(&dir).unwrap();
+            assert_eq!(reopened.segments.len(), 1);
+            assert_eq!(reopened.segments[0].read_all_spans().unwrap().len(), 2);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn register_restored_segment_keeps_tdv_for_pending_cold_file() {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cs-restore-pending-cold-tdv-{}",
+            TraceId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+        let spans = vec![
+            mk_span(TraceId::new_random(), 1, Some(JsonValue::String("a".into()))),
+            mk_span(TraceId::new_random(), 2, Some(JsonValue::String("b".into()))),
+            mk_span(TraceId::new_random(), 3, Some(JsonValue::String("c".into()))),
+        ];
+        let (seg_path, seg_bytes) = {
+            let mut store = ColumnarStore::open(&dir).unwrap();
+            let path = store.flush_spans(&spans, 1, 3).unwrap().path.clone();
+            let deleted = store.soft_delete_rows_in_segment(1, &[1]).unwrap();
+            assert_eq!(deleted, 1);
+            let bytes = fs::read(&path).unwrap();
+            let rkey = "cold/seg_00000001.tseg".to_string();
+            obj_store.put(&rkey, &bytes).unwrap();
+            assert!(store.mark_segment_cold(1, rkey, Arc::clone(&obj_store)).unwrap());
+            assert!(!path.exists(), "mark_segment_cold removes local .tseg");
+            assert!(tdv_path_for_segment(&path).exists(), "local .tdv must remain for cold segment");
+            (path, bytes)
+        };
+
+        // Reopen without attaching the cold object store so the file sits in `pending_cold`.
+        let mut store = ColumnarStore::open(&dir).unwrap();
+        assert!(store.has_pending_cold());
+        assert!(store.segments.is_empty());
+
+        // Restore the .tseg file on disk and register it while it is still named in `pending_cold`.
+        fs::write(&seg_path, &seg_bytes).unwrap();
+        let sid = store.register_restored_segment(&seg_path).unwrap();
+        assert_eq!(sid, 1);
+        assert!(
+            tdv_path_for_segment(&seg_path).exists(),
+            "register_restored_segment must preserve .tdv for a file named in pending_cold"
+        );
+        assert_eq!(store.segments.len(), 1);
+        assert_eq!(store.segments[0].deleted_row_count(), 1);
+        assert_eq!(store.segments[0].live_row_count(), 2);
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);

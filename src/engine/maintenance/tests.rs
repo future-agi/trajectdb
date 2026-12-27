@@ -8028,3 +8028,184 @@ fn apply_retention_case11_wrong_mark_emits_single_not_due_log_line() {
     let _ = fs::remove_dir_all(&reader_dir);
     let _ = fs::remove_dir_all(&inspect_dir);
 }
+
+
+fn restore_running_query_config(dir: &std::path::Path) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.copy_allowed_dir = Some(dir.to_path_buf());
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.enable_query_cache = false;
+    cfg
+}
+
+fn ingest_named_spans(db: &TrajectDb, names: &[&str], base_id: u64) {
+    for (idx, name) in names.iter().enumerate() {
+        db.ingest_span(span(base_id + idx as u64, 1, name)).unwrap();
+    }
+    db.flush().unwrap();
+}
+
+#[test]
+fn restore_from_tape_during_running_query_case1_offload_and_restore() {
+    for delete_after_restore in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_restore_running_query_c1_{delete_after_restore}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tape1 = dir.join("1.ttape");
+
+        let db = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+        ingest_named_spans(&db, &["a", "b", "c"], 1);
+        assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 1);
+
+        let query_hold = db.inner.read().unwrap().columnar.segments.clone();
+        db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape1)))
+            .unwrap();
+        assert_eq!(count(&db), 0);
+
+        db.query(&format!("RESTORE FROM TAPE '{}'", sql_path(&tape1)))
+            .unwrap();
+        assert_eq!(count(&db), 3);
+
+        if delete_after_restore {
+            db.query("DELETE FROM spans WHERE name = 'b'").unwrap();
+            assert_eq!(count(&db), 2);
+        }
+
+        drop(query_hold);
+        let expected = if delete_after_restore { 2 } else { 3 };
+        assert_eq!(count(&db), expected);
+        drop(db);
+
+        let reopened = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+        assert_eq!(count(&reopened), expected);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn restore_from_tape_during_running_query_case2_delete_offload_restore_earlier_tape() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_restore_running_query_c2_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let tape1 = dir.join("1.ttape");
+    let tape2 = dir.join("2.ttape");
+
+    let db = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+    ingest_named_spans(&db, &["a", "b", "c"], 1);
+    assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 1);
+
+    db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape1)))
+        .unwrap();
+    let query_hold = db.inner.read().unwrap().columnar.segments.clone();
+    db.query("DELETE FROM spans WHERE name = 'b'").unwrap();
+    assert_eq!(count(&db), 2);
+
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape2)))
+        .unwrap();
+    assert_eq!(count(&db), 0);
+
+    db.query(&format!("RESTORE FROM TAPE '{}'", sql_path(&tape1)))
+        .unwrap();
+    assert_eq!(count(&db), 3, "count must be 3 while running query still holds old handle");
+
+    drop(query_hold);
+    assert_eq!(count(&db), 3, "count must remain 3 after running query ends");
+    drop(db);
+
+    let reopened = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+    assert_eq!(count(&reopened), 3, "count must remain 3 after reopening");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_from_tape_during_running_query_two_tape_offload_restore_cycle() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_restore_running_query_c3_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let tape1 = dir.join("1.ttape");
+    let tape2 = dir.join("2.ttape");
+
+    let db = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+    ingest_named_spans(&db, &["a", "b", "c"], 1);
+    assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 1);
+
+    let query_hold = db.inner.read().unwrap().columnar.segments.clone();
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape1)))
+        .unwrap();
+    db.query(&format!("RESTORE FROM TAPE '{}'", sql_path(&tape1)))
+        .unwrap();
+    assert_eq!(count(&db), 3);
+
+    db.query("DELETE FROM spans WHERE name = 'b'").unwrap();
+    assert_eq!(count(&db), 2);
+
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape2)))
+        .unwrap();
+    assert_eq!(count(&db), 0);
+
+    db.query(&format!("RESTORE FROM TAPE '{}'", sql_path(&tape1)))
+        .unwrap();
+    assert_eq!(count(&db), 3, "count must be 3 while running query still holds old handle");
+
+    drop(query_hold);
+    assert_eq!(count(&db), 3, "count must remain 3 after running query ends");
+    drop(db);
+
+    let reopened = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+    assert_eq!(count(&reopened), 3, "count must remain 3 after reopening");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_from_tape_during_running_query_after_optimize_matches_without_query() {
+    fn run_case(hold_query: bool) -> i64 {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_restore_running_query_opt_{hold_query}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tape1 = dir.join("1.ttape");
+
+        let db = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+        ingest_named_spans(&db, &["a", "b"], 1);
+        ingest_named_spans(&db, &["c"], 3);
+        assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 2);
+
+        db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape1)))
+            .unwrap();
+        let query_hold = hold_query.then(|| db.inner.read().unwrap().columnar.segments.clone());
+
+        db.query("OPTIMIZE TABLE spans").unwrap();
+        assert_eq!(db.inner.read().unwrap().columnar.segments.len(), 1);
+
+        db.query(&format!("RESTORE FROM TAPE '{}'", sql_path(&tape1)))
+            .unwrap();
+        drop(query_hold);
+        drop(db);
+
+        let reopened = TrajectDb::open(restore_running_query_config(&dir)).unwrap();
+        let total = count(&reopened);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        total
+    }
+
+    let without_clone = run_case(false);
+    let with_clone = run_case(true);
+    assert_eq!(with_clone, without_clone);
+    assert!(with_clone > 0);
+}

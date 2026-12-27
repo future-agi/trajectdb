@@ -1400,6 +1400,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
         false,
         key_ring,
         check_segment,
+        |_| {},
     );
     (res, any_chunk, written)
 }
@@ -1413,6 +1414,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
     allow_chunk_merge: bool,
     key_ring: Option<&crate::crypto::aead::KeyRing>,
     check_segment: impl Fn(&str, &[u8]) -> Result<()>,
+    mut on_segment: impl FnMut(&Path),
 ) -> TapeRestoreMergeOutcome {
     let (mut report, entries) = match read_and_verify_tape_archive(tape_path) {
         Ok(v) => v,
@@ -1451,6 +1453,10 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
         if is_chunk_file && norm_lower.starts_with("chunks/") && !norm_rel.starts_with("chunks/") {
             norm_rel = format!("chunks/{}", &norm_rel["chunks/".len()..]);
         }
+        let full = base.join(&norm_rel);
+        if is_segment {
+            on_segment(&full);
+        }
         if segments_only {
             if is_chunk_file {
                 continue;
@@ -1471,7 +1477,6 @@ pub(crate) fn restore_tape_archive_checked_with_keyring_and_merge(
             merge_chunks.push((norm_rel, raw));
             continue;
         }
-        let full = base.join(&norm_rel);
         if is_chunk_file && full.exists() {
             let live = match fs::read(&full) {
                 Ok(b) => b,
