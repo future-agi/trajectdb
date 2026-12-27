@@ -2033,3 +2033,382 @@ fn rt_sql_hybrid_cbo_security_rls_lww_gdpr_metric_and_memtable() {
         );
     }
 }
+
+#[test]
+fn derived_merge_alias_clash_preserves_columns_and_clause_bindings() {
+    let dir = TempDirGuard::new("derived_merge_alias_clash");
+    let db = open_test_db(dir.path(), None);
+
+    for (idx, (name, model)) in [("a", "gpt"), ("A", "GPT")].into_iter().enumerate() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), JsonValue::String("v".to_string()));
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: name.to_string(),
+            model: model.to_string(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000 + (idx as u64) * 1_000,
+            end_ns: 1_700_000_000_000_001_000 + (idx as u64) * 1_000,
+            attributes: attrs,
+            ..Span::default()
+        })
+        .expect("ingest span");
+    }
+
+    db.query("CREATE TABLE t (x Int64, y Int64) ENGINE = MergeTree ORDER BY x")
+        .expect("create t");
+    db.query("INSERT INTO t VALUES (1, 30), (1, 20), (2, 10)")
+        .expect("insert t");
+
+    db.query("CREATE TABLE t_ord (x Int64, y Int64) ENGINE = MergeTree ORDER BY x")
+        .expect("create t_ord");
+    db.query("INSERT INTO t_ord VALUES (1, 30), (2, 20), (3, 10)")
+        .expect("insert t_ord");
+
+    db.query("CREATE TABLE ev (k Int64, ts DateTime64(3)) ENGINE = MergeTree ORDER BY k")
+        .expect("create ev");
+    db.query("INSERT INTO ev VALUES (1, '2026-03-08T07:30:00Z'), (2, '2026-03-08T12:00:00Z')")
+        .expect("insert ev");
+
+    db.query("CREATE TABLE orders (id Int64, customer_id Int64) ENGINE = MergeTree ORDER BY id")
+        .expect("create orders");
+    db.query("INSERT INTO orders VALUES (101, 1), (102, 1), (103, 2)")
+        .expect("insert orders");
+
+    db.query("CREATE TABLE customers (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+        .expect("create customers");
+    db.query("INSERT INTO customers VALUES (1, 'c1'), (2, 'c2')")
+        .expect("insert customers");
+
+    db.query("CREATE TABLE t_lam (x Int64, y Int64, arr Array(Int64)) ENGINE = MergeTree ORDER BY x")
+        .expect("create t_lam");
+    db.query("INSERT INTO t_lam VALUES (1, 30, [5, 200]), (2, 20, [1, 2]), (3, 10, [50, 150])")
+        .expect("insert t_lam");
+
+    db.query(
+        "CREATE VIEW v_alias_clash AS SELECT upper(s.name) AS name, count() AS cnt FROM (SELECT name FROM spans) AS s GROUP BY s.name",
+    )
+    .expect("create view");
+
+    let run_checks = |phase: &str| {
+        // Query 1: LIMIT 1 BY rewritten bare column clashing with outer alias `x`.
+        let r1 = db
+            .query("SELECT a AS x FROM (SELECT y AS a, x AS b FROM t) AS s ORDER BY a LIMIT 1 BY b")
+            .expect("query 1");
+        assert_eq!(r1.columns, vec!["x"], "{phase}: query 1 columns");
+        assert_eq!(
+            r1.rows,
+            vec![vec![JsonValue::Int(10)], vec![JsonValue::Int(20)]],
+            "{phase}: query 1 rows"
+        );
+
+        // Query 2: LIMIT 1 BY qualified column whose last name part clashes with outer alias `x`.
+        let r2 = db
+            .query("SELECT s.y AS x FROM (SELECT q.x, q.y FROM t AS q) AS s ORDER BY s.y LIMIT 1 BY s.x")
+            .expect("query 2");
+        assert_eq!(r2.columns, vec!["x"], "{phase}: query 2 columns");
+        assert_eq!(
+            r2.rows,
+            vec![vec![JsonValue::Int(10)], vec![JsonValue::Int(20)]],
+            "{phase}: query 2 rows"
+        );
+
+        // Query 3: GROUP BY derived column clashing with outer alias `name`.
+        let r3 = db
+            .query("SELECT upper(s.name) AS name, count() FROM (SELECT name FROM spans) AS s GROUP BY s.name")
+            .expect("query 3");
+        assert_eq!(r3.columns, vec!["name", "COUNT()"], "{phase}: query 3 columns");
+        assert_eq!(
+            r3.rows,
+            vec![
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+            ],
+            "{phase}: query 3 rows"
+        );
+
+        // ORDER BY derived column clashing with outer alias `x`, matching unmerged DISTINCT.
+        let r_ord = db
+            .query("SELECT a AS x FROM (SELECT y AS a, x AS b FROM t_ord) s ORDER BY b")
+            .expect("order by clash");
+        let r_ord_ref = db
+            .query("SELECT a AS x FROM (SELECT DISTINCT y AS a, x AS b FROM t_ord) s ORDER BY b")
+            .expect("order by distinct reference");
+        assert_eq!(r_ord.columns, vec!["x"], "{phase}: order by clash columns");
+        assert_eq!(
+            r_ord.rows,
+            vec![
+                vec![JsonValue::Int(30)],
+                vec![JsonValue::Int(20)],
+                vec![JsonValue::Int(10)],
+            ],
+            "{phase}: order by clash rows"
+        );
+        assert_eq!(r_ord.rows, r_ord_ref.rows, "{phase}: matches unmerged DISTINCT");
+
+        // UNION ALL preserves values and visible column names.
+        let r_u1 = db
+            .query(
+                "(SELECT a AS x FROM (SELECT y AS a, x AS b FROM t) AS s ORDER BY a LIMIT 1 BY b) UNION ALL (SELECT a AS x FROM (SELECT y AS a, x AS b FROM t) AS s ORDER BY a LIMIT 1 BY b)",
+            )
+            .expect("union all query 1");
+        assert_eq!(r_u1.columns, vec!["x"], "{phase}: union all q1 columns");
+        assert_eq!(
+            r_u1.rows,
+            vec![
+                vec![JsonValue::Int(10)],
+                vec![JsonValue::Int(20)],
+                vec![JsonValue::Int(10)],
+                vec![JsonValue::Int(20)],
+            ],
+            "{phase}: union all q1 rows"
+        );
+
+        let r_u3 = db
+            .query(
+                "SELECT upper(s.name) AS name, count() FROM (SELECT name FROM spans) AS s GROUP BY s.name UNION ALL SELECT upper(s.name) AS name, count() FROM (SELECT name FROM spans) AS s GROUP BY s.name",
+            )
+            .expect("union all query 3");
+        assert_eq!(r_u3.columns, vec!["name", "COUNT()"], "{phase}: union all q3 columns");
+        assert_eq!(
+            r_u3.rows,
+            vec![
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+            ],
+            "{phase}: union all q3 rows"
+        );
+
+        let r_u_wrap = db
+            .query(
+                "SELECT u.x FROM ((SELECT a AS x FROM (SELECT y AS a, x AS b FROM t_ord) AS s ORDER BY b) UNION ALL (SELECT a AS x FROM (SELECT y AS a, x AS b FROM t_ord) AS s ORDER BY b)) AS u",
+            )
+            .expect("wrapped union all");
+        assert_eq!(r_u_wrap.columns, vec!["x"], "{phase}: wrapped union all columns");
+        assert_eq!(
+            r_u_wrap.rows,
+            vec![
+                vec![JsonValue::Int(30)],
+                vec![JsonValue::Int(20)],
+                vec![JsonValue::Int(10)],
+                vec![JsonValue::Int(30)],
+                vec![JsonValue::Int(20)],
+                vec![JsonValue::Int(10)],
+            ],
+            "{phase}: wrapped union all rows"
+        );
+
+        let r_u3_wrap = db
+            .query(
+                "SELECT u.name, u.c FROM (SELECT upper(s.name) AS name, count() AS c FROM (SELECT name FROM spans) AS s GROUP BY s.name UNION ALL SELECT upper(s.name) AS name, count() AS c FROM (SELECT name FROM spans) AS s GROUP BY s.name) AS u",
+            )
+            .expect("wrapped union all query 3");
+        assert_eq!(r_u3_wrap.columns, vec!["name", "c"], "{phase}: wrapped union all q3 columns");
+        assert_eq!(
+            r_u3_wrap.rows,
+            vec![
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+            ],
+            "{phase}: wrapped union all q3 rows"
+        );
+
+        // One more nested level for queries 1-3 and ORDER BY clash.
+        let r1_deep = db
+            .query(
+                "SELECT a AS x FROM (SELECT s1.a, s1.b FROM (SELECT y AS a, x AS b FROM t) AS s1) AS s2 ORDER BY a LIMIT 1 BY b",
+            )
+            .expect("nested query 1");
+        assert_eq!(r1_deep.columns, vec!["x"], "{phase}: nested q1 columns");
+        assert_eq!(
+            r1_deep.rows,
+            vec![vec![JsonValue::Int(10)], vec![JsonValue::Int(20)]],
+            "{phase}: nested q1 rows"
+        );
+
+        let r2_deep = db
+            .query(
+                "SELECT s2.y AS x FROM (SELECT s1.x, s1.y FROM (SELECT q.x, q.y FROM t AS q) AS s1) AS s2 ORDER BY s2.y LIMIT 1 BY s2.x",
+            )
+            .expect("nested query 2");
+        assert_eq!(r2_deep.columns, vec!["x"], "{phase}: nested q2 columns");
+        assert_eq!(
+            r2_deep.rows,
+            vec![vec![JsonValue::Int(10)], vec![JsonValue::Int(20)]],
+            "{phase}: nested q2 rows"
+        );
+
+        let r3_deep = db
+            .query(
+                "SELECT upper(s2.name) AS name, count() FROM (SELECT s1.name FROM (SELECT name FROM spans) AS s1) AS s2 GROUP BY s2.name",
+            )
+            .expect("nested query 3");
+        assert_eq!(r3_deep.columns, vec!["name", "COUNT()"], "{phase}: nested q3 columns");
+        assert_eq!(
+            r3_deep.rows,
+            vec![
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+            ],
+            "{phase}: nested q3 rows"
+        );
+
+        let r_ord_deep = db
+            .query(
+                "SELECT a AS x FROM (SELECT s1.a, s1.b FROM (SELECT y AS a, x AS b FROM t_ord) AS s1) AS s2 ORDER BY b",
+            )
+            .expect("nested order by clash");
+        assert_eq!(r_ord_deep.columns, vec!["x"], "{phase}: nested order by columns");
+        assert_eq!(
+            r_ord_deep.rows,
+            vec![
+                vec![JsonValue::Int(30)],
+                vec![JsonValue::Int(20)],
+                vec![JsonValue::Int(10)],
+            ],
+            "{phase}: nested order by rows"
+        );
+
+        // Query 3 with HAVING s.name = 'a'.
+        let r3_hav = db
+            .query(
+                "SELECT upper(s.name) AS name, count() FROM (SELECT name FROM spans) AS s GROUP BY s.name HAVING s.name = 'a'",
+            )
+            .expect("query 3 having");
+        assert_eq!(r3_hav.columns, vec!["name", "COUNT()"], "{phase}: q3 having columns");
+        assert_eq!(
+            r3_hav.rows,
+            vec![vec![JsonValue::String("A".into()), JsonValue::Int(1)]],
+            "{phase}: q3 having rows"
+        );
+
+        // Temporal HAVING on written alias `ts` alongside clashing GROUP BY `s.ts`.
+        let r_ev = db
+            .query(
+                "SELECT groupArray(s.k) AS g, max(s.ts) AS ts FROM (SELECT k, ts FROM ev) AS s GROUP BY s.k, s.ts HAVING ts > '2026-03-08 10:00:00'",
+            )
+            .expect("ev temporal having");
+        assert_eq!(r_ev.columns, vec!["g", "ts"], "{phase}: ev columns");
+        assert_eq!(r_ev.rows.len(), 1, "{phase}: ev row count (rows={:?})", r_ev.rows);
+        assert_eq!(
+            r_ev.rows[0][0],
+            JsonValue::Array(vec![JsonValue::Int(2)]),
+            "{phase}: ev must return only k = 2"
+        );
+
+        // Temporal ORDER BY on written alias `ts` alongside clashing GROUP BY `s.ts`.
+        let r_ev_ord = db
+            .query(
+                "SELECT groupArray(s.k) AS g, max(s.ts) AS ts FROM (SELECT k, ts FROM ev) AS s GROUP BY s.k, s.ts ORDER BY ts DESC",
+            )
+            .expect("ev temporal order by");
+        assert_eq!(r_ev_ord.columns, vec!["g", "ts"], "{phase}: ev order columns");
+        assert_eq!(r_ev_ord.rows.len(), 2, "{phase}: ev order row count");
+        assert_eq!(r_ev_ord.rows[0][0], JsonValue::Array(vec![JsonValue::Int(2)]));
+        assert_eq!(r_ev_ord.rows[1][0], JsonValue::Array(vec![JsonValue::Int(1)]));
+
+        // Clash beside merged span attribute subscript lookup.
+        let r_attr = db
+            .query(
+                "SELECT lower(s.model) AS model, count() FROM (SELECT model, attributes FROM spans) AS s WHERE s.attributes['k'] = 'v' GROUP BY s.model",
+            )
+            .expect("clash beside span attribute lookup");
+        assert_eq!(r_attr.columns, vec!["model", "COUNT()"], "{phase}: attr clash columns");
+        assert_eq!(
+            r_attr.rows,
+            vec![
+                vec![JsonValue::String("gpt".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("gpt".into()), JsonValue::Int(1)],
+            ],
+            "{phase}: attr clash rows"
+        );
+
+        // Controls: GROUP BY written alias `name` keeps single group `(A, 2)`.
+        let r_ctrl_gb = db
+            .query("SELECT upper(s.name) AS name, count() FROM (SELECT name FROM spans) AS s GROUP BY name")
+            .expect("control group by alias");
+        assert_eq!(r_ctrl_gb.columns, vec!["name", "COUNT()"], "{phase}: ctrl gb columns");
+        assert_eq!(
+            r_ctrl_gb.rows,
+            vec![vec![JsonValue::String("A".into()), JsonValue::Int(2)]],
+            "{phase}: ctrl gb rows"
+        );
+
+        // Controls: JOIN LIMIT 1 BY s.id keeps one row per customer.
+        let r_ctrl_join = db
+            .query(
+                "SELECT s.id FROM (SELECT c.id FROM orders AS o JOIN customers AS c ON o.customer_id = c.id) AS s LIMIT 1 BY s.id",
+            )
+            .expect("control join limit by");
+        assert_eq!(r_ctrl_join.columns, vec!["id"], "{phase}: ctrl join columns");
+        let mut ids: Vec<i64> = r_ctrl_join
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().expect("customer id"))
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2], "{phase}: ctrl join one row per customer");
+
+        // Written alias + nested column both in GROUP BY.
+        let r_both_gb = db
+            .query("SELECT upper(s.name) AS name, count() FROM (SELECT name FROM spans) AS s GROUP BY name, s.name")
+            .expect("both alias and nested col in group by");
+        assert_eq!(r_both_gb.columns, vec!["name", "COUNT()"], "{phase}: both gb columns");
+        assert_eq!(
+            r_both_gb.rows,
+            vec![
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+            ],
+            "{phase}: both gb rows"
+        );
+
+        // Written alias in LIMIT BY alongside clashing nested column in ORDER BY.
+        let r_lb_alias = db
+            .query("SELECT a AS x FROM (SELECT y AS a, x AS b FROM t) AS s ORDER BY b LIMIT 1 BY x")
+            .expect("limit by written alias");
+        assert_eq!(r_lb_alias.columns, vec!["x"], "{phase}: limit by alias columns");
+        assert_eq!(r_lb_alias.rows.len(), 3, "{phase}: limit by alias distinct y values");
+
+        // Lambda parameter `x` hides outer alias `x`.
+        let r_lam = db
+            .query(
+                "SELECT a AS x FROM (SELECT y AS a, x AS b, arr FROM t_lam) AS s ORDER BY arrayExists(x -> x > 100, s.arr) DESC, b ASC",
+            )
+            .expect("lambda param hides alias");
+        assert_eq!(r_lam.columns, vec!["x"], "{phase}: lambda columns");
+        assert_eq!(
+            r_lam.rows,
+            vec![
+                vec![JsonValue::Int(30)],
+                vec![JsonValue::Int(10)],
+                vec![JsonValue::Int(20)],
+            ],
+            "{phase}: lambda rows"
+        );
+
+        // Ordinary view picks up the new behavior immediately.
+        let r_view = db
+            .query("SELECT name, cnt FROM v_alias_clash")
+            .expect("ordinary view");
+        assert_eq!(r_view.columns, vec!["name", "cnt"], "{phase}: view columns");
+        assert_eq!(
+            r_view.rows,
+            vec![
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+                vec![JsonValue::String("A".into()), JsonValue::Int(1)],
+            ],
+            "{phase}: view rows"
+        );
+    };
+
+    run_checks("unflushed");
+    db.flush().expect("flush");
+    run_checks("flushed");
+}

@@ -1515,21 +1515,29 @@ fn derived_spans_alias_attribute_map_queries_merge_and_vectorize() {
             if flush {
                 db.flush().unwrap();
             }
+            let res1 = db
+                .query("SELECT upper(s.name) AS name, s.attributes['region'], count() FROM (SELECT name, attributes FROM spans) AS s GROUP BY s.attributes['region'], s.name")
+                .unwrap();
+            assert_eq!(res1.columns[0], "name", "visible column name preserved (flushed={flush})");
             assert_eq!(
-                rows(
-                    db,
-                    "SELECT upper(s.name) AS name, s.attributes['region'], count() FROM (SELECT name, attributes FROM spans) AS s GROUP BY s.attributes['region'], s.name",
-                ),
-                vec![vec![string("A"), string("eu"), Int(2)]],
-                "GROUP BY s.attributes['region'], s.name with outer alias name matches v1.13.2 (flushed={flush})"
+                res1.rows,
+                vec![
+                    vec![string("A"), string("eu"), Int(1)],
+                    vec![string("A"), string("eu"), Int(1)],
+                ],
+                "GROUP BY s.attributes['region'], s.name separates distinct span names (flushed={flush})"
             );
+            let res2 = db
+                .query("SELECT upper(s.name) AS name, count() FROM (SELECT name, start_ns, attributes, attributes_extra FROM spans) AS s WHERE s.attributes_extra['region'] = 'eu' GROUP BY s.name")
+                .unwrap();
+            assert_eq!(res2.columns, vec!["name", "COUNT()"], "visible columns preserved (flushed={flush})");
             assert_eq!(
-                rows(
-                    db,
-                    "SELECT upper(s.name) AS name, count() FROM (SELECT name, start_ns, attributes, attributes_extra FROM spans) AS s WHERE s.attributes_extra['region'] = 'eu' GROUP BY s.name",
-                ),
-                vec![vec![string("A"), Int(2)]],
-                "attributes_extra lookup with inner attributes and outer alias name matches v1.13.2 (flushed={flush})"
+                res2.rows,
+                vec![
+                    vec![string("A"), Int(1)],
+                    vec![string("A"), Int(1)],
+                ],
+                "attributes_extra lookup with inner attributes separates distinct span names (flushed={flush})"
             );
         }
     });
