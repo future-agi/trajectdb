@@ -1936,7 +1936,8 @@ pub(super) fn try_lww_fast_agg(
 
     let mut filter_attrs = Vec::new();
     let pred = if let Some(ref w) = stmt.where_clause {
-        let Some(p) = compile_vec_pred(w, &mut filter_attrs, Some(ctx)) else {
+        let w_defaults = super::where_with_defaults(w, ctx);
+        let Some(p) = compile_vec_pred(&w_defaults, &mut filter_attrs, Some(ctx)) else {
             if let Some(err) = ctx.take_eval_error() {
                 return Err(err);
             }
