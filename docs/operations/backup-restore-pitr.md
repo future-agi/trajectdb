@@ -95,7 +95,7 @@ For example, with `--copy-allowed-dir /scratch/shard-a`, `backup --url … --out
 
 ### SQL Interface (`BACKUP TO`)
 
-`BACKUP TO` writes on the server. The path must be inside the server's copy root: `<data_dir>/backups/` by default, or the directory set with `--copy-allowed-dir` (the example assumes `--copy-allowed-dir /mnt/backups/trajectdb`). SQL has no statement that restores a backup directory; use `trajectdb restore` below.
+`BACKUP TO` writes on the server. The path must be inside the server's copy root: `<data_dir>/backups/` by default, or the directory set with `--copy-allowed-dir` (the example assumes `--copy-allowed-dir /mnt/backups/trajectdb`). A migration that resumes at an interrupted `BACKUP TO` first empties that unfinished directory. SQL has no statement that restores a backup directory; use `trajectdb restore` below.
 
 <!-- illustrative -->
 ```sql
