@@ -949,10 +949,22 @@ fn test_graceful_transfer_aborts_and_skips_timeout_now_when_followers_lag() {
         name: "tdb_commit".into(),
         ..Default::default()
     };
-    let (idx, term, _) = g1
-        .propose_cmd_local(MultiRaftCmd::from_spans(1, &[sp]), None)
-        .unwrap()
-        .unwrap();
+    let propose_deadline = Instant::now() + Duration::from_secs(10);
+    let (idx, term, _) = loop {
+        match g1
+            .propose_cmd_local(MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp)), None)
+            .unwrap()
+        {
+            Ok(proposed) => break proposed,
+            Err(_) if Instant::now() < propose_deadline => {
+                let rem = propose_deadline.saturating_duration_since(Instant::now());
+                wait_until(rem, "node 1 becomes leader again", || {
+                    g1.status().unwrap().role == RaftRole::Leader
+                });
+            }
+            Err(e) => panic!("first propose failed with NotLeader after 10s: {e:?}"),
+        }
+    };
     g1.wait_for_commit(idx, term, 1, Duration::from_secs(5)).unwrap();
     assert!(g1.status().unwrap().commit_index >= 2);
 
