@@ -5202,29 +5202,36 @@ mod tests {
         });
 
         // At levels 1 and 2 (direct and forwarded): stored overlay rows stay unchanged and keep x.
+        let check_retained = |label: &str| {
+            let view = cat.resolve_branch_view("exp", "t1", &base, &[]).unwrap();
+            let o1 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overridden_sid)
+                .unwrap();
+            assert_eq!(
+                o1.attributes.get("x").and_then(JsonValue::as_str),
+                Some(str_ptr.as_str()),
+                "{label}: overlay must retain stored __tdb_cdc__: attribute"
+            );
+            let o2 = view
+                .spans
+                .iter()
+                .find(|s| s.display_span_id() == overlay_new_sid)
+                .unwrap();
+            assert_eq!(
+                o2.attributes.get("x").and_then(JsonValue::as_str),
+                Some(json_ptr.as_str()),
+                "{label}: overlay must retain stored __tdb_cdc_json__: attribute"
+            );
+        };
         for legacy_lvl in [1u32, 2u32] {
+            {
+                let _scope = ApplyLevelScope::enter(legacy_lvl);
+                check_retained(&format!("level {legacy_lvl} direct"));
+            }
             with_forwarded_apply_level(Some(legacy_lvl), || {
-                let view = cat.resolve_branch_view("exp", "t1", &base, &[]).unwrap();
-                let o1 = view
-                    .spans
-                    .iter()
-                    .find(|s| s.display_span_id() == overridden_sid)
-                    .unwrap();
-                assert_eq!(
-                    o1.attributes.get("x").and_then(JsonValue::as_str),
-                    Some(str_ptr.as_str()),
-                    "level {legacy_lvl}: overlay must retain stored __tdb_cdc__: attribute"
-                );
-                let o2 = view
-                    .spans
-                    .iter()
-                    .find(|s| s.display_span_id() == overlay_new_sid)
-                    .unwrap();
-                assert_eq!(
-                    o2.attributes.get("x").and_then(JsonValue::as_str),
-                    Some(json_ptr.as_str()),
-                    "level {legacy_lvl}: overlay must retain stored __tdb_cdc_json__: attribute"
-                );
+                check_retained(&format!("level {legacy_lvl} forwarded"));
             });
         }
     }

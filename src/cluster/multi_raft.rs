@@ -49665,7 +49665,7 @@ mod tests {
 
     #[test]
     fn preexisting_branch_span_cdc_log_entry_applies_as_v1_13_2_at_levels_1_and_2() {
-        use crate::cluster::apply_level::{encode_apply_level_state, APPLY_LEVEL_STATE_FILE};
+        use crate::cluster::apply_level::{encode_apply_level_state, ApplyLevelScope, APPLY_LEVEL_STATE_FILE};
 
         let payload = b"preexisting v1.13.2 branch blob payload";
         let payload_str = std::str::from_utf8(payload).unwrap();
@@ -49806,17 +49806,38 @@ mod tests {
                 "L{apply_level}: preexisting entries must apply cleanly without halting"
             );
 
-            let spans = db.list_branch_spans("exp", "default", None).unwrap();
+            // Under apply levels 1 and 2, reading the branch overlay preserves v1.13.2
+            // resolution for preexisting log entries.
+            let spans_at_level = {
+                let _scope = ApplyLevelScope::enter(apply_level);
+                db.list_branch_spans("exp", "default", None).unwrap()
+            };
             assert_eq!(
-                spans.len(),
+                spans_at_level.len(),
                 3,
                 "L{apply_level}: all 3 preexisting branch spans must be stored"
             );
-            for sp in &spans {
+            for sp in &spans_at_level {
                 assert_eq!(
                     sp.attributes.get("x").and_then(|v| v.as_str()),
                     Some(payload_str),
-                    "L{apply_level}: preexisting entry must preserve v1.13.2 behavior (span {})",
+                    "L{apply_level}: preexisting entry must preserve v1.13.2 behavior under ApplyLevelScope (span {})",
+                    sp.name
+                );
+            }
+            // Direct reads outside ApplyLevelScope omit reserved FastCDC pointer prefixes on
+            // branch overlay spans (#379).
+            let spans_direct = db.list_branch_spans("exp", "default", None).unwrap();
+            assert_eq!(
+                spans_direct.len(),
+                3,
+                "L{apply_level}: all 3 preexisting branch spans remain listed on direct read"
+            );
+            for sp in &spans_direct {
+                assert_eq!(
+                    sp.attributes.get("x"),
+                    None,
+                    "L{apply_level}: direct read must omit reserved FastCDC prefix attribute (span {})",
                     sp.name
                 );
             }
