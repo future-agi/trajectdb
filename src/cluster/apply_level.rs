@@ -913,6 +913,17 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// 2), replicated apply keeps the v1.13.2 predicate pushdown behaviour.
 pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
 
+/// First level at which Multi-Raft apply evaluates `spans` columns added with `ALTER TABLE`
+/// (including their `DEFAULT` values and `RENAME`/`CLEAR` metadata) during `DELETE FROM spans`
+/// and `ALTER TABLE spans DELETE WHERE`, skips added columns in whole-row text searches, handles
+/// volatile defaults and level-1 clock-cleared columns conservatively across replicas, and records
+/// built-in column mutation steps alongside `builtin_schema_extensions.json` so replayed
+/// multi-action `ALTER TABLE spans` entries skip already-completed actions. Below this level
+/// (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply preserves the v1.13.2
+/// behaviour where `DELETE` ignores added columns. Direct statements and standalone single-node
+/// migrations use level-3 behaviour.
+pub const LEVEL_SPAN_DELETE_ADDED_COLUMNS: u32 = 3;
+
 /// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
 /// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
 /// level (levels 1 and 2), replicated apply preserves the v1.13.2 behaviour so rolling upgrades

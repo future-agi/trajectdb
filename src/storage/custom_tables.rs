@@ -9831,6 +9831,24 @@ fn strip_named_tuple_field(part: &str) -> Option<&str> {
     .then_some(rest)
 }
 
+/// Returns `true` when [`eval_default_expr`] reads wall-clock time or randomness
+/// (so different replicas can compute different values for the same row).
+pub fn is_volatile_default_expr(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "now()"
+        || lower.starts_with("now(")
+        || lower.contains("tounixtimestamp64nano")
+        || lower.contains("tounixtimestamp64micro")
+        || lower.contains("tounixtimestamp64milli")
+        || strip_wrapper(trimmed, "now64").is_some()
+        || lower == "now64()"
+        || lower == "generateuuidv4()"
+}
+
 /// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
 /// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal).
 pub fn eval_default_expr(expr: &str) -> JsonValue {
@@ -18435,6 +18453,36 @@ impl CustomTableStore {
             guard.values().map(|s| s.schema.clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// Return `(name, table_uuid)` for every custom table, sorted by `(name, table_uuid)`,
+    /// without cloning full schemas.
+    pub(crate) fn table_name_uuids(&self) -> Result<Vec<(String, String)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out: Vec<(String, String)> = guard
+            .values()
+            .map(|s| (s.schema.name.clone(), s.schema.table_uuid.clone()))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Return `(table_uuid, schema_version)` for the already-resolved exact custom table name,
+    /// or `Ok(None)` if not registered.
+    pub(crate) fn table_uuid_and_schema_version_exact(
+        &self,
+        actual_name: &str,
+    ) -> Result<Option<(String, u64)>> {
+        let guard = self
+            .tables
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard
+            .get(actual_name)
+            .map(|st| (st.schema.table_uuid.clone(), st.schema.schema_version)))
     }
 
     /// Snapshot ownership and column metadata for every custom table, keyed by lowercased table
@@ -41545,6 +41593,29 @@ impl CustomTableStore {
         self.persist_entry_with_staging(state, Some(previous), staging_id)
     }
 
+    /// Re-persist the current in-memory catalog entry of `table` after an interrupted migration
+    /// `ALTER TABLE` action finishes on retry. Refuses when a configured master `KeyRing` is
+    /// locked so a plaintext catalog record is never written into an encrypted store.
+    pub(crate) fn repersist_catalog_entry(&self, table: &str) -> Result<()> {
+        let lease = self.tables.lease(table, false)?;
+        let guard = lease.edit(table)?;
+        if self
+            .key_ring_clone()
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            guard.discard();
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
+        let res = self.persist_entry(&guard, None);
+        guard.discard();
+        res?;
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
+    }
+
     fn persist_entry_with_staging(
         &self,
         state: &TableState,
@@ -41555,6 +41626,11 @@ impl CustomTableStore {
         item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
         let path = self.root_dir.join("catalog.json");
         let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to persist custom table catalog entry".into(),
+            ));
+        }
         if !path.try_exists()? {
             let mut root = BTreeMap::new();
             root.insert("version".into(), JsonValue::Int(2));
@@ -41636,11 +41712,17 @@ impl CustomTableStore {
                 }
             }
         }
+        let kr = self.key_ring_clone();
+        if kr.as_ref().is_some_and(KeyRing::is_master_locked) {
+            return Err(DbError::PermissionDenied(
+                "KMS KeyRing is locked; refusing to checkpoint custom table catalog".into(),
+            ));
+        }
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(2));
         root.insert("tables".into(), JsonValue::Array(entries));
         self.catalog_log.checkpoint(
-            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", self.key_ring_clone().as_ref(),
+            &self.root_dir.join("catalog.json"), root, b"ct:catalog:v1", kr.as_ref(),
         )
     }
 }
@@ -131448,12 +131530,20 @@ fn atomic_write_bytes_with_sync_dir(path: &Path, bytes: &[u8], do_sync_dir: bool
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-    {
+    let write_res: std::io::Result<()> = (|| {
         let mut f = File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     if do_sync_dir && let Some(parent) = path.parent() {
         let _ = crate::storage::kernel_io::sync_dir(parent);
     }
