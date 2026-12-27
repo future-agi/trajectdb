@@ -26500,6 +26500,9 @@ pub struct MultiRaftTransport {
     /// Test hook: sleep this many milliseconds per streamed snapshot piece before sending it.
     #[cfg(test)]
     test_snapshot_chunk_delay_ms: Arc<AtomicU64>,
+    /// Test hook: hold before sending the final snapshot chunk while `true`.
+    #[cfg(test)]
+    test_snapshot_hold_last_chunk: Arc<AtomicBool>,
 }
 
 impl MultiRaftTransport {
@@ -26518,6 +26521,8 @@ impl MultiRaftTransport {
             test_strip_snapshot_format_version: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_snapshot_chunk_delay_ms: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            test_snapshot_hold_last_chunk: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -26898,6 +26903,11 @@ impl MultiRaftTransport {
                 let delay_ms = self.test_snapshot_chunk_delay_ms.load(Ordering::Acquire);
                 if delay_ms > 0 {
                     thread::sleep(Duration::from_millis(delay_ms));
+                }
+                if seq + 1 == total_chunks {
+                    while self.test_snapshot_hold_last_chunk.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(20));
+                    }
                 }
             }
             let chunk_bytes = if let Some(ref staged) = staged_fallback {
@@ -29780,6 +29790,13 @@ impl MultiRaftClusterNode {
         self.transport
             .test_snapshot_chunk_delay_ms
             .store(delay_ms, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn set_test_snapshot_hold_last_chunk(&self, hold: bool) {
+        self.transport
+            .test_snapshot_hold_last_chunk
+            .store(hold, Ordering::Release);
     }
 
     /// Hand leadership of `group` to another replica while this replica leads it with its own
@@ -156438,7 +156455,7 @@ mod routed_replication_tests {
                 db.clone(),
             );
             scfg.heartbeat_ms = 40;
-            scfg.election_timeout_ms = 300;
+            scfg.election_timeout_ms = 2_000;
             scfg.snapshot_threshold = 4_096;
             scfg.apply_level_max_override = Some(2);
             node.add_shard_with_config(scfg).unwrap();
@@ -156446,7 +156463,7 @@ mod routed_replication_tests {
         }
 
         // Wait for initial leader.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let leader_idx = loop {
             if let Some(i) = (0..3).find(|&i| {
                 nodes[i]
@@ -156462,7 +156479,8 @@ mod routed_replication_tests {
         let leader_g = nodes[leader_idx].shard_group(0).unwrap();
         let followers: Vec<usize> = (0..3).filter(|&i| i != leader_idx).collect();
 
-        // Delay every streamed snapshot piece by 1 second (longer than the 600 ms quorum window).
+        // Delay every streamed snapshot piece by 1 second (a copy has at least five pieces of
+        // 1 second, longer than the 4 seconds of the quorum).
         for n in &nodes {
             n.set_test_snapshot_chunk_delay_ms(1_000);
         }
@@ -156518,7 +156536,14 @@ mod routed_replication_tests {
         // 3. Keep inserting one row every 100 ms until both followers are running again.
         let repair_deadline = Instant::now() + Duration::from_secs(45);
         let mut next_id = 1i64;
+        let mut confirmed_during_copy: HashSet<u64> = HashSet::new();
         let last_commit_idx = loop {
+            let sending_before: HashSet<u64> =
+                leader_g.runtime.lock().unwrap().snapshot_sending.clone();
+            assert!(
+                sending_before.len() <= 1,
+                "at most one repair snapshot copy may run at a time, saw {sending_before:?}"
+            );
             let tick = Instant::now();
             let (idx, term, _) = leader_g
                 .propose_cmd_local(
@@ -156532,13 +156557,22 @@ mod routed_replication_tests {
                 .unwrap()
                 .expect("leader must stay leader throughout serialized repair copies");
             leader_g
-                .wait_for_commit(idx, term, 1, Duration::from_secs(2))
-                .expect("every INSERT must confirm within 2 seconds during serialized repairs");
+                .wait_for_commit(idx, term, 1, Duration::from_secs(4))
+                .expect("every INSERT must confirm within 4 seconds during serialized repairs");
             let write_elapsed = tick.elapsed();
             assert!(
-                write_elapsed < Duration::from_secs(2),
-                "INSERT {next_id} took {write_elapsed:?}, expected < 2s"
+                write_elapsed < Duration::from_secs(4),
+                "INSERT {next_id} took {write_elapsed:?}, expected < 4s"
             );
+            let sending_after: HashSet<u64> =
+                leader_g.runtime.lock().unwrap().snapshot_sending.clone();
+            assert!(
+                sending_after.len() <= 1,
+                "at most one repair snapshot copy may run at a time, saw {sending_after:?}"
+            );
+            for &peer_id in sending_before.intersection(&sending_after) {
+                confirmed_during_copy.insert(peer_id);
+            }
             let status = leader_g.status().unwrap();
             assert_eq!(
                 status.role,
@@ -156571,6 +156605,13 @@ mod routed_replication_tests {
                 "all three nodes must apply up to {last_commit_idx}"
             );
             thread::sleep(Duration::from_millis(20));
+        }
+        for &f in &followers {
+            let fid = (f + 1) as u64;
+            assert!(
+                confirmed_during_copy.contains(&fid),
+                "expected at least one INSERT confirmed during the repair copy to follower {fid}, saw {confirmed_during_copy:?}"
+            );
         }
         assert_eq!(
             leader_g.status().unwrap().leader_id,
@@ -157152,14 +157193,32 @@ mod routed_replication_tests {
             }
         });
 
+        // Keep the artificial snapshot copy delay active (and hold the final chunk) until at
+        // least 65 writes are confirmed (capped at 30s), then clear the delay so the follower
+        // finishes installing the snapshot regardless of machine speed.
+        for n in &nodes {
+            n.set_test_snapshot_hold_last_chunk(true);
+        }
         let confirmed_before_copy = confirmed_writes.load(Ordering::Acquire);
         nodes[lagging_idx].set_partitioned(false);
 
         let lagging_g = nodes[lagging_idx].shard_group(0).unwrap();
+        let hold_deadline = Instant::now() + Duration::from_secs(30);
+        let mut delay_active = true;
         let catchup_deadline = Instant::now() + Duration::from_secs(60);
         let mut caught_up = false;
         let mut confirmed_at_copy_done: Option<u64> = None;
         while Instant::now() < catchup_deadline {
+            let cur_confirmed = confirmed_writes
+                .load(Ordering::Acquire)
+                .saturating_sub(confirmed_before_copy);
+            if delay_active && (cur_confirmed >= 65 || Instant::now() >= hold_deadline) {
+                for n in &nodes {
+                    n.set_test_snapshot_hold_last_chunk(false);
+                    n.set_test_snapshot_chunk_delay_ms(0);
+                }
+                delay_active = false;
+            }
             let l_st = leader_g.status().unwrap();
             let f_st = nodes[lagging_idx].shard_status(0).unwrap();
             if confirmed_at_copy_done.is_none() && f_st.snapshot_index > f3_before {
@@ -157180,6 +157239,12 @@ mod routed_replication_tests {
             thread::sleep(Duration::from_millis(50));
         }
 
+        if delay_active {
+            for n in &nodes {
+                n.set_test_snapshot_hold_last_chunk(false);
+                n.set_test_snapshot_chunk_delay_ms(0);
+            }
+        }
         stop_writer.store(true, Ordering::Release);
         let _ = writer.join();
 

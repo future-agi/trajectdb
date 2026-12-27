@@ -924,10 +924,21 @@ fn test_graceful_transfer_aborts_and_skips_timeout_now_when_followers_lag() {
         name: "tdb_commit".into(),
         ..Default::default()
     };
-    let (idx, term, _) = g1
-        .propose_cmd_local(MultiRaftCmd::from_spans(1, &[sp]), None)
-        .unwrap()
-        .unwrap();
+    let propose_deadline = Instant::now() + Duration::from_secs(10);
+    let (idx, term, _) = loop {
+        match g1.propose_cmd_local(MultiRaftCmd::from_spans(1, std::slice::from_ref(&sp)), None) {
+            Ok(Ok(res)) => break res,
+            Ok(Err(_not_leader)) => {
+                let rem = propose_deadline
+                    .checked_duration_since(Instant::now())
+                    .expect("node 1 did not accept initial propose within 10s after NotLeader");
+                wait_until(rem, "node 1 becomes leader again", || {
+                    g1.status().unwrap().role == RaftRole::Leader
+                });
+            }
+            Err(e) => panic!("unexpected error proposing initial span: {e}"),
+        }
+    };
     g1.wait_for_commit(idx, term, 1, Duration::from_secs(5)).unwrap();
     assert!(g1.status().unwrap().commit_index >= 2);
 

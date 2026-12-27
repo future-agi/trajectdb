@@ -162638,11 +162638,13 @@ mod tests {
     }
 
     fn test_temp_dir(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "trajectdb_exec_v130_{}_{}_{}",
+            "trajectdb_exec_v130_{}_{}_{}_{}",
             tag,
             std::process::id(),
-            crate::model::ids::now_unix_nanos()
+            crate::model::ids::now_unix_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
