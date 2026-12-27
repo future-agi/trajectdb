@@ -18092,6 +18092,7 @@ impl TrajectDb {
             key_ring: Option<KeyRing>,
             merkle_handle: crate::storage::merkle_dag::MerkleReadHandle,
             compression_profile: CompressionProfile,
+            start_order_only: bool,
             has_mvs: bool,
             has_rollups: bool,
         }
@@ -18207,6 +18208,7 @@ impl TrajectDb {
                                     key_ring: db.columnar.key_ring_clone(),
                                     merkle_handle: db.merkle.read_handle(),
                                     compression_profile: db.columnar.compression_profile(),
+                                    start_order_only: !db.columnar.stores_in_write_order(),
                                     has_mvs: has_spans_mvs,
                                     has_rollups: has_dirty_rollups,
                                 });
@@ -18353,7 +18355,7 @@ impl TrajectDb {
                         let owned_spans: Vec<Span> =
                             job.spans.iter().map(|s| (**s).clone()).collect();
                         let write_res =
-                            crate::storage::columnar_seg::ColumnarSegment::write_with_segment_options(
+                            crate::storage::columnar_seg::ColumnarSegment::write_with_segment_options_order(
                                 &job.seg_dir,
                                 job.seg_id,
                                 &owned_spans,
@@ -18367,6 +18369,7 @@ impl TrajectDb {
                                     profile: job.compression_profile,
                                     replaces_segment_id: None,
                                 },
+                                job.start_order_only,
                             );
                         let seg = match write_res {
                             Ok(s) => s,
@@ -45264,13 +45267,34 @@ fn flush_local_data(
                 )]
             } else {
                 let mut buckets: Vec<Vec<Span>> = (0..target_buckets).map(|_| Vec::new()).collect();
+                let keep_key_bucket = db.columnar.stores_in_write_order();
+                let mut dup_ids: HashSet<(TraceId, SpanId)> = HashSet::new();
+                if keep_key_bucket {
+                    let mut seen_ids: HashSet<(TraceId, SpanId)> =
+                        HashSet::with_capacity(active_spans.len());
+                    for sp in &active_spans {
+                        if !sp.span_id.is_zero() && !seen_ids.insert((sp.trace_id, sp.span_id)) {
+                            dup_ids.insert((sp.trace_id, sp.span_id));
+                        }
+                    }
+                }
+                let mut key_bucket: HashMap<crate::model::span::SpanLwwKey, usize> =
+                    HashMap::with_capacity(dup_ids.len() * 2);
                 for sp in &active_spans {
-                    let bidx = match sp.attributes.get("project_id") {
+                    let default_bidx = match sp.attributes.get("project_id") {
                         Some(JsonValue::String(pid)) if !pid.is_empty() => {
                             let h = crate::crypto::blake3::hash(pid.as_bytes());
                             (u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize) % target_buckets
                         }
                         _ => 0,
+                    };
+                    let bidx = if keep_key_bucket
+                        && !sp.span_id.is_zero()
+                        && dup_ids.contains(&(sp.trace_id, sp.span_id))
+                    {
+                        *key_bucket.entry(sp.lww_key()).or_insert(default_bidx)
+                    } else {
+                        default_bidx
                     };
                     buckets[bidx].push((**sp).clone());
                 }
