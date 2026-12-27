@@ -61993,6 +61993,11 @@ Connection: close
                 "HAVING max(ok) = 1::INTEGER",
             ),
             (
+                "SELECT id FROM t GROUP BY id HAVING max(ok) = CAST('1' AS Int64) ORDER BY id",
+                vec![vec![JsonValue::Int(1)]],
+                "HAVING max(ok) = CAST('1' AS Int64)",
+            ),
+            (
                 "SELECT id FROM t GROUP BY id HAVING max(ok) = (2 - 1) ORDER BY id",
                 vec![vec![JsonValue::Int(1)]],
                 "HAVING max(ok) = (2 - 1)",
