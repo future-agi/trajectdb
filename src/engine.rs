@@ -4394,6 +4394,36 @@ struct SpanChunkHealthCache {
     unhealthy_reason: Option<String>,
 }
 
+/// Local read-only / locked-keyring state probe used when classifying span `DELETE`
+/// metadata-map copy errors without re-acquiring the engine `RwLock`.
+#[derive(Clone)]
+pub(crate) struct SpanDeleteLocalBlockState {
+    read_only: bool,
+    forced_read_only: Arc<AtomicBool>,
+    tde_required: Arc<AtomicBool>,
+    resolved_key_ring: Option<KeyRing>,
+}
+
+impl SpanDeleteLocalBlockState {
+    pub(crate) fn is_blocked(&self) -> bool {
+        if self.read_only || self.forced_read_only.load(Ordering::Acquire) {
+            return true;
+        }
+        if self
+            .resolved_key_ring
+            .as_ref()
+            .is_some_and(KeyRing::is_master_locked)
+        {
+            return true;
+        }
+        let active = self
+            .resolved_key_ring
+            .as_ref()
+            .filter(|kr| kr.has_master_key());
+        self.tde_required.load(Ordering::Acquire) && active.is_none()
+    }
+}
+
 #[derive(Clone)]
 pub struct TrajectDb {
     instance_id: u64,
@@ -25358,6 +25388,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _mv_erasure = self.lock_mv_erasure_write()?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+        eval_ctx.refresh_span_delete_local_block_state(self.span_delete_local_block_state(&db));
         // re-check the read-only latch under the lock this delete writes through.
         self.ensure_writable()?;
         if let Some(qc) = qctx {
@@ -25438,7 +25469,8 @@ impl TrajectDb {
         let merkle_handle = db.merkle.read_handle();
         let need_hydrate_for_where = where_clause
             .is_some_and(crate::query::executor::span_where_needs_payload_hydration)
-            || eval_ctx.has_span_delete_extensions();
+            || eval_ctx.has_span_delete_extensions()
+            || eval_ctx.has_span_delete_meta_maps();
         let map_del_hydration_err = |e: DbError| {
             if (is_replicated && !is_node_local_hydration_error(&e))
                 || crate::cluster::apply_level::replicated_node_local_halt_active()
@@ -56906,6 +56938,32 @@ impl TrajectDb {
             ));
         }
         Ok(active)
+    }
+
+    /// Snapshot local read-only / keyring block inputs from an already-held `&DbInner` lock so
+    /// span `DELETE` copy-error checks never re-acquire `self.inner`.
+    pub(crate) fn span_delete_local_block_state(&self, db: &DbInner) -> SpanDeleteLocalBlockState {
+        SpanDeleteLocalBlockState {
+            read_only: self.read_only,
+            forced_read_only: Arc::clone(&self.forced_read_only),
+            tde_required: Arc::clone(&self.tde_required),
+            resolved_key_ring: db.config.resolved_key_ring(),
+        }
+    }
+
+    /// Snapshot local read-only / keyring block inputs before acquiring the engine write lock.
+    pub(crate) fn span_delete_local_block_state_unlocked(&self) -> SpanDeleteLocalBlockState {
+        let resolved_key_ring = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|db| db.config.resolved_key_ring());
+        SpanDeleteLocalBlockState {
+            read_only: self.read_only,
+            forced_read_only: Arc::clone(&self.forced_read_only),
+            tde_required: Arc::clone(&self.tde_required),
+            resolved_key_ring,
+        }
     }
 
     /// Return `true` when this database instance is blocked from persisting writes by its own

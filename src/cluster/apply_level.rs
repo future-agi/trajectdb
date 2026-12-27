@@ -1033,6 +1033,12 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    expressions from the first row, using `span_attr_value` on unflushed spans, leaving the
 ///    fast path on segments with `incomplete_attr_index()` for dotted/`$` keys, hydrating
 ///    non-inline keys in top-N `ORDER BY` and single-node migrations).
+/// 5. Evaluates rewritten `WHERE` copies for `metadata`, `resource_attrs`, and `attributes_extra`
+///    (dotted, arrow, subscript, `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, and
+///    `JSONExtract*` forms, targeting a stored added column of the same name when present on the
+///    span and `attributes` otherwise) during span `DELETE` and `ALTER TABLE ... DELETE WHERE` so
+///    missing-key predicates keep spans that hold the value (`metadata.region = 'eu'` still
+///    removes nothing; `attributes.region` works).
 ///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
 /// the v1.13.2 planner hint, materialized view rewrite, fast-path, segment-prefilter,
