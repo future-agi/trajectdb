@@ -6,7 +6,8 @@
 //! 2. Lock hold: the median-of-5-rounds worst, p99, and p95 `SELECT 1` latency while new tenants
 //!    sign in does not grow from 1,000 to 10,000 known tenants by more than 4x (2 ms floor), so
 //!    up to two transient shared-VM preemptions out of five rounds do not flake while real lock-hold
-//!    regressions still fail deterministically.
+//!    regressions still fail deterministically; on Linux the database lies in /dev/shm when a folder
+//!    can be created there.
 //!
 //! The bounds hold only in optimized builds. Rust Gate runs this file in release
 //! (`.github/workflows/rust-gate.yml`); debug runs use small blocks and check only the structure.
@@ -31,6 +32,20 @@ struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
         let name = format!("tdb-timing-{}", SpanId::new_random().to_hex());
+        Self(std::env::temp_dir().join(name))
+    }
+
+    /// Create the database directory under `/dev/shm` on Linux when writable, falling back to the
+    /// default temp directory otherwise.
+    fn new_in_memory() -> Self {
+        let name = format!("tdb-timing-{}", SpanId::new_random().to_hex());
+        #[cfg(target_os = "linux")]
+        {
+            let shm_path = PathBuf::from("/dev/shm").join(&name);
+            if std::fs::create_dir(&shm_path).is_ok() {
+                return Self(shm_path);
+            }
+        }
         Self(std::env::temp_dir().join(name))
     }
 
@@ -142,7 +157,8 @@ fn signed_onboarding_query_latency() {
         ([1000, 10000], 200, 5)
     };
     assert!(thresholds[0] + rounds * count <= thresholds[1]);
-    let dir = Directory::new();
+    let dir = Directory::new_in_memory();
+    eprintln!("signed_onboarding_query_latency db dir: {}", dir.0.display());
     let db = dir.open_with_oidc();
     let total = thresholds[1] + rounds * count;
     let tokens: Vec<String> = (0..total).map(signed_token).collect();

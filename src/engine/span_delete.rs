@@ -41,6 +41,12 @@ pub(super) struct SpanDeletePlan<'a> {
 impl SpanDeletePlan<'_> {
     pub(super) fn add_row(&mut self, id: [u8; 24], row: &[u8]) {
         self.ids.insert(id);
+        self.add_hidden_row(id, row);
+    }
+
+    /// Log a physical row deletion frame without inserting `id` into `self.ids` (used when
+    /// removing tombstone-shadowed copies of a span while a higher-version visible copy remains).
+    pub(super) fn add_hidden_row(&mut self, id: [u8; 24], row: &[u8]) {
         if self.current.len() == DELETE_FRAME_BYTES {
             let tag = self.current.first().copied().unwrap_or(DELETE_ROWS);
             self.frames
@@ -52,7 +58,11 @@ impl SpanDeletePlan<'_> {
     }
 
     pub(super) fn persist(&mut self, wal: &mut WriteAheadLog, config: &DbConfig) -> Result<()> {
-        if self.ids.is_empty() && self.local_actions.is_empty() {
+        if self.ids.is_empty()
+            && self.local_actions.is_empty()
+            && self.frames.is_empty()
+            && self.current.len() <= 1
+        {
             return Ok(());
         }
         if self.frames.is_empty() {

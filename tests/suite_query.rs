@@ -3,6 +3,8 @@
 #[allow(dead_code)]
 #[path = "support/clickhouse_native.rs"]
 mod clickhouse_native;
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/require.rs"]
 mod require;
 

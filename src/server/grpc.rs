@@ -8435,7 +8435,8 @@ fn execute_rl_rollout_forest_flight(
                 return Err(DbError::PermissionDenied(format!("unknown role '{rn}'")));
             };
             if !rdef.is_superuser {
-                let role_pols = inner.policies_for_role_effective(rn)?;
+                let role_pols =
+                    crate::engine::with_own_names(inner.policies_for_role_effective(rn)?);
                 let role_has_any_policy = !role_pols.is_empty();
                 let unscoped_admin = is_admin && rdef.can_admin && !role_has_any_policy;
                 if !unscoped_admin {

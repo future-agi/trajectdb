@@ -1628,3 +1628,470 @@ fn hot_merge_orphan_staged_tdv_from_prior_incarnation_is_ignored_and_cleaned() {
     drop(rw_db2);
     fs::remove_dir_all(dir).unwrap();
 }
+
+const ARCHIVE_TAPE_CRASH_DIR_ENV: &str = "TRAJECTDB_ARCHIVE_TAPE_CRASH_DIR";
+
+fn unversioned_span(id: u64, user_id: &str, name: &str) -> Span {
+    let start_ns = 1_700_000_000_000_000_000u64 + id * 1_000;
+    Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        user_id: user_id.into(),
+        name: name.into(),
+        start_ns,
+        end_ns: start_ns + 500,
+        ..Span::default()
+    }
+}
+
+fn archive_crash_config(dir: &std::path::Path) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.copy_allowed_dir = Some(dir.to_path_buf());
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_tenant_compaction.enabled = false;
+    cfg.enable_query_cache = false;
+    cfg.wal_sync_mode = crate::storage::wal::SyncMode::Always;
+    cfg
+}
+
+fn count_tseg_files(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir.join("segments"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tseg"))
+        .count()
+}
+
+fn sql_path(p: &std::path::Path) -> String {
+    // `validate_local_admin_path` rejects backslashes; normalize Windows separators
+    // and escape single quotes so SQL path literals stay valid on every platform.
+    let raw = p.display().to_string();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/").replace('\'', "''")
+}
+
+#[test]
+fn archive_to_tape_crash_child() {
+    let Some(dir) = std::env::var_os(ARCHIVE_TAPE_CRASH_DIR_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let db = TrajectDb::open(archive_crash_config(&dir)).expect("open archive crash child db");
+    let tape = dir.join("archive.ttape");
+    match db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape))) {
+        Ok(_) => panic!("armed archive_to_tape crash point was not reached (query succeeded)"),
+        Err(err) => {
+            panic!("armed archive_to_tape crash point was not reached (query error: {err:?})")
+        }
+    }
+}
+
+fn run_archive_to_tape_crash_child(dir: &std::path::Path, point: &str) {
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::archive_to_tape_crash_child"),
+        None => "archive_to_tape_crash_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(ARCHIVE_TAPE_CRASH_DIR_ENV, dir)
+        .env(crate::fault_hooks::ABORT_AT_ENV, point)
+        .output()
+        .expect("spawn archive_to_tape crash child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+        "child must abort at '{point}'; status={:?}, stderr={stderr}",
+        out.status
+    );
+}
+
+fn assert_archive_to_tape_crash_recovery(point: &str, expect_rewritten_segment: bool) {
+    let dir = std::env::temp_dir().join(format!(
+        "archive-tape-crash-{point}-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let cfg = archive_crash_config(&dir);
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        let spans: Vec<Span> = (0..10u64)
+            .map(|i| {
+                let user = if i == 0 { "drop" } else { "keep" };
+                let sp = unversioned_span(i + 1, user, &format!("sp_{i}"));
+                assert!(
+                    !sp.attributes.contains_key("_version"),
+                    "test spans must not carry _version"
+                );
+                sp
+            })
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+        assert!(!dir.join("lww_unreconciled").exists());
+        db.query("DELETE FROM spans WHERE user_id = 'drop'")
+            .unwrap();
+        assert_eq!(count(&db), 9);
+        assert_eq!(count_tseg_files(&dir), 1);
+        assert_eq!(
+            db.inner.read().unwrap().columnar.segments[0].deleted_row_count(),
+            1
+        );
+    }
+
+    run_archive_to_tape_crash_child(&dir, point);
+
+    // Reopen must sweep any unreferenced segment and preserve exactly 9 spans in 1 `.tseg` file.
+    let reopened = TrajectDb::open(cfg.clone()).unwrap();
+    assert!(
+        !dir.join("lww_unreconciled").exists(),
+        "store must stay unmarked so any duplicated rows are not hidden by LWW dedup"
+    );
+    assert_eq!(
+        count(&reopened),
+        9,
+        "reopen after crash at {point} must keep 9 spans without duplication"
+    );
+    let keep_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'keep'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let drop_count = reopened
+        .query("SELECT count() FROM spans WHERE user_id = 'drop'")
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(keep_count, 9);
+    assert_eq!(drop_count, 0);
+    assert_eq!(
+        count_tseg_files(&dir),
+        1,
+        "reopen after crash at {point} must leave exactly 1 .tseg file"
+    );
+    {
+        let inner = reopened.inner.read().unwrap();
+        assert_eq!(inner.columnar.segments.len(), 1);
+        if expect_rewritten_segment {
+            assert_eq!(inner.columnar.segments[0].zonemap.segment_id, 2);
+            assert_eq!(inner.columnar.segments[0].deleted_row_count(), 0);
+        } else {
+            assert_eq!(inner.columnar.segments[0].zonemap.segment_id, 1);
+            assert_eq!(inner.columnar.segments[0].deleted_row_count(), 1);
+        }
+    }
+
+    // A subsequent ARCHIVE TO TAPE must complete cleanly and still hold 9 spans in 1 `.tseg` file.
+    let tape = dir.join("after_recovery.ttape");
+    reopened
+        .query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&reopened), 9);
+    assert_eq!(count_tseg_files(&dir), 1);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn archive_to_tape_crash_before_manifest_keeps_live_spans_and_one_segment() {
+    assert_archive_to_tape_crash_recovery("hot_merge_after_tdv_before_manifest", false);
+}
+
+#[test]
+fn archive_to_tape_crash_after_manifest_keeps_live_spans_and_one_segment() {
+    assert_archive_to_tape_crash_recovery("hot_merge_after_manifest_before_tdv_activate", true);
+}
+
+#[test]
+fn archive_to_tape_manifest_swap_error_preserves_segment_and_tier_records() {
+    let dir = std::env::temp_dir().join(format!(
+        "archive-tape-swap-err-{}",
+        TraceId::new_random().to_hex()
+    ));
+    let cfg = archive_crash_config(&dir);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    let spans: Vec<Span> = (0..10u64)
+        .map(|i| unversioned_span(i + 1, if i == 0 { "drop" } else { "keep" }, &format!("sp_{i}")))
+        .collect();
+    db.ingest_spans(spans).unwrap();
+    db.flush().unwrap();
+    db.query("DELETE FROM spans WHERE user_id = 'drop'")
+        .unwrap();
+    assert!(!dir.join("lww_unreconciled").exists());
+
+    // Cause MANIFEST swap inside replace_segment to fail.
+    let manifest_tmp = dir.join("segments").join("MANIFEST.tmp");
+    fs::create_dir(&manifest_tmp).unwrap();
+    let tape = dir.join("blocked.ttape");
+    let swap_err = db
+        .query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+        .expect_err("MANIFEST swap must fail when MANIFEST.tmp is a directory");
+    // `write_manifest_refs` opens `MANIFEST.tmp` via `File::create`, which fails with
+    // `IsADirectory` on Unix and `PermissionDenied` on Windows (never `InvalidArgument`).
+    assert!(
+        matches!(
+            swap_err,
+            crate::error::DbError::Io(ref io_err)
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::IsADirectory | std::io::ErrorKind::PermissionDenied
+                )
+        ),
+        "expected MANIFEST.tmp swap I/O error (IsADirectory/PermissionDenied), got {swap_err:?}"
+    );
+    assert!(
+        !tape.exists(),
+        "failed MANIFEST swap must abort before writing the tape file"
+    );
+    assert_eq!(
+        count(&db),
+        9,
+        "failed MANIFEST swap must not duplicate rows"
+    );
+    assert_eq!(
+        count_tseg_files(&dir),
+        1,
+        "failed MANIFEST swap must delete unlisted replacement .tseg"
+    );
+    {
+        let inner = db.inner.read().unwrap();
+        assert!(
+            !inner.tier_manager.records.contains_key(&2),
+            "tier_manager must not register an uncommitted segment ID"
+        );
+        assert!(inner.tier_manager.records.contains_key(&1));
+    }
+
+    // After unblocking MANIFEST commits, ARCHIVE TO TAPE commits segment 2 with an accurate tier record.
+    fs::remove_dir(&manifest_tmp).unwrap();
+    db.query(&format!("ARCHIVE TO TAPE '{}'", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&db), 9);
+    assert_eq!(count_tseg_files(&dir), 1);
+    {
+        let inner = db.inner.read().unwrap();
+        assert!(!inner.tier_manager.records.contains_key(&1));
+        let rec = inner
+            .tier_manager
+            .records
+            .get(&2)
+            .expect("committed replacement segment must be registered in tier_manager");
+        assert_eq!(rec.row_count, 9);
+    }
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert_eq!(count(&reopened), 9);
+    assert_eq!(count_tseg_files(&dir), 1);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+
+fn plain_restore_race_db(tag: &str) -> (PathBuf, DbConfig, TrajectDb) {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb-restore-beside-write-{tag}-{}",
+        TraceId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let mut cfg = DbConfig::new(dir.join("data"));
+    cfg.copy_allowed_dir = Some(dir.clone());
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    (dir, cfg, db)
+}
+
+fn plain_restore_race_span(tid: TraceId, sid: SpanId, name: &str) -> Span {
+    Span {
+        trace_id: tid,
+        span_id: sid,
+        name: name.into(),
+        user_id: "bob".into(),
+        start_ns: 1_700_000_000_000_000_001,
+        end_ns: 1_700_000_000_000_000_101,
+        ..Span::default()
+    }
+}
+
+#[test]
+fn restore_waits_for_concurrent_lww_write_with_version() {
+    let (dir, cfg, db) = plain_restore_race_db("lww-ver");
+    let data_dir = dir.join("data");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let orig = plain_restore_race_span(tid, sid, "orig_name");
+    db.ingest_span(orig.clone()).unwrap();
+    let tape = dir.join("offload.ttape");
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&db), 0);
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let mut updated = orig;
+    updated.name = "newer_name".into();
+    updated
+        .attributes
+        .insert("_version".into(), JsonValue::Int(1));
+
+    let (entered, release) = hook(&db, "lww_files_read");
+    let writer_db = db.clone();
+    let writer = std::thread::spawn(move || writer_db.ingest_spans_lww(vec![updated]));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let (restore_done_tx, restore_done_rx) = mpsc::channel();
+    let restorer_db = db.clone();
+    let tape_clone = tape.clone();
+    let restorer = std::thread::spawn(move || {
+        let res = restorer_db.restore_from_tape(&tape_clone);
+        let _ = restore_done_tx.send(res);
+    });
+
+    assert!(
+        restore_done_rx.recv_timeout(Duration::from_secs(3)).is_err(),
+        "restore must still wait after 3s while ingest_spans_lww holds dedup_import_lock"
+    );
+    assert_eq!(count(&db), 0);
+
+    release.send(()).unwrap();
+    writer.join().unwrap().unwrap();
+    restore_done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("restore must finish after write releases")
+        .unwrap();
+    restorer.join().unwrap();
+
+    let check = |d: &TrajectDb, stage: &str| {
+        assert_eq!(count(d), 1, "expected count 1 ({stage})");
+        let rows = d.query("SELECT name FROM spans").unwrap().rows;
+        assert_eq!(rows.len(), 1, "expected 1 row ({stage})");
+        assert_eq!(rows[0][0].as_str(), Some("newer_name"), "expected newer name ({stage})");
+    };
+    check(&db, "after restore");
+    db.flush().unwrap();
+    check(&db, "after flush");
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    check(&reopened, "after reopen");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_waits_for_concurrent_sql_insert_without_version() {
+    let (dir, cfg, db) = plain_restore_race_db("sql-plain");
+    let data_dir = dir.join("data");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let orig = plain_restore_race_span(tid, sid, "plain_name");
+    db.ingest_span(orig.clone()).unwrap();
+    let tape = dir.join("offload.ttape");
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&db), 0);
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let insert_sql = format!(
+        "INSERT INTO spans (trace_id, span_id, name, user_id, start_ns, end_ns) VALUES ('{}', '{}', 'plain_name', 'bob', {}, {})",
+        tid.to_hex(),
+        sid.to_hex(),
+        orig.start_ns,
+        orig.end_ns,
+    );
+    let (entered, release) = hook(&db, "lww_files_read");
+    let writer_db = db.clone();
+    let writer = std::thread::spawn(move || writer_db.query(&insert_sql));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let (restore_done_tx, restore_done_rx) = mpsc::channel();
+    let restorer_db = db.clone();
+    let tape_clone = tape.clone();
+    let restorer = std::thread::spawn(move || {
+        let res = restorer_db.restore_from_tape(&tape_clone);
+        let _ = restore_done_tx.send(res);
+    });
+
+    assert!(
+        restore_done_rx.recv_timeout(Duration::from_secs(3)).is_err(),
+        "restore must still wait after 3s while SQL INSERT holds dedup_import_lock"
+    );
+    assert_eq!(count(&db), 0);
+
+    release.send(()).unwrap();
+    writer.join().unwrap().unwrap();
+    restore_done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("restore must finish after SQL INSERT releases")
+        .unwrap();
+    restorer.join().unwrap();
+
+    assert_eq!(count(&db), 1, "expected count 1 after restore");
+    db.flush().unwrap();
+    assert_eq!(count(&db), 1, "expected count 1 after flush");
+    drop(db);
+
+    let reopened = TrajectDb::open(cfg).unwrap();
+    assert_eq!(count(&reopened), 1, "expected count 1 after reopen");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_waiting_on_scrub_does_not_block_lww_write() {
+    let (dir, _cfg, db) = plain_restore_race_db("scrub-lock-order");
+    let data_dir = dir.join("data");
+    let orig = plain_restore_race_span(TraceId::new_random(), SpanId::new_random(), "scrub_orig");
+    db.ingest_span(orig).unwrap();
+    let tape = dir.join("offload.ttape");
+    db.query(&format!("ARCHIVE TO TAPE '{}' OFFLOAD", sql_path(&tape)))
+        .unwrap();
+    assert_eq!(count(&db), 0);
+    assert!(!data_dir.join("lww_unreconciled").exists());
+
+    let (scrub_entered, scrub_release) = hook(&db, "scrub");
+    let scrub_db = db.clone();
+    let scrubber = std::thread::spawn(move || scrub_db.verify_integrity());
+    scrub_entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let (restore_done_tx, restore_done_rx) = mpsc::channel();
+    let restorer_db = db.clone();
+    let tape_clone = tape.clone();
+    let restorer = std::thread::spawn(move || {
+        let res = restorer_db.restore_from_tape(&tape_clone);
+        let _ = restore_done_tx.send(res);
+    });
+
+    assert!(
+        restore_done_rx.recv_timeout(Duration::from_secs(3)).is_err(),
+        "restore must still wait after 3s while integrity scrub holds merkle_generation"
+    );
+
+    let (write_done_tx, write_done_rx) = mpsc::channel();
+    let writer_db = db.clone();
+    let fresh = plain_restore_race_span(TraceId::new_random(), SpanId::new_random(), "concurrent_write");
+    let writer = std::thread::spawn(move || {
+        let res = writer_db.ingest_spans_lww(vec![fresh]);
+        let _ = write_done_tx.send(res);
+    });
+
+    let write_res = write_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ingest_spans_lww must return within 5s before scrub is released");
+    write_res.unwrap();
+
+    scrub_release.send(()).unwrap();
+    restore_done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("restore must finish after scrub releases")
+        .unwrap();
+    writer.join().unwrap();
+    restorer.join().unwrap();
+    let scrub_report = scrubber.join().unwrap().unwrap();
+    assert!(scrub_report.is_healthy(), "{scrub_report:?}");
+    assert_eq!(count(&db), 2);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

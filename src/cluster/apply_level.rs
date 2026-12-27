@@ -29,51 +29,13 @@
 //! |-------|---------|
 //! | 1 | The baseline apply semantics used before a shard adopts level 2 (including during a mixed-version rolling upgrade from `v1.12.0` or while `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is set). Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`]). |
 //! | 2 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 2 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), strict temporal validation for `Date`, `Date32`, `DateTime`, `DateTime64`, `TIMESTAMPTZ` and `INTERVAL` literals, casts, comparisons, and DML writes ([`LEVEL_STRICT_TEMPORAL_VALUES`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), exact typed integer aggregates, wide-integer `ORDER BY` / `GREATEST` / `LEAST` ordering, wide-integer subquery/set-op column typing ([`LEVEL_JOIN_EXACT_INT_AGG`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]), filling omitted non-`Nullable` custom-table columns without an explicit `DEFAULT` with their ClickHouse type default ([`LEVEL_OMITTED_NON_NULLABLE_TYPE_DEFAULTS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]), no derived-subquery merging or scalar fast paths for a SELECT that contains a row-multiplying function such as `arrayJoin` ([`LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE`]), backtick-quoted SQL text as `Token::QuotedIdent` with backtick stripping on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)` headers ([`LEVEL_BACKTICK_QUOTED_IDENT`]), rejecting explicit `NULL` writes into non-`Nullable` `Float32`/`Float64` columns and adopting IEEE-754 non-finite float SQL evaluation semantics ([`LEVEL_NON_NULLABLE_FLOAT_CHECKS`]), per-model automatic span cost estimation rates ([`LEVEL_PER_MODEL_PRICING`]), quoted field names in `Tuple(...)` DDL column types ([`LEVEL_QUOTED_TUPLE_DDL_FIELD_NAMES`]), returning `InvalidArgument` instead of `NotFound` when a SQL mutation targets a built-in table or materialized view that does not support that statement ([`LEVEL_BUILTIN_UNSUPPORTED_DML_INVALID_ARG`]), enforcing source-table row-level security policies on materialized view readers ([`LEVEL_MV_SNAPSHOT_RLS`]), rejecting `ALTER TABLE ... RENAME COLUMN` on custom-table columns referenced by an incremental materialized view ([`LEVEL_MV_RENAME_COLUMN_GUARD`]), scoping `TRAJECTORY` evaluation strictly to RLS-visible spans and evaluating `TRAJECTORY` before span-level prefilters ([`LEVEL_TRAJECTORY_PREFILTER_ORDER`]), RBAC, ownership, source-table identity, and row-policy enforcement on dictionary lookup functions inside replicated DML/DDL along with strict non-default-database `DROP DICTIONARY` replay checks ([`LEVEL_DICTIONARY_READ_ACCESS_CONTROL`]), dictionary lookup errors, refusing replicated `FILE`-source `CREATE [OR REPLACE] DICTIONARY`, atomic table-backed `CREATE [OR REPLACE] DICTIONARY`, `LIFETIME(MIN a MAX b)`, deterministic `RELOAD DICTIONARY` missing-source errors and legacy scope stamping, scoped `SYSTEM RELOAD DICTIONARIES` (skips per-dictionary errors on direct calls and deterministic data, ownership, and cross-tenant denials in replicated apply), default/value coercion, precision-aware `dictGetDateTime`, and suppressing file dictionary auto-refresh during apply ([`LEVEL_DICTIONARY_LOOKUP_ERRORS`]), nested `/* ... */` block-comment depth tracking and unterminated-comment rejection in migration SQL splitting ([`LEVEL_NESTED_MIGRATION_COMMENTS`]), soft-deleting expired spans on `main` via `.tdv` deletion vectors in branch-pinned segments plus reclaiming unpinned zero-live cold-remote segments during `APPLY RETENTION` ([`LEVEL_BRANCH_PINNED_RETENTION_EXPIRY`]), erasing trace-linked Eval LSM records on GDPR user/trace erasure ([`LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`]), skipping the non-replicated process-local HTTP `Idempotency-Key` receipt cache during replicated apply ([`LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`]), replicated `SHRED ENCRYPTION KEY` with idempotent replay ([`LEVEL_REPLICATED_KMS_SHRED`]), strict unknown-trace/span refusal on score writes under active span RLS ([`LEVEL_STRICT_SCORE_TRACE_RLS`]), custom-table flush/compaction maintenance omitting retired named-key columns ([`LEVEL_RETIRED_KEY_MAINTENANCE`]), case-sensitive `hasToken` evaluation and `hasTokenCaseInsensitive` ([`LEVEL_HASTOKEN_CASE_SENSITIVE`]), value-only offloaded chat-message matching in `SEARCH_TEXT` ([`LEVEL_SEARCH_TEXT_VALUE_SCAN`]), geo-residency enforcement across structured write routes plus policy-drop deactivation ([`LEVEL_GEO_RESIDENCY_ENFORCEMENT`]), ClickHouse HTTP `param_*` TabSeparated unescaping, context-aware `Array(T)` literal rendering, and finite scientific-notation `Decimal` binding ([`LEVEL_CH_HTTP_PARAM_BINDING`]), IEEE-754 `NaN` and exact `Int64`/`Float64` SQL comparison semantics ([`LEVEL_IEEE_NAN_COMPARISONS`]), numeric-only `users`/`conversations` rollup `avg_score`/`score_count` ([`LEVEL_NUMERIC_ONLY_ROLLUP_SCORES`]), exact distinct `trace_count`/`conversation_count`/`session_count` on `users`/`conversations` rollups ([`LEVEL_EXACT_ROLLUP_DISTINCT_COUNTS`]), step-prefix Merkle divergence detection across mid-trajectory prompt rewrites ([`LEVEL_MERKLE_STEP_PREFIX_DIFF`]), returning an error when `RELOAD DICTIONARY` targets a table-backed dictionary whose source table does not exist ([`LEVEL_DICT_MISSING_SOURCE_RELOAD`]), LWW-deduplicated `attribute_catalog` counts with shared-tail mixed-type widening and NULL/NaN filtering ([`LEVEL_ATTRIBUTE_CATALOG_LWW_AND_TAIL`]), write-order `cleared_at_epoch` masking, `__trajectdb_write_epoch` stamping and client-value stripping, built-in extension resolution in compact span joins for `ALTER TABLE spans CLEAR COLUMN` ([`LEVEL_SPANS_CLEAR_COLUMN_WRITE_EPOCH`]), exact-integer epoch datetime scaling across pushed-down scans, `CompiledPredOp` string arms, generic declared-temporal comparisons, `CAST(... AS DateTime/DateTime64)`, `toDateTime`/`toDateTime64` Float normalization, four-scale `eval_expr_to_unix_ns` for non-`DateTime64(9)` declared temporal columns, `ASOF JOIN` on declared temporal columns, vectorized attribute predicates, and `IN (subquery)` ([`LEVEL_EPOCH_DATETIME_COMPARE`]), durable LWW span tombstones with updated secondary-index reconciliation during replicated WAL apply ([`LEVEL_DURABLE_LWW_TOMBSTONES`]), reserving the internal `__trajectdb_wan_tenant` span attribute key on replicated HTTP/ClickHouse/custom-row ingest ([`LEVEL_WAN_TENANT_PROVENANCE`]), declared custom-table `DateTime` / `DateTime64` instant comparison and epoch normalization in DML ([`LEVEL_DATETIME64_DML_INSTANT_COMPARE`]), enforcing column-alias and table-qualifier guards (plus `String` column eligibility) on the custom-table single-column columnar fast path ([`LEVEL_STREAMING_EXPORT_BUDGET`]), atomic edge-sync blob/Merkle payload resolution, derived metadata storage, and equal-version empty-payload span repair ([`LEVEL_EDGE_SYNC_BLOB_RESOLUTION`]), equal-`_version` live span replacement for changed payloads with auto-estimated cost provenance ([`LEVEL_EQUAL_VERSION_SPAN_REPLACE`]), retraction on global (no `GROUP BY`) incremental materialized views ([`LEVEL_GLOBAL_MV_RETRACTION`]), the Iceberg REST catalog semantics ([`LEVEL_ICEBERG_CATALOG_V2`]), positional `null` preservation and element validation for robotics sensor frames ([`LEVEL_SENSOR_FRAME_NULL_ALIGNMENT`]), spec `DataEnd` (`0x0F`) and linked-block LZ4 decoding for MCAP uploads ([`LEVEL_MCAP_SPEC_DECODE`]), leader-stamped trace-tenant resolution in geo-residency write gates ([`LEVEL_GEO_TRACE_TENANT_STORAGE_LOOKUP`]), route-level geo-residency checks on `POST /api/v1/memories` ([`LEVEL_MEMORY_HTTP_GEO_GATE`]), wildcard/role/scope filtering on `POST /api/v1/rl/signals` tenant scopes ([`LEVEL_RL_SIGNAL_TENANT_SCOPE_FILTER`]), strict `i64::MAX` span/OTLP timestamp bounds ([`LEVEL_STRICT_SPAN_UINT64_TIMESTAMP`]), lossless `JSONEachRow` `UInt64` parsing ([`LEVEL_STRICT_JSON_EACH_ROW_UINT64`]), strict `DateTime64` tick/nanosecond bounds ([`LEVEL_STRICT_DATETIME64_RANGE`]), PostgreSQL array casts, quantified comparisons, and virtual catalog/scalar compatibility ([`LEVEL_PG_ARRAY_CAST_AND_QUANTIFIED`]), lossless arbitrary trace/span IDs on annotations and `.tivf` builds ([`LEVEL_ARBITRARY_RAW_IDS`]), schema-qualified and PostgreSQL `oid`/`name`/`reg*` and `[]` array `CAST` targets ([`LEVEL_CAST_TARGET_WIDENING`]), extended score source codes `PROGRAMMATIC`, `RLVR` and `API` ([`LEVEL_EXTENDED_SCORE_SOURCES`]), unquoted `UInt64` numeric literals and JSON integers above `i64::MAX` ([`LEVEL_UINT64_LITERALS_AND_JSON`]), projecting `gen_ai.output.messages` arrays and structured message envelopes into `spans.output_text` ([`LEVEL_OTLP_OUTPUT_TEXT_PROJECTION`]), row-level security scoping for non-superuser `can_admin` roles on whole-store routes, trace deletes and `PURGE TRACE` ([`LEVEL_RLS_ADMIN_ROUTE_SCOPING`]), column-qualified branch tenant namespaces for RLS-scoped roles ([`LEVEL_BRANCH_QUALIFIED_TENANT`]), propagating the caller's evaluation context in custom-table global-aggregate `HAVING` and derived projections ([`LEVEL_FAST_AGG_CALLER_CONTEXT`]), refusing `SET ROLE` / `RESET ROLE` (including `PREPARE` wrappers) on ClickHouse/stateless listeners while recording originating SQL dialect flags on `PREPARE` and using them on `EXECUTE` ([`LEVEL_PREPARED_SET_ROLE_AND_DIALECT`]), relational user-table column type coercion, primary-key normalization, and non-finite IEEE float persistence (`NaN`/`Infinity` side-list encoding in `UserTable`, `StoredRow`, custom-table WAL, `.ctseg` segments, and level-2 snapshots) ([`LEVEL_RELATIONAL_TYPE_COERCION`]), refusing `COPY ... FROM '<path>'` inside replicated apply so replicas never read node-local files while direct statements use schema-typed `COPY FROM` parsing for relational and custom tables ([`LEVEL_COPY_SCHEMA_TYPED`]), and temporal normalization in array membership and search functions ([`LEVEL_ARRAY_TEMPORAL_NORMALIZATION`]). |
-//! | 3 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 3 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 3 activates the rules listed below. Below level 3 (levels 1 and 2), Multi-Raft apply keeps the v1.13.2 semantics so mixed-version rolling upgrades stay deterministic across replicas. |
+//! | 3 | Adopted automatically by a shard leader via a replicated `adopt_apply_level` entry once the leader has applied its no-op for the current term, every voting peer in the group has reported support for level 3 in the current term (without an unconfirmed RPC failure), and `TRAJECTDB_RAFT_PRESERVE_DOWNGRADE` is off. An entry at level 3 activates the level 3 rules listed in `docs/operations/upgrades.md`. Below level 3 (levels 1 and 2), Multi-Raft apply keeps the v1.13.2 semantics so mixed-version rolling upgrades stay deterministic across replicas. |
 //!
-//! Level 3 rules (one per line, sorted alphabetically by constant name):
-//!
-//! - [`LEVEL_ANALYZE_TABLE_SCOPED_ROLE`]: caller-role scoped `ANALYZE TABLE` parsing, grants, scan execution, `table_stats` policy checks, and policy-bound `LISTEN` refusals.
-//! - [`LEVEL_AUDIO_CEIL_END_MS`]: ceiling audio chunk `end_ms` inference.
-//! - [`LEVEL_AUDIO_PCM_ALIASES`]: PCM16 audio codec alias ingestion.
-//! - [`LEVEL_BOOL_IDENTITY_LITERAL_FOLD`]: preserving boolean evaluation on `true AND <literal>` / `false OR <literal>` folds.
-//! - [`LEVEL_COMPACTION_ID_CAP_512`]: enforcing the 512-byte compaction identifier cap during apply.
-//! - [`LEVEL_CUSTOM_TABLE_COLLISION_GUARD`]: enforcing the `default`-database custom-table `CREATE` collision guard against existing relational tables, regular views, snapshot materialized views, and incremental materialized views.
-//! - [`LEVEL_CUSTOM_UINT_MINMAX_FOLD`]: folding flushed segment zone maps together with memtable rows in the custom-table unsigned (`UInt8`/`UInt16`/`UInt32`/`UInt64`) `MIN`/`MAX` metadata fast path for results up to `i64::MAX`.
-//! - [`LEVEL_DECIMAL_STRING_ROW_FALLBACK`]: row-path fallback for string-encoded `Decimal` column blocks.
-//! - [`LEVEL_DERIVED_JSON_NO_MERGE`]: refusing derived-subquery merges when outer clauses carry unrewritable JSON path or dotted derived references.
-//! - [`LEVEL_DML_SEARCH_PREDICATE_REFUSAL`]: refusing `MATCHES`, `SIMILAR_TO`, and `TRAJECTORY` predicates directly in `DELETE`, `UPDATE`, and `ALTER TABLE ... DELETE WHERE / UPDATE`.
-//! - [`LEVEL_EXPR_TO_SQL_LIKE_REGEX`]: preserving `LIKE`/`ILIKE`/regex operators in `expr_to_sql` for stored view and column definitions.
-//! - [`LEVEL_GDPR_BRANCH_OVERLAY_ERASURE`]: namespace-scoped branch overlay erasure on `DELETE USER`, `PURGE TRACE`, and `DELETE /api/v1/traces/{id}`.
-//! - [`LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE`]: trace-linked media byte and ACL erasure on `DELETE USER`.
-//! - [`LEVEL_ICEBERG_GZIP_METADATA`]: unified Iceberg metadata selection and gzip metadata decoding (below level 3, metadata selection and errors are exactly those of `v1.13.2`).
-//! - [`LEVEL_ICEBERG_MONOTONIC_TIMESTAMPS`]: clamping Iceberg `last-updated-ms` and server-generated `snapshot-log` timestamps monotonically from the replicated Raft entry timestamp (`purge_floor_ns`) rather than replica local clocks.
-//! - [`LEVEL_ICEBERG_STAGED_COMMIT`]: Iceberg REST `commit_table_updates` staged-commit skipping, explicit `parent-snapshot-id` mismatch skipping, and `remove-snapshots` `snapshot-log` trimming when a Multi-Raft log entry carries `X-TrajectDB-Iceberg-Commit-Rules: 3` (or higher).
-//! - [`LEVEL_LAKE_READER_V3`]: updated external Parquet and Iceberg lake reader rules (Hive partition percent-decoding, Arrow `Map` decoding, literal `%2F`/`%5C` external locations and artifact URIs, unified `NNNNN-<uuid>.metadata.json` discovery, current schema selection and exact-first column lookup, `UInt64` join/predicate keys, delete-file pruning and per-row equality-delete key budgeting, and strict `AS OF TIMESTAMP` expired/off-branch `NotFound` resolution).
-//! - [`LEVEL_LEFT_JOIN_LC_NULLABLE_COUNT`]: recursive `LowCardinality(Nullable(...))` nullability detection in the custom-table `LEFT JOIN` `COUNT(right.col)` fast path.
-//! - [`LEVEL_MERGE_COMBINATOR_CHECK`]: `*Merge` combinator state-kind validation on stored materialized view and inline `__ch_state__` partial states during replicated SQL DML.
-//! - [`LEVEL_MINMAX_SKIP_NAN`]: skipping `Float64` `NaN` in `MIN`/`MAX`/`argMin`/`argMax` accumulators.
-//! - [`LEVEL_MV_FILTER_OPERAND_CHECKS`]: incremental materialized view `WHERE` and aggregate `-If` filter operand checks during apply.
-//! - [`LEVEL_MV_MAP_CUSTOM_ROW_ACCESS`]: custom-row `Map` column subscript access and case-insensitive custom-row field lookup in incremental materialized views.
-//! - [`LEVEL_OPTIONAL_SENSOR_FRAME_POSE_HZ`]: treating omitted or `null` `ee_pose` and `control_hz` on robotics `SensorFrame` payloads as absent with 7-element validation and `"optional_pose_hz": true` storage tagging.
-//! - [`LEVEL_OTLP_OPENLLMETRY_CACHE_ALIASES`]: recognizing OpenLLMetry underscore prompt-cache token aliases (`gen_ai.usage.cache_read_input_tokens` and `gen_ai.usage.cache_creation_input_tokens`) in OTLP span decoding and automatic span cost estimation.
-//! - [`LEVEL_POSITION_NEEDLE_DEPTH`]: counting nested `POSITION(<needle> IN <haystack>)` needle expressions toward the parser recursion depth limit (the outermost needle still adds zero depth).
-//! - [`LEVEL_PRE_PROJECTION_LIMIT`]: pre-projection `LIMIT`/`OFFSET` slicing, schema-qualified `db.table.col` prefix resolution, and single-table case-variant pruning/top-k guards.
-//! - [`LEVEL_RLS_BEFORE_COLUMN_ALIASES`]: evaluating row-level security policies against stored source columns before applying `FROM ... AS alias(col, ...)` column alias lists.
-//! - [`LEVEL_ROLLUP_BUDGET_AND_VALIDATION`]: rollup duplicate/empty `GROUP BY` validation and per-tenant view quotas.
-//! - [`LEVEL_SELECT_ALIAS_PRED_PUSHDOWN`]: blocking custom-table extra-column predicate pushdown for `SELECT` projection aliases.
-//! - [`LEVEL_SPAN_PATH_TOP_N`]: dotted-path span top-N ordering.
-//! - [`LEVEL_SPAN_POLICY_BEFORE_PREFILTER`]: evaluating span row policies before caller `WHERE` pre-filter conjuncts.
-//! - [`LEVEL_SQL_ORDINAL_AND_ALIAS_RULES`]: treating only written SQL ordinals (`Expr::Ordinal`) as 1-based projection positions in `ORDER BY`/`GROUP BY` and clearing derived-table `ORDER BY` column names when substituted with expressions.
-//! - [`LEVEL_STRICT_ENUM_VALUES`]: leader and coordinator pre-check validation of `Enum8`/`Enum16` values.
-//! - [`LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG`]: rejecting non-UTC timezone arguments on temporal functions and accepting extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`.
-//! - [`LEVEL_TUPLE_ELEMENT_STRUCT_OBJECT`]: 1-based integer `TUPLEELEMENT(Object, Int)` resolution via `_N` struct field names.
-//! - [`LEVEL_UINT64_TRUTHINESS`]: `UInt64` and wide-integer truthiness.
-//! - [`LEVEL_VECTOR_RANK_READS_ROWS`]: skipping local IVF vector indexes during replicated apply for vector-ordered `spans` queries and disabling the `max_query_ms` query time limit for every SQL statement in a replicated entry.
-//! - [`LEVEL_VECTOR_WIDTH_MISMATCH_ERROR`]: vector query width mismatch errors and mixed-width coverage reporting in ranking queries.
-//! - [`LEVEL_VOICE_SESSION_ALL_MATCH_AUTH`]: all-match tenant scope checks on existing voice sessions.
-//! - [`LEVEL_VOICE_TELEMETRY_NULLS`]: nullable/unknown voice telemetry defaults.
-//! - [`LEVEL_WIDE_INT_TOPK`]: wide-integer (`UInt64`/`Int128`/`UInt128`) numeric Top-K ordering in custom-table queries.
+//! `docs/operations/upgrades.md` (*Apply level 3 rules*) is the single canonical list of level 3
+//! rules: place any new level 3 constant directly after the constant that precedes it
+//! alphabetically in `docs/operations/upgrades.md`, never at the end of this file, so concurrent
+//! additions meet only when two new rules are neighbours (all level 3 rules ship in one release;
+//! later rules take level 4 and raise [`APPLY_LEVEL_MAX`]).
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -747,8 +709,15 @@ pub const LEVEL_VOICE_SESSION_ALL_MATCH_AUTH: u32 = 3;
 /// folding.
 pub const LEVEL_BOOL_IDENTITY_LITERAL_FOLD: u32 = 3;
 
-/// First level at which Multi-Raft apply refuses non-UTC timezone arguments to temporal SQL
-/// functions (such as `formatDateTime`, `toDateTime`, `toHour`, and `date_trunc`). Below it
+/// First level at which Multi-Raft apply compares `Bool` values with numeric constants written in
+/// the statement as `1` and `0` in SQL predicates, `IN` lists/subqueries, and external-lake scans.
+/// Below this level (levels 1 and 2), replicated apply keeps `v1.13.2` comparison and typed join
+/// kernel behavior so mixed-version replicas never diverge.
+pub const LEVEL_BOOL_NUMBER_COMPARE: u32 = 3;
+
+/// First level at which Multi-Raft apply refuses non-UTC timezone arguments written as text to
+/// temporal SQL functions (such as `formatDateTime`, `toDateTime`, `toHour`, and `date_trunc`)
+/// and enables extended UTC timezone aliases in `toStartOfWeek`/`toLastDayOfWeek`. Below it
 /// (levels 1 and 2, including on scoped worker pool threads), replicated apply keeps `v1.13.2`
 /// behavior and ignores extra timezone arguments.
 pub const LEVEL_STRICT_TEMPORAL_TIMEZONE_ARG: u32 = 3;
@@ -942,6 +911,12 @@ pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 /// 2), replicated apply keeps the v1.13.2 predicate pushdown behaviour.
 pub const LEVEL_SELECT_ALIAS_PRED_PUSHDOWN: u32 = 3;
 
+/// First level at which Multi-Raft apply hydrates stored internal CDC blob pointers copied from
+/// earlier span parts during a partial span merge before re-ingesting the merged row. Below this
+/// level (levels 1 and 2), replicated apply preserves the v1.13.2 behaviour so rolling upgrades
+/// apply identically across replicas.
+pub const LEVEL_SPAN_MERGE_LONG_VALUES: u32 = 3;
+
 /// First level at which Multi-Raft apply preserves `LIKE`, `ILIKE`, `NOT LIKE`, `NOT ILIKE`,
 /// `~`, `~*`, `!~`, and `!~*` operators in `expr_to_sql` (used for stored view and column default
 /// definitions). Below this level (levels 1 and 2), replicated apply renders those operators as
@@ -953,6 +928,20 @@ pub const LEVEL_EXPR_TO_SQL_LIKE_REGEX: u32 = 3;
 /// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 65,536-byte cap so
 /// entries committed by a level-2 leader apply identically on every replica.
 pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
+
+/// First level at which Multi-Raft apply matches row-level security policies stored under a
+/// built-in table's second name (such as `observations` for `spans` or `annotations` for `scores`)
+/// when reading the built-in table or a linked table, records replicated row-policy read refusals
+/// (on `datasets`/`generations` without an explicit `SELECT` grant, on unfiltered `query_log`/
+/// `table_stats`, and on materialized views that omit a policy column, including for policies
+/// written on the table's own name; `INSERT`/`UPDATE` row denials remain HTTP 403) as a
+/// deterministic `InvalidArgument` (HTTP 400) with the fixed text `"a row policy does not allow
+/// this statement to read one of its tables"` instead of `PermissionDenied` (HTTP 403), and
+/// propagates storage read errors (mapping `Codec`/`NotFound` to `Corruption`) encountered while
+/// resolving nested views for snapshot materialized-view policy checks. Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 exact-name
+/// policy lookup and pre-level-3 refusal behavior so committed entries replay identically across
+/// rolling upgrades.
+pub const LEVEL_SECOND_NAME_POLICIES: u32 = 3;
 
 /// First level at which Multi-Raft apply skips `Float64` `NaN` values consistently across
 /// `MIN`/`MAX`/`argMin`/`argMax` (including `*If`, `*State`, `*Merge`, window, spill, and
@@ -999,6 +988,42 @@ pub const LEVEL_VECTOR_RANK_READS_ROWS: u32 = 3;
 /// apply preserves the v1.13.2 hit-less DML evaluation so committed entries from older leaders
 /// apply identically across every replica.
 pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
+
+/// First level at which Multi-Raft apply suppresses built-in span column planner hints
+/// (zonemap/bloom equality and range hints, trigram bloom needles, and `trace_id` IN-list
+/// pruning) for dotted attribute names (`attributes.<key>`, `attrs_string.<key>`,
+/// `attrs_number.<key>`, `attrs_bool.<key>`), except `project_id`, `org_id`, and `workspace_id`
+/// string equality (whose segment index is built from those attributes), skips transparent
+/// materialized view auto-rewrite for dotted attribute column paths (such as `attrs_string.<key>`,
+/// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `spans.attributes.<key>`) so those
+/// queries scan spans instead of matching built-in column views, takes the first attribute map
+/// prefix in `extract_dotted_attr_col` (so e.g. `attrs_string.http.attributes.method` resolves to
+/// key `http.attributes.method` instead of matching `.attributes.` first as `method`), and retains
+/// spans refused by compiled dotted attribute map scan predicates (`attrs_string.<key>`,
+/// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) during span
+/// `DELETE` and `ALTER TABLE ... DELETE WHERE` (only spans refused by the scan predicate are kept,
+/// so `DELETE ... WHERE attrs_string.region = 'eu'` still removes nothing until whole-row
+/// evaluation is added). Below this level (levels 1 and 2, plus unstamped Multi-Raft entries),
+/// replicated apply keeps the v1.13.2 planner hint, materialized view rewrite, prefix-priority
+/// dotted attribute extraction, and row-only span `DELETE` behaviour so entries committed under
+/// earlier builds produce identical results across mixed-version replicas. Standalone single-node
+/// migrations use level-3 behaviour.
+pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
+
+/// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging
+/// filename and caps copied outside archived-tape basenames at 241 bytes (falling back to
+/// `<index>_archive.ttape`), matching single-node backups and standalone migrations. Below this
+/// level (levels 1 and 2), replicated apply keeps the `v1.13.2` `<file>.restore.tmp` staging
+/// filename and uncapped outside archived-tape basename so a replicated migration containing
+/// `BACKUP TO` produces identical outcomes across mixed-version replicas.
+pub const LEVEL_BACKUP_STAGING_NAME: u32 = 3;
+
+/// First level at which scoped worker pool threads executing on behalf of a replicated Multi-Raft
+/// apply entry (`skip_eval_budget_active()`) match the main apply thread's lenient `MATCHES`
+/// operand parsing and `BM25_SCORE` evaluation rules. Below this level (levels 1 and 2), worker
+/// threads keep the `v1.13.2` uncapped fulltext operand check and `BM25_SCORE` behavior so
+/// committed entries apply identically across rolling upgrades.
+pub const LEVEL_WORKER_FULLTEXT_APPLY: u32 = 3;
 
 /// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
 pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
@@ -1065,6 +1090,7 @@ std::thread_local! {
     static WORKER_LEGACY_PRE_PROJECTION_LIMIT: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS: Cell<bool> = const { Cell::new(false) };
     static WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_DOTTED_ATTR_ROW_PATH: Cell<bool> = const { Cell::new(false) };
     /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
     /// scoped worker pool for each task it runs on behalf of a caller.
     static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
@@ -1177,6 +1203,7 @@ pub(crate) struct ApplyContextSnapshot {
     legacy_pre_projection_limit: bool,
     legacy_iceberg_monotonic_timestamps: bool,
     legacy_sql_ordinal_and_alias_rules: bool,
+    legacy_dotted_attr_row_path: bool,
 }
 
 impl ApplyContextSnapshot {
@@ -1227,6 +1254,7 @@ impl ApplyContextSnapshot {
             || self.legacy_pre_projection_limit
             || self.legacy_iceberg_monotonic_timestamps
             || self.legacy_sql_ordinal_and_alias_rules
+            || self.legacy_dotted_attr_row_path
     }
 }
 
@@ -1621,6 +1649,20 @@ pub(crate) fn legacy_span_path_top_n_active() -> bool {
     !apply_semantics_at_least_forwarded(LEVEL_SPAN_PATH_TOP_N)
 }
 
+/// Returns `true` when dotted span attribute names (`attributes.<key>`, `attrs_string.<key>`,
+/// `attrs_number.<key>`, `attrs_bool.<key>`, and qualified `<table>.attributes.<key>`) must
+/// preserve pre-level-3 (`v1.13.2`) planner hint, materialized view auto-rewrite, prefix-priority
+/// dotted attribute extraction, and span `DELETE` / `ALTER TABLE ... DELETE WHERE` row-only
+/// behaviour on this thread or on a scoped worker executing on its behalf.
+///
+/// Returns `false` for direct statements, standalone single-node migrations outside Multi-Raft,
+/// and Multi-Raft entries at or above [`LEVEL_DOTTED_ATTR_ROW_PATH`].
+#[inline]
+pub(crate) fn legacy_dotted_attr_row_path_active() -> bool {
+    !apply_semantics_at_least_forwarded(LEVEL_DOTTED_ATTR_ROW_PATH)
+        || WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(Cell::get)
+}
+
 /// Returns `true` when span fallback pre-filtering must keep pre-level-3 (`v1.13.2`) evaluation
 /// order on this thread or on a scoped worker executing on its behalf.
 ///
@@ -1701,6 +1743,24 @@ pub(crate) fn legacy_pre_projection_limit_active() -> bool {
         || WORKER_LEGACY_PRE_PROJECTION_LIMIT.with(Cell::get)
 }
 
+/// Run `f` with this thread's [`legacy_strict_temporal_timezone_arg_active`] flag set to
+/// `legacy`, restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_strict_temporal_timezone_arg<R>(
+    legacy: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(
+        WORKER_LEGACY_STRICT_TEMPORAL_TIMEZONE_ARG.with(|c| c.replace(legacy)),
+    );
+    f()
+}
+
 /// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
 /// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
 #[inline]
@@ -1751,6 +1811,7 @@ pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
         legacy_pre_projection_limit: legacy_pre_projection_limit_active(),
         legacy_iceberg_monotonic_timestamps: legacy_iceberg_monotonic_timestamps_active(),
         legacy_sql_ordinal_and_alias_rules: legacy_sql_ordinal_and_alias_rules_active(),
+        legacy_dotted_attr_row_path: legacy_dotted_attr_row_path_active(),
     }
 }
 
@@ -1803,6 +1864,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
         prev_pre_proj_limit: bool,
         prev_iceberg_ts: bool,
         prev_sql_ordinal_alias: bool,
+        prev_dotted_attr_row_path: bool,
     }
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1866,6 +1928,7 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             WORKER_LEGACY_ICEBERG_MONOTONIC_TIMESTAMPS.with(|c| c.set(self.prev_iceberg_ts));
             WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES
                 .with(|c| c.set(self.prev_sql_ordinal_alias));
+            WORKER_LEGACY_DOTTED_ATTR_ROW_PATH.with(|c| c.set(self.prev_dotted_attr_row_path));
         }
     }
     let _restore = Restore {
@@ -1956,6 +2019,8 @@ pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() 
             .with(|c| c.replace(ctx.legacy_iceberg_monotonic_timestamps)),
         prev_sql_ordinal_alias: WORKER_LEGACY_SQL_ORDINAL_AND_ALIAS_RULES
             .with(|c| c.replace(ctx.legacy_sql_ordinal_and_alias_rules)),
+        prev_dotted_attr_row_path: WORKER_LEGACY_DOTTED_ATTR_ROW_PATH
+            .with(|c| c.replace(ctx.legacy_dotted_attr_row_path)),
     };
     f()
 }
@@ -2344,6 +2409,15 @@ pub(crate) fn with_forwarded_apply_level<R>(level: Option<u32>, f: impl FnOnce()
 /// `morsel::run_scoped*` worker pool threads.
 pub fn apply_semantics_at_least_forwarded(level: u32) -> bool {
     forwarded_apply_level().is_none_or(|l| l >= level)
+}
+
+/// `true` when `Bool` values compare with written numeric constants as `1` and `0` in SQL
+/// predicates, `IN` lists/subqueries, and external-lake scans. Active for direct statements,
+/// standalone migrations, and Multi-Raft entries at or above [`LEVEL_BOOL_NUMBER_COMPARE`]
+/// (including on `morsel::run_scoped*` pool worker threads).
+#[inline]
+pub(crate) fn bool_number_compare_active() -> bool {
+    apply_semantics_at_least_forwarded(LEVEL_BOOL_NUMBER_COMPARE)
 }
 
 /// `true` outside a Multi-Raft entry. Inside one, `true` only when the entry's level is at least
@@ -4127,5 +4201,193 @@ mod tests {
             let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_MEDIA_BYTE_ERASURE);
             assert!(!legacy_gdpr_trace_linked_media_byte_erasure_active());
         }
+    }
+
+    #[test]
+    fn bool_number_compare_gate_uses_level_3_and_forwards_to_workers() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let caller_tid = std::thread::current().id();
+        assert_eq!(LEVEL_BOOL_NUMBER_COMPARE, 3);
+        assert!(bool_number_compare_active());
+
+        for legacy_lvl in [1u32, 2u32] {
+            let helper_checked = AtomicBool::new(false);
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!bool_number_compare_active());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(
+                    !bool_number_compare_active(),
+                    "level {legacy_lvl} must stay inactive on morsel worker threads"
+                );
+                if std::thread::current().id() != caller_tid {
+                    helper_checked.store(true, Ordering::SeqCst);
+                }
+            });
+            assert!(helper_checked.load(Ordering::SeqCst));
+        }
+
+        let helper_checked_l3 = AtomicBool::new(false);
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_BOOL_NUMBER_COMPARE);
+            assert!(bool_number_compare_active());
+            let barrier = Barrier::new(2);
+            crate::query::morsel::run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(
+                    bool_number_compare_active(),
+                    "level 3 must stay active on morsel worker threads"
+                );
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn worker_pool_forwards_level3_dotted_attr_row_path_gate() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        assert_eq!(LEVEL_DOTTED_ATTR_ROW_PATH, 3);
+        assert!(!legacy_dotted_attr_row_path_active());
+
+        let pool = crate::query::morsel::ScopedWorkerPool::new(2);
+        let caller_tid = std::thread::current().id();
+
+        // Unstamped Multi-Raft entry keeps legacy behavior on caller and pool helpers.
+        let unstamped_helper = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 60, || {
+            assert!(legacy_dotted_attr_row_path_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(legacy_dotted_attr_row_path_active());
+                if std::thread::current().id() != caller_tid {
+                    unstamped_helper.store(true, Ordering::SeqCst);
+                }
+            });
+            let morsel_barrier = Barrier::new(2);
+            let morsel_res = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                morsel_barrier.wait();
+                (std::thread::current().id(), legacy_dotted_attr_row_path_active())
+            });
+            assert!(morsel_res.iter().any(|&(tid, _)| tid != caller_tid));
+            assert!(morsel_res.iter().all(|&(_, active)| active));
+        });
+        assert!(unstamped_helper.load(Ordering::SeqCst));
+
+        // Explicit levels 1 and 2 keep legacy behavior across both pool types and snapshots.
+        for level in [1u32, LEVEL_DOTTED_ATTR_ROW_PATH - 1] {
+            let helper_checked = AtomicBool::new(false);
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 60 + u64::from(level), || {
+                let _level = ApplyLevelScope::enter(level);
+                assert!(legacy_dotted_attr_row_path_active());
+                let snap = capture_apply_context();
+                let barrier = Barrier::new(2);
+                pool.run_scoped_limited(2, 2, |_| {
+                    barrier.wait();
+                    assert!(legacy_dotted_attr_row_path_active());
+                    if std::thread::current().id() != caller_tid {
+                        helper_checked.store(true, Ordering::SeqCst);
+                    }
+                });
+                let saw_legacy = std::thread::spawn(move || {
+                    with_apply_context(snap, legacy_dotted_attr_row_path_active)
+                })
+                .join()
+                .unwrap();
+                assert!(saw_legacy, "level={level} must preserve legacy dotted-attr flag");
+            });
+            assert!(
+                helper_checked.load(Ordering::SeqCst),
+                "level={level}: helper thread must run"
+            );
+        }
+
+        // Level 3 activates the updated behavior on caller and pool helpers.
+        let helper_checked_l3 = AtomicBool::new(false);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 63, || {
+            let _level = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+            assert!(!legacy_dotted_attr_row_path_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_dotted_attr_row_path_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_l3.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        assert!(helper_checked_l3.load(Ordering::SeqCst));
+
+        // Standalone single-node migrations outside Multi-Raft run at level 3.
+        let helper_checked_mig = AtomicBool::new(false);
+        {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(!legacy_dotted_attr_row_path_active());
+            let barrier = Barrier::new(2);
+            pool.run_scoped_limited(2, 2, |_| {
+                barrier.wait();
+                assert!(!legacy_dotted_attr_row_path_active());
+                if std::thread::current().id() != caller_tid {
+                    helper_checked_mig.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        assert!(helper_checked_mig.load(Ordering::SeqCst));
+    }
+
+    /// Names of the `LEVEL_*` constants with the value 3. Real constants start at column 0.
+    fn level_3_constants(source: &str) -> Vec<&str> {
+        source
+            .lines()
+            .filter(|l| {
+                l.starts_with("pub const LEVEL_") || l.starts_with("pub(crate) const LEVEL_")
+            })
+            .filter_map(|line| {
+                let (name, value) = line
+                    .split_once("const ")
+                    .and_then(|(_, rest)| rest.split_once(": u32 = "))
+                    .unwrap_or_else(|| panic!("write this constant on one line: {line}"));
+                let value = value.trim_end_matches(';');
+                assert!(
+                    value == "APPLY_LEVEL_MIN" || value.parse::<u32>().is_ok(),
+                    "write the level of {name} as a number"
+                );
+                (value == "3").then_some(name)
+            })
+            .collect()
+    }
+
+    /// Names in the list `**Apply level 3 rules**` of upgrades.md.
+    fn level_3_rules_in_docs(markdown: &str) -> Vec<&str> {
+        let (_, after) = markdown
+            .split_once("**Apply level 3 rules**")
+            .expect("upgrades.md has the list of level 3 rules");
+        after
+            .lines()
+            .skip(1)
+            .skip_while(|l| l.trim().is_empty())
+            .take_while(|l| l.starts_with("- `LEVEL_"))
+            .filter_map(|l| l.split('`').nth(1))
+            .collect()
+    }
+
+    #[test]
+    fn level_3_constants_match_upgrades_doc_list() {
+        let mut code = level_3_constants(include_str!("apply_level.rs"));
+        let docs = level_3_rules_in_docs(include_str!("../../docs/operations/upgrades.md"));
+        assert!(
+            docs.windows(2).all(|p| p[0] < p[1]),
+            "the list in upgrades.md is sorted and names each rule once"
+        );
+        code.sort_unstable();
+        assert_eq!(code, docs, "level 3 constants (left) and the list in upgrades.md (right)");
     }
 }

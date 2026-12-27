@@ -7429,6 +7429,28 @@ impl EvalLsmStore {
         )
     }
 
+    /// Exact stored revision version of an RLS policy key, including delete markers.
+    pub(crate) fn policy_exact_revision_ns(&self, policy_name: &str) -> Result<Option<u64>> {
+        Ok(self
+            .get_exact_revision(LsmNamespace::RlsPolicy, &policy_name.to_ascii_lowercase())?
+            .map(|e| e.version_ns))
+    }
+
+    /// Exact stored revision version of an RBAC role key, including delete markers.
+    pub(crate) fn role_exact_revision_ns(&self, role_name: &str) -> Result<Option<u64>> {
+        Ok(self
+            .get_exact_revision(LsmNamespace::Role, &role_name.to_ascii_lowercase())?
+            .map(|e| e.version_ns))
+    }
+
+    /// Confirm that a written role record is the current live revision (not beaten by a newer
+    /// revision or delete marker).
+    pub(crate) fn role_is_current(&self, role: &RoleDef) -> Result<bool> {
+        let role_entry =
+            self.get_exact_entry(LsmNamespace::Role, &role.role_name.to_ascii_lowercase())?;
+        Ok(role_entry.is_some_and(|e| e.version_ns == role.created_ns))
+    }
+
     /// A put can lose to a newer revision, including a tombstone. Use two
     /// point lookups to confirm the pair before updating the role cache.
     pub(crate) fn scoped_pair_is_current(
