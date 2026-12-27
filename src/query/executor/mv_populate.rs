@@ -322,4 +322,65 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn view_populate_1100_inline_20k_spans_within_16mib_limit() {
+        const SPAN_COUNT: usize = 1_100;
+        const BUDGET: usize = 16 * 1024 * 1024;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_populate_inline_20k_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+        cfg.async_secondary_indexing = false;
+        let db = TrajectDb::open(cfg).expect("open");
+
+        let chunk = "a".repeat(1_024);
+        for start in (0..SPAN_COUNT).step_by(100) {
+            let end = (start + 100).min(SPAN_COUNT);
+            let rows: Vec<Span> = (start..end)
+                .map(|i| {
+                    let id = (i + 1) as u64;
+                    let mut attrs = std::collections::BTreeMap::new();
+                    for k in 0..20usize {
+                        attrs.insert(
+                            format!("inline_{k:02}"),
+                            crate::codec::json::JsonValue::String(chunk.clone()),
+                        );
+                    }
+                    Span {
+                        trace_id: TraceId([0x55; 16]),
+                        span_id: SpanId(id.to_be_bytes()),
+                        start_ns: 1_760_000_000_000_000_000 + id,
+                        end_ns: 1_760_000_000_000_000_001 + id,
+                        model: "gpt-4o".into(),
+                        attributes: attrs,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            db.ingest_spans(rows).expect("ingest inline batch");
+            db.flush().expect("flush inline batch");
+        }
+
+        let ctx = QueryExecutionContext::new(None, BUDGET, None);
+        let ddl = "CREATE MATERIALIZED VIEW m_inline TO m_inline_t POPULATE AS SELECT model, countState() AS c FROM spans GROUP BY model";
+        execute_statement_with_ctx(&db, parse_query(ddl).unwrap(), None, "test", &ctx)
+            .expect("1,100 x 20 KiB inline-attribute POPULATE must succeed within 16 MiB limit");
+        assert_eq!(ctx.used_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            db.query("SELECT countMerge(c) FROM m_inline_t")
+                .unwrap()
+                .rows[0][0]
+                .as_u64(),
+            Some(SPAN_COUNT as u64)
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+

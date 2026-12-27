@@ -1152,7 +1152,12 @@ impl MultiRowPartitions {
                     sc.reserve(span_memory_bytes(&sp))?;
                 }
                 batch.push(sp);
-                if batch.len() >= VIEW_BATCH_SIZE {
+                if view_batch_ready(
+                    batch.len(),
+                    VIEW_BATCH_SIZE,
+                    qctx,
+                    batch_scratch.as_deref(),
+                ) {
                     if check_stop()?.is_break() {
                         return Ok(true);
                     }
@@ -1985,6 +1990,27 @@ pub(super) fn visit_joined_rows(
 /// `!span_id.is_zero()`, and no delete mark exists in `tomb_snap`, otherwise handing over the
 /// winning (last) row unchanged.
 #[allow(clippy::too_many_arguments)]
+fn view_batch_ready(
+    batch_len: usize,
+    max_rows: usize,
+    qctx: Option<&QueryExecutionContext>,
+    batch_scratch: Option<&QueryScratch<'_>>,
+) -> bool {
+    if batch_len >= max_rows {
+        return true;
+    }
+    if batch_len == 0 {
+        return false;
+    }
+    if let (Some(ctx), Some(sc)) = (qctx, batch_scratch)
+        && ctx.max_memory_bytes > 0
+        && sc.charged_bytes() >= (ctx.max_memory_bytes / 8).max(1)
+    {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn visit_view_span_rows(
     storage_root: &Path,
     kr: Option<&KeyRing>,
@@ -2098,7 +2124,12 @@ pub(crate) fn visit_view_span_rows(
                     sc.reserve(span_memory_bytes(&sp))?;
                 }
                 batch.push(sp);
-                if batch.len() >= VIEW_BATCH_SIZE {
+                if view_batch_ready(
+                    batch.len(),
+                    VIEW_BATCH_SIZE,
+                    qctx,
+                    batch_scratch.as_ref(),
+                ) {
                     if check_stop()?.is_break() {
                         return Ok(ControlFlow::Break(()));
                     }
@@ -2134,7 +2165,12 @@ pub(crate) fn visit_view_span_rows(
                     sc.reserve(span_memory_bytes(&owned))?;
                 }
                 batch.push(owned);
-                if batch.len() >= VIEW_BATCH_SIZE {
+                if view_batch_ready(
+                    batch.len(),
+                    VIEW_BATCH_SIZE,
+                    qctx,
+                    batch_scratch.as_ref(),
+                ) {
                     if check_stop()?.is_break() {
                         return Ok(());
                     }
@@ -2164,7 +2200,12 @@ pub(crate) fn visit_view_span_rows(
                 sc.reserve(span_memory_bytes(&owned))?;
             }
             batch.push(owned);
-            if batch.len() >= VIEW_BATCH_SIZE {
+            if view_batch_ready(
+                batch.len(),
+                VIEW_BATCH_SIZE,
+                qctx,
+                batch_scratch.as_ref(),
+            ) {
                 if check_stop()?.is_break() {
                     return Ok(());
                 }

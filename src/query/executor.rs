@@ -62254,6 +62254,11 @@ impl<'a> QueryScratch<'a> {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn charged_bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn absorb(&mut self, bytes: usize) {
         self.bytes = self.bytes.saturating_add(bytes);
     }
