@@ -76916,13 +76916,20 @@ fn eval_order_key(
             for (item, p) in projections.iter().enumerate() {
                 if let SelectItem::Expr { expr, alias } = p
                     && expr == e
-                    && let Some(pos) = select_item_position(projections, item, projected_vals.len())
                 {
-                    if let Some(v) = projected_vals.get(pos) {
-                        return v.clone();
-                    }
-                    let cname = alias.clone().unwrap_or_else(|| default_expr_name(expr));
-                    if let Some(v) = projected.get(&cname) {
+                    if let Some(pos) = select_item_position(projections, item, projected_vals.len())
+                    {
+                        if let Some(v) = projected_vals.get(pos) {
+                            return v.clone();
+                        }
+                        let cname = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                        if let Some(v) = projected.get(&cname) {
+                            return v.clone();
+                        }
+                    } else if let Some(a) = alias
+                        && expr_contains_agg(expr)
+                        && let Some(v) = projected.get(a)
+                    {
                         return v.clone();
                     }
                 }
@@ -143214,6 +143221,51 @@ mod tests {
             assert_pool_select(2, "standalone_migration_pool");
         }
         assert_pool_select(2, "direct_pool_after_legacy");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 4. Wildcards on both sides (`*` and `t.*`) around an aliased aggregate in
+        //    `LIMIT 1 BY COUNT(*)` look up the projected alias both directly and at level 3.
+        let dir = test_temp_dir("order_by_wc_pos_lvl_flanked_agg");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE orders (id Int64, qty Int64, price Int64) ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO orders VALUES (1,5,1),(2,5,2),(3,1,100)")
+            .unwrap();
+
+        let assert_flanked_agg = |sql: &str, label: &str| {
+            let res = db.query(sql).unwrap();
+            assert_eq!(res.rows.len(), 2, "{label}: {sql}");
+            let c_idx = res.columns.iter().position(|c| c == "c").expect("c column");
+            let mut counts: Vec<i64> = res
+                .rows
+                .iter()
+                .map(|r| r[c_idx].as_i64().unwrap())
+                .collect();
+            counts.sort();
+            assert_eq!(counts, vec![1, 2], "{label}: {sql}");
+        };
+
+        for phase in ["memtable", "flushed"] {
+            if phase == "flushed" {
+                db.query("FLUSH").unwrap();
+            }
+            for sql in [
+                "SELECT *, COUNT(*) AS c, * FROM orders GROUP BY qty LIMIT 1 BY COUNT(*)",
+                "SELECT t.*, COUNT(*) AS c, t.* FROM orders t GROUP BY t.qty LIMIT 1 BY COUNT(*)",
+            ] {
+                assert_flanked_agg(sql, &format!("{phase}_direct"));
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 915, || {
+                    let _lvl3 = ApplyLevelScope::enter(LEVEL_ORDER_BY_WILDCARD_POSITION);
+                    assert_flanked_agg(sql, &format!("{phase}_level_3"));
+                });
+            }
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
