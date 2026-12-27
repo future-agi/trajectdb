@@ -44263,29 +44263,26 @@ fn collect_unmounted_tape_records(db: &DbInner) -> Vec<UnmountedTapeRecord> {
 }
 
 fn tape_entries_hold_segment(
-    entries: &[(String, Hash256)],
+    entries: &HashMap<String, Hash256>,
     file_name: &str,
     saved_hash: Hash256,
 ) -> bool {
-    !file_name.is_empty()
-        && entries
-            .iter()
-            .any(|(name, hash)| name == file_name && *hash == saved_hash)
+    !file_name.is_empty() && entries.get(file_name) == Some(&saved_hash)
 }
 
-fn tape_entries_have_name(entries: &[(String, Hash256)], file_name: &str) -> bool {
-    !file_name.is_empty() && entries.iter().any(|(name, _)| name == file_name)
+fn tape_entries_have_name(entries: &HashMap<String, Hash256>, file_name: &str) -> bool {
+    !file_name.is_empty() && entries.contains_key(file_name)
 }
 
 /// Content-based ownership classifier for an existing file at `file`.
-/// Uses `pre_read_entries` when the caller already scanned `file` via `tape_segment_entries`.
-/// Memoizes both `is_this` and `own_ok` tape reads per recorded path text, and only asks
-/// `own_ok` for records whose segment `file` holds (when `file` is readable).
+/// Uses `target_entries` when the caller already scanned `file` via `tape_segment_entries`.
+/// Memoizes both `is_this` and `own_ok` tape reads per recorded path text; records naming
+/// `file` directly are always owners, and `own_ok` is only consulted for other records.
 fn tape_owners<'a>(
     db: &DbInner,
     file: &Path,
     candidates: &'a [UnmountedTapeRecord],
-    target_entries: Option<&[(String, Hash256)]>,
+    target_entries: Option<&HashMap<String, Hash256>>,
 ) -> TapeOwners {
     if candidates.is_empty() {
         return TapeOwners {
@@ -44304,7 +44301,7 @@ fn tape_owners<'a>(
         .map(Path::to_path_buf);
 
     let mut is_this_cache: HashMap<&'a str, bool> = HashMap::new();
-    let mut own_entries_cache: HashMap<&'a str, Option<Vec<(String, Hash256)>>> = HashMap::new();
+    let mut own_entries_cache: HashMap<&'a str, Option<HashMap<String, Hash256>>> = HashMap::new();
 
     let mut check_is_this = |tp: &'a str| -> bool {
         if let Some(&cached) = is_this_cache.get(tp) {
@@ -44341,9 +44338,11 @@ fn tape_owners<'a>(
                     return None;
                 }
             }
-            tape_segment_entries(&resolved).ok()
+            tape_segment_entries(&resolved)
+                .ok()
+                .map(|entries| entries.into_iter().collect())
         });
-        let Some(own_entries) = cached.as_deref() else {
+        let Some(own_entries) = cached.as_ref() else {
             return false;
         };
         match rec.saved_hash {
@@ -44357,22 +44356,21 @@ fn tape_owners<'a>(
 
     if let Some(entries) = target_entries {
         for rec in candidates {
+            if check_is_this(&rec.tape_path) {
+                records.push((rec.segment_id, Some(rec.tape_path.clone())));
+                continue;
+            }
             match rec.saved_hash {
                 Some(h) => {
-                    if !tape_entries_hold_segment(entries, &rec.file_name, h) {
-                        continue;
-                    }
-                    if check_is_this(&rec.tape_path) || !check_own_ok(rec) {
+                    if tape_entries_hold_segment(entries, &rec.file_name, h) && !check_own_ok(rec) {
                         records.push((rec.segment_id, Some(rec.tape_path.clone())));
                     }
                 }
                 None => {
-                    if !tape_entries_have_name(entries, &rec.file_name) {
-                        continue;
-                    }
-                    if check_is_this(&rec.tape_path) {
-                        records.push((rec.segment_id, Some(rec.tape_path.clone())));
-                    } else if !check_own_ok(rec) {
+                    if !unsure
+                        && tape_entries_have_name(entries, &rec.file_name)
+                        && !check_own_ok(rec)
+                    {
                         unsure = true;
                     }
                 }
@@ -44501,7 +44499,9 @@ fn prepare_tape_target(
             break;
         }
 
-        let target_entries = tape_segment_entries(&candidate).ok();
+        let target_entries: Option<HashMap<String, Hash256>> = tape_segment_entries(&candidate)
+            .ok()
+            .map(|entries| entries.into_iter().collect());
 
         // (a) Same-statement replay check (do NOT ask own_ok here).
         if let Some([cur_shard, cur_index, cur_step, cur_time]) = current_apply
@@ -44580,7 +44580,7 @@ fn prepare_tape_target(
         }
 
         // (b) Content-based ownership check: put aside if any record belongs or we are unsure.
-        let owners = tape_owners(db, &candidate, &candidates, target_entries.as_deref());
+        let owners = tape_owners(db, &candidate, &candidates, target_entries.as_ref());
         if !owners.records.is_empty() || owners.unsure {
             let tag = match current_apply {
                 Some([_, index, step, _]) => format!(".before-{index}-{step}"),

@@ -6132,3 +6132,317 @@ fn tape_r2_9_230_byte_name_dot_at_cut_and_trailing_slash_backup_to() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn tape_direct_record_put_aside_on_hash_bitflip_name_digit_and_mismatched_hash() {
+    use crate::storage::tiering::{StorageTier, tape_segment_entries};
+
+    // A1: One bit of the saved hash flipped inside a readable tape -> put aside and record updated.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_direct_bit_hash_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let s1 = make_tape_test_span("direct_hash_s1", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("direct_hash_s2", 1_700_000_000_000_000_002);
+        db.ingest_span(s1).unwrap();
+        db.query("ARCHIVE TO TAPE 'bit_hash.ttape' OFFLOAD").unwrap();
+
+        let (sid1, fname1, saved_hash) = {
+            let inner = db.inner.read().unwrap();
+            let rec = inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape)
+                .unwrap();
+            let h = *inner.tier_manager.tape_hashes.get(&rec.segment_id).unwrap();
+            (rec.segment_id, rec.file_name.clone(), h)
+        };
+
+        let tape_path = backups.join("bit_hash.ttape");
+        let mut raw = fs::read(&tape_path).unwrap();
+        let entry_name = format!("segments/{fname1}");
+        assert!(entry_name.len() < 128);
+        assert_eq!(raw[16] as usize, entry_name.len());
+        assert_eq!(&raw[17..17 + entry_name.len()], entry_name.as_bytes());
+        let hash_off = 17 + entry_name.len();
+        assert_eq!(&raw[hash_off..hash_off + 32], &saved_hash.0);
+        raw[hash_off] ^= 0x01;
+        fs::write(&tape_path, &raw).unwrap();
+
+        // Tape header remains readable, with a 1-bit different hash.
+        let entries = tape_segment_entries(&tape_path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, fname1);
+        assert_ne!(entries[0].1, saved_hash);
+
+        db.ingest_span(s2).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'bit_hash.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("tape named directly by record must be put aside on 1-bit hash flip")
+            .to_string();
+        assert!(prev.starts_with("bit_hash.before-"), "{prev}");
+        assert_eq!(fs::read(backups.join(&prev)).unwrap(), raw);
+
+        let rec1 = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == sid1)
+            .unwrap();
+        assert!(
+            rec1.tape_path.as_deref().is_some_and(|p| p.ends_with(&prev)),
+            "record must name put-aside file {prev}: {rec1:?}"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A2: One digit of the entry name flipped inside a readable tape (both with and without saved hash).
+    for drop_saved_hash in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_direct_digit_name_{drop_saved_hash}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let s1 = make_tape_test_span("direct_name_s1", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("direct_name_s2", 1_700_000_000_000_000_002);
+        db.ingest_span(s1).unwrap();
+        db.query("ARCHIVE TO TAPE 'digit_name.ttape' OFFLOAD").unwrap();
+
+        let (sid1, fname1) = {
+            let mut inner = db.inner.write().unwrap();
+            let rec = inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape)
+                .unwrap()
+                .clone();
+            if drop_saved_hash {
+                inner.tier_manager.tape_hashes.remove(&rec.segment_id);
+                inner.tier_manager.save().unwrap();
+            }
+            (rec.segment_id, rec.file_name)
+        };
+
+        let tape_path = backups.join("digit_name.ttape");
+        let mut raw = fs::read(&tape_path).unwrap();
+        let entry_name = format!("segments/{fname1}");
+        assert!(entry_name.len() < 128);
+        assert_eq!(raw[16] as usize, entry_name.len());
+        assert_eq!(&raw[17..17 + entry_name.len()], entry_name.as_bytes());
+        let digit_off = 17 + entry_name.len() - ".tseg".len() - 1;
+        assert!(raw[digit_off].is_ascii_digit());
+        raw[digit_off] = if raw[digit_off] == b'9' {
+            b'8'
+        } else {
+            raw[digit_off] + 1
+        };
+        fs::write(&tape_path, &raw).unwrap();
+
+        // Tape header remains readable with the altered segment name.
+        let entries = tape_segment_entries(&tape_path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_ne!(entries[0].0, fname1);
+
+        db.ingest_span(s2).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'digit_name.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("tape named directly by record must be put aside on entry name digit flip")
+            .to_string();
+        assert!(prev.starts_with("digit_name.before-"), "{prev}");
+        assert_eq!(fs::read(backups.join(&prev)).unwrap(), raw);
+
+        let rec1 = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == sid1)
+            .unwrap();
+        assert!(
+            rec1.tape_path.as_deref().is_some_and(|p| p.ends_with(&prev)),
+            "record must name put-aside file {prev} (drop_saved_hash={drop_saved_hash}): {rec1:?}"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A3: Record naming file A while holding the saved hash of file B -> put aside and record updated.
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "tape_direct_file_a_hash_b_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let s1 = make_tape_test_span("file_a_span", 1_700_000_000_000_000_001);
+        let s2 = make_tape_test_span("file_b_span", 1_700_000_000_000_000_002);
+        let s3 = make_tape_test_span("file_a_new_span", 1_700_000_000_000_000_003);
+
+        db.ingest_span(s1.clone()).unwrap();
+        db.query("ARCHIVE TO TAPE 'file_a.ttape' OFFLOAD").unwrap();
+        let (sid_a, fname_a, hash_a) = {
+            let inner = db.inner.read().unwrap();
+            let rec = inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape)
+                .unwrap();
+            let h = *inner.tier_manager.tape_hashes.get(&rec.segment_id).unwrap();
+            (rec.segment_id, rec.file_name.clone(), h)
+        };
+
+        db.ingest_span(s2).unwrap();
+        db.query("ARCHIVE TO TAPE 'file_b.ttape' OFFLOAD").unwrap();
+        let hash_b = {
+            let inner = db.inner.read().unwrap();
+            let rec = inner
+                .tier_manager
+                .records
+                .values()
+                .find(|r| r.tier == StorageTier::ArchiveTape && r.segment_id != sid_a)
+                .unwrap();
+            *inner.tier_manager.tape_hashes.get(&rec.segment_id).unwrap()
+        };
+        assert_ne!(hash_a, hash_b);
+
+        {
+            let mut inner = db.inner.write().unwrap();
+            inner.tier_manager.tape_hashes.insert(sid_a, hash_b);
+            inner.tier_manager.save().unwrap();
+        }
+
+        let file_a_path = backups.join("file_a.ttape");
+        let file_a_bytes = fs::read(&file_a_path).unwrap();
+        assert_eq!(tape_segment_entries(&file_a_path).unwrap(), vec![(fname_a, hash_a)]);
+
+        db.ingest_span(s3).unwrap();
+        let res = db.query("ARCHIVE TO TAPE 'file_a.ttape' OFFLOAD").unwrap();
+        let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+        let prev = res.rows[0][prev_col]
+            .as_str()
+            .expect("file A named directly by record with file B hash must be put aside")
+            .to_string();
+        assert!(prev.starts_with("file_a.before-"), "{prev}");
+        assert_eq!(fs::read(backups.join(&prev)).unwrap(), file_a_bytes);
+
+        let rec_a = db
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.segment_id == sid_a)
+            .unwrap();
+        assert!(
+            rec_a.tape_path.as_deref().is_some_and(|p| p.ends_with(&prev)),
+            "record A must name put-aside file {prev}: {rec_a:?}"
+        );
+
+        db.query(&format!("RESTORE FROM TAPE '{prev}'")).unwrap();
+        assert_eq!(
+            db.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text,
+            s1.output_text
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn tape_copied_data_dir_new_statement_puts_aside_and_updates_copy_record() {
+    use crate::storage::tiering::StorageTier;
+
+    let base = std::env::temp_dir().join(format!(
+        "tape_copied_dir_new_stmt_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let dir1 = base.join("orig");
+    let dir2 = base.join("copy");
+    fs::create_dir_all(dir1.join("backups")).unwrap();
+
+    let s1 = make_tape_test_span("copied_orig_s1", 1_700_000_000_000_000_001);
+    let s2 = make_tape_test_span("copied_new_s2", 1_700_000_000_000_000_002);
+
+    let (sid1, orig_tape_bytes) = {
+        let db1 = TrajectDb::open(DbConfig::new(&dir1)).unwrap();
+        db1.ingest_span(s1.clone()).unwrap();
+        db1.query("ARCHIVE TO TAPE 'nov.ttape' OFFLOAD").unwrap();
+        let sid1 = db1
+            .tier_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.tier == StorageTier::ArchiveTape)
+            .unwrap()
+            .segment_id;
+        let orig_bytes = fs::read(dir1.join("backups/nov.ttape")).unwrap();
+        (sid1, orig_bytes)
+    };
+
+    // Copy the entire data directory while keeping the original directory intact.
+    copy_dir_recursive_for_test(&dir1, &dir2);
+    assert_eq!(fs::read(dir1.join("backups/nov.ttape")).unwrap(), orig_tape_bytes);
+    assert_eq!(fs::read(dir2.join("backups/nov.ttape")).unwrap(), orig_tape_bytes);
+
+    // Run a new statement reusing the same tape name inside the copy.
+    let db2 = TrajectDb::open(DbConfig::new(&dir2)).unwrap();
+    db2.ingest_span(s2.clone()).unwrap();
+    let res = db2.query("ARCHIVE TO TAPE 'nov.ttape' OFFLOAD").unwrap();
+    let prev_col = res.columns.iter().position(|c| c == "previous_tape_path").unwrap();
+    let prev = res.rows[0][prev_col]
+        .as_str()
+        .expect("reused tape inside copied data directory must be put aside")
+        .to_string();
+    assert!(
+        prev.starts_with("nov.before-") && prev.ends_with(".ttape"),
+        "unexpected put-aside name: {prev}"
+    );
+
+    let before_files: Vec<String> = list_dir_file_names(&dir2.join("backups"))
+        .into_iter()
+        .filter(|n| n.contains(".before-"))
+        .collect();
+    assert_eq!(before_files, vec![prev.clone()], "expected exactly one .before- file");
+    assert_eq!(fs::read(dir2.join("backups").join(&prev)).unwrap(), orig_tape_bytes);
+    assert_eq!(fs::read(dir1.join("backups/nov.ttape")).unwrap(), orig_tape_bytes);
+
+    let rec1 = db2
+        .tier_records()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.segment_id == sid1)
+        .expect("copied offloaded record");
+    let rec1_tp = rec1.tape_path.as_deref().expect("updated tape_path");
+    let dir2_canon = fs::canonicalize(&dir2).unwrap();
+    let rec1_canon = fs::canonicalize(rec1_tp).unwrap();
+    assert!(
+        rec1_canon.starts_with(&dir2_canon) && rec1_tp.ends_with(&prev),
+        "record in copy must point to put-aside file inside copy: {rec1_tp}"
+    );
+
+    db2.query(&format!("RESTORE FROM TAPE '{prev}'")).unwrap();
+    db2.query("RESTORE FROM TAPE 'nov.ttape'").unwrap();
+    assert_eq!(db2.query("SELECT count(*) FROM spans").unwrap().rows[0][0].as_i64(), Some(2));
+    assert_eq!(db2.get_trace_spans_hydrated(&s1.trace_id).unwrap()[0].output_text, s1.output_text);
+    assert_eq!(db2.get_trace_spans_hydrated(&s2.trace_id).unwrap()[0].output_text, s2.output_text);
+
+    drop(db2);
+    let _ = fs::remove_dir_all(&base);
+}

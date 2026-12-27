@@ -1337,7 +1337,7 @@ fn archive_to_tape_reuse_puts_old_tape_aside_and_handles_edge_names() -> Result<
         );
     }
 
-    // 2. Damaged old tape: never read, put aside untouched byte-for-byte, new tape is healthy.
+    // 2. Damaged old tape: unreadable header is put aside untouched byte-for-byte, new tape is healthy.
     {
         let f2 = Fixture::new()?;
         let db = f2.open()?;
