@@ -31951,7 +31951,7 @@ fn precompute_dml_subqueries(
         enforce_dml_subquery_rbac_in_expr(db, expr, role_name)?;
     }
     let empty_ctes: CteMap = HashMap::new();
-    let outer_cols = resolve_outer_dml_cols_in(db, session_id, outer_table);
+    let outer_cols = resolve_outer_dml_cols(db, outer_table);
     if expr_has_dml_correlated_subquery(db, expr, &empty_ctes, outer_cols.as_ref()) {
         return Err(DbError::InvalidArgument(
             "correlated subqueries are not supported in DELETE/UPDATE/ALTER TABLE DML predicates or assignments"

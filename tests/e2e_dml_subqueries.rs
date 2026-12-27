@@ -2235,3 +2235,76 @@ fn other_table_qualified_name_delete_update_and_alter() {
         );
     }
 }
+
+#[test]
+fn open_tx_dml_in_subquery_delete_and_update() {
+    let fetch_ids = |db: &TrajectDb, sess: Option<&str>| -> Vec<i64> {
+        let res = match sess {
+            Some(s) => db.query_in_session("SELECT id FROM a ORDER BY id", None, s),
+            None => db.query("SELECT id FROM a ORDER BY id"),
+        };
+        res.unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect()
+    };
+
+    // 1. Open-transaction DELETE with uncorrelated IN (SELECT id FROM b):
+    //    must delete matching row without reporting a correlated subquery error.
+    {
+        let tmp = TempDirGuard::new("tdb_open_tx_dml_subq_del");
+        let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+        let sess = "open_tx_dml_subq_del";
+        db.query_in_session("BEGIN", None, sess).unwrap();
+        db.query_in_session("CREATE TABLE a (id INT)", None, sess).unwrap();
+        db.query_in_session("CREATE TABLE b (id INT)", None, sess).unwrap();
+        db.query_in_session("INSERT INTO a VALUES (1), (2)", None, sess).unwrap();
+        db.query_in_session("INSERT INTO b VALUES (1)", None, sess).unwrap();
+
+        let removed = db
+            .query_in_session("DELETE FROM a WHERE id IN (SELECT id FROM b)", None, sess)
+            .unwrap()
+            .rows[0][1]
+            .as_i64()
+            .unwrap();
+        assert_eq!(removed, 1, "open-tx DELETE WHERE id IN (SELECT id FROM b) must remove row 1");
+        assert_eq!(fetch_ids(&db, Some(sess)), vec![2]);
+
+        db.query_in_session("COMMIT", None, sess).unwrap();
+        assert_eq!(fetch_ids(&db, None), vec![2]);
+
+        drop(db);
+        let reopened = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+        assert_eq!(fetch_ids(&reopened, None), vec![2]);
+    }
+
+    // 2. Open-transaction UPDATE with uncorrelated IN (SELECT id FROM b):
+    //    must update matching row without reporting a correlated subquery error.
+    {
+        let tmp = TempDirGuard::new("tdb_open_tx_dml_subq_upd");
+        let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+        let sess = "open_tx_dml_subq_upd";
+        db.query_in_session("BEGIN", None, sess).unwrap();
+        db.query_in_session("CREATE TABLE a (id INT)", None, sess).unwrap();
+        db.query_in_session("CREATE TABLE b (id INT)", None, sess).unwrap();
+        db.query_in_session("INSERT INTO a VALUES (1), (2)", None, sess).unwrap();
+        db.query_in_session("INSERT INTO b VALUES (1)", None, sess).unwrap();
+
+        let updated = db
+            .query_in_session("UPDATE a SET id = 10 WHERE id IN (SELECT id FROM b)", None, sess)
+            .unwrap()
+            .rows[0][1]
+            .as_i64()
+            .unwrap();
+        assert_eq!(updated, 1, "open-tx UPDATE WHERE id IN (SELECT id FROM b) must update row 1");
+        assert_eq!(fetch_ids(&db, Some(sess)), vec![2, 10]);
+
+        db.query_in_session("COMMIT", None, sess).unwrap();
+        assert_eq!(fetch_ids(&db, None), vec![2, 10]);
+
+        drop(db);
+        let reopened = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+        assert_eq!(fetch_ids(&reopened, None), vec![2, 10]);
+    }
+}
