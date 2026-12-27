@@ -107395,28 +107395,48 @@ fn conjunct_names_defaulted_builtin_ext(expr: &Expr, exts: &[BuiltinColumnExtens
     })
 }
 
+const SPAN_ATTR_READ_COLS: [&str; 12] = [
+    "attributes",
+    "attrs_string",
+    "attributes_extra",
+    "attrs_number",
+    "attrs_bool",
+    "input",
+    "input_text",
+    "guardrail_policy",
+    "guardrail_triggered",
+    "ttft_ms",
+    "cache_hit",
+    "fallback_used",
+];
+
 fn col_reads_span_attributes_or_attrs_string(
     col: &str,
     exts: &[BuiltinColumnExtension],
-    shadowed: [bool; 2],
+    shadowed: &[&str],
 ) -> bool {
-    let matches_target = |s: &str| {
-        (!shadowed[0] && name_starts_with_key_ci(s, "attributes"))
-            || (!shadowed[1] && name_starts_with_key_ci(s, "attrs_string"))
+    let is_shadowed = |name: &str| shadowed.iter().any(|p| p.eq_ignore_ascii_case(name));
+    let matches_target = |s: &str, check_shadow: bool| {
+        SPAN_ATTR_READ_COLS.iter().any(|target| {
+            name_starts_with_key_ci(s, target) && (!check_shadow || !is_shadowed(target))
+        })
     };
-    if matches_target(col) {
+    if matches_target(col, true) {
         return true;
     }
     if let Some((prefix, rest)) = col.split_once('.') {
+        if is_shadowed(prefix) {
+            return false;
+        }
         if is_spans_table_alias(prefix) {
-            return matches_target(rest);
+            return matches_target(rest, false);
         }
         if !prefix.is_empty()
             && !spans_known_columns_from_row().contains(&prefix.to_ascii_lowercase())
             && let Some((second, rest2)) = rest.split_once('.')
             && is_spans_table_alias(second)
         {
-            return matches_target(rest2);
+            return matches_target(rest2, false);
         }
     }
     attr_map_key_parts_with(col, |n| {
@@ -107428,15 +107448,14 @@ fn col_reads_span_attributes_or_attrs_string(
             })
     })
     .is_some_and(|(seg, _)| {
-        (!shadowed[0] && seg.eq_ignore_ascii_case("attributes"))
-            || (!shadowed[1] && seg.eq_ignore_ascii_case("attrs_string"))
+        seg.eq_ignore_ascii_case("attributes") || is_virtual_attr_map_name(seg)
     })
 }
 
 fn select_stmt_reads_span_attributes_or_attrs_string(
     stmt: &SelectStmt,
     exts: &[BuiltinColumnExtension],
-    shadowed: [bool; 2],
+    shadowed: &[&str],
 ) -> bool {
     stmt.projections.iter().any(|item| match item {
         SelectItem::Expr { expr, .. } => {
@@ -107463,20 +107482,23 @@ fn select_stmt_reads_span_attributes_or_attrs_string(
     })
 }
 
-/// Returns `true` when `expr` reads `attributes` or `attrs_string` in any form (bare column,
-/// dotted path, bracket subscript, arrow lookup, typed JSON path, `mapContains`/`mapKeys`/
-/// `mapValues`, `JSONHas`, `JSONExtract*`, `ARRAYELEMENT`, or correlated subquery).
+/// Returns `true` when `expr` reads `attributes`, `attrs_string`, `attributes_extra`,
+/// `attrs_number`, `attrs_bool`, or attribute-backed built-in span columns (`input`, `input_text`,
+/// `guardrail_policy`, `guardrail_triggered`, `ttft_ms`, `cache_hit`, `fallback_used`) in any form
+/// (bare column, dotted path, bracket subscript, arrow lookup, typed JSON path,
+/// `mapContains`/`mapKeys`/`mapValues`, `JSONHas`, `JSONExtract*`, `ARRAYELEMENT`, or correlated
+/// subquery).
 fn expr_reads_span_attributes_or_attrs_string(
     expr: &Expr,
     exts: &[BuiltinColumnExtension],
 ) -> bool {
-    expr_reads_span_attributes_or_attrs_string_inner(expr, exts, [false; 2])
+    expr_reads_span_attributes_or_attrs_string_inner(expr, exts, &[])
 }
 
 fn expr_reads_span_attributes_or_attrs_string_inner(
     expr: &Expr,
     exts: &[BuiltinColumnExtension],
-    shadowed: [bool; 2],
+    shadowed: &[&str],
 ) -> bool {
     match expr {
         Expr::Literal(_)
@@ -107491,12 +107513,17 @@ fn expr_reads_span_attributes_or_attrs_string_inner(
             source_column,
             ..
         } => {
+            let is_shadowed = |name: &str| shadowed.iter().any(|p| p.eq_ignore_ascii_case(name));
             if let Some(written) = source_column.0.as_deref() {
-                let written_matches = (!shadowed[0] && written.eq_ignore_ascii_case("attributes"))
-                    || (!shadowed[1] && written.eq_ignore_ascii_case("attrs_string"));
-                written_matches
-                    && (is_spans_attributes_col(column)
-                        || col_reads_span_attributes_or_attrs_string(column, exts, [false; 2]))
+                if is_shadowed(written) {
+                    false
+                } else if is_spans_attributes_col(column) {
+                    !column
+                        .split_once('.')
+                        .is_some_and(|(head, _)| is_shadowed(head))
+                } else {
+                    col_reads_span_attributes_or_attrs_string(column, exts, shadowed)
+                }
             } else {
                 col_reads_span_attributes_or_attrs_string(column, exts, shadowed)
             }
@@ -107505,15 +107532,12 @@ fn expr_reads_span_attributes_or_attrs_string_inner(
             .iter()
             .any(|a| expr_reads_span_attributes_or_attrs_string_inner(a, exts, shadowed)),
         Expr::Lambda { params, body } => {
-            let mut next_shadowed = shadowed;
+            let mut next_shadowed: Vec<&str> = Vec::with_capacity(shadowed.len() + params.len());
+            next_shadowed.extend_from_slice(shadowed);
             for p in params {
-                if p.eq_ignore_ascii_case("attributes") {
-                    next_shadowed[0] = true;
-                } else if p.eq_ignore_ascii_case("attrs_string") {
-                    next_shadowed[1] = true;
-                }
+                next_shadowed.push(p.as_str());
             }
-            expr_reads_span_attributes_or_attrs_string_inner(body, exts, next_shadowed)
+            expr_reads_span_attributes_or_attrs_string_inner(body, exts, &next_shadowed)
         }
         Expr::CountDistinct(e)
         | Expr::UnaryNeg(e)
@@ -108332,11 +108356,13 @@ fn eval_span_delete_attrs_string_second_check(
     let Some(copy_sp) = attrs_string_fallback_copy_span(sp, &fallback.exts) else {
         return Ok(true);
     };
+    let orig_input_text = sp.input_text();
+    let keep_input_text = (!orig_input_text.is_empty()).then_some(orig_input_text.as_str());
     let mut state = fallback
         .probe_state
         .lock()
         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-    let res = eval_where_on_span_with_ctx_inner(expr, &copy_sp, &state.probe_ctx);
+    let res = eval_where_on_span_with_ctx_inner(expr, &copy_sp, &state.probe_ctx, keep_input_text);
     let leftover_err = state.probe_ctx.take_eval_error();
     state.probe_ctx.clear_prefilter_probe_errors();
     let (hit, err_opt) = match res {
@@ -108368,7 +108394,7 @@ pub(crate) fn eval_where_on_span_with_ctx_checked(
     sp: &Span,
     ctx: &EvalContext,
 ) -> Result<bool> {
-    let first_hit = eval_where_on_span_with_ctx_inner(expr, sp, ctx)?;
+    let first_hit = eval_where_on_span_with_ctx_inner(expr, sp, ctx, None)?;
     if !first_hit {
         return Ok(false);
     }
@@ -108382,6 +108408,7 @@ fn eval_where_on_span_with_ctx_inner(
     expr: &Expr,
     sp: &Span,
     ctx: &EvalContext,
+    preserved_input_text: Option<&str>,
 ) -> Result<bool> {
     let mut active_expr = expr;
     if let Some(attr_maps) = ctx.attr_maps.as_deref() {
@@ -108407,6 +108434,9 @@ fn eval_where_on_span_with_ctx_inner(
         .as_deref()
         .map(|meta| (meta.copy_for_span(sp), meta));
     let mut row = span_to_row(sp);
+    if let Some(orig_input) = preserved_input_text {
+        row.insert("input_text".into(), JsonValue::String(orig_input.to_string()));
+    }
     let mut skipped_search_keys: Vec<String> = Vec::new();
     let mut branching: Vec<(&str, Vec<JsonValue>)> = Vec::new();
     if let Some(exts) = ctx.span_delete_extensions.as_deref()
@@ -150954,6 +150984,9 @@ mod tests {
                     "attributes->'note' IS NULL",
                     "attributes.note IS NULL",
                     "spans.attributes.note IS NULL",
+                    "attributes_extra['note'] IS NULL",
+                    "attrs_number['note'] IS NULL",
+                    "attrs_bool['note'] IS NULL",
                     "NOT mapContains(attrs_string, 'note')",
                     "JSONExtractString(attributes, 'note') IS NULL",
                 ] {
@@ -151153,31 +151186,39 @@ mod tests {
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
         }
-        {
-            let dir = test_temp_dir("pre_upg_attrs_str_string_col");
-            let mut cfg = DbConfig::new(&dir);
-            cfg.enable_query_cache = false;
-            let db = TrajectDb::open(cfg).unwrap();
-            db.query("ALTER TABLE spans ADD COLUMN attrs_string String")
-                .unwrap();
-            let mut s1 = make_test_span(
-                TraceId::new_random(),
-                SpanId::new_random(),
-                "s1",
-                SpanKind::Llm,
-                1_700_000_001_000_000_000,
-                1_700_000_001_000_001_000,
-            );
-            s1.attributes.insert(
-                "attrs_string".to_string(),
-                JsonValue::String(format!(r#"{{"note":"{long_note}"}}"#)),
-            );
-            db.ingest_span(s1).unwrap();
-            db.flush().unwrap();
-            assert_eq!(run_del(&db, false, "attrs_string['note'] IS NULL"), 0);
-            assert_eq!(span_count(&db), 1);
-            drop(db);
-            let _ = std::fs::remove_dir_all(&dir);
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                let dir = test_temp_dir("pre_upg_attrs_str_string_col");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("ALTER TABLE spans ADD COLUMN attrs_string String")
+                    .unwrap();
+                let mut s1 = make_test_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    "s1",
+                    SpanKind::Llm,
+                    1_700_000_001_000_000_000,
+                    1_700_000_001_000_001_000,
+                );
+                s1.attributes.insert(
+                    "attrs_string".to_string(),
+                    JsonValue::String(format!(r#"{{"note":"{long_note}"}}"#)),
+                );
+                db.ingest_span(s1).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                assert_eq!(
+                    run_del(&db, is_alter, "attrs_string['note'] IS NULL"),
+                    0,
+                    "String attrs_string must keep span (flushed={flushed}, alter={is_alter})"
+                );
+                assert_eq!(span_count(&db), 1);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
         {
             // Combined #448 metadata copy + Step 4 attrs_string second check:
@@ -151299,6 +151340,33 @@ mod tests {
                 "spans.attributes.note IS NULL",
                 "NOT mapContains(attrs_string, 'note')",
                 "JSONExtractString(attributes, 'note') IS NULL",
+                "attributes_extra['note'] IS NULL",
+                "spans.attributes_extra['note'] IS NULL",
+                "attributes_extra->'note' IS NULL",
+                "attributes_extra.note IS NULL",
+                "attrs_number['k'] IS NULL",
+                "attrs_number.k IS NULL",
+                "attrs_bool['k'] IS NULL",
+                "attrs_bool.k IS NULL",
+                "input = ''",
+                "INPUT = ''",
+                "spans.input = ''",
+                "input_text = ''",
+                "INPUT_TEXT = ''",
+                "spans.input_text = ''",
+                "default.spans.input_text = ''",
+                "guardrail_policy IS NULL",
+                "GUARDRAIL_POLICY IS NULL",
+                "spans.guardrail_policy IS NULL",
+                "guardrail_triggered = true",
+                "spans.guardrail_triggered = true",
+                "ttft_ms IS NULL",
+                "spans.ttft_ms IS NULL",
+                "cache_hit IS NULL",
+                "spans.cache_hit IS NULL",
+                "fallback_used IS NULL",
+                "spans.fallback_used IS NULL",
+                "arrayExists(attributes -> attributes_extra['note'] IS NULL, tags)",
             ] {
                 let w = parse_where(pos);
                 let p = prepare_span_delete(&db, Some(&w), &base_ctx).unwrap();
@@ -151317,7 +151385,13 @@ mod tests {
                 "name = 's1'",
                 "metadata.region IS NULL",
                 "tool_args.attrs_string['note'] IS NULL",
+                "tool_args.attributes_extra['note'] IS NULL",
+                "tool_args.input_text = ''",
                 "arrayExists(attrs_string -> attrs_string['note'] IS NULL, tags)",
+                "arrayExists(attributes_extra -> attributes_extra['note'] IS NULL, tags)",
+                "arrayExists(attrs_number -> attrs_number['k'] IS NULL, tags)",
+                "arrayExists(attrs_bool -> attrs_bool['k'] IS NULL, tags)",
+                "arrayExists(input_text -> input_text = '', tags)",
             ] {
                 let w = parse_where(neg);
                 assert!(
@@ -151378,6 +151452,146 @@ mod tests {
             assert_eq!(rem, vec!["s_keep"]);
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 9. Built-in columns filled from `attributes` (`input_text = ''` and
+        //    `guardrail_policy IS NULL`): remove 0 directly and at level 3, 1 at levels 1 and 2
+        //    (flushed & unflushed, DELETE & ALTER).
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                for (where_sql, attr_key, attr_val) in [
+                    ("input_text = ''", "input", "i".repeat(3_000)),
+                    ("guardrail_policy IS NULL", "guardrail_policy", "g".repeat(3_000)),
+                ] {
+                    type ExecCase = (&'static str, i64, fn(&TrajectDb, bool, &str) -> i64);
+                    let cases: [ExecCase; 4] = [
+                        ("direct", 0, |db, alt, w| {
+                            let sql = if alt {
+                                format!("ALTER TABLE spans DELETE WHERE {w}")
+                            } else {
+                                format!("DELETE FROM spans WHERE {w}")
+                            };
+                            db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                        }),
+                        ("level_3", 0, |db, alt, w| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                                0,
+                                978,
+                                || {
+                                    let _lvl = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                                    let sql = if alt {
+                                        format!("ALTER TABLE spans DELETE WHERE {w}")
+                                    } else {
+                                        format!("DELETE FROM spans WHERE {w}")
+                                    };
+                                    db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                                },
+                            )
+                        }),
+                        ("level_1", 1, |db, alt, w| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                                0,
+                                979,
+                                || {
+                                    let _lvl = ApplyLevelScope::enter(1);
+                                    let sql = if alt {
+                                        format!("ALTER TABLE spans DELETE WHERE {w}")
+                                    } else {
+                                        format!("DELETE FROM spans WHERE {w}")
+                                    };
+                                    db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                                },
+                            )
+                        }),
+                        ("level_2", 1, |db, alt, w| {
+                            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                                0,
+                                980,
+                                || {
+                                    let _lvl =
+                                        ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                                    let sql = if alt {
+                                        format!("ALTER TABLE spans DELETE WHERE {w}")
+                                    } else {
+                                        format!("DELETE FROM spans WHERE {w}")
+                                    };
+                                    db.query(&sql).unwrap().rows[0][1].as_i64().unwrap()
+                                },
+                            )
+                        }),
+                    ];
+                    for (label, expected, exec) in cases {
+                        let dir = test_temp_dir("pre_upg_attrs_str_builtin_cols");
+                        let mut cfg = DbConfig::new(&dir);
+                        cfg.enable_query_cache = false;
+                        let db = TrajectDb::open(cfg).unwrap();
+                        db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                            .unwrap();
+                        let s1 = make_pre_upgrade_span(
+                            "s1",
+                            1_700_000_001_000_000_000,
+                            vec![(attr_key, JsonValue::String(attr_val.clone()))],
+                            vec![],
+                        );
+                        db.ingest_span(s1).unwrap();
+                        if flushed {
+                            db.flush().unwrap();
+                        }
+                        let deleted = exec(&db, is_alter, where_sql);
+                        assert_eq!(
+                            deleted, expected,
+                            "{where_sql} {label} (flushed={flushed}, alter={is_alter}) deleted mismatch"
+                        );
+                        assert_eq!(
+                            span_count(&db),
+                            1 - expected,
+                            "{where_sql} {label} (flushed={flushed}, alter={is_alter}) remaining mismatch"
+                        );
+                        drop(db);
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                }
+            }
+        }
+
+        // 10. Original non-empty `input_text()` guard in the second check:
+        //     `attributes.k = 'x' AND input_text = 'hello'` with a long `attrs_string.input`
+        //     removes 1 (flushed & unflushed, DELETE & ALTER), while `attributes['input'] IS NULL`
+        //     on the same span shape still removes 0.
+        let long_input = "i".repeat(3_000);
+        for flushed in [false, true] {
+            for is_alter in [false, true] {
+                let dir = test_temp_dir("pre_upg_attrs_str_keep_input_text");
+                let mut cfg = DbConfig::new(&dir);
+                cfg.enable_query_cache = false;
+                let db = TrajectDb::open(cfg).unwrap();
+                db.query("ALTER TABLE spans ADD COLUMN attrs_string Map(String, String)")
+                    .unwrap();
+                let mut s1 = make_pre_upgrade_span(
+                    "s1",
+                    1_700_000_001_000_000_000,
+                    vec![("input", JsonValue::String(long_input.clone()))],
+                    vec![("k", JsonValue::String("x".to_string()))],
+                );
+                s1.input_messages = vec![crate::model::span::ChatMessage::new("user", "hello")];
+                db.ingest_span(s1).unwrap();
+                if flushed {
+                    db.flush().unwrap();
+                }
+                assert_eq!(
+                    run_del(&db, is_alter, "attributes['input'] IS NULL"),
+                    0,
+                    "attributes['input'] IS NULL must still keep span (flushed={flushed}, alter={is_alter})"
+                );
+                assert_eq!(
+                    run_del(&db, is_alter, "attributes.k = 'x' AND input_text = 'hello'"),
+                    1,
+                    "attributes.k = 'x' AND input_text = 'hello' must remove 1 (flushed={flushed}, alter={is_alter})"
+                );
+                assert_eq!(span_count(&db), 0);
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 
