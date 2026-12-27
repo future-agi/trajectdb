@@ -27390,6 +27390,7 @@ impl CustomTableStore {
         let guard = self.tables.get(table)?;
         let state = &*guard;
         check_state_healthy(state)?;
+        let sum_avg_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
@@ -28240,6 +28241,7 @@ impl CustomTableStore {
                     kr_ref,
                     per_seg_workers,
                     bc_ref,
+                    sum_avg_bool,
                 )?;
                 let Some(SegmentAggOut::Mergeable(seg_groups)) = res_opt else {
                     return Ok(None);
@@ -28664,6 +28666,7 @@ impl CustomTableStore {
                 kr.as_ref(),
                 None,
                 Some(self.block_cache.as_ref()),
+                sum_avg_bool,
             )?;
             let Some(SegmentAggOut::FinalRows(rows)) = res_opt else {
                 return Ok(None);
@@ -29012,6 +29015,7 @@ impl CustomTableStore {
                     tk.limit,
                     kr.as_ref(),
                     Some(self.block_cache.as_ref()),
+                    sum_avg_bool,
                 )?
             {
                 note_columnar_accel_hit();
@@ -29038,6 +29042,7 @@ impl CustomTableStore {
                     tk.limit,
                     kr.as_ref(),
                     Some(self.block_cache.as_ref()),
+                    sum_avg_bool,
                 )?
             {
                 record_stats(pgm_sk);
@@ -29256,6 +29261,7 @@ impl CustomTableStore {
                 kr.as_ref(),
                 None,
                 Some(self.block_cache.as_ref()),
+                sum_avg_bool,
             )?;
             let Some(SegmentAggOut::FinalRows(rows)) = res_opt else {
                 return Ok(None);
@@ -29357,6 +29363,7 @@ impl CustomTableStore {
                         kr_ref,
                         Some(per_seg_workers),
                         bc_ref,
+                        sum_avg_bool,
                     )?;
                     let Some(SegmentAggOut::Mergeable(seg_groups)) = res_opt else {
                         fb_ref.store(true, AtomicOrdering::Relaxed);
@@ -29432,6 +29439,7 @@ impl CustomTableStore {
                         &state.schema,
                         &col_idx_by_low,
                         accs,
+                        sum_avg_bool,
                     );
                 }
                 if mem_batch > 0 {
@@ -29498,6 +29506,7 @@ impl CustomTableStore {
                     kr.as_ref(),
                     None,
                     Some(self.block_cache.as_ref()),
+                    sum_avg_bool,
                 )?;
                 let Some(SegmentAggOut::Mergeable(seg_groups)) = res_opt else {
                     return Ok(None);
@@ -29610,6 +29619,8 @@ impl CustomTableStore {
                             {
                                 if let JsonValue::Int(iv) = v {
                                     accs[ai].add_int(*iv);
+                                } else if sum_avg_bool && let JsonValue::Bool(b) = v {
+                                    accs[ai].add_int(i64::from(*b));
                                 } else if let Some(num) = v.as_f64() {
                                     accs[ai].add_num(num);
                                 }
@@ -29943,6 +29954,7 @@ impl CustomTableStore {
 
         let guard = self.tables.get(table)?;
         let state = &*guard;
+        let sum_avg_bool = crate::cluster::apply_level::sum_avg_stored_bool_enabled();
 
         let need_lww = apply_final
             && state.schema.engine.has_final_merge_semantics()
@@ -30317,6 +30329,7 @@ impl CustomTableStore {
                         per_seg_workers,
                         bc_ref,
                         Some(sels),
+                        sum_avg_bool,
                     )?;
                     return Ok(seg_out.map(|g| (g, local_skipped)));
                 }
@@ -30337,6 +30350,7 @@ impl CustomTableStore {
                 per_seg_workers,
                 bc_ref,
                 None,
+                sum_avg_bool,
             )?;
             Ok(seg_out.map(|g| (g, local_skipped)))
         };
@@ -31101,6 +31115,8 @@ impl CustomTableStore {
                             {
                                 if let JsonValue::Int(iv) = v {
                                     accs[ai].add_int(*iv);
+                                } else if sum_avg_bool && let JsonValue::Bool(b) = v {
+                                    accs[ai].add_int(i64::from(*b));
                                 } else if let Some(num) = v.as_f64() {
                                     accs[ai].add_num(num);
                                 }
@@ -78922,6 +78938,12 @@ impl BoundAggExpr {
     }
 }
 
+#[inline]
+fn is_sum_avg_bool_col(col_type: &CustomColType, view: &CtBlockView<'_>) -> bool {
+    matches!(unwrap_custom_col_type_ct(col_type), CustomColType::Bool)
+        || matches!(view, CtBlockView::Bool { .. })
+}
+
 enum BoundAggOp {
     CountStar,
     CountCol(usize),
@@ -78931,7 +78953,9 @@ enum BoundAggOp {
         dict_len: Option<usize>,
     },
     SumCol(usize),
+    SumBoolCol(usize),
     AvgCol(usize),
+    AvgBoolCol(usize),
     MinCol {
         view_idx: usize,
         dict_ranks: Option<Vec<u32>>,
@@ -79073,6 +79097,7 @@ impl TileAcc {
                 }
             }
             BoundAggOp::SumCol(_)
+            | BoundAggOp::SumBoolCol(_)
             | BoundAggOp::SumExpr(_)
             | BoundAggOp::SumByteLen(_)
             | BoundAggOp::SumCharLen(_) => TileAcc::Sum {
@@ -79082,6 +79107,7 @@ impl TileAcc {
                 any: false,
             },
             BoundAggOp::AvgCol(_)
+            | BoundAggOp::AvgBoolCol(_)
             | BoundAggOp::AvgExpr(_)
             | BoundAggOp::AvgByteLen(_)
             | BoundAggOp::AvgCharLen(_) => TileAcc::Avg {
@@ -79248,6 +79274,25 @@ impl TileAcc {
                     }
                 }
             }
+            BoundAggOp::SumBoolCol(vidx) => {
+                if let TileAcc::Sum {
+                    int_sum,
+                    float_sum,
+                    has_float,
+                    any,
+                } = self
+                    && let CtBlockView::Bool { null_bm, val_bm } = &views[*vidx]
+                    && null_bm.is_none_or(|bm| (bm[row >> 3] & (1u8 << (row & 7))) == 0)
+                {
+                    let iv = i128::from((val_bm[row >> 3] & (1u8 << (row & 7))) != 0);
+                    if *has_float {
+                        *float_sum += iv as f64;
+                    } else {
+                        *int_sum += iv;
+                    }
+                    *any = true;
+                }
+            }
             BoundAggOp::AvgCol(vidx) => {
                 if let TileAcc::Avg {
                     int_sum,
@@ -79275,6 +79320,25 @@ impl TileAcc {
                         *float_sum += num;
                         *count += 1;
                     }
+                }
+            }
+            BoundAggOp::AvgBoolCol(vidx) => {
+                if let TileAcc::Avg {
+                    int_sum,
+                    float_sum,
+                    has_float,
+                    count,
+                } = self
+                    && let CtBlockView::Bool { null_bm, val_bm } = &views[*vidx]
+                    && null_bm.is_none_or(|bm| (bm[row >> 3] & (1u8 << (row & 7))) == 0)
+                {
+                    let iv = i128::from((val_bm[row >> 3] & (1u8 << (row & 7))) != 0);
+                    if *has_float {
+                        *float_sum += iv as f64;
+                    } else {
+                        *int_sum += iv;
+                    }
+                    *count += 1;
                 }
             }
             BoundAggOp::MinCol {
@@ -83920,6 +83984,7 @@ fn execute_segment_ctidx_agg(
     key_ring: Option<&KeyRing>,
     max_workers: Option<usize>,
     block_cache: Option<&CtBlockCache>,
+    sum_avg_bool: bool,
 ) -> Result<Option<SegmentAggOut>> {
     let row_count = seg.row_count as usize;
     let tile_rows = CT_TILE_ROWS;
@@ -84957,10 +85022,22 @@ fn execute_segment_ctidx_agg(
                 }
             }
             CustomFastAgg::SumCol(c) => {
-                BoundAggOp::SumCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::SumBoolCol(vidx)
+                } else {
+                    BoundAggOp::SumCol(vidx)
+                }
             }
             CustomFastAgg::AvgCol(c) => {
-                BoundAggOp::AvgCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::AvgBoolCol(vidx)
+                } else {
+                    BoundAggOp::AvgCol(vidx)
+                }
             }
             CustomFastAgg::MinCol(c) => {
                 let ci = col_idx_by_low[&c.to_ascii_lowercase()];
@@ -85310,6 +85387,7 @@ fn execute_segment_vectorized_agg(
     key_ring: Option<&KeyRing>,
     max_workers: Option<usize>,
     block_cache: Option<&CtBlockCache>,
+    sum_avg_bool: bool,
 ) -> Result<Option<SegmentAggOut>> {
     crate::query::executor::check_active_query_limits()?;
     if !seg.text_indexes.is_empty()
@@ -85328,6 +85406,7 @@ fn execute_segment_vectorized_agg(
             key_ring,
             max_workers,
             block_cache,
+            sum_avg_bool,
         )? {
             return Ok(Some(res));
         }
@@ -86150,10 +86229,22 @@ fn execute_segment_vectorized_agg(
                 }
             }
             CustomFastAgg::SumCol(c) => {
-                BoundAggOp::SumCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::SumBoolCol(vidx)
+                } else {
+                    BoundAggOp::SumCol(vidx)
+                }
             }
             CustomFastAgg::AvgCol(c) => {
-                BoundAggOp::AvgCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::AvgBoolCol(vidx)
+                } else {
+                    BoundAggOp::AvgCol(vidx)
+                }
             }
             CustomFastAgg::MinCol(c) => {
                 let ci = col_idx_by_low[&c.to_ascii_lowercase()];
@@ -94112,6 +94203,7 @@ fn execute_segment_time_bucket_agg(
     max_workers: Option<usize>,
     block_cache: Option<&CtBlockCache>,
     pre_sels: Option<Vec<Vec<u16>>>,
+    sum_avg_bool: bool,
 ) -> Result<Option<SegmentAggOut>> {
     let empty_out = || {
         if finalize_direct {
@@ -94555,10 +94647,22 @@ fn execute_segment_time_bucket_agg(
                 }
             }
             CustomFastAgg::SumCol(c) => {
-                BoundAggOp::SumCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::SumBoolCol(vidx)
+                } else {
+                    BoundAggOp::SumCol(vidx)
+                }
             }
             CustomFastAgg::AvgCol(c) => {
-                BoundAggOp::AvgCol(col_idx_to_view[&col_idx_by_low[&c.to_ascii_lowercase()]])
+                let ci = col_idx_by_low[&c.to_ascii_lowercase()];
+                let vidx = col_idx_to_view[&ci];
+                if sum_avg_bool && is_sum_avg_bool_col(&schema.columns[ci].col_type, &views[vidx]) {
+                    BoundAggOp::AvgBoolCol(vidx)
+                } else {
+                    BoundAggOp::AvgCol(vidx)
+                }
             }
             CustomFastAgg::MinCol(c) => {
                 let ci = col_idx_by_low[&c.to_ascii_lowercase()];
@@ -96624,6 +96728,7 @@ fn fold_memtable_row_aggs(
     schema: &CustomTableSchema,
     col_idx_by_low: &CtFastHashMap<String, usize>,
     accs: &mut [CtGlobalAcc],
+    sum_avg_bool: bool,
 ) {
     for (ai, spec) in aggs.iter().enumerate() {
         match spec {
@@ -96663,6 +96768,8 @@ fn fold_memtable_row_aggs(
                 {
                     if let JsonValue::Int(iv) = v {
                         accs[ai].add_int(*iv);
+                    } else if sum_avg_bool && let JsonValue::Bool(b) = v {
+                        accs[ai].add_int(i64::from(*b));
                     } else if let Some(num) = v.as_f64() {
                         accs[ai].add_num(num);
                     }
@@ -98299,6 +98406,7 @@ fn try_multi_seg_unordered_limit_2phase_probe(
     k_lim: usize,
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
+    sum_avg_bool: bool,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     if ct_int_expr_legacy()
         || k_lim == 0
@@ -98316,9 +98424,21 @@ fn try_multi_seg_unordered_limit_2phase_probe(
     for agg in aggs {
         match agg {
             CustomFastAgg::CountStar => agg_col_indices.push(None),
+            CustomFastAgg::SumCol(c) | CustomFastAgg::AvgCol(c) => {
+                let Some(&ci) = col_idx_by_low.get(&c.to_ascii_lowercase()) else {
+                    return Ok(None);
+                };
+                if sum_avg_bool
+                    && matches!(
+                        unwrap_custom_col_type_ct(&schema.columns[ci].col_type),
+                        CustomColType::Bool | CustomColType::Dynamic | CustomColType::Variant(_)
+                    )
+                {
+                    return Ok(None);
+                }
+                agg_col_indices.push(Some(ci));
+            }
             CustomFastAgg::CountCol(c)
-            | CustomFastAgg::SumCol(c)
-            | CustomFastAgg::AvgCol(c)
             | CustomFastAgg::MinCol(c)
             | CustomFastAgg::MaxCol(c) => {
                 let Some(&ci) = col_idx_by_low.get(&c.to_ascii_lowercase()) else {
@@ -98961,6 +99081,7 @@ fn try_multi_seg_unordered_limit_early_probe(
     k_lim: usize,
     key_ring: Option<&KeyRing>,
     block_cache: Option<&CtBlockCache>,
+    sum_avg_bool: bool,
 ) -> Result<Option<(Vec<(Vec<JsonValue>, Vec<JsonValue>)>, u64)>> {
     let mut probed_counts: CtFastHashMap<(i64, CtCanonicalKey), u64> =
         HashMap::with_capacity_and_hasher(k_lim.min(1024), CtBuildHasher::default());
@@ -99202,6 +99323,7 @@ fn try_multi_seg_unordered_limit_early_probe(
                     key_ring,
                     Some(per_seg_workers),
                     block_cache,
+                    sum_avg_bool,
                 )?;
                 let Some(SegmentAggOut::Mergeable(seg_groups)) = res_opt else {
                     fb_ref.store(true, AtomicOrdering::Relaxed);
@@ -160080,6 +160202,325 @@ mod fdbp_storage_compact_tests {
                     (2, JsonValue::String(r#"{"n":2}"#.into())),
                 ]
             );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sum_avg_stored_bool_custom_tables_all_fast_paths_and_apply_levels() {
+        let assert_near = |label: &str, v: &JsonValue, expected: f64| {
+            let got = v
+                .as_f64()
+                .unwrap_or_else(|| panic!("{label}: expected numeric {expected}, got {v:?}"));
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "{label}: expected {expected}, got {got} (raw={v:?})"
+            );
+        };
+
+        let dir = fdbp_tmp_dir("sum_avg_bool_ct_unit");
+        let store = CustomTableStore::open(&dir).unwrap();
+        let schema = CustomTableSchema::new(
+            "t_bool_paths",
+            vec![
+                CustomColDef::new("id", CustomColType::Int64),
+                CustomColDef::new("g", CustomColType::Int64),
+                CustomColDef::new("ts", CustomColType::Int64),
+                CustomColDef::new("ok", CustomColType::Bool),
+                CustomColDef::new(
+                    "opt_ok",
+                    CustomColType::Nullable(Box::new(CustomColType::Bool)),
+                ),
+                CustomColDef::new(
+                    "lc_ok",
+                    CustomColType::LowCardinality(Box::new(CustomColType::Bool)),
+                ),
+            ],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        store.create_table(schema, false).unwrap();
+
+        let make_row = |id: i64, g: i64, ts: i64, ok: bool, opt_ok: Option<bool>, lc_ok: bool| {
+            let mut r = CustomRow::new();
+            r.insert("id".into(), JsonValue::Int(id));
+            r.insert("g".into(), JsonValue::Int(g));
+            r.insert("ts".into(), JsonValue::Int(ts));
+            r.insert("ok".into(), JsonValue::Bool(ok));
+            r.insert(
+                "opt_ok".into(),
+                opt_ok.map_or(JsonValue::Null, JsonValue::Bool),
+            );
+            r.insert("lc_ok".into(), JsonValue::Bool(lc_ok));
+            r
+        };
+
+        // Batch 1 (unflushed first -> exercises inline memtable loop at multi_topk & keys_topk).
+        store
+            .insert_rows(
+                "t_bool_paths",
+                vec![
+                    make_row(1, 10, 60, true, Some(true), true),
+                    make_row(2, 10, 65, true, Some(false), false),
+                    make_row(3, 10, 70, false, None, true),
+                ],
+            )
+            .unwrap();
+
+        let aggs = vec![
+            CustomFastAgg::SumCol("ok".into()),
+            CustomFastAgg::AvgCol("ok".into()),
+            CustomFastAgg::SumCol("opt_ok".into()),
+            CustomFastAgg::AvgCol("opt_ok".into()),
+            CustomFastAgg::SumCol("lc_ok".into()),
+            CustomFastAgg::AvgCol("lc_ok".into()),
+            CustomFastAgg::MedianCol("ok".into()),
+            CustomFastAgg::StddevCol {
+                col: "ok".into(),
+                is_std: true,
+                is_sample: true,
+            },
+        ];
+
+        // 1a. Direct (level 3) unflushed ungrouped & expression-grouped (`keys_topk`).
+        let un_direct = store
+            .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &[], &aggs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(un_direct.len(), 1);
+        assert_eq!(un_direct[0].1[0], JsonValue::Int(2));
+        assert_near("unflushed avg(ok)", &un_direct[0].1[1], 2.0 / 3.0);
+        assert_eq!(un_direct[0].1[2], JsonValue::Int(1));
+        assert_near("unflushed avg(opt_ok)", &un_direct[0].1[3], 0.5);
+        assert_eq!(un_direct[0].1[4], JsonValue::Int(2));
+        assert_near("unflushed avg(lc_ok)", &un_direct[0].1[5], 2.0 / 3.0);
+        assert_eq!(un_direct[0].1[6], JsonValue::Null);
+        assert_eq!(un_direct[0].1[7], JsonValue::Null);
+
+        let keys_bucket = vec![CustomGroupKey::TimeBucketMinute("ts".into())];
+        let un_keys = store
+            .aggregate_columnar_fast_keys_topk_with_having(
+                "t_bool_paths",
+                false,
+                &[],
+                &keys_bucket,
+                &aggs,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(un_keys.len(), 1);
+        assert_eq!(un_keys[0].1[0], JsonValue::Int(2));
+        assert_near("unflushed keys avg(ok)", &un_keys[0].1[1], 2.0 / 3.0);
+        assert_eq!(un_keys[0].1[6], JsonValue::Null);
+
+        // 1b. Level 1 & Level 2 unflushed: preserve v1.13.2 (NULL for Bool SUM/AVG).
+        for lvl in [1u32, 2u32] {
+            let _g = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+            let res = store
+                .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &[], &aggs)
+                .unwrap()
+                .unwrap();
+            for (ai, val) in res[0].1.iter().enumerate().take(6) {
+                assert_eq!(
+                    *val,
+                    JsonValue::Null,
+                    "unflushed level {lvl} agg {ai} must remain NULL"
+                );
+            }
+            let res_k = store
+                .aggregate_columnar_fast_keys_topk_with_having(
+                    "t_bool_paths",
+                    false,
+                    &[],
+                    &keys_bucket,
+                    &aggs,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(res_k[0].1[0], JsonValue::Null);
+            assert_eq!(res_k[0].1[1], JsonValue::Null);
+        }
+
+        // 2. Flush segment 1 -> single-segment flushed path (`execute_segment_vectorized_agg` &
+        //    `execute_segment_time_bucket_agg`).
+        store.flush_table("t_bool_paths").unwrap();
+        let fl_direct = store
+            .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &[], &aggs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fl_direct[0].1[0], JsonValue::Int(2));
+        assert_near("flushed 1-seg avg(ok)", &fl_direct[0].1[1], 2.0 / 3.0);
+        assert_eq!(fl_direct[0].1[2], JsonValue::Int(1));
+        assert_near("flushed 1-seg avg(opt_ok)", &fl_direct[0].1[3], 0.5);
+        assert_eq!(fl_direct[0].1[4], JsonValue::Int(2));
+        assert_near("flushed 1-seg avg(lc_ok)", &fl_direct[0].1[5], 2.0 / 3.0);
+        assert_eq!(fl_direct[0].1[6], JsonValue::Null);
+        assert_eq!(fl_direct[0].1[7], JsonValue::Null);
+
+        let fl_keys = store
+            .aggregate_columnar_fast_keys_topk_with_having(
+                "t_bool_paths",
+                false,
+                &[],
+                &keys_bucket,
+                &aggs,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fl_keys[0].1[0], JsonValue::Int(2));
+        assert_near("flushed 1-seg keys avg(ok)", &fl_keys[0].1[1], 2.0 / 3.0);
+
+        for lvl in [1u32, 2u32] {
+            let _g = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+            let res = store
+                .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &[], &aggs)
+                .unwrap()
+                .unwrap();
+            assert_eq!(res[0].1[0], JsonValue::Null);
+            assert_eq!(res[0].1[1], JsonValue::Null);
+            let res_k = store
+                .aggregate_columnar_fast_keys_topk_with_having(
+                    "t_bool_paths",
+                    false,
+                    &[],
+                    &keys_bucket,
+                    &aggs,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(res_k[0].1[0], JsonValue::Null);
+            assert_eq!(res_k[0].1[1], JsonValue::Null);
+        }
+
+        // 3. Flush segment 2 + insert unflushed batch 3 -> exercises multi-segment 32-shard path +
+        //    `fold_memtable_row_aggs` + all-NULL segment group.
+        store
+            .insert_rows(
+                "t_bool_paths",
+                vec![
+                    make_row(4, 20, 120, false, None, false),
+                    make_row(5, 20, 125, true, Some(true), true),
+                    make_row(6, 30, 180, false, None, false),
+                ],
+            )
+            .unwrap();
+        store.flush_table("t_bool_paths").unwrap();
+
+        // Batch 3 stays in memtable while 2 segments exist on disk!
+        store
+            .insert_rows(
+                "t_bool_paths",
+                vec![
+                    make_row(7, 10, 65, true, Some(true), true),
+                    make_row(8, 20, 125, false, Some(false), false),
+                ],
+            )
+            .unwrap();
+
+        let grp_cols = vec!["g".to_string()];
+        let multi_mem = store
+            .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &grp_cols, &aggs)
+            .unwrap()
+            .unwrap();
+        let mut by_g: BTreeMap<i64, Vec<JsonValue>> = BTreeMap::new();
+        for (k, v) in multi_mem {
+            if let JsonValue::Int(gid) = k[0] {
+                by_g.insert(gid, v);
+            }
+        }
+        // g=10: ok=(true, true, false, true)=3/4; opt_ok=(true, false, NULL, true)=2/3
+        assert_eq!(by_g[&10][0], JsonValue::Int(3));
+        assert_near("multi+mem g=10 avg(ok)", &by_g[&10][1], 0.75);
+        assert_eq!(by_g[&10][2], JsonValue::Int(2));
+        assert_near("multi+mem g=10 avg(opt_ok)", &by_g[&10][3], 2.0 / 3.0);
+        // g=20: ok=(false, true, false)=1/3; opt_ok=(NULL, true, false)=1/2
+        assert_eq!(by_g[&20][0], JsonValue::Int(1));
+        assert_near("multi+mem g=20 avg(ok)", &by_g[&20][1], 1.0 / 3.0);
+        assert_eq!(by_g[&20][2], JsonValue::Int(1));
+        assert_near("multi+mem g=20 avg(opt_ok)", &by_g[&20][3], 0.5);
+        // g=30: ok=(false)=0/1; opt_ok=(NULL)=NULL
+        assert_eq!(by_g[&30][0], JsonValue::Int(0));
+        assert_near("multi+mem g=30 avg(ok)", &by_g[&30][1], 0.0);
+        assert_eq!(by_g[&30][2], JsonValue::Null);
+        assert_eq!(by_g[&30][3], JsonValue::Null);
+
+        // 4. Flush batch 3 -> 3 segments, empty memtable, unordered `LIMIT 2` over integer group
+        //    key: `try_multi_seg_unordered_limit_2phase_probe` must decline Bool SUM/AVG at level 3
+        //    so the general 32-shard path computes exact sums/avgs.
+        store.flush_table("t_bool_paths").unwrap();
+        let probe_aggs = vec![
+            CustomFastAgg::SumCol("ok".into()),
+            CustomFastAgg::AvgCol("ok".into()),
+        ];
+        let unordered_lim = CtAggTopK {
+            order_by: Vec::new(),
+            limit: 2,
+        };
+        let hits_before = columnar_accel_hits();
+        let probed = store
+            .aggregate_columnar_fast_multi_topk(
+                "t_bool_paths",
+                false,
+                &[],
+                &grp_cols,
+                &probe_aggs,
+                Some(&unordered_lim),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            columnar_accel_hits(),
+            hits_before,
+            "2-phase unordered LIMIT probe must decline Bool SUM/AVG when flag is on"
+        );
+        assert_eq!(probed.len(), 2);
+        for (k, v) in &probed {
+            let JsonValue::Int(gid) = k[0] else {
+                panic!("expected int group key, got {k:?}");
+            };
+            let (exp_s, exp_a) = match gid {
+                10 => (3, 0.75),
+                20 => (1, 1.0 / 3.0),
+                30 => (0, 0.0),
+                other => panic!("unexpected group {other}"),
+            };
+            assert_eq!(v[0], JsonValue::Int(exp_s), "2phase decline g={gid} sum");
+            assert_near(&format!("2phase decline g={gid} avg"), &v[1], exp_a);
+        }
+
+        // Level 3 under ReplicatedApplyGuard also returns exact sums/avgs (not NULL).
+        {
+            let _g = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _lvl = crate::cluster::apply_level::ApplyLevelScope::enter(3);
+            let l3_res = store
+                .aggregate_columnar_fast_multi("t_bool_paths", false, &[], &grp_cols, &probe_aggs)
+                .unwrap()
+                .unwrap();
+            assert_eq!(l3_res.len(), 3);
+            for (k, v) in &l3_res {
+                let JsonValue::Int(gid) = k[0] else {
+                    panic!("expected int group key");
+                };
+                let (exp_s, exp_a) = match gid {
+                    10 => (3, 0.75),
+                    20 => (1, 1.0 / 3.0),
+                    30 => (0, 0.0),
+                    other => panic!("unexpected group {other}"),
+                };
+                assert_eq!(v[0], JsonValue::Int(exp_s), "l3 g={gid} sum");
+                assert_near(&format!("l3 g={gid} avg"), &v[1], exp_a);
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);

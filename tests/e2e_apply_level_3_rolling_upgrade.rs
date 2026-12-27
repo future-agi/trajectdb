@@ -1659,3 +1659,356 @@ fn e2e_standalone_migration_avg_stored_bool_spans() {
     let _ = fs::remove_dir_all(&dir_vec);
     let _ = fs::remove_dir_all(&dir_dup);
 }
+
+/// Level-3 rolling-upgrade test for `LEVEL_SUM_AVG_STORED_BOOL` on custom tables (`t`),
+/// promoted JSON sub-columns (`j`), and `ReplacingMergeTree` `FINAL` (`m`):
+/// - At levels 1 and 2, `UPDATE` stores what `v1.13.2` stores before and after flush & merge
+///   (`t`: NULL before and after flush; `j`: 2 before flush via whole-row path, NULL after flush;
+///   `m FINAL`: 2 before `OPTIMIZE TABLE m FINAL`, NULL after `OPTIMIZE TABLE m FINAL`).
+/// - At level 3, `UPDATE` stores `2` (and `avg = 2/3`) from `t`, `j`, and `m FINAL` before and
+///   after flush & merge, including when replicas have mixed flush/merge states.
+#[test]
+fn e2e_apply_level_3_sum_avg_stored_bool_custom_tables() {
+    let assert_near = |label: &str, val: &JsonValue, expected: f64| {
+        let got = val
+            .as_f64()
+            .unwrap_or_else(|| panic!("{label}: expected numeric {expected}, got {val:?}"));
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "{label}: expected {expected}, got {got} (raw={val:?})"
+        );
+    };
+
+    type KeptCluster = (
+        PathBuf,
+        Vec<(u64, String)>,
+        Vec<Option<Arc<MultiRaftClusterNode>>>,
+        Vec<Option<Arc<TrajectDb>>>,
+    );
+    let setup_and_verify_legacy = |tag: &str, level: u32, keep_cluster: bool| -> Option<KeptCluster> {
+        let dir = make_temp_dir(tag);
+        let addrs: Vec<(u64, String)> = (1..=3u64).map(|id| (id, free_addr())).collect();
+        let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = Vec::new();
+        let mut dbs: Vec<Option<Arc<TrajectDb>>> = Vec::new();
+        for &(id, ref addr) in &addrs {
+            let override_max = if level == 1 || id == 3 {
+                Some(level)
+            } else {
+                None
+            };
+            let (node, db) = spawn_replica(&dir, id, addr, &addrs, override_max);
+            nodes.push(Some(node));
+            dbs.push(Some(db));
+        }
+        wait_all_apply_level(&nodes, level, Duration::from_secs(10));
+
+        commit_sql(
+            &nodes,
+            "CREATE TABLE ct_bool_out (\
+                id BIGINT, t_s DOUBLE, t_a DOUBLE, j_s DOUBLE, j_a DOUBLE, m_s DOUBLE, m_a DOUBLE\
+             )",
+        );
+        commit_sql(
+            &nodes,
+            "INSERT INTO ct_bool_out VALUES \
+             (1, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (2, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (3, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (4, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (5, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (6, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (7, NULL, NULL, NULL, NULL, NULL, NULL)",
+        );
+        commit_sql(
+            &nodes,
+            "CREATE TABLE t (id Int64, ok Bool) ENGINE = MergeTree ORDER BY id",
+        );
+        commit_sql(
+            &nodes,
+            "CREATE TABLE j (id Int64, data JSON) ENGINE = MergeTree ORDER BY id",
+        );
+        commit_sql(
+            &nodes,
+            "CREATE TABLE m (id Int64, ok Bool) ENGINE = ReplacingMergeTree ORDER BY id",
+        );
+
+        // Seed `m` batch 1 and flush ONLY so `m` has 2 unmerged segments after the next flush,
+        // while `t` and `j` are inserted AFTER this flush so they are strictly unflushed in Phase 1.
+        let idx = commit_sql(
+            &nodes,
+            "INSERT INTO m VALUES (1, true), (2, true), (3, true)",
+        );
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+        for db in dbs.iter().flatten() {
+            db.custom_tables().flush_table("m").expect("flush m seg 1");
+        }
+        commit_sql(
+            &nodes,
+            "INSERT INTO t VALUES (1, true), (2, true), (3, false)",
+        );
+        commit_sql(
+            &nodes,
+            "INSERT INTO j VALUES \
+             (1, '{\"ok\": true}'), (2, '{\"ok\": true}'), (3, '{\"ok\": false}')",
+        );
+        let idx = commit_sql(&nodes, "INSERT INTO m VALUES (3, false)");
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+        // Phase 1 (before flush of t/j/m-batch2):
+        //   v1.13.2 stores: t -> (NULL, NULL), j -> (2, NULL), m FINAL -> (2, NULL).
+        let idx = commit_sql(
+            &nodes,
+            "UPDATE ct_bool_out SET \
+                t_s = (SELECT sum(ok) FROM t), t_a = (SELECT avg(ok) FROM t), \
+                j_s = (SELECT sum(j.data.ok) FROM j), j_a = (SELECT avg(j.data.ok) FROM j), \
+                m_s = (SELECT sum(ok) FROM m FINAL), m_a = (SELECT avg(ok) FROM m FINAL) \
+             WHERE id = 1",
+        );
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+        // Phase 2 (after flush of t/j/m-batch2; `m` has 2 unmerged segments so `need_lww = true`):
+        //   v1.13.2 stores: t -> (NULL, NULL), j -> (NULL, NULL), m FINAL -> (2, NULL).
+        for db in dbs.iter().flatten() {
+            db.custom_tables()
+                .flush_all()
+                .expect("flush all custom tables phase 2");
+            assert!(
+                db.custom_tables()
+                    .resolve_json_subcol("j", "data", "ok")
+                    .is_some(),
+                "j.data.ok must be promoted after custom table flush"
+            );
+        }
+        let idx = commit_sql(
+            &nodes,
+            "UPDATE ct_bool_out SET \
+                t_s = (SELECT sum(ok) FROM t), t_a = (SELECT avg(ok) FROM t), \
+                j_s = (SELECT sum(j.data.ok) FROM j), j_a = (SELECT avg(j.data.ok) FROM j), \
+                m_s = (SELECT sum(ok) FROM m FINAL), m_a = (SELECT avg(ok) FROM m FINAL) \
+             WHERE id = 2",
+        );
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+        // Phase 3 (after `OPTIMIZE TABLE m FINAL` on all replicas -> `m` is clean_deduped):
+        //   v1.13.2 stores: t -> (NULL, NULL), j -> (NULL, NULL), m FINAL -> (NULL, NULL).
+        for db in dbs.iter().flatten() {
+            db.query("OPTIMIZE TABLE m FINAL")
+                .expect("optimize m FINAL on replica");
+        }
+        let idx = commit_sql(
+            &nodes,
+            "UPDATE ct_bool_out SET \
+                t_s = (SELECT sum(ok) FROM t), t_a = (SELECT avg(ok) FROM t), \
+                j_s = (SELECT sum(j.data.ok) FROM j), j_a = (SELECT avg(j.data.ok) FROM j), \
+                m_s = (SELECT sum(ok) FROM m FINAL), m_a = (SELECT avg(ok) FROM m FINAL) \
+             WHERE id = 3",
+        );
+        wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+        for (i, db) in dbs.iter().flatten().enumerate() {
+            let rows = db
+                .query(
+                    "SELECT id, t_s, t_a, j_s, j_a, m_s, m_a \
+                     FROM ct_bool_out WHERE id IN (1, 2, 3) ORDER BY id",
+                )
+                .expect("query legacy ct_bool_out")
+                .rows;
+            // id=1 (before flush): t takes custom_tables memtable fold -> (NULL, NULL);
+            // j and m FINAL take whole-row ExactSumAcc (sum=2 at L1/L2; avg=NULL at L1 via
+            // LEVEL_JOIN_EXACT_INT_AGG=2, avg=2/3 at L2 matching v1.13.2).
+            assert_eq!(rows[0][1], JsonValue::Null, "l{level} node {i} id=1 t_s");
+            assert_eq!(rows[0][2], JsonValue::Null, "l{level} node {i} id=1 t_a");
+            assert_near(&format!("l{level} node {i} id=1 j_s"), &rows[0][3], 2.0);
+            if level == 1 {
+                assert_eq!(rows[0][4], JsonValue::Null, "l{level} node {i} id=1 j_a");
+            } else {
+                assert_near(&format!("l{level} node {i} id=1 j_a"), &rows[0][4], 2.0 / 3.0);
+            }
+            assert_near(&format!("l{level} node {i} id=1 m_s"), &rows[0][5], 2.0);
+            if level == 1 {
+                assert_eq!(rows[0][6], JsonValue::Null, "l{level} node {i} id=1 m_a");
+            } else {
+                assert_near(&format!("l{level} node {i} id=1 m_a"), &rows[0][6], 2.0 / 3.0);
+            }
+
+            // id=2 (after flush, before OPTIMIZE m FINAL): t and flushed j take custom_tables
+            // columnar path -> (NULL, NULL); unmerged m FINAL still takes whole-row path.
+            assert_eq!(rows[1][1], JsonValue::Null, "l{level} node {i} id=2 t_s");
+            assert_eq!(rows[1][2], JsonValue::Null, "l{level} node {i} id=2 t_a");
+            assert_eq!(rows[1][3], JsonValue::Null, "l{level} node {i} id=2 j_s");
+            assert_eq!(rows[1][4], JsonValue::Null, "l{level} node {i} id=2 j_a");
+            assert_near(&format!("l{level} node {i} id=2 m_s"), &rows[1][5], 2.0);
+            if level == 1 {
+                assert_eq!(rows[1][6], JsonValue::Null, "l{level} node {i} id=2 m_a");
+            } else {
+                assert_near(&format!("l{level} node {i} id=2 m_a"), &rows[1][6], 2.0 / 3.0);
+            }
+
+            // id=3 (after OPTIMIZE m FINAL): all (NULL, NULL)
+            assert_eq!(
+                rows[2],
+                vec![
+                    JsonValue::Int(3),
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                ],
+                "l{level} node {i} id=3"
+            );
+        }
+
+        if keep_cluster {
+            Some((dir, addrs, nodes, dbs))
+        } else {
+            for n in nodes.into_iter().flatten() {
+                n.stop();
+            }
+            drop(dbs);
+            let _ = fs::remove_dir_all(&dir);
+            None
+        }
+    };
+
+    // Part A: Level 1 cluster matches v1.13.2 across all 3 phases.
+    setup_and_verify_legacy("ct_bool_l1", 1, false);
+
+    // Part B: Level 2 cluster matches v1.13.2, then upgrades to Level 3.
+    let (dir, addrs, mut nodes, mut dbs) = setup_and_verify_legacy("ct_bool_l2_to_l3", 2, true)
+        .expect("level-2 cluster retained for upgrade");
+
+    // Upgrade replica 3 to level 3 -> cluster adopts apply level 3.
+    if let Some(n3) = nodes[2].take() {
+        n3.stop();
+    }
+    dbs[2] = None;
+    let (n3_up, db3_up) = spawn_replica(&dir, 3, &addrs[2].1, &addrs, None);
+    nodes[2] = Some(n3_up);
+    dbs[2] = Some(db3_up);
+    wait_all_apply_level(&nodes, 3, Duration::from_secs(10));
+
+    // Level 3 id=4 (already flushed t/j and OPTIMIZE-FINAL-merged m): ALL store (2, 2/3).
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE ct_bool_out SET \
+            t_s = (SELECT sum(ok) FROM t), t_a = (SELECT avg(ok) FROM t), \
+            j_s = (SELECT sum(j.data.ok) FROM j), j_a = (SELECT avg(j.data.ok) FROM j), \
+            m_s = (SELECT sum(ok) FROM m FINAL), m_a = (SELECT avg(ok) FROM m FINAL) \
+         WHERE id = 4",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // Fresh tables `t2`, `j2`, `m2` at Level 3: verify before flush, mixed flush/merge states
+    // across replicas (replica 0 flushed & merged while replicas 1/2 stay unflushed/unmerged),
+    // and after flush & merge on all replicas.
+    commit_sql(
+        &nodes,
+        "CREATE TABLE t2 (id Int64, ok Bool) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "CREATE TABLE j2 (id Int64, data JSON) ENGINE = MergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "CREATE TABLE m2 (id Int64, ok Bool) ENGINE = ReplacingMergeTree ORDER BY id",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO t2 VALUES (1, true), (2, true), (3, false)",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO j2 VALUES \
+         (1, '{\"ok\": true}'), (2, '{\"ok\": true}'), (3, '{\"ok\": false}')",
+    );
+    commit_sql(
+        &nodes,
+        "INSERT INTO m2 VALUES (1, true), (2, true), (3, true)",
+    );
+    let idx = commit_sql(&nodes, "INSERT INTO m2 VALUES (3, false)");
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // id=5: Level 3 before flush on all replicas.
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE ct_bool_out SET \
+            t_s = (SELECT sum(ok) FROM t2), t_a = (SELECT avg(ok) FROM t2), \
+            j_s = (SELECT sum(j2.data.ok) FROM j2), j_a = (SELECT avg(j2.data.ok) FROM j2), \
+            m_s = (SELECT sum(ok) FROM m2 FINAL), m_a = (SELECT avg(ok) FROM m2 FINAL) \
+         WHERE id = 5",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // id=6: Level 3 mixed-replica state — flush + OPTIMIZE FINAL on replica 0 ONLY so replica 0
+    // uses the flushed/merged columnar fast path while replicas 1 & 2 use unflushed/whole-row paths.
+    {
+        let db0 = dbs[0].as_ref().expect("replica 0");
+        db0.custom_tables()
+            .flush_all()
+            .expect("flush custom tables on replica 0 only");
+        assert!(
+            db0.custom_tables()
+                .resolve_json_subcol("j2", "data", "ok")
+                .is_some(),
+            "j2.data.ok must be promoted on replica 0"
+        );
+        db0.query("OPTIMIZE TABLE m2 FINAL")
+            .expect("optimize m2 FINAL on replica 0 only");
+    }
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE ct_bool_out SET \
+            t_s = (SELECT sum(ok) FROM t2), t_a = (SELECT avg(ok) FROM t2), \
+            j_s = (SELECT sum(j2.data.ok) FROM j2), j_a = (SELECT avg(j2.data.ok) FROM j2), \
+            m_s = (SELECT sum(ok) FROM m2 FINAL), m_a = (SELECT avg(ok) FROM m2 FINAL) \
+         WHERE id = 6",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    // id=7: Level 3 after flush + OPTIMIZE TABLE m2 FINAL on all replicas.
+    for db in dbs.iter().flatten() {
+        db.custom_tables()
+            .flush_all()
+            .expect("flush all custom tables l3");
+        db.query("OPTIMIZE TABLE m2 FINAL")
+            .expect("optimize m2 FINAL on all replicas l3");
+    }
+    let idx = commit_sql(
+        &nodes,
+        "UPDATE ct_bool_out SET \
+            t_s = (SELECT sum(ok) FROM t2), t_a = (SELECT avg(ok) FROM t2), \
+            j_s = (SELECT sum(j2.data.ok) FROM j2), j_a = (SELECT avg(j2.data.ok) FROM j2), \
+            m_s = (SELECT sum(ok) FROM m2 FINAL), m_a = (SELECT avg(ok) FROM m2 FINAL) \
+         WHERE id = 7",
+    );
+    wait_all_applied(&nodes, idx, Duration::from_secs(10));
+
+    for (i, db) in dbs.iter().flatten().enumerate() {
+        let rows = db
+            .query(
+                "SELECT id, t_s, t_a, j_s, j_a, m_s, m_a \
+                 FROM ct_bool_out WHERE id IN (4, 5, 6, 7) ORDER BY id",
+            )
+            .expect("query l3 ct_bool_out")
+            .rows;
+        assert_eq!(rows.len(), 4);
+        for (idx_r, row) in rows.iter().enumerate() {
+            let rid = idx_r + 4;
+            assert_near(&format!("l3 node {i} id={rid} t_s"), &row[1], 2.0);
+            assert_near(&format!("l3 node {i} id={rid} t_a"), &row[2], 2.0 / 3.0);
+            assert_near(&format!("l3 node {i} id={rid} j_s"), &row[3], 2.0);
+            assert_near(&format!("l3 node {i} id={rid} j_a"), &row[4], 2.0 / 3.0);
+            assert_near(&format!("l3 node {i} id={rid} m_s"), &row[5], 2.0);
+            assert_near(&format!("l3 node {i} id={rid} m_a"), &row[6], 2.0 / 3.0);
+        }
+    }
+
+    for n in nodes.into_iter().flatten() {
+        n.stop();
+    }
+    drop(dbs);
+    let _ = fs::remove_dir_all(&dir);
+}

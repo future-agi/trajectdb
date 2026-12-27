@@ -1105,7 +1105,7 @@ fn pgwire_function_expression_oids_and_exact_int64_sums() {
     assert_eq!(s_n_rows[0][2].as_deref(), Some("7"));
     assert_eq!(s_n_rows[0][3].as_deref(), Some("9"));
     assert_eq!(s_n_rows[0][4].as_deref(), Some("11"));
-    assert_eq!(s_n_rows[0][5], None);
+    assert_eq!(s_n_rows[0][5].as_deref(), Some("1"));
     let (e_n_oids, e_n_rows) =
         pg_extended_describe_and_binary_exec(&mut conn, "st_narrow_sum", narrow_sql, &[]);
     assert_eq!(e_n_oids, expected_narrow_oids, "extended narrower/bool/decimal sum OIDs");
@@ -1114,7 +1114,7 @@ fn pgwire_function_expression_oids_and_exact_int64_sums() {
     assert_eq!(e_n_rows[0][2].as_deref(), Some(&7i64.to_be_bytes()[..]));
     assert_eq!(e_n_rows[0][3].as_deref(), Some(&9i64.to_be_bytes()[..]));
     assert_eq!(e_n_rows[0][4].as_deref(), Some(&11i64.to_be_bytes()[..]));
-    assert_eq!(e_n_rows[0][5], None);
+    assert_eq!(e_n_rows[0][5].as_deref(), Some(&1i64.to_be_bytes()[..]));
     assert_eq!(e_n_rows[0][6].as_deref(), Some(&15.0f64.to_be_bytes()[..]));
 
     // Relational table exercises row-path ExactSumAcc over BOOL -> non-null INT8 (20) value 1.
