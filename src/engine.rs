@@ -10425,8 +10425,7 @@ impl TrajectDb {
         self.stateless_s3().is_some()
     }
 
-    /// Access the incremental rollup view engine in unit tests.
-    #[cfg(test)]
+    /// Access the incremental rollup view engine.
     pub(crate) fn rollup_engine(&self) -> &crate::streaming::incremental_mv::IncrementalRollupEngine {
         &self.rollup_engine
     }
@@ -64995,7 +64994,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))
     }
 
-    fn persist_rollup_state(&self) -> Result<()> {
+    pub(crate) fn persist_rollup_state(&self) -> Result<()> {
         self.persist_rollup_state_locked(&self.rollup_ingest_guard()?)
     }
 

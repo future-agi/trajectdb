@@ -5570,6 +5570,11 @@ struct SnapshotStreamChunk {
     /// having held, several shard groups). Written in ~1 MiB chunks before custom tables; earlier
     /// builds ignore this key.
     shredded_keys: Option<Vec<crate::engine::ShreddedKeyRecord>>,
+    /// `(tenant_id, view_name)` pairs of non-retractable rollup views refusing reads
+    /// (`stale_non_retractable`) on the sender at `applied_index` (omitted when empty or when
+    /// multiple shard groups share one database). Travels in the chunk carrying `databases_state`;
+    /// earlier releases ignore this optional key.
+    refused_rollup_views: Option<Vec<(String, String)>>,
 }
 
 /// MV catalog and dictionary state split into a definitions document and bounded parts,
@@ -5642,6 +5647,7 @@ struct StreamCatalogImport {
     table_id_remap: HashMap<String, String>,
     dict_json_installed: bool,
     shredded_keys: Vec<crate::engine::ShreddedKeyRecord>,
+    refused_rollup_views: Vec<(String, String)>,
 }
 
 impl SnapshotStreamChunk {
@@ -5651,6 +5657,7 @@ impl SnapshotStreamChunk {
         self.custom_tables_json.is_some()
             || self.custom_tables_chunk_json.is_some()
             || self.shredded_keys.is_some()
+            || self.refused_rollup_views.is_some()
             || self.builtin_schema_extensions_json.is_some()
             || self.databases_json.is_some()
             || self.mv_catalog_json.is_some()
@@ -5809,6 +5816,22 @@ impl SnapshotStreamChunk {
                     records
                         .iter()
                         .map(crate::engine::ShreddedKeyRecord::to_json)
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(ref views) = self.refused_rollup_views {
+            m.insert(
+                "refused_rollup_views".into(),
+                JsonValue::Array(
+                    views
+                        .iter()
+                        .map(|(tenant, name)| {
+                            JsonValue::Array(vec![
+                                JsonValue::String(tenant.clone()),
+                                JsonValue::String(name.clone()),
+                            ])
+                        })
                         .collect(),
                 ),
             );
@@ -6089,6 +6112,46 @@ impl SnapshotStreamChunk {
                 Some(records)
             }
         };
+        let refused_rollup_views = match v.get("refused_rollup_views") {
+            None => None,
+            Some(val) => {
+                let arr = val.as_array().ok_or_else(|| {
+                    DbError::Corruption(
+                        "stream snapshot chunk field 'refused_rollup_views' is not an array".into(),
+                    )
+                })?;
+                let mut views = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let pair = item.as_array().ok_or_else(|| {
+                        DbError::Corruption(
+                            "stream snapshot chunk 'refused_rollup_views' entry is not an array"
+                                .into(),
+                        )
+                    })?;
+                    if pair.len() != 2 {
+                        return Err(DbError::Corruption(
+                            "stream snapshot chunk 'refused_rollup_views' entry must have 2 elements"
+                                .into(),
+                        )
+                        .into());
+                    }
+                    let tenant = pair[0].as_str().ok_or_else(|| {
+                        DbError::Corruption(
+                            "stream snapshot chunk 'refused_rollup_views' tenant is not a string"
+                                .into(),
+                        )
+                    })?;
+                    let name = pair[1].as_str().ok_or_else(|| {
+                        DbError::Corruption(
+                            "stream snapshot chunk 'refused_rollup_views' name is not a string"
+                                .into(),
+                        )
+                    })?;
+                    views.push((tenant.to_string(), name.to_string()));
+                }
+                Some(views)
+            }
+        };
         let chunk = Self {
             snapshot_format_version,
             shard_id,
@@ -6110,6 +6173,7 @@ impl SnapshotStreamChunk {
             catalog_part,
             lww_tombstones,
             shredded_keys,
+            refused_rollup_views,
         };
         Ok(Some((chunk, stamped_level)))
     }
@@ -6215,6 +6279,7 @@ fn legacy_catalog_chunks_from_parts(
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let raw = chunk.to_raw_json_at_level(template_apply_level);
         if raw.len() > max_raw_bytes {
@@ -12491,6 +12556,9 @@ impl ShardRaftGroup {
         if let Some(ref db_json) = part.databases_json {
             self.db.replace_databases_bytes(db_json.as_bytes())?;
         }
+        if let Some(ref views) = part.refused_rollup_views {
+            import.refused_rollup_views.extend(views.iter().cloned());
+        }
         if let Some(ref mv_json) = part.mv_catalog_json {
             self.db
                 .mv_catalog()
@@ -12523,6 +12591,25 @@ impl ShardRaftGroup {
                 .dictionaries()
                 .finish_state_import_with_id_remap(dict, &import.table_id_remap)?;
             self.db.bump_data_generation();
+        }
+        if !import.refused_rollup_views.is_empty()
+            && self
+                .db
+                .rollup_engine()
+                .refuse_views(&import.refused_rollup_views)?
+                > 0
+        {
+            self.db.bump_data_generation();
+            match self.db.persist_rollup_state() {
+                Ok(()) => {}
+                Err(DbError::PayloadTooLarge(msg)) => {
+                    eprintln!(
+                        "[trajectdb][multi-raft][shard={}] rollup state save skipped during snapshot install (payload limit): {msg}",
+                        self.shard_id
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -30965,6 +31052,7 @@ where
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 },
                 tmpl.apply_level,
             )
@@ -31830,6 +31918,7 @@ fn compact_snapshot_io(
         durable_tombstone_snapshot,
         shredded_key_records,
         shredded_key_states_at_start,
+        refused_rollup_views,
         expected_pin_rows,
     ) = {
         let _apply_guard = apply_lock
@@ -31884,12 +31973,24 @@ fn compact_snapshot_io(
             } else {
                 None
             };
-        let (shredded_key_records, shredded_key_states_at_start) =
-            if db.is_shared_raft_store()? {
-                (Vec::new(), Vec::new())
-            } else {
-                db.snapshot_shredded_key_export_state()?
-            };
+        let shared_store = db.is_shared_raft_store()?;
+        let (shredded_key_records, shredded_key_states_at_start) = if shared_store {
+            (Vec::new(), Vec::new())
+        } else {
+            db.snapshot_shredded_key_export_state()?
+        };
+        let refused_rollup_views = if shared_store {
+            None
+        } else {
+            let refused = db.rollup_engine().refused_views()?;
+            if refused.filling_non_retractable {
+                return Err(DbError::Conflict(
+                    "cannot compact Multi-Raft snapshot while a non-retractable rollup view is still being filled"
+                        .into(),
+                ));
+            }
+            (!refused.views.is_empty()).then_some(refused.views)
+        };
         let expected_pin_rows = db.pin_export_snapshot(&export_key)?;
         (
             target_idx,
@@ -31903,6 +32004,7 @@ fn compact_snapshot_io(
             durable_tombstone_snapshot,
             shredded_key_records,
             shredded_key_states_at_start,
+            refused_rollup_views,
             expected_pin_rows,
         )
     };
@@ -31932,6 +32034,7 @@ fn compact_snapshot_io(
          catalog_part: Option<SnapshotCatalogPart>,
          lww_tombstones: Vec<(SpanLwwKey, u64)>,
          shredded_keys: Option<Vec<crate::engine::ShreddedKeyRecord>>,
+         refused_rollup_views: Option<Vec<(String, String)>>,
          seq: usize|
          -> Result<()> {
             // Shared-database shard-scoped snapshots carry format version 4 so a node rolled back
@@ -31969,6 +32072,7 @@ fn compact_snapshot_io(
                 catalog_part,
                 lww_tombstones,
                 shredded_keys,
+                refused_rollup_views,
             };
             let bytes = chunk.to_bytes_at_level(Some(snapshot_apply_level));
             let disk_bytes = encrypt_snapshot_chunk_for_disk(
@@ -32018,6 +32122,7 @@ fn compact_snapshot_io(
             None,
             None,
             Vec::new(),
+            None,
             None,
             seq,
         )
@@ -32283,6 +32388,7 @@ fn compact_snapshot_io(
                 None,
                 Vec::new(),
                 Some(batch),
+                None,
                 chunk_count,
             )?;
             chunk_count += 1;
@@ -32354,6 +32460,7 @@ fn compact_snapshot_io(
                     None,
                     batch,
                     None,
+                    None,
                     chunk_count,
                 )?;
                 chunk_count += 1;
@@ -32377,6 +32484,7 @@ fn compact_snapshot_io(
         None,
         Vec::new(),
         None,
+        refused_rollup_views,
         chunk_count,
     )?;
     chunk_count += 1;
@@ -32396,6 +32504,7 @@ fn compact_snapshot_io(
             None,
             Some(part),
             Vec::new(),
+            None,
             None,
             chunk_count,
         )?;
@@ -33526,6 +33635,7 @@ mod tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         InstallSnapshotReq {
             term,
@@ -33726,6 +33836,7 @@ mod tests {
                         active_features: BTreeMap::new(), catalog_part: None,
                         lww_tombstones: Vec::new(),
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     }
                     .to_bytes()
                 } else {
@@ -36510,6 +36621,7 @@ mod tests {
                     active_features: BTreeMap::new(), catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -36711,6 +36823,7 @@ mod tests {
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     };
                     let req1 = InstallSnapshotReq {
                         term: 1,
@@ -36795,6 +36908,7 @@ mod tests {
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     };
                     let req2 = InstallSnapshotReq {
                         term: 1,
@@ -36956,6 +37070,7 @@ mod tests {
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 };
                 let req1 = InstallSnapshotReq {
                     term: 1,
@@ -37126,6 +37241,7 @@ mod tests {
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 };
                 let req2 = InstallSnapshotReq {
                     term: 2,
@@ -37361,6 +37477,7 @@ mod tests {
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     };
                     let req = InstallSnapshotReq {
                         term: 2,
@@ -37396,6 +37513,7 @@ mod tests {
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 2,
@@ -37531,6 +37649,7 @@ mod tests {
                     active_features: BTreeMap::new(), catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -39092,6 +39211,7 @@ mod tests {
                     active_features: BTreeMap::new(), catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -39201,6 +39321,7 @@ mod tests {
             active_features: BTreeMap::new(), catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let req = InstallSnapshotReq {
             term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -39396,6 +39517,7 @@ mod tests {
                 active_features: BTreeMap::new(), catalog_part: None,
                 lww_tombstones: Vec::new(),
                 shredded_keys: None,
+                refused_rollup_views: None,
             };
             InstallSnapshotReq {
                 term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
@@ -39496,6 +39618,7 @@ mod tests {
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     };
                     InstallSnapshotReq {
                         term: 1,
@@ -42492,6 +42615,7 @@ mod tests {
                     dictionaries_json: None,
                     catalog_part: None,
                     shredded_keys: None,
+                    refused_rollup_views: None,
                     builtin_schema_extensions_json: None,
                     active_features: BTreeMap::new(),
                 };
@@ -42565,6 +42689,7 @@ mod tests {
             dictionaries_json: None,
             catalog_part: None,
             shredded_keys: None,
+            refused_rollup_views: None,
             builtin_schema_extensions_json: None,
             active_features: BTreeMap::new(),
         };
@@ -43087,6 +43212,718 @@ mod tests {
         Ok(())
     }
 
+    fn rollup_refusal_test_span(
+        trace_byte: u8,
+        span_byte: u8,
+        duration_ms: u64,
+        version: i64,
+        is_deleted: bool,
+    ) -> Span {
+        let base_ns = 1_760_000_040_000_000_000u64;
+        let mut attrs = BTreeMap::new();
+        attrs.insert("_version".into(), JsonValue::Int(version));
+        if is_deleted {
+            attrs.insert("is_deleted".into(), JsonValue::Bool(true));
+        }
+        Span {
+            trace_id: TraceId([trace_byte; 16]),
+            span_id: SpanId([span_byte; 8]),
+            name: "op".into(),
+            model: "m1".into(),
+            start_ns: base_ns,
+            end_ns: base_ns + duration_ms.saturating_mul(1_000_000),
+            attributes: attrs,
+            ..Span::default()
+        }
+    }
+
+    fn replicate_leader_log_to_follower(
+        leader: &ShardRaftGroup,
+        follower: &ShardRaftGroup,
+    ) -> Result<()> {
+        let follower_applied = follower.last_applied_index();
+        let (term, prev_log_index, prev_log_term, entries, leader_commit) = {
+            let rt = leader.runtime.lock().unwrap();
+            let leader_applied = rt.persisted_applied_index;
+            let term = rt.node.current_term;
+            let prev_idx = follower_applied;
+            let prev_term = rt.node.term_at(prev_idx);
+            let mut batch = Vec::new();
+            for idx in (follower_applied + 1)..=leader_applied {
+                if idx > rt.node.snapshot_index
+                    && let Some(entry) = rt
+                        .node
+                        .log
+                        .get((idx - rt.node.snapshot_index - 1) as usize)
+                {
+                    batch.push(entry.clone());
+                }
+            }
+            (term, prev_idx, prev_term, batch, leader_applied)
+        };
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let ae = AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index,
+            prev_log_term,
+            entries,
+            leader_commit,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+        assert!(resp.success && should_apply, "AppendEntries to follower must succeed");
+        follower.apply_committed()?;
+        Ok(())
+    }
+
+    struct RollupSaveFaultGuard(PathBuf);
+    impl Drop for RollupSaveFaultGuard {
+        fn drop(&mut self) {
+            crate::streaming::incremental_mv::save_faults::clear(&self.0);
+        }
+    }
+
+    /// Test 1: Leader exports via `force_compact_snapshot` after a counted span S is deleted while
+    /// follower C is stopped; C installs the snapshot and both A and C refuse `rollup('r_max')`
+    /// and keep the row in `t`, live and after reopening C. Also covers the case where another
+    /// trace's counted span was already deleted before C stopped.
+    #[test]
+    fn rollup_refusal_snapshot_propagates_and_keeps_table_row() -> Result<()> {
+        let delete_sql =
+            "DELETE FROM t WHERE n > (SELECT max_duration_ms FROM rollup('r_max'))";
+        for apply_level in [1u32, 2, 3] {
+            for pre_deleted_other_trace in [false, true] {
+                let tag = if pre_deleted_other_trace {
+                    "pre_del"
+                } else {
+                    "fresh"
+                };
+                let dir = temp_dir(&format!("rollup_refusal_t1_{tag}_l{apply_level}"));
+                let leader_dir = dir.join("leader");
+                let follower_dir = dir.join("follower");
+
+                let (db_a, group_a, term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+                let (db_c, group_c) = open_test_follower_at_level(&follower_dir, apply_level)?;
+
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::execute_ddl(
+                        term,
+                        "CREATE TABLE t (n Float64) ENGINE = MergeTree ORDER BY n".into(),
+                        None,
+                    ),
+                )?;
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::execute_ddl(term, "INSERT INTO t VALUES (1000000)".into(), None),
+                )?;
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::execute_ddl(
+                        term,
+                        "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(duration_ms)".into(),
+                        None,
+                    ),
+                )?;
+                db_a.wait_for_pending_rollup_backfills();
+
+                if pre_deleted_other_trace {
+                    let prev_v1 = rollup_refusal_test_span(0x10, 0x10, 400, 1, false);
+                    let prev_v2 = rollup_refusal_test_span(0x10, 0x10, 0, 2, true);
+                    commit_cmd_at_level(
+                        &group_a,
+                        apply_level,
+                        MultiRaftCmd::from_spans(term, &[prev_v1]),
+                    )?;
+                    commit_cmd_at_level(
+                        &group_a,
+                        apply_level,
+                        MultiRaftCmd::from_spans(term, &[prev_v2]),
+                    )?;
+                }
+
+                let s_v1 = rollup_refusal_test_span(0x21, 0x21, 500, 1, false);
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::from_spans(term, &[s_v1]),
+                )?;
+
+                // Replicate through step 2 onto C and wait for C's view fill, then stop C.
+                replicate_leader_log_to_follower(&group_a, &group_c)?;
+                db_c.wait_for_pending_rollup_backfills();
+
+                // Step 3-4 on A while C is stopped: delete S and ingest a surviving live span
+                // whose max_duration_ms (100) is below 1,000,000 so answering `r_max` would delete
+                // the row from `t`.
+                let s_v2 = rollup_refusal_test_span(0x21, 0x21, 0, 2, true);
+                let live_other = rollup_refusal_test_span(0x22, 0x22, 100, 1, false);
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::from_spans(term, &[s_v2]),
+                )?;
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::from_spans(term, &[live_other]),
+                )?;
+
+                group_a.force_compact_snapshot()?;
+                let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&group_a)?;
+                assert!(
+                    chunks.iter().any(|(_, c, _)| {
+                        c.databases_json.is_some()
+                            && c.refused_rollup_views
+                                == Some(vec![("".to_string(), "r_max".to_string())])
+                    }),
+                    "l{apply_level} {tag}: databases_state chunk must carry refused_rollup_views"
+                );
+
+                let gen_before = db_c.data_generation();
+                install_real_chunks_onto(&group_c, &manifest, snap_term, &chunks)?;
+                assert!(
+                    db_c.data_generation() > gen_before,
+                    "l{apply_level} {tag}: snapshot install must bump data_generation"
+                );
+
+                // Step 5-6: Both A and C refuse `rollup('r_max')` and keep the row in `t`.
+                for (label, db) in [("A", &db_a), ("C-live", &db_c)] {
+                    let err = db
+                        .query("SELECT * FROM rollup('r_max')")
+                        .expect_err("view must refuse reads");
+                    assert!(
+                        err.to_string().contains("non-retractable"),
+                        "l{apply_level} {tag} {label}: expected non-retractable error, got {err}"
+                    );
+                }
+
+                let del_idx = commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::execute_ddl(term, delete_sql.into(), None),
+                )?;
+                replicate_leader_log_to_follower(&group_a, &group_c)?;
+                assert_eq!(group_a.last_applied_index(), del_idx);
+                assert_eq!(group_c.last_applied_index(), del_idx);
+                assert_eq!(
+                    db_a.query("SELECT n FROM t")?.rows.len(),
+                    1,
+                    "l{apply_level} {tag}: A must keep row in t"
+                );
+                assert_eq!(
+                    db_c.query("SELECT n FROM t")?.rows.len(),
+                    1,
+                    "l{apply_level} {tag}: C must keep row in t"
+                );
+
+                // Reopen C and verify refusal and row in `t` both survive restart.
+                drop(group_c);
+                drop(db_c);
+                {
+                    let reopened_c = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                    let err = reopened_c
+                        .query("SELECT * FROM rollup('r_max')")
+                        .expect_err("reopened C must still refuse");
+                    assert!(
+                        err.to_string().contains("non-retractable"),
+                        "l{apply_level} {tag} C-reopen: got {err}"
+                    );
+                    let del_err = reopened_c
+                        .query(delete_sql)
+                        .expect_err("reopened C DELETE reading refused view must fail");
+                    assert!(
+                        del_err.to_string().contains("non-retractable"),
+                        "l{apply_level} {tag} C-reopen DELETE: got {del_err}"
+                    );
+                    assert_eq!(
+                        reopened_c.query("SELECT n FROM t")?.rows.len(),
+                        1,
+                        "l{apply_level} {tag} C-reopen: row in t must remain"
+                    );
+                }
+
+                drop((group_a, db_a));
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// Test 2: C never had S, and `save_faults::set` breaks the rollup save: the snapshot install
+    /// fails. After `clear`, retrying the install succeeds and C refuses live and after reopen.
+    /// Also verifies `PayloadTooLarge` is logged and passed (matching `FLUSH`) while live C refuses.
+    #[test]
+    fn rollup_refusal_snapshot_save_fault_retries_and_payload_too_large_passes() -> Result<()> {
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("rollup_refusal_t2_l{apply_level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+            let follower_ptl_dir = dir.join("follower_ptl");
+
+            let (db_a, group_a, term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+            let (db_c, group_c) = open_test_follower_at_level(&follower_dir, apply_level)?;
+            let (db_c_ptl, group_c_ptl) =
+                open_test_follower_at_level(&follower_ptl_dir, apply_level)?;
+
+            commit_cmd_at_level(
+                &group_a,
+                apply_level,
+                MultiRaftCmd::execute_ddl(
+                    term,
+                    "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(duration_ms)".into(),
+                    None,
+                ),
+            )?;
+            db_a.wait_for_pending_rollup_backfills();
+
+            // Replicate only the view creation onto C and C_ptl so neither ever saw S.
+            replicate_leader_log_to_follower(&group_a, &group_c)?;
+            db_c.wait_for_pending_rollup_backfills();
+            replicate_leader_log_to_follower(&group_a, &group_c_ptl)?;
+            db_c_ptl.wait_for_pending_rollup_backfills();
+
+            // Insert and delete S on A, plus a surviving live span.
+            let s_v1 = rollup_refusal_test_span(0x31, 0x31, 500, 1, false);
+            let s_v2 = rollup_refusal_test_span(0x31, 0x31, 0, 2, true);
+            let live_other = rollup_refusal_test_span(0x32, 0x32, 100, 1, false);
+            commit_cmd_at_level(&group_a, apply_level, MultiRaftCmd::from_spans(term, &[s_v1]))?;
+            commit_cmd_at_level(&group_a, apply_level, MultiRaftCmd::from_spans(term, &[s_v2]))?;
+            commit_cmd_at_level(
+                &group_a,
+                apply_level,
+                MultiRaftCmd::from_spans(term, &[live_other]),
+            )?;
+
+            group_a.force_compact_snapshot()?;
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&group_a)?;
+
+            // Storage error breaks save -> snapshot install must fail.
+            let c_timv = follower_dir
+                .join("db")
+                .join("streaming")
+                .join("incremental_mvs.timv");
+            let fault_guard = RollupSaveFaultGuard(c_timv.clone());
+            crate::streaming::incremental_mv::save_faults::set(&c_timv, false);
+            let first_res = install_real_chunks_onto(&group_c, &manifest, snap_term, &chunks);
+            assert!(
+                first_res.is_err(),
+                "l{apply_level}: storage save error must fail snapshot install"
+            );
+            assert_eq!(
+                group_c.status()?.snapshot_index,
+                0,
+                "l{apply_level}: failed install must not advance snapshot_index"
+            );
+
+            // Clear fault -> retry succeeds, persists refusal, and survives reopen.
+            drop(fault_guard);
+            install_real_chunks_onto(&group_c, &manifest, snap_term, &chunks)?;
+            assert_eq!(group_c.status()?.snapshot_index, manifest.applied_index);
+            let err_live = db_c
+                .query("SELECT * FROM rollup('r_max')")
+                .expect_err("C must refuse live after retry");
+            assert!(
+                err_live.to_string().contains("non-retractable"),
+                "l{apply_level} live: {err_live}"
+            );
+            drop(group_c);
+            drop(db_c);
+            {
+                let reopened_c = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                let err_reopen = reopened_c
+                    .query("SELECT * FROM rollup('r_max')")
+                    .expect_err("C must still refuse after reopen");
+                assert!(
+                    err_reopen.to_string().contains("non-retractable"),
+                    "l{apply_level} reopen: {err_reopen}"
+                );
+            }
+
+            // PayloadTooLarge is logged and passed (matching FLUSH), while live C refuses.
+            let ptl_timv = follower_ptl_dir
+                .join("db")
+                .join("streaming")
+                .join("incremental_mvs.timv");
+            let _ptl_guard = RollupSaveFaultGuard(ptl_timv.clone());
+            crate::streaming::incremental_mv::save_faults::set(&ptl_timv, true);
+            let gen_before = db_c_ptl.data_generation();
+            install_real_chunks_onto(&group_c_ptl, &manifest, snap_term, &chunks)?;
+            assert!(
+                db_c_ptl.data_generation() > gen_before,
+                "l{apply_level}: PayloadTooLarge path must still bump data_generation"
+            );
+            let err_ptl = db_c_ptl
+                .query("SELECT * FROM rollup('r_max')")
+                .expect_err("C_ptl must refuse live even when save returned PayloadTooLarge");
+            assert!(
+                err_ptl.to_string().contains("non-retractable"),
+                "l{apply_level} ptl: {err_ptl}"
+            );
+
+            drop((group_c_ptl, db_c_ptl, group_a, db_a));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// Test 3: `PURGE TRACE` of another trace after step 3 (which rebuilds views on A and clears
+    /// refusal), or a snapshot without the `refused_rollup_views` key, leaves C answering as today.
+    /// Also verifies that a shared-DB shard group omits `refused_rollup_views` from its snapshot.
+    #[test]
+    fn rollup_refusal_snapshot_purge_trace_and_without_key_answer() -> Result<()> {
+        for apply_level in [1u32, 2, 3] {
+            // Sub-case A: PURGE TRACE of another trace after step 3 -> C answers.
+            {
+                let dir = temp_dir(&format!("rollup_refusal_t3_purge_l{apply_level}"));
+                let (db_a, group_a, term) =
+                    open_test_leader_at_level(&dir.join("leader"), apply_level)?;
+                let (db_c, group_c) =
+                    open_test_follower_at_level(&dir.join("follower"), apply_level)?;
+
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::execute_ddl(
+                        term,
+                        "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(duration_ms)".into(),
+                        None,
+                    ),
+                )?;
+                db_a.wait_for_pending_rollup_backfills();
+                let s_v1 = rollup_refusal_test_span(0x41, 0x41, 500, 1, false);
+                let other_trace_span = rollup_refusal_test_span(0x42, 0x42, 200, 1, false);
+                let keeper_span = rollup_refusal_test_span(0x43, 0x43, 100, 1, false);
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::from_spans(term, &[s_v1, other_trace_span, keeper_span]),
+                )?;
+                replicate_leader_log_to_follower(&group_a, &group_c)?;
+                db_c.wait_for_pending_rollup_backfills();
+
+                // Delete S (A refuses), then PURGE TRACE of another trace (A rebuilds and answers).
+                let s_v2 = rollup_refusal_test_span(0x41, 0x41, 0, 2, true);
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::from_spans(term, &[s_v2]),
+                )?;
+                assert!(db_a.query("SELECT * FROM rollup('r_max')").is_err());
+
+                let purge_sql = format!("PURGE TRACE '{}'", TraceId([0x42; 16]).to_hex());
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::execute_ddl(term, purge_sql, None),
+                )?;
+                assert!(
+                    db_a.query("SELECT * FROM rollup('r_max')").is_ok(),
+                    "l{apply_level}: A must answer after PURGE TRACE"
+                );
+
+                group_a.force_compact_snapshot()?;
+                let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&group_a)?;
+                assert!(
+                    chunks.iter().all(|(_, c, _)| c.refused_rollup_views.is_none()),
+                    "l{apply_level}: snapshot after PURGE TRACE must omit refused_rollup_views"
+                );
+                install_real_chunks_onto(&group_c, &manifest, snap_term, &chunks)?;
+                let res_c = db_c.query("SELECT max_duration_ms FROM rollup('r_max')")?;
+                assert_eq!(res_c.rows.len(), 1);
+                drop(group_c);
+                drop(db_c);
+                {
+                    let reopened_c =
+                        TrajectDb::open(test_fast_db_cfg(&dir.join("follower").join("db")))?;
+                    assert_eq!(
+                        reopened_c
+                            .query("SELECT max_duration_ms FROM rollup('r_max')")?
+                            .rows
+                            .len(),
+                        1
+                    );
+                }
+                drop((group_a, db_a));
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            // Sub-case B: copy without the optional key -> C answers, as today.
+            {
+                let dir = temp_dir(&format!("rollup_refusal_t3_nokey_l{apply_level}"));
+                let (db_a, group_a, term) =
+                    open_test_leader_at_level(&dir.join("leader"), apply_level)?;
+                let (db_c, group_c) =
+                    open_test_follower_at_level(&dir.join("follower"), apply_level)?;
+
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::execute_ddl(
+                        term,
+                        "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(duration_ms)".into(),
+                        None,
+                    ),
+                )?;
+                db_a.wait_for_pending_rollup_backfills();
+                let s_v1 = rollup_refusal_test_span(0x44, 0x44, 500, 1, false);
+                let keeper = rollup_refusal_test_span(0x45, 0x45, 100, 1, false);
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::from_spans(term, &[s_v1, keeper]),
+                )?;
+                replicate_leader_log_to_follower(&group_a, &group_c)?;
+                db_c.wait_for_pending_rollup_backfills();
+
+                let s_v2 = rollup_refusal_test_span(0x44, 0x44, 0, 2, true);
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::from_spans(term, &[s_v2]),
+                )?;
+
+                group_a.force_compact_snapshot()?;
+                let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&group_a)?;
+                let mut saw_key = false;
+                let stripped: Vec<RealSnapshotChunk> = chunks
+                    .into_iter()
+                    .map(|(seq, mut c, raw)| {
+                        if c.refused_rollup_views.is_some() {
+                            saw_key = true;
+                            c.refused_rollup_views = None;
+                            let reencoded = c.to_bytes_at_level(Some(apply_level));
+                            (seq, c, reencoded)
+                        } else {
+                            (seq, c, raw)
+                        }
+                    })
+                    .collect();
+                assert!(saw_key, "l{apply_level}: expected refused_rollup_views in original snapshot");
+
+                install_real_chunks_onto(&group_c, &manifest, snap_term, &stripped)?;
+                assert_eq!(
+                    db_c.query("SELECT max_duration_ms FROM rollup('r_max')")?
+                        .rows
+                        .len(),
+                    1,
+                    "l{apply_level}: snapshot without optional key must leave C answering"
+                );
+                drop((group_c, db_c, group_a, db_a));
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+
+        // Shared-DB guard: when multiple shard groups share one database, compact_snapshot_io
+        // omits `refused_rollup_views`.
+        {
+            let dir = temp_dir("rollup_refusal_t3_shared_db");
+            let db = Arc::new(TrajectDb::open(test_fast_db_cfg(&dir.join("db")))?);
+            let peers: HashMap<u64, String> = [(2u64, "127.0.0.1:19993".to_string())].into();
+            let mut cfg0 = ShardRaftConfig::new(0, 1, "127.0.0.1:0", peers.clone(), dir.join("raft0"), db.clone());
+            cfg0.snapshot_threshold = 0;
+            cfg0.shared_db = true;
+            let mut cfg1 = ShardRaftConfig::new(1, 1, "127.0.0.1:0", peers, dir.join("raft1"), db.clone());
+            cfg1.snapshot_threshold = 0;
+            cfg1.shared_db = true;
+            let g0 = ShardRaftGroup::open(cfg0)?;
+            let g1 = ShardRaftGroup::open(cfg1)?;
+            assert!(db.is_shared_raft_store()?);
+
+            let term = {
+                let mut rt = g0.runtime.lock().unwrap();
+                rt.node.start_election()?;
+                let t = rt.node.current_term;
+                assert!(rt.node.handle_vote_response(2, &RequestVoteResp { term: t, vote_granted: true })?);
+                rt.on_became_leader()?;
+                rt.node.commit_index = rt.node.last_log_index();
+                t
+            };
+            g0.apply_committed()?;
+            let level = g0.apply_level();
+            commit_cmd_at_level(
+                &g0,
+                level,
+                MultiRaftCmd::execute_ddl(
+                    term,
+                    "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(duration_ms)".into(),
+                    None,
+                ),
+            )?;
+            db.wait_for_pending_rollup_backfills();
+            let s_v1 = rollup_refusal_test_span(0x46, 0x46, 500, 1, false);
+            let s_v2 = rollup_refusal_test_span(0x46, 0x46, 0, 2, true);
+            commit_cmd_at_level(&g0, level, MultiRaftCmd::from_spans(term, &[s_v1]))?;
+            commit_cmd_at_level(&g0, level, MultiRaftCmd::from_spans(term, &[s_v2]))?;
+            assert!(db.query("SELECT * FROM rollup('r_max')").is_err());
+
+            g0.force_compact_snapshot()?;
+            let (_manifest, _snap_term, chunks) = read_real_snapshot_chunks(&g0)?;
+            assert!(
+                chunks.iter().all(|(_, c, _)| c.refused_rollup_views.is_none()),
+                "shared-DB snapshot must omit refused_rollup_views"
+            );
+            drop((g1, g0, db));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// 27 Dec extra test: C has the complete view and is stopped, A's fill is held by
+    /// `pause_next_rollup_create`, and S is deleted: `force_compact_snapshot` returns
+    /// `DbError::Conflict` and leaves no copy. After the fill finishes, `force_compact_snapshot`
+    /// writes the copy, C installs it, and at level 3 both A and C refuse (live and reopened,
+    /// keeping the row in `t`), while at levels 1-2 Conflict still guards the fill and both
+    /// converge consistently after the fill ends.
+    #[test]
+    fn rollup_refusal_snapshot_conflicts_while_filling_then_propagates() -> Result<()> {
+        let delete_sql =
+            "DELETE FROM t WHERE n > (SELECT max_duration_ms FROM rollup('r_max'))";
+        for apply_level in [1u32, 2, 3] {
+            let dir = temp_dir(&format!("rollup_refusal_filling_l{apply_level}"));
+            let leader_dir = dir.join("leader");
+            let follower_dir = dir.join("follower");
+
+            let (db_a, group_a, term) = open_test_leader_at_level(&leader_dir, apply_level)?;
+            let (db_c, group_c) = open_test_follower_at_level(&follower_dir, apply_level)?;
+
+            commit_cmd_at_level(
+                &group_a,
+                apply_level,
+                MultiRaftCmd::execute_ddl(
+                    term,
+                    "CREATE TABLE t (n Float64) ENGINE = MergeTree ORDER BY n".into(),
+                    None,
+                ),
+            )?;
+            commit_cmd_at_level(
+                &group_a,
+                apply_level,
+                MultiRaftCmd::execute_ddl(term, "INSERT INTO t VALUES (1000000)".into(), None),
+            )?;
+            let s_v1 = rollup_refusal_test_span(0x51, 0x51, 500, 1, false);
+            commit_cmd_at_level(
+                &group_a,
+                apply_level,
+                MultiRaftCmd::from_spans(term, &[s_v1]),
+            )?;
+            replicate_leader_log_to_follower(&group_a, &group_c)?;
+
+            // Hold A's fill via `pause_next_rollup_create` when applying CREATE ROLLUP VIEW,
+            // while C finishes its fill completely and is then stopped.
+            let (cut_released, resume) = db_a.pause_next_rollup_create();
+            commit_cmd_at_level(
+                &group_a,
+                apply_level,
+                MultiRaftCmd::execute_ddl(
+                    term,
+                    "CREATE ROLLUP VIEW r_max BUCKET 60s METRICS MAX(duration_ms)".into(),
+                    None,
+                ),
+            )?;
+            cut_released
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("leader A background fill paused");
+
+            replicate_leader_log_to_follower(&group_a, &group_c)?;
+            db_c.wait_for_pending_rollup_backfills();
+            assert!(
+                db_c.query("SELECT * FROM rollup('r_max')").is_ok(),
+                "l{apply_level}: C must have the complete view before stopping"
+            );
+
+            // Delete S and add a surviving span on A while A's fill is still paused.
+            let s_v2 = rollup_refusal_test_span(0x51, 0x51, 0, 2, true);
+            let live_other = rollup_refusal_test_span(0x52, 0x52, 100, 1, false);
+            commit_cmd_at_level(
+                &group_a,
+                apply_level,
+                MultiRaftCmd::from_spans(term, &[s_v2]),
+            )?;
+            commit_cmd_at_level(
+                &group_a,
+                apply_level,
+                MultiRaftCmd::from_spans(term, &[live_other]),
+            )?;
+
+            // While A's non-retractable view is still filling, compaction returns Conflict and
+            // leaves no snapshot copy on disk.
+            let err = group_a
+                .force_compact_snapshot()
+                .expect_err("snapshot compaction while non-retractable view is filling must fail");
+            assert!(
+                matches!(err, DbError::Conflict(_)),
+                "l{apply_level}: expected DbError::Conflict while filling, got {err:?}"
+            );
+            assert_eq!(
+                group_a.status()?.snapshot_index,
+                0,
+                "l{apply_level}: Conflict must leave snapshot_index at 0"
+            );
+            assert!(
+                has_no_files_under(&group_a.persist_dir.join("snapshot_stream_v2")),
+                "l{apply_level}: Conflict must leave no snapshot copy"
+            );
+            assert!(
+                !group_a.persist_dir.join("snapshot_stream_v2.tmp").exists(),
+                "l{apply_level}: Conflict must leave no staging dir"
+            );
+
+            // Release A's fill and wait for completion; compaction now succeeds.
+            resume.send(()).unwrap();
+            db_a.wait_for_pending_rollup_backfills();
+
+            let snap_idx = group_a.force_compact_snapshot()?;
+            assert!(snap_idx > 0, "l{apply_level}: compaction must write a snapshot after fill");
+            let (manifest, snap_term, chunks) = read_real_snapshot_chunks(&group_a)?;
+            install_real_chunks_onto(&group_c, &manifest, snap_term, &chunks)?;
+
+            if apply_level >= crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL {
+                for (label, db) in [("A", &db_a), ("C-live", &db_c)] {
+                    let err = db
+                        .query("SELECT * FROM rollup('r_max')")
+                        .expect_err("level 3: both A and C must refuse");
+                    assert!(
+                        err.to_string().contains("non-retractable"),
+                        "l{apply_level} {label}: {err}"
+                    );
+                }
+                commit_cmd_at_level(
+                    &group_a,
+                    apply_level,
+                    MultiRaftCmd::execute_ddl(term, delete_sql.into(), None),
+                )?;
+                replicate_leader_log_to_follower(&group_a, &group_c)?;
+                assert_eq!(db_a.query("SELECT n FROM t")?.rows.len(), 1);
+                assert_eq!(db_c.query("SELECT n FROM t")?.rows.len(), 1);
+
+                drop(group_c);
+                drop(db_c);
+                let reopened_c = TrajectDb::open(test_fast_db_cfg(&follower_dir.join("db")))?;
+                let err = reopened_c
+                    .query("SELECT * FROM rollup('r_max')")
+                    .expect_err("level 3: reopened C must still refuse");
+                assert!(err.to_string().contains("non-retractable"), "reopen: {err}");
+                assert_eq!(reopened_c.query("SELECT n FROM t")?.rows.len(), 1);
+            } else {
+                // Below LEVEL_ROLLUP_FILL_REFUSAL, a delete during fill does not mark A refused,
+                // so both A and C answer consistently.
+                assert!(db_a.query("SELECT * FROM rollup('r_max')").is_ok());
+                assert!(db_c.query("SELECT * FROM rollup('r_max')").is_ok());
+                drop((group_c, db_c));
+            }
+
+            drop((group_a, db_a));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
     /// Full-copy streamed snapshot install carrying 200 long-value first parts in chunks of 20 and
     /// all 200 second parts (`_version` 2) in one chunk must split the hydrated second-part import
     /// across multiple group commits while converging to complete rows on empty and non-empty
@@ -43203,6 +44040,7 @@ mod tests {
                         catalog_part: None,
                         lww_tombstones: Vec::new(),
                         shredded_keys: None,
+                        refused_rollup_views: None,
                     };
                     InstallSnapshotReq {
                         term: 1,
@@ -43358,6 +44196,7 @@ mod tests {
             catalog_part,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         // A receiver that only knows the v2 tag cannot read a chunk that carries a part.
         let raw = String::from_utf8(chunk(1, Some(parts[0].clone())).to_raw_json()).unwrap();
@@ -45568,6 +46407,7 @@ mod tests {
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 }
                 .to_bytes()
             } else {
@@ -47951,6 +48791,7 @@ mod tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         // A feature this build does not apply is left out on decode.
         let decoded = SnapshotStreamChunk::try_from_bytes(
@@ -74449,6 +75290,7 @@ mod tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let repair_req = InstallSnapshotReq {
             term: 1,
@@ -76564,6 +77406,7 @@ mod tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let lvl1_chunk_text =
             String::from_utf8(lvl1_chunk.to_raw_json_at_level(Some(APPLY_LEVEL_MIN))).unwrap();
@@ -81942,6 +82785,7 @@ mod tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: Some(vec![leader_rec_k]),
+            refused_rollup_views: None,
         };
         let crafted_req = InstallSnapshotReq {
             term: t1,
@@ -82263,6 +83107,7 @@ mod tests {
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: Some(vec![rec_k_mig.clone()]),
+                    refused_rollup_views: None,
                 };
                 let req = InstallSnapshotReq {
                     term,
@@ -82527,6 +83372,7 @@ mod tests {
                 catalog_part: None,
                 lww_tombstones: Vec::new(),
                 shredded_keys: Some(vec![leader_rec_k]),
+                refused_rollup_views: None,
             };
             let req = InstallSnapshotReq {
                 term,
@@ -83192,6 +84038,7 @@ mod tests {
                 catalog_part: None,
                 lww_tombstones: Vec::new(),
                 shredded_keys: shredded,
+                refused_rollup_views: None,
             }
         };
 
@@ -86787,6 +87634,7 @@ mod routed_replication_tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let req = InstallSnapshotReq {
             term: 1,
@@ -87125,6 +87973,7 @@ mod routed_replication_tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let req = InstallSnapshotReq {
             term: 1,
@@ -87350,6 +88199,7 @@ mod routed_replication_tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let req = InstallSnapshotReq {
             term: 1,
@@ -87418,6 +88268,7 @@ mod routed_replication_tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let upgrade_req = InstallSnapshotReq {
             term: 1,
@@ -98860,6 +99711,7 @@ mod routed_replication_tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let chunk1 = SnapshotStreamChunk {
             snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
@@ -98882,6 +99734,7 @@ mod routed_replication_tests {
             catalog_part: None,
             lww_tombstones: Vec::new(),
             shredded_keys: None,
+            refused_rollup_views: None,
         };
         let req0 = InstallSnapshotReq {
             term: 2,
@@ -113678,6 +114531,7 @@ mod routed_replication_tests {
                     catalog_part: None,
                     lww_tombstones: Vec::new(),
                     shredded_keys: None,
+                    refused_rollup_views: None,
                 };
                 let req = InstallSnapshotReq {
                     term: 1,

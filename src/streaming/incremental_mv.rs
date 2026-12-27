@@ -3540,6 +3540,17 @@ pub struct IncrementalRollupEngine {
     rebuild_peak_hot_records: AtomicUsize,
 }
 
+/// Snapshot of non-retractable rollup refusal state for Multi-Raft snapshot export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefusedRollupViews {
+    /// Sorted `(tenant_id, view_name)` pairs of views currently refusing reads with
+    /// `stale_non_retractable` (excluding views whose fill missed detached cold spans).
+    pub(crate) views: Vec<(String, String)>,
+    /// Whether any view with a non-retractable metric is still filling (`backfilling`), so its
+    /// final refusal mark has not been decided yet.
+    pub(crate) filling_non_retractable: bool,
+}
+
 /// A rollup view in the filling state, from [`IncrementalRollupEngine::begin_backfill`] or
 /// [`IncrementalRollupEngine::begin_rebuilds`].
 pub(crate) struct RollupBackfill {
@@ -4176,6 +4187,72 @@ impl IncrementalRollupEngine {
                 .values()
                 .any(|v| v.state.read().is_ok_and(|st| st.needs_rebuild))
         })
+    }
+
+    /// Return the `(tenant_id, view_name)` list of non-retractable rollup views currently marked
+    /// `stale_non_retractable`, together with whether any non-retractable view is still filling.
+    ///
+    /// Reads `backfilling`, `stale_non_retractable`, and `fill_misses_spans` under one lock per
+    /// view so a fill that finishes concurrently cannot be observed as neither filling nor
+    /// refused. Views whose fill missed spans (`fill_misses_spans`, waiting for detached cold
+    /// files) are omitted because their refusal mark is not authoritative until rebuilt.
+    pub(crate) fn refused_views(&self) -> Result<RefusedRollupViews> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut views = Vec::new();
+        let mut filling_non_retractable = false;
+        for ((tenant, name), view) in &reg.views {
+            if !view.has_non_retractable_metric() {
+                continue;
+            }
+            let st = view
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if st.backfilling {
+                filling_non_retractable = true;
+            } else if st.stale_non_retractable && !st.fill_misses_spans {
+                views.push((tenant.clone(), name.clone()));
+            }
+        }
+        Ok(RefusedRollupViews {
+            views,
+            filling_non_retractable,
+        })
+    }
+
+    /// Mark existing views in `views` as `stale_non_retractable` when they carry a non-retractable
+    /// metric (`MIN`/`MAX`/`DDSKETCH`/`HLL`). Missing views and retractable-only views are
+    /// ignored, and no existing refusal mark is cleared.
+    ///
+    /// Returns the number of existing non-retractable views matched (including any already marked
+    /// in memory, so a retried snapshot install still saves the state to disk).
+    pub(crate) fn refuse_views(&self, views: &[(String, String)]) -> Result<usize> {
+        if views.is_empty() {
+            return Ok(0);
+        }
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut matched = 0usize;
+        for key in views {
+            let Some(view) = reg.views.get(key) else {
+                continue;
+            };
+            if !view.has_non_retractable_metric() {
+                continue;
+            }
+            let mut st = view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.stale_non_retractable = true;
+            matched += 1;
+        }
+        Ok(matched)
     }
 
     /// Views that the view index must mark for rebuild.
@@ -8354,6 +8431,137 @@ mod record_store_tests {
                 "standalone rebuild must heal even when fill_misses_spans recorded a lost bucket"
             );
         }
+    }
+
+    #[test]
+    fn refused_views_and_refuse_views_cover_filling_cold_skip_and_idempotent_retry() {
+        let mk_def = |tenant: &str, name: &str, metric: RollupMetricSpec| RollupViewDef {
+            name: name.into(),
+            tenant_id: tenant.into(),
+            time_bucket_ns: 60_000_000_000,
+            group_by_fields: vec!["model".into()],
+            metrics: vec![metric],
+            where_filters: Vec::new(),
+            max_groups_per_view: 1_000,
+            created_ns: 0,
+        };
+        let eng = IncrementalRollupEngine::new();
+        eng.set_shard_apply_level(Some(crate::cluster::apply_level::LEVEL_ROLLUP_FILL_REFUSAL));
+
+        // Filling a COUNT-only view must NOT report filling_non_retractable.
+        let fill_count = eng
+            .begin_backfill(mk_def("", "v_count", RollupMetricSpec::count()))
+            .unwrap();
+        let state = eng.refused_views().unwrap();
+        assert!(!state.filling_non_retractable);
+        assert!(state.views.is_empty());
+        eng.finish_backfill(&fill_count).unwrap();
+
+        // Filling a MAX view MUST report filling_non_retractable until finish_backfill.
+        let fill_max = eng
+            .begin_backfill(mk_def("", "v_max", RollupMetricSpec::max("cost_usd")))
+            .unwrap();
+        let state = eng.refused_views().unwrap();
+        assert!(state.filling_non_retractable);
+        assert!(state.views.is_empty());
+        eng.backfill_batch(&fill_max, &[span(1, 1, "m1", 10.0, 1, false)])
+            .unwrap();
+        eng.finish_backfill(&fill_max).unwrap();
+
+        // A view waiting on detached cold files (fill_misses_spans) is excluded even after a
+        // live retraction sets stale_non_retractable on its partial state.
+        let fill_cold = eng
+            .begin_backfill(mk_def("acme", "v_cold_max", RollupMetricSpec::max("cost_usd")))
+            .unwrap();
+        eng.mark_fill_needing_rebuild(&fill_cold).unwrap();
+        let mut s_acme = span(2, 1, "m1", 15.0, 1, false);
+        s_acme
+            .attributes
+            .insert("tenant_id".into(), crate::codec::json::JsonValue::String("acme".into()));
+        let mut s_acme_del = span(2, 1, "m1", 0.0, 2, true);
+        s_acme_del
+            .attributes
+            .insert("tenant_id".into(), crate::codec::json::JsonValue::String("acme".into()));
+        feed(&eng, &[s_acme, s_acme_del]);
+        eng.finish_backfill_needing_rebuild(&fill_cold).unwrap();
+
+        // Complete non-retractable view marked by delete appears in refused_views().
+        feed(&eng, &[span(1, 1, "m1", 0.0, 2, true)]);
+        let state = eng.refused_views().unwrap();
+        assert!(!state.filling_non_retractable);
+        assert_eq!(state.views, vec![("".to_string(), "v_max".to_string())]);
+
+        // refuse_views() marks existing non-retractable views, ignores missing and COUNT-only
+        // views, clears no existing marks, and still matches on repeated calls (retry safety).
+        let target = IncrementalRollupEngine::new();
+        target
+            .create_view(mk_def("", "v_count", RollupMetricSpec::count()))
+            .unwrap();
+        target
+            .create_view(mk_def("", "v_max", RollupMetricSpec::max("cost_usd")))
+            .unwrap();
+        target
+            .create_view(mk_def(
+                "acme",
+                "v_hll",
+                RollupMetricSpec::UniqHll {
+                    field: "trace_id".into(),
+                    alias: "uniq_trace_id".into(),
+                },
+            ))
+            .unwrap();
+        target
+            .create_view(mk_def("", "v_keep_refused", RollupMetricSpec::min("cost_usd")))
+            .unwrap();
+        assert_eq!(
+            target
+                .refuse_views(&[("".into(), "v_keep_refused".into())])
+                .unwrap(),
+            1
+        );
+
+        let list = vec![
+            ("".into(), "v_count".into()),
+            ("".into(), "v_missing".into()),
+            ("".into(), "v_max".into()),
+            ("acme".into(), "v_hll".into()),
+        ];
+        assert_eq!(target.refuse_views(&list).unwrap(), 2);
+        // Repeating on already-marked views still returns 2 so snapshot install retries persist.
+        assert_eq!(target.refuse_views(&list).unwrap(), 2);
+
+        let target_refused = target.refused_views().unwrap();
+        assert!(!target_refused.filling_non_retractable);
+        assert_eq!(
+            target_refused.views,
+            vec![
+                ("".into(), "v_keep_refused".into()),
+                ("".into(), "v_max".into()),
+                ("acme".into(), "v_hll".into()),
+            ]
+        );
+        assert!(target.query_rollup("v_count", "", None, &[]).is_ok());
+        assert!(
+            target
+                .query_rollup("v_max", "", None, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("non-retractable")
+        );
+        assert!(
+            target
+                .query_rollup("v_hll", "acme", None, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("non-retractable")
+        );
+        assert!(
+            target
+                .query_rollup("v_keep_refused", "", None, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("non-retractable")
+        );
     }
 
     /// Once its records are in runs, a snapshot holds the aggregates and a short run list:
