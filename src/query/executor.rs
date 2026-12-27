@@ -29455,6 +29455,33 @@ fn replace_added_col_with_attr(expr: &Expr, col_low: &str) -> Expr {
     }
 }
 
+/// When `ctx` holds [`AddedDefaults`] and `expr` is the exact
+/// `COALESCE(attributes->'c', <default of c>)` produced by [`replace_added_defaults_value`]
+/// for a column `c` in it, return its first argument (`attributes->'c'`); otherwise return
+/// `expr` unchanged. Never unwraps any other `COALESCE`.
+fn unwrap_added_default_coalesce<'a>(expr: &'a Expr, ctx: &EvalContext) -> &'a Expr {
+    let Some(defaults) = ctx.added_defaults.as_deref() else {
+        return expr;
+    };
+    if let Expr::Function { name, args } = expr
+        && name == "COALESCE"
+        && let [first, second] = args.as_slice()
+        && let Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } = first
+        && column == "attributes"
+        && source_column.0.is_none()
+        && source_column.1 == crate::query::ast::SubscriptForm::Subscript
+        && let Some(def_val) = defaults.get(path)
+        && *second == json_val_to_default_expr(def_val)
+    {
+        return first;
+    }
+    expr
+}
+
 fn replace_added_defaults_value(
     expr: &Expr,
     ctx: &EvalContext,
@@ -58304,11 +58331,13 @@ fn sql_eq_3vl(
     {
         return Some(trace_id_json_eq(lv, rv));
     }
+    let lhs_attr = unwrap_added_default_coalesce(lhs_expr, ctx);
+    let rhs_attr = unwrap_added_default_coalesce(rhs_expr, ctx);
     let literal = match (lv, rv) {
-        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(lhs_expr).is_some() => {
+        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(lhs_attr).is_some() => {
             Some((s, b))
         }
-        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(rhs_expr).is_some() => {
+        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(rhs_attr).is_some() => {
             Some((s, b))
         }
         _ => None,
@@ -59259,9 +59288,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq });
                 }
                 if matches!(op, BinOp::Eq | BinOp::Neq) {
+                    let left_attr = unwrap_added_default_coalesce(left, ctx);
+                    let right_attr = unwrap_added_default_coalesce(right, ctx);
                     let literal = match (&lv, &rv) {
-                        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(left).is_some() => Some((s, b)),
-                        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(right).is_some() => Some((s, b)),
+                        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(left_attr).is_some() => Some((s, b)),
+                        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(right_attr).is_some() => Some((s, b)),
                         _ => None,
                     };
                     if let Some((s, b)) = literal {
@@ -59269,11 +59300,14 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         return JsonValue::Bool(s.eq_ignore_ascii_case(text) == matches!(op, BinOp::Eq));
                     }
                 }
-                if !matches!(op, BinOp::Eq | BinOp::Neq)
-                    && (outside_attribute_range(left, &lv, right, &ctx.comparison_sources)
-                        || outside_attribute_range(right, &rv, left, &ctx.comparison_sources))
-                {
-                    return JsonValue::Null;
+                if !matches!(op, BinOp::Eq | BinOp::Neq) {
+                    let left_attr = unwrap_added_default_coalesce(left, ctx);
+                    let right_attr = unwrap_added_default_coalesce(right, ctx);
+                    if outside_attribute_range(left_attr, &lv, right, &ctx.comparison_sources)
+                        || outside_attribute_range(right_attr, &rv, left, &ctx.comparison_sources)
+                    {
+                        return JsonValue::Null;
+                    }
                 }
                 let Some(cmp) = compare_sql_pred_exprs_in_row(
                     &lv,
@@ -59308,7 +59342,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             negated,
         } => {
             let v = eval_expr(expr, row, ctx);
-            if outside_attribute_range(expr, &v, low, &ctx.comparison_sources) || outside_attribute_range(expr, &v, high, &ctx.comparison_sources) {
+            let expr_attr = unwrap_added_default_coalesce(expr, ctx);
+            if outside_attribute_range(expr_attr, &v, low, &ctx.comparison_sources) || outside_attribute_range(expr_attr, &v, high, &ctx.comparison_sources) {
                 return JsonValue::Null;
             }
             let lo = eval_expr(low, row, ctx);
@@ -75982,11 +76017,14 @@ fn eval_agg_expr(
                         return Ok(JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq }));
                     }
                     let is_eq = matches!(op, BinOp::Eq | BinOp::Neq);
-                    if !is_eq
-                        && (outside_attribute_range(left, &lv, right, &ctx.comparison_sources)
-                            || outside_attribute_range(right, &rv, left, &ctx.comparison_sources))
-                    {
-                        return Ok(JsonValue::Null);
+                    if !is_eq {
+                        let left_attr = unwrap_added_default_coalesce(left, ctx);
+                        let right_attr = unwrap_added_default_coalesce(right, ctx);
+                        if outside_attribute_range(left_attr, &lv, right, &ctx.comparison_sources)
+                            || outside_attribute_range(right_attr, &rv, left, &ctx.comparison_sources)
+                        {
+                            return Ok(JsonValue::Null);
+                        }
                     }
                     let Some(cmp) = compare_sql_pred_exprs(&lv, &rv, left, right, is_eq, ctx)
                     else {
@@ -76071,7 +76109,8 @@ fn eval_agg_expr(
             negated,
         } => {
             let v = eval_agg_expr(inner, group, projected, ctx, qctx)?;
-            if outside_attribute_range(inner, &v, low, &ctx.comparison_sources) || outside_attribute_range(inner, &v, high, &ctx.comparison_sources) {
+            let inner_attr = unwrap_added_default_coalesce(inner, ctx);
+            if outside_attribute_range(inner_attr, &v, low, &ctx.comparison_sources) || outside_attribute_range(inner_attr, &v, high, &ctx.comparison_sources) {
                 return Ok(JsonValue::Null);
             }
             let lo = eval_agg_expr(low, group, projected, ctx, qctx)?;
@@ -146903,6 +146942,13 @@ mod tests {
             if flushed {
                 db.flush().unwrap();
             }
+            let before_names: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY start_ns ASC")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect();
             let deleted = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 974, || {
                 let _lvl = ApplyLevelScope::enter(LEVEL_SPAN_SELECT_ADDED_COLUMNS);
                 db.query(del_sql).unwrap().rows[0][1].as_i64().unwrap()
@@ -146924,11 +146970,18 @@ mod tests {
                 surviving, expected_surviving,
                 "{label}: wrong surviving spans at level 3"
             );
-            // Core spans removed (none + prod) are identical across all three stores.
-            deleted_sets.push(vec!["none".into(), "prod".into()]);
+            let deleted_names: Vec<String> = before_names
+                .into_iter()
+                .filter(|name| !surviving.contains(name))
+                .collect();
+            deleted_sets.push(deleted_names);
             drop(db);
             let _ = std::fs::remove_dir_all(&dir);
         }
+        assert_eq!(
+            deleted_sets[0],
+            vec!["none".to_string(), "prod".to_string()]
+        );
         assert_eq!(deleted_sets[0], deleted_sets[1]);
         assert_eq!(deleted_sets[1], deleted_sets[2]);
 
