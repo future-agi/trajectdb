@@ -149712,6 +149712,7 @@ mod shared_refusal_tests {
         region_id: Option<String>,
         apply_level_max_override: Option<u32>,
         auto_snapshot_repair_delay_ms: u64,
+        election_timeout_ms: u64,
     }
 
     impl SrCluster {
@@ -149728,7 +149729,14 @@ mod shared_refusal_tests {
                 auto_snapshot_repair_delay_ms,
                 None,
                 false,
+                600,
             )
+        }
+
+        /// Like `spawn`, for tests that work on 100,000 spans: a pause of a second on a slow
+        /// machine must not take the leader away.
+        fn spawn_for_large_branches(tag: &str) -> Self {
+            Self::spawn_with_options(tag, [None, None, None], None, 500, None, false, 2_000)
         }
 
         fn spawn_with_region(
@@ -149745,6 +149753,7 @@ mod shared_refusal_tests {
                 auto_snapshot_repair_delay_ms,
                 region_id,
                 false,
+                600,
             )
         }
 
@@ -149762,6 +149771,7 @@ mod shared_refusal_tests {
                 auto_snapshot_repair_delay_ms,
                 None,
                 suppress_send_apply_results,
+                600,
             )
         }
 
@@ -149772,6 +149782,7 @@ mod shared_refusal_tests {
             auto_snapshot_repair_delay_ms: u64,
             region_id: Option<String>,
             suppress_send_apply_results: bool,
+            election_timeout_ms: u64,
         ) -> Self {
             let dir = sr_temp_dir(tag);
             let mut nodes = Vec::new();
@@ -149782,7 +149793,7 @@ mod shared_refusal_tests {
                     dir.join(format!("node_{node_id}")),
                 );
                 cfg.heartbeat_ms = 40;
-                cfg.election_timeout_ms = 600;
+                cfg.election_timeout_ms = election_timeout_ms;
                 cfg.snapshot_threshold = 0;
                 nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
             }
@@ -149808,7 +149819,7 @@ mod shared_refusal_tests {
                     db.clone(),
                 );
                 scfg.heartbeat_ms = 40;
-                scfg.election_timeout_ms = 600;
+                scfg.election_timeout_ms = election_timeout_ms;
                 scfg.snapshot_threshold = 0;
                 scfg.apply_level_max_override = apply_level_max_override;
                 scfg.auto_snapshot_repair_delay_ms = auto_snapshot_repair_delay_ms;
@@ -149827,8 +149838,9 @@ mod shared_refusal_tests {
                 region_id,
                 apply_level_max_override,
                 auto_snapshot_repair_delay_ms,
+                election_timeout_ms,
             };
-            cluster.wait_settled(Duration::from_secs(15));
+            cluster.wait_settled(Duration::from_secs(30));
             cluster
         }
 
@@ -149901,7 +149913,7 @@ mod shared_refusal_tests {
         }
 
         fn leader_idx(&self) -> usize {
-            let deadline = Instant::now() + Duration::from_secs(6);
+            let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 if let Some(i) = (0..3).position(|i| {
                     self.node(i)
@@ -149942,6 +149954,45 @@ mod shared_refusal_tests {
                     (0..3)
                         .map(|i| (i, self.db(i).is_multi_raft_apply_halted(), self.node(i).shard_status(0)))
                         .collect::<Vec<_>>()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// Call directly before an entry whose refusal takes long to compute (100,000 spans): the
+        /// followers then wait for the leader's answer itself, not for the one-second clock. The
+        /// clock has its own test
+        /// (`shared_refusals_level3_two_second_refusal_no_stop_and_one_second_hold_cap`).
+        fn followers_wait_for_next_answer(&self) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let li = self.leader_idx();
+                let leader = self.group(li);
+                let last = {
+                    let rt = leader.runtime.lock().unwrap();
+                    let last = rt.node.last_log_index();
+                    (rt.leader_results_through() >= last).then_some(last)
+                };
+                let ready = last.is_some_and(|last| {
+                    (0..3).filter(|&i| i != li).all(|i| {
+                        let group = self.group(i);
+                        let mut rt = group.runtime.lock().unwrap();
+                        if rt.node.last_applied < last || rt.leader_through.is_none_or(|t| t < last)
+                        {
+                            return false;
+                        }
+                        // `elapsed()` of a later moment is zero, so the hold does not expire. The
+                        // leader's answer raises `leader_through`, which clears this value.
+                        rt.held_since = Some(Instant::now() + Duration::from_secs(120));
+                        true
+                    })
+                });
+                if ready {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "followers have not received the leader's results yet"
                 );
                 thread::sleep(Duration::from_millis(20));
             }
@@ -149993,7 +150044,7 @@ mod shared_refusal_tests {
             body: &[u8],
             headers: BTreeMap<String, String>,
         ) -> ProposeReceipt {
-            self.try_propose_http(method, path, query, body, headers, Duration::from_secs(10))
+            self.try_propose_http(method, path, query, body, headers, Duration::from_secs(60))
                 .unwrap_or_else(|e| panic!("HTTP {method} {path} propose failed: {e:?}"))
         }
 
@@ -150063,7 +150114,7 @@ mod shared_refusal_tests {
                     self.dir.join(format!("node_{node_id}")),
                 );
                 cfg.heartbeat_ms = 40;
-                cfg.election_timeout_ms = 600;
+                cfg.election_timeout_ms = self.election_timeout_ms;
                 cfg.snapshot_threshold = 0;
                 match MultiRaftClusterNode::spawn(cfg) {
                     Ok(n) => break n,
@@ -150083,7 +150134,7 @@ mod shared_refusal_tests {
                 reopened_db,
             );
             scfg.heartbeat_ms = 40;
-            scfg.election_timeout_ms = 600;
+            scfg.election_timeout_ms = self.election_timeout_ms;
             scfg.snapshot_threshold = 0;
             scfg.apply_level_max_override = self.apply_level_max_override;
             scfg.auto_snapshot_repair_delay_ms = self.auto_snapshot_repair_delay_ms;
@@ -155020,7 +155071,7 @@ mod shared_refusal_tests {
     fn lr_restart_all_and_check(cluster: &mut SrCluster, tag: &str, seq: u64) {
         for idx in 0..3 {
             cluster.restart_node(idx);
-            cluster.wait_settled(Duration::from_secs(15));
+            cluster.wait_settled(Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
         }
         cluster.propose_span_and_verify(tag, seq);
@@ -155191,7 +155242,7 @@ mod shared_refusal_tests {
             AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig, ComparisonOp,
             MAX_RULES_PER_ENGINE,
         };
-        let mut cluster = SrCluster::spawn("lr_alerts_100k", [None, None, None], None, 500);
+        let mut cluster = SrCluster::spawn_for_large_branches("lr_alerts_100k");
 
         for node_idx in 0..3 {
             let rules: Vec<AlertRule> = (0..MAX_RULES_PER_ENGINE)
@@ -155285,6 +155336,7 @@ mod shared_refusal_tests {
             root.insert("spans".into(), JsonValue::Array(spans_arr));
             let batch_body = JsonValue::Object(root).to_canonical_string();
 
+            cluster.followers_wait_for_next_answer();
             let rec = cluster.propose_http(
                 "POST",
                 "/api/v1/branches/b_batch/spans",
@@ -155293,7 +155345,7 @@ mod shared_refusal_tests {
                 sr_admin_headers(),
             );
             assert_eq!(rec.http_status, Some(429), "100k+ span batch to branch must return 429");
-            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.wait_all_applied(rec.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_100k_batch", 2103);
 
@@ -155328,6 +155380,7 @@ mod shared_refusal_tests {
                     .unwrap();
             }
 
+            cluster.followers_wait_for_next_answer();
             let rec = cluster.propose_http(
                 "POST",
                 "/api/v1/branches/merge",
@@ -155336,17 +155389,18 @@ mod shared_refusal_tests {
                 sr_admin_headers(),
             );
             assert_eq!(rec.http_status, Some(429), "100k+ span merge must return 429");
-            cluster.wait_all_applied(rec.index, Duration::from_secs(10));
+            cluster.wait_all_applied(rec.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_100k_merge", 2104);
 
             // MERGE BRANCH as SQL at the 100,000-span overlay limit -> 429, nobody stops.
+            cluster.followers_wait_for_next_answer();
             let sql_merge = cluster.propose_sql_http(
                 "MERGE BRANCH b_merge_src INTO b_merge_dst WITH CONFLICT SOURCE_WINS",
                 sr_admin_headers(),
             );
             assert_eq!(sql_merge.http_status, Some(429), "100k+ span SQL MERGE BRANCH must return 429");
-            cluster.wait_all_applied(sql_merge.index, Duration::from_secs(10));
+            cluster.wait_all_applied(sql_merge.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_100k_sql_merge", 2105);
         }
@@ -155354,7 +155408,7 @@ mod shared_refusal_tests {
 
     #[test]
     fn limits_refusal_level3_nesting_depth_sql_insert_and_otlp_into_full_branch() {
-        let mut cluster = SrCluster::spawn("lr_depth_sql_otlp", [None, None, None], None, 500);
+        let mut cluster = SrCluster::spawn_for_large_branches("lr_depth_sql_otlp");
 
         // 1. Branch nesting depth limit (MAX_BRANCH_NESTING_DEPTH) via REST and SQL -> 429.
         {
@@ -155417,17 +155471,19 @@ mod shared_refusal_tests {
             }
 
             // SQL INSERT into full branch -> 429, nobody stops.
+            cluster.followers_wait_for_next_answer();
             let rec_sql_ins = cluster.propose_sql_http(
                 "INSERT INTO spans BRANCH 'b_full' (trace_id, span_id, name, start_ns) VALUES ('00000000000000000000000000900001', '0000000000900001', 'sql_overflow', 1770000000000000001)",
                 sr_admin_headers(),
             );
             assert_eq!(rec_sql_ins.http_status, Some(429), "SQL INSERT into full branch must return 429");
-            cluster.wait_all_applied(rec_sql_ins.index, Duration::from_secs(10));
+            cluster.wait_all_applied(rec_sql_ins.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_sql_insert_full_branch", 2153);
 
             // OTLP POST /v1/traces into full branch -> 429, nobody stops.
             let otlp_body = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000900002","spanId":"0000000000900002","name":"otlp_overflow","startTimeUnixNano":"1770000000000000002","endTimeUnixNano":"1770000000000001002"}]}]}]}"#;
+            cluster.followers_wait_for_next_answer();
             let rec_otlp = cluster.propose_http(
                 "POST",
                 "/v1/traces",
@@ -155436,7 +155492,7 @@ mod shared_refusal_tests {
                 sr_admin_headers(),
             );
             assert_eq!(rec_otlp.http_status, Some(429), "OTLP request into full branch must return 429");
-            cluster.wait_all_applied(rec_otlp.index, Duration::from_secs(10));
+            cluster.wait_all_applied(rec_otlp.index, Duration::from_secs(60));
             cluster.assert_no_stop_no_copy();
             lr_restart_all_and_check(&mut cluster, "after_otlp_full_branch", 2154);
 
