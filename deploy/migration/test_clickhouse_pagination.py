@@ -567,13 +567,25 @@ class TestCustomTableTotalOrderUnderTieReordering(unittest.TestCase):
         self.assertEqual(page_sql, [])
 
     def test_unquotable_tiebreak_column_fails_closed_before_any_page(self):
-        """A column name that cannot be quoted safely aborts instead of paging on a partial order."""
+        """Special characters like hyphens, backticks, and backslashes are quoted cleanly; control chars fail closed."""
+        self.assertEqual(
+            mig._render_tiebreak_order_term("user-agent", "String"),
+            "`user-agent` ASC NULLS LAST",
+        )
+        self.assertEqual(
+            mig._render_tiebreak_order_term("odd`name", "String"),
+            "`odd\\`name` ASC NULLS LAST",
+        )
+        self.assertEqual(
+            mig._render_tiebreak_order_term("a\\b", "String"),
+            "`a\\\\b` ASC NULLS LAST",
+        )
         ch = SqliteMockClickHouse(
             table="traces",
             columns=[("tenant_id", "TEXT"), ("seq", "INTEGER")],
             sorting_key="tenant_id",
             rows=[{"tenant_id": "acme", "seq": i} for i in range(10)],
-            extra_ch_columns=[("odd`name", "String", "")],
+            extra_ch_columns=[("bad\x00name", "String", "")],
         )
         tdb = RecordingTrajectDb()
         try:

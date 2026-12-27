@@ -954,9 +954,18 @@ def _unwrap_column_type(col_type: str) -> str:
     t = (col_type or "").strip()
     while True:
         m = re.match(r"^(?:Nullable|LowCardinality)\((.*)\)$", t, re.IGNORECASE)
-        if not m:
-            return t
-        t = m.group(1).strip()
+        if m:
+            t = m.group(1).strip()
+            continue
+        m_saf = re.match(
+            r"^SimpleAggregateFunction\(\s*(?:[^,()]|\([^()]*\))+\s*,\s*(.*)\)$",
+            t,
+            re.IGNORECASE,
+        )
+        if m_saf:
+            t = m_saf.group(1).strip()
+            continue
+        return t
 
 
 def _column_is_declared_numeric(col_type: str) -> Optional[bool]:
@@ -1083,7 +1092,8 @@ def _sort_key_cell(cell: Tuple[str, Any], float_tol: float) -> Tuple[int, Any]:
     if kind == "null":
         return (0, 0)
     if kind == "bool":
-        return (1, 1 if val else 0)
+        # Share the numeric key space with 1 and 0 so ClickHouse UInt8 booleans align with JSON bools.
+        return (2, 1 if val else 0)
     if kind == "num":
         # Keep exact Python int precision (avoid lossy float() cast on >2^53 ints).
         if isinstance(val, int):
@@ -1110,7 +1120,10 @@ def _exact_non_float_group_key(
         elif kind == "num" and isinstance(val, int):
             out.append((2, val))
         elif kind == "bool":
-            out.append((1, 1 if val else 0))
+            if float_cols is not None and idx in float_cols:
+                out.append((2, "__FLOAT__"))
+            else:
+                out.append((2, 1 if val else 0))
         elif kind == "null":
             out.append((0, 0))
         else:
@@ -1164,12 +1177,15 @@ def _rows_equal(
     return (True, used_tol)
 
 
+MAX_UNORDERED_MULTI_FLOAT_GROUP_ROWS = 2000
+
+
 def _unordered_float_multiset_match(
     b_norm: List[List[Tuple[str, Any]]],
     c_norm: List[List[Tuple[str, Any]]],
     float_tol: float,
 ) -> Tuple[bool, bool, Optional[str]]:
-    """Match unordered rows by exact non-float keys first, then bipartite/multiset matching on floats."""
+    """Match unordered rows by exact non-float keys first, then sort (1 float col) or bipartite match."""
     # Track any column containing a float across either side so integral floats (normalized to int,
     # e.g. 1.0 -> 1) stay in the same group as nearby non-integral floats (e.g. 1.00005).
     float_cols: set = set()
@@ -1199,8 +1215,38 @@ def _unordered_float_multiset_match(
                 False,
                 f"unordered group count mismatch: baseline={len(brows)} vs candidate={len(crows)}",
             )
-        # Iterative BFS augmenting-path bipartite matching (avoids Python RecursionError on large groups)
         n = len(brows)
+        if not float_cols:
+            for brow, crow in zip(brows, crows):
+                eq, th = _rows_equal(brow, crow, float_tol)
+                if not eq:
+                    return (False, False, f"no candidate match for baseline row {brow!r}")
+                if th:
+                    used_tol = True
+            continue
+        if len(float_cols) == 1:
+            fcol = next(iter(float_cols))
+            b_sorted = sorted(brows, key=lambda r: _sort_key_cell(r[fcol], float_tol))
+            c_sorted = sorted(crows, key=lambda r: _sort_key_cell(r[fcol], float_tol))
+            for brow, crow in zip(b_sorted, c_sorted):
+                eq, th = _rows_equal(brow, crow, float_tol)
+                if not eq:
+                    return (
+                        False,
+                        False,
+                        f"no float-tolerant candidate match for baseline row {brow!r}",
+                    )
+                if th:
+                    used_tol = True
+            continue
+        if n > MAX_UNORDERED_MULTI_FLOAT_GROUP_ROWS:
+            return (
+                False,
+                False,
+                f"too many rows to match without ORDER BY "
+                f"(group size {n} > {MAX_UNORDERED_MULTI_FLOAT_GROUP_ROWS} with {len(float_cols)} float columns)",
+            )
+        # Iterative BFS augmenting-path bipartite matching (avoids Python RecursionError on large groups)
         adj: List[List[Tuple[int, bool]]] = []
         for brow in brows:
             matches: List[Tuple[int, bool]] = []
@@ -1379,10 +1425,12 @@ def compare_row_sets(
             break
 
     if mismatch_summary is not None and not ordered and mismatch_mode == "VALUE_MISMATCH":
-        matched, ms_tol, _ms_err = _unordered_float_multiset_match(b_norm, c_norm, float_tol)
+        matched, ms_tol, ms_err = _unordered_float_multiset_match(b_norm, c_norm, float_tol)
         if matched:
             mismatch_summary = None
             used_tol = used_tol or ms_tol
+        elif ms_err and "too many rows to match without ORDER BY" in ms_err:
+            mismatch_summary = ms_err
 
     if mismatch_summary is not None:
         return ParityCheck(

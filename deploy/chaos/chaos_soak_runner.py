@@ -880,6 +880,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             time.sleep(0.2)
 
+        load_elapsed_secs = time.monotonic() - t_start
+
         # Clean stop of load & chaos threads
         stop_evt.set()
         for t in workers:
@@ -953,14 +955,13 @@ def main(argv: list[str] | None = None) -> int:
             post_warmup_count == 0 or post_warmup_peak_rss_mb <= rss_ceiling_mb
         )
 
-        elapsed_total = time.monotonic() - t_start
-        was_interrupted = interrupted_signal[0] is not None and elapsed_total < duration_secs
+        was_interrupted = interrupted_signal[0] is not None and load_elapsed_secs < duration_secs
 
         # Evaluate strict durability assertions
         failures: list[str] = []
         if was_interrupted:
             failures.append(
-                f"soak interrupted by signal {interrupted_signal[0]} after {elapsed_total:.1f}s "
+                f"soak interrupted by signal {interrupted_signal[0]} after {load_elapsed_secs:.1f}s "
                 f"(configured duration {duration_secs:.1f}s)"
             )
         if durability["acked_spans"] == 0:

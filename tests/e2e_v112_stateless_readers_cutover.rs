@@ -1812,8 +1812,14 @@ class MockChHandler(http.server.BaseHTTPRequestHandler):
         seen_ch_sql.append(sql)
         if "FROM system.columns" in sql:
             resp = '{"name":"id"}\n{"name":"end_user_id"}\n{"name":"first_seen"}\n'
+        elif "FROM system.tables" in sql:
+            resp = '{"sorting_key":"id"}\n'
         elif "FROM system.parts" in sql:
             resp = '{"partition_key":"all","total_rows":2}\n'
+        elif "COUNT(DISTINCT" in sql:
+            resp = '{"total_rows":2,"non_null_rows":2,"distinct_rows":2}\n'
+        elif "SELECT count()" in sql:
+            resp = '{"total_rows":2}\n'
         elif "id > 'eu_2'" in sql:
             resp = ""
         else:

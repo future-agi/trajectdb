@@ -45,12 +45,15 @@ data:
           <max_execution_time>60</max_execution_time>
           <constraints>
             <max_memory_usage>
+              <min>1</min>
               <max>2147483648</max>
             </max_memory_usage>
             <max_bytes_to_read>
+              <min>1</min>
               <max>1000000000</max>
             </max_bytes_to_read>
             <max_execution_time>
+              <min>1</min>
               <max>60</max>
             </max_execution_time>
           </constraints>

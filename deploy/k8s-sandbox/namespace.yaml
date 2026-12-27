@@ -1,10 +1,10 @@
 # Isolated Staging Sandbox Namespace & Egress Guardrails
 #
 # Guarantees that workloads running inside `trajectdb-sandbox` can communicate ONLY
-# with pods inside `trajectdb-sandbox`, cluster DNS (`kube-system`), and explicitly
-# configured sandbox object storage (HTTPS :443 / MinIO :9000) — and are BLOCKED
-# from accidentally reaching production namespaces (`trajectdb`, `production`,
-# `clickhouse`, `clickhouse-prod`, `default`).
+# with pods inside `trajectdb-sandbox`, cluster DNS (`kube-system`), Prometheus
+# Pushgateway (`monitoring:9091`), and explicitly configured sandbox object storage
+# (HTTPS :443 / MinIO :9000) — and are BLOCKED from accidentally reaching production
+# namespaces (`trajectdb`, `production`, `clickhouse`, `clickhouse-prod`, `default`).
 ---
 apiVersion: v1
 kind: Namespace
@@ -19,8 +19,8 @@ metadata:
     pod-security.kubernetes.io/warn: restricted
 ---
 # Default-deny cross-namespace egress for every pod in `trajectdb-sandbox`.
-# Only intra-namespace traffic, cluster DNS, and S3/MinIO object storage egress
-# (explicitly excluding production namespaces!) are permitted.
+# Only intra-namespace traffic, cluster DNS, Pushgateway (:9091), and S3/MinIO object
+# storage egress (explicitly excluding production namespaces!) are permitted.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -78,7 +78,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # 3. External HTTPS (:443) for sandbox S3 bucket / image registries ONLY —
+    # 4. External HTTPS (:443) for sandbox S3 bucket / image registries ONLY —
     #    explicitly blocking RFC1918 cluster-internal production CIDRs by denying
     #    pod-to-pod egress to any namespace outside `trajectdb-sandbox`.
     - to:

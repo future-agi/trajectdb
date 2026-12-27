@@ -41,6 +41,7 @@ class TestSandboxK8sManifestsHardening(unittest.TestCase):
         ch_xml = (REPO_ROOT / "deploy/k8s-sandbox/clickhouse-sandbox.yaml").read_text(encoding="utf-8")
         self.assertIn("<readonly>2</readonly>", ch_xml)
         self.assertIn("<constraints>", ch_xml)
+        self.assertEqual(ch_xml.count("<min>1</min>"), 3)
 
         ns_docs = list(yaml.safe_load_all((REPO_ROOT / "deploy/k8s-sandbox/namespace.yaml").read_text(encoding="utf-8")))
         netpol = next(d for d in ns_docs if isinstance(d, dict) and d.get("kind") == "NetworkPolicy")
@@ -216,39 +217,120 @@ class TestSandboxVerifierAndHarnessHardening(unittest.TestCase):
         self.assertEqual(scv.normalize_cell(b"abc"), ("str", "abc"))
 
     def test_unordered_float_multiset_deep_chain_avoids_recursion_error(self):
-        """A single-group 1500-hop augmenting chain (> sys.getrecursionlimit()) must not raise RecursionError."""
+        """A single-group 1500-hop augmenting chain (> sys.getrecursionlimit()) runs BFS without RecursionError."""
         scv = self.scv
         n = 1500
         self.assertGreater(n, sys.getrecursionlimit())
-        # Construct an exact 1500-hop augmenting path graph:
-        # c[j] = 1.0 + j * 1e-6 for j in 0..n-1
-        # b[i] = 1.0 + (i + 0.5) * 1e-6 for i in 0..n-2 (matches ONLY c[i] and c[i+1] under float_tol=1.2e-6)
-        # b[n-1] = 1.0 - 0.5e-6 (matches ONLY c[0])
-        # Initial matching pairs i -> c[i] for i < n-1; matching b[n-1] forces a 1500-hop augmentation.
-        b_norm = [[("str", "grp"), ("num", 1.0 + (i + 0.5) * 1e-6)] for i in range(n - 1)]
-        b_norm.append([("str", "grp"), ("num", 1.0 - 0.5e-6)])
-        c_norm = [[("str", "grp"), ("num", 1.0 + j * 1e-6)] for j in range(n)]
+        # Two float columns (w and v) force the BFS augmenting-path matcher (1-float-col uses O(n log n) sort).
+        # With c reversed (c[0]=n-1 .. c[n-1]=0):
+        #   b[0] fits j=0,1 -> greedy takes j=1; ...; b[n-2] fits j=n-2,n-1 -> greedy takes j=n-1.
+        #   Only j=0 is left free. b[n-1] fits ONLY the last candidate (j=n-1), which is already taken
+        #   by b[n-2], forcing a full 1500-hop BFS augmenting path back to j=0!
+        b_norm = [
+            [("str", "grp"), ("num", 2.5), ("num", 1.0 + (i + 0.5) * 1e-6)]
+            for i in range(n - 1)
+        ]
+        b_norm.append([("str", "grp"), ("num", 2.5), ("num", 1.0 + (n - 0.5) * 1e-6)])
+        c_norm = [
+            [("str", "grp"), ("num", 2.5), ("num", 1.0 + j * 1e-6)]
+            for j in reversed(range(n))
+        ]
         matched, used_tol, err = scv._unordered_float_multiset_match(b_norm, c_norm, float_tol=1.2e-6)
         self.assertTrue(matched, err)
         self.assertTrue(used_tol)
 
-        # Also verify end-to-end through compare_row_sets(ordered=False) on a non-trivial float-multiset group
+        # Also exercise the full 1500-hop BFS end-to-end through compare_row_sets(ordered=False),
+        # where compare_row_sets sorts both sides ascending by (k, w, v):
+        # Putting w = 2.5 + 1e-6 on the row with v = 1.0 - 0.5e-6 places it LAST after sorting,
+        # while it fits ONLY c[0], forcing greedy (b[i]->c[i]) to miss it and BFS to run 1500 hops.
         b_res = scv.QueryExecResult(
             ok=True,
             latency_ms=1.0,
-            columns=["k", "v", "w"],
-            rows=[["grp", 1.0 + (i + 0.5) * 1e-6, 1.0] for i in range(n - 1)] + [["grp", 1.0 - 0.5e-6, 1.0]],
+            columns=["k", "w", "v"],
+            rows=(
+                [["grp", 2.5, 1.0 + (i + 0.5) * 1e-6] for i in range(n - 1)]
+                + [["grp", 2.5 + 1e-6, 1.0 - 0.5e-6]]
+            ),
             row_count=n,
         )
         c_res = scv.QueryExecResult(
             ok=True,
             latency_ms=1.0,
-            columns=["k", "v", "w"],
-            rows=[["grp", 1.0 + j * 1e-6, 1.0] for j in reversed(range(n))],
+            columns=["k", "w", "v"],
+            rows=[["grp", 2.5, 1.0 + j * 1e-6] for j in reversed(range(n))],
             row_count=n,
         )
         parity = scv.compare_row_sets(b_res, c_res, ordered=False, float_tol=1.2e-6)
         self.assertTrue(parity.passed, parity.diff_summary)
+        self.assertEqual(parity.match_mode, "UNORDERED_FLOAT_TOLERANT")
+
+    def test_shadow_verifier_single_float_sort_multi_float_cap_bool_key_and_simple_agg(self):
+        """1-float-col sorts 10k rows linearly; >1 float cols >2000 rows reports error; Bool==0/1; SimpleAggregateFunction."""
+        scv = self.scv
+        # 1. SimpleAggregateFunction(f, T) unwrapping
+        self.assertEqual(scv._unwrap_column_type("SimpleAggregateFunction(sum, Float64)"), "Float64")
+        self.assertEqual(scv._unwrap_column_type("SimpleAggregateFunction(anyLast, Nullable(Int64))"), "Int64")
+        self.assertEqual(scv._unwrap_column_type("SimpleAggregateFunction(any, String)"), "String")
+        self.assertTrue(scv._column_is_declared_numeric("SimpleAggregateFunction(sum, Int64)"))
+        self.assertFalse(scv._column_is_declared_numeric("SimpleAggregateFunction(any, String)"))
+        b_saf = scv.QueryExecResult(
+            ok=True, latency_ms=1.0, columns=["s", "n"],
+            column_types=["SimpleAggregateFunction(any, String)", "SimpleAggregateFunction(sum, Int64)"],
+            rows=[["1.0", "42"]], row_count=1,
+        )
+        c_saf = scv.QueryExecResult(
+            ok=True, latency_ms=1.0, columns=["s", "n"],
+            column_types=["SimpleAggregateFunction(any, String)", "SimpleAggregateFunction(sum, Int64)"],
+            rows=[["1", 42]], row_count=1,
+        )
+        self.assertFalse(scv.compare_row_sets(b_saf, c_saf, ordered=True).passed)
+        c_saf_ok = scv.QueryExecResult(
+            ok=True, latency_ms=1.0, columns=["s", "n"],
+            column_types=["SimpleAggregateFunction(any, String)", "SimpleAggregateFunction(sum, Int64)"],
+            rows=[["1.0", 42]], row_count=1,
+        )
+        self.assertTrue(scv.compare_row_sets(b_saf, c_saf_ok, ordered=True).passed)
+
+        # 2. Bool has the same sort & group key as 1 and 0
+        b_bool = scv.QueryExecResult(
+            ok=True, latency_ms=1.0, columns=["flag", "score"],
+            rows=[[True, 1.00001], [False, 2.00002]], row_count=2,
+        )
+        c_bool = scv.QueryExecResult(
+            ok=True, latency_ms=1.0, columns=["flag", "score"],
+            rows=[[0, 2.00001], [1, 1.00002]], row_count=2,
+        )
+        res_bool = scv.compare_row_sets(b_bool, c_bool, ordered=False, float_tol=1e-4)
+        self.assertTrue(res_bool.passed, res_bool.diff_summary)
+
+        # 3. Single float column with 10,000 rows sorts and compares in O(n log n) without O(n^2) memory
+        n_big = 10_000
+        b_10k = scv.QueryExecResult(
+            ok=True, latency_ms=1.0, columns=["k", "v"],
+            rows=[["same", 1.50001] for _ in range(n_big)], row_count=n_big,
+        )
+        c_10k = scv.QueryExecResult(
+            ok=True, latency_ms=1.0, columns=["k", "v"],
+            rows=[["same", 1.50002] for _ in range(n_big)], row_count=n_big,
+        )
+        res_10k = scv.compare_row_sets(b_10k, c_10k, ordered=False, float_tol=1e-4)
+        self.assertTrue(res_10k.passed, res_10k.diff_summary)
+
+        # 4. >1 float columns with >2,000 rows in a group reports "too many rows to match without ORDER BY"
+        n_over = 2001
+        b_over = scv.QueryExecResult(
+            ok=True, latency_ms=1.0, columns=["k", "x", "y"],
+            rows=[["g", 1.50000, 2.5]] + [["g", 1.50004, 1.5] for _ in range(n_over - 1)],
+            row_count=n_over,
+        )
+        c_over = scv.QueryExecResult(
+            ok=True, latency_ms=1.0, columns=["k", "x", "y"],
+            rows=[["g", 1.50005, 2.5]] + [["g", 1.50001, 1.5] for _ in range(n_over - 1)],
+            row_count=n_over,
+        )
+        res_over = scv.compare_row_sets(b_over, c_over, ordered=False, float_tol=1e-4)
+        self.assertFalse(res_over.passed)
+        self.assertIn("too many rows to match without ORDER BY", res_over.diff_summary or "")
 
     def test_jsonl_missing_sql_raises_and_error_delta_gate_and_print_json_stdout(self):
         scv = self.scv
@@ -382,6 +464,12 @@ class TestBenchmarksAndChaosHardening(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("reader_queries_succeeded", checks)
 
+        # Error is classified as 'steady' only when the phase was steady from start to end without transition
+        self.assertEqual(soak.classify_error_phase("steady", 0, "steady", 0, "sigkill"), "steady")
+        self.assertEqual(soak.classify_error_phase("sigkill", 1, "steady", 2, "sigkill"), "sigkill")
+        self.assertEqual(soak.classify_error_phase("steady", 0, "rebalance", 1, "rebalance"), "rebalance")
+        self.assertEqual(soak.classify_error_phase("steady", 0, "steady", 2, "sigkill"), "sigkill")
+
     def test_dryrun_scales_validation_sample_blending_and_q7_selects_user_id(self):
         dry = _load_module("dryrun_hardening_mod", "deploy/benchmarks/dryrun_prod_clickhouse_10x_100x.py")
         tiers = {"1x": (1, 1, 1), "10x": (2, 2, 2)}
@@ -414,6 +502,12 @@ class TestBenchmarksAndChaosHardening(unittest.TestCase):
         self.assertEqual(default_args.rss_warmup_secs, 15.0)
         custom_args = chaos.parse_args(["--rss-warmup-secs", "120"])
         self.assertEqual(custom_args.rss_warmup_secs, 120.0)
+        chaos_src = (REPO_ROOT / "deploy/chaos/chaos_soak_runner.py").read_text(encoding="utf-8")
+        idx_load_ts = chaos_src.index("load_elapsed_secs = time.monotonic() - t_start")
+        idx_join = chaos_src.index("stop_evt.set()\n        for t in workers:")
+        idx_interrupted = chaos_src.index("was_interrupted = interrupted_signal[0] is not None and load_elapsed_secs < duration_secs")
+        self.assertLess(idx_load_ts, idx_join)
+        self.assertLess(idx_join, idx_interrupted)
 
         with tempfile.TemporaryDirectory() as td:
             oracle = chaos.ExternalWriteOracle(Path(td) / "oracle.db")

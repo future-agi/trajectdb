@@ -448,6 +448,23 @@ def build_verdict(
     return checks_run, f"PASS — all {len(checks_run)} checks in checks_run ran and passed", 0
 
 
+def classify_error_phase(
+    start_phase: str,
+    start_epoch: int,
+    end_phase: str,
+    end_epoch: int,
+    last_chaos_phase: str = "sigkill",
+) -> str:
+    """Count an error as 'steady' only when the cluster stayed in 'steady' from request start to end."""
+    if start_phase == "steady" and end_phase == "steady" and start_epoch == end_epoch:
+        return "steady"
+    if end_phase != "steady":
+        return end_phase
+    if start_phase != "steady":
+        return start_phase
+    return last_chaos_phase
+
+
 def main():
     ap = argparse.ArgumentParser(description="TrajectDB Accelerated Multi-Node Chaos & Endurance Soak")
     ap.add_argument("--duration", type=int, default=90, help="Soak duration in seconds (default 90)")
@@ -491,9 +508,18 @@ def main():
         acked_span_ids: set[str] = set()
         acked_batches = 0
         current_phase = ["steady"]
+        phase_epoch = [0]
+        last_chaos_phase = ["sigkill"]
         write_errors_by_phase = {"steady": 0, "sigkill": 0, "rebalance": 0}
         query_ok = 0
         query_errors_by_phase = {"steady": 0, "sigkill": 0, "rebalance": 0}
+
+        def set_phase(new_phase: str) -> None:
+            with lock:
+                current_phase[0] = new_phase
+                phase_epoch[0] += 1
+                if new_phase != "steady":
+                    last_chaos_phase[0] = new_phase
         query_lats: list[float] = []
         seq_counter = [0]
         chaos_events: list[dict] = []
@@ -544,6 +570,9 @@ def main():
                             },
                         },
                     })
+                with lock:
+                    req_start_phase = current_phase[0]
+                    req_start_epoch = phase_epoch[0]
                 try:
                     st, _ = http_req(coord_port, "POST", "/api/v1/spans", {"spans": spans}, timeout=10.0)
                     if st in (200, 201):
@@ -552,10 +581,24 @@ def main():
                             acked_span_ids.update(batch_sids)
                     else:
                         with lock:
-                            write_errors_by_phase[current_phase[0]] += 1
+                            err_phase = classify_error_phase(
+                                req_start_phase,
+                                req_start_epoch,
+                                current_phase[0],
+                                phase_epoch[0],
+                                last_chaos_phase[0],
+                            )
+                            write_errors_by_phase[err_phase] += 1
                 except Exception:
                     with lock:
-                        write_errors_by_phase[current_phase[0]] += 1
+                        err_phase = classify_error_phase(
+                            req_start_phase,
+                            req_start_epoch,
+                            current_phase[0],
+                            phase_epoch[0],
+                            last_chaos_phase[0],
+                        )
+                        write_errors_by_phase[err_phase] += 1
                 time.sleep(0.015)
 
         queries = [
@@ -572,6 +615,9 @@ def main():
                 sql = f"{queries[(rid + i) % len(queries)]} -- r{rid}_{i}"
                 i += 1
                 t0 = time.perf_counter()
+                with lock:
+                    req_start_phase = current_phase[0]
+                    req_start_epoch = phase_epoch[0]
                 try:
                     st, _ = http_req(coord_port, "POST", "/api/v1/query", {"sql": sql}, timeout=15.0)
                     dt = (time.perf_counter() - t0) * 1000.0
@@ -581,10 +627,24 @@ def main():
                             query_lats.append(dt)
                     else:
                         with lock:
-                            query_errors_by_phase[current_phase[0]] += 1
+                            err_phase = classify_error_phase(
+                                req_start_phase,
+                                req_start_epoch,
+                                current_phase[0],
+                                phase_epoch[0],
+                                last_chaos_phase[0],
+                            )
+                            query_errors_by_phase[err_phase] += 1
                 except Exception:
                     with lock:
-                        query_errors_by_phase[current_phase[0]] += 1
+                        err_phase = classify_error_phase(
+                            req_start_phase,
+                            req_start_epoch,
+                            current_phase[0],
+                            phase_epoch[0],
+                            last_chaos_phase[0],
+                        )
+                        query_errors_by_phase[err_phase] += 1
                 time.sleep(0.03)
 
         threads = []
@@ -647,16 +707,14 @@ def main():
             if not done_kill1 and elapsed >= duration * CHAOS2_AT:
                 done_kill1 = True
                 print(f"[T+{elapsed:5.1f}s] CHAOS 2: Injecting SIGKILL (kill -9) into shard-1 (:{shard_ports[1]})!")
-                with lock:
-                    current_phase[0] = "sigkill"
+                set_phase("sigkill")
                 try:
                     shards[1].send_signal(signal.SIGKILL)
                     shards[1].wait()
                     time.sleep(2.5)
                     shards[1] = start_shard(shard_dirs[1], shard_ports[1])
                 finally:
-                    with lock:
-                        current_phase[0] = "steady"
+                    set_phase("steady")
                 print(f"[T+{elapsed:5.1f}s] CHAOS 2 RECOVERED: shard-1 restarted via WAL replay!")
                 chaos_events.append({"t": round(elapsed, 1), "event": "sigkill_shard_1_wal_recovery", "status": "ok"})
 
@@ -671,8 +729,7 @@ def main():
                     "prune_source": True,
                 }
                 t_rb0 = time.perf_counter()
-                with lock:
-                    current_phase[0] = "rebalance"
+                set_phase("rebalance")
                 try:
                     st, raw = http_req(
                         coord_port, "POST", "/api/v1/cluster/rebalance", rebal_body,
@@ -684,8 +741,7 @@ def main():
                         f"({e!r}); Chaos 4, Chaos 5 and the post-rebalance RSS/FD bound cannot run"
                     ) from e
                 finally:
-                    with lock:
-                        current_phase[0] = "steady"
+                    set_phase("steady")
                 rebalance_secs = time.perf_counter() - t_rb0
                 if st != 200:
                     raise RuntimeError(f"Live rebalance failed HTTP {st}: {raw.decode('utf-8', 'replace')}")
@@ -713,16 +769,14 @@ def main():
             if plan is not None and not done_kill2 and elapsed >= plan["chaos4_at"]:
                 done_kill2 = True
                 print(f"[T+{elapsed:5.1f}s] CHAOS 4: Injecting SIGKILL (kill -9) into shard-0 (:{shard_ports[0]}) post-rebalance!")
-                with lock:
-                    current_phase[0] = "sigkill"
+                set_phase("sigkill")
                 try:
                     shards[0].send_signal(signal.SIGKILL)
                     shards[0].wait()
                     time.sleep(2.5)
                     shards[0] = start_shard(shard_dirs[0], shard_ports[0])
                 finally:
-                    with lock:
-                        current_phase[0] = "steady"
+                    set_phase("steady")
                 print(f"[T+{elapsed:5.1f}s] CHAOS 4 RECOVERED: shard-0 restarted cleanly post-rebalance!")
                 chaos_events.append({"t": round(elapsed, 1), "event": "sigkill_shard_0_post_rebalance", "status": "ok"})
 
