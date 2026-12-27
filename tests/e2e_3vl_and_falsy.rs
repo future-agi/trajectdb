@@ -253,3 +253,261 @@ fn two_shard_numeric_flags_dominate_null_in_coordinator_or() {
         server.stop();
     }
 }
+
+#[test]
+fn bool_number_where_across_sources() {
+    use trajectdb::codec::arrow_parquet::write_zstd_parquet_file;
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+    use trajectdb::storage::external_lake::ExternalAccessPolicy;
+    use JsonValue::{Bool, Int, Null};
+
+    let g = DirGuard(temp_dir("bool_num_sources"));
+    let db_dir = g.0.join("db");
+    let lake_root = g.0.join("lake");
+    std::fs::create_dir_all(&lake_root).unwrap();
+    let pq_path = lake_root.join("flags.parquet");
+    let cols = vec!["id".to_string(), "ok".to_string(), "n".to_string()];
+    let rows = vec![
+        vec![Int(1), Bool(true), Int(1)],
+        vec![Int(2), Bool(false), Int(0)],
+    ];
+    write_zstd_parquet_file(&pq_path, &cols, &rows).unwrap();
+
+    let cfg = DbConfig::new(&db_dir)
+        .with_external_access_policy(ExternalAccessPolicy::with_local_root(&lake_root));
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE TABLE t (id Int64, ok Bool, n Int64, tags Array(String)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO t VALUES (1, 1, 1, ['x']), (2, 0, 0, [])")
+        .unwrap();
+    db.query("CREATE VIEW v_t AS SELECT id, ok, n, tags FROM t")
+        .unwrap();
+    db.query(&format!(
+        "CREATE EXTERNAL TABLE lake_flags FORMAT PARQUET LOCATION 'file://{}'",
+        pq_path.display()
+    ))
+    .unwrap();
+    for (i, (ok, n)) in [(1u8, (true, 1i64)), (2u8, (false, 0i64))] {
+        let mut sp = Span {
+            trace_id: TraceId([i; 16]),
+            span_id: SpanId([i; 8]),
+            parent_span_id: None,
+            name: format!("s{i}"),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000 + u64::from(i),
+            end_ns: 1_700_000_000_000_000_100 + u64::from(i),
+            ..Default::default()
+        };
+        sp.attributes.insert("ok".into(), Bool(ok));
+        sp.attributes.insert("n".into(), Int(n));
+        db.ingest_spans(vec![sp]).unwrap();
+    }
+
+    for phase in ["hot", "flushed"] {
+        if phase == "flushed" {
+            db.flush().unwrap();
+        }
+        // Custom table, derived table (merged & non-merged with LIMIT), and SQL view.
+        for (src_name, from_sql) in [
+            ("table", "t"),
+            ("derived_merged", "(SELECT id, ok, n, tags FROM t) d"),
+            ("derived_limit", "(SELECT id, ok, n, tags FROM t LIMIT 100) d"),
+            ("view", "v_t"),
+        ] {
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE ok = 1")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} {src_name}: ok = 1"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE ok != 1")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} {src_name}: ok != 1"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE ok > 0")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} {src_name}: ok > 0"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE ok IN (0, 1)")).unwrap().rows,
+                vec![vec![Int(2)]],
+                "{phase} {src_name}: ok IN (0, 1)"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE ok BETWEEN 0 AND 1")).unwrap().rows,
+                vec![vec![Int(2)]],
+                "{phase} {src_name}: ok BETWEEN 0 AND 1"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE has(tags, 'x') = 1")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} {src_name}: has(tags, 'x') = 1"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE (id > 1) = 1")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} {src_name}: (id > 1) = 1"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT countIf(ok = 0) FROM {from_sql}")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} {src_name}: countIf(ok = 0)"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT max(ok) = 1 FROM {from_sql}")).unwrap().rows,
+                vec![vec![Bool(true)]],
+                "{phase} {src_name}: max(ok) = 1"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE ok IS DISTINCT FROM 1")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} {src_name}: ok IS DISTINCT FROM 1"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE equals(ok, 1)")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} {src_name}: equals(ok, 1)"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE n = true")).unwrap().rows,
+                vec![vec![Int(0)]],
+                "{phase} {src_name}: n = true stays 0"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM {from_sql} WHERE n = (1 = 1)")).unwrap().rows,
+                vec![vec![Int(0)]],
+                "{phase} {src_name}: n = (1 = 1) stays 0"
+            );
+        }
+
+        // Spans (`attributes->'ok'`, `attributes.ok`, `attrs_bool['ok']`).
+        for expr in ["attributes->'ok'", "attributes.ok", "attrs_bool['ok']"] {
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM spans WHERE {expr} = 1")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} spans: {expr} = 1"
+            );
+            assert_eq!(
+                db.query(&format!("SELECT count() FROM spans WHERE {expr} > 0")).unwrap().rows,
+                vec![vec![Int(1)]],
+                "{phase} spans: {expr} > 0"
+            );
+        }
+        assert_eq!(
+            db.query("SELECT count() FROM spans WHERE attributes->'n' = true").unwrap().rows,
+            vec![vec![Int(0)]],
+            "{phase} spans: attributes->'n' = true stays 0"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM spans WHERE attributes->'n' = (1 = 1)").unwrap().rows,
+            vec![vec![Int(0)]],
+            "{phase} spans: attributes->'n' = (1 = 1) stays 0"
+        );
+
+        // External Parquet lake file.
+        assert_eq!(
+            db.query("SELECT count() FROM lake_flags WHERE ok = 1").unwrap().rows,
+            vec![vec![Int(1)]],
+            "{phase} lake: ok = 1"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM lake_flags WHERE ok != 1").unwrap().rows,
+            vec![vec![Int(1)]],
+            "{phase} lake: ok != 1"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM lake_flags WHERE ok > 0").unwrap().rows,
+            vec![vec![Int(1)]],
+            "{phase} lake: ok > 0"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM lake_flags WHERE ok IN (0, 1)").unwrap().rows,
+            vec![vec![Int(2)]],
+            "{phase} lake: ok IN (0, 1)"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM lake_flags WHERE ok BETWEEN 0 AND 1").unwrap().rows,
+            vec![vec![Int(2)]],
+            "{phase} lake: ok BETWEEN 0 AND 1"
+        );
+        assert_eq!(
+            db.query("SELECT count() FROM lake_flags WHERE n = true").unwrap().rows,
+            vec![vec![Int(0)]],
+            "{phase} lake: n = true stays 0"
+        );
+        assert_eq!(
+            db.query("SELECT id, NULLIF(ok, 1) FROM t ORDER BY id").unwrap().rows,
+            vec![vec![Int(1), Null], vec![Int(2), Bool(false)]],
+            "{phase} table: NULLIF(ok, 1)"
+        );
+    }
+}
+
+#[test]
+fn bool_number_delete_and_recovery() {
+    use JsonValue::Int;
+    let g = DirGuard(temp_dir("bool_num_delete_recovery"));
+    {
+        let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+        db.query("CREATE TABLE nums1 (n Int64) ENGINE = MergeTree ORDER BY n").unwrap();
+        db.query("INSERT INTO nums1 VALUES (1)").unwrap();
+        db.query("CREATE TABLE nums100 (n Int64) ENGINE = MergeTree ORDER BY n").unwrap();
+        let vals: Vec<String> = (1..=100).map(|v| format!("({v})")).collect();
+        db.query(&format!("INSERT INTO nums100 VALUES {}", vals.join(", "))).unwrap();
+
+        for (tbl, flush_before, pred, keep_id) in [
+            ("d_hot", false, "ok != 1", 1),
+            ("d_flushed", true, "ok != 1", 1),
+            ("d_cast", true, "ok != 1::INTEGER", 1),
+            ("d_arith", true, "ok != (2 - 1)", 1),
+            ("d_subq", true, "ok != (SELECT 1)", 1),
+            ("d_in1", true, "ok IN (SELECT n FROM nums1)", 2),
+            ("d_notin1", true, "ok NOT IN (SELECT n FROM nums1)", 1),
+            ("d_in100", true, "ok IN (SELECT n FROM nums100)", 2),
+            ("d_notin100", true, "ok NOT IN (SELECT n FROM nums100)", 1),
+        ] {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, ok Bool) ENGINE = MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!("INSERT INTO {tbl} VALUES (1, 1), (2, 0)")).unwrap();
+            if flush_before {
+                db.flush().unwrap();
+            }
+            let sel = db
+                .query(&format!("SELECT count() FROM {tbl} WHERE {pred}"))
+                .unwrap()
+                .rows;
+            assert_eq!(sel, vec![vec![Int(1)]], "SELECT parity for {tbl} ({pred})");
+            db.query(&format!("DELETE FROM {tbl} WHERE {pred}")).unwrap();
+            assert_eq!(
+                db.query(&format!("SELECT id FROM {tbl} ORDER BY id")).unwrap().rows,
+                vec![vec![Int(keep_id)]],
+                "DELETE parity for {tbl} ({pred})"
+            );
+        }
+    }
+
+    // Reopen and verify all persisted deletes survived recovery.
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    for (tbl, keep_id) in [
+        ("d_hot", 1),
+        ("d_flushed", 1),
+        ("d_cast", 1),
+        ("d_arith", 1),
+        ("d_subq", 1),
+        ("d_in1", 2),
+        ("d_notin1", 1),
+        ("d_in100", 2),
+        ("d_notin100", 1),
+    ] {
+        assert_eq!(
+            db.query(&format!("SELECT id FROM {tbl} ORDER BY id")).unwrap().rows,
+            vec![vec![Int(keep_id)]],
+            "reopen recovery for {tbl}"
+        );
+    }
+}

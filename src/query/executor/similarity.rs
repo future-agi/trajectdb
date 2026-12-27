@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{
     BuiltinColumnExtension, EvalContext, FastHashMap, QueryExecutionContext, RlsPolicy, RowMap,
     VecPred, collect_col_refs_deep_expr, collect_vec_pred_col_mask, compile_vec_pred, eval_bool,
-    eval_vec_pred_bitmask, eval_vec_pred_span, row_satisfies_rls, span_to_row_with_exts,
-    vec_pred_has_unindexed_attr,
+    eval_vec_pred_bitmask, eval_vec_pred_span_for_ctx, row_satisfies_rls, seg_attr_unindexed,
+    span_to_row_with_exts, vec_pred_has_unindexed_attr,
 };
 use crate::codec::json::JsonValue;
 use crate::engine::{sketchable_kind, span_sketch_text};
@@ -579,7 +579,7 @@ impl Ranking {
         };
         if segments
             .iter()
-            .any(|seg| vec_pred_has_unindexed_attr(&pred, seg))
+            .any(|seg| vec_pred_has_unindexed_attr(&pred, seg, seg_attr_unindexed))
         {
             return Ok(false);
         }
@@ -637,7 +637,7 @@ impl Ranking {
             qctx.check()?;
             selected.clear();
             for (i, sp) in batch.iter().enumerate() {
-                if !eval_vec_pred_span(&pred, sp) {
+                if !eval_vec_pred_span_for_ctx(&pred, sp, ctx) {
                     continue;
                 }
                 if let Some(v) = &sp.embedding {

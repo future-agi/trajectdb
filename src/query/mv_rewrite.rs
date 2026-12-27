@@ -100,11 +100,17 @@ fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
                 .strip_prefix("attributes.")
                 .or_else(|| c.strip_prefix("attrs."))
             {
-                let clean = rest.trim().to_ascii_lowercase();
+                let trimmed = rest.trim();
+                if !crate::cluster::apply_level::legacy_derived_json_no_merge_active()
+                    && trimmed.contains('.')
+                {
+                    return None;
+                }
+                let clean = trimmed.to_ascii_lowercase();
                 if is_promoted_tenant_key(&clean) {
                     Some(CanonKey::Col(clean))
                 } else {
-                    Some(CanonKey::Attr(rest.trim().to_string()))
+                    Some(CanonKey::Attr(trimmed.to_string()))
                 }
             } else if !crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
                 && crate::query::executor::extract_dotted_attr_col(c).is_some()
@@ -442,7 +448,10 @@ fn match_where_for_mv(
             Expr::Binary { left, op, right }
                 if matches!(op, BinOp::Ge | BinOp::Lt | BinOp::Gt | BinOp::Le) =>
             {
-                let (col_expr, eff_op, lit) = match (left.as_ref(), right.as_ref()) {
+                let (col_expr, eff_op, lit) = match (
+                    crate::query::planner::without_mark(left),
+                    crate::query::planner::without_mark(right),
+                ) {
                     (e, Expr::Literal(l)) => (e, *op, l),
                     (Expr::Literal(l), e) => {
                         let flipped = match *op {
@@ -631,15 +640,21 @@ fn match_agg_for_mv(
     }
 }
 
-fn json_eq_loose(a: &JsonValue, b: &JsonValue) -> bool {
-    if matches!(a, JsonValue::Null) || matches!(b, JsonValue::Null) {
+fn json_eq_loose(actual: &JsonValue, lit: &JsonValue) -> bool {
+    if matches!(actual, JsonValue::Null) || matches!(lit, JsonValue::Null) {
         return false;
     }
-    match (a, b) {
+    if crate::cluster::apply_level::bool_number_compare_active()
+        && matches!(actual, JsonValue::Bool(_))
+        && let Some((a, b)) = crate::codec::json::bool_as_number(actual, lit)
+    {
+        return crate::query::spill::cmp_json_total(&a, &b) == Ordering::Equal;
+    }
+    match (actual, lit) {
         (JsonValue::Int(x), JsonValue::Float(y)) => (*x as f64 - *y).abs() <= f64::EPSILON,
         (JsonValue::Float(x), JsonValue::Int(y)) => (*x - *y as f64).abs() <= f64::EPSILON,
         (JsonValue::String(x), JsonValue::String(y)) => x == y,
-        _ => a == b,
+        _ => actual == lit,
     }
 }
 
@@ -1407,6 +1422,21 @@ mod tests {
     }
 
     #[test]
+    fn bool_number_mv_rewrite_loose_eq() {
+        assert!(json_eq_loose(&JsonValue::Bool(true), &JsonValue::Int(1)));
+        assert!(json_eq_loose(&JsonValue::Bool(false), &JsonValue::Int(0)));
+        assert!(json_eq_loose(&JsonValue::Bool(true), &JsonValue::Float(1.0)));
+        assert!(!json_eq_loose(&JsonValue::Bool(true), &JsonValue::Int(0)));
+        assert!(!json_eq_loose(&JsonValue::Bool(true), &JsonValue::Float(f64::NAN)));
+        // One-way only: stored number against Bool literal stays non-coercing.
+        assert!(!json_eq_loose(&JsonValue::Int(1), &JsonValue::Bool(true)));
+        assert!(!json_eq_loose(&JsonValue::Float(1.0), &JsonValue::Bool(true)));
+        // Level 2 keeps pre-level-3 behavior.
+        let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+        assert!(!json_eq_loose(&JsonValue::Bool(true), &JsonValue::Int(1)));
+    }
+
+    #[test]
     fn test_canonical_expr_key_dotted_attr_apply_level_gate() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOTTED_ATTR_ROW_PATH};
 
@@ -1503,6 +1533,27 @@ mod tests {
         {
             let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
             assert_level3("standalone_migration");
+        }
+    }
+
+    #[test]
+    fn dotted_nested_attr_key_does_not_match_flat_mv_at_level_3() {
+        let nested = Expr::Column("attributes.user.name".into());
+        let flat = Expr::Column("attributes.region".into());
+        // At level 3 (standalone default): nested dotted attribute key returns None, flat matches.
+        assert_eq!(canonical_expr_key(&nested), None);
+        assert_eq!(
+            canonical_expr_key(&flat),
+            Some(CanonKey::Attr("region".into()))
+        );
+        // At levels 1 and 2 (replicated apply below level 3): keeps legacy matching.
+        for lvl in [1u32, 2u32] {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let _scope = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+            assert_eq!(
+                canonical_expr_key(&nested),
+                Some(CanonKey::Attr("user.name".into()))
+            );
         }
     }
 }
