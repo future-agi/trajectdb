@@ -1,4 +1,4 @@
-//! End-to-End Test Suite for TrajectDB v1.9.0 Track 5:
+//! End-to-End Test Suite for TrajectDB v1.9.0:
 //! Shadow-Mode Edge Flight-Data-Recorder & Fleet Trigger Engine.
 
 use std::collections::{BTreeMap, HashSet};
@@ -673,7 +673,7 @@ fn test_04_encrypted_tdfr_forensic_zero_plaintext_and_fail_closed_security() {
                 "1-bit flip at offset {off} was not rejected"
             );
 
-            // Adversarial 1-bit flip WITH attacker recomputing a valid trailing CRC32C!
+            // Hardening 1-bit flip WITH malformed input recomputing a valid trailing CRC32C!
             // Must STILL be caught by XChaCha20-Poly1305 AEAD tag verification!
             if off < sealed_a.len() - TDFR_TRAILER_BYTES {
                 let mut forged = sealed_a.clone();
@@ -687,7 +687,7 @@ fn test_04_encrypted_tdfr_forensic_zero_plaintext_and_fail_closed_security() {
         }
     }
 
-    // Plaintext-downgrade attack: unencrypted bundle given to a cloud receiver expecting encryption
+    // Plaintext-downgrade malformed input: unencrypted bundle given to a cloud receiver expecting encryption
     // (`Some(&key)`) MUST fail closed!
     let plain_bundle = ClipBundle {
         clip_id: [0u8; 32],
@@ -804,7 +804,7 @@ fn test_05_bandwidth_budgeted_priority_upload_queue_and_p0_protection() {
     // remaining P0_old (1_000 B <= 1_800 B) does NOT fit in remaining 800 B, so a small 500 B P3
     // clip MUST NOT jump ahead of the waiting P0_old!
     // Conversely, if a single P0_old (1_000 B) exceeds the ENTIRE 800 B tick budget, it is skipped
-    // for that metered tick so P3/P1 clips are not permanently starved (RT3-18).
+    // for that metered tick so P3/P1 clips are not permanently starved.
     let p3_tiny = synth_frozen_clip(9, 3, 6_000, 500);
     assert_eq!(q.enqueue(p3_tiny.clone()), EnqueueStatus::Enqueued { evicted: 0 });
     let p0_mid = synth_frozen_clip(10, 0, 4_500, 1_000);
@@ -963,7 +963,7 @@ fn test_06_fleet_trigger_policy_hot_deploy_version_upgrade_and_in_flight_safety(
     assert_eq!(drained[1].primary_rule_id, "shadow-v2");
 }
 
-// ── Test 7: Compound Nesting DoS Guard & Corrupt Clip Bundle Rejection ──────────────────────────
+// ── Test 7: Compound Nesting resource-limit Guard & Corrupt Clip Bundle Rejection ──────────────────────────
 
 #[test]
 fn test_07_nesting_dos_guard_and_corrupt_bundle_rejection() {

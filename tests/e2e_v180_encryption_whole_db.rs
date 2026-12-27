@@ -1,4 +1,4 @@
-//! End-to-End Verification Suite for Whole-DB Zero-Plaintext Encryption-at-Rest (Track 5B):
+//! End-to-End Verification Suite for Whole-DB Zero-Plaintext Encryption-at-Rest (B):
 //!
 //! 1. **Forensic Zero-Plaintext Disk Walk**:
 //!    Ingests high-entropy secret canaries across Spans (`.tseg`, Merkle `.tpak`, `fulltext.tidx`,

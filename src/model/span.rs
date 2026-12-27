@@ -1772,7 +1772,7 @@ impl Span {
     }
 
     /// Stamp the server-enforced RLS tenant scope (`col=val[;col2=val2]`) into the reserved
-    /// non-client-settable [`ATTR_RLS_TENANT_SCOPE`] attribute (`TRA-13`).
+    /// non-client-settable [`ATTR_RLS_TENANT_SCOPE`] attribute.
     #[inline]
     pub fn stamp_rls_tenant_scope(&mut self, scope: &str) {
         let trimmed = scope.trim();
@@ -1786,7 +1786,7 @@ impl Span {
         }
     }
 
-    /// Return the server-stamped RLS tenant scope if present on this span (`TRA-13`).
+    /// Return the server-stamped RLS tenant scope if present on this span.
     #[inline]
     pub fn rls_tenant_scope(&self) -> Option<&str> {
         self.attributes
@@ -1851,7 +1851,7 @@ impl Span {
 
     /// Extract canonical tenant/project isolation scope for [`SpanLwwKey`]:
     /// 1. Server-stamped reserved [`ATTR_RLS_TENANT_SCOPE`] (`col=val` from enforced write RLS,
-    ///    strictly overriding all client-supplied attributes — `TRA-13`).
+    ///    strictly overriding all client-supplied attributes).
     /// 2. Fallback for unscoped superuser / legacy rows: [`Self::tenant_scope`].
     pub fn lww_tenant_scope(&self) -> String {
         if let Some(rls_scope) = self.rls_tenant_scope() {
@@ -2695,17 +2695,6 @@ impl Span {
         }
     }
 
-    /// Merge omitted fields and attributes from `older` into `self` using explicit presence masks.
-    ///
-    /// - If `self` has NO [`ATTR_PARTIAL_MASK`] (e.g. a legacy wholesale span or struct literal),
-    ///   this is a strict NO-OP (wholesale replacement preserved for backward compatibility).
-    /// - If `self` HAS a [`PartialSpanMask`], ONLY fields whose presence bit is `0` inherit from
-    ///   `older` (if `older`'s mask has that bit set, or `older` is a full span without a mask).
-    ///   Explicit zeros (`0`, `0.0`), empty strings (`""`), `null`s, `SpanKind::Custom`, and
-    ///   `SpanStatus::Unset` have their presence bit set to `1` and are NEVER overwritten!
-    /// - Merged masks record `self.present | older.present`, `self.clear_all || older.clear_all`,
-    ///   and `self.cleared ∪ (older.cleared \ keys(self.attrs))`, making repeated merges strictly
-    ///   associative across partial compaction and arbitrary scan groupings.
     #[inline]
     fn is_partial_attr_control_key(k: &str) -> bool {
         is_internal_raw_id_attr(k)
@@ -2758,6 +2747,17 @@ impl Span {
         true
     }
 
+    /// Merge omitted fields and attributes from `older` into `self` using explicit presence masks.
+    ///
+    /// - If `self` has NO [`ATTR_PARTIAL_MASK`] (e.g. a legacy wholesale span or struct literal),
+    ///   this is a strict NO-OP (wholesale replacement preserved for backward compatibility).
+    /// - If `self` HAS a [`PartialSpanMask`], ONLY fields whose presence bit is `0` inherit from
+    ///   `older` (if `older`'s mask has that bit set, or `older` is a full span without a mask).
+    ///   Explicit zeros (`0`, `0.0`), empty strings (`""`), `null`s, `SpanKind::Custom`, and
+    ///   `SpanStatus::Unset` have their presence bit set to `1` and are NEVER overwritten!
+    /// - Merged masks record `self.present | older.present`, `self.clear_all || older.clear_all`,
+    ///   and `self.cleared ∪ (older.cleared \ keys(self.attrs))`, making repeated merges strictly
+    ///   associative across partial compaction and arbitrary scan groupings.
     pub fn merge_partial_from(&mut self, older: &Span) {
         let Some(mut cur_mask) = self.partial_mask() else {
             return;
@@ -2975,7 +2975,6 @@ impl Span {
         self.set_partial_mask(Some(&cur_mask));
     }
 
-    #[allow(clippy::field_reassign_with_default)]
     pub fn from_json(v: &JsonValue) -> Result<Self> {
         let enforce_i64_max_ts = !crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_STRICT_SPAN_UINT64_TIMESTAMP,
@@ -3001,7 +3000,6 @@ impl Span {
         )
     }
 
-    #[allow(clippy::field_reassign_with_default)]
     fn from_json_inner(
         v: &JsonValue,
         default_trace_id: Option<TraceId>,
@@ -3009,7 +3007,6 @@ impl Span {
         default_now_ns: Option<u64>,
         enforce_i64_max_ts: bool,
     ) -> Result<Self> {
-        let mut s = Span::default();
         let first_non_empty_str = |keys: &[&str]| -> Option<&str> {
             keys.iter()
                 .filter_map(|k| v.get(k).and_then(|x| x.as_str()).map(str::trim))
@@ -3024,12 +3021,15 @@ impl Span {
             Some(ts) => TraceId::parse_lossless(ts),
             None => (default_trace_id.unwrap_or_else(TraceId::new_random), None),
         };
-        s.trace_id = trace_id;
         let (span_id, raw_span_id) = match first_non_empty_str(&["span_id", "id"]) {
             Some(ss) => SpanId::parse_lossless(ss),
             None => (default_span_id.unwrap_or_else(SpanId::new_random), None),
         };
-        s.span_id = span_id;
+        let mut s = Span {
+            trace_id,
+            span_id,
+            ..Span::default()
+        };
         let mut raw_parent_span_id: Option<String> = None;
         if let Some(ps) = first_non_empty_str(&["parent_span_id", "parent_id"])
             && !is_nil_uuid_or_zero_hex(ps)

@@ -1,4 +1,4 @@
-"""Real clients for the held-permit scenario in e2e_tra221_governor.rs."""
+"""Real clients for the held-permit scenario in e2e_query_governor.rs."""
 
 from concurrent.futures import ThreadPoolExecutor
 import sys

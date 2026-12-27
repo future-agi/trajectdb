@@ -399,7 +399,7 @@ fn trace_forensics_honor_query_memory_and_deadline_budgets() {
         assert_eq!(cps_after_small, cps_before + 1);
 
         // Verify unbounded QueryExecutionContext::new(None, 0, None) allows > 256 MiB reservations
-        // and Multi-Raft replicated apply for REPLAY bypasses node-local query memory budgets.
+        // and Multi-Raft replicated apply for REPLAY circumvention node-local query memory budgets.
         trajectdb::query::executor::QueryExecutionContext::new(None, 0, None)
             .reserve_memory(512 * 1024 * 1024)
             .expect("unbounded QueryExecutionContext (max_memory_bytes=0) must allow >256 MiB");

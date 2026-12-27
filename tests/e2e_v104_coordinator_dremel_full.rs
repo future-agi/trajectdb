@@ -1025,7 +1025,7 @@ print(f"templates={len(items)} total_queries={len(recs)} fagi_seeds={summary['fa
 }
 
 #[test]
-fn test_v104_wave3_derived_subquery_and_late_payload_2pass() {
+fn test_v104_derived_subquery_and_late_payload_2pass() {
     let base = temp_dir("wave3_derived_and_lp");
     let gt_db = TrajectDb::open(DbConfig::new(base.join("ground_truth"))).unwrap();
 

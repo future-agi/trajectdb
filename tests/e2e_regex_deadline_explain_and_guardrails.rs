@@ -505,7 +505,7 @@ impl Drop for RunningChild {
 /// silent vectorized site (`CompiledCtTextPred::TokenRegex` via
 /// `NOT arrayExists(x -> match(x, ...), tokens(lower(s)))` on a flushed `.ctseg` table, which
 /// returns through the single-int-column `load_typed_columns_filtered` fast path with no trailing
-/// `qctx.check()` and bypasses `NumericInKeys::build`) must fail closed in
+/// `qctx.check()` and circumvention `NumericInKeys::build`) must fail closed in
 /// `precompute_dml_subqueries` before any DML commit — never committing an inverted `EXISTS`
 /// predicate or disagreeing with the HTTP status and `sql.query` audit outcome.
 #[test]
@@ -517,7 +517,7 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
     // a tight deadline. Every row in `p` matches `heavy_pat`, so the oracle `EXISTS (...)`
     // subquery is empty (`EXISTS` is false). When the silent `TokenRegex` predicate trips, the
     // negated predicate flips to `true`, `load_typed_columns_filtered` returns non-empty rows
-    // without a trailing `qctx.check()`, and `Expr::Exists` bypasses `NumericInKeys::build` —
+    // without a trailing `qctx.check()`, and `Expr::Exists` circumvention `NumericInKeys::build` —
     // so removing the `precompute_dml_subqueries` `is_tripped()` / `qctx.check()` block would
     // commit mutating all 21 rows before `execute_statement_inner` reports Timeout.
     {
@@ -647,7 +647,7 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         drop(db);
     }
 
-    // 2. Built-in spans ALTER DELETE using the same silent-site EXISTS subquery (bypassing
+    // 2. Built-in spans ALTER DELETE using the same silent-site EXISTS subquery (circumvention
     // `NumericInKeys::build` and trailing `SELECT` checks): must trip with deadline error and
     // delete zero spans.
     {

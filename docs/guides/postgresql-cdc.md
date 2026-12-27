@@ -310,7 +310,7 @@ trajectdb query --data ./mirror-data "SELECT status,
 !!! note "Zero-Drift Guarantees & Honest Caveats"
     - Always ensure replicated tables have a **PRIMARY KEY** (or a unique `REPLICA IDENTITY USING INDEX`) so `UPDATE` and `DELETE` events map deterministically to TrajectDB rows. `REPLICA IDENTITY FULL` alone is not enough.
     - Incompatible column retypes (e.g., `TEXT -> INT8`) are intentionally **fail-closed** so corrupt data is never silently coerced; after an incompatible migration, [rebuild the mirror](#rebuild-with-a-replacement-slot) with a replacement slot and a clean destination.
-    - Most cases in `tests/e2e_v120_pg_cdc_alien_hardening.rs` replay scripted protocol traffic from a mock PostgreSQL server; a few start a local PostgreSQL. Live-server tests are in `tests/e2e_tra95_live_pg_v2_suite.rs`, which runs the V2 options against a real server, and in the `tests/e2e_cdc_live_tra*.rs` files.
+    - Most cases in `tests/e2e_v120_pg_cdc_wire_hardening.rs` replay scripted protocol traffic from a mock PostgreSQL server; a few start a local PostgreSQL. Live-server tests are in `tests/e2e_live_pg_v2_suite.rs`, which runs the V2 options against a real server, and in the `tests/e2e_cdc_live_*.rs` files.
 
 ---
 

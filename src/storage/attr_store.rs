@@ -32,7 +32,7 @@ const TAIL_MAGIC_V2: &[u8; 4] = b"TB64";
 /// Direct-seek directory magic for `ShreddedAttrBlock` v2 (reads 1 key without decoding 2,047 others!).
 const SHREDDED_MAGIC_V2: &[u8; 4] = b"SA02";
 // The count is bounded by the number of dedicated paths. Its high bit is
-// reserved for blocks whose per-span index budget was exceeded (TRA-321).
+// reserved for blocks whose per-span index budget was exceeded.
 const PARTIAL_PATHS: u32 = 1 << 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1161,7 +1161,7 @@ pub struct Sa02RemoteDir {
     pub tail_section_len: u64,
     /// Optional per-subcolumn CRC32C table (`attr_key -> crc32c(subcol_bytes)`) serialized via
     /// backward-compatible `CR01` trailer inside `sa02_dir` (which is itself protected by
-    /// `section_crcs["sa02_dir"]`) so cold remote partial SA02 reads enforce CRC32C (`TRA-80`).
+    /// `section_crcs["sa02_dir"]`) so cold remote partial SA02 reads enforce CRC32C.
     pub subcol_crcs: Option<HashMap<String, u32>>,
     /// Optional CRC32C of the `shared_tail` slice (`tail_section_off..tail_section_off+tail_section_len`).
     pub tail_crc: Option<u32>,
@@ -1347,7 +1347,7 @@ impl ShreddedAttrBlock {
         let mut per_key: HashMap<String, Vec<(u32, TypedVal)>> = HashMap::new();
         let mut global_truncation = false;
         // Parent objects, arrays and FastCDC references need the original rows
-        // even when the segment exceeds the optional Bloom budgets (TRA-319).
+        // even when the segment exceeds the optional Bloom budgets.
         let mut hydration_keys = BTreeSet::new();
 
         for (row_idx, attrs) in rows.iter().enumerate() {
@@ -1578,7 +1578,7 @@ impl ShreddedAttrBlock {
 
         for (idx, (key, entries)) in ranked.into_iter().enumerate() {
             // A dedicated column has a single type. Preserve mixed values
-            // (including mixed Int64 > 2^53 + Float64, TRA-188 / TRA-318) in
+            // (including mixed Int64 > 2^53 + Float64) in
             // the row-indexed JSON tail instead of coercing or rounding them.
             if idx < max_dynamic_paths
                 && let Some((zm, encoded)) = encode_subcolumn(&entries)
@@ -2685,7 +2685,7 @@ fn flatten_typed(
         return;
     }
     // BTreeMap visits the parent before its literal dotted sibling. Use
-    // the last value at this path, including an explicit null (TRA-320).
+    // the last value at this path, including an explicit null.
     let scalar = match val {
         JsonValue::Null => None,
         JsonValue::Int(i) => Some(TypedVal::Int(*i)),
@@ -3043,7 +3043,7 @@ fn decode_subcolumn_at_rows(data: &[u8], sorted_target_rows: &[u32]) -> Result<D
         if lo >= row_ids.len() {
             break;
         }
-        // Select the last equal id on pre-TRA-320 segments.
+        // Select the last equal id on pre segments.
         let end = lo + row_ids[lo..].partition_point(|&id| id <= tr);
         if end > lo && row_ids[end - 1] == tr {
             matched_rows.push(tr);
@@ -3579,7 +3579,7 @@ mod tests {
 
     #[test]
     fn legacy_dotted_paths_keep_last_value_but_reject_descending_row_ids() {
-        // Pre-TRA-320 emitted a nested leaf immediately before its dotted override.
+        // Pre emitted a nested leaf immediately before its dotted override.
         let (_, bytes) = encode_subcolumn(&[
             (0, TypedVal::Str("GET".into())),
             (0, TypedVal::Str("PUT".into())),

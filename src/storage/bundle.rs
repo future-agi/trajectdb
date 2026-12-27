@@ -427,6 +427,8 @@ impl LockedBundle {
                 offset_high: 0,
                 h_event: std::ptr::null_mut(),
             };
+            // SAFETY: `file` is an open synchronous Windows file handle and `&mut overlapped` is
+            // a valid zero-initialized `OVERLAPPED` struct alive for the synchronous call.
             let locked = unsafe {
                 LockFileEx(
                     file.as_raw_handle(),
@@ -1320,6 +1322,7 @@ fn process_state(pid: u64) -> ProcessState {
         return ProcessState::NotRunning;
     }
     // Signal 0 sends nothing; it only checks that the process exists.
+    // SAFETY: `raw > 0` targets a specific PID and signal 0 performs only an existence check.
     if unsafe { kill(raw, 0) } == 0 {
         return ProcessState::Running;
     }
@@ -1354,6 +1357,8 @@ fn process_state(pid: u64) -> ProcessState {
     if raw == 0 || pid == u64::from(std::process::id()) {
         return ProcessState::NotRunning;
     }
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` takes value arguments and
+    // returns NULL on error (checked immediately below).
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, raw) };
     if handle.is_null() {
         return match std::io::Error::last_os_error().raw_os_error() {
@@ -1365,7 +1370,10 @@ fn process_state(pid: u64) -> ProcessState {
         };
     }
     let mut exit_code = 0u32;
+    // SAFETY: `handle` is a non-null process handle returned by `OpenProcess` and `&mut exit_code`
+    // is a valid aligned `u32` out-parameter.
     let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    // SAFETY: `handle` is a valid non-null handle owned by this function and closed exactly once.
     unsafe {
         CloseHandle(handle);
     }
@@ -1815,7 +1823,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// TRA-76: runs the flock branch on Unix and the LockFileEx branch on Windows.
+    /// runs the flock branch on Unix and the LockFileEx branch on Windows.
     #[cfg(any(unix, windows))]
     #[test]
     fn test_locked_bundle_os_lock_excludes_second_handle_and_keeps_sidecar() {

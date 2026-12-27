@@ -42,7 +42,7 @@ pub enum Token {
     Eof,
 }
 
-/// SQL string-literal & `LIKE` dialect mode (`TRA-21`).
+/// SQL string-literal & `LIKE` dialect mode.
 ///
 /// - [`SqlDialect::Standard`]: PostgreSQL / ANSI SQL `standard_conforming_strings = on`
 ///   (backslash is an ordinary literal character inside plain `'...'`; only `''` escapes `'`,
@@ -58,7 +58,7 @@ pub enum Token {
 ///   `ReadHelpers::readQuotedStringInto` for high bytes). While a replicated log entry is applied
 ///   (and under `LegacyClickHouseEscapes`), the earlier rules apply instead: the backslash is
 ///   kept before `/`, `=`, a backtick, a control character and `N`, and a `\x` without two hex
-///   digits stays as typed, so committed entries decode the same way on every version (`TRA-21`).
+///   digits stays as typed, so committed entries decode the same way on every version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SqlDialect {
     #[default]
@@ -171,17 +171,35 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
     tokenize_query_with_dialect_with_double_quotes(input, dialect).map(|(tokens, _)| tokens)
 }
 
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
+pub(crate) fn tokenize_query_with_dialect_and_legacy_ch(
+    input: &str,
+    dialect: SqlDialect,
+    legacy_ch: bool,
+) -> Result<Vec<Token>> {
+    tokenize_query_with_dialect_inner(input, dialect, legacy_ch).map(|(tokens, _)| tokens)
+}
+
 pub(crate) fn tokenize_query_with_dialect_with_double_quotes(
     input: &str,
     dialect: SqlDialect,
+) -> Result<(Vec<Token>, Vec<usize>)> {
+    // Earlier ClickHouse escape rules while a replicated entry is applied.
+    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
+    tokenize_query_with_dialect_inner(input, dialect, legacy_ch)
+}
+
+fn tokenize_query_with_dialect_inner(
+    input: &str,
+    dialect: SqlDialect,
+    legacy_ch: bool,
 ) -> Result<(Vec<Token>, Vec<usize>)> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut tokens = Vec::new();
     let mut double_quoted_positions = Vec::new();
-    // Earlier ClickHouse escape rules while a replicated entry is applied (`TRA-21`).
-    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
+    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_ch;
 
     while i < len {
         let b = bytes[i];
@@ -446,7 +464,7 @@ pub(crate) fn tokenize_query_with_dialect_with_double_quotes(
             //   `\x` without two hex digits, and keep any other `\c` verbatim (`\.`, `\_`, `\%`).
             //   Note: `\x80`–`\xFF` decode to Unicode scalars `U+0080`..`U+00FF` in UTF-8
             //   strings rather than raw non-UTF-8 bytes. Replicated apply keeps the earlier rules
-            //   (`legacy_ch`, see `SqlDialect::ClickHouse`) (`TRA-21`).
+            //   (`legacy_ch`, see `SqlDialect::ClickHouse`).
             // - Under `SqlDialect::Standard` (PGwire, REST, default), `standard_conforming_strings = on`:
             //   backslash is an ordinary literal character and only doubled quotes (`''`/`""`) escape.
             b'\'' | b'"' => {
@@ -699,7 +717,7 @@ mod tests {
         }
     }
 
-    /// TRA-21: the escapes a real ClickHouse 24.8 server decodes unlike a kept `\c` pair: `\/`,
+    /// the escapes a real ClickHouse 24.8 server decodes unlike a kept `\c` pair: `\/`,
     /// `\=` and backslash-backtick give the bare character, a backslash before TAB (or any other
     /// ASCII control character) gives that character, `\N` gives an empty string, and a `\x`
     /// without two hex digits is a syntax error. Every other pair keeps its backslash.
@@ -729,7 +747,7 @@ mod tests {
         }
     }
 
-    /// TRA-21 control: Standard SQL keeps every backslash in a plain literal.
+    /// control: Standard SQL keeps every backslash in a plain literal.
     #[test]
     fn tra21_standard_literals_keep_every_backslash() {
         for sql in [r"'\/'", r"'\N'", "'\\`'", "'\\\t'", r"'\x4'"] {
@@ -742,7 +760,7 @@ mod tests {
         }
     }
 
-    /// TRA-21: while a replicated log entry is applied, and under `LegacyClickHouseEscapes`, the
+    /// while a replicated log entry is applied, and under `LegacyClickHouseEscapes`, the
     /// earlier rules hold, so an entry an older version committed decodes the same way on every
     /// replica. Dropping the guard restores the current rules.
     #[test]

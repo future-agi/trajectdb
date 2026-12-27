@@ -1131,7 +1131,7 @@ fn test_07_regression_propose_pool_isolation_and_untrusted_leader_hint() {
         },
     );
 
-    // Part B: Untrusted `NotLeader.leader_hint` SSRF defense!
+    // Part B: Untrusted `NotLeader.leader_hint` destination-host validation defense!
     // Spin up a rogue TCP listener that counts any dialed connections — router MUST NEVER dial it!
     let rogue_listener = TcpListener::bind("127.0.0.1:0").expect("bind rogue listener");
     let rogue_addr = rogue_listener.local_addr().unwrap().to_string();

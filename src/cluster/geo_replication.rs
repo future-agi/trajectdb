@@ -5778,7 +5778,7 @@ impl WanReplicationStream {
     }
 
     /// Queue already-ingested local spans into the outbound WAN WAL stream without re-ingesting
-    /// them into `self.db` (`TRA-85`). Per-peer residency egress filtering still runs on ship.
+    /// them into `self.db`. Per-peer residency egress filtering still runs on ship.
     /// With no registered peer nothing is queued (returns 0). A span carrying an LWW delete
     /// marker is queued as a tombstone, so the peer deletes the row instead of storing it.
     /// With a durable outbound log the records are synced to disk before this returns.
@@ -10143,7 +10143,7 @@ impl WanReplicationMesh {
         Ok(stamp)
     }
 
-    /// Queue already-ingested local spans for outbound WAN replication (`TRA-85`).
+    /// Queue already-ingested local spans for outbound WAN replication.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
         self.stream.enqueue_local_spans(spans)
     }
@@ -11947,7 +11947,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// TRA-419: `--wan-allowed-peers REGION=SAN` (`allowed_peer_identities`) replaces the default
+    /// `--wan-allowed-peers REGION=SAN` (`allowed_peer_identities`) replaces the default
     /// `<region>` / `wan.<region>` SAN rule. A listed region accepts only its exact SAN, and a region
     /// missing from the allowlist is refused even when the certificate carries the default-rule SANs.
     #[test]
@@ -13150,6 +13150,266 @@ mod tests {
         drop(db_b);
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn wan_delete_under_tombstone_notifies_peer_iff_no_visible_version_survives() {
+        let parse_span = |raw: &str| {
+            Span::from_json(&crate::codec::json::parse(raw).unwrap()).unwrap()
+        };
+        let open_pair = |tag: &str| {
+            let dir_a = tra85_dir(&format!("{tag}_a"));
+            let dir_b = tra85_dir(&format!("{tag}_b"));
+            let us = RegionId::new("us-east-1").unwrap();
+            let eu = RegionId::new("eu-west-1").unwrap();
+            let make_cfg = |dir: &Path| {
+                let mut cfg = crate::DbConfig::new(dir);
+                cfg.auto_sketch_embeddings = false;
+                cfg.auto_cost_estimation = false;
+                cfg.async_secondary_indexing = false;
+                cfg.enable_query_cache = false;
+                cfg
+            };
+            let db_a = Arc::new(TrajectDb::open(make_cfg(&dir_a)).unwrap());
+            let db_b = Arc::new(TrajectDb::open(make_cfg(&dir_b)).unwrap());
+            let make_reg = || {
+                let reg = Arc::new(GeoResidencyRegistry::new());
+                reg.upsert_policy(
+                    GeoResidencyPolicy::active_active(
+                        "global-saas",
+                        us.clone(),
+                        vec![eu.clone()],
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                reg
+            };
+            let mesh_a = Arc::new(
+                WanReplicationMesh::start(
+                    "127.0.0.1:0",
+                    Arc::clone(&db_a),
+                    make_reg(),
+                    WanStreamConfig::new(us.clone())
+                        .with_outbound_log_dir(dir_a.join("wan_outbound")),
+                    WanAuthConfig::default(),
+                )
+                .unwrap(),
+            );
+            let mesh_b = Arc::new(
+                WanReplicationMesh::start(
+                    "127.0.0.1:0",
+                    Arc::clone(&db_b),
+                    make_reg(),
+                    WanStreamConfig::new(eu.clone())
+                        .with_outbound_log_dir(dir_b.join("wan_outbound")),
+                    WanAuthConfig::default(),
+                )
+                .unwrap(),
+            );
+            mesh_a
+                .add_peer(
+                    eu.clone(),
+                    mesh_b.local_addr().unwrap().to_string(),
+                    WanAuthConfig::default(),
+                )
+                .unwrap();
+            db_a.attach_wan_mesh(Arc::clone(&mesh_a)).unwrap();
+            db_b.attach_wan_mesh(Arc::clone(&mesh_b)).unwrap();
+            (dir_a, dir_b, eu, db_a, db_b, mesh_a, mesh_b)
+        };
+        let count_where = |db: &TrajectDb, pred: &str| -> i64 {
+            db.query(&format!("SELECT COUNT(*) FROM spans WHERE {pred}"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+
+        // Case 1a (`hidden_multi_keys`, `visible_survives == false`):
+        // v1 -> is_deleted v2 -> resend without `_version` -> DELETE on region A must notify
+        // region B so BOTH regions show 0 rows.
+        {
+            let (dir_a, dir_b, eu, db_a, db_b, mesh_a, mesh_b) = open_pair("wan_hidden_multi");
+            let tid = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+            let sid = "a1a1a1a1a1a1a1a1";
+
+            let v1 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_ghost_multi","status":"OK","start_ns":1700000001000000000,"_version":1,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let del_v2 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let resent_v0 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_ghost_multi","status":"OK","start_ns":1700000001200000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+
+            db_a.ingest_spans(vec![v1]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            db_a.ingest_spans(vec![del_v2]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            // VACUUM region B so B compacts away v1+v2 (leaving durable tombstone tv=2 with
+            // lww_read_dedup_needed=false); keep v1+v2 on region A so A takes hidden_multi_keys.
+            db_b.query("VACUUM").unwrap();
+
+            db_a.ingest_spans(vec![resent_v0]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_ghost_multi'"), 0);
+            assert_eq!(
+                count_where(&db_b, "name = 'wan_ghost_multi'"),
+                1,
+                "region B shows the versionless resend until region A replicates the DELETE"
+            );
+
+            db_a.query("DELETE FROM spans WHERE name = 'wan_ghost_multi'")
+                .unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_ghost_multi'"), 0);
+            assert_eq!(
+                count_where(&db_b, "name = 'wan_ghost_multi'"),
+                0,
+                "region B must show nothing after region A deletes hidden span with no surviving visible version"
+            );
+
+            drop(mesh_a);
+            drop(mesh_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir_a);
+            let _ = fs::remove_dir_all(&dir_b);
+        }
+
+        // Case 1b (`hidden_unique_ids`):
+        // Both regions VACUUM after v1 + is_deleted v2; region A has an unrelated duplicate span
+        // so `lww_read_dedup_needed` stays true while the resent versionless span occurs once.
+        // DELETE on region A must still notify region B so BOTH regions show 0 rows.
+        {
+            let (dir_a, dir_b, eu, db_a, db_b, mesh_a, mesh_b) = open_pair("wan_hidden_unique");
+            let tid = "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2";
+            let sid = "a2a2a2a2a2a2a2a2";
+            let dup_tid = "a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9";
+            let dup_sid = "a9a9a9a9a9a9a9a9";
+
+            let v1 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_ghost_unique","status":"OK","start_ns":1700000001000000000,"_version":1,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let del_v2 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let resent_v0 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_ghost_unique","status":"OK","start_ns":1700000001200000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+
+            db_a.ingest_spans(vec![v1]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            db_a.ingest_spans(vec![del_v2]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            db_a.query("VACUUM").unwrap();
+            db_b.query("VACUUM").unwrap();
+
+            // Unrelated 2-part span keeps `lww_read_dedup_needed` enabled on region A while
+            // `resent_v0` has only 1 stored row (routing through `hidden_unique_ids`).
+            let dup_p1 = parse_span(&format!(
+                r#"{{"trace_id":"{dup_tid}","span_id":"{dup_sid}","name":"dup_keeper","status":"OK","start_ns":1700000001000000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let dup_p2 = parse_span(&format!(
+                r#"{{"trace_id":"{dup_tid}","span_id":"{dup_sid}","status":"ERROR","start_ns":1700000001050000000,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            db_a.ingest_spans(vec![dup_p1]).unwrap();
+            db_a.flush().unwrap();
+            db_a.ingest_spans(vec![dup_p2]).unwrap();
+            db_a.flush().unwrap();
+
+            db_a.ingest_spans(vec![resent_v0]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+            db_b.flush().unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_ghost_unique'"), 0);
+            assert_eq!(count_where(&db_b, "name = 'wan_ghost_unique'"), 1);
+
+            db_a.query("DELETE FROM spans WHERE name = 'wan_ghost_unique'")
+                .unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_ghost_unique'"), 0);
+            assert_eq!(
+                count_where(&db_b, "name = 'wan_ghost_unique'"),
+                0,
+                "region B must show nothing after region A deletes hidden_unique_ids span"
+            );
+
+            drop(mesh_a);
+            drop(mesh_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir_a);
+            let _ = fs::remove_dir_all(&dir_b);
+        }
+
+        // Case 2 (`hidden_multi_keys`, `visible_survives == true`):
+        // v1 (`name = 'wan_old_hidden'`) -> is_deleted v2 -> visible v3 (`name = 'wan_live_keep'`).
+        // DELETE matching hidden v1 on region A must NOT delete v3 on region B.
+        {
+            let (dir_a, dir_b, eu, db_a, db_b, mesh_a, mesh_b) = open_pair("wan_hidden_survive");
+            let tid = "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3";
+            let sid = "a3a3a3a3a3a3a3a3";
+
+            let v1 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_old_hidden","status":"OK","start_ns":1700000001000000000,"_version":1,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let del_v2 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","start_ns":1700000001100000000,"_version":2,"is_deleted":true,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+            let live_v3 = parse_span(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"wan_live_keep","status":"ERROR","start_ns":1700000001200000000,"_version":3,"attributes":{{"tenant_id":"global-saas"}}}}"#
+            ));
+
+            db_a.ingest_spans(vec![v1]).unwrap();
+            db_a.flush().unwrap();
+            db_a.ingest_spans(vec![del_v2]).unwrap();
+            db_a.flush().unwrap();
+            db_a.ingest_spans(vec![live_v3]).unwrap();
+            db_a.flush().unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_live_keep'"), 1);
+            assert_eq!(count_where(&db_b, "name = 'wan_live_keep'"), 1);
+
+            db_a.query("DELETE FROM spans WHERE name = 'wan_old_hidden'")
+                .unwrap();
+            mesh_a.sync_peer(&eu).unwrap();
+
+            assert_eq!(count_where(&db_a, "name = 'wan_live_keep'"), 1);
+            assert_eq!(
+                count_where(&db_b, "name = 'wan_live_keep'"),
+                1,
+                "region B must keep the surviving visible v3 span when region A cleans up hidden v1"
+            );
+
+            drop(mesh_a);
+            drop(mesh_b);
+            drop(db_a);
+            drop(db_b);
+            let _ = fs::remove_dir_all(&dir_a);
+            let _ = fs::remove_dir_all(&dir_b);
+        }
     }
 
     #[test]
