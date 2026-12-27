@@ -3452,6 +3452,11 @@ pub struct BuiltinColumnExtension {
     pub cleared_raft_steps: BTreeMap<u32, (u64, u32)>,
     /// Whether this extension column accepts `NULL` values.
     pub nullable: bool,
+    /// Transient in-memory flag set only while executing a query inside a level-3+ Multi-Raft
+    /// log entry for an extension column whose `DEFAULT` is `generateUUIDv4()`. Never serialized
+    /// by [`Self::to_json`].
+    #[doc(hidden)]
+    pub deterministic_uuid: bool,
 }
 
 impl BuiltinColumnExtension {
@@ -3468,6 +3473,7 @@ impl BuiltinColumnExtension {
             cleared_at_epoch: 0,
             cleared_raft_steps: BTreeMap::new(),
             nullable,
+            deterministic_uuid: false,
         }
     }
 
@@ -3578,6 +3584,7 @@ impl BuiltinColumnExtension {
             cleared_at_epoch,
             cleared_raft_steps,
             nullable,
+            deterministic_uuid: false,
         })
     }
 }

@@ -356,6 +356,11 @@ pub struct QueryExecutionContext {
     pub exec_stats: Arc<QueryExecStats>,
     /// Shared collector for shard vector query width observations when serving a coordinator `TDBR` read.
     pub vector_width_report: Option<Arc<std::sync::Mutex<VectorWidthReport>>>,
+    /// Leader timestamp (Unix nanoseconds) captured from the active Multi-Raft log entry when
+    /// `scoped_apply_level() >= LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS`; `None` for direct
+    /// queries, standalone migrations, and lower-level entries.
+    #[doc(hidden)]
+    pub entry_time_ns: Option<u64>,
 }
 
 /// Per-query execution statistics, shared by every clone of one [`QueryExecutionContext`] so a
@@ -491,6 +496,11 @@ impl QueryExecutionContext {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
         let deadline = max_query_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let entry_time_ns = crate::cluster::apply_level::scoped_apply_level()
+            .filter(|&level| {
+                level >= crate::cluster::apply_level::LEVEL_REPLICATED_VOLATILE_EXT_DEFAULTS
+            })
+            .map(|_| crate::engine::replicated_apply_floor_ns().unwrap_or(0));
         Self {
             deadline,
             cancel: cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
@@ -514,6 +524,7 @@ impl QueryExecutionContext {
             live_view_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             exec_stats: Arc::new(QueryExecStats::default()),
             vector_width_report: None,
+            entry_time_ns,
         }
     }
 
@@ -11637,6 +11648,7 @@ fn execute_statement_inner_body(
                             cleared_before_ns: None,
                             cleared_at_epoch: 0,
                             cleared_raft_steps: BTreeMap::new(),
+                            deterministic_uuid: false,
                         };
                         db.alter_builtin_add_column(builtin_tbl, ext, true, active_role)?;
                         registered += 1;
@@ -12594,6 +12606,7 @@ fn execute_statement_inner_body(
                                 cleared_before_ns: None,
                                 cleared_at_epoch: 0,
                                 cleared_raft_steps: BTreeMap::new(),
+                                deterministic_uuid: false,
                             };
                             db.alter_builtin_add_column(
                                 builtin_tbl,
@@ -26834,11 +26847,74 @@ fn merge_builtin_describe_extensions(
     }
 }
 
+/// Load registered extension columns for `table` for a single query execution.
+///
+/// Inside a level-3+ Multi-Raft log entry (`qctx.entry_time_ns.is_some()`), resolves dynamic
+/// `default_expr` values deterministically before any worker threads start: `generateUUIDv4()`
+/// enables the in-memory `deterministic_uuid` flag (computed per row from row key and `attr_key`),
+/// and every other `default_expr` is evaluated once at the entry's leader timestamp into
+/// `default_value`.
+fn load_query_builtin_extensions(
+    db: &TrajectDb,
+    table: &str,
+    qctx: &QueryExecutionContext,
+) -> Vec<BuiltinColumnExtension> {
+    let mut exts = db.builtin_table_extensions(table);
+    let Some(entry_time_ns) = qctx.entry_time_ns else {
+        return exts;
+    };
+    for ext in &mut exts {
+        let Some(ref dexpr) = ext.default_expr else {
+            continue;
+        };
+        if dexpr.trim().eq_ignore_ascii_case("generateuuidv4()") {
+            ext.deterministic_uuid = true;
+            ext.default_expr = None;
+        } else {
+            ext.default_value = Some(crate::storage::custom_tables::eval_default_expr_at(
+                dexpr,
+                entry_time_ns,
+            ));
+            ext.default_expr = None;
+        }
+    }
+    exts
+}
+
+#[inline]
+fn span_ext_row_key(sp: &Span) -> [u8; 24] {
+    let mut key = [0u8; 24];
+    key[..16].copy_from_slice(&sp.trace_id.0);
+    key[16..].copy_from_slice(&sp.span_id.0);
+    key
+}
+
+fn deterministic_builtin_ext_uuid(row_key: &[u8], attr_key: &str) -> String {
+    let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
+    hasher.update(b"trajectdb.builtin_ext.uuid.v1\0");
+    hasher.update(&(row_key.len() as u64).to_le_bytes());
+    hasher.update(row_key);
+    hasher.update(attr_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    let hex = TraceId(bytes).to_hex();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 fn resolve_builtin_ext_value(
     ext: &BuiltinColumnExtension,
     raw_attr: Option<&JsonValue>,
     row_ts_ns: i64,
     write_epoch: u64,
+    row_key: &[u8],
 ) -> JsonValue {
     let cleared = if ext.cleared_at_epoch > 0 {
         write_epoch < ext.cleared_at_epoch
@@ -26851,6 +26927,10 @@ fn resolve_builtin_ext_value(
         && !matches!(v, JsonValue::Null)
     {
         return ext.col_type.coerce_value(v);
+    }
+    if ext.deterministic_uuid {
+        let v = JsonValue::String(deterministic_builtin_ext_uuid(row_key, &ext.attr_key));
+        return ext.col_type.coerce_value(&v);
     }
     if let Some(ref dexpr) = ext.default_expr {
         let v = crate::storage::custom_tables::eval_default_expr(dexpr);
@@ -26891,6 +26971,7 @@ fn apply_span_extensions_tracking(
     }
     let row_ts = sp.start_ns.max(sp.end_ns) as i64;
     let write_epoch = sp.write_epoch();
+    let row_key = span_ext_row_key(sp);
     for ext in exts {
         let raw = sp
             .attributes
@@ -26918,7 +26999,7 @@ fn apply_span_extensions_tracking(
                 continue;
             }
         }
-        let val = resolve_builtin_ext_value(ext, raw, row_ts, write_epoch);
+        let val = resolve_builtin_ext_value(ext, raw, row_ts, write_epoch, &row_key);
         row.insert(ext.name.clone(), val);
         if let Some(keys) = applied_ext_keys.as_deref_mut() {
             keys.push(ext.name.clone());
@@ -26940,6 +27021,7 @@ fn apply_score_extensions(
     row: &mut RowMap,
     meta: Option<&BTreeMap<String, JsonValue>>,
     row_ts_ns: i64,
+    row_key: &[u8],
     exts: &[BuiltinColumnExtension],
 ) {
     if exts.is_empty() {
@@ -26949,7 +27031,7 @@ fn apply_score_extensions(
         let raw = meta
             .and_then(|m| m.get(&ext.attr_key).or_else(|| m.get(&ext.name)))
             .or_else(|| row.get(&ext.attr_key));
-        let val = resolve_builtin_ext_value(ext, raw, row_ts_ns, 0);
+        let val = resolve_builtin_ext_value(ext, raw, row_ts_ns, 0, row_key);
         row.insert(ext.name.clone(), val);
     }
 }
@@ -44595,7 +44677,7 @@ fn execute_select_leaf_inner(
         }
         let snapshot = vector_topk::Snapshot::capture(&guard, &spec, qctx)?;
         drop(guard);
-        let extensions = db.builtin_table_extensions("spans");
+        let extensions = load_query_builtin_extensions(db, "spans", qctx);
         return snapshot.query(
             &stmt,
             &spec,
@@ -44702,7 +44784,7 @@ fn execute_select_leaf_inner(
                         .any(|(i, _)| guard.memtable_has_cdc_attr_key(&ak[..i]))
             }));
     let span_extensions = if matches!(stmt.from, TableRef::Spans) {
-        db.builtin_table_extensions("spans")
+        load_query_builtin_extensions(db, "spans", qctx)
     } else {
         Vec::new()
     };
@@ -48876,11 +48958,13 @@ fn execute_select_leaf_inner(
                 if let Some(ref ex) = qctx.exclude_migrated_ring {
                     scores.retain(|s| !ex.should_exclude_trace_id(&s.trace_id));
                 }
-                let score_extensions = db.builtin_table_extensions("scores");
+                let score_extensions = load_query_builtin_extensions(db, "scores", qctx);
+                let has_det_uuid = score_extensions.iter().any(|e| e.deterministic_uuid);
                 let cols = builtin_wildcard_columns("scores", &score_extensions);
                 let rows = scores
                     .into_iter()
                     .map(|s| {
+                        let score_key = has_det_uuid.then(|| s.lsm_key());
                         let eff_pass = s.effective_pass();
                         let disp_tid = s.display_trace_id();
                         let disp_sid = s.display_span_id();
@@ -48927,7 +49011,13 @@ fn execute_select_leaf_inner(
                         r.insert("created_ns".into(), JsonValue::Int(s.created_ns as i64));
                         r.insert("created_at".into(), JsonValue::Int(s.created_ns as i64));
                         r.insert("version_ns".into(), JsonValue::Int(s.version_ns as i64));
-                        apply_score_extensions(&mut r, parsed_meta.as_ref(), row_ts_ns, &score_extensions);
+                        apply_score_extensions(
+                            &mut r,
+                            parsed_meta.as_ref(),
+                            row_ts_ns,
+                            score_key.as_deref().map_or(&[][..], str::as_bytes),
+                            &score_extensions,
+                        );
                         r
                     })
                     .collect();
@@ -124581,6 +124671,7 @@ fn compact_span_row_for_join_cols(
     cols: &[String],
     exts: &[BuiltinColumnExtension],
 ) -> RowMap {
+    let row_key = span_ext_row_key(sp);
     let mut r = BTreeMap::new();
     for c in cols {
         let low = c.to_ascii_lowercase();
@@ -124596,6 +124687,7 @@ fn compact_span_row_for_join_cols(
                             None,
                             sp.start_ns.max(sp.end_ns) as i64,
                             sp.write_epoch(),
+                            &row_key,
                         )
                     } else {
                         JsonValue::Null
@@ -124644,6 +124736,7 @@ fn compact_span_row_for_join_cols(
                             None,
                             sp.start_ns.max(sp.end_ns) as i64,
                             sp.write_epoch(),
+                            &row_key,
                         )
                     } else {
                         JsonValue::Null
@@ -124658,6 +124751,7 @@ fn compact_span_row_for_join_cols(
                         raw,
                         sp.start_ns.max(sp.end_ns) as i64,
                         sp.write_epoch(),
+                        &row_key,
                     )
                 } else if let Some(v) = sp.attributes.get(other) {
                     v.clone()
@@ -129893,7 +129987,7 @@ fn filter_analysis_spans_where(
     }
 
     let need_hydrate = expr_needs_payload_hydration(where_expr);
-    let span_exts = db.builtin_table_extensions("spans");
+    let span_exts = load_query_builtin_extensions(db, "spans", qctx);
     let mut kept = Vec::with_capacity(spans.len());
     for (idx, sp) in std::mem::take(spans).into_iter().enumerate() {
         if (idx & 255) == 0 {
@@ -137943,7 +138037,7 @@ fn try_execute_cbo_hybrid_search(
     let limit = stmt.limit.unwrap_or(100);
     let offset = stmt.offset;
     let needed_k = offset.saturating_add(limit).max(1);
-    let span_exts = db.builtin_table_extensions("spans");
+    let span_exts = load_query_builtin_extensions(db, "spans", qctx);
 
     // Inline tenant pushdown for `TIV2` RaBitQ++ (prefer caller RLS tenant scope; never override RLS!).
     let inline_tenant: Option<String> = if !caller_is_admin {

@@ -9850,24 +9850,25 @@ pub fn is_volatile_default_expr(expr: &str) -> bool {
 }
 
 /// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
-/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal).
-pub fn eval_default_expr(expr: &str) -> JsonValue {
+/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal) using `now_ns`
+/// (Unix nanoseconds) for clock-based expressions.
+pub fn eval_default_expr_at(expr: &str, now_ns: u64) -> JsonValue {
     let trimmed = expr.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
         return JsonValue::Null;
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower == "now()" || lower.starts_with("now(") {
-        return JsonValue::Int((now_unix_nanos() / 1_000_000_000) as i64);
+        return JsonValue::Int((now_ns / 1_000_000_000) as i64);
     }
     if lower.contains("tounixtimestamp64nano") {
-        return JsonValue::Int(now_unix_nanos() as i64);
+        return JsonValue::Int(now_ns as i64);
     }
     if lower.contains("tounixtimestamp64micro") {
-        return JsonValue::Int((now_unix_nanos() / 1_000) as i64);
+        return JsonValue::Int((now_ns / 1_000) as i64);
     }
     if lower.contains("tounixtimestamp64milli") {
-        return JsonValue::Int((now_unix_nanos() / 1_000_000) as i64);
+        return JsonValue::Int((now_ns / 1_000_000) as i64);
     }
     if let Some(inner) = strip_wrapper(trimmed, "now64") {
         let precision = split_top_level_comma(inner)
@@ -9875,12 +9876,11 @@ pub fn eval_default_expr(expr: &str) -> JsonValue {
             .and_then(|p| p.trim().parse::<u8>().ok())
             .unwrap_or(9)
             .min(9);
-        let ns = now_unix_nanos();
         let divisor = 10u64.pow((9 - precision) as u32);
-        return JsonValue::Int((ns / divisor) as i64);
+        return JsonValue::Int((now_ns / divisor) as i64);
     }
     if lower == "now64()" {
-        return JsonValue::Int(now_unix_nanos() as i64);
+        return JsonValue::Int(now_ns as i64);
     }
     if lower == "generateuuidv4()" {
         let hex = TraceId::new_random().to_hex();
@@ -9917,6 +9917,12 @@ pub fn eval_default_expr(expr: &str) -> JsonValue {
         return JsonValue::Float(f);
     }
     JsonValue::String(trimmed.to_string())
+}
+
+/// Evaluate a dynamic per-row `DEFAULT` expression (such as `now()`, `now64(6)`,
+/// `toUnixTimestamp64Nano(now64(9, 'UTC'))`, `generateUUIDv4()`, or literal).
+pub fn eval_default_expr(expr: &str) -> JsonValue {
+    eval_default_expr_at(expr, now_unix_nanos())
 }
 
 /// Column insertion position for [`CustomTableStore::add_column`].
