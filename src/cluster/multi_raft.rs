@@ -138204,7 +138204,7 @@ mod shared_refusal_tests {
                     ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers.clone(), &raft_dir, db.clone());
                 cfg.snapshot_threshold = 0;
                 let grp = ShardRaftGroup::open(cfg)?;
-                persist_apply_level(&raft_dir, l3)?;
+                persist_apply_level(&grp.persist_dir, l3)?;
                 grp.runtime.lock().unwrap().active_apply_level = l3;
                 let ae = AppendEntriesReq {
                     term: 1,
