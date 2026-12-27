@@ -8705,6 +8705,24 @@ fn run_before_append_test_hook() {
 #[cfg(not(test))]
 fn run_before_append_test_hook() {}
 
+#[cfg(test)]
+std::thread_local! {
+    /// Runs once on the proposing thread right before `read_leader_any_policy_state`.
+    static BEFORE_ANY_POLICY_READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run the hook a test set in `BEFORE_ANY_POLICY_READ_TEST_HOOK`, if any.
+#[cfg(test)]
+fn run_before_any_policy_read_test_hook() {
+    if let Some(hook) = BEFORE_ANY_POLICY_READ_TEST_HOOK.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+fn run_before_any_policy_read_test_hook() {}
+
 struct ApplyEntryOutcome {
     applied_count: usize,
     fence_bump: Option<u64>,
@@ -8786,11 +8804,13 @@ fn cmd_takes_any_policy(cmd: &MultiRaftCmd) -> bool {
 }
 
 /// Read the leader's row-policy existence state for `cmd` from `db` directly (never through any
-/// apply scope): `None`, `Some`, or `SomeNotCaller`.
+/// apply scope): `Some(None | Some | SomeNotCaller)`, or `None` when the engine read lock stays
+/// held past `deadline`.
 fn read_leader_any_policy_state(
     db: &TrajectDb,
     cmd: &MultiRaftCmd,
-) -> Result<EntryAnyPolicy> {
+    deadline: Instant,
+) -> Result<Option<EntryAnyPolicy>> {
     let caller_role = match cmd {
         MultiRaftCmd::ExecuteDdl { caller_role, .. } => caller_role.as_deref(),
         MultiRaftCmd::ApplyLocalHttpWrite { principal, .. } => principal
@@ -8798,26 +8818,38 @@ fn read_leader_any_policy_state(
             .and_then(|p| p.resolved_role.as_deref()),
         _ => None,
     };
-    let guard = db
-        .inner
-        .read()
-        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    let guard = loop {
+        match db.inner.try_read() {
+            Ok(g) => break g,
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Err(DbError::LockPoisoned(e.to_string()));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(rem.min(Duration::from_millis(5)));
+            }
+        }
+    };
     if !guard.has_any_policy_effective_raw()? {
-        return Ok(EntryAnyPolicy::None);
+        return Ok(Some(EntryAnyPolicy::None));
     }
     let Some(role_name) = caller_role.map(str::trim).filter(|r| !r.is_empty()) else {
-        return Ok(EntryAnyPolicy::Some);
+        return Ok(Some(EntryAnyPolicy::Some));
     };
     let Some(role) = guard.get_role_effective(role_name)? else {
-        return Ok(EntryAnyPolicy::Some);
+        return Ok(Some(EntryAnyPolicy::Some));
     };
     if role.is_superuser || role.can_admin {
-        return Ok(EntryAnyPolicy::Some);
+        return Ok(Some(EntryAnyPolicy::Some));
     }
     if guard.has_policy_for_role_effective(role_name)? {
-        Ok(EntryAnyPolicy::Some)
+        Ok(Some(EntryAnyPolicy::Some))
     } else {
-        Ok(EntryAnyPolicy::SomeNotCaller)
+        Ok(Some(EntryAnyPolicy::SomeNotCaller))
     }
 }
 
@@ -14147,12 +14179,12 @@ impl ShardRaftGroup {
                     {
                         return false;
                     }
-                    if head.apply_level > self.apply_level_max() {
-                        return true;
-                    }
                     let Some(oidc_bytes) = head.oidc_roles_json else {
                         return false;
                     };
+                    if head.apply_level > self.apply_level_max() {
+                        return true;
+                    }
                     let Ok(oidc_str) = std::str::from_utf8(oidc_bytes) else {
                         return true;
                     };
@@ -19796,9 +19828,14 @@ impl ShardRaftGroup {
         // Commands that never waited in `wait_catalog_changes_applied` (`effect == None`, such as
         // datasets/experiments/imports) never ask the question. Read at every level; any error
         // is surfaced only at `LEVEL_ANY_POLICY_IN_ENTRY` so levels 1 and 2 refuse nothing.
-        let leader_any_policy_read: Option<Result<EntryAnyPolicy>> =
+        run_before_any_policy_read_test_hook();
+        let leader_any_policy_read: Option<Result<Option<EntryAnyPolicy>>> =
             if effect != CatalogEffect::None && cmd_takes_any_policy(&cmd) {
-                Some(read_leader_any_policy_state(&self.db, &cmd))
+                Some(read_leader_any_policy_state(
+                    &self.db,
+                    &cmd,
+                    catalog_deadline,
+                ))
             } else {
                 None
             };
@@ -20404,7 +20441,13 @@ impl ShardRaftGroup {
                     )));
                 }
                 match read_res {
-                    Ok(state) => Some(*state),
+                    Ok(Some(state)) => Some(*state),
+                    Ok(None) => {
+                        return Err(DbError::ResourceExhausted(format!(
+                            "shard {}: {CATALOG_CHANGE_NOT_APPLIED_MSG} (log index {}); retry the write",
+                            self.shard_id, rt.last_catalog_change_index
+                        )));
+                    }
                     Err(DbError::LockPoisoned(m)) => return Err(DbError::LockPoisoned(m.clone())),
                     Err(err) => return Err(DbError::Storage(err.to_string())),
                 }
@@ -114115,6 +114158,41 @@ mod shared_refusal_tests {
             Some("some_not_caller")
         );
 
+        // One entry each for an admin, a non-admin caller with a policy of its own, and without
+        // a caller: all three must carry `"any_policy": "some"` in the wire bytes.
+        leader_with_pol_db.query("CREATE ROLE adm_pol SUPERUSER API_KEY 'k_adm_pol'")?;
+        leader_with_pol_db.query("GRANT ALL ON * TO other_r")?;
+        for (tag, caller_role, branch_name) in [
+            ("admin_caller", Some("adm_pol".to_string()), "b_some_admin"),
+            ("caller_with_own_policy", Some("other_r".to_string()), "b_some_own"),
+            ("without_caller", None, "b_some_none"),
+        ] {
+            let Ok((idx_some, _, _)) = leader_with_pol.propose_cmd_local(
+                MultiRaftCmd::execute_ddl(0, format!("CREATE BRANCH {branch_name}"), caller_role),
+                None,
+            )?
+            else {
+                panic!("{tag}: expected leader propose Ok");
+            };
+            let entry_some = leader_with_pol
+                .runtime
+                .lock()
+                .unwrap()
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == idx_some)
+                .cloned()
+                .unwrap();
+            let raw_some = json::parse(std::str::from_utf8(&entry_some.command).unwrap())?;
+            assert_eq!(
+                raw_some.get(ANY_POLICY_ENVELOPE_KEY).and_then(JsonValue::as_str),
+                Some("some"),
+                "{tag}: expected any_policy=some in wire bytes: {}",
+                raw_some.to_canonical_string()
+            );
+        }
+
         // Apply `entry_none` on a follower store WITH a policy and a follower store WITHOUT a policy,
         // each run twice: both stores produce the exact same result on run 1 and on run 2, and
         // neither halts.
@@ -114307,6 +114385,640 @@ mod shared_refusal_tests {
                 Some(EntryAnyPolicy::None),
                 "any_policy scope must be restored even when non-owner MV refresh errors"
             );
+        }
+
+        // 4. `SYSTEM RELOAD DICTIONARIES` level-3 entry on two stores that BOTH hold an
+        //    admin-named policy on an `oidc_*` role and a legacy (no refresh_*) dictionary,
+        //    where ONLY ONE store holds that `oidc_*` role: same apply outcome, same dictionary
+        //    rows on both stores, nobody halts.
+        let dict_cmd = MultiRaftCmd::execute_ddl(0, "SYSTEM RELOAD DICTIONARIES".into(), None);
+        let dict_entry = RaftLogEntry {
+            index: 9,
+            term: 1,
+            command: dict_cmd.to_log_bytes_issued(
+                crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY,
+                None,
+                LogEnvelopeFlags {
+                    any_policy: Some(EntryAnyPolicy::Some),
+                    ..LogEnvelopeFlags::default()
+                },
+            ),
+        };
+        let legacy_dict_json = r#"{"version":1,"def":{"name":"d_legacy_oidc","layout":"HASHED","primary_keys":["id"],"attributes":[{"name":"v","type":"String","default":""}],"source":{"kind":"Table","table":"dict_src"},"lifetime_secs":3600,"created_ns":1,"last_reloaded_ns":1,"last_loaded_epoch_secs":1},"rows":[{"id":"k1","v":"v1"}]}"#;
+        let mut dict_outcomes = Vec::new();
+        for (tag, has_oidc_role) in [("dict_with_oidc_role", true), ("dict_missing_oidc_role", false)] {
+            let sub = dir.join(tag);
+            let db_dir = sub.join("db");
+            {
+                let seed_db = TrajectDb::open(DbConfig::new(&db_dir))?;
+                seed_db.query(
+                    "CREATE TABLE dict_src (id String, v String) ENGINE = MergeTree ORDER BY id",
+                )?;
+                seed_db.query("INSERT INTO dict_src (id, v) VALUES ('k1', 'v1'), ('k2', 'v2')")?;
+                seed_db.query(
+                    "CREATE POLICY admin_pol_on_oidc ON dict_src FOR oidc_writer_aabbccddeeff USING (tenant_id = 'acme')",
+                )?;
+                if has_oidc_role {
+                    seed_db.query(
+                        "CREATE ROLE oidc_writer_aabbccddeeff WRITE API_KEY 'k_oidc_w'",
+                    )?;
+                }
+            }
+            fs::create_dir_all(db_dir.join("dictionaries"))?;
+            fs::write(
+                db_dir.join("dictionaries").join("d_legacy_oidc.json"),
+                legacy_dict_json,
+            )?;
+            let ddb = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            let dgrp = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:1".to_string())]),
+                sub.join("raft"),
+                ddb.clone(),
+            ))?;
+            dgrp.runtime.lock().unwrap().active_apply_level =
+                crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY;
+            let out = dgrp.apply_single_entry(&dict_entry, false)?;
+            assert!(
+                out.apply_error.is_none(),
+                "{tag}: SYSTEM RELOAD DICTIONARIES must succeed without error: {:?}",
+                out.apply_error
+            );
+            assert!(
+                dgrp.apply_halted_index().is_none(),
+                "{tag}: follower must not halt on SYSTEM RELOAD DICTIONARIES"
+            );
+            let rows = ddb
+                .query("SELECT dictGet('d_legacy_oidc', 'v', 'k1'), dictGet('d_legacy_oidc', 'v', 'k2')")?
+                .rows;
+            dict_outcomes.push((out.applied_count, rows));
+        }
+        assert_eq!(
+            dict_outcomes[0], dict_outcomes[1],
+            "stores with and without the oidc_* role must produce identical SYSTEM RELOAD DICTIONARIES outcomes and dictionary rows"
+        );
+        assert_eq!(
+            dict_outcomes[0].1,
+            vec![vec![
+                JsonValue::String("v1".into()),
+                JsonValue::String("v2".into()),
+            ]],
+            "both stores must reload the legacy dictionary row k2 -> v2"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // Worker threads (`morsel::run_scoped`, `morsel::run_scoped_limited`) forward
+    // `ScopedRaftApplyAnyPolicy` (including "none set" for non-owner MV refresh), and 6 flushed
+    // span segments running a correlated `spans BRANCH b1` subquery on worker threads produce
+    // identical outcomes on stores with and without a policy for `none` and `some_not_caller`.
+    #[test]
+    fn any_policy_morsel_workers_inherit_scope_on_six_segment_branch_subquery() -> Result<()> {
+        let caller_tid = std::thread::current().id();
+        let sample_limited = || {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let res = crate::query::morsel::run_scoped_map(4, 16, |idx| {
+                if idx < 2 {
+                    barrier.wait();
+                }
+                (std::thread::current().id(), current_raft_apply_any_policy())
+            });
+            assert!(
+                res.iter().any(|(tid, _)| *tid != caller_tid),
+                "expected at least one run_scoped_limited task on a helper worker thread"
+            );
+            res.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+        };
+        let sample_scoped = || {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            type WorkerPolicySample = (std::thread::ThreadId, Option<EntryAnyPolicy>);
+            let slots: Vec<Mutex<Option<WorkerPolicySample>>> =
+                (0..16).map(|_| Mutex::new(None)).collect();
+            crate::query::morsel::run_scoped(16, |idx| {
+                if idx < 2 {
+                    barrier.wait();
+                }
+                *slots[idx].lock().unwrap() =
+                    Some((std::thread::current().id(), current_raft_apply_any_policy()));
+            });
+            let res: Vec<_> = slots
+                .into_iter()
+                .map(|m| m.into_inner().unwrap().unwrap())
+                .collect();
+            assert!(
+                res.iter().any(|(tid, _)| *tid != caller_tid),
+                "expected at least one run_scoped task on a helper worker thread"
+            );
+            res.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+        };
+
+        for expected in [
+            Some(EntryAnyPolicy::None),
+            Some(EntryAnyPolicy::Some),
+            Some(EntryAnyPolicy::SomeNotCaller),
+        ] {
+            let _s = ScopedRaftApplyAnyPolicy::enter(expected);
+            assert!(
+                sample_limited().into_iter().all(|v| v == expected),
+                "run_scoped_limited workers must inherit {expected:?}"
+            );
+            assert!(
+                sample_scoped().into_iter().all(|v| v == expected),
+                "run_scoped workers must inherit {expected:?}"
+            );
+            // Inner pause (`enter(None)`, as in non-owner MV refresh) must also propagate `None`.
+            let _pause = ScopedRaftApplyAnyPolicy::enter(None);
+            assert!(
+                sample_limited().into_iter().all(|v| v.is_none()),
+                "run_scoped_limited workers must inherit paused None"
+            );
+            assert!(
+                sample_scoped().into_iter().all(|v| v.is_none()),
+                "run_scoped workers must inherit paused None"
+            );
+        }
+
+        // End-to-end 6 flushed span segments -> parallel worker WHERE evaluation with
+        // `spans BRANCH b1` in the inner correlated subquery.
+        let dir = sr_temp_dir("any_policy_morsel_six_files");
+        let l3 = crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY;
+        let mv_body = "SELECT trace_id FROM spans WHERE trace_id NOT IN \
+            (SELECT t.trace_id FROM spans BRANCH b1 t WHERE t.user_id = spans.user_id)";
+        let entry_none = RaftLogEntry {
+            index: 10,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(
+                0,
+                format!("CREATE MATERIALIZED VIEW mv_morsel_none AS {mv_body}"),
+                Some("w".into()),
+            )
+            .to_log_bytes_issued(
+                l3,
+                None,
+                LogEnvelopeFlags {
+                    any_policy: Some(EntryAnyPolicy::None),
+                    ..LogEnvelopeFlags::default()
+                },
+            ),
+        };
+        let entry_snc = RaftLogEntry {
+            index: 11,
+            term: 1,
+            command: MultiRaftCmd::execute_ddl(
+                0,
+                format!("CREATE MATERIALIZED VIEW mv_morsel_snc AS {mv_body}"),
+                Some("w".into()),
+            )
+            .to_log_bytes_issued(
+                l3,
+                None,
+                LogEnvelopeFlags {
+                    any_policy: Some(EntryAnyPolicy::SomeNotCaller),
+                    ..LogEnvelopeFlags::default()
+                },
+            ),
+        };
+
+        let setup_six_file_store = |tag: &str, with_pol: bool| -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+            let sub = dir.join(tag);
+            let db = Arc::new(TrajectDb::open(DbConfig::new(sub.join("db")))?);
+            db.query("CREATE ROLE w WRITE API_KEY 'k_w'")?;
+            db.query("GRANT ALL ON * TO w")?;
+            db.query("CREATE BRANCH b1")?;
+            let base_ns = 1_760_000_000_000_000_000u64;
+            for i in 0..6u64 {
+                let mut tid_bytes = [0u8; 16];
+                tid_bytes[15] = (i + 1) as u8;
+                let mut sid_bytes = [0u8; 8];
+                sid_bytes[7] = (i + 1) as u8;
+                db.ingest_span(Span {
+                    trace_id: TraceId(tid_bytes),
+                    span_id: SpanId(sid_bytes),
+                    user_id: format!("u{i}"),
+                    model: "gpt-4o".into(),
+                    name: format!("seg_{i}"),
+                    start_ns: base_ns + i * 10_000,
+                    end_ns: base_ns + i * 10_000 + 1_000,
+                    ..Span::default()
+                })?;
+                db.flush()?;
+            }
+            {
+                let guard = db.inner.read().expect("db read");
+                assert_eq!(
+                    guard.columnar.segments.len(),
+                    6,
+                    "{tag}: expected 6 flushed span segments"
+                );
+            }
+            if with_pol {
+                db.query("CREATE ROLE other_r WRITE API_KEY 'k_other'")?;
+                db.query(
+                    "CREATE POLICY oidc_rls_deadbeef0001 ON spans FOR other_r USING (tenant_id = 'acme')",
+                )?;
+            }
+            let grp = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:1".to_string())]),
+                sub.join("raft"),
+                db.clone(),
+            ))?;
+            grp.runtime.lock().unwrap().active_apply_level = l3;
+            Ok((db, grp))
+        };
+
+        let mut none_rows = Vec::new();
+        let mut snc_errs = Vec::new();
+        for (tag, with_pol) in [("six_with_pol", true), ("six_without_pol", false)] {
+            let (db, grp) = setup_six_file_store(tag, with_pol)?;
+            let out_none = grp.apply_single_entry(&entry_none, false)?;
+            assert!(
+                out_none.apply_error.is_none(),
+                "{tag}: entry_none must succeed across 6-segment morsel workers: {:?}",
+                out_none.apply_error
+            );
+            assert!(
+                grp.apply_halted_index().is_none(),
+                "{tag}: follower must not halt on entry_none"
+            );
+            let rows = db
+                .query("SELECT trace_id FROM mv_morsel_none ORDER BY trace_id")?
+                .rows;
+            assert!(
+                rows.is_empty(),
+                "{tag}: mv_morsel_none must hold 0 rows (b1 overlays all 6 main spans): {rows:?}"
+            );
+            none_rows.push(rows);
+
+            let out_snc = grp.apply_single_entry(&entry_snc, false)?;
+            assert!(
+                matches!(out_snc.apply_error, Some(AppliedEntryError::PermissionDenied(_))),
+                "{tag}: entry_snc must record PermissionDenied across 6-segment morsel workers, got {:?}",
+                out_snc.apply_error
+            );
+            assert!(
+                grp.apply_halted_index().is_none(),
+                "{tag}: follower must not halt on entry_snc"
+            );
+            assert!(
+                db.query("SELECT * FROM mv_morsel_snc").is_err(),
+                "{tag}: mv_morsel_snc must not be created"
+            );
+            snc_errs.push(format!("{:?}", out_snc.apply_error));
+
+            // Non-owner REFRESH MATERIALIZED VIEW on the 6-file MV must pause `any_policy`
+            // on worker threads too: store without policy succeeds even under entry `Some`;
+            // store with policy refuses even under entry `None`.
+            if !with_pol {
+                let _s = ScopedRaftApplyAnyPolicy::enter_with_caller(
+                    Some(EntryAnyPolicy::Some),
+                    None,
+                );
+                db.refresh_materialized_view_as_role("mv_morsel_none", None)?;
+                assert_eq!(current_raft_apply_any_policy(), Some(EntryAnyPolicy::Some));
+            } else {
+                let _s = ScopedRaftApplyAnyPolicy::enter_with_caller(
+                    Some(EntryAnyPolicy::None),
+                    None,
+                );
+                let err = db
+                    .refresh_materialized_view_as_role("mv_morsel_none", None)
+                    .expect_err("non-owner 6-file refresh must pause None on workers and see store policy");
+                assert!(
+                    err.to_string().contains("lacks an authorized tenant RLS policy"),
+                    "{tag}: unexpected non-owner refresh error: {err}"
+                );
+                assert_eq!(current_raft_apply_any_policy(), Some(EntryAnyPolicy::None));
+            }
+        }
+        assert_eq!(none_rows[0], none_rows[1], "entry_none MV rows must match across stores");
+        assert_eq!(snc_errs[0], snc_errs[1], "entry_snc refusals must match across stores");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // Leader `read_leader_any_policy_state` tries the engine lock in a short loop until
+    // `catalog_deadline`; when still held at deadline, level 3 returns the retryable refusal
+    // (`CATALOG_CHANGE_NOT_APPLIED_MSG` / `ProposeRefusalClass::Unavailable`) and below level 3
+    // proceeds without the value.
+    #[test]
+    fn any_policy_leader_read_bounds_engine_lock_wait_to_catalog_deadline() -> Result<()> {
+        let dir = sr_temp_dir("any_policy_lock_deadline");
+        for (tag, level) in [("l3_refuses", 3u32), ("l2_proceeds", 2u32)] {
+            let sub = dir.join(tag);
+            let db = Arc::new(TrajectDb::open(DbConfig::new(sub.join("db")))?);
+            db.query("CREATE ROLE w WRITE API_KEY 'k_w'")?;
+            db.query("GRANT ALL ON * TO w")?;
+            let peers = HashMap::from([
+                (2u64, "127.0.0.1:1".to_string()),
+                (3u64, "127.0.0.1:2".to_string()),
+            ]);
+            let grp = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers,
+                sub.join("raft"),
+                db.clone(),
+            ))?;
+            {
+                let mut rt = grp.runtime.lock().unwrap();
+                rt.active_apply_level = level;
+                rt.node.start_election()?;
+                let term = rt.node.current_term;
+                rt.node.handle_vote_response(
+                    2,
+                    &RequestVoteResp {
+                        term,
+                        vote_granted: true,
+                    },
+                )?;
+                assert_eq!(rt.node.role, RaftRole::Leader);
+                rt.on_became_leader()?;
+                let last = rt.node.last_log_index();
+                rt.node.commit_index = last;
+            }
+            grp.apply_committed()?;
+            let log_len_before = grp.runtime.lock().unwrap().node.log.len();
+
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holder_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(None));
+            let holder_slot_hook = Arc::clone(&holder_slot);
+            let db_hook = Arc::clone(&db);
+            BEFORE_ANY_POLICY_READ_TEST_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+                    let handle = std::thread::spawn(move || {
+                        let _w = db_hook.inner.write().unwrap();
+                        let _ = locked_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_millis(600));
+                    });
+                    locked_rx.recv().unwrap();
+                    *holder_slot_hook.lock().unwrap() = Some(handle);
+                }));
+            });
+
+            let started = Instant::now();
+            let mut reached_log = false;
+            let res = grp.propose_cmd_local_within(
+                MultiRaftCmd::execute_ddl(0, format!("CREATE BRANCH b_{tag}"), Some("w".into())),
+                None,
+                None,
+                None,
+                Duration::from_millis(50),
+                &mut reached_log,
+                false,
+            );
+            let elapsed = started.elapsed();
+            let _ = release_tx.send(());
+            if let Some(handle) = holder_slot.lock().unwrap().take() {
+                let _ = handle.join();
+            }
+
+            assert!(
+                elapsed < Duration::from_millis(450),
+                "{tag}: propose_cmd_local_within waited {elapsed:?} instead of returning at 50ms catalog_deadline"
+            );
+            if level >= crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY {
+                let err = res.expect_err("level 3 must refuse retryably when engine lock stays held past catalog_deadline");
+                let msg = err.to_string();
+                assert!(
+                    matches!(err, DbError::ResourceExhausted(_))
+                        && msg.contains(CATALOG_CHANGE_NOT_APPLIED_MSG),
+                    "{tag}: expected retryable CATALOG_CHANGE_NOT_APPLIED_MSG, got: {err}"
+                );
+                assert_eq!(
+                    ProposeRefusalClass::of_refusal(&msg),
+                    Some(ProposeRefusalClass::Unavailable),
+                    "{tag}: refusal must be ProposeRefusalClass::Unavailable: {msg}"
+                );
+                assert_eq!(
+                    grp.runtime.lock().unwrap().node.log.len(),
+                    log_len_before,
+                    "{tag}: refused entry must not be appended"
+                );
+            } else {
+                let LocalProposeResult::Appended { index: idx, .. } = res? else {
+                    panic!("{tag}: expected leader append Ok below level 3");
+                };
+                let entry = grp
+                    .runtime
+                    .lock()
+                    .unwrap()
+                    .node
+                    .log
+                    .iter()
+                    .find(|e| e.index == idx)
+                    .cloned()
+                    .unwrap();
+                let parsed = json::parse(std::str::from_utf8(&entry.command).unwrap())?;
+                assert!(
+                    parsed.get(ANY_POLICY_ENVELOPE_KEY).is_none(),
+                    "{tag}: level 2 entry must have no any_policy key: {}",
+                    parsed.to_canonical_string()
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // Direct follower test exercising `is_any_policy_403` for `/api/v1/query`, `/`
+    // (with trailing line feed), and `/api/v1/branches` with `some_not_caller`,
+    // `is_locally_proposed = false`, no published refusal from the leader, and a store without
+    // any policy — both directly and after reopen with the entries still unapplied.
+    #[test]
+    fn any_policy_follower_http_403_records_without_leader_word_and_after_reopen() -> Result<()> {
+        let dir = sr_temp_dir("any_policy_http_403_follower");
+        let l3 = crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY;
+        let writer_rp = ReplicatedPrincipal {
+            actor: "w".into(),
+            resolved_role: Some("w".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+        let mk_entry = |index: u64, path: &str, body: &[u8], content_type: &str| {
+            RaftLogEntry {
+                index,
+                term: 1,
+                command: MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 1,
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    body_b64: base64_encode(body),
+                    headers: BTreeMap::from([("content-type".into(), content_type.into())]),
+                    auth_token: None,
+                    principal: Some(writer_rp.clone()),
+                }
+                .to_log_bytes_issued(
+                    l3,
+                    None,
+                    LogEnvelopeFlags {
+                        any_policy: Some(EntryAnyPolicy::SomeNotCaller),
+                        ..LogEnvelopeFlags::default()
+                    },
+                ),
+            }
+        };
+        let entries = vec![
+            mk_entry(
+                1,
+                "/api/v1/query",
+                br#"{"sql":"CREATE BRANCH b_403_query"}"#,
+                "application/json",
+            ),
+            mk_entry(2, "/", b"CREATE BRANCH b_403_ch", "text/plain"),
+            mk_entry(
+                3,
+                "/api/v1/branches",
+                br#"{"name":"b_403_rest"}"#,
+                "application/json",
+            ),
+        ];
+
+        // A. Direct follower apply (`is_locally_proposed = false`, no leader word, store has NO policy).
+        {
+            let sub = dir.join("direct");
+            let db = Arc::new(TrajectDb::open(DbConfig::new(sub.join("db")))?);
+            db.query("CREATE ROLE w WRITE API_KEY 'k_w'")?;
+            db.query("GRANT ALL ON * TO w")?;
+            assert!(
+                !db.inner.read().unwrap().has_any_policy_effective_raw()?,
+                "follower store must hold NO policies"
+            );
+            let grp = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                HashMap::from([(1u64, "127.0.0.1:1".to_string())]),
+                sub.join("raft"),
+                db.clone(),
+            ))?;
+            grp.runtime.lock().unwrap().active_apply_level = l3;
+
+            for (i, entry) in entries.iter().enumerate() {
+                let (out, _) = grp.apply_single_entry_with_replay_hint(entry, false, false)?;
+                let resp = out
+                    .http_response
+                    .as_ref()
+                    .expect("ApplyLocalHttpWrite must record an HTTP response");
+                assert_eq!(
+                    resp.0, 403,
+                    "entry {}: expected recorded HTTP 403, got {} {:?}",
+                    i + 1,
+                    resp.0,
+                    String::from_utf8_lossy(&resp.1)
+                );
+                if i == 1 {
+                    let body_str = String::from_utf8_lossy(&resp.1);
+                    assert!(
+                        body_str.ends_with('\n'),
+                        "POST / ClickHouse 403 body must include trailing line feed: {body_str:?}"
+                    );
+                }
+                assert!(
+                    grp.apply_halted_index().is_none(),
+                    "entry {}: follower must not halt",
+                    i + 1
+                );
+            }
+            for br in ["b_403_query", "b_403_ch", "b_403_rest"] {
+                assert!(
+                    !db.list_branches(None).iter().any(|b| b.name == br),
+                    "refused branch {br} must not exist"
+                );
+            }
+        }
+
+        // B. Reopen follower with the 3 entries already persisted in its Raft log (not yet applied),
+        //    zero leader refusal records, and store without any policy -> `apply_committed` records
+        //    all three 403s and never halts.
+        {
+            let sub = dir.join("reopen");
+            let db_dir = sub.join("db");
+            let raft_dir = sub.join("raft");
+            let peers = HashMap::from([(1u64, "127.0.0.1:1".to_string())]);
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+                db.query("CREATE ROLE w WRITE API_KEY 'k_w'")?;
+                db.query("GRANT ALL ON * TO w")?;
+                let mut cfg =
+                    ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers.clone(), &raft_dir, db.clone());
+                cfg.snapshot_threshold = 0;
+                let grp = ShardRaftGroup::open(cfg)?;
+                persist_apply_level(&raft_dir, l3)?;
+                grp.runtime.lock().unwrap().active_apply_level = l3;
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: entries.clone(),
+                    leader_commit: 3,
+                };
+                let (resp, _) = grp.handle_append_entries_deferred(&ae)?;
+                assert!(resp.success);
+                assert_eq!(grp.last_applied_index(), 0, "entries must still be unapplied before reopen");
+            }
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            assert!(
+                !db.inner.read().unwrap().has_any_policy_effective_raw()?,
+                "reopened follower store must hold NO policies"
+            );
+            let mut cfg = ShardRaftConfig::new(0, 2, "127.0.0.1:0", peers, &raft_dir, db.clone());
+            cfg.snapshot_threshold = 0;
+            let grp = ShardRaftGroup::open(cfg)?;
+            assert_eq!(grp.last_applied_index(), 0, "entries must still be unapplied right after reopen");
+            let hb = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 3,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: 3,
+            };
+            let (resp, _) = grp.handle_append_entries_deferred(&hb)?;
+            assert!(resp.success);
+            grp.apply_committed()?;
+            assert_eq!(grp.last_applied_index(), 3, "reopened follower must apply all 3 refused entries");
+            assert!(
+                grp.apply_halted_index().is_none(),
+                "reopened follower must not halt on any_policy 403 entries"
+            );
+            for idx in 1..=3u64 {
+                let rt = grp.runtime.lock().unwrap();
+                let cached = rt
+                    .applied_http_responses
+                    .get(&idx)
+                    .expect("expected recorded HTTP response on reopened follower");
+                assert_eq!(cached.0, 403, "reopened entry {idx} must record HTTP 403");
+                if idx == 2 {
+                    let body_str = String::from_utf8_lossy(&cached.1);
+                    assert!(
+                        body_str.ends_with('\n'),
+                        "reopened POST / ClickHouse 403 body must include trailing line feed: {body_str:?}"
+                    );
+                }
+            }
+            for br in ["b_403_query", "b_403_ch", "b_403_rest"] {
+                assert!(
+                    !db.list_branches(None).iter().any(|b| b.name == br),
+                    "reopened refused branch {br} must not exist"
+                );
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);

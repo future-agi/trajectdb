@@ -63919,6 +63919,14 @@ fn legacy_admin_dict_has_ambiguous_rls(db: &TrajectDb, target_tbl: &str) -> Resu
         match guard.get_role_effective(&p.role_name)? {
             Some(role) if role.is_superuser => continue,
             Some(role) if !role.can_admin => continue,
+            None if skip_oidc_rls
+                && p.role_name
+                    .as_bytes()
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"oidc_")) =>
+            {
+                continue;
+            }
             Some(_) | None => return Ok(true),
         }
     }
@@ -95661,6 +95669,7 @@ fn try_execute_vectorized_ctseg_join_agg(
             let legacy_epoch =
                 crate::cluster::apply_level::capture_legacy_epoch_datetime_compare();
             let fwd_level = crate::cluster::apply_level::forwarded_apply_level();
+            let any_policy = crate::cluster::multi_raft::current_raft_apply_any_policy();
             let nf_legacy = crate::cluster::apply_level::non_finite_float_legacy();
             let legacy_array_temporal = array_temporal_norm_legacy_to_pin();
             let join_legacy = join_exact_int_agg_legacy();
@@ -95704,6 +95713,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                                                                 crate::cluster::apply_level::with_forwarded_apply_level(
                                                                     fwd_level,
                                                                     || {
+                                                                        let _any_policy_guard =
+                                                                            crate::cluster::multi_raft::ScopedRaftApplyAnyPolicy::enter(
+                                                                                any_policy,
+                                                                            );
                                                                         with_join_exact_int_agg_legacy(
                                                                             join_legacy,
                                                                             || {
@@ -157364,6 +157377,45 @@ mod tests {
                     "at apply level 3, oidc_rls_* must be skipped in legacy_admin_dict_has_ambiguous_rls"
                 );
             }
+        });
+        // Admin-named policy on a missing `oidc_*` role must also be skipped at level 3
+        // (while staying ambiguous outside apply and at levels 1/2), whereas a missing non-`oidc_`
+        // role stays ambiguous even at level 3.
+        db.query("DROP POLICY oidc_rls_deadbeef").unwrap();
+        db.query("CREATE POLICY admin_pol_oidc ON my_tbl FOR oidc_writer_112233 USING (tenant_id = 'acme')")
+            .unwrap();
+        assert!(
+            legacy_admin_dict_has_ambiguous_rls(&db, "my_tbl").unwrap(),
+            "outside Raft apply, admin policy on missing oidc_* role remains ambiguous"
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 8, || {
+            for lvl in [1u32, 2u32] {
+                let _s = crate::cluster::apply_level::ApplyLevelScope::enter(lvl);
+                assert!(
+                    legacy_admin_dict_has_ambiguous_rls(&db, "my_tbl").unwrap(),
+                    "at apply level {lvl}, admin policy on missing oidc_* role must remain ambiguous"
+                );
+            }
+            {
+                let _s = crate::cluster::apply_level::ApplyLevelScope::enter(
+                    crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY,
+                );
+                assert!(
+                    !legacy_admin_dict_has_ambiguous_rls(&db, "my_tbl").unwrap(),
+                    "at apply level 3, missing oidc_* role must be treated as non-admin"
+                );
+            }
+        });
+        db.query("CREATE POLICY admin_pol_regular ON my_tbl FOR deleted_regular_admin USING (tenant_id = 'acme')")
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 9, || {
+            let _s = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_ANY_POLICY_IN_ENTRY,
+            );
+            assert!(
+                legacy_admin_dict_has_ambiguous_rls(&db, "my_tbl").unwrap(),
+                "at apply level 3, missing non-oidc_* role must remain ambiguous"
+            );
         });
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -4562,8 +4562,13 @@ impl PolicyOnLeaderCluster {
             Some(payload.as_bytes()),
         )
         .expect("mcp post");
-        let is_error = json::parse(&resp)
-            .ok()
+        let parsed = json::parse(&resp).ok();
+        assert!(
+            parsed.as_ref().and_then(|v| v.get("error")).is_none(),
+            "unexpected JSON-RPC transport/guard error from /mcp: {resp}"
+        );
+        let is_error = parsed
+            .as_ref()
             .and_then(|v| v.get("result")?.get("isError")?.as_bool())
             .unwrap_or(false);
         (st, is_error, resp)
@@ -4578,7 +4583,12 @@ impl PolicyOnLeaderCluster {
         body: &[u8],
     ) -> (u16, String) {
         let mut hdr_map = BTreeMap::new();
-        hdr_map.insert("content-type".into(), JsonValue::String("application/json".into()));
+        let default_ct = if path == "/" {
+            "text/plain"
+        } else {
+            "application/json"
+        };
+        hdr_map.insert("content-type".into(), JsonValue::String(default_ct.into()));
         for (k, v) in headers {
             hdr_map.insert(k.to_ascii_lowercase(), JsonValue::String((*v).into()));
         }
@@ -4625,26 +4635,6 @@ impl PolicyOnLeaderCluster {
             }
             return (st, resp);
         }
-    }
-
-    fn mcp_query_via_raft(&self, headers: &[(&str, &str)], sql: &str) -> (u16, bool, String) {
-        let mut args = BTreeMap::new();
-        args.insert("query".into(), JsonValue::String(sql.into()));
-        let mut params = BTreeMap::new();
-        params.insert("name".into(), JsonValue::String("trajectdb_query_sql".into()));
-        params.insert("arguments".into(), JsonValue::Object(args));
-        let mut body = BTreeMap::new();
-        body.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
-        body.insert("id".into(), JsonValue::Int(1));
-        body.insert("method".into(), JsonValue::String("tools/call".into()));
-        body.insert("params".into(), JsonValue::Object(params));
-        let payload = JsonValue::Object(body).to_canonical_string();
-        let (st, resp) = self.propose_http_write("POST", "/mcp", headers, payload.as_bytes());
-        let is_error = json::parse(&resp)
-            .ok()
-            .and_then(|v| v.get("result")?.get("isError")?.as_bool())
-            .unwrap_or(false);
-        (st, is_error, resp)
     }
 
     fn normalized_branches(&self, shard_idx: usize, admin_hdrs: &[(&str, &str)]) -> Vec<String> {
@@ -4752,6 +4742,12 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
             "CREATE TABLE t (id String) ENGINE = MergeTree ORDER BY id",
         );
         assert_eq!(st, 200, "{tag}: CREATE TABLE t failed: {b}");
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            "CREATE TABLE t_plain (id String) ENGINE = MergeTree ORDER BY id",
+        );
+        assert_eq!(st, 200, "{tag}: CREATE TABLE t_plain failed: {b}");
 
         let seed_tid = "0102030405060708090a0b0c0d0e0f10";
         let (st, b) = http_req(
@@ -4776,6 +4772,14 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
             ),
         );
         assert_eq!(st, 200, "{tag}: seed t failed: {b}");
+        let (st, b) = sql_exec(
+            &cluster.coord_addr,
+            &w_hdrs,
+            &format!(
+                "INSERT INTO t_plain (id) VALUES ('{seed_tid}'), ('keep_row')"
+            ),
+        );
+        assert_eq!(st, 200, "{tag}: seed t_plain failed: {b}");
 
         // Prepare statements as `w` BEFORE the policy is placed so EXECUTE forms work cleanly.
         let (st, b) = sql_exec(
@@ -4799,7 +4803,7 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
         let (st, b) = sql_exec(
             &cluster.coord_addr,
             &w_hdrs,
-            "PREPARE p_del_plain AS DELETE FROM t WHERE id IN (SELECT trace_id FROM spans)",
+            "PREPARE p_del_plain AS DELETE FROM t_plain WHERE id IN (SELECT trace_id FROM spans)",
         );
         assert_eq!(st, 200, "{tag}: PREPARE p_del_plain failed: {b}");
 
@@ -4934,6 +4938,15 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
         let (st, is_err, b) = cluster.mcp_query(&w_hdrs, "CREATE BRANCH alt_mcp");
         assert_eq!(st, 200, "{tag} CREATE BRANCH MCP HTTP status: {st} {b}");
         assert_eq!(is_err, expect_refused, "{tag} CREATE BRANCH MCP isError: {b}");
+        // Direct-to-leader `POST /` (sent directly to the shard leader without coordinator rewrite).
+        let (st, b) =
+            cluster.propose_http_write("POST", "/", &w_hdrs, b"CREATE BRANCH alt_ch_dir");
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE BRANCH direct POST /: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE BRANCH direct POST /: {st} {b}");
+        }
+
 
         // Case 3: CREATE MATERIALIZED VIEW across `/api/v1/query`, `POST /`, EXECUTE, ExecuteDdl, MCP.
         let mv_sql = |name: &str| {
@@ -4975,6 +4988,18 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
         let (st, is_err, b) = cluster.mcp_query(&w_hdrs, &mv_sql("mv_mcp"));
         assert_eq!(st, 200, "{tag} CREATE MV MCP HTTP status: {st} {b}");
         assert_eq!(is_err, expect_refused, "{tag} CREATE MV MCP isError: {b}");
+        let (st, b) = cluster.propose_http_write(
+            "POST",
+            "/",
+            &w_hdrs,
+            mv_sql("mv_ch_dir").as_bytes(),
+        );
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} CREATE MV direct POST /: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} CREATE MV direct POST /: {st} {b}");
+        }
+
 
         // Case 4: DELETE FROM t WHERE id IN (SELECT trace_id FROM spans) with X-TrajectDB-Branch: b1
         // over HTTP, and `FROM spans BRANCH b1` over `POST /`, EXECUTE, ExecuteDdl, MCP.
@@ -5018,21 +5043,65 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
         let (st, is_err, b) = cluster.mcp_query(&w_hdrs, del_br_sql);
         assert_eq!(st, 200, "{tag} Case 4 MCP BRANCH b1 HTTP status: {st} {b}");
         assert_eq!(is_err, expect_refused, "{tag} Case 4 MCP BRANCH b1 isError: {b}");
+        let (st, b) = cluster.propose_http_write("POST", "/", &w_hdrs, del_br_sql.as_bytes());
+        if expect_refused {
+            assert_eq!(st, 403, "{tag} Case 4 direct POST / BRANCH b1: {st} {b}");
+        } else {
+            assert_eq!(st, 200, "{tag} Case 4 direct POST / BRANCH b1: {st} {b}");
+        }
 
-        // Must pass before and after: case 4 with the header as EXECUTE, ExecuteDdl and MCP -> 200.
+
+        // Compare `t` directly across all 3 servers BEFORE any plain DELETEs run!
+        cluster.assert_healthy_no_stop(&format!("{tag}_after_case4_branch_deletes"));
+        let t_per_node: Vec<Vec<String>> = (0..3)
+            .map(|idx| {
+                query_sorted_rows(&cluster.http_addrs[idx], &admin_hdrs, "SELECT id FROM t ORDER BY id")
+            })
+            .collect();
+        assert!(
+            t_per_node.iter().all(|r| r == &t_per_node[0]),
+            "{tag}: `t` diverged right after branch-scoped DELETEs: {t_per_node:?}"
+        );
+        let expected_t_rows = if expect_refused { 2 } else { 1 };
+        assert_eq!(
+            t_per_node[0].len(),
+            expected_t_rows,
+            "{tag}: expected {expected_t_rows} row(s) in `t` right after branch-scoped DELETEs, got {:?}",
+            t_per_node[0]
+        );
+        assert_eq!(
+            t_per_node[0].iter().any(|r| r.contains(seed_tid)),
+            expect_refused,
+            "{tag}: seed row presence in `t` must match expect_refused={expect_refused}: {:?}",
+            t_per_node[0]
+        );
+
+        // Must pass before and after (on separate table `t_plain` so `t` stays untouched):
+        // EXECUTE with the header (prepared SQL has no BRANCH), plain ExecuteDdl, and plain MCP
+        // stay 200; MCP with X-TrajectDB-Branch through the coordinator forwards the header to
+        // `/api/v1/query` and matches `expect_refused`.
         let (st, b) = sql_exec(&cluster.coord_addr, &w_branch_hdrs, "EXECUTE p_del_plain");
         assert_eq!(st, 200, "{tag} Case 4 header EXECUTE must stay 200: {st} {b}");
         let (st, b) = cluster.propose_execute_ddl(
-            "DELETE FROM t WHERE id IN (SELECT trace_id FROM spans)",
+            "DELETE FROM t_plain WHERE id IN (SELECT trace_id FROM spans)",
             &caller_low,
         );
         assert_eq!(st, 200, "{tag} Case 4 plain ExecuteDdl must stay 200: {st} {b}");
-        let (st, is_err, b) = cluster.mcp_query_via_raft(
+        let (st, is_err, b) = cluster.mcp_query(
+            &w_hdrs,
+            "DELETE FROM t_plain WHERE id IN (SELECT trace_id FROM spans)",
+        );
+        assert_eq!(st, 200, "{tag} Case 4 plain MCP HTTP status: {st} {b}");
+        assert!(!is_err, "{tag} Case 4 plain MCP must stay non-error: {b}");
+        let (st, is_err, b) = cluster.mcp_query(
             &w_branch_hdrs,
             "DELETE FROM t WHERE id IN (SELECT trace_id FROM spans)",
         );
         assert_eq!(st, 200, "{tag} Case 4 header MCP HTTP status: {st} {b}");
-        assert!(!is_err, "{tag} Case 4 header MCP must stay non-error: {b}");
+        assert_eq!(
+            is_err, expect_refused,
+            "{tag} Case 4 header MCP via coordinator isError: {b}"
+        );
 
         // Extra statements: DIFF BRANCH main VS b1, PROVE TRACE, EXPLAIN CREATE BRANCH x, PROMOTE TO DATASET.
         let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, "DIFF BRANCH main VS b1");
@@ -5075,6 +5144,7 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
             "SHOW BRANCHES",
             "SHOW VIEWS",
             "SELECT id FROM t ORDER BY id",
+            "SELECT id FROM t_plain ORDER BY id",
             "SELECT trace_id, action_type FROM computer_actions ORDER BY trace_id",
             "SELECT signal_id FROM rl_signals ORDER BY signal_id",
             "SELECT frame_id FROM sensor_frames ORDER BY frame_id",
@@ -5111,7 +5181,21 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
                         "{tag}: refused mv_* view stored: {:?}",
                         per_node[0]
                     );
-                } else if query != "SELECT id FROM t ORDER BY id" {
+                } else if query == "SELECT id FROM t ORDER BY id" {
+                    assert_eq!(
+                        per_node[0].len(),
+                        2,
+                        "{tag}: refused DELETEs must leave both rows in `t`: {:?}",
+                        per_node[0]
+                    );
+                } else if query == "SELECT id FROM t_plain ORDER BY id" {
+                    assert_eq!(
+                        per_node[0].len(),
+                        1,
+                        "{tag}: plain DELETEs must remove seed_tid from `t_plain`: {:?}",
+                        per_node[0]
+                    );
+                } else {
                     assert!(
                         per_node[0].is_empty(),
                         "{tag}: refused REST row stored for `{query}`: {:?}",
@@ -5119,7 +5203,14 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
                     );
                 }
             } else if query == "SHOW BRANCHES" {
-                for bn in ["alt_q", "alt_ch", "alt_exec", "alt_ddl", "alt_mcp"] {
+                for bn in [
+                    "alt_q",
+                    "alt_ch",
+                    "alt_ch_dir",
+                    "alt_exec",
+                    "alt_ddl",
+                    "alt_mcp",
+                ] {
                     assert!(
                         per_node[0].iter().any(|r| r.contains(bn)),
                         "{tag}: expected branch {bn} everywhere: {:?}",
@@ -5127,14 +5218,30 @@ fn test_11_policy_only_on_leader_matrix_and_mixed_case_role() {
                     );
                 }
             } else if query == "SHOW VIEWS" {
-                for mvn in ["mv_q", "mv_ch", "mv_exec", "mv_ddl", "mv_mcp"] {
+                for mvn in [
+                    "mv_q",
+                    "mv_ch",
+                    "mv_ch_dir",
+                    "mv_exec",
+                    "mv_ddl",
+                    "mv_mcp",
+                ] {
                     assert!(
                         per_node[0].iter().any(|r| r.contains(mvn)),
                         "{tag}: expected MV {mvn} everywhere: {:?}",
                         per_node[0]
                     );
                 }
-            } else if query != "SELECT id FROM t ORDER BY id" {
+            } else if query == "SELECT id FROM t ORDER BY id"
+                || query == "SELECT id FROM t_plain ORDER BY id"
+            {
+                assert_eq!(
+                    per_node[0].len(),
+                    1,
+                    "{tag}: allowed DELETEs must leave only keep_row in `{query}`: {:?}",
+                    per_node[0]
+                );
+            } else {
                 assert!(
                     !per_node[0].is_empty(),
                     "{tag}: expected REST row everywhere for `{query}`"
@@ -5207,21 +5314,88 @@ fn test_12_policy_only_on_leader_failover_restart_migrations_and_redrop_oidc() {
     assert_eq!(st, 403, "migration CREATE POLICY + REFRESH expected 403, got {st}: {b}");
     cluster.assert_healthy_no_stop("after_mig_create_refresh");
 
-    // Clean up durable `p` if present, then place an OIDC policy on the leader only.
-    let _ = sql_exec(&cluster.coord_addr, &admin_hdrs, "DROP POLICY IF EXISTS p");
-    let li = cluster.leader_idx();
+    // Clean up durable `p`, then place an OIDC policy on the leader ONLY and verify via SHOW POLICIES.
+    let (st, b) = sql_exec(&cluster.coord_addr, &admin_hdrs, "DROP POLICY p");
+    assert_eq!(st, 200, "DROP POLICY p failed: {st} {b}");
+    cluster.assert_healthy_no_stop("after_drop_policy_p");
+    let old_leader = cluster.leader_idx();
+    let followers = cluster.follower_indices();
     let acme_auth = cluster.tenant_auth("acme@pol.local", "acme");
-    cluster.sign_in_read_on(li, &acme_auth);
+    cluster.sign_in_read_on(old_leader, &acme_auth);
+    let leader_pols = query_sorted_rows(&cluster.http_addrs[old_leader], &admin_hdrs, "SHOW POLICIES");
+    assert_eq!(
+        leader_pols.len(),
+        1,
+        "leader must hold exactly 1 OIDC policy: {leader_pols:?}"
+    );
+    for &fi in &followers {
+        let f_pols = query_sorted_rows(&cluster.http_addrs[fi], &admin_hdrs, "SHOW POLICIES");
+        assert!(
+            f_pols.is_empty(),
+            "follower {fi} must hold 0 policies before failover test: {f_pols:?}"
+        );
+    }
 
-    // 2. Leader is lost after commit (propose refused entry, kill leader, restart a follower with
-    //    the entry in its log): NO server stops!
+    // 2. Leader is lost after commit: take `f_down` offline before the refused write commits on
+    //    `old_leader` + `f_alive`, kill `old_leader` immediately so `f_down` NEVER hears from
+    //    `old_leader`, then bring `f_down` back while `old_leader` is STILL dead. Neither
+    //    `f_alive` nor `f_down` holds any policy or leader refusal record; `f_down` must apply
+    //    the entry solely from `any_policy: some_not_caller` without halting or snapshot copy!
+    let f_alive = followers[0];
+    let f_down = followers[1];
+    cluster.shards[f_down].kill_now();
     let (st, b) = sql_exec(&cluster.coord_addr, &w_hdrs, "CREATE BRANCH alt_before_kill");
     assert_eq!(st, 403, "refused CREATE BRANCH before leader kill: {st} {b}");
-    let old_leader = cluster.leader_idx();
-    let victim_follower = cluster.follower_indices()[0];
-    // Kill the leader immediately and restart the follower with the committed entry in its log.
+    let refused_ci = raft_group_status_json(&cluster.raft_addrs[old_leader], 0)
+        .and_then(|v| v.get("commit_index").and_then(JsonValue::as_i64))
+        .expect("leader commit_index after refused CREATE BRANCH");
+    assert!(refused_ci > 0, "expected positive commit_index");
+
+    // Kill the old leader BEFORE bringing `f_down` back so `old_leader` can never send a
+    // shared refusal to `f_down`.
     cluster.shards[old_leader].kill_now();
-    cluster.restart_shard(victim_follower);
+    cluster.restart_shard(f_down);
+    let failover_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let st_a = raft_group_status_json(&cluster.raft_addrs[f_alive], 0);
+        let st_d = raft_group_status_json(&cluster.raft_addrs[f_down], 0);
+        if let (Some(a), Some(d)) = (st_a.as_ref(), st_d.as_ref()) {
+            let has_leader = a.get("role").and_then(JsonValue::as_str) == Some("LEADER")
+                || d.get("role").and_then(JsonValue::as_str) == Some("LEADER");
+            let a_ok = a.get("last_applied").and_then(JsonValue::as_i64).unwrap_or(0) >= refused_ci;
+            let d_ok = d.get("last_applied").and_then(JsonValue::as_i64).unwrap_or(0) >= refused_ci;
+            if has_leader && a_ok && d_ok {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < failover_deadline,
+            "timed out waiting for f_alive({f_alive}) + f_down({f_down}) to elect leader and apply refused_ci={refused_ci}; st_a={st_a:?}, st_d={st_d:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    for (label, idx) in [("f_alive", f_alive), ("f_down", f_down)] {
+        let (rz, rz_body) =
+            http_req(&cluster.http_addrs[idx], "GET", "/readyz", &[], None).expect("readyz");
+        assert_eq!(
+            rz, 200,
+            "{label} halted (/readyz={rz}) applying refused entry with old_leader dead: {rz_body}"
+        );
+        let st = raft_group_status_json(&cluster.raft_addrs[idx], 0).expect("survivor status");
+        assert!(
+            st.get("last_apply_error").is_none(),
+            "{label} has last_apply_error with old_leader dead: {}",
+            st.to_canonical_string()
+        );
+        assert_eq!(
+            st.get("snapshot_index").and_then(JsonValue::as_i64),
+            Some(0),
+            "{label} triggered snapshot copy applying refused entry with old_leader dead: {}",
+            st.to_canonical_string()
+        );
+    }
+
+    // Now also restart `old_leader` and verify all 3 servers are healthy at level 3.
     cluster.restart_shard(old_leader);
     cluster.wait_ready_l3();
     cluster.assert_healthy_no_stop("after_leader_kill_and_follower_restart");

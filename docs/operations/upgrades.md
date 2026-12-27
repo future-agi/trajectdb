@@ -67,7 +67,7 @@ Record the binary digest, command flags, replication membership, table counts an
 **Apply level 3 rules** (one per line, sorted alphabetically by constant name):
 
 - `LEVEL_ANALYZE_TABLE_SCOPED_ROLE`: caller-role scoped `ANALYZE TABLE` parsing, grants, scan execution, `table_stats` policy checks, and policy-bound `LISTEN` refusals.
-- `LEVEL_ANY_POLICY_IN_ENTRY`: stamping the leader's row-policy existence state (`none`, `some`, or `some_not_caller`) into non-migration `execute_ddl` and `apply_local_http_write` envelopes, applying `has_any_policy_effective` from that scoped value (temporarily clearing it when refreshing a materialized view owned by another role), classifying matching `some_not_caller` refusals as deterministic entry outcomes, and ignoring `oidc_rls_*` policies in `legacy_admin_dict_has_ambiguous_rls`.
+- `LEVEL_ANY_POLICY_IN_ENTRY`: stamping the leader's row-policy existence state (`none`, `some`, or `some_not_caller`) into non-migration `execute_ddl` and `apply_local_http_write` envelopes, applying `has_any_policy_effective` from that scoped value (temporarily clearing it when refreshing a materialized view owned by another role), classifying matching `some_not_caller` refusals as deterministic entry outcomes, and ignoring `oidc_rls_*` policies and policies on missing `oidc_*` roles in `legacy_admin_dict_has_ambiguous_rls`.
 - `LEVEL_AUDIO_CEIL_END_MS`: ceiling audio chunk `end_ms` inference.
 - `LEVEL_AUDIO_PCM_ALIASES`: PCM16 audio codec alias ingestion.
 - `LEVEL_BOOL_IDENTITY_LITERAL_FOLD`: preserving boolean evaluation on `true AND <literal>` / `false OR <literal>` folds.
