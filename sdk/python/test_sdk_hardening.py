@@ -2962,6 +2962,151 @@ else:
             finally:
                 os.chdir(orig_cwd)
 
+    def test_rlvr_multirank_joined_file_reads_from_start_and_rejects_midfile_resume(self):
+        def make_frame(rank: int, seq: int) -> bytes:
+            raw = struct.pack("<4q", rank, seq, rank * 10 + seq, 99)
+            return dlp.encode_dlpack_stream_frame(
+                [("tokens", dlp.DLDataType(dlp.KDL_INT, 64, 1), (4,), raw)],
+                epoch=0,
+                rank=rank,
+                world_size=2,
+                batch_seq=seq,
+                flags=dlp.TDBDL1_FLAG_CRC32C,
+            )
+
+        r0_frames = [make_frame(0, seq) for seq in range(4)]
+        r1_frames = [make_frame(1, seq) for seq in range(4)]
+        concatenated = b"".join(r0_frames + r1_frames)
+        interleaved = b"".join(f for pair in zip(r0_frames, r1_frames) for f in pair)
+
+        expected_concat = [(0, s) for s in range(4)] + [(1, s) for s in range(4)]
+        expected_inter = [(r, s) for s in range(4) for r in (0, 1)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, payload, expected, stop_after in (
+                ("concatenated", concatenated, expected_concat, 5),
+                ("concatenated_early", concatenated, expected_concat, 2),
+                ("interleaved", interleaved, expected_inter, 3),
+            ):
+                with self.subTest(layout=name):
+                    path = Path(tmp) / f"{name}.tdbdl1"
+                    path.write_bytes(payload)
+
+                    # Reading from the start yields every frame exactly once.
+                    ds_full = dlp.TrajectDbRlvrIterableDataset(endpoint=str(path))
+                    got_full = []
+                    for batch in ds_full:
+                        got_full.append((batch.rank, batch.batch_seq))
+                        batch.release()
+                    self.assertEqual(got_full, expected)
+
+                    # Stopping mid-way, saving/loading state, and resuming raises ValueError.
+                    ds_partial = dlp.TrajectDbRlvrIterableDataset(endpoint=str(path))
+                    got_partial = []
+                    for batch in ds_partial:
+                        got_partial.append((batch.rank, batch.batch_seq))
+                        batch.release()
+                        if len(got_partial) == stop_after:
+                            break
+                    self.assertEqual(len(got_partial), stop_after)
+                    state = ds_partial.state_dict()
+
+                    ds_resumed = dlp.TrajectDbRlvrIterableDataset(endpoint=str(path))
+                    ds_resumed.load_state_dict(state)
+                    with self.assertRaises(ValueError) as ctx:
+                        for batch in ds_resumed:
+                            batch.release()
+                    self.assertIn("multiple ranks", str(ctx.exception))
+
+            # Single-rank file read with world_size=1 still resumes mid-file cleanly.
+            single_path = Path(tmp) / "rank0_only.tdbdl1"
+            single_path.write_bytes(b"".join(r0_frames))
+            ds_s1 = dlp.TrajectDbRlvrIterableDataset(endpoint=str(single_path))
+            first_half = []
+            for batch in ds_s1:
+                first_half.append((batch.rank, batch.batch_seq))
+                batch.release()
+                if len(first_half) == 2:
+                    break
+            ds_s2 = dlp.TrajectDbRlvrIterableDataset(endpoint=str(single_path))
+            ds_s2.load_state_dict(ds_s1.state_dict())
+            second_half = []
+            for batch in ds_s2:
+                second_half.append((batch.rank, batch.batch_seq))
+                batch.release()
+            self.assertEqual(first_half + second_half, [(0, 0), (0, 1), (0, 2), (0, 3)])
+
+    def test_atexit_user_close_registered_before_client_flushes_all_spans_beyond_5s(self):
+        received = []
+        lock = threading.Lock()
+
+        class SlowPerSpanHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length else b"{}"
+                time.sleep(0.5)
+                data = json.loads(raw.decode("utf-8"))
+                with lock:
+                    received.extend(s["name"] for s in data.get("spans", []))
+                body = b'{"ingested":1}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, thr, url = _start_server(SlowPerSpanHandler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_file = Path(tmp) / "close_report.json"
+                err_file = Path(tmp) / "export_error.json"
+                code = (
+                    f"import atexit, json, sys; sys.path.insert(0, {str(SDK_DIR)!r})\n"
+                    "import trajectdb\n"
+                    f"out_path = {str(out_file)!r}\n"
+                    f"err_path = {str(err_file)!r}\n"
+                    "client = None\n"
+                    "bp = None\n"
+                    "def _on_err(batch, exc):\n"
+                    "    with open(err_path, 'w', encoding='utf-8') as f:\n"
+                    "        json.dump({'count': len(batch), 'exc': type(exc).__name__}, f)\n"
+                    "def _cleanup():\n"
+                    "    if client is not None:\n"
+                    "        client.close(timeout=60)\n"
+                    "        with open(out_path, 'w', encoding='utf-8') as f:\n"
+                    "            json.dump({\n"
+                    "                'exported_spans': bp.exported_spans,\n"
+                    "                'failed_spans': client.failed_spans,\n"
+                    "                'bp_failed_spans': bp.failed_spans,\n"
+                    "            }, f)\n"
+                    "atexit.register(_cleanup)\n"
+                    f"client = trajectdb.TrajectClient({url!r}, batch_export=True, batch_size=1, "
+                    "batch_flush_secs=60.0, max_retries=0, on_export_error=_on_err)\n"
+                    "bp = client.batch_processor\n"
+                    "for i in range(14):\n"
+                    "    bp.enqueue({'trace_id': 'e' * 32, 'span_id': f'{i:016x}', 'name': f'slow_{i}'})\n"
+                )
+                t0 = time.monotonic()
+                proc = subprocess.run(
+                    [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertGreaterEqual(elapsed, 6.5)
+                self.assertTrue(out_file.is_file(), "registered close(timeout=60) did not run")
+                self.assertFalse(err_file.exists(), "on_export_error must not fire when close() sends all spans")
+                report = json.loads(out_file.read_text(encoding="utf-8"))
+                self.assertEqual(report["exported_spans"], 14)
+                self.assertEqual(report["failed_spans"], 0)
+                self.assertEqual(report["bp_failed_spans"], 0)
+                with lock:
+                    self.assertEqual(received, [f"slow_{i}" for i in range(14)])
+        finally:
+            _stop_server(srv, thr)
+
 
 if __name__ == "__main__":
     unittest.main()

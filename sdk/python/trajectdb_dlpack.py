@@ -2747,12 +2747,25 @@ class TrajectDbRlvrIterableDataset(_TorchIterableDataset):
         eff_rank: int = 0,
         eff_world: int = 1,
     ) -> Iterator[Any]:
-        resume_after = self._last_batch_seq
+        with self._state_lock:
+            resume_after = self._last_batch_seq
+        first_hdr: Optional[Tuple[int, int, int]] = None
         idx = 0
         for batch in iter_dlpack_stream_frames(stream_obj, verify_crc=self.verify_crc):
+            hdr_epoch = int(batch.epoch)
             hdr_rank = int(batch.rank)
             hdr_world = int(batch.world_size)
             if self.world_size == 1:
+                hdr_tuple = (hdr_epoch, hdr_rank, hdr_world)
+                if first_hdr is None:
+                    first_hdr = hdr_tuple
+                elif resume_after >= 0 and hdr_tuple != first_hdr:
+                    batch.release()
+                    raise ValueError(
+                        f"cannot resume mid-file over a TDBDL1 stream containing frames from "
+                        f"multiple ranks (first frame header (epoch, rank, world_size)={first_hdr}, "
+                        f"saw {hdr_tuple}); read each rank's file separately or start from the beginning"
+                    )
                 keep = (nworkers <= 1) or ((idx % nworkers) == wid)
             elif hdr_world == 1 and hdr_rank == 0:
                 if self.shard_by_rank:

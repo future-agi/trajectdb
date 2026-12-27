@@ -529,11 +529,24 @@ def _make_atexit_flusher(proc_ref: "weakref.ref[BatchSpanProcessor]") -> Callabl
         if proc is None:
             return
         try:
-            proc._flush_on_exit(timeout=5.0)
+            proc._flush_for_exit(timeout=5.0)
         except Exception:
             pass
 
     return _flush_on_exit
+
+
+def _finalize_live_batch_processors_on_exit() -> None:
+    with _LIVE_BATCH_PROCESSORS_LOCK:
+        procs = list(_LIVE_BATCH_PROCESSORS)
+    for proc in procs:
+        try:
+            proc._finalize_exit_leftovers()
+        except Exception:
+            pass
+
+
+atexit.register(_finalize_live_batch_processors_on_exit)
 
 
 _DEFAULT_MAX_BATCH_BYTES = 64 * 1024 * 1024
@@ -777,7 +790,7 @@ class BatchSpanProcessor:
                     self._wake_cond.wait(timeout=remaining)
             return self._drained_seq >= target_seq and not self._has_pending_locked()
 
-    def _flush_on_exit(self, timeout: float = 5.0) -> None:
+    def _flush_for_exit(self, timeout: float = 5.0) -> None:
         self._ensure_pid_current()
         deadline = time.monotonic() + max(0.0, float(timeout))
         while not self._stop.is_set():
@@ -792,6 +805,9 @@ class BatchSpanProcessor:
             if remaining <= 0.0:
                 break
             time.sleep(min(remaining, 0.05))
+
+    def _finalize_exit_leftovers(self) -> None:
+        self._ensure_pid_current()
         leftover: List[Dict[str, Any]] = []
         with self._state_lock:
             if self._stop.is_set():
@@ -820,6 +836,10 @@ class BatchSpanProcessor:
                 len(leftover),
             )
             self._notify_export_error(leftover, exc)
+
+    def _flush_on_exit(self, timeout: float = 5.0) -> None:
+        self._flush_for_exit(timeout=timeout)
+        self._finalize_exit_leftovers()
 
     def close(self, timeout: float = 10.0) -> None:
         """Stop the background exporter, flush within `timeout`, and guarantee thread exit."""
@@ -4202,12 +4222,16 @@ class _TorchTrajectoryDatasetBase:
     Queries with an explicit LIMIT or GROUP BY run once. With use_arrow=True and
     pyarrow installed the iterator consumes Arrow batches without adding a cursor.
 
-    Worker sharding across PyTorch DataLoader workers applies only when ``type(self)``
-    is ``TorchTrajectoryDataset`` itself (and ``get_worker_info().dataset is self``);
-    every subclass and wrapper receives all rows so custom ``worker_init_fn`` or
-    ``__iter__`` sharding is not divided twice. For ``GROUP BY``, ``LIMIT``, and
-    ``use_arrow=True`` queries with ``num_workers > 1``, worker 0 yields all rows and
-    other workers return before sending any query.
+    When combining with PyTorch's ``IterableDataset`` in multiple inheritance, list
+    ``TorchTrajectoryDataset`` first (``class X(TorchTrajectoryDataset, IterableDataset):``);
+    listing ``IterableDataset`` first raises ``TypeError`` at class definition time.
+    ``TorchTrajectoryDataset`` itself shards rows across PyTorch ``DataLoader`` workers
+    (only when ``type(self)`` is ``TorchTrajectoryDataset`` itself and
+    ``get_worker_info().dataset is self``); if you set ``sql`` in ``worker_init_fn``,
+    subclass it (``class MySpans(TorchTrajectoryDataset): pass``) so custom
+    ``worker_init_fn`` or ``__iter__`` sharding is not divided twice. For ``GROUP BY``,
+    ``LIMIT``, and ``use_arrow=True`` queries with ``num_workers > 1``, worker 0 yields
+    all rows and other workers return before sending any query.
     """
 
     def __init__(

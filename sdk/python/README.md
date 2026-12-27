@@ -46,7 +46,12 @@ Importing it needs no third-party package. Without PyTorch,
 `torch` extra (`python3 -m pip install './sdk/python[torch]'`) to pass it to a
 PyTorch `DataLoader`. With `ring_scope="global"` or `shard_by_rank=True`, ranks
 can end after different numbers of batches; use PyTorch DDP's `join()` context
-manager.
+manager. For `TorchTrajectoryDataset`, list `TorchTrajectoryDataset` first when
+combining it with PyTorch's `IterableDataset` in multiple inheritance
+(`class X(TorchTrajectoryDataset, IterableDataset):`), since the reverse order
+raises `TypeError` at class definition time. `TorchTrajectoryDataset` itself
+shards rows across `DataLoader` workers; if you set `sql` in `worker_init_fn`,
+subclass it (`class MySpans(TorchTrajectoryDataset): pass`).
 
 <!-- illustrative -->
 ```python
