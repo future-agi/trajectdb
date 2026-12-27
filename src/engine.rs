@@ -10130,11 +10130,7 @@ impl TrajectDb {
                         &wal_end.to_string(),
                     );
                 }
-            } else if rebuild_views && !read_only && stale_rollup_fed_lsn > 0 {
-                wal.fast_forward_lsn(stale_rollup_fed_lsn);
             }
-        } else if !read_only && stale_rollup_fed_lsn > 0 {
-            wal.fast_forward_lsn(stale_rollup_fed_lsn);
         }
         drop(_legacy_eqver_view_replay_guard);
 

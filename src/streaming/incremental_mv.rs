@@ -5557,6 +5557,10 @@ impl IncrementalRollupEngine {
     /// cannot be read at load makes the view refuse reads until it is rebuilt. A save that
     /// fails before its snapshot is in place removes the pages it wrote, and each view lists
     /// the pages of the snapshot on disk again.
+    ///
+    /// An optional `RPOS01` section follows `RAGP01` (or `RLWW03` when no view uses aggregate
+    /// pages), storing one `u64` fed WAL LSN per view; it is written only when at least one
+    /// view has a position above 0, and `v1.13.2` does not read it.
     pub fn save_snapshot(&self, path: &Path, keyring: Option<&KeyRing>) -> Result<()> {
         self.save_snapshot_with_caps(
             path,

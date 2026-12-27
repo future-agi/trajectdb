@@ -1992,3 +1992,68 @@ fn two_part_span_during_fill_keeps_first_part_model_across_modes() {
         }
     }
 }
+
+#[test]
+fn rollup_rebuild_marker_with_truncated_wal_keeps_view_matching_table() {
+    let dir = Directory::new("rebuild_marker_truncated_wal");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.query("CREATE ROLLUP VIEW v1 BUCKET 60s METRICS COUNT")
+            .unwrap();
+        let initial: Vec<Span> = (1..=10u64)
+            .map(|i| two_part_hll_span(&format!("{:016x}", 0x20_000 + i), BASE_NS + 1_000, "u1", 0.0))
+            .collect();
+        db.ingest_spans(initial).unwrap();
+        db.query("CREATE ROLLUP VIEW v2 BUCKET 60s METRICS COUNT")
+            .unwrap();
+        // Hard stop (drop without flushing).
+    }
+    // Place the rebuild marker and truncate the WAL files to 0 bytes.
+    std::fs::write(dir.0.join("span_views.pending"), b"1").unwrap();
+    let wal_dir = dir.0.join("wal");
+    if wal_dir.is_dir() {
+        for entry in std::fs::read_dir(&wal_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&path)
+                    .unwrap();
+            }
+        }
+    }
+
+    // Open (rebuilds views), hard stop.
+    {
+        let _db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    }
+    // Open, ingest 5 spans, hard stop.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let more: Vec<Span> = (1..=5u64)
+            .map(|i| two_part_hll_span(&format!("{:016x}", 0x30_000 + i), BASE_NS + 1_000, "u2", 0.0))
+            .collect();
+        db.ingest_spans(more).unwrap();
+    }
+    // Open again: both rollup views must match the table count (5).
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let table_count = db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(table_count, 5, "table must contain the 5 spans ingested after rebuild");
+    for view in ["v1", "v2"] {
+        let qr = db
+            .query(&format!("SELECT count FROM rollup('{view}')"))
+            .unwrap();
+        let view_count: i64 = qr
+            .rows
+            .iter()
+            .filter_map(|r| r[0].as_i64())
+            .sum();
+        assert_eq!(
+            view_count, table_count,
+            "rollup view {view} count must equal table count after rebuild + truncated WAL"
+        );
+    }
+}
