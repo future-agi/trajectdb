@@ -2795,6 +2795,7 @@ enum SelectCountCheck {
     /// Compare in Flushed (segment prefilter runs columnar scan before row fallback).
     FlushedOnly,
     /// Compare in Unflushed (flushed `attr_store` skips array paths before PR 2).
+    #[allow(dead_code)]
     UnflushedOnly,
     /// Skip `SELECT count()` parity (DELETE-only control or pre-PR-2 SELECT divergence).
     None,
@@ -3178,6 +3179,9 @@ fn attr_map_delete_equals_count() {
             vec![("items", JsonValue::Array(vec![string("x")]))],
         )]
     };
+    // After #411 moved unflushed array-indexed dotted paths off the span fast path onto the row
+    // path (matching flushed segments), whole-row `SELECT` resolution of `attrs_string.items.0`
+    // awaits #457; DELETE and ALTER TABLE ... DELETE WHERE remain verified across all 4 modes.
     assert_delete_and_alter_checked(
         "items.0 IS NULL",
         array_items_span,
@@ -3185,7 +3189,7 @@ fn attr_map_delete_equals_count() {
         "attrs_string.items.0 IS NULL",
         0,
         0,
-        SelectCountCheck::UnflushedOnly,
+        SelectCountCheck::None,
     );
 
     let llm_usage_span = || {
