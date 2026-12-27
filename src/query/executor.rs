@@ -31137,7 +31137,7 @@ fn spans_known_columns_from_row() -> &'static HashSet<String> {
     })
 }
 
-fn resolve_outer_dml_cols(db: &TrajectDb, table: &str) -> Option<HashSet<String>> {
+pub(super) fn resolve_outer_dml_cols(db: &TrajectDb, table: &str) -> Option<HashSet<String>> {
     let low = table.to_ascii_lowercase();
     if is_spans_table_alias(&low) {
         let mut s = spans_known_columns_from_row().clone();
@@ -139866,6 +139866,194 @@ mod tests {
         .unwrap();
         db.apply_migrations_dir(&mig_dir, None).unwrap();
         assert_eq!(remaining_names(), vec!["s1".to_string()]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_other_table_qualified_dml_follows_apply_level_and_migration() {
+        use crate::cluster::apply_level::ApplyLevelScope;
+
+        let dir = test_temp_dir("apply_level_other_table_qualified_dml");
+        let mig_dir = dir.join("migrations");
+        std::fs::create_dir_all(&mig_dir).unwrap();
+        let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
+
+        db.query("CREATE TABLE items (id Int64, val Nullable(Int64)) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+
+        let seed_items = || {
+            let _ = db.query("DELETE FROM items");
+            db.query("INSERT INTO items (id, val) VALUES (1, 10), (2, NULL)")
+                .unwrap();
+        };
+
+        let fetch_items = || -> Vec<(i64, Option<i64>)> {
+            db.query("SELECT id, val FROM items ORDER BY id")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| (r[0].as_i64().unwrap(), r[1].as_i64()))
+                .collect()
+        };
+
+        // 1. DELETE FROM items and ALTER TABLE items DELETE WHERE with qualified column.
+        for (stmt_idx, sql) in [
+            "DELETE FROM items WHERE items.val IS NULL",
+            "ALTER TABLE items DELETE WHERE items.val IS NULL",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base_idx = 800 + (stmt_idx as u64) * 10;
+            for level in [1u32, 2u32] {
+                seed_items();
+                let removed = crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    base_idx + u64::from(level),
+                    || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                    },
+                );
+                assert_eq!(removed, 2, "level {level} `{sql}` must preserve v1.13.2 (remove 2)");
+                assert!(fetch_items().is_empty());
+            }
+
+            seed_items();
+            let removed_l3 =
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, base_idx + 3, || {
+                    let _lvl = ApplyLevelScope::enter(3);
+                    db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+                });
+            assert_eq!(removed_l3, 1, "level 3 `{sql}` must remove 1");
+            assert_eq!(fetch_items(), vec![(1, Some(10))]);
+
+            seed_items();
+            let removed_mig = {
+                let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+                db.query(sql).unwrap().rows[0][1].as_i64().unwrap()
+            };
+            assert_eq!(removed_mig, 1, "migration `{sql}` must remove 1");
+            assert_eq!(fetch_items(), vec![(1, Some(10))]);
+        }
+
+        // 2. UPDATE assignment value and WHERE expression parity across apply levels.
+        for level in [1u32, 2u32] {
+            seed_items();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                830 + u64::from(level),
+                || {
+                    let _lvl = ApplyLevelScope::enter(level);
+                    db.query("UPDATE items SET val = items.val + 1 WHERE id = 1")
+                        .unwrap();
+                },
+            );
+            assert_eq!(
+                fetch_items(),
+                vec![(1, None), (2, None)],
+                "level {level} UPDATE value must preserve v1.13.2 (writes NULL)"
+            );
+        }
+        seed_items();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 833, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query("UPDATE items SET val = items.val + 1 WHERE id = 1")
+                .unwrap();
+        });
+        assert_eq!(fetch_items(), vec![(1, Some(11)), (2, None)]);
+
+        for (stmt_idx, sql) in [
+            "UPDATE items SET val = items.val + 1 WHERE items.id = 1",
+            "ALTER TABLE items UPDATE val = items.val + 1 WHERE items.id = 1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base_idx = 840 + (stmt_idx as u64) * 10;
+            for level in [1u32, 2u32] {
+                seed_items();
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                    0,
+                    base_idx + u64::from(level),
+                    || {
+                        let _lvl = ApplyLevelScope::enter(level);
+                        db.query(sql).unwrap();
+                    },
+                );
+                assert_eq!(
+                    fetch_items(),
+                    vec![(1, Some(10)), (2, None)],
+                    "level {level} `{sql}` must preserve v1.13.2 (matches 0 rows)"
+                );
+            }
+            seed_items();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, base_idx + 3, || {
+                let _lvl = ApplyLevelScope::enter(3);
+                db.query(sql).unwrap();
+            });
+            assert_eq!(fetch_items(), vec![(1, Some(11)), (2, None)]);
+        }
+
+        // 3. Multi-action ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind ..., DELETE WHERE ev.kind = 'a'
+        //    at level 3 removes all rows both before `kind` exists and when `kind` already exists;
+        //    at levels 1 and 2 it preserves v1.13.2 behavior (removes 0 rows).
+        db.query("CREATE TABLE ev (id Int64, ev JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        let alter_ev_sql =
+            "ALTER TABLE ev ADD COLUMN IF NOT EXISTS kind String DEFAULT 'a', DELETE WHERE ev.kind = 'a'";
+        for level in [1u32, 2u32] {
+            let _ = db.query("DELETE FROM ev");
+            db.query(r#"INSERT INTO ev (id, ev) VALUES (1, '{"status":"x"}'), (2, '{"status":"y"}')"#)
+                .unwrap();
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(
+                0,
+                870 + u64::from(level),
+                || {
+                    let _lvl = ApplyLevelScope::enter(level);
+                    db.query(alter_ev_sql).unwrap();
+                },
+            );
+            let cnt = db.query("SELECT id FROM ev").unwrap().rows.len();
+            assert_eq!(cnt, 2, "level {level} must not strip ev.kind (keeps all 2 rows)");
+        }
+        // Reset table `ev` so `kind` does not exist yet for the first level-3 run.
+        db.query("DROP TABLE ev").unwrap();
+        db.query("CREATE TABLE ev (id Int64, ev JSON) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(r#"INSERT INTO ev (id, ev) VALUES (1, '{"status":"x"}'), (2, '{"status":"y"}')"#)
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 873, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_ev_sql).unwrap();
+        });
+        assert!(
+            db.query("SELECT id FROM ev").unwrap().rows.is_empty(),
+            "level 3 first run (kind newly added) must remove all rows"
+        );
+        // Second run when `kind` already exists (crash replay / re-run).
+        db.query(r#"INSERT INTO ev (id, ev) VALUES (3, '{"status":"x"}'), (4, '{"status":"y"}')"#)
+            .unwrap();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 874, || {
+            let _lvl = ApplyLevelScope::enter(3);
+            db.query(alter_ev_sql).unwrap();
+        });
+        assert!(
+            db.query("SELECT id FROM ev").unwrap().rows.is_empty(),
+            "level 3 replay (kind already exists) must remove all rows"
+        );
+
+        // 4. File-based migration directory applies level-3 stripping for UPDATE and DELETE.
+        seed_items();
+        std::fs::write(
+            mig_dir.join("0001_other_tables_qualified_dml.sql"),
+            "UPDATE items SET val = items.val + 1 WHERE items.id = 1;\nDELETE FROM items WHERE items.val IS NULL;\n",
+        )
+        .unwrap();
+        db.apply_migrations_dir(&mig_dir, None).unwrap();
+        assert_eq!(fetch_items(), vec![(1, Some(11))]);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
