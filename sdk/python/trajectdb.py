@@ -17,7 +17,9 @@ Features:
 
 from __future__ import annotations
 
+import atexit
 import base64
+import collections
 import contextlib
 import contextvars
 import ctypes
@@ -26,22 +28,24 @@ import email.utils
 import functools
 import http.client
 import importlib.metadata
+import inspect
 import io
 import json
 import logging
 import math
 import os
 import platform
-import queue
 import random
 import re
 import socket
 import ssl
-import threading
+import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
+import weakref
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 try:
@@ -275,6 +279,8 @@ class AmbiguousWriteError(RuntimeError):
         self.status = status
         self.body = body
         self.cause = cause
+        self._timeout_count = 0
+        self._last_was_inflight_409 = status == 409
         super().__init__(message)
 
 
@@ -321,12 +327,45 @@ class _KeepAlivePool:
         self.timeout = timeout
         self.ssl_context = ssl_context
         self.max_idle = max_idle
-        self._lock = threading.Lock()
+        self._pid = os.getpid()
+        self._lock = threading.RLock()
         self._idle: List[Tuple[http.client.HTTPConnection, float]] = []
+        _register_pool(self)
+
+    def _reset_after_fork(self) -> None:
+        # Drop inherited descriptors and renew the lock in the child process.
+        stale = self._idle
+        self._idle = []
+        self._pid = os.getpid()
+        self._lock = threading.RLock()
+        for conn, _ in stale:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _ensure_pid_current(self) -> None:
+        if os.getpid() != self._pid:
+            self._reset_after_fork()
+
+    def _discard_if_forked_locked(self) -> None:
+        pid = os.getpid()
+        if pid != self._pid:
+            # Drop inherited descriptors in child without shutting down the parent socket.
+            stale = self._idle
+            self._idle = []
+            self._pid = pid
+            for conn, _ in stale:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def acquire(self, timeout_override: Optional[float] = None) -> http.client.HTTPConnection:
+        self._ensure_pid_current()
         now = time.monotonic()
         with self._lock:
+            self._discard_if_forked_locked()
             while self._idle:
                 conn, ts = self._idle.pop()
                 if now - ts < 25.0 and conn.sock is not None:
@@ -334,14 +373,21 @@ class _KeepAlivePool:
                     conn.timeout = eff_timeout
                     try:
                         conn.sock.settimeout(eff_timeout)
-                    except Exception:
-                        pass
+                    except OSError:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        continue
+                    setattr(conn, "_tdb_reused", True)
                     return conn
                 try:
                     conn.close()
                 except Exception:
                     pass
-        return self._new_conn(timeout_override=timeout_override)
+        conn = self._new_conn(timeout_override=timeout_override)
+        setattr(conn, "_tdb_reused", False)
+        return conn
 
     def _new_conn(self, timeout_override: Optional[float] = None) -> http.client.HTTPConnection:
         eff_timeout = self.timeout if timeout_override is None else timeout_override
@@ -355,6 +401,7 @@ class _KeepAlivePool:
         return http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
 
     def release(self, conn: http.client.HTTPConnection, reusable: bool) -> None:
+        self._ensure_pid_current()
         if not reusable:
             try:
                 conn.close()
@@ -362,6 +409,7 @@ class _KeepAlivePool:
                 pass
             return
         with self._lock:
+            self._discard_if_forked_locked()
             if len(self._idle) < self.max_idle:
                 self._idle.append((conn, time.monotonic()))
                 return
@@ -371,6 +419,7 @@ class _KeepAlivePool:
             pass
 
     def close_all(self) -> None:
+        self._ensure_pid_current()
         with self._lock:
             conns = self._idle
             self._idle = []
@@ -397,14 +446,167 @@ def _snapshot(value: Any) -> Any:
         return value
 
 
+def _validate_api_key(api_key: Optional[str]) -> Optional[str]:
+    """Strip surrounding whitespace from an API key and reject control characters without echoing the value."""
+    if api_key is None:
+        return None
+    if not isinstance(api_key, str):
+        raise ValueError("Invalid TrajectDB api_key: expected string")
+    cleaned = api_key.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("Invalid TrajectDB api_key: contains invalid control characters")
+    return cleaned or None
+
+
+def _safe_json_dumps(value: Any) -> str:
+    try:
+        return json.dumps(value, default=str)
+    except Exception as exc:
+        logger.warning("TrajectDB failed to JSON-serialize span field: %s", exc)
+        try:
+            return repr(value)
+        except Exception:
+            return "<unserializable>"
+
+
+def _safe_str(value: Any) -> str:
+    try:
+        return str(value)
+    except Exception as exc:
+        logger.warning("TrajectDB failed to stringify span field: %s", exc)
+        try:
+            return repr(value)
+        except Exception:
+            return "<unprintable>"
+
+
+_LIVE_POOLS: "weakref.WeakSet[_KeepAlivePool]" = weakref.WeakSet()
+_LIVE_BATCH_PROCESSORS: "weakref.WeakSet[BatchSpanProcessor]" = weakref.WeakSet()
+_LIVE_BATCH_PROCESSORS_LOCK = threading.RLock()
+_FORK_HOOK_REGISTERED = False
+
+
+def _on_after_fork_in_child() -> None:
+    global _LIVE_BATCH_PROCESSORS_LOCK
+    _LIVE_BATCH_PROCESSORS_LOCK = threading.RLock()
+    for pool in list(_LIVE_POOLS):
+        try:
+            pool._reset_after_fork()
+        except Exception:
+            pass
+    for proc in list(_LIVE_BATCH_PROCESSORS):
+        try:
+            proc._reset_after_fork()
+        except Exception:
+            pass
+
+
+def _ensure_fork_hook_registered_locked() -> None:
+    global _FORK_HOOK_REGISTERED
+    if not _FORK_HOOK_REGISTERED and hasattr(os, "register_at_fork"):
+        try:
+            os.register_at_fork(after_in_child=_on_after_fork_in_child)
+            _FORK_HOOK_REGISTERED = True
+        except Exception:
+            pass
+
+
+def _register_pool(pool: "_KeepAlivePool") -> None:
+    with _LIVE_BATCH_PROCESSORS_LOCK:
+        _LIVE_POOLS.add(pool)
+        _ensure_fork_hook_registered_locked()
+
+
+def _register_batch_processor(proc: "BatchSpanProcessor") -> None:
+    with _LIVE_BATCH_PROCESSORS_LOCK:
+        _LIVE_BATCH_PROCESSORS.add(proc)
+        _ensure_fork_hook_registered_locked()
+
+
+def _make_atexit_flusher(proc_ref: "weakref.ref[BatchSpanProcessor]") -> Callable[[], None]:
+    def _flush_on_exit() -> None:
+        proc = proc_ref()
+        if proc is None:
+            return
+        try:
+            proc._flush_for_exit(timeout=5.0)
+        except Exception:
+            pass
+
+    return _flush_on_exit
+
+
+def _finalize_live_batch_processors_on_exit() -> None:
+    with _LIVE_BATCH_PROCESSORS_LOCK:
+        procs = list(_LIVE_BATCH_PROCESSORS)
+    for proc in procs:
+        try:
+            proc._finalize_exit_leftovers()
+        except Exception:
+            pass
+
+
+atexit.register(_finalize_live_batch_processors_on_exit)
+
+
+_DEFAULT_MAX_BATCH_BYTES = 64 * 1024 * 1024
+_DEFAULT_OUTAGE_RETRY_TTL_SECS = 15 * 60.0
+_BATCH_ENVELOPE_OVERHEAD = len('{"spans": []}')
+_BATCH_ITEM_SEP_BYTES = len(", ")
+
+_STALE_KEEPALIVE_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,
+)
+
+_CONNECTION_CLOSED_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+    ssl.SSLEOFError,
+    ssl.SSLZeroReturnError,
+)
+
+
+class _SpanDeque(collections.deque):
+    """Lock-free deque protected by BatchSpanProcessor._state_lock."""
+
+    def qsize(self) -> int:
+        return len(self)
+
+    def empty(self) -> bool:
+        return not self
+
+
+def _span_json_byte_len(span: Dict[str, Any]) -> Optional[int]:
+    try:
+        return len(json.dumps(span).encode("utf-8"))
+    except Exception:
+        return None
+
+
 class BatchSpanProcessor:
     """Asynchronous background span batcher (OTel BatchSpanProcessor semantics).
 
     Enqueues spans non-blockingly and flushes batches in the background so
     application latency is completely decoupled from telemetry network I/O.
-    Tracks `exported_spans`, `dropped_spans` (queue full / closed), and
-    `failed_spans` (failed export batches) separately, and invokes optional
-    `on_drop` / `on_export_error` callbacks.
+    Wakes immediately when `max_batch_size` spans are queued, cuts batches by
+    serialized byte size below the server's 96 MiB HTTP body cap, splits
+    oversized batches that fail while the server responds, preserves failed
+    batches across transient outages while keeping a stable `Idempotency-Key`,
+    reinitializes cleanly after `os.fork()`, and registers a bounded 5-second
+    `atexit` flush for normal interpreter exit that counts any still-unsent
+    spans in `failed_spans`, calls `on_export_error` once, and leaves the
+    processor open (note that `os._exit` and `SIGKILL` skip `atexit`).
     """
 
     def __init__(
@@ -412,6 +614,7 @@ class BatchSpanProcessor:
         client: "TrajectClient",
         *,
         max_batch_size: int = 256,
+        max_batch_bytes: int = _DEFAULT_MAX_BATCH_BYTES,
         flush_interval_secs: float = 2.0,
         max_queue_size: int = 10_000,
         on_drop: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -419,28 +622,63 @@ class BatchSpanProcessor:
     ):
         self._client = client
         self._max_batch = max(1, max_batch_size)
+        self._max_batch_bytes = max(1, int(max_batch_bytes))
         self._interval = max(0.05, flush_interval_secs)
         self._max_queue_size = max(1, max_queue_size)
-        self._queue: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(
-            maxsize=self._max_queue_size
-        )
+        self._max_retry_age_secs = _DEFAULT_OUTAGE_RETRY_TTL_SECS
         self._on_drop = on_drop
         self._on_export_error = on_export_error
+        self.dropped_spans = 0
+        self.failed_spans = 0
+        self.exported_spans = 0
+        self._atexit_cb: Optional[Callable[[], None]] = None
+        self._init_runtime_state(stopped=False)
+        self._atexit_cb = _make_atexit_flusher(weakref.ref(self))
+        atexit.register(self._atexit_cb)
+        _register_batch_processor(self)
+
+    def _init_runtime_state(self, *, stopped: bool) -> None:
+        self._pid = os.getpid()
+        self._queue: _SpanDeque = _SpanDeque()
         self._stop = threading.Event()
+        if stopped:
+            self._stop.set()
         self._abort_now = threading.Event()
         self._flush_req = threading.Event()
         self._flush_done = threading.Event()
         self._shutdown_deadline: Optional[float] = None
-        self._state_lock = threading.Lock()
-        self._conn_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._wake_cond = threading.Condition(self._state_lock)
+        self._conn_lock = threading.RLock()
         self._active_conn: Optional[http.client.HTTPConnection] = None
-        self.dropped_spans = 0
-        self.failed_spans = 0
-        self.exported_spans = 0
+        self._enqueued_seq = 0
+        self._drained_seq = 0
+        self._flush_target_seq = 0
+        self._flush_epoch = 0
+        self._completed_flush_epoch = 0
+        self._pending_batches: "collections.deque[Tuple[List[Dict[str, Any]], str, Optional[float], int, bool]]" = (
+            collections.deque()
+        )
+        self._overflow_span: Optional[Tuple[Dict[str, Any], Optional[int]]] = None
+        self._inflight_batch: Optional[List[Dict[str, Any]]] = None
+        self._outage_paused = False
+        self._outage_attempt = 0
         self._thread = threading.Thread(
             target=self._run, name="trajectdb-batch-exporter", daemon=True
         )
-        self._thread.start()
+        if not stopped:
+            self._thread.start()
+
+    def _reset_after_fork(self) -> None:
+        was_stopped = self._stop.is_set()
+        pool = getattr(self._client, "_pool", None)
+        if pool is not None:
+            pool._ensure_pid_current()
+        self._init_runtime_state(stopped=was_stopped)
+
+    def _ensure_pid_current(self) -> None:
+        if os.getpid() != self._pid:
+            self._reset_after_fork()
 
     def _notify_drop(self, span: Dict[str, Any]) -> None:
         if self._on_drop is not None:
@@ -488,55 +726,150 @@ class BatchSpanProcessor:
         if conn is not None:
             self._force_close_conn(conn)
 
+    def _has_pending_locked(self) -> bool:
+        return (
+            self._drained_seq < self._enqueued_seq
+            or bool(self._pending_batches)
+            or self._overflow_span is not None
+            or self._inflight_batch is not None
+            or bool(self._queue)
+        )
+
     def enqueue(self, span: Dict[str, Any]) -> bool:
-        if self._stop.is_set() or self._queue.full():
-            with self._state_lock:
+        self._ensure_pid_current()
+        with self._state_lock:
+            if self._stop.is_set() or len(self._queue) >= self._max_queue_size:
                 self.dropped_spans += 1
+                dropped_early = True
+            else:
+                dropped_early = False
+        if dropped_early:
             self._notify_drop(span)
             return False
         snapshot = _snapshot(span)
         dropped = False
         with self._state_lock:
-            if self._stop.is_set():
+            if self._stop.is_set() or len(self._queue) >= self._max_queue_size:
                 self.dropped_spans += 1
                 dropped = True
             else:
-                try:
-                    self._queue.put_nowait(snapshot)
-                except queue.Full:
-                    self.dropped_spans += 1
-                    dropped = True
+                self._queue.append(snapshot)
+                self._enqueued_seq += 1
+                if len(self._queue) >= self._max_batch and not self._outage_paused:
+                    self._wake_cond.notify_all()
         if dropped:
             self._notify_drop(span)
             return False
         return True
 
-    def flush(self, timeout: float = 10.0) -> None:
-        if self._stop.is_set():
-            return
-        self._flush_done.clear()
-        self._flush_req.set()
-        self._flush_done.wait(timeout=timeout)
+    def flush(self, timeout: Optional[float] = 10.0) -> bool:
+        self._ensure_pid_current()
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        with self._state_lock:
+            if self._stop.is_set():
+                return not self._has_pending_locked()
+            target_seq = self._enqueued_seq
+            if target_seq > self._flush_target_seq:
+                self._flush_target_seq = target_seq
+            self._flush_epoch += 1
+            my_epoch = self._flush_epoch
+            self._flush_done.clear()
+            self._flush_req.set()
+            self._wake_cond.notify_all()
+            while not self._stop.is_set():
+                if self._drained_seq >= target_seq:
+                    return True
+                if self._completed_flush_epoch >= my_epoch and self._outage_paused:
+                    return False
+                if deadline is None:
+                    self._wake_cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    self._wake_cond.wait(timeout=remaining)
+            return self._drained_seq >= target_seq and not self._has_pending_locked()
+
+    def _flush_for_exit(self, timeout: float = 5.0) -> None:
+        self._ensure_pid_current()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self._stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            if self.flush(timeout=remaining):
+                with self._state_lock:
+                    if not self._has_pending_locked():
+                        return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            time.sleep(min(remaining, 0.05))
+
+    def _finalize_exit_leftovers(self) -> None:
+        self._ensure_pid_current()
+        leftover: List[Dict[str, Any]] = []
+        with self._state_lock:
+            if self._stop.is_set():
+                return
+            if self._inflight_batch is not None:
+                leftover.extend(self._inflight_batch)
+                self._inflight_batch = None
+            while self._pending_batches:
+                leftover.extend(self._pending_batches.popleft()[0])
+            if self._overflow_span is not None:
+                leftover.append(self._overflow_span[0])
+                self._overflow_span = None
+            while self._queue:
+                item = self._queue.popleft()
+                if item is not None:
+                    leftover.append(item)
+            if leftover:
+                self.failed_spans += len(leftover)
+                self._drained_seq += len(leftover)
+                self._outage_paused = False
+                self._wake_cond.notify_all()
+        if leftover:
+            exc = TimeoutError("TrajectDB BatchSpanProcessor exit flush timed out with unsent spans")
+            logger.warning(
+                "TrajectDB BatchSpanProcessor dropped %d unsent spans on process exit",
+                len(leftover),
+            )
+            self._notify_export_error(leftover, exc)
+
+    def _flush_on_exit(self, timeout: float = 5.0) -> None:
+        self._flush_for_exit(timeout=timeout)
+        self._finalize_exit_leftovers()
 
     def close(self, timeout: float = 10.0) -> None:
         """Stop the background exporter, flush within `timeout`, and guarantee thread exit."""
         self.shutdown(timeout=timeout)
 
     def shutdown(self, timeout: float = 10.0) -> None:
+        self._ensure_pid_current()
+        if self._atexit_cb is not None:
+            try:
+                atexit.unregister(self._atexit_cb)
+            except Exception:
+                pass
+            self._atexit_cb = None
         total_timeout = max(0.0, float(timeout))
         deadline = time.monotonic() + total_timeout
         with self._state_lock:
             self._shutdown_deadline = deadline
             self._stop.set()
-        self._flush_req.set()
+            self._flush_req.set()
+            self._wake_cond.notify_all()
 
-        if total_timeout > 0.0:
+        if total_timeout > 0.0 and self._thread.ident is not None:
             grace = max(0.0, total_timeout * 0.7)
             self._thread.join(timeout=grace)
 
         if self._thread.is_alive():
             self._abort_now.set()
             self._abort_active_conn()
+            with self._state_lock:
+                self._wake_cond.notify_all()
             # Keep re-aborting briefly in case the thread was transitioning between retries.
             abort_end = max(deadline, time.monotonic() + 0.5)
             while self._thread.is_alive() and time.monotonic() < abort_end:
@@ -545,84 +878,508 @@ class BatchSpanProcessor:
 
     def _drain_batch(self) -> List[Dict[str, Any]]:
         batch: List[Dict[str, Any]] = []
+        batch_bytes = _BATCH_ENVELOPE_OVERHEAD
+        with self._state_lock:
+            if self._overflow_span is not None:
+                first, first_size = self._overflow_span
+                self._overflow_span = None
+                batch.append(first)
+                self._inflight_batch = batch
+                if first_size is None:
+                    return batch
+                batch_bytes = _BATCH_ENVELOPE_OVERHEAD + first_size
+                if batch_bytes >= self._max_batch_bytes:
+                    return batch
         while len(batch) < self._max_batch:
-            try:
-                item = self._queue.get_nowait()
-                if item is not None:
+            with self._state_lock:
+                if batch and self._inflight_batch is not batch:
+                    return []
+                if not self._queue:
+                    break
+                item = self._queue[0]
+                if item is None:
+                    self._queue.popleft()
+                    continue
+            item_size = _span_json_byte_len(item)
+            with self._state_lock:
+                if batch and self._inflight_batch is not batch:
+                    return []
+                if not self._queue or self._queue[0] is not item:
+                    break
+                if item_size is None:
+                    self._queue.popleft()
+                    if batch:
+                        self._overflow_span = (item, None)
+                        break
                     batch.append(item)
-            except queue.Empty:
-                break
+                    self._inflight_batch = batch
+                    break
+                projected = (
+                    _BATCH_ENVELOPE_OVERHEAD + item_size
+                    if not batch
+                    else batch_bytes + _BATCH_ITEM_SEP_BYTES + item_size
+                )
+                if batch and projected > self._max_batch_bytes:
+                    self._queue.popleft()
+                    self._overflow_span = (item, item_size)
+                    break
+                self._queue.popleft()
+                batch.append(item)
+                if self._inflight_batch is None:
+                    self._inflight_batch = batch
+                batch_bytes = projected
+                if batch_bytes >= self._max_batch_bytes:
+                    break
+        if batch:
+            with self._state_lock:
+                if self._inflight_batch is not batch:
+                    return []
         return batch
 
     def _drain_all_remaining(self) -> List[Dict[str, Any]]:
         rem: List[Dict[str, Any]] = []
-        while True:
-            try:
-                item = self._queue.get_nowait()
+        with self._state_lock:
+            if self._overflow_span is not None:
+                rem.append(self._overflow_span[0])
+                self._overflow_span = None
+            while self._queue:
+                item = self._queue.popleft()
                 if item is not None:
                     rem.append(item)
-            except queue.Empty:
-                break
         return rem
 
-    def _export(self, batch: List[Dict[str, Any]]) -> None:
+    @classmethod
+    def _is_retryable_outage_error(cls, exc: Exception) -> bool:
+        if isinstance(exc, AmbiguousWriteError):
+            if exc.status is not None:
+                return exc.status == 409 or exc.status in _RETRYABLE_STATUSES
+            if isinstance(exc.cause, Exception):
+                return cls._is_retryable_outage_error(exc.cause)
+            return True
+        if isinstance(exc, TrajectHttpError):
+            return exc.status in _RETRYABLE_STATUSES
+        if isinstance(exc, ssl.SSLError):
+            return isinstance(exc, (ssl.SSLEOFError, ssl.SSLZeroReturnError))
+        if isinstance(exc, socket.gaierror):
+            eai_again = getattr(socket, "EAI_AGAIN", None)
+            return eai_again is not None and exc.errno == eai_again
+        if isinstance(
+            exc,
+            (
+                http.client.HTTPException,
+                OSError,
+                socket.timeout,
+                TimeoutError,
+                ConnectionError,
+            ),
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_closed_while_sending(exc: Exception) -> bool:
+        if isinstance(exc, AmbiguousWriteError) and exc.status is None:
+            return isinstance(exc.cause, _CONNECTION_CLOSED_ERRORS)
+        return False
+
+    @staticmethod
+    def _is_timeout_failure(exc: Exception) -> bool:
+        if isinstance(exc, AmbiguousWriteError) and exc.status is None:
+            return isinstance(exc.cause, (socket.timeout, TimeoutError))
+        return isinstance(exc, (socket.timeout, TimeoutError))
+
+    def _server_is_responding(self, timeout: float) -> bool:
+        if self._abort_now.is_set():
+            return False
+        probe_timeout = min(float(self._client.timeout), max(0.05, timeout))
+        probe_deadline = time.monotonic() + probe_timeout
+        try:
+            status, _, _ = self._client._request_raw(
+                "GET",
+                "/health",
+                stop_event=self._abort_now,
+                timeout_override=probe_timeout,
+                deadline=probe_deadline,
+                active_conn_cb=self._set_active_conn,
+                max_retries_override=0,
+            )
+            return status not in _RETRYABLE_STATUSES
+        except TrajectHttpError as probe_exc:
+            return probe_exc.status not in _RETRYABLE_STATUSES
+        except Exception:
+            return False
+
+    def _push_split_batches_locked(
+        self,
+        batch: List[Dict[str, Any]],
+        *,
+        first_failure_ts: Optional[float] = None,
+    ) -> None:
+        mid = len(batch) // 2
+        left = batch[:mid]
+        right = batch[mid:]
+        self._pending_batches.appendleft((right, uuid.uuid4().hex, first_failure_ts, 0, False))
+        self._pending_batches.appendleft((left, uuid.uuid4().hex, first_failure_ts, 0, False))
+
+    def _push_split_batches(
+        self,
+        batch: List[Dict[str, Any]],
+        *,
+        first_failure_ts: Optional[float] = None,
+    ) -> None:
+        with self._state_lock:
+            self._push_split_batches_locked(batch, first_failure_ts=first_failure_ts)
+
+    def _finish_inflight_locked(
+        self,
+        batch: List[Dict[str, Any]],
+        *,
+        track_inflight: bool,
+        drained: bool,
+    ) -> bool:
+        if track_inflight:
+            if self._inflight_batch is not batch:
+                return False
+            self._inflight_batch = None
+            if drained:
+                self._drained_seq += len(batch)
+        return True
+
+    def _complete_failed_batch(
+        self,
+        batch: List[Dict[str, Any]],
+        exc: Exception,
+        *,
+        track_inflight: bool,
+        log_msg: str,
+    ) -> str:
+        with self._state_lock:
+            if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                return "claimed"
+            self.failed_spans += len(batch)
+        try:
+            logger.warning(log_msg, len(batch), exc)
+            self._notify_export_error(batch, exc)
+        finally:
+            if track_inflight:
+                with self._state_lock:
+                    self._drained_seq += len(batch)
+                    self._wake_cond.notify_all()
+        return "failed"
+
+    def _export(
+        self,
+        batch: List[Dict[str, Any]],
+        *,
+        idempotency_key: Optional[str] = None,
+        first_failure_ts: Optional[float] = None,
+        timeout_count: int = 0,
+        last_was_409: bool = False,
+        allow_requeue: bool = True,
+        track_inflight: bool = False,
+    ) -> str:
         if not batch:
-            return
+            return "ok"
+        idem_key = idempotency_key or uuid.uuid4().hex
         timeout_override: Optional[float] = None
         if self._stop.is_set() and self._shutdown_deadline is not None:
             remaining = self._shutdown_deadline - time.monotonic()
             if remaining <= 0.0 or self._abort_now.is_set():
                 exc = TimeoutError("TrajectDB BatchSpanProcessor shutdown timeout exceeded")
-                self.failed_spans += len(batch)
-                logger.warning("TrajectDB BatchSpanProcessor export aborted (%d spans): %s", len(batch), exc)
-                self._notify_export_error(batch, exc)
-                return
+                return self._complete_failed_batch(
+                    batch,
+                    exc,
+                    track_inflight=track_inflight,
+                    log_msg="TrajectDB BatchSpanProcessor export aborted (%d spans): %s",
+                )
             timeout_override = min(self._client.timeout, max(0.05, remaining))
         try:
             self._client._request_raw(
                 "POST",
                 "/api/v1/spans/batch",
                 {"spans": batch},
+                idempotency_key=idem_key,
                 stop_event=self._abort_now,
                 timeout_override=timeout_override,
                 deadline=self._shutdown_deadline if self._stop.is_set() else None,
                 active_conn_cb=self._set_active_conn,
             )
-            self.exported_spans += len(batch)
+            with self._state_lock:
+                if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=True):
+                    return "claimed"
+                self._outage_paused = False
+                self.exported_spans += len(batch)
+                self._wake_cond.notify_all()
+            self._outage_attempt = 0
+            return "ok"
         except Exception as exc:
-            self.failed_spans += len(batch)
-            logger.warning("TrajectDB BatchSpanProcessor export error (%d spans): %s", len(batch), exc)
-            self._notify_export_error(batch, exc)
+            can_split = len(batch) > 1 and not self._abort_now.is_set()
+            if can_split and self._stop.is_set() and self._shutdown_deadline is not None:
+                can_split = (self._shutdown_deadline - time.monotonic()) > 0.05
+
+            if isinstance(exc, TrajectHttpError) and exc.status == 413:
+                if can_split:
+                    with self._state_lock:
+                        if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                            return "claimed"
+                        self._push_split_batches_locked(batch, first_failure_ts=first_failure_ts)
+                    logger.warning(
+                        "TrajectDB BatchSpanProcessor splitting %d-span batch after HTTP 413",
+                        len(batch),
+                    )
+                    return "split"
+                return self._complete_failed_batch(
+                    batch,
+                    exc,
+                    track_inflight=track_inflight,
+                    log_msg="TrajectDB BatchSpanProcessor payload too large (%d spans): %s",
+                )
+
+            exc_last_409 = isinstance(exc, AmbiguousWriteError) and (
+                exc.status == 409 or getattr(exc, "_last_was_inflight_409", False)
+            )
+            got_non_409_status = isinstance(exc, TrajectHttpError) or (
+                isinstance(exc, AmbiguousWriteError)
+                and exc.status is not None
+                and exc.status != 409
+            )
+            if exc_last_409:
+                effective_last_409 = True
+            elif got_non_409_status:
+                effective_last_409 = False
+            else:
+                effective_last_409 = last_was_409
+
+            is_timeout = self._is_timeout_failure(exc)
+            if exc_last_409:
+                next_timeout_count = 0
+            elif is_timeout:
+                exc_timeouts = (
+                    int(getattr(exc, "_timeout_count", 1))
+                    if isinstance(exc, AmbiguousWriteError)
+                    else 1
+                )
+                next_timeout_count = timeout_count + max(1, exc_timeouts)
+            else:
+                next_timeout_count = timeout_count
+
+            should_probe_and_split = (not effective_last_409) and (
+                self._is_closed_while_sending(exc)
+                or (is_timeout and next_timeout_count >= 2)
+            )
+            if should_probe_and_split:
+                probe_budget = 2.0
+                if self._stop.is_set() and self._shutdown_deadline is not None:
+                    probe_budget = min(probe_budget, self._shutdown_deadline - time.monotonic())
+                server_alive = (
+                    probe_budget > 0.05
+                    and not self._abort_now.is_set()
+                    and self._server_is_responding(probe_budget)
+                )
+                if server_alive:
+                    if can_split:
+                        with self._state_lock:
+                            if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                                return "claimed"
+                            self._push_split_batches_locked(batch, first_failure_ts=first_failure_ts)
+                        logger.warning(
+                            "TrajectDB BatchSpanProcessor splitting %d-span batch after failure while server responded: %s",
+                            len(batch),
+                            exc,
+                        )
+                        return "split"
+                    return self._complete_failed_batch(
+                        batch,
+                        exc,
+                        track_inflight=track_inflight,
+                        log_msg="TrajectDB BatchSpanProcessor export error (%d spans) while server responded: %s",
+                    )
+
+            if (
+                allow_requeue
+                and self._client.max_retries > 0
+                and not self._stop.is_set()
+                and not self._abort_now.is_set()
+                and self._is_retryable_outage_error(exc)
+            ):
+                now = time.monotonic()
+                fail_ts = now if first_failure_ts is None else first_failure_ts
+                if (now - fail_ts) < self._max_retry_age_secs:
+                    with self._state_lock:
+                        if not self._finish_inflight_locked(batch, track_inflight=track_inflight, drained=False):
+                            return "claimed"
+                        self._pending_batches.appendleft(
+                            (batch, idem_key, fail_ts, next_timeout_count, effective_last_409)
+                        )
+                    if self._outage_attempt == 0:
+                        logger.warning(
+                            "TrajectDB BatchSpanProcessor retaining %d spans for retry during outage: %s",
+                            len(batch),
+                            exc,
+                        )
+                    self._outage_attempt += 1
+                    return "retry_later"
+                logger.warning(
+                    "TrajectDB BatchSpanProcessor dropping %d spans after %.1fs retry window expired: %s",
+                    len(batch),
+                    now - fail_ts,
+                    exc,
+                )
+            return self._complete_failed_batch(
+                batch,
+                exc,
+                track_inflight=track_inflight,
+                log_msg="TrajectDB BatchSpanProcessor export error (%d spans): %s",
+            )
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            triggered = self._flush_req.wait(timeout=self._interval)
+            with self._state_lock:
+                has_pending_flush = self._flush_epoch > self._completed_flush_epoch
+                if not has_pending_flush and not self._stop.is_set():
+                    if self._pending_batches and self._outage_paused:
+                        backoff = min(
+                            self._client.backoff_max_secs,
+                            self._client.backoff_base_secs * (2 ** min(max(0, self._outage_attempt - 1), 10)),
+                        )
+                        wait_until = time.monotonic() + max(0.05, backoff)
+                        while (
+                            not self._stop.is_set()
+                            and self._flush_epoch <= self._completed_flush_epoch
+                        ):
+                            rem = wait_until - time.monotonic()
+                            if rem <= 0.0:
+                                break
+                            self._wake_cond.wait(timeout=rem)
+                    elif (
+                        not self._pending_batches
+                        and self._overflow_span is None
+                        and len(self._queue) < self._max_batch
+                    ):
+                        self._wake_cond.wait(timeout=self._interval)
+                worked_epoch = self._flush_epoch
+
+            outage_paused = False
             while not self._abort_now.is_set():
+                pending = None
+                with self._state_lock:
+                    if self._pending_batches:
+                        pending = self._pending_batches.popleft()
+                        self._inflight_batch = pending[0]
+                if pending is not None:
+                    p_batch, p_key, p_fail_ts, p_timeouts, p_last_409 = pending
+                    try:
+                        status = self._export(
+                            p_batch,
+                            idempotency_key=p_key,
+                            first_failure_ts=p_fail_ts,
+                            timeout_count=p_timeouts,
+                            last_was_409=p_last_409,
+                            allow_requeue=True,
+                            track_inflight=True,
+                        )
+                    finally:
+                        with self._state_lock:
+                            if self._inflight_batch is p_batch:
+                                self._inflight_batch = None
+                    if status == "retry_later":
+                        outage_paused = True
+                        break
+                    if self._stop.is_set():
+                        break
+                    continue
+
                 batch = self._drain_batch()
                 if not batch:
                     break
-                self._export(batch)
+                try:
+                    status = self._export(batch, allow_requeue=True, track_inflight=True)
+                finally:
+                    with self._state_lock:
+                        if self._inflight_batch is batch:
+                            self._inflight_batch = None
+                if status == "retry_later":
+                    outage_paused = True
+                    break
                 if self._stop.is_set():
                     break
-            if triggered:
-                self._flush_req.clear()
-                self._flush_done.set()
+
+            with self._state_lock:
+                self._outage_paused = outage_paused
+                if worked_epoch > self._completed_flush_epoch and (
+                    outage_paused
+                    or (
+                        not self._queue
+                        and self._overflow_span is None
+                        and self._inflight_batch is None
+                        and not self._pending_batches
+                    )
+                    or self._drained_seq >= self._flush_target_seq
+                ):
+                    self._completed_flush_epoch = worked_epoch
+                    if self._flush_epoch <= self._completed_flush_epoch:
+                        self._flush_req.clear()
+                        self._flush_done.set()
+                    self._wake_cond.notify_all()
+
         # Final bounded drain on shutdown
         while not self._abort_now.is_set():
             if self._shutdown_deadline is not None and time.monotonic() >= self._shutdown_deadline:
                 break
+            pending = None
+            with self._state_lock:
+                if self._pending_batches:
+                    pending = self._pending_batches.popleft()
+                    self._inflight_batch = pending[0]
+            if pending is not None:
+                p_batch, p_key, p_fail_ts, p_timeouts, p_last_409 = pending
+                try:
+                    self._export(
+                        p_batch,
+                        idempotency_key=p_key,
+                        first_failure_ts=p_fail_ts,
+                        timeout_count=p_timeouts,
+                        last_was_409=p_last_409,
+                        allow_requeue=False,
+                        track_inflight=True,
+                    )
+                finally:
+                    with self._state_lock:
+                        if self._inflight_batch is p_batch:
+                            self._inflight_batch = None
+                continue
             batch = self._drain_batch()
             if not batch:
                 break
-            self._export(batch)
-        # Account for any unsent spans left in the queue after abort/deadline
-        leftover = self._drain_all_remaining()
+            try:
+                self._export(batch, allow_requeue=False, track_inflight=True)
+            finally:
+                with self._state_lock:
+                    if self._inflight_batch is batch:
+                        self._inflight_batch = None
+
+        # Account for any unsent spans left in inflight, pending batches, overflow, or queue after abort/deadline
+        leftover: List[Dict[str, Any]] = []
+        with self._state_lock:
+            if self._inflight_batch is not None:
+                leftover.extend(self._inflight_batch)
+                self._inflight_batch = None
+            while self._pending_batches:
+                leftover.extend(self._pending_batches.popleft()[0])
+        leftover.extend(self._drain_all_remaining())
         if leftover:
             exc = TimeoutError("TrajectDB BatchSpanProcessor closed with unsent spans")
-            self.failed_spans += len(leftover)
+            with self._state_lock:
+                self.failed_spans += len(leftover)
+                self._drained_seq += len(leftover)
             logger.warning("TrajectDB BatchSpanProcessor dropped %d unsent spans on close", len(leftover))
             self._notify_export_error(leftover, exc)
-        self._flush_done.set()
+        with self._state_lock:
+            self._outage_paused = False
+            self._completed_flush_epoch = self._flush_epoch
+            self._flush_req.clear()
+            self._flush_done.set()
+            self._wake_cond.notify_all()
 
 
 class TrajectClient:
@@ -643,10 +1400,12 @@ class TrajectClient:
         backoff_max_secs: float = 10.0,
         batch_export: bool = False,
         batch_size: int = 256,
+        batch_max_bytes: int = _DEFAULT_MAX_BATCH_BYTES,
         batch_flush_secs: float = 2.0,
         max_queue_size: int = 10_000,
         on_drop: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_export_error: Optional[Callable[[List[Dict[str, Any]], Exception], None]] = None,
+        sync_span_timeout: float = 5.0,
     ):
         self.base_url = base_url.rstrip("/")
         parsed = urllib.parse.urlparse(self.base_url)
@@ -657,7 +1416,8 @@ class TrajectClient:
         self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
         self._base_path = parsed.path.rstrip("/")
         self.timeout = timeout
-        self.api_key = api_key
+        self.sync_span_timeout = max(0.05, float(sync_span_timeout))
+        self.api_key = _validate_api_key(api_key)
         self.max_retries = max(0, max_retries)
         self.backoff_base_secs = max(0.01, backoff_base_secs)
         self.backoff_max_secs = max(self.backoff_base_secs, backoff_max_secs)
@@ -681,6 +1441,7 @@ class TrajectClient:
             BatchSpanProcessor(
                 self,
                 max_batch_size=batch_size,
+                max_batch_bytes=batch_max_bytes,
                 flush_interval_secs=batch_flush_secs,
                 max_queue_size=max_queue_size,
                 on_drop=on_drop,
@@ -723,8 +1484,9 @@ class TrajectClient:
         hdrs: Dict[str, str] = {"Connection": "keep-alive"}
         if content_type:
             hdrs["Content-Type"] = content_type
-        if self.api_key:
-            hdrs["Authorization"] = f"Bearer {self.api_key}"
+        clean_key = _validate_api_key(self.api_key)
+        if clean_key:
+            hdrs["Authorization"] = f"Bearer {clean_key}"
         if idempotency_key:
             hdrs["Idempotency-Key"] = idempotency_key
         if extra_headers:
@@ -772,6 +1534,8 @@ class TrajectClient:
         deadline: Optional[float] = None,
         active_conn_cb: Optional[Callable[[Optional[http.client.HTTPConnection]], None]] = None,
         retry_only_explicit_retry_after: bool = False,
+        max_retries_override: Optional[int] = None,
+        retry_stale_keepalive: bool = False,
     ) -> Tuple[int, Dict[str, str], bytes]:
         full_path = f"{self._base_path}{path}"
         data: Optional[bytes] = None
@@ -801,9 +1565,16 @@ class TrajectClient:
             idempotency_key=idempotency_key,
         )
 
+        eff_max_retries = self.max_retries if max_retries_override is None else max(0, max_retries_override)
         last_exc: Optional[Exception] = None
         outcome_ambiguous = False
-        for attempt in range(self.max_retries + 1):
+        last_was_inflight_409 = False
+        timeout_count = 0
+        attempt = 0
+        attempts_made = 0
+        stale_keepalive_retried = False
+        force_fresh_conn = False
+        while True:
             if stop_event is not None and stop_event.is_set():
                 break
             eff_timeout = timeout_override
@@ -814,7 +1585,15 @@ class TrajectClient:
                     break
                 eff_timeout = min(self.timeout if eff_timeout is None else eff_timeout, max(0.05, rem))
 
-            conn = self._pool.acquire(timeout_override=eff_timeout)
+            if force_fresh_conn:
+                conn = self._pool._new_conn(timeout_override=eff_timeout)
+                setattr(conn, "_tdb_reused", False)
+                reused_conn = False
+            else:
+                conn = self._pool.acquire(timeout_override=eff_timeout)
+                reused_conn = bool(getattr(conn, "_tdb_reused", False))
+            force_fresh_conn = False
+            attempts_made += 1
             if active_conn_cb is not None:
                 active_conn_cb(conn)
             reusable = False
@@ -839,31 +1618,39 @@ class TrajectClient:
                 )
                 if is_inflight_409:
                     outcome_ambiguous = True
+                    last_was_inflight_409 = True
+                    timeout_count = 0
                     body_bytes = resp.read()
                     reusable = not wants_close
                     self._pool.release(conn, reusable)
                     if active_conn_cb is not None:
                         active_conn_cb(None)
-                    if attempt < self.max_retries and self._retry_sleep(
+                    if attempt < eff_max_retries and self._retry_sleep(
                         attempt, retry_after_hdr, stop_event=stop_event, deadline=deadline
                     ):
+                        attempt += 1
                         continue
                     body_text = body_bytes.decode("utf-8", errors="replace")
-                    raise AmbiguousWriteError(
-                        f"TrajectDB write outcome unknown after {attempt + 1} attempts on {path} "
+                    err = AmbiguousWriteError(
+                        f"TrajectDB write outcome unknown after {attempts_made} attempts on {path} "
                         f"(HTTP 409 in-flight conflict, Idempotency-Key={idempotency_key}): {body_text}",
                         idempotency_key=idempotency_key,
                         path=path,
                         status=409,
                         body=body_text,
                     )
+                    err._timeout_count = timeout_count
+                    err._last_was_inflight_409 = True
+                    raise err
+
+                last_was_inflight_409 = False
 
                 retryable_status_after_send = (
                     (status in _EXPLICIT_RETRY_AFTER_STATUSES and has_retry_after)
                     if retry_only_explicit_retry_after
                     else (status in _RETRYABLE_STATUSES and can_retry_after_send)
                 )
-                if retryable_status_after_send and attempt < self.max_retries:
+                if retryable_status_after_send and attempt < eff_max_retries:
                     resp.read()
                     reusable = not wants_close
                     self._pool.release(conn, reusable)
@@ -872,6 +1659,7 @@ class TrajectClient:
                     if self._retry_sleep(
                         attempt, retry_after_hdr, stop_event=stop_event, deadline=deadline
                     ):
+                        attempt += 1
                         continue
                     # Stopped or deadline reached while waiting to retry
                     if outcome_ambiguous and idempotency_key is not None:
@@ -913,11 +1701,16 @@ class TrajectClient:
                 if active_conn_cb is not None:
                     active_conn_cb(None)
 
-                if status >= 400 or (stream_to_file is not None and not 200 <= status < 300):
+                if not (200 <= status < 300):
                     body_text = body.decode("utf-8", errors="replace")
+                    if 300 <= status < 400:
+                        loc = resp_headers.get("location")
+                        if loc:
+                            prefix = f"Unexpected HTTP {status} redirect to {loc}"
+                            body_text = f"{prefix}: {body_text}" if body_text else prefix
                     if status in _RETRYABLE_STATUSES and outcome_ambiguous and idempotency_key is not None:
                         raise AmbiguousWriteError(
-                            f"TrajectDB write outcome unknown after {attempt + 1} attempts on {path} "
+                            f"TrajectDB write outcome unknown after {attempts_made} attempts on {path} "
                             f"(HTTP {status}, Idempotency-Key={idempotency_key}): {body_text}",
                             idempotency_key=idempotency_key,
                             path=path,
@@ -941,30 +1734,54 @@ class TrajectClient:
                 if active_conn_cb is not None:
                     active_conn_cb(None)
                 last_exc = exc
+                if isinstance(exc, (socket.timeout, TimeoutError)):
+                    timeout_count += 1
                 if request_sent and mutating and idempotency_key is not None:
                     outcome_ambiguous = True
                 may_retry = (not request_sent) or can_retry_after_send
-                if may_retry and attempt < self.max_retries and self._retry_sleep(
+                if (
+                    retry_stale_keepalive
+                    and not stale_keepalive_retried
+                    and reused_conn
+                    and may_retry
+                    and isinstance(exc, _STALE_KEEPALIVE_ERRORS)
+                    and not isinstance(exc, (socket.timeout, TimeoutError))
+                    and (not mutating or idempotency_key is not None)
+                ):
+                    if (stop_event is None or not stop_event.is_set()) and (
+                        deadline is None or (deadline - time.monotonic()) > 0.0
+                    ):
+                        stale_keepalive_retried = True
+                        force_fresh_conn = True
+                        continue
+                if may_retry and attempt < eff_max_retries and self._retry_sleep(
                     attempt, None, stop_event=stop_event, deadline=deadline
                 ):
+                    attempt += 1
                     continue
                 if outcome_ambiguous and idempotency_key is not None:
-                    raise AmbiguousWriteError(
-                        f"TrajectDB write outcome unknown after {attempt + 1} attempts on {path} "
+                    err = AmbiguousWriteError(
+                        f"TrajectDB write outcome unknown after {attempts_made} attempts on {path} "
                         f"(transport error: {exc}, Idempotency-Key={idempotency_key})",
                         idempotency_key=idempotency_key,
                         path=path,
                         cause=exc,
-                    ) from exc
+                    )
+                    err._timeout_count = timeout_count
+                    err._last_was_inflight_409 = last_was_inflight_409
+                    raise err from exc
                 raise
         if outcome_ambiguous and idempotency_key is not None:
-            raise AmbiguousWriteError(
+            err = AmbiguousWriteError(
                 f"TrajectDB write outcome unknown on {path} "
                 f"(Idempotency-Key={idempotency_key}): {last_exc}",
                 idempotency_key=idempotency_key,
                 path=path,
                 cause=last_exc,
-            ) from last_exc
+            )
+            err._timeout_count = timeout_count
+            err._last_was_inflight_409 = last_was_inflight_409
+            raise err from last_exc
         if last_exc is not None:
             raise last_exc
         raise TimeoutError(f"TrajectDB request aborted on {path}")
@@ -997,8 +1814,12 @@ class TrajectClient:
                     self._pool.release(conn, False)
                     self._retry_sleep(attempt, retry_after)
                     continue
-                if resp.status >= 400:
+                if not (200 <= resp.status < 300):
                     body = resp.read().decode("utf-8", errors="replace")
+                    loc = resp.getheader("Location")
+                    if 300 <= resp.status < 400 and loc:
+                        prefix = f"Unexpected HTTP {resp.status} redirect to {loc}"
+                        body = f"{prefix}: {body}" if body else prefix
                     self._pool.release(conn, False)
                     raise TrajectHttpError(resp.status, body, path)
                 return conn, resp
@@ -2667,6 +3488,371 @@ class TrajectClient:
 
     # ── Safe Context-Manager & Decorator Instrumentation ────────────────────────────────
 
+    def _start_span_state(
+        self,
+        name: str,
+        kind: str = "CUSTOM",
+        *,
+        agent_name: str = "",
+        model: str = "",
+        tool_name: str = "",
+        experiment_id: str = "",
+        dataset_item_id: str = "",
+        input_messages: Optional[List[Dict[str, Any]]] = None,
+        attributes: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], str, str, bool, int]:
+        messages = _snapshot(input_messages) if input_messages else None
+        existing_tid = _current_trace_id.get()
+        is_root_trace = not existing_tid
+        tid = existing_tid or new_trace_id()
+        parent = _current_span_id.get()
+        sid = new_span_id()
+        if is_root_trace:
+            step = 0
+            next_step = 1
+        else:
+            step = _current_step.get()
+            _current_step.set(step + 1)
+            next_step = step + 1
+
+        rec: Dict[str, Any] = {
+            "trace_id": tid,
+            "span_id": sid,
+            "name": name,
+            "kind": kind,
+            "agent_name": agent_name,
+            "model": model,
+            "tool_name": tool_name,
+            "experiment_id": experiment_id,
+            "dataset_item_id": dataset_item_id,
+            "step_index": step,
+            "start_ns": time.time_ns(),
+            "status": "OK",
+        }
+        if parent:
+            rec["parent_span_id"] = parent
+        if messages is not None:
+            rec["input_messages"] = messages
+        if attributes:
+            rec["attributes"] = dict(attributes)
+        return rec, tid, sid, is_root_trace, next_step
+
+    @staticmethod
+    def _enter_span_step(
+        tid: str,
+        sid: str,
+        is_root_trace: bool,
+        step_val: int,
+    ) -> Tuple[
+        contextvars.Token[Optional[str]],
+        contextvars.Token[Optional[str]],
+        Optional[contextvars.Token[int]],
+    ]:
+        t_tok = _current_trace_id.set(tid)
+        s_tok = _current_span_id.set(sid)
+        step_tok = _current_step.set(step_val) if is_root_trace else None
+        return t_tok, s_tok, step_tok
+
+    @staticmethod
+    def _exit_span_step(
+        t_tok: contextvars.Token[Optional[str]],
+        s_tok: contextvars.Token[Optional[str]],
+        step_tok: Optional[contextvars.Token[int]],
+        is_root_trace: bool,
+        step_val: int,
+    ) -> int:
+        next_step = _current_step.get() if is_root_trace else step_val
+        for _var, _tok in (
+            (_current_trace_id, t_tok),
+            (_current_span_id, s_tok),
+            (_current_step, step_tok),
+        ):
+            if _tok is not None:
+                try:
+                    _var.reset(_tok)
+                except ValueError as reset_exc:
+                    logger.debug(
+                        "TrajectDB ContextVar reset skipped across context boundary: %s",
+                        reset_exc,
+                    )
+        return next_step
+
+    @staticmethod
+    def _is_clean_system_exit(exc: BaseException) -> bool:
+        return isinstance(exc, SystemExit) and (
+            exc.code is None or (isinstance(exc.code, int) and exc.code == 0)
+        )
+
+    @staticmethod
+    def _record_span_exception(rec: Dict[str, Any], exc: BaseException) -> None:
+        if TrajectClient._is_clean_system_exit(exc):
+            return
+        rec["status"] = "ERROR"
+        if isinstance(exc, Exception):
+            rec["status_message"] = str(exc)
+        else:
+            msg = str(exc)
+            rec["status_message"] = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+    def _export_span_record(self, name: str, rec: Dict[str, Any]) -> None:
+        rec["end_ns"] = time.time_ns()
+        try:
+            proc = self.batch_processor
+            if proc is not None:
+                enqueued = proc.enqueue(rec)
+                if not enqueued:
+                    logger.warning(
+                        "TrajectDB span '%s' dropped (batch queue full or processor closed)",
+                        name,
+                    )
+            elif getattr(self.ingest_span, "__func__", None) is _ORIG_TRAJECT_INGEST_SPAN:
+                sync_budget = min(float(self.timeout), self.sync_span_timeout)
+                self._request_raw(
+                    "POST",
+                    "/api/v1/spans",
+                    rec,
+                    timeout_override=sync_budget,
+                    deadline=time.monotonic() + sync_budget,
+                    retry_stale_keepalive=True,
+                )
+            else:
+                self.ingest_span(rec)
+        except Exception as export_exc:
+            # Telemetry export MUST NEVER mask or replace application exceptions!
+            self._sync_failed_spans += 1
+            logger.warning("TrajectDB span export failed for '%s': %s", name, export_exc)
+            if self._on_export_error is not None:
+                try:
+                    self._on_export_error([rec], export_exc)
+                except Exception as cb_exc:
+                    logger.warning("TrajectDB on_export_error callback error: %s", cb_exc)
+
+    def _wrap_sync_generator(
+        self,
+        fn: Callable,
+        *,
+        span_name: str,
+        kind: str,
+        result_field: str,
+        agent_name: str = "",
+        experiment_id: str = "",
+        tool_name: str = "",
+        capture_tool_args: bool = False,
+    ) -> Callable:
+        @functools.wraps(fn)
+        def gen_wrapper(*args, **kwargs):
+            rec, tid, sid, is_root_trace, gen_step = self._start_span_state(
+                span_name,
+                kind=kind,
+                agent_name=agent_name,
+                experiment_id=experiment_id,
+                tool_name=tool_name,
+            )
+            if capture_tool_args:
+                rec["tool_args"] = _safe_json_dumps({"args": list(args), "kwargs": kwargs})
+            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, gen_step)
+            try:
+                inner = fn(*args, **kwargs)
+            except BaseException as exc:
+                gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+                self._record_span_exception(rec, exc)
+                self._export_span_record(span_name, rec)
+                raise
+            else:
+                gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+
+            def _drive():
+                nonlocal gen_step
+                last_item = None
+                has_last_item = False
+                exported = False
+                try:
+                    t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, gen_step)
+                    try:
+                        yielded = inner.send(None)
+                    except StopIteration as stop:
+                        if stop.value is not None:
+                            rec[result_field] = _safe_str(stop.value)
+                        return stop.value
+                    finally:
+                        gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+
+                    while True:
+                        last_item = yielded
+                        has_last_item = True
+                        try:
+                            sent = yield yielded
+                        except GeneratorExit:
+                            t_tok, s_tok, step_tok = self._enter_span_step(
+                                tid, sid, is_root_trace, gen_step
+                            )
+                            try:
+                                close_val = inner.close()
+                            finally:
+                                gen_step = self._exit_span_step(
+                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
+                                )
+                            if close_val is not None:
+                                rec[result_field] = _safe_str(close_val)
+                            elif has_last_item and last_item is not None:
+                                rec[result_field] = _safe_str(last_item)
+                            if close_val is None:
+                                raise
+                            return close_val
+                        except BaseException as thrown:
+                            t_tok, s_tok, step_tok = self._enter_span_step(
+                                tid, sid, is_root_trace, gen_step
+                            )
+                            try:
+                                yielded = inner.throw(thrown)
+                            except StopIteration as stop:
+                                if stop.value is not None:
+                                    rec[result_field] = _safe_str(stop.value)
+                                elif has_last_item and last_item is not None:
+                                    rec[result_field] = _safe_str(last_item)
+                                return stop.value
+                            finally:
+                                gen_step = self._exit_span_step(
+                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
+                                )
+                        else:
+                            t_tok, s_tok, step_tok = self._enter_span_step(
+                                tid, sid, is_root_trace, gen_step
+                            )
+                            try:
+                                yielded = inner.send(sent)
+                            except StopIteration as stop:
+                                if stop.value is not None:
+                                    rec[result_field] = _safe_str(stop.value)
+                                elif has_last_item and last_item is not None:
+                                    rec[result_field] = _safe_str(last_item)
+                                return stop.value
+                            finally:
+                                gen_step = self._exit_span_step(
+                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
+                                )
+                except GeneratorExit:
+                    raise
+                except BaseException as exc:
+                    self._record_span_exception(rec, exc)
+                    raise
+                finally:
+                    if not exported:
+                        exported = True
+                        self._export_span_record(span_name, rec)
+
+            return _drive()
+
+        return gen_wrapper
+
+    def _wrap_async_generator(
+        self,
+        fn: Callable,
+        *,
+        span_name: str,
+        kind: str,
+        result_field: str,
+        agent_name: str = "",
+        experiment_id: str = "",
+        tool_name: str = "",
+        capture_tool_args: bool = False,
+    ) -> Callable:
+        @functools.wraps(fn)
+        def async_gen_wrapper(*args, **kwargs):
+            rec, tid, sid, is_root_trace, gen_step = self._start_span_state(
+                span_name,
+                kind=kind,
+                agent_name=agent_name,
+                experiment_id=experiment_id,
+                tool_name=tool_name,
+            )
+            if capture_tool_args:
+                rec["tool_args"] = _safe_json_dumps({"args": list(args), "kwargs": kwargs})
+            t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, gen_step)
+            try:
+                inner = fn(*args, **kwargs)
+            except BaseException as exc:
+                gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+                self._record_span_exception(rec, exc)
+                self._export_span_record(span_name, rec)
+                raise
+            else:
+                gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+
+            async def _drive():
+                nonlocal gen_step
+                last_item = None
+                has_last_item = False
+                exported = False
+                try:
+                    t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, gen_step)
+                    try:
+                        yielded = await inner.asend(None)
+                    except StopAsyncIteration:
+                        return
+                    finally:
+                        gen_step = self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, gen_step)
+
+                    while True:
+                        last_item = yielded
+                        has_last_item = True
+                        try:
+                            sent = yield yielded
+                        except GeneratorExit:
+                            t_tok, s_tok, step_tok = self._enter_span_step(
+                                tid, sid, is_root_trace, gen_step
+                            )
+                            try:
+                                await inner.aclose()
+                            finally:
+                                gen_step = self._exit_span_step(
+                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
+                                )
+                            if has_last_item and last_item is not None:
+                                rec[result_field] = _safe_str(last_item)
+                            raise
+                        except BaseException as thrown:
+                            t_tok, s_tok, step_tok = self._enter_span_step(
+                                tid, sid, is_root_trace, gen_step
+                            )
+                            try:
+                                yielded = await inner.athrow(thrown)
+                            except StopAsyncIteration:
+                                if has_last_item and last_item is not None:
+                                    rec[result_field] = _safe_str(last_item)
+                                return
+                            finally:
+                                gen_step = self._exit_span_step(
+                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
+                                )
+                        else:
+                            t_tok, s_tok, step_tok = self._enter_span_step(
+                                tid, sid, is_root_trace, gen_step
+                            )
+                            try:
+                                yielded = await inner.asend(sent)
+                            except StopAsyncIteration:
+                                if has_last_item and last_item is not None:
+                                    rec[result_field] = _safe_str(last_item)
+                                return
+                            finally:
+                                gen_step = self._exit_span_step(
+                                    t_tok, s_tok, step_tok, is_root_trace, gen_step
+                                )
+                except GeneratorExit:
+                    raise
+                except BaseException as exc:
+                    self._record_span_exception(rec, exc)
+                    raise
+                finally:
+                    if not exported:
+                        exported = True
+                        self._export_span_record(span_name, rec)
+
+            return _drive()
+
+        return async_gen_wrapper
+
     @contextlib.contextmanager
     def span(
         self,
@@ -2689,89 +3875,83 @@ class TrajectClient:
         model answer in ``sp["output_text"]``, and assign
         ``sp["input_messages"] = ...`` inside the block to replace the prompt.
         """
-        messages = _snapshot(input_messages) if input_messages else None
-        existing_tid = _current_trace_id.get()
-        is_root_trace = not existing_tid
-        tid = existing_tid or new_trace_id()
-        parent = _current_span_id.get()
-        sid = new_span_id()
-        step_tok: Optional[contextvars.Token[int]] = None
-        if is_root_trace:
-            step = 0
-            step_tok = _current_step.set(1)
-        else:
-            step = _current_step.get()
-            _current_step.set(step + 1)
-        t_tok = _current_trace_id.set(tid)
-        s_tok = _current_span_id.set(sid)
-
-        rec: Dict[str, Any] = {
-            "trace_id": tid,
-            "span_id": sid,
-            "name": name,
-            "kind": kind,
-            "agent_name": agent_name,
-            "model": model,
-            "tool_name": tool_name,
-            "experiment_id": experiment_id,
-            "dataset_item_id": dataset_item_id,
-            "step_index": step,
-            "start_ns": time.time_ns(),
-            "status": "OK",
-        }
-        if parent:
-            rec["parent_span_id"] = parent
-        if messages is not None:
-            rec["input_messages"] = messages
-        if attributes:
-            rec["attributes"] = dict(attributes)
+        rec, tid, sid, is_root_trace, next_step = self._start_span_state(
+            name,
+            kind=kind,
+            agent_name=agent_name,
+            model=model,
+            tool_name=tool_name,
+            experiment_id=experiment_id,
+            dataset_item_id=dataset_item_id,
+            input_messages=input_messages,
+            attributes=attributes,
+        )
+        t_tok, s_tok, step_tok = self._enter_span_step(tid, sid, is_root_trace, next_step)
 
         try:
             yield rec
-        except Exception as exc:
-            rec["status"] = "ERROR"
-            rec["status_message"] = str(exc)
+        except GeneratorExit:
+            raise
+        except BaseException as exc:
+            self._record_span_exception(rec, exc)
             raise
         finally:
-            rec["end_ns"] = time.time_ns()
             try:
-                proc = self.batch_processor
-                if proc is not None:
-                    enqueued = proc.enqueue(rec)
-                    if not enqueued:
-                        logger.warning(
-                            "TrajectDB span '%s' dropped (batch queue full or processor closed)",
-                            name,
-                        )
-                else:
-                    self.ingest_span(rec)
-            except Exception as export_exc:
-                # Telemetry export MUST NEVER mask or replace application exceptions!
-                self._sync_failed_spans += 1
-                logger.warning("TrajectDB span export failed for '%s': %s", name, export_exc)
-                if self._on_export_error is not None:
-                    try:
-                        self._on_export_error([rec], export_exc)
-                    except Exception as cb_exc:
-                        logger.warning("TrajectDB on_export_error callback error: %s", cb_exc)
+                self._export_span_record(name, rec)
             finally:
-                _current_trace_id.reset(t_tok)
-                _current_span_id.reset(s_tok)
-                if step_tok is not None:
-                    _current_step.reset(step_tok)
+                self._exit_span_step(t_tok, s_tok, step_tok, is_root_trace, next_step)
 
     def trace_agent(self, agent_name: str, experiment_id: str = ""):
+        """Trace a sync function, coroutine, sync generator, or async generator as an AGENT span.
+
+        A decorated generator sends its span when it ends or is closed; one that never
+        starts sends none.
+        """
         def decorator(fn: Callable):
+            span_name = f"invoke_agent {agent_name}"
+            if inspect.iscoroutinefunction(fn):
+                @functools.wraps(fn)
+                async def async_wrapper(*args, **kwargs):
+                    with self.span(
+                        span_name,
+                        kind="AGENT",
+                        agent_name=agent_name,
+                        experiment_id=experiment_id,
+                    ) as sp:
+                        res = await fn(*args, **kwargs)
+                        sp["output_text"] = _safe_str(res)
+                        return res
+
+                return async_wrapper
+            if inspect.isasyncgenfunction(fn):
+                return self._wrap_async_generator(
+                    fn,
+                    span_name=span_name,
+                    kind="AGENT",
+                    result_field="output_text",
+                    agent_name=agent_name,
+                    experiment_id=experiment_id,
+                )
+            if inspect.isgeneratorfunction(fn):
+                return self._wrap_sync_generator(
+                    fn,
+                    span_name=span_name,
+                    kind="AGENT",
+                    result_field="output_text",
+                    agent_name=agent_name,
+                    experiment_id=experiment_id,
+                )
+
             @functools.wraps(fn)
             def wrapper(*args, **kwargs):
                 with self.span(
-                    f"invoke_agent {agent_name}",
+                    span_name,
                     kind="AGENT",
                     agent_name=agent_name,
                     experiment_id=experiment_id,
                 ) as sp:
                     res = fn(*args, **kwargs)
-                    sp["output_text"] = str(res)
+                    sp["output_text"] = _safe_str(res)
                     return res
 
             return wrapper
@@ -2779,18 +3959,56 @@ class TrajectClient:
         return decorator
 
     def trace_tool(self, tool_name: str):
+        """Trace a sync function, coroutine, sync generator, or async generator as a TOOL span.
+
+        A decorated generator sends its span when it ends or is closed; one that never
+        starts sends none.
+        """
         def decorator(fn: Callable):
+            span_name = f"execute_tool {tool_name}"
+            if inspect.iscoroutinefunction(fn):
+                @functools.wraps(fn)
+                async def async_wrapper(*args, **kwargs):
+                    with self.span(span_name, kind="TOOL", tool_name=tool_name) as sp:
+                        sp["tool_args"] = _safe_json_dumps({"args": list(args), "kwargs": kwargs})
+                        res = await fn(*args, **kwargs)
+                        sp["tool_result"] = _safe_str(res)
+                        return res
+
+                return async_wrapper
+            if inspect.isasyncgenfunction(fn):
+                return self._wrap_async_generator(
+                    fn,
+                    span_name=span_name,
+                    kind="TOOL",
+                    result_field="tool_result",
+                    tool_name=tool_name,
+                    capture_tool_args=True,
+                )
+            if inspect.isgeneratorfunction(fn):
+                return self._wrap_sync_generator(
+                    fn,
+                    span_name=span_name,
+                    kind="TOOL",
+                    result_field="tool_result",
+                    tool_name=tool_name,
+                    capture_tool_args=True,
+                )
+
             @functools.wraps(fn)
             def wrapper(*args, **kwargs):
-                with self.span(f"execute_tool {tool_name}", kind="TOOL", tool_name=tool_name) as sp:
-                    sp["tool_args"] = json.dumps({"args": list(args), "kwargs": kwargs}, default=str)
+                with self.span(span_name, kind="TOOL", tool_name=tool_name) as sp:
+                    sp["tool_args"] = _safe_json_dumps({"args": list(args), "kwargs": kwargs})
                     res = fn(*args, **kwargs)
-                    sp["tool_result"] = str(res)
+                    sp["tool_result"] = _safe_str(res)
                     return res
 
             return wrapper
 
         return decorator
+
+
+_ORIG_TRAJECT_INGEST_SPAN = TrajectClient.ingest_span
 
 
 class ReplayCassettePlayer:
@@ -2974,7 +4192,25 @@ def _find_top_level_clause(sql: str, clause: str) -> Optional[int]:
     return None
 
 
-class TorchTrajectoryDataset:
+def _torch_worker_shard(dataset: Any = None) -> Tuple[int, int]:
+    if dataset is not None and type(dataset) is not _TORCH_TRAJECTORY_DATASET_CLS:
+        return 0, 1
+    if "torch" not in sys.modules:
+        return 0, 1
+    try:
+        from torch.utils.data import get_worker_info  # type: ignore[import-not-found]
+
+        info = get_worker_info()
+        if info is not None and int(info.num_workers) > 1:
+            if dataset is not None and getattr(info, "dataset", None) is not dataset:
+                return 0, 1
+            return int(info.id), int(info.num_workers)
+    except Exception:
+        pass
+    return 0, 1
+
+
+class _TorchTrajectoryDatasetBase:
     """Deterministic iterable trajectory dataset compatible with PyTorch DataLoader / Ray Data.
 
     For keyset pagination, SELECT every key column. The default ascending order is
@@ -2985,6 +4221,17 @@ class TorchTrajectoryDataset:
 
     Queries with an explicit LIMIT or GROUP BY run once. With use_arrow=True and
     pyarrow installed the iterator consumes Arrow batches without adding a cursor.
+
+    When combining with PyTorch's ``IterableDataset`` in multiple inheritance, list
+    ``TorchTrajectoryDataset`` first (``class X(TorchTrajectoryDataset, IterableDataset):``);
+    listing ``IterableDataset`` first raises ``TypeError`` at class definition time.
+    ``TorchTrajectoryDataset`` itself shards rows across PyTorch ``DataLoader`` workers
+    (only when ``type(self)`` is ``TorchTrajectoryDataset`` itself and
+    ``get_worker_info().dataset is self``); if you set ``sql`` in ``worker_init_fn``,
+    subclass it (``class MySpans(TorchTrajectoryDataset): pass``) so custom
+    ``worker_init_fn`` or ``__iter__`` sharding is not divided twice. For ``GROUP BY``,
+    ``LIMIT``, and ``use_arrow=True`` queries with ``num_workers > 1``, worker 0 yields
+    all rows and other workers return before sending any query.
     """
 
     def __init__(
@@ -3065,6 +4312,14 @@ class TorchTrajectoryDataset:
         return f"{sql}\nORDER BY {order} LIMIT {self.page_size + 1}"
 
     def __iter__(self):
+        worker_id, num_workers = _torch_worker_shard(self)
+        has_limit = _find_top_level_clause(self.sql, "LIMIT") is not None
+        has_group = _find_top_level_clause(self.sql, "GROUP BY") is not None
+        if num_workers > 1 and (self.use_arrow or has_limit or has_group):
+            if worker_id != 0:
+                return
+            num_workers = 1
+        emitted_idx = 0
         if self.use_arrow:
             reader = self.client.query_arrow(self.sql, as_pyarrow=True)
             if hasattr(reader, "read_next_batch"):
@@ -3076,8 +4331,6 @@ class TorchTrajectoryDataset:
                         yield self.transform(item) if self.transform else item
                 return
 
-        has_limit = _find_top_level_clause(self.sql, "LIMIT") is not None
-        has_group = _find_top_level_clause(self.sql, "GROUP BY") is not None
         if has_limit or has_group:
             res = self.client.query(self.sql)
             cols = res.get("columns", [])
@@ -3112,11 +4365,62 @@ class TorchTrajectoryDataset:
             if expected_next is not None and keys[0] != expected_next:
                 raise ValueError("keyset order or data changed while paging")
             for row in rows[:self.page_size]:
-                yield self._yield_row(cols, row)
+                if num_workers <= 1 or (emitted_idx % num_workers) == worker_id:
+                    yield self._yield_row(cols, row)
+                emitted_idx += 1
             if len(rows) <= self.page_size:
                 return
             cursor = keys[self.page_size - 1]
             expected_next = keys[self.page_size]
+
+
+_TORCH_TRAJECTORY_DATASET_CLS: Optional[type] = None
+_TORCH_TRAJECTORY_DATASET_LOCK = threading.Lock()
+
+
+def _build_torch_trajectory_dataset_class() -> type:
+    """Lazily construct `TorchTrajectoryDataset` so `import trajectdb` does not import PyTorch."""
+    global _TORCH_TRAJECTORY_DATASET_CLS
+    if _TORCH_TRAJECTORY_DATASET_CLS is not None:
+        return _TORCH_TRAJECTORY_DATASET_CLS
+    with _TORCH_TRAJECTORY_DATASET_LOCK:
+        if _TORCH_TRAJECTORY_DATASET_CLS is not None:
+            return _TORCH_TRAJECTORY_DATASET_CLS
+        try:
+            from torch.utils.data import IterableDataset as _TorchIterableDatasetBase  # type: ignore[import-not-found]
+        except Exception:
+            _TorchIterableDatasetBase = object  # type: ignore[misc,assignment]
+
+        bases: Tuple[type, ...] = (
+            (_TorchTrajectoryDatasetBase, _TorchIterableDatasetBase)
+            if _TorchIterableDatasetBase is not object
+            else (_TorchTrajectoryDatasetBase,)
+        )
+        metaclass = type(_TorchIterableDatasetBase)
+        cls = metaclass(
+            "TorchTrajectoryDataset",
+            bases,
+            {
+                "__module__": __name__,
+                "__doc__": _TorchTrajectoryDatasetBase.__doc__,
+            },
+        )
+        _TORCH_TRAJECTORY_DATASET_CLS = cls
+        return cls
+
+
+def __getattr__(name: str) -> Any:
+    if name == "TorchTrajectoryDataset":
+        cls = _build_torch_trajectory_dataset_class()
+        globals()["TorchTrajectoryDataset"] = cls
+        return cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    names = set(globals().keys())
+    names.add("TorchTrajectoryDataset")
+    return sorted(names)
 
 
 # Backward-/forward-compatible aliases alongside `TrajectClient`
@@ -3334,7 +4638,107 @@ def _direct_url_repo_roots() -> List[str]:
     return roots
 
 
-def _candidate_native_search_dirs() -> List[str]:
+_TRAJECTDB_CARGO_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*"trajectdb"\s*$')
+
+
+def _is_trajectdb_cargo_toml(path: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    try:
+        with io.open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read(65536)
+    except OSError:
+        return False
+    return bool(_TRAJECTDB_CARGO_NAME_RE.search(text))
+
+
+def _dir_refusal_reason(path: str) -> Optional[str]:
+    if not os.path.isdir(path):
+        return None
+    if hasattr(os, "geteuid"):
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            return f"cannot stat directory ({exc})"
+        uid = os.geteuid()
+        if st.st_uid not in (0, uid):
+            return f"owned by uid {st.st_uid}, expected current user ({uid}) or root (0)"
+        if (st.st_mode & 0o002) != 0:
+            return f"world-writable permissions ({oct(st.st_mode & 0o777)})"
+    return None
+
+
+def _is_owned_by_current_user_or_root(path: str) -> bool:
+    if not os.path.isdir(path):
+        return False
+    return _dir_refusal_reason(path) is None
+
+
+def _check_trusted_dir(path: str, refused: Optional[List[Tuple[str, str]]] = None) -> bool:
+    if not os.path.isdir(path):
+        return False
+    reason = _dir_refusal_reason(path)
+    if reason is not None:
+        if refused is not None:
+            refused.append((os.path.abspath(path), reason))
+        return False
+    return True
+
+
+def _append_cargo_target_dirs(
+    search_dirs: List[str],
+    base_root: Optional[str],
+    refused: Optional[List[Tuple[str, str]]] = None,
+) -> None:
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target:
+        tdir: Optional[str] = None
+        if os.path.isabs(env_target):
+            tdir = env_target
+        elif base_root:
+            tdir = os.path.abspath(os.path.join(base_root, env_target))
+        if tdir:
+            for profile in ("release", "debug"):
+                cand = os.path.join(tdir, profile)
+                if _check_trusted_dir(cand, refused):
+                    search_dirs.append(cand)
+    if base_root:
+        for profile in ("release", "debug"):
+            search_dirs.append(os.path.join(base_root, "target", profile))
+
+
+def _known_repo_roots() -> List[str]:
+    roots: List[str] = []
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(os.path.dirname(here))
+    if here == os.path.join(root, "sdk", "python") and _is_trajectdb_cargo_toml(
+        os.path.join(root, "Cargo.toml")
+    ):
+        roots.append(root)
+    try:
+        import _trajectdb_build_meta  # type: ignore[import-not-found]
+
+        repo_root = getattr(_trajectdb_build_meta, "SOURCE_REPO_ROOT", None)
+        if isinstance(repo_root, str) and repo_root and _is_owned_by_current_user_or_root(repo_root):
+            roots.append(repo_root)
+    except Exception:
+        pass
+    for direct_root in _direct_url_repo_roots():
+        if _is_owned_by_current_user_or_root(direct_root):
+            roots.append(direct_root)
+    deduped: List[str] = []
+    seen = set()
+    for r in roots:
+        norm = os.path.abspath(r)
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+    return deduped
+
+
+def _candidate_native_search_dirs(
+    refused: Optional[List[Tuple[str, str]]] = None,
+) -> List[str]:
     here = os.path.dirname(os.path.abspath(__file__))
     search_dirs: List[str] = [
         os.path.join(here, "_trajectdb_native"),
@@ -3343,41 +4747,41 @@ def _candidate_native_search_dirs() -> List[str]:
     # Only a source checkout has a sibling Cargo target directory.
     # Never infer a native library from the caller's working directory.
     root = os.path.dirname(os.path.dirname(here))
-    if here == os.path.join(root, "sdk", "python") and os.path.isfile(os.path.join(root, "Cargo.toml")):
-        search_dirs.extend(
-            [
-                os.path.join(root, "target", "release"),
-                os.path.join(root, "target", "edge"),
-                os.path.join(root, "target", "debug"),
-            ]
-        )
+    in_source_checkout = (
+        here == os.path.join(root, "sdk", "python")
+        and _is_trajectdb_cargo_toml(os.path.join(root, "Cargo.toml"))
+    )
+    if in_source_checkout:
+        _append_cargo_target_dirs(search_dirs, root, refused)
 
     # Build-time metadata emitted when installed from a source checkout (`pip install ./sdk/python`).
     try:
         import _trajectdb_build_meta  # type: ignore[import-not-found]
 
         repo_root = getattr(_trajectdb_build_meta, "SOURCE_REPO_ROOT", None)
-        if isinstance(repo_root, str) and repo_root:
-            search_dirs.extend(
-                [
-                    os.path.join(repo_root, "target", "release"),
-                    os.path.join(repo_root, "target", "edge"),
-                    os.path.join(repo_root, "target", "debug"),
-                ]
-            )
+        if isinstance(repo_root, str) and repo_root and _check_trusted_dir(repo_root, refused):
+            for profile in ("release", "debug"):
+                cand = os.path.join(repo_root, "target", profile)
+                if _check_trusted_dir(cand, refused):
+                    search_dirs.append(cand)
     except Exception:
         pass
 
     # PEP 610 direct_url.json fallback (handles isolated sdist builds from local checkouts).
     for direct_root in _direct_url_repo_roots():
-        search_dirs.extend(
-            [
-                os.path.join(direct_root, "target", "release"),
-                os.path.join(direct_root, "target", "edge"),
-                os.path.join(direct_root, "target", "debug"),
-                direct_root,
-            ]
-        )
+        if not _check_trusted_dir(direct_root, refused):
+            continue
+        for cand in (
+            os.path.join(direct_root, "target", "release"),
+            os.path.join(direct_root, "target", "debug"),
+            direct_root,
+        ):
+            if _check_trusted_dir(cand, refused):
+                search_dirs.append(cand)
+
+    # Explicit absolute CARGO_TARGET_DIR fallback for installed modules (never relative to CWD).
+    if not in_source_checkout:
+        _append_cargo_target_dirs(search_dirs, None, refused)
 
     # Sibling of `trajectdb` binary on PATH (cargo build produces binary + cdylib side-by-side).
     try:
@@ -3423,18 +4827,42 @@ def _find_native_library(lib_path: Optional[str] = None) -> str:
 
     env_lib = os.environ.get("TRAJECTDB_LIB_PATH")
     if env_lib:
+        if os.path.isfile(env_lib):
+            return env_lib
         if os.path.isdir(env_lib):
             for nm in names:
                 cand = os.path.abspath(os.path.join(env_lib, nm))
                 if os.path.isfile(cand):
                     return cand
+        if not os.path.isabs(env_lib):
+            for rroot in _known_repo_roots():
+                rel_cand = os.path.abspath(os.path.join(rroot, env_lib))
+                if os.path.isfile(rel_cand):
+                    return rel_cand
+                if os.path.isdir(rel_cand):
+                    for nm in names:
+                        cand = os.path.abspath(os.path.join(rel_cand, nm))
+                        if os.path.isfile(cand):
+                            return cand
         return env_lib
 
-    for d in _candidate_native_search_dirs():
+    refused: List[Tuple[str, str]] = []
+    for d in _candidate_native_search_dirs(refused=refused):
         for nm in names:
             cand = os.path.abspath(os.path.join(d, nm))
             if os.path.isfile(cand):
                 return cand
+    if refused:
+        seen_refused = set()
+        details: List[str] = []
+        for path, reason in refused:
+            if (path, reason) not in seen_refused:
+                seen_refused.add((path, reason))
+                details.append(f"{path} ({reason})")
+        raise TrajectEmbeddedError(
+            f"Native TrajectDB library not found; refused checkout directories: {'; '.join(details)}. "
+            "Pass lib_path or set TRAJECTDB_LIB_PATH."
+        )
     raise TrajectEmbeddedError(
         "Native TrajectDB library not found. Pass lib_path or set TRAJECTDB_LIB_PATH."
     )
