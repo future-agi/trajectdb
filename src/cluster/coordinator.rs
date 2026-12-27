@@ -7032,11 +7032,385 @@ fn lookup_coordinator_dictionary_name(
     lower_match
 }
 
+const DICT_INSERT_MAX_ROWS: usize = 10_000;
+const DICT_EVAL_BATCH_SIZE: usize = 200;
+const DICT_EVAL_LEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct DictBuiltinInsertRequest<'a> {
+    table: &'a str,
+    col_names: &'a [String],
+    values: &'a [Vec<crate::query::ast::Expr>],
+    sql_dialect: crate::query::lexer::SqlDialect,
+    fwd_hdrs: &'a [(String, String)],
+    leader_timeout: Duration,
+}
+
+fn eval_dict_query_on_multiraft_leader(
+    state: &CoordinatorState,
+    router: &ShardLeaderRouter,
+    sid: u32,
+    q_body: &[u8],
+    query_hdrs: &[(String, String)],
+    timeout: Duration,
+) -> std::result::Result<(u16, Vec<u8>), HttpResponse> {
+    if router.tracker().candidate_replicas(sid).is_empty() {
+        return Err(HttpResponse::error_json(
+            503,
+            &format!("Multi-Raft shard {sid} has no registered Raft replicas"),
+        ));
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let leader_ep = router
+            .tracker()
+            .cached_leader(sid)
+            .and_then(|(ep, term)| {
+                router
+                    .shard_status(sid, &ep.raft_addr)
+                    .ok()
+                    .filter(|st| {
+                        st.role == crate::cluster::raft::RaftRole::Leader
+                            && st.current_term >= term
+                    })
+                    .map(|_| ep)
+            })
+            .or_else(|| router.discover_leader(sid).map(|(ep, _)| ep));
+        if let Some(ep) = leader_ep {
+            let http_ep = normalize_valid_endpoint(&ep.http_addr, false)
+                .unwrap_or_else(|| ep.http_addr.clone());
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(HttpResponse::error_json(
+                    503,
+                    &format!("Multi-Raft shard {sid} leader unavailable for dictionary evaluation"),
+                ));
+            }
+            match send_with_safe_failover_with_timeout_opts(
+                state,
+                &[http_ep],
+                "POST",
+                "/api/v1/query",
+                q_body,
+                query_hdrs,
+                true,
+                state.max_fanin_bytes,
+                remaining,
+                false,
+            ) {
+                Ok(res) => return Ok(res),
+                Err(_) => {
+                    router.tracker().invalidate_leader(sid, &ep.raft_addr);
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HttpResponse::error_json(
+                503,
+                &format!("Multi-Raft shard {sid} leader unavailable for dictionary evaluation"),
+            ));
+        }
+        let wait = Duration::from_millis(50).min(deadline.saturating_duration_since(now));
+        thread::sleep(wait);
+    }
+}
+
+fn try_route_dict_builtin_sql_insert(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    ctx: &DictBuiltinInsertRequest<'_>,
+) -> Option<HttpResponse> {
+    if ctx.values.len() > DICT_INSERT_MAX_ROWS {
+        return None;
+    }
+    let target_low = ctx
+        .table
+        .rsplit('.')
+        .next()
+        .unwrap_or(ctx.table)
+        .trim_matches(|c| c == '`' || c == '"')
+        .to_ascii_lowercase();
+    let is_core_span = matches!(
+        target_low.as_str(),
+        "spans" | "observations" | "tracer_observation_span"
+    );
+    let is_core_score = matches!(target_low.as_str(), "scores" | "annotations");
+    if (!is_core_span && !is_core_score) || state.broadcast_dimension_tables.contains(&target_low) {
+        return None;
+    }
+
+    let mut shards: Vec<(u32, Vec<String>)> = match state.ring.read() {
+        Ok(ring) => ring
+            .all_shards()
+            .into_iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect(),
+        Err(_) => return Some(HttpResponse::error_json(500, "shard ring lock poisoned")),
+    };
+    shards.sort_by_key(|(sid, _)| *sid);
+    if shards.len() <= 1 {
+        return None;
+    }
+    let (first_sid, first_eps) = shards.into_iter().next()?;
+
+    let mut any_dict_expr = false;
+    for val_row in ctx.values {
+        for expr in val_row {
+            if !crate::query::executor::expr_is_stateless_for_insert(expr, true) {
+                return None;
+            }
+            if !crate::query::executor::expr_is_stateless_for_insert(expr, false) {
+                any_dict_expr = true;
+            }
+        }
+    }
+    if !any_dict_expr {
+        return None;
+    }
+    for val_row in ctx.values {
+        if val_row.len() > ctx.col_names.len() {
+            return Some(insert_values_count_mismatch(
+                ctx.col_names.len(),
+                val_row.len(),
+            ));
+        }
+    }
+
+    enum DictInsertCell {
+        Ready(JsonValue),
+        Pending(usize),
+    }
+
+    let mut pending_sqls: Vec<String> = Vec::new();
+    let mut row_cells: Vec<Vec<(String, DictInsertCell)>> = Vec::with_capacity(ctx.values.len());
+    for val_row in ctx.values {
+        let mut cells = Vec::with_capacity(val_row.len());
+        for (col, expr) in ctx.col_names.iter().zip(val_row.iter()) {
+            let col_low = col.to_ascii_lowercase();
+            if crate::query::executor::expr_is_stateless_for_insert(expr, false) {
+                let jv = crate::query::executor::eval_stateless_insert_expr(expr)?;
+                cells.push((col_low, DictInsertCell::Ready(jv)));
+            } else {
+                let expr_sql = format_expr_sql_with_dialect(expr, ctx.sql_dialect)?;
+                let idx = pending_sqls.len();
+                pending_sqls.push(expr_sql);
+                cells.push((col_low, DictInsertCell::Pending(idx)));
+            }
+        }
+        row_cells.push(cells);
+    }
+
+    let mut query_hdrs: Vec<(String, String)> = ctx
+        .fwd_hdrs
+        .iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-type")
+                && !k.eq_ignore_ascii_case("accept")
+                && !k.eq_ignore_ascii_case("idempotency-key")
+        })
+        .cloned()
+        .collect();
+    query_hdrs.push(("Content-Type".into(), "application/json".into()));
+
+    let mut evaluated_dict_vals: Vec<JsonValue> = Vec::with_capacity(pending_sqls.len());
+    for chunk in pending_sqls.chunks(DICT_EVAL_BATCH_SIZE) {
+        let mut select_items = Vec::with_capacity(chunk.len() + 1);
+        for (i, expr_sql) in chunk.iter().enumerate() {
+            select_items.push(format!("{expr_sql} AS v{i}"));
+        }
+        select_items.push("now64() AS t".to_string());
+        let select_sql = format!("SELECT {}", select_items.join(", "));
+        let mut q_obj = BTreeMap::new();
+        q_obj.insert("query".into(), JsonValue::String(select_sql));
+        let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
+
+        let (status, resp_bytes) = if let Some(ref router) = state.multi_raft_router {
+            match eval_dict_query_on_multiraft_leader(
+                state,
+                router,
+                first_sid,
+                &q_body,
+                &query_hdrs,
+                ctx.leader_timeout,
+            ) {
+                Ok(res) => res,
+                Err(resp) => return Some(resp),
+            }
+        } else {
+            match send_with_safe_failover(
+                state,
+                &first_eps,
+                "POST",
+                "/api/v1/query",
+                &q_body,
+                &query_hdrs,
+                true,
+                state.max_fanin_bytes,
+            ) {
+                Ok(res) => res,
+                Err(e) => return Some(HttpResponse::error_json(502, &e.to_string())),
+            }
+        };
+        if status != 200 {
+            return Some(HttpResponse::bytes(
+                status,
+                "application/json; charset=utf-8",
+                resp_bytes,
+            ));
+        }
+        let resp_str = match std::str::from_utf8(&resp_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(HttpResponse::error_json(
+                    502,
+                    &format!("invalid UTF-8 in dictionary evaluation response: {e}"),
+                ));
+            }
+        };
+        let parsed = match json::parse(resp_str) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(HttpResponse::error_json(
+                    502,
+                    &format!("invalid JSON in dictionary evaluation response: {e}"),
+                ));
+            }
+        };
+        let Some(first_row) = parsed
+            .get("rows")
+            .and_then(|r| r.as_array())
+            .filter(|rows| rows.len() == 1)
+            .and_then(|rows| rows.first())
+        else {
+            return Some(HttpResponse::error_json(
+                502,
+                "dictionary evaluation query returned unexpected row count",
+            ));
+        };
+        for i in 0..chunk.len() {
+            let val = match first_row {
+                JsonValue::Object(map) => map.get(&format!("v{i}")).cloned(),
+                JsonValue::Array(arr) => arr.get(i).cloned(),
+                _ => None,
+            };
+            let Some(v) = val else {
+                return Some(HttpResponse::error_json(
+                    502,
+                    &format!("dictionary evaluation response missing column v{i}"),
+                ));
+            };
+            evaluated_dict_vals.push(v);
+        }
+    }
+
+    let req_idem_key = if is_core_score {
+        extract_idempotency_key_header(req, ctx.fwd_hdrs)
+    } else {
+        None
+    };
+    let mut rows_ndjson = String::new();
+    for cells in row_cells {
+        let mut obj = BTreeMap::new();
+        for (col_low, cell) in cells {
+            let jv = match cell {
+                DictInsertCell::Ready(v) => v,
+                DictInsertCell::Pending(idx) => evaluated_dict_vals[idx].clone(),
+            };
+            obj.insert(col_low, jv);
+        }
+        if is_core_score {
+            for src_key in ["source", "score_source", "eval_source"] {
+                if let Some(JsonValue::String(raw)) = obj.get(src_key)
+                    && !raw.trim().is_empty()
+                    && crate::model::eval::ScoreSource::from_str_strict(raw).is_err()
+                {
+                    obj.insert(
+                        src_key.to_string(),
+                        JsonValue::String(
+                            crate::model::eval::ScoreSource::Heuristic
+                                .as_str()
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
+            let has_own_id = ["score_id", "id"].iter().any(|k| {
+                obj.get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty() && s.bytes().any(|b| b != b'0' && b != b'-'))
+            });
+            if !has_own_id && req_idem_key.is_none() {
+                let probe = JsonValue::Object(obj.clone());
+                if let Ok(sc) = crate::model::eval::EvalScore::from_json(&probe) {
+                    obj.insert("score_id".into(), JsonValue::String(sc.score_id));
+                }
+            }
+        }
+        rows_ndjson.push_str(&JsonValue::Object(obj).to_canonical_string());
+        rows_ndjson.push('\n');
+    }
+
+    let header_part = format!("INSERT INTO {} FORMAT JSONEachRow", ctx.table);
+    let resp = route_clickhouse_jsoneachrow_insert_inner(
+        state,
+        req,
+        &header_part,
+        &rows_ndjson,
+        ctx.fwd_hdrs,
+        true,
+        true,
+    );
+    if resp.status == 200 {
+        let mut out = BTreeMap::new();
+        out.insert(
+            "columns".into(),
+            JsonValue::Array(vec![
+                JsonValue::String("status".into()),
+                JsonValue::String("affected_rows".into()),
+            ]),
+        );
+        out.insert("row_count".into(), JsonValue::Int(1));
+        out.insert(
+            "rows".into(),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("status".into(), JsonValue::String("INSERT".into())),
+                (
+                    "affected_rows".into(),
+                    JsonValue::Int(ctx.values.len() as i64),
+                ),
+            ]))]),
+        );
+        Some(HttpResponse::json(
+            200,
+            JsonValue::Object(out).to_canonical_string(),
+        ))
+    } else {
+        Some(resp)
+    }
+}
+
 fn try_route_sql_insert(
     state: &CoordinatorState,
     req: &HttpRequest,
     sql_text: &str,
     fwd_hdrs: &[(String, String)],
+) -> Option<HttpResponse> {
+    try_route_sql_insert_with_dict_leader_timeout(
+        state,
+        req,
+        sql_text,
+        fwd_hdrs,
+        DICT_EVAL_LEADER_TIMEOUT,
+    )
+}
+
+fn try_route_sql_insert_with_dict_leader_timeout(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    sql_text: &str,
+    fwd_hdrs: &[(String, String)],
+    dict_leader_timeout: Duration,
 ) -> Option<HttpResponse> {
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
     let Ok(crate::query::ast::Statement::InsertInto {
@@ -7167,6 +7541,23 @@ fn try_route_sql_insert(
                             }
                         }
                     }
+                }
+                if in_default_db
+                    && dict_target.is_none()
+                    && let Some(resp) = try_route_dict_builtin_sql_insert(
+                        state,
+                        req,
+                        &DictBuiltinInsertRequest {
+                            table: &table,
+                            col_names: &col_names,
+                            values: &values,
+                            sql_dialect,
+                            fwd_hdrs,
+                            leader_timeout: dict_leader_timeout,
+                        },
+                    )
+                {
+                    return Some(resp);
                 }
                 // Fallback: non-constant expression -> acquire write-epoch snapshot so
                 // `CoordQueryCache` is invalidated and rebalance cutover/dual-write is respected!
@@ -7331,6 +7722,7 @@ fn try_route_sql_insert(
             &rows_ndjson,
             fwd_hdrs,
             true,
+            false,
         )
     };
     if resp.status == 200 {
@@ -22226,7 +22618,15 @@ fn route_clickhouse_jsoneachrow_insert(
     ndjson_part: &str,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    route_clickhouse_jsoneachrow_insert_inner(state, req, header_part, ndjson_part, fwd_hdrs, false)
+    route_clickhouse_jsoneachrow_insert_inner(
+        state,
+        req,
+        header_part,
+        ndjson_part,
+        fwd_hdrs,
+        false,
+        false,
+    )
 }
 
 fn route_clickhouse_jsoneachrow_insert_inner(
@@ -22236,6 +22636,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     ndjson_part: &str,
     fwd_hdrs: &[(String, String)],
     skip_dict_lookup: bool,
+    preserve_sql_shard_semantics: bool,
 ) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
         return coord_clickhouse_error(
@@ -22917,8 +23318,8 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                 );
             }
         };
-        let allow_direct_multiraft =
-            state.can_use_direct_multiraft_write(req, ch_span_role.as_deref());
+        let allow_direct_multiraft = !preserve_sql_shard_semantics
+            && state.can_use_direct_multiraft_write(req, ch_span_role.as_deref());
         let outcomes: Vec<ChShardInsertOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
@@ -22971,7 +23372,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                             .to_canonical_string()
                             .into_bytes();
                             let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
-                            let path = if is_dual {
+                            let path = if is_dual || preserve_sql_shard_semantics {
                                 "/api/v1/spans/batch?dedup_span_id=1"
                             } else {
                                 "/api/v1/spans/batch"
@@ -23004,7 +23405,7 @@ fn route_clickhouse_jsoneachrow_insert_inner(
                         .to_canonical_string()
                         .into_bytes();
                         let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
-                        let path = if is_dual {
+                        let path = if is_dual || preserve_sql_shard_semantics {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
                             "/api/v1/spans/batch"
@@ -23176,7 +23577,8 @@ fn route_clickhouse_jsoneachrow_insert_inner(
     let jobs: Vec<(u32, ChScoreShardBatch)> = by_shard.into_iter().collect();
     let role_ref = caller_role.as_deref();
     let tenant_ref = caller_tenant_scope.as_deref();
-    let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, role_ref);
+    let allow_direct_multiraft =
+        !preserve_sql_shard_semantics && state.can_use_direct_multiraft_write(req, role_ref);
     let score_assertion = (allow_direct_multiraft && role_ref.is_none())
         .then(|| state.multiraft_admin_assertion(req, "coordinator score insert"))
         .flatten();
@@ -56990,6 +57392,114 @@ mod tests {
         let coord = coordinator_with_gated_shard();
         let row = format!(r#"{{"trace_id":"{RETRY_HINT_TRACE}","name":"quality","value":0.5}}"#);
         assert_gate_hint_kept(clickhouse_insert(&coord, "scores", &row), "ClickHouse scores");
+    }
+
+    #[test]
+    fn dict_insert_multiraft_shard0_leader_silent_follower_answers_returns_503_no_write() {
+        assert_eq!(DICT_EVAL_LEADER_TIMEOUT, Duration::from_secs(30));
+
+        // Silent shard-0 leader (dead port), live shard-0 follower, live shard-1 leader.
+        let dead_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_leader_addr = dead_l.local_addr().unwrap().to_string();
+        drop(dead_l);
+
+        let (follower_addr, follower_seen) = spawn_recording_json_http(
+            r#"{"shard_id":0,"node_id":2,"role":"FOLLOWER","current_term":1}"#.to_string(),
+        );
+        let (shard1_addr, shard1_seen) = spawn_recording_json_http(
+            r#"{"shard_id":1,"node_id":3,"role":"LEADER","current_term":1}"#.to_string(),
+        );
+
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![
+                ShardReplicaEndpoint::new(
+                    1,
+                    0,
+                    format!("http://{silent_leader_addr}"),
+                    silent_leader_addr.clone(),
+                ),
+                ShardReplicaEndpoint::new(
+                    2,
+                    0,
+                    format!("http://{follower_addr}"),
+                    follower_addr.clone(),
+                ),
+            ],
+        );
+        replicas.insert(
+            1u32,
+            vec![ShardReplicaEndpoint::new(
+                3,
+                1,
+                format!("http://{shard1_addr}"),
+                shard1_addr.clone(),
+            )],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        // Seed the silent replica as the cached leader so cached-leader invalidation is exercised.
+        router
+            .tracker()
+            .update_leader(0, 1, &silent_leader_addr, 1);
+
+        let ring = parse_shard_spec(&format!(
+            "0=http://{silent_leader_addr}|http://{follower_addr},1=http://{shard1_addr}"
+        ))
+        .unwrap();
+        let t_s1 = (1u128..5000)
+            .map(|i| format!("{:032x}", 0x7500_0000_0000_0000u128 + i))
+            .find(|tid| {
+                let key = canonical_shard_key(tid);
+                ring.route(&key).map(|sg| sg.shard_id) == Some(1)
+            })
+            .expect("find trace owned by shard 1");
+
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let sql = format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{t_s1}', 'q1', 0.9, dictGet('labels', 'value', 'a'))"
+        );
+        let req = credentialed_write("/api/v1/query", b"");
+        let started = Instant::now();
+        let resp = try_route_sql_insert_with_dict_leader_timeout(
+            coord.state(),
+            &req,
+            &sql,
+            &[],
+            Duration::from_millis(200),
+        )
+        .expect("dict insert must be handled");
+        let elapsed = started.elapsed();
+
+        let body_text = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 503, "expected 503 when shard 0 has no leader: {body_text}");
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "expected leader wait retries before 503, elapsed={elapsed:?}"
+        );
+
+        let f_reqs = follower_seen.lock().unwrap().clone();
+        assert!(
+            f_reqs.iter().any(|r| r.starts_with("GET /raft/group/0/status ")),
+            "shard 0 follower should be probed for status: {f_reqs:?}"
+        );
+        assert!(
+            !f_reqs
+                .iter()
+                .any(|r| r.contains("/api/v1/query") || r.contains("/api/v1/scores") || r.contains("/propose")),
+            "shard 0 follower must never answer dictionary query or accept writes: {f_reqs:?}"
+        );
+
+        let s1_reqs = shard1_seen.lock().unwrap().clone();
+        assert!(
+            !s1_reqs.iter().any(|r| !r.starts_with("GET /readyz ")),
+            "shard 1 must receive no writes or queries after shard 0 leader 503: {s1_reqs:?}"
+        );
     }
 
     #[test]

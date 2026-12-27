@@ -4010,3 +4010,255 @@ fn test_15_unresponsive_replica_during_backfilling_does_not_block_rebalance() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn test_16_dict_get_score_after_prune_source_false_move() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("rebal_dict_after_move");
+    let s0_addr = format!("127.0.0.1:{}", free_port());
+    let s1_addr = format!("127.0.0.1:{}", free_port());
+    let s2_addr = format!("127.0.0.1:{}", free_port());
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let coord_state = dir.join("coord_state");
+
+    let s0 = spawn_plain_shard(bin, &dir.join("s0"), "s0", &s0_addr);
+    let s1 = spawn_plain_shard(bin, &dir.join("s1"), "s1", &s1_addr);
+    let s2 = spawn_plain_shard(bin, &dir.join("s2"), "s2", &s2_addr);
+    wait_until(Duration::from_secs(10), "3 shards healthy", || {
+        [&s0_addr, &s1_addr, &s2_addr]
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+    });
+
+    let coord = spawn_rebalance_coordinator(
+        bin,
+        &coord_addr,
+        &format!("0=http://{s0_addr},1=http://{s1_addr}"),
+        &coord_state,
+        None,
+    );
+    wait_until(Duration::from_secs(10), "coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    // Pick a trace that moves from shard 0 to shard 2 when shard 2 is added.
+    let mut ring2 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
+    ring2.add_shard(0, vec![format!("http://{s0_addr}")]);
+    ring2.add_shard(1, vec![format!("http://{s1_addr}")]);
+    let mut ring3 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
+    ring3.add_shard(0, vec![format!("http://{s0_addr}")]);
+    ring3.add_shard(1, vec![format!("http://{s1_addr}")]);
+    ring3.add_shard(2, vec![format!("http://{s2_addr}")]);
+    let target_tid = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7200_0000_0000_0000u128 + i))
+        .find(|tid| {
+            let key = trajectdb::cluster::sharding::canonical_shard_key(tid);
+            ring2.route(&key).map(|s| s.shard_id) == Some(0)
+                && ring3.route(&key).map(|s| s.shard_id) == Some(2)
+        })
+        .expect("find trace moving shard 0 -> shard 2");
+
+    // Rebalance adding shard 2 with prune_source: false.
+    let r_body = format!(r#"{{"shard_id":2,"endpoints":["http://{s2_addr}"],"prune_source":false}}"#);
+    let (rc, rb) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/cluster/rebalance",
+        &[],
+        Some(r_body.as_bytes()),
+    )
+    .expect("rebalance");
+    assert_eq!(rc, 200, "rebalance failed: {rb}");
+    assert!(rb.contains(r#""phase":"COMMITTED""#), "{rb}");
+
+    // Create dictionary and insert score with dictGet for shard 2's trace.
+    let (st, b) = sql_exec(
+        &coord_addr,
+        &[],
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY: {b}");
+    let (st, b) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        &[],
+        Some(br#"{"rows":[{"key":"a","value":"good"}]}"#),
+    )
+    .expect("dict rows");
+    assert!((200..300).contains(&st), "dict rows: {st} {b}");
+
+    let (st, b) = sql_exec(
+        &coord_addr,
+        &[],
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{target_tid}', 'q1', 0.9, dictGet('labels', 'value', 'a'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT score with dictGet after move: {b}");
+
+    assert_eq!(
+        sql_query_count(
+            &coord_addr,
+            &[],
+            &format!("SELECT count() FROM scores WHERE trace_id = '{target_tid}'")
+        )
+        .unwrap(),
+        1,
+        "point lookup by trace_id after prune_source:false move must find the score"
+    );
+    assert_eq!(
+        sql_query_count(&coord_addr, &[], "SELECT count() FROM scores").unwrap(),
+        1,
+        "full scan after prune_source:false move must find the score"
+    );
+    assert_eq!(sql_query_count(&s2_addr, &[], "SELECT count() FROM scores").unwrap(), 1);
+    assert_eq!(sql_query_count(&s0_addr, &[], "SELECT count() FROM scores").unwrap(), 0);
+    assert_eq!(sql_query_count(&s1_addr, &[], "SELECT count() FROM scores").unwrap(), 0);
+
+    drop(coord);
+    drop(s2);
+    drop(s1);
+    drop(s0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_17_dict_get_score_during_hold_prune_survives_prune() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("rebal_dict_hold_prune");
+    let s0_addr = format!("127.0.0.1:{}", free_port());
+    let s1_addr = format!("127.0.0.1:{}", free_port());
+    let s2_addr = format!("127.0.0.1:{}", free_port());
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let coord_state = dir.join("coord_state");
+
+    let s0 = spawn_plain_shard(bin, &dir.join("s0"), "s0", &s0_addr);
+    let s1 = spawn_plain_shard(bin, &dir.join("s1"), "s1", &s1_addr);
+    let s2 = spawn_plain_shard(bin, &dir.join("s2"), "s2", &s2_addr);
+    wait_until(Duration::from_secs(10), "3 shards healthy", || {
+        [&s0_addr, &s1_addr, &s2_addr]
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+    });
+
+    let proxy0 = FaultProxy::spawn(s0_addr.clone());
+    let coord = spawn_rebalance_coordinator(
+        bin,
+        &coord_addr,
+        &format!("0=http://{},1=http://{s1_addr}", proxy0.listen_addr),
+        &coord_state,
+        None,
+    );
+    wait_until(Duration::from_secs(10), "coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+
+    // Pick a trace that moves from shard 0 to shard 2 when shard 2 is added.
+    let mut ring2 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
+    ring2.add_shard(0, vec![format!("http://{}", proxy0.listen_addr)]);
+    ring2.add_shard(1, vec![format!("http://{s1_addr}")]);
+    let mut ring3 = trajectdb::cluster::sharding::ConsistentHashRing::new(128);
+    ring3.add_shard(0, vec![format!("http://{}", proxy0.listen_addr)]);
+    ring3.add_shard(1, vec![format!("http://{s1_addr}")]);
+    ring3.add_shard(2, vec![format!("http://{s2_addr}")]);
+    let target_tid = (1u128..5000)
+        .map(|i| format!("{:032x}", 0x7300_0000_0000_0000u128 + i))
+        .find(|tid| {
+            let key = trajectdb::cluster::sharding::canonical_shard_key(tid);
+            ring2.route(&key).map(|s| s.shard_id) == Some(0)
+                && ring3.route(&key).map(|s| s.shard_id) == Some(2)
+        })
+        .expect("find trace moving shard 0 -> shard 2");
+
+    // Seed a span on target_tid so shard 0 executes prune_traces during PRUNING.
+    let seed = format!(
+        r#"[{{"trace_id":"{target_tid}","span_id":"0000000000000001","name":"seed","start_ns":1700000000000000000,"end_ns":1700000000000001000}}]"#
+    );
+    let (st, b) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[],
+        Some(seed.as_bytes()),
+    )
+    .expect("seed span");
+    assert!((200..300).contains(&st), "seed span: {st} {b}");
+
+    // Create dictionary before starting rebalance.
+    let (st, b) = sql_exec(
+        &coord_addr,
+        &[],
+        "CREATE DICTIONARY labels (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())",
+    );
+    assert_eq!(st, 200, "CREATE DICTIONARY: {b}");
+    let (st, b) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/dictionaries/labels/rows",
+        &[],
+        Some(br#"{"rows":[{"key":"a","value":"good"}]}"#),
+    )
+    .expect("dict rows");
+    assert!((200..300).contains(&st), "dict rows: {st} {b}");
+
+    // Pause rebalance right before shard 0 runs prune_traces (after the last copy).
+    proxy0.cfg.lock().unwrap().hold_prune = true;
+    let ca_bg = coord_addr.clone();
+    let s2_bg = s2_addr.clone();
+    let rebal_thread = thread::spawn(move || {
+        let body = format!(r#"{{"shard_id":2,"endpoints":["http://{s2_bg}"]}}"#);
+        http_req(
+            &ca_bg,
+            "POST",
+            "/api/v1/cluster/rebalance",
+            &[],
+            Some(body.as_bytes()),
+        )
+        .expect("POST rebalance")
+    });
+
+    wait_until(Duration::from_secs(15), "rebalance held in PRUNING", || {
+        proxy0.held_prune_waiting.load(Ordering::Acquire) >= 1
+            && rebalance_status_phase_and_id(&coord_addr).0 == "PRUNING"
+    });
+
+    // Insert score with dictGet for target_tid while shard 0 is paused before prune_traces.
+    let (st, b) = sql_exec(
+        &coord_addr,
+        &[],
+        &format!(
+            "INSERT INTO scores (trace_id, name, value, comment) VALUES ('{target_tid}', 'q1', 0.9, dictGet('labels', 'value', 'a'))"
+        ),
+    );
+    assert_eq!(st, 200, "INSERT score during hold_prune: {b}");
+
+    // Let prune_traces run and finish the rebalance.
+    proxy0.release_held_prune.store(true, Ordering::Release);
+    proxy0.cfg.lock().unwrap().hold_prune = false;
+    let (rc, rb) = rebal_thread.join().expect("rebalance join");
+    assert_eq!(rc, 200, "rebalance failed: {rb}");
+    assert!(rb.contains(r#""phase":"COMMITTED""#), "{rb}");
+
+    assert_eq!(
+        sql_query_count(
+            &coord_addr,
+            &[],
+            &format!("SELECT count() FROM scores WHERE trace_id = '{target_tid}'")
+        )
+        .unwrap(),
+        1,
+        "confirmed score inserted during PRUNING must survive shard 0 prune"
+    );
+    assert_eq!(sql_query_count(&s2_addr, &[], "SELECT count() FROM scores").unwrap(), 1);
+    assert_eq!(sql_query_count(&s0_addr, &[], "SELECT count() FROM scores").unwrap(), 0);
+    assert_eq!(sql_query_count(&s1_addr, &[], "SELECT count() FROM scores").unwrap(), 0);
+
+    drop(coord);
+    drop(proxy0);
+    drop(s2);
+    drop(s1);
+    drop(s0);
+    let _ = fs::remove_dir_all(&dir);
+}
