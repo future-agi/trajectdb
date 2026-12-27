@@ -1275,6 +1275,25 @@ impl StripedSpanMemTable {
         !fg.id_set.is_empty() && pairs.iter().any(|p| fg.id_set.contains(p))
     }
 
+    /// Return all in-flight flushing spans whose `(trace_id, span_id)` appears in `pairs`.
+    pub fn flushing_matching_id_pairs(&self, pairs: &HashSet<(TraceId, SpanId)>) -> Vec<Arc<Span>> {
+        if self.flushing_is_empty() || pairs.is_empty() {
+            return Vec::new();
+        }
+        let fg = match self.inner.flushing.read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if fg.id_set.is_empty() || !pairs.iter().any(|p| fg.id_set.contains(p)) {
+            return Vec::new();
+        }
+        fg.spans
+            .iter()
+            .filter(|sp| pairs.contains(&(sp.trace_id, sp.span_id)))
+            .map(Arc::clone)
+            .collect()
+    }
+
     /// Return all active spans whose `(trace_id, span_id)` appears in `pairs`.
     /// Only inspects stripes hashed to by `pairs` and skips any stripe whose `id_set` has no hit!
     pub fn active_matching_id_pairs(&self, pairs: &HashSet<(TraceId, SpanId)>) -> Vec<Arc<Span>> {

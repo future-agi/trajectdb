@@ -4374,6 +4374,8 @@ pub struct TrajectDb {
     /// strictly after parallel striped memtable insertion for immediate query-cache invalidation.
     data_generation: Arc<AtomicU64>,
     queries_total: Arc<AtomicU64>,
+    #[cfg(test)]
+    test_span_view_rebuilds: Arc<AtomicU64>,
     active_tx_count: Arc<AtomicUsize>,
     expired_tx_count: Arc<AtomicUsize>,
     query_config: QueryConfigDefaults,
@@ -9963,6 +9965,8 @@ impl TrajectDb {
             has_span_triggers,
             data_generation,
             queries_total,
+            #[cfg(test)]
+            test_span_view_rebuilds: Arc::new(AtomicU64::new(0)),
             active_tx_count: Arc::new(AtomicUsize::new(0)),
             expired_tx_count: Arc::new(AtomicUsize::new(0)),
             query_config,
@@ -24151,6 +24155,8 @@ impl TrajectDb {
         }
         let kr = self.unlocked_keyring_for(db)?;
         let rollups = self.has_rollup_views.load(Ordering::Acquire);
+        #[cfg(test)]
+        self.test_span_view_rebuilds.fetch_add(1, Ordering::Relaxed);
         self.mv_catalog.rebuild_span_views(kr.as_ref(), |update_mvs, mv_attr| {
             self.rollup_engine.rebuild_from_spans(
                 &self.rollup_snapshot_path(),
@@ -41141,6 +41147,373 @@ impl TrajectDb {
         Ok(live_ids)
     }
 
+    /// Off-lock single-pass segment probe matching `(trace_id, span_id)` pairs via Bloom filters,
+    /// projected ID columns, and batched row reads. Shared by LWW span ingest and streaming
+    /// snapshot receiver comparison.
+    fn scan_segments_matching_id_pairs<F>(
+        segments_snap: &[Arc<ColumnarSegment>],
+        id_pairs: &HashSet<(TraceId, SpanId)>,
+        mut on_row: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, u64, bool, u32, Span) -> Result<()>,
+    {
+        use crate::storage::columnar_seg::ColMask;
+
+        let mut id_mask = ColMask::default();
+        id_mask.add(ColMask::TRACE_ID);
+        id_mask.add(ColMask::SPAN_ID);
+
+        for (seg_pos, seg) in segments_snap.iter().enumerate() {
+            let n = seg.zonemap.row_count as usize;
+            if n == 0 || seg.live_row_count() == 0 {
+                continue;
+            }
+            seg.verify_legacy_crc_before_prune()?;
+            let any_bloom_hit = id_pairs.iter().any(|(tid, sid)| {
+                seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
+            });
+            if !any_bloom_hit {
+                continue;
+            }
+            let proj = seg.read_projected_columns(id_mask)?;
+            let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) else {
+                continue;
+            };
+            let limit = n.min(tids.len()).min(sids.len());
+            let mut matched_rows: Vec<u32> = Vec::new();
+            for i in 0..limit {
+                if seg.is_row_deleted(i) {
+                    continue;
+                }
+                if id_pairs.contains(&(tids[i], sids[i])) {
+                    matched_rows.push(i as u32);
+                }
+            }
+            if matched_rows.is_empty() {
+                continue;
+            }
+            let paired: Vec<(u32, Span)> = {
+                let spans_at = seg.read_spans_at_rows(&matched_rows)?;
+                if spans_at.len() == matched_rows.len() {
+                    matched_rows.into_iter().zip(spans_at).collect()
+                } else {
+                    let mut fallback = Vec::with_capacity(spans_at.len());
+                    for r in matched_rows {
+                        if let Some(sp) = seg.read_span_at(r as usize)? {
+                            fallback.push((r, sp));
+                        }
+                    }
+                    fallback
+                }
+            };
+            let seg_id = seg.zonemap.segment_id;
+            let is_cold = seg.is_cold_remote();
+            for (row_idx, sp) in paired {
+                on_row(seg_pos, seg_id, is_cold, row_idx, sp)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare incoming live snapshot copy rows from one streamed snapshot piece against local
+    /// stored rows (folded without durable marks under `snap_apply_level`).
+    ///
+    /// Returns keys whose traces should be refilled (along with local Merkle hashes of differing
+    /// rows to queue for routine VACUUM reclaim) and keys whose local rows must be kept (local
+    /// row extends the copy at equal version, or a local long value is unreadable).
+    pub(crate) fn snapshot_rows_to_refill(
+        &self,
+        copy_rows: &[&Span],
+        snap_apply_level: u32,
+    ) -> Result<SnapshotPieceRefillOutcome> {
+        let mut outcome = SnapshotPieceRefillOutcome::default();
+        if copy_rows.is_empty() || self.is_stateless_s3() {
+            return Ok(outcome);
+        }
+
+        let mut candidate_order: Vec<(SpanLwwKey, &Span)> = Vec::with_capacity(copy_rows.len());
+        let mut candidate_keys: HashSet<SpanLwwKey> = HashSet::with_capacity(copy_rows.len());
+        let mut id_pairs: HashSet<(TraceId, SpanId)> = HashSet::with_capacity(copy_rows.len());
+        for &c in copy_rows {
+            if c.span_id.is_zero() || span_is_deleted(c) {
+                continue;
+            }
+            let key = c.lww_key();
+            if candidate_keys.insert(key.clone()) {
+                id_pairs.insert((c.trace_id, c.span_id));
+                candidate_order.push((key, c));
+            }
+        }
+        if candidate_order.is_empty() {
+            return Ok(outcome);
+        }
+
+        // Wait once for any in-flight background flush, then atomically snapshot flushing memtable,
+        // active memtable, and segments under one brief read lock (without consulting durable
+        // tombstone marks, and without spinning if a quiescent flushing buffer still holds rows).
+        self.wait_bg_flush_done()?;
+        let (matched_flushing_spans, matched_mem_spans, segments_snap, merkle_handle, use_write_order) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let merkle = db.merkle.read_handle();
+            let flush_spans = db.span_memtable.flushing_matching_id_pairs(&id_pairs);
+            let mem_spans = db.span_memtable.active_matching_id_pairs(&id_pairs);
+            let (use_wo, segs) = {
+                let _level =
+                    crate::cluster::apply_level::ApplyLevelScope::enter(snap_apply_level);
+                (db.columnar.write_order(), db.columnar.in_write_order())
+            };
+            (flush_spans, mem_spans, segs, merkle, use_wo)
+        };
+
+        let mut local_rows: HashMap<SpanLwwKey, Vec<(u64, bool, u128, Span)>> = HashMap::new();
+        let mut local_refs: HashMap<SpanLwwKey, Vec<Hash256>> = HashMap::new();
+
+        for (flush_idx, sp) in matched_flushing_spans.iter().enumerate() {
+            let key = sp.lww_key();
+            if !candidate_keys.contains(&key) {
+                continue;
+            }
+            let refs = crate::storage::merkle_dag::span_merkle_refs(sp);
+            if !refs.is_empty() {
+                local_refs.entry(key.clone()).or_default().extend(refs);
+            }
+            let flush_rank = (1u128 << 95) | (flush_idx as u128);
+            local_rows.entry(key).or_default().push((
+                span_lww_version(sp),
+                span_is_deleted(sp),
+                flush_rank,
+                (**sp).clone(),
+            ));
+        }
+
+        for (mem_idx, sp) in matched_mem_spans.iter().enumerate() {
+            let key = sp.lww_key();
+            if !candidate_keys.contains(&key) {
+                continue;
+            }
+            let refs = crate::storage::merkle_dag::span_merkle_refs(sp);
+            if !refs.is_empty() {
+                local_refs.entry(key.clone()).or_default().extend(refs);
+            }
+            let mem_rank = (1u128 << 96) | (mem_idx as u128);
+            local_rows.entry(key).or_default().push((
+                span_lww_version(sp),
+                span_is_deleted(sp),
+                mem_rank,
+                (**sp).clone(),
+            ));
+        }
+
+        // Off-lock segment lookup outside any ApplyLevelScope so decoding stays lossless.
+        Self::scan_segments_matching_id_pairs(
+            &segments_snap,
+            &id_pairs,
+            |seg_pos, seg_id, _is_cold, row_idx, sp| {
+                let key = sp.lww_key();
+                if !candidate_keys.contains(&key) {
+                    return Ok(());
+                }
+                let refs = crate::storage::merkle_dag::span_merkle_refs(&sp);
+                if !refs.is_empty() {
+                    local_refs.entry(key.clone()).or_default().extend(refs);
+                }
+                let seg_order = if use_write_order {
+                    seg_pos as u64
+                } else {
+                    seg_id
+                };
+                let seg_rank = ((seg_order as u128) << 32) | (row_idx as u128);
+                local_rows.entry(key).or_default().push((
+                    span_lww_version(&sp),
+                    span_is_deleted(&sp),
+                    seg_rank,
+                    sp,
+                ));
+                Ok(())
+            },
+        )?;
+
+        let import_would_redact = self.ingest_flags.enable_pii_redaction
+            && snap_apply_level < crate::cluster::apply_level::LEVEL_OPENAI_CHAT_INPUT;
+
+        for (key, c) in candidate_order {
+            let Some(rows) = local_rows.remove(&key) else {
+                continue;
+            };
+            // Fold local rows without durable marks under the snapshot's apply level.
+            let (l_ver, l_del, _, mut l_span) = {
+                let _level =
+                    crate::cluster::apply_level::ApplyLevelScope::enter(snap_apply_level);
+                let mut iter = rows.into_iter();
+                let first = iter.next().expect("non-empty local_rows");
+                let mut merger = crate::model::span::SpanLwwMerger::new(
+                    first.0, first.1, first.2, first.3,
+                );
+                for (ver, del, rank, sp) in iter {
+                    merger.push(ver, del, rank, sp);
+                }
+                merger.finalize()
+            };
+            if l_del {
+                continue;
+            }
+            let c_ver = span_lww_version(c);
+            match c_ver.cmp(&l_ver) {
+                std::cmp::Ordering::Greater => {
+                    if !c.covers_older_part(&l_span) {
+                        outcome.refill.push((
+                            key.clone(),
+                            c.trace_id,
+                            local_refs.remove(&key).unwrap_or_default(),
+                        ));
+                    }
+                }
+                std::cmp::Ordering::Less => {
+                    outcome.refill.push((
+                        key.clone(),
+                        c.trace_id,
+                        local_refs.remove(&key).unwrap_or_default(),
+                    ));
+                }
+                std::cmp::Ordering::Equal => {
+                    // Load local long values outside ApplyLevelScope so JSON uint64 values > i64::MAX
+                    // hydrate losslessly even for level-1 snapshots.
+                    if span_has_unhydrated_refs(&l_span)
+                        && let Err(err) = hydrate_span_with_handle(&mut l_span, &merkle_handle)
+                    {
+                        eprintln!(
+                            "[trajectdb] snapshot compare keeping local span {}/{} (unreadable local long value: {err})",
+                            c.trace_id.to_hex(),
+                            c.span_id.to_hex(),
+                        );
+                        outcome.kept.push((key, c.trace_id));
+                        continue;
+                    }
+                    // Clear hydrated local ref pointers so loaded equality inspects inline values.
+                    l_span.context_dag_head = None;
+                    if l_span.input_messages.is_empty() {
+                        l_span.context_depth = 0;
+                    }
+                    l_span.output_blob_ref = None;
+                    l_span.tool_args_ref = None;
+                    l_span.tool_result_ref = None;
+
+                    let is_equal = |cand: &Span| -> Result<bool> {
+                        spans_logically_equal_inner(
+                            &l_span,
+                            cand,
+                            &merkle_handle,
+                            SpanWriteSource::StoredRow,
+                            self.ingest_flags,
+                            CostCompareMode::SnapshotRefill,
+                            true,
+                        )
+                    };
+
+                    if is_equal(c)? {
+                        continue;
+                    }
+
+                    let c_redacted = if import_would_redact {
+                        let mut cr = c.clone();
+                        {
+                            let _snap_l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                crate::cluster::apply_level::LEVEL_DURABLE_LWW_TOMBSTONES - 1,
+                            );
+                            let _ = redact_span_pii(&mut cr);
+                        }
+                        if is_equal(&cr)? {
+                            continue;
+                        }
+                        Some(cr)
+                    } else {
+                        None
+                    };
+
+                    let local_is_plus_more = |cand: &Span| -> Result<bool> {
+                        if !cand.has_incomplete_partial_mask() {
+                            return Ok(false);
+                        }
+                        let mut joined = {
+                            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                                snap_apply_level,
+                            );
+                            let mut merger = crate::model::span::SpanLwwMerger::new(
+                                c_ver,
+                                false,
+                                0,
+                                l_span.clone(),
+                            );
+                            merger.push(c_ver, false, 1, cand.clone());
+                            merger.finalize().3
+                        };
+                        if crate::model::span::span_existing_cost_is_replica_dependent(cand) {
+                            joined.cost_usd = l_span.cost_usd;
+                            joined.cost_provenance = l_span.cost_provenance;
+                        }
+                        is_equal(&joined)
+                    };
+
+                    let kept_more = local_is_plus_more(c)?
+                        || match c_redacted.as_ref() {
+                            Some(cr) => local_is_plus_more(cr)?,
+                            None => false,
+                        };
+                    if kept_more {
+                        eprintln!(
+                            "[trajectdb] snapshot compare keeping local span {}/{} (local row extends snapshot copy at version {})",
+                            c.trace_id.to_hex(),
+                            c.span_id.to_hex(),
+                            c_ver,
+                        );
+                        outcome.kept.push((key, c.trace_id));
+                    } else {
+                        outcome.refill.push((
+                            key.clone(),
+                            c.trace_id,
+                            local_refs.remove(&key).unwrap_or_default(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Queue superseded Merkle text/long-value hashes for routine VACUUM reclamation.
+    /// VACUUM checks live references before reclaiming any queued hash.
+    pub(crate) fn queue_merkle_reclaim_hashes(&self, hashes: Vec<Hash256>) -> Result<()> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        db.merkle.queue_reclaim_hashes(hashes)?;
+        db.merkle.flush_pins()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_span_view_rebuild_count(&self) -> u64 {
+        self.test_span_view_rebuilds.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_pending_hashes(&self) -> Result<HashSet<Hash256>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(db.merkle.test_reclaim_pending_hashes())
+    }
+
     /// Synchronously drain span memtable and Merkle RAM index during large streaming snapshot
     /// replay so follower working-set memory stays bounded.
     pub(crate) fn flush_snapshot_import_buffers(&self, force: bool) -> Result<()> {
@@ -42448,7 +42821,6 @@ impl TrajectDb {
         split_hydrated: bool,
         if_erase_seq: Option<u64>,
     ) -> Result<LwwIngestPartResult> {
-        use crate::storage::columnar_seg::ColMask;
 
         // Phase 1: Collapse duplicate `SpanLwwKey` (tenant_scope + trace_id + span_id + raw_span_id)
         // within the incoming batch in O(|batch|) using the canonical version-ordered partial merger.
@@ -43167,65 +43539,19 @@ impl TrajectDb {
         // Phase 3: Off-lock single-pass segment probe (zero DB lock held, ZERO O(N²) rescans!).
         // For each segment: Bloom pre-filter across batch IDs -> read projected `(trace_id, span_id)`
         // ONCE -> `read_spans_at_rows` ONCE -> match strictly on tenant-isolated `sp.lww_key()`!
-        let mut id_mask = ColMask::default();
-        id_mask.add(ColMask::TRACE_ID);
-        id_mask.add(ColMask::SPAN_ID);
-
-        for (seg_pos, seg) in segments_snap.iter().enumerate() {
-            let n = seg.zonemap.row_count as usize;
-            if n == 0 || seg.live_row_count() == 0 {
-                continue;
-            }
-            seg.verify_legacy_crc_before_prune()?;
-            let any_bloom_hit = batch_id_pairs.iter().any(|(tid, sid)| {
-                seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
-            });
-            if !any_bloom_hit {
-                continue;
-            }
-            let proj = seg.read_projected_columns(id_mask)?;
-            let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) else {
-                continue;
-            };
-            let limit = n.min(tids.len()).min(sids.len());
-            let mut matched_rows: Vec<u32> = Vec::new();
-            for i in 0..limit {
-                if seg.is_row_deleted(i) {
-                    continue;
-                }
-                if batch_id_pairs.contains(&(tids[i], sids[i])) {
-                    matched_rows.push(i as u32);
-                }
-            }
-            if matched_rows.is_empty() {
-                continue;
-            }
-            let paired: Vec<(u32, Span)> = {
-                let spans_at = seg.read_spans_at_rows(&matched_rows)?;
-                if spans_at.len() == matched_rows.len() {
-                    matched_rows.into_iter().zip(spans_at).collect()
-                } else {
-                    let mut fallback = Vec::with_capacity(spans_at.len());
-                    for r in matched_rows {
-                        if let Some(sp) = seg.read_span_at(r as usize)? {
-                            fallback.push((r, sp));
-                        }
-                    }
-                    fallback
-                }
-            };
-            let seg_id = seg.zonemap.segment_id;
-            let is_cold = seg.is_cold_remote();
-            for (row_idx, sp) in paired {
+        Self::scan_segments_matching_id_pairs(
+            &segments_snap,
+            &batch_id_pairs,
+            |seg_pos, seg_id, is_cold, row_idx, sp| {
                 let Some(key) = existing_span_lww_key_for_writer(
                     &sp,
                     write_rls_policies,
                     writer_rls_scope,
                 ) else {
-                    continue;
+                    return Ok(());
                 };
                 if !batch_winners.contains_key(&key) {
-                    continue;
+                    return Ok(());
                 }
                 let e_ver = span_lww_version(&sp);
                 let e_del = span_is_deleted(&sp);
@@ -43334,8 +43660,9 @@ impl TrajectDb {
                 } else {
                     entry.local_seg_rows.push((seg_id, row_idx));
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
 
         // Phase 4: Classify every winning incoming span into live insert/update, tombstone, or skip.
         let mut live_to_insert: Vec<Span> = always_insert;
@@ -43841,6 +44168,9 @@ impl TrajectDb {
                     .keys()
                     .map(|k| (k.trace_id, k.span_id))
                     .collect();
+                let mut id_mask = crate::storage::columnar_seg::ColMask::default();
+                id_mask.add(crate::storage::columnar_seg::ColMask::TRACE_ID);
+                id_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
                 for seg in &db.columnar.segments {
                     let seg_id = seg.zonemap.segment_id;
                     if snap_seg_ids.contains(&seg_id) {
@@ -62554,6 +62884,15 @@ fn f32_opt_slice_bit_equal(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
     }
 }
 
+/// Result of comparing one streamed snapshot piece's live rows against local rows.
+#[derive(Default)]
+pub(crate) struct SnapshotPieceRefillOutcome {
+    /// Differing keys whose traces must be refilled: `(key, trace_id, local_merkle_refs)`.
+    pub(crate) refill: Vec<(SpanLwwKey, TraceId, Vec<Hash256>)>,
+    /// Keys whose local row must be kept (`L` extends `C` at equal version, or unreadable local text).
+    pub(crate) kept: Vec<(SpanLwwKey, TraceId)>,
+}
+
 fn json_values_bit_equal(a: &JsonValue, b: &JsonValue) -> bool {
     match (a, b) {
         (JsonValue::Null, JsonValue::Null) => true,
@@ -62572,6 +62911,35 @@ fn json_values_bit_equal(a: &JsonValue, b: &JsonValue) -> bool {
                 && x.iter()
                     .zip(y.iter())
                     .all(|((kl, vl), (kr, vr))| kl == kr && json_values_bit_equal(vl, vr))
+        }
+        _ => false,
+    }
+}
+
+/// Same as [`json_values_bit_equal`] with whole numbers above `i64::MAX` (`JsonValue::UInt`)
+/// compared by value. Used exclusively by streaming snapshot receiver comparison so live LWW
+/// equality semantics stay untouched.
+fn json_values_bit_equal_with_uint(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::Null, JsonValue::Null) => true,
+        (JsonValue::Bool(x), JsonValue::Bool(y)) => x == y,
+        (JsonValue::Int(x), JsonValue::Int(y)) => x == y,
+        (JsonValue::UInt(x), JsonValue::UInt(y)) => x == y,
+        (JsonValue::Int(x), JsonValue::UInt(y)) => *x >= 0 && (*x as u64) == *y,
+        (JsonValue::UInt(x), JsonValue::Int(y)) => *y >= 0 && *x == (*y as u64),
+        (JsonValue::Float(x), JsonValue::Float(y)) => f64_bit_equal(*x, *y),
+        (JsonValue::String(x), JsonValue::String(y)) => x == y,
+        (JsonValue::Array(x), JsonValue::Array(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|(l, r)| json_values_bit_equal_with_uint(l, r))
+        }
+        (JsonValue::Object(x), JsonValue::Object(y)) => {
+            x.len() == y.len()
+                && x.iter().zip(y.iter()).all(|((kl, vl), (kr, vr))| {
+                    kl == kr && json_values_bit_equal_with_uint(vl, vr)
+                })
         }
         _ => false,
     }
@@ -62647,6 +63015,11 @@ enum CostCompareMode {
     ///   - `explicit -> explicit` is compared bit-exactly (`10.0 -> 10.0` is a no-op even on
     ///     pre-upgrade rows; `10.0 -> 25.0` feeds views).
     ReplicatedAppendOrReplay,
+    /// Streaming snapshot receiver comparison: compare `cost_usd` bit-exactly only when the
+    /// incoming snapshot copy's cost is explicit (`!span_existing_cost_is_replica_dependent`),
+    /// ignoring `existing.cost_provenance` because snapshot import resets cost provenance at
+    /// level 1.
+    SnapshotRefill,
 }
 
 /// Returns `Ok(true)` when `incoming` is a logically identical retry of `existing` (all scalar,
@@ -62666,6 +63039,18 @@ fn spans_logically_equal(
     source: SpanWriteSource,
     flags: IngestPrepFlags,
     cost_mode: CostCompareMode,
+) -> Result<bool> {
+    spans_logically_equal_inner(existing, incoming, merkle, source, flags, cost_mode, false)
+}
+
+fn spans_logically_equal_inner(
+    existing: &Span,
+    incoming: &Span,
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+    source: SpanWriteSource,
+    flags: IngestPrepFlags,
+    cost_mode: CostCompareMode,
+    compare_uint: bool,
 ) -> Result<bool> {
     if existing.trace_id != incoming.trace_id
         || existing.span_id != incoming.span_id
@@ -62810,6 +63195,13 @@ fn spans_logically_equal(
                 return Ok(false);
             }
         }
+        CostCompareMode::SnapshotRefill => {
+            if !crate::model::span::span_existing_cost_is_replica_dependent(incoming)
+                && !f64_bit_equal(existing.cost_usd, incoming.cost_usd)
+            {
+                return Ok(false);
+            }
+        }
     }
 
     // Fast key check before any Merkle hydration (ignoring internal `ATTR_PARTIAL_MASK` merge
@@ -62833,6 +63225,8 @@ fn spans_logically_equal(
                 && if matches!(kl.as_str(), "is_deleted" | "_peerdb_is_deleted") {
                     crate::model::span::lww_deleted_from_fields(Some(vl), None)
                         == crate::model::span::lww_deleted_from_fields(Some(vr), None)
+                } else if compare_uint {
+                    json_values_bit_equal_with_uint(vl, vr)
                 } else {
                     json_values_bit_equal(vl, vr)
                 }

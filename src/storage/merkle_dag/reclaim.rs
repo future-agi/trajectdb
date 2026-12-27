@@ -743,7 +743,7 @@ impl MerkleDagStore {
         Ok(())
     }
 
-    pub(super) fn flush_pins(&mut self) -> Result<()> {
+    pub(crate) fn flush_pins(&mut self) -> Result<()> {
         let standalone_path = self.dir.join(STANDALONE);
         Self::append_pin_records_path(&standalone_path, &mut self.reclaim.new_pins)?;
         let reclaim_path = self.dir.with_file_name(RECLAIM_PENDING);
@@ -1549,6 +1549,11 @@ impl MerkleDagStore {
 
     pub(crate) fn reclaim_pending(&self) -> bool {
         !self.reclaim.reclaim_pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reclaim_pending_hashes(&self) -> HashSet<Hash256> {
+        self.reclaim.reclaim_pending.clone()
     }
 
     pub(crate) fn needs_reclaim(&self) -> bool {
