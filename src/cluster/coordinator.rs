@@ -79827,22 +79827,10 @@ tb_writer:KB:project_id=tb
             .with_multi_raft_router(router);
         let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
 
-        let (st_br, br_body) = post_http(
-            &coord.addr,
-            "/api/v1/query",
-            key_plain,
-            r#"{"sql":"CREATE BRANCH exp"}"#,
-        );
-        assert_eq!(st_br, 200, "CREATE BRANCH exp failed: {br_body}");
-
         for branch_opt in [None, Some("exp")] {
             let tid = TraceId::new_random().to_hex();
             let sid1 = SpanId::new_random().to_hex();
             let sid2 = SpanId::new_random().to_hex();
-            let query_suffix = match branch_opt {
-                Some(b) => format!("?branch={b}&dedup_span_id=1"),
-                None => "?dedup_span_id=1".to_string(),
-            };
             let full_batch = format!(
                 r#"[
                     {{"trace_id":"{tid}","span_id":"{sid1}","name":"span_one","model":"gpt-4o","input_tokens":11,"output_tokens":22,"start_ns":1700000001000000000,"end_ns":1700000002000000000,"_version":1}},
@@ -79851,12 +79839,26 @@ tb_writer:KB:project_id=tb
             );
             let (st1, b1) = post_http(
                 &coord.addr,
-                &format!("/api/v1/spans/batch{query_suffix}"),
+                "/api/v1/spans/batch?dedup_span_id=1",
                 key_plain,
                 &full_batch,
             );
             assert!(st1 == 200 || st1 == 201, "seed batch ({branch_opt:?}) failed {st1}: {b1}");
 
+            if let Some(br) = branch_opt {
+                let (st_br, br_body) = post_http(
+                    &coord.addr,
+                    "/api/v1/query",
+                    key_plain,
+                    &format!(r#"{{"sql":"CREATE BRANCH {br}"}}"#),
+                );
+                assert_eq!(st_br, 200, "CREATE BRANCH {br} failed: {br_body}");
+            }
+
+            let query_suffix = match branch_opt {
+                Some(b) => format!("?branch={b}&dedup_span_id=1"),
+                None => "?dedup_span_id=1".to_string(),
+            };
             let partial_batch = format!(
                 r#"[
                     {{"trace_id":"{tid}","span_id":"{sid1}","input_messages":[{{"role":"assistant","content":"","tool_calls":[{{"id":"tc1","type":"function","function":{{"name":"lookup","arguments":"{{\"k\":1}}"}}}}]}}],"_version":2}},
@@ -79871,12 +79873,39 @@ tb_writer:KB:project_id=tb
             );
             assert!(st2 == 200 || st2 == 201, "partial batch ({branch_opt:?}) failed {st2}: {b2}");
 
-            let branch_clause = match branch_opt {
-                Some(b) => format!(" BRANCH '{b}'"),
-                None => String::new(),
-            };
+            if let Some(br) = branch_opt {
+                // Verify both partial overlay spans kept their incomplete partial field masks on
+                // every replica (not overwritten with empty fields via `to_internal_json()`), then
+                // merge the branch into `main` so LWW merges them with the base spans.
+                let tid_parsed = TraceId::parse_flexible(&tid).unwrap();
+                for (idx, db) in dbs.iter().enumerate() {
+                    wait_until(&format!("replica {idx} has branch {br} overlay"), || {
+                        db.list_branch_spans(br, "default", None)
+                            .map(|v| v.iter().filter(|s| s.trace_id == tid_parsed).count() == 2)
+                            .unwrap_or(false)
+                    });
+                    let br_spans = db.list_branch_spans(br, "default", None).unwrap();
+                    let mine: Vec<_> = br_spans.iter().filter(|s| s.trace_id == tid_parsed).collect();
+                    assert_eq!(mine.len(), 2, "replica {idx}: expected 2 overlay spans on {br}");
+                    for sp in mine {
+                        assert!(
+                            sp.has_incomplete_partial_mask(),
+                            "replica {idx}: partial span {} on branch {br} lost its partial field mask",
+                            sp.span_id.to_hex()
+                        );
+                    }
+                }
+                let (st_m, m_body) = post_http(
+                    &coord.addr,
+                    "/api/v1/query",
+                    key_plain,
+                    &format!(r#"{{"sql":"MERGE BRANCH {br} INTO main WITH CONFLICT SOURCE_WINS"}}"#),
+                );
+                assert_eq!(st_m, 200, "MERGE BRANCH {br} failed: {m_body}");
+            }
+
             let check_sql = format!(
-                "SELECT span_id, name, model, input_tokens, output_tokens, cost_usd FROM spans{branch_clause} WHERE trace_id = '{tid}' ORDER BY span_id ASC"
+                "SELECT span_id, name, model, input_tokens, output_tokens, cost_usd FROM spans WHERE trace_id = '{tid}' ORDER BY span_id ASC"
             );
             let mut expected = vec![
                 (sid1.clone(), "span_one", "gpt-4o", 11i64, 22i64),

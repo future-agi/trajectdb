@@ -1436,7 +1436,8 @@ fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
 
     let t_live = TraceId::new_random();
     let s_live = SpanId::new_random();
-    let emb_live = vec![1.0f32, 0.0, 0.0, 0.0];
+    let mut emb_live = vec![0.0f32; DbConfig::new(dir.path()).vector_dim];
+    emb_live[0] = 1.0;
     {
         let db = open_db();
         let mut sp = Span {
@@ -1453,15 +1454,18 @@ fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
             .insert("tenant_id".into(), JsonValue::String("ok_tenant".into()));
         db.ingest_span(sp).unwrap();
 
-        for i in 0..8usize {
+        // Write enough voice turns so the flushed `.tsst` spans multiple data blocks (block 0 is
+        // probed at `EvalLsmStore::open` for key-mismatch checks, while block >= 1 surfaces when
+        // startup scans voice turns in `collect_multimodal_vector_tenants`).
+        for i in 0..160usize {
             let mut attrs = BTreeMap::new();
             attrs.insert("tenant_id".into(), JsonValue::String("vt_tenant".into()));
             db.put_voice_turn(VoiceTurn {
-                turn_id: format!("vt_dmg_{i}"),
+                turn_id: format!("vt_dmg_{i:04}"),
                 trace_id: TraceId::new_random(),
                 span_id: None,
                 user_id: "u_dmg".into(),
-                spoken_text: format!("voice turn payload {i} {}", "z".repeat(128)),
+                spoken_text: format!("voice turn payload {i} {}", "z".repeat(1200)),
                 embedding: Some(vec![0.0, 1.0, 0.0, 0.0]),
                 attributes: attrs,
                 ..VoiceTurn::default()
@@ -1471,21 +1475,22 @@ fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
         db.flush().unwrap();
     }
 
-    // Corrupt the compressed data block inside the flushed eval_lsm .tsst file while keeping the
-    // file header, metadata, and outer file CRC intact so `EvalLsmStore::open` mounts the SST and
-    // the block corruption surfaces when scanning voice turns during startup.
+    // Corrupt a non-zero data block inside the flushed eval_lsm .tsst file while keeping the
+    // file header, metadata, block 0, and outer file CRC intact so `EvalLsmStore::open` mounts the
+    // SST and the block corruption surfaces when scanning voice turns during startup.
     let eval_dir = dir.path().join("eval_lsm");
     let mut damaged = 0usize;
     for entry in fs::read_dir(&eval_dir).unwrap() {
         let p = entry.unwrap().path();
         if p.extension().and_then(|e| e.to_str()) == Some("tsst") {
             let mut bytes = fs::read(&p).unwrap();
-            assert!(bytes.len() > 64, "expected non-trivial .tsst payload");
+            assert!(bytes.len() > 256, "expected multi-block .tsst payload");
             let meta_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
             let data_off = 12 + meta_len;
             let end_off = bytes.len() - 4;
-            assert!(data_off + 8 < end_off, "expected non-empty .tsst data blocks");
-            for b in &mut bytes[data_off + 4..(data_off + 32).min(end_off)] {
+            let corrupt_start = end_off.saturating_sub(48);
+            assert!(corrupt_start > data_off + 64, "expected multiple .tsst data blocks");
+            for b in &mut bytes[corrupt_start..end_off - 4] {
                 *b ^= 0xA5;
             }
             let crc = crate::crypto::crc32c::crc32c(&bytes[..end_off]);
@@ -1496,8 +1501,13 @@ fn startup_survives_damaged_voice_turn_block_and_other_searches_work() {
     }
     assert!(damaged > 0, "expected at least one .tsst file to corrupt");
 
-    // Server must start cleanly and non-damaged span searches must still return the live span.
+    // Server must start cleanly despite the damaged voice-turn block, the damaged scan still fails
+    // on direct full scan, and non-damaged span searches continue working.
     let db = open_db();
+    assert!(
+        db.inner.read().unwrap().eval_lsm.all_voice_turns().is_err(),
+        "expected damaged non-zero block to fail full voice-turn scan"
+    );
     let hits = db.search_vector_raw(&emb_live, 5).unwrap();
     assert!(
         hits.iter().any(|h| h.trace_id == t_live && h.span_id == s_live),
