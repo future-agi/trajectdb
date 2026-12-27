@@ -900,6 +900,19 @@ pub const LEVEL_WIDE_INT_TOPK: u32 = 3;
 /// Below this level (levels 1 and 2), replicated apply keeps the v1.13.2 merge planner behaviour.
 pub const LEVEL_DERIVED_JSON_NO_MERGE: u32 = 3;
 
+/// First level at which `APPLY RETENTION` chooses, logs, and removes or soft-deletes expired span
+/// segments by exact file path rather than numeric `segment_id`, updates a `segment_id` tier
+/// record to `Expired` only when every mounted file with that number is empty, expiring, or
+/// rewritten as mixed in the run, and logs Phase 0 zero-live cold remote delete errors without
+/// aborting the run. Below this level (levels 1 and 2), replicated apply keeps the `v1.13.2`
+/// numeric `segment_id` expiry selection, row logging, removal, tier-record, and Phase 0 error
+/// rules. Three operations stay active at **every** apply level without a level gate and therefore
+/// differ from `v1.13.2` when two mounted files share a numeric `segment_id`: (1) atomic exchange
+/// of a mixed segment by exact file path (`replace_segment_by_path`), (2) replay of a logged
+/// `SpanDelete` by exact file path (`SpanDelete::replay_segments`), and (3) duplicate-ID
+/// protection for cold tier, retention tape, and `ARCHIVE TO TAPE ... OFFLOAD` transitions.
+pub const LEVEL_EXPIRY_BY_FILE: u32 = 3;
+
 /// First level at which Multi-Raft apply blocks custom-table extra-column predicate pushdown when
 /// a `WHERE` identifier matches an outer `SELECT` projection alias. Below this level (levels 1 and
 /// 2), replicated apply keeps the v1.13.2 predicate pushdown behaviour.
@@ -4191,5 +4204,19 @@ mod tests {
         );
         code.sort_unstable();
         assert_eq!(code, docs, "level 3 constants (left) and the list in upgrades.md (right)");
+    }
+
+    #[test]
+    fn expiry_by_file_gate_uses_level_3() {
+        assert_eq!(LEVEL_EXPIRY_BY_FILE, 3);
+        assert!(apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
+        for legacy_lvl in [1u32, LEVEL_EXPIRY_BY_FILE - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(!apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_EXPIRY_BY_FILE);
+            assert!(apply_semantics_at_least(LEVEL_EXPIRY_BY_FILE));
+        }
     }
 }
