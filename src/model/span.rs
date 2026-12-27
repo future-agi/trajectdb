@@ -648,9 +648,16 @@ impl SpanLwwMerger {
 
     /// Finalize into `(winning_version, winning_deleted, winning_rank, merged_span)` with
     /// strictly version-DESC partial-field resolution independent of input scan order.
-    pub fn finalize(mut self) -> (u64, bool, u128, Span) {
+    pub fn finalize(self) -> (u64, bool, u128, Span) {
+        let (ver, del, rank, sp, _) = self.finalize_with_barrier_delete();
+        (ver, del, rank, sp)
+    }
+
+    /// Like [`Self::finalize`], also returning the highest in-batch delete tombstone that acted as
+    /// a barrier below an open partial winner (if any).
+    pub fn finalize_with_barrier_delete(mut self) -> (u64, bool, u128, Span, Option<Span>) {
         if self.best.1 || self.older.is_empty() || !self.best.4.has_incomplete_partial_mask() {
-            return (self.best.0, self.best.1, self.best.2, self.best.4);
+            return (self.best.0, self.best.1, self.best.2, self.best.4, None);
         }
         self.older.sort_by(|a, b| {
             b.0.cmp(&a.0)
@@ -658,17 +665,25 @@ impl SpanLwwMerger {
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
         });
-        for (_, del, _, _, older_sp) in &self.older {
-            if *del {
+        let mut barrier_delete = None;
+        for (_, del, _, _, older_sp) in self.older {
+            if del {
                 // Tombstone barrier: never resurrect fields from versions at or before a delete.
+                barrier_delete = Some(older_sp);
                 break;
             }
-            self.best.4.merge_partial_from(older_sp);
+            self.best.4.merge_partial_from(&older_sp);
             if !self.best.4.has_incomplete_partial_mask() {
                 break;
             }
         }
-        (self.best.0, self.best.1, self.best.2, self.best.4)
+        (
+            self.best.0,
+            self.best.1,
+            self.best.2,
+            self.best.4,
+            barrier_delete,
+        )
     }
 
     /// Like [`Self::finalize`], also returning all Merkle-DAG hashes referenced by any input row

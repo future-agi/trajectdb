@@ -2303,6 +2303,16 @@ impl ParsedBm25Query {
         Self::try_parse(query).map(|_| ())
     }
 
+    /// Check only that every operand of a `MATCHES` / BM25 query can be applied, without enforcing
+    /// the query byte-length or operand-count caps (used on worker threads inside replicated apply
+    /// below level 3 to match `v1.13.2` semantics).
+    pub(crate) fn validate_operands_uncapped(query: &str) -> std::result::Result<(), String> {
+        match Self::parse_collecting_errors(query, false) {
+            (_, None) => Ok(()),
+            (_, Some(err)) => Err(err),
+        }
+    }
+
     fn parse_collecting_errors(query: &str, enforce_caps: bool) -> (Self, Option<String>) {
         let mut neg_groups: Vec<Vec<String>> = Vec::new();
         let mut neg_group_set: HashSet<Vec<String>> = HashSet::new();
