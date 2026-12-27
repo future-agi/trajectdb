@@ -1004,6 +1004,14 @@ pub const LEVEL_EXPR_TO_SQL_LIKE_REGEX: u32 = 3;
 /// entries committed by a level-2 leader apply identically on every replica.
 pub const LEVEL_COMPACTION_ID_CAP_512: u32 = 3;
 
+/// First level at which Multi-Raft apply checks written literal arguments (`TIMESTAMP` literals,
+/// `CAST`, `dateAdd`/`date_trunc`/`dateDiff` units, `toStartOfInterval` interval arguments,
+/// `time_bucket` widths, regex patterns, and `LIKE ESCAPE` characters) up front inside replicated
+/// `SELECT` statements (including `ARRAY JOIN` and `LIMIT BY` clauses), refusing invalid
+/// constants even when no row reaches the expression and at `REFRESH MATERIALIZED VIEW`. Outside
+/// a scoped Multi-Raft entry and below level 3 (levels 1 and 2), earlier semantics are preserved.
+pub const LEVEL_CONSTANT_ARGUMENT_CHECKS: u32 = 3;
+
 /// First level at which Multi-Raft apply matches row-level security policies stored under a
 /// built-in table's second name (such as `observations` for `spans` or `annotations` for `scores`)
 /// when reading the built-in table or a linked table, records replicated row-policy read refusals
@@ -4422,6 +4430,23 @@ mod tests {
         );
         code.sort_unstable();
         assert_eq!(code, docs, "level 3 constants (left) and the list in upgrades.md (right)");
+    }
+
+    #[test]
+    fn constant_argument_checks_gate_uses_level_3() {
+        assert_eq!(LEVEL_CONSTANT_ARGUMENT_CHECKS, 3);
+        const { assert!(LEVEL_CONSTANT_ARGUMENT_CHECKS <= APPLY_LEVEL_MAX); }
+        assert!(!in_scoped_apply_level());
+        for legacy_lvl in [1u32, LEVEL_CONSTANT_ARGUMENT_CHECKS - 1] {
+            let _level = ApplyLevelScope::enter(legacy_lvl);
+            assert!(in_scoped_apply_level());
+            assert!(!apply_semantics_at_least(LEVEL_CONSTANT_ARGUMENT_CHECKS));
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_CONSTANT_ARGUMENT_CHECKS);
+            assert!(in_scoped_apply_level());
+            assert!(apply_semantics_at_least(LEVEL_CONSTANT_ARGUMENT_CHECKS));
+        }
     }
 
     #[test]
