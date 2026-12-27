@@ -983,15 +983,18 @@ pub const LEVEL_DML_SEARCH_PREDICATE_REFUSAL: u32 = 3;
 ///    (`attributes.<key>`, `attrs_string.<key>`, `attrs_number.<key>`, `attrs_bool.<key>`),
 ///    except `project_id`, `org_id`, and `workspace_id` string equality (whose segment index is
 ///    built from those attributes).
-/// 2. Treats array-indexed dotted attribute paths (`!is_shredded_path(key)`) whose shorter prefix
-///    (cut at `.` or `[`) is listed in a segment's `unindexed_attr_val_keys` as unindexed during
-///    columnar prefiltering, so flushed segments evaluate predicates against full spans and agree
-///    with unflushed memtable spans (while flat scalar keys and shredded object paths keep their
-///    columnar prefilter, and compact span JOIN scans keep their direct key check).
+/// 2. Treats array-indexed dotted attribute paths (`!is_shredded_path(key)`) as unindexed during
+///    flushed-segment columnar prefiltering when both the path's first segment (`attr_path_root`)
+///    is in `unindexed_attr_val_keys` and some shorter prefix is stored whole in the segment
+///    (either as a dedicated subcolumn or inside a non-empty overflow tail), and leaves the span
+///    fast path for filtered/non-aggregate array-indexed paths even on unflushed stores with no
+///    segments yet (keeping unfiltered streaming array aggregates on the fast path). Flat scalar
+///    keys and split plain objects keep their shredded columnar prefilter, while a `JOIN` of
+///    `spans` on a real array and `LIKE` on a whole array element remain exceptions.
 ///
 /// Below this level (levels 1 and 2, plus unstamped Multi-Raft entries), replicated apply keeps
-/// the v1.13.2 planner hint and segment-prefilter behaviour so entries committed under earlier
-/// builds produce identical results across mixed-version replicas.
+/// the v1.13.2 planner hint, fast-path, and segment-prefilter behaviour so entries committed under
+/// earlier builds produce identical results across mixed-version replicas.
 pub const LEVEL_DOTTED_ATTR_ROW_PATH: u32 = 3;
 
 /// First level at which Multi-Raft apply uses a per-backup `.copy-<16 hex>.restore.tmp` staging

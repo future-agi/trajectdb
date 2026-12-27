@@ -44016,7 +44016,10 @@ fn execute_select_leaf_inner(
             matches!(p, SelectItem::Expr { expr, .. } if expr_contains_agg(expr))
         });
     let has_unshredded_object_attr = !shredded_attr_keys.is_empty()
-        && ((!guard.columnar.segments.is_empty() && has_array_path && !stream_array_agg)
+        && (((!guard.columnar.segments.is_empty()
+            || !crate::cluster::apply_level::legacy_dotted_attr_row_path_active())
+            && has_array_path
+            && !stream_array_agg)
             || guard.columnar.segments.iter().any(|seg| {
                 shredded_attr_keys
                     .iter()
@@ -105679,10 +105682,23 @@ fn is_json_composite_literal(s: &str) -> bool {
 
 #[inline]
 fn seg_attr_unindexed(seg: &ColumnarSegment, key: &str) -> bool {
-    seg.attr_requires_hydration(key)
-        || (!crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
-            && !is_shredded_path(key)
-            && seg.zonemap.has_unindexed_attr_prefix(key))
+    if seg.attr_requires_hydration(key) {
+        return true;
+    }
+    if crate::cluster::apply_level::legacy_dotted_attr_row_path_active()
+        || is_shredded_path(key)
+        || seg.zonemap.unindexed_attr_val_keys.is_empty()
+    {
+        return false;
+    }
+    let root = attr_path_root(key);
+    !root.is_empty()
+        && root.len() < key.len()
+        && seg
+            .zonemap
+            .unindexed_attr_val_keys
+            .contains(&root.to_ascii_lowercase())
+        && seg.has_whole_attr_prefix(key)
 }
 
 fn vec_pred_has_unindexed_attr(
@@ -143130,22 +143146,44 @@ mod tests {
             let mut cfg = DbConfig::new(dir);
             cfg.enable_query_cache = true;
             let db = TrajectDb::open(cfg).unwrap();
-            let mut sp = Span {
-                trace_id: TraceId::from_hex("66666666666666666666666666666666").unwrap(),
-                span_id: SpanId::from_hex("0000000000000001").unwrap(),
-                name: "arr_span".into(),
-                start_ns: 1_790_000_000_000_000_000,
-                end_ns: 1_790_000_000_001_000_000,
+            let trace_id = TraceId::from_hex("66666666666666666666666666666666").unwrap();
+            let mk_sp = |id_hex: &str, name: &str, offset_ns: u64| Span {
+                trace_id,
+                span_id: SpanId::from_hex(id_hex).unwrap(),
+                name: name.into(),
+                start_ns: 1_790_000_000_000_000_000 + offset_ns,
+                end_ns: 1_790_000_000_001_000_000 + offset_ns,
                 ..Default::default()
             };
-            sp.attributes.insert(
+
+            let mut sp_role = mk_sp("0000000000000001", "arr_role", 0);
+            sp_role.attributes.insert(
                 "messages".into(),
                 JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
                     "role".into(),
                     JsonValue::String("user".into()),
                 )]))]),
             );
-            db.ingest_spans(vec![sp]).unwrap();
+
+            let mut sp_tool = mk_sp("0000000000000002", "arr_dotted_key", 1_000);
+            sp_tool.attributes.insert(
+                "messages".into(),
+                JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                    "tool.name".into(),
+                    JsonValue::String("search".into()),
+                )]))]),
+            );
+
+            let mut sp_ts = mk_sp("0000000000000003", "arr_timestamp", 2_000);
+            sp_ts.attributes.insert(
+                "events".into(),
+                JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                    "timestamp".into(),
+                    JsonValue::String("2026-01-01T01:00:00+01:00".into()),
+                )]))]),
+            );
+
+            db.ingest_spans(vec![sp_role, sp_tool, sp_ts]).unwrap();
             if flush {
                 db.flush().unwrap();
             }
@@ -143159,8 +143197,13 @@ mod tests {
         let flushed_db = open_store(&flushed_dir, true);
         let unflushed_db = open_store(&unflushed_dir, false);
 
-        let q_select = "SELECT count(*) FROM spans WHERE attributes.messages.0.role = 'user'";
-        let run_update = |db: &TrajectDb, row_id: usize| -> i64 {
+        let q_role = "SELECT count(*) FROM spans WHERE attributes.messages.0.role = 'user'";
+        let q_tool = "SELECT count(*) FROM spans WHERE attributes.messages.0.tool.name = 'search'";
+        let q_ts =
+            "SELECT count(*) FROM spans WHERE attributes.events.0.timestamp = '2026-01-01T00:00:00Z'";
+        let q_stream_agg = "SELECT count(attributes.messages.0.role) FROM spans";
+
+        let run_update = |db: &TrajectDb, q_select: &str, row_id: usize| -> i64 {
             db.query(&format!("UPDATE t SET c = -1 WHERE id = {row_id}"))
                 .unwrap();
             db.query(&format!(
@@ -143175,16 +143218,16 @@ mod tests {
         };
 
         let caller_tid = std::thread::current().id();
-        let assert_both = |exp_flushed: i64, exp_unflushed: i64, label: &str| {
+        let assert_both = |q_select: &str, exp_flushed: i64, exp_unflushed: i64, label: &str| {
             assert_eq!(
-                run_update(&flushed_db, 1),
+                run_update(&flushed_db, q_select, 1),
                 exp_flushed,
-                "{label}: flushed main thread"
+                "{label}: flushed main thread ({q_select})"
             );
             assert_eq!(
-                run_update(&unflushed_db, 1),
+                run_update(&unflushed_db, q_select, 1),
                 exp_unflushed,
-                "{label}: unflushed main thread"
+                "{label}: unflushed main thread ({q_select})"
             );
 
             let barrier = std::sync::Barrier::new(2);
@@ -143193,8 +143236,8 @@ mod tests {
                 let row_id = idx + 2;
                 (
                     std::thread::current().id(),
-                    run_update(&flushed_db, row_id),
-                    run_update(&unflushed_db, row_id),
+                    run_update(&flushed_db, q_select, row_id),
+                    run_update(&unflushed_db, q_select, row_id),
                 )
             });
             assert!(
@@ -143204,81 +143247,117 @@ mod tests {
             for (tid, got_flushed, got_unflushed) in pool_res {
                 assert_eq!(
                     got_flushed, exp_flushed,
-                    "{label}: flushed pool worker {tid:?}"
+                    "{label}: flushed pool worker {tid:?} ({q_select})"
                 );
                 assert_eq!(
                     got_unflushed, exp_unflushed,
-                    "{label}: unflushed pool worker {tid:?}"
+                    "{label}: unflushed pool worker {tid:?} ({q_select})"
                 );
             }
         };
 
-        // Direct queries and standalone migrations use the level-3 behaviour (1 and 1).
-        // Verify direct SELECT cache isolation across apply levels before DML runs.
-        assert_eq!(
-            flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
-            1,
-            "direct select prime"
-        );
-        let hits_before = flushed_db.stats().unwrap().query_cache_hits;
-        assert_eq!(
-            flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
-            1,
-            "direct select cached"
-        );
-        assert!(
-            flushed_db.stats().unwrap().query_cache_hits > hits_before,
-            "expected direct SELECT to hit warm query cache"
-        );
-        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 912, || {
-            assert_eq!(
-                flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
-                0,
-                "unstamped select must not reuse direct cached result"
-            );
-            {
-                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+        // Verify direct SELECT cache isolation across apply levels on BOTH flushed and unflushed stores.
+        for (q_name, q_select, legacy_flushed, legacy_unflushed) in [
+            ("role", q_role, 0i64, 1i64),
+            ("tool.name", q_tool, 0i64, 0i64),
+            ("events.timestamp", q_ts, 0i64, 0i64),
+        ] {
+            for (store_name, db, legacy_exp) in [
+                ("flushed", &flushed_db, legacy_flushed),
+                ("unflushed", &unflushed_db, legacy_unflushed),
+            ] {
                 assert_eq!(
-                    flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
-                    0,
-                    "level_2 select must not reuse direct cached result"
-                );
-            }
-            {
-                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
-                assert_eq!(
-                    flushed_db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+                    db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
                     1,
-                    "level_3 select"
+                    "{q_name} {store_name}: direct select prime"
                 );
+                let hits_before = db.stats().unwrap().query_cache_hits;
+                assert_eq!(
+                    db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+                    1,
+                    "{q_name} {store_name}: direct select cached"
+                );
+                assert!(
+                    db.stats().unwrap().query_cache_hits > hits_before,
+                    "{q_name} {store_name}: expected direct SELECT to hit warm query cache"
+                );
+                crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 912, || {
+                    assert_eq!(
+                        db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+                        legacy_exp,
+                        "{q_name} {store_name}: unstamped select must not reuse direct cached result"
+                    );
+                    {
+                        let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                        assert_eq!(
+                            db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+                            legacy_exp,
+                            "{q_name} {store_name}: level_2 select must not reuse direct cached result"
+                        );
+                    }
+                    {
+                        let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                        assert_eq!(
+                            db.query(q_select).unwrap().rows[0][0].as_i64().unwrap(),
+                            1,
+                            "{q_name} {store_name}: level_3 select"
+                        );
+                    }
+                });
             }
-        });
+        }
 
-        assert_both(1, 1, "direct");
+        // Direct queries and standalone migrations agree across flushed and unflushed stores (1 and 1);
+        // levels 1, 2, and unstamped preserve v1.13.2 behaviour.
+        let check_all = |role_f: i64, role_u: i64, extra_f: i64, extra_u: i64, label: &str| {
+            assert_both(q_role, role_f, role_u, &format!("{label}/role"));
+            assert_both(q_tool, extra_f, extra_u, &format!("{label}/tool.name"));
+            assert_both(q_ts, extra_f, extra_u, &format!("{label}/timestamp"));
+            assert_eq!(
+                flushed_db.query(q_stream_agg).unwrap().rows[0][0]
+                    .as_i64()
+                    .unwrap(),
+                1,
+                "{label}: flushed stream_array_agg"
+            );
+            assert_eq!(
+                unflushed_db.query(q_stream_agg).unwrap().rows[0][0]
+                    .as_i64()
+                    .unwrap(),
+                1,
+                "{label}: unflushed stream_array_agg"
+            );
+        };
+
+        check_all(1, 1, 1, 1, "direct");
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 912, || {
-            assert_both(0, 1, "unstamped");
+            check_all(0, 1, 0, 0, "unstamped");
             {
                 let _lvl1 = ApplyLevelScope::enter(1);
-                assert_both(0, 1, "level_1");
+                check_all(0, 1, 0, 0, "level_1");
             }
             {
                 let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
-                assert_both(0, 1, "level_2");
+                check_all(0, 1, 0, 0, "level_2");
             }
             {
                 let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
-                assert_both(1, 1, "level_3");
+                check_all(1, 1, 1, 1, "level_3");
             }
         });
         {
             let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
-            assert_both(1, 1, "standalone_migration");
+            check_all(1, 1, 1, 1, "standalone_migration");
         }
-        assert_both(1, 1, "direct_after_legacy");
+        check_all(1, 1, 1, 1, "direct_after_legacy");
 
-        // Verify direct `seg_attr_unindexed` / `attr_requires_fast_path_fallback` invariants:
-        // - shredded nested object path (`user.name`) stays indexed even with `user` in `unindexed_attr_val_keys`
-        // - `attr_requires_fast_path_fallback` stays false for `messages.0.role` (fast count stays active)
+        // Verify direct `seg_attr_unindexed` / `attr_requires_fast_path_fallback` invariants
+        // on both freshly written (`sa02_dir: Some`) and reopened (`sa02_dir: None`) segments:
+        // - shredded nested object path (`user.name`) stays indexed
+        // - split plain object (`llm`, `split_msgs`) keeps shredded column prefilter
+        // - flat dotted array (`a.b`) and long text (`gen_ai.prompt`) do not disable flat child keys
+        // - real array (`messages`, `nested.items`) defers at level 3 / direct only
+        // - `attr_requires_fast_path_fallback` stays false for `messages.0.role`
         let inv_dir = test_temp_dir("dotted_array_pos_invariants");
         std::fs::create_dir_all(&inv_dir).unwrap();
         let mut sp_inv = Span {
@@ -143297,6 +143376,13 @@ mod tests {
             )]))]),
         );
         sp_inv.attributes.insert(
+            "nested".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "items".into(),
+                JsonValue::Array(vec![JsonValue::String("v".into())]),
+            )])),
+        );
+        sp_inv.attributes.insert(
             "user".into(),
             JsonValue::Object(BTreeMap::from([(
                 "name".into(),
@@ -143304,30 +143390,83 @@ mod tests {
             )])),
         );
         sp_inv.attributes.insert(
+            "llm".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "provider".into(),
+                JsonValue::String("x".into()),
+            )])),
+        );
+        sp_inv.attributes.insert(
+            "split_msgs".into(),
+            JsonValue::Object(BTreeMap::from([(
+                "0".into(),
+                JsonValue::Object(BTreeMap::from([(
+                    "role".into(),
+                    JsonValue::String("user".into()),
+                )])),
+            )])),
+        );
+        sp_inv.attributes.insert(
             "llm.input_messages.0.message.role".into(),
             JsonValue::String("user".into()),
         );
-        let seg = ColumnarSegment::write(&inv_dir, 9101, 1, 1, std::slice::from_ref(&sp_inv))
-            .unwrap();
-        assert!(!seg_attr_unindexed(&seg, "user.name"));
-        assert!(!seg_attr_unindexed(&seg, "llm.input_messages.0.message.role"));
-        assert!(seg_attr_unindexed(&seg, "messages.0.role"));
-        assert!(seg_attr_unindexed(&seg, "messages[0].role"));
-        assert!(!seg.attr_requires_fast_path_fallback("messages.0.role"));
-        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 913, || {
-            assert!(!seg_attr_unindexed(&seg, "messages.0.role"));
-            {
-                let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
-                assert!(!seg_attr_unindexed(&seg, "messages.0.role"));
-            }
-            {
-                let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
-                assert!(seg_attr_unindexed(&seg, "messages.0.role"));
-                assert!(!seg_attr_unindexed(&seg, "user.name"));
-                assert!(!seg_attr_unindexed(&seg, "llm.input_messages.0.message.role"));
-            }
-        });
-        drop(seg);
+        sp_inv.attributes.insert(
+            "a.b".into(),
+            JsonValue::Array(vec![JsonValue::String("v".into())]),
+        );
+        sp_inv.attributes.insert(
+            "gen_ai.prompt".into(),
+            JsonValue::String("x".repeat(600)),
+        );
+        sp_inv.attributes.insert(
+            "gen_ai.prompt.0.role".into(),
+            JsonValue::String("user".into()),
+        );
+        let seg_fresh =
+            ColumnarSegment::write(&inv_dir, 9101, 1, 1, std::slice::from_ref(&sp_inv)).unwrap();
+        let seg_reopened = ColumnarSegment::open(&seg_fresh.path).unwrap();
+        for (seg_label, seg) in [("fresh", &seg_fresh), ("reopened", &seg_reopened)] {
+            assert!(!seg_attr_unindexed(seg, "user.name"), "{seg_label}");
+            assert!(
+                !seg_attr_unindexed(seg, "llm.input_messages.0.message.role"),
+                "{seg_label}"
+            );
+            assert!(!seg_attr_unindexed(seg, "split_msgs.0.role"), "{seg_label}");
+            assert!(!seg_attr_unindexed(seg, "a.b.0.c"), "{seg_label}");
+            assert!(!seg_attr_unindexed(seg, "a.b[0].c"), "{seg_label}");
+            assert!(!seg_attr_unindexed(seg, "gen_ai.prompt.0.role"), "{seg_label}");
+            assert!(seg_attr_unindexed(seg, "messages.0.role"), "{seg_label}");
+            assert!(seg_attr_unindexed(seg, "Messages.0.Role"), "{seg_label}");
+            assert!(seg_attr_unindexed(seg, "messages[0].role"), "{seg_label}");
+            assert!(seg_attr_unindexed(seg, "nested.items.0"), "{seg_label}");
+            assert!(seg_attr_unindexed(seg, "nested.items[0]"), "{seg_label}");
+            assert!(
+                !seg.attr_requires_fast_path_fallback("messages.0.role"),
+                "{seg_label}"
+            );
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 913, || {
+                assert!(!seg_attr_unindexed(seg, "messages.0.role"), "{seg_label}");
+                {
+                    let _lvl2 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH - 1);
+                    assert!(!seg_attr_unindexed(seg, "messages.0.role"), "{seg_label}");
+                }
+                {
+                    let _lvl3 = ApplyLevelScope::enter(LEVEL_DOTTED_ATTR_ROW_PATH);
+                    assert!(seg_attr_unindexed(seg, "messages.0.role"), "{seg_label}");
+                    assert!(seg_attr_unindexed(seg, "nested.items.0"), "{seg_label}");
+                    assert!(!seg_attr_unindexed(seg, "user.name"), "{seg_label}");
+                    assert!(
+                        !seg_attr_unindexed(seg, "llm.input_messages.0.message.role"),
+                        "{seg_label}"
+                    );
+                    assert!(!seg_attr_unindexed(seg, "split_msgs.0.role"), "{seg_label}");
+                    assert!(!seg_attr_unindexed(seg, "a.b.0.c"), "{seg_label}");
+                    assert!(!seg_attr_unindexed(seg, "gen_ai.prompt.0.role"), "{seg_label}");
+                }
+            });
+        }
+        drop(seg_fresh);
+        drop(seg_reopened);
         let _ = std::fs::remove_dir_all(&inv_dir);
 
         drop(flushed_db);

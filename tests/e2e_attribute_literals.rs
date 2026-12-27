@@ -292,64 +292,158 @@ fn dotted_array_position_filters_match_across_flush() {
 
 #[test]
 fn flat_dotted_numeric_key_keeps_shredded_prefilter_under_rls_budget() {
-    let dir = Store::new();
-    let open_1mib = || {
-        let mut cfg = DbConfig::new(&dir.0);
-        cfg.enable_query_cache = false;
-        cfg.max_query_memory_bytes = 1024 * 1024;
-        TrajectDb::open(cfg).unwrap()
-    };
-    let db = open_1mib();
-    for sql in [
-        "CREATE ROLE rls_reader",
-        "GRANT SELECT ON spans TO rls_reader",
-        "CREATE POLICY rls_reader_scope ON spans FOR rls_reader USING (project_id = 'tenant-a')",
-    ] {
-        db.query(sql).unwrap();
-    }
-
-    let trace_id = TraceId::from_hex("55555555555555555555555555555555").unwrap();
-    let mut batch = Vec::with_capacity(4_000);
-    for i in 0u64..4_000 {
-        let mut sp = Span {
-            trace_id,
-            span_id: SpanId::from_hex(&format!("{:016x}", i + 1)).unwrap(),
-            name: "step".into(),
-            start_ns: 1_760_000_000_000_000_000 + i * 1_000,
-            end_ns: 1_760_000_000_000_000_500 + i * 1_000,
-            ..Default::default()
+    fn run_case(label: &str, sql: &str, mut populate: impl FnMut(u64, &mut Span)) {
+        let dir = Store::new();
+        let open_1mib = || {
+            let mut cfg = DbConfig::new(&dir.0);
+            cfg.enable_query_cache = false;
+            cfg.max_query_memory_bytes = 1024 * 1024;
+            TrajectDb::open(cfg).unwrap()
         };
-        sp.attributes
-            .insert("project_id".into(), Str("tenant-a".into()));
-        sp.attributes.insert(
-            "llm.input_messages.0.message.role".into(),
-            Str(if i < 10 { "user" } else { "assistant" }.into()),
-        );
-        if i == 0 {
-            sp.attributes
-                .insert("note".into(), Str("x".repeat(600)));
-            sp.attributes.insert(
-                "unrelated_items".into(),
-                JsonValue::Array(vec![Str("a".into()), Str("b".into())]),
-            );
+        let db = open_1mib();
+        for ddl in [
+            "CREATE ROLE rls_reader",
+            "GRANT SELECT ON spans TO rls_reader",
+            "CREATE POLICY rls_reader_scope ON spans FOR rls_reader USING (project_id = 'tenant-a')",
+        ] {
+            db.query(ddl).unwrap();
         }
-        batch.push(sp);
-    }
-    db.ingest_spans(batch).unwrap();
-    db.flush().unwrap();
 
-    let sql = "SELECT count(*) FROM spans WHERE attributes.llm.input_messages.0.message.role = 'user'";
-    assert_eq!(
-        db.query_as_role(sql, Some("rls_reader")).unwrap().rows,
-        vec![vec![Int(10)]],
-        "cold flushed flat key under 1 MiB RLS budget"
+        let trace_id = TraceId::from_hex("55555555555555555555555555555555").unwrap();
+        let mut batch = Vec::with_capacity(4_000);
+        for i in 0u64..4_000 {
+            let mut sp = Span {
+                trace_id,
+                span_id: SpanId::from_hex(&format!("{:016x}", i + 1)).unwrap(),
+                name: "step".into(),
+                start_ns: 1_760_000_000_000_000_000 + i * 1_000,
+                end_ns: 1_760_000_000_000_000_500 + i * 1_000,
+                ..Default::default()
+            };
+            sp.attributes
+                .insert("project_id".into(), Str("tenant-a".into()));
+            populate(i, &mut sp);
+            batch.push(sp);
+        }
+        db.ingest_spans(batch).unwrap();
+        db.flush().unwrap();
+
+        assert_eq!(
+            db.query_as_role(sql, Some("rls_reader")).unwrap().rows,
+            vec![vec![Int(10)]],
+            "{label}: cold flushed under 1 MiB RLS budget"
+        );
+        drop(db);
+        let db = open_1mib();
+        assert_eq!(
+            db.query_as_role(sql, Some("rls_reader")).unwrap().rows,
+            vec![vec![Int(10)]],
+            "{label}: reopened under 1 MiB RLS budget"
+        );
+    }
+
+    let q_llm =
+        "SELECT count(*) FROM spans WHERE attributes.llm.input_messages.0.message.role = 'user'";
+    run_case(
+        "unrelated_long_and_array",
+        q_llm,
+        |i, sp| {
+            sp.attributes.insert(
+                "llm.input_messages.0.message.role".into(),
+                Str(if i < 10 { "user" } else { "assistant" }.into()),
+            );
+            if i == 0 {
+                sp.attributes.insert("note".into(), Str("x".repeat(600)));
+                sp.attributes.insert(
+                    "unrelated_items".into(),
+                    JsonValue::Array(vec![Str("a".into()), Str("b".into())]),
+                );
+            }
+        },
     );
-    drop(db);
-    let db = open_1mib();
-    assert_eq!(
-        db.query_as_role(sql, Some("rls_reader")).unwrap().rows,
-        vec![vec![Int(10)]],
-        "reopened flat key under 1 MiB RLS budget"
+
+    // (a) one span with plain split object `{"llm":{"provider":"x"}}`
+    run_case(
+        "split_plain_object_llm_provider",
+        q_llm,
+        |i, sp| {
+            sp.attributes.insert(
+                "llm.input_messages.0.message.role".into(),
+                Str(if i < 10 { "user" } else { "assistant" }.into()),
+            );
+            if i == 0 {
+                sp.attributes.insert(
+                    "llm".into(),
+                    JsonValue::Object(BTreeMap::from([("provider".into(), Str("x".into()))])),
+                );
+            }
+        },
+    );
+
+    // (b) one span with an OTLP array named `llm.input_messages`
+    run_case(
+        "flat_array_llm_input_messages",
+        q_llm,
+        |i, sp| {
+            sp.attributes.insert(
+                "llm.input_messages.0.message.role".into(),
+                Str(if i < 10 { "user" } else { "assistant" }.into()),
+            );
+            if i == 0 {
+                sp.attributes.insert(
+                    "llm.input_messages".into(),
+                    JsonValue::Array(vec![Str("a".into()), Str("b".into())]),
+                );
+            }
+        },
+    );
+
+    // (c) one span with a 600-byte text named `llm.input_messages`
+    run_case(
+        "long_text_llm_input_messages",
+        q_llm,
+        |i, sp| {
+            sp.attributes.insert(
+                "llm.input_messages.0.message.role".into(),
+                Str(if i < 10 { "user" } else { "assistant" }.into()),
+            );
+            if i == 0 {
+                sp.attributes
+                    .insert("llm.input_messages".into(), Str("x".repeat(600)));
+            }
+        },
+    );
+
+    // (d) `gen_ai.prompt.0.role` as flat key with a long text `gen_ai.prompt`
+    run_case(
+        "flat_gen_ai_prompt_with_long_prefix",
+        "SELECT count(*) FROM spans WHERE attributes.gen_ai.prompt.0.role = 'user'",
+        |i, sp| {
+            sp.attributes.insert(
+                "gen_ai.prompt.0.role".into(),
+                Str(if i < 10 { "user" } else { "assistant" }.into()),
+            );
+            if i == 0 {
+                sp.attributes
+                    .insert("gen_ai.prompt".into(), Str("x".repeat(600)));
+            }
+        },
+    );
+
+    // (e) ten spans `{"messages":{"0":{"role":"user"}}}` and the rest `assistant`
+    run_case(
+        "split_numeric_nested_object_messages",
+        "SELECT count(*) FROM spans WHERE attributes.messages.0.role = 'user'",
+        |i, sp| {
+            let role = if i < 10 { "user" } else { "assistant" };
+            sp.attributes.insert(
+                "messages".into(),
+                JsonValue::Object(BTreeMap::from([(
+                    "0".into(),
+                    JsonValue::Object(BTreeMap::from([("role".into(), Str(role.into()))])),
+                )])),
+            );
+        },
     );
 }
 
