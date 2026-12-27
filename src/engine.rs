@@ -2687,12 +2687,45 @@ fn canonical_otlp_span_hash(sp: &Span, flags: IngestPrepFlags) -> Hash256 {
     Hash256(crate::crypto::blake3::hash(&norm.encode_bin()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static OTLP_COLD_BLOOM_PROBED_SEGS: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_otlp_cold_bloom_probe(seg_id: u64) {
+    OTLP_COLD_BLOOM_PROBED_SEGS.with(|v| v.borrow_mut().push(seg_id));
+}
+
+#[cfg(test)]
+fn take_otlp_cold_bloom_probed_segs() -> Vec<u64> {
+    OTLP_COLD_BLOOM_PROBED_SEGS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+}
+
+type OtlpSpanIdDigests = HashMap<(TraceId, SpanId), ([u8; 32], [u8; 32])>;
+type OrderedSegmentEntry = (
+    crate::storage::columnar_seg::SegmentWriteOrderKey,
+    Arc<ColumnarSegment>,
+);
+
+struct LocalOtlpMatch {
+    key: SpanLwwKey,
+    order_key: crate::storage::columnar_seg::SegmentWriteOrderKey,
+    trace_digest: [u8; 32],
+    span_digest: [u8; 32],
+}
+
 /// Bloom-gated probe of a single local columnar segment for the latest existing span matching
 /// any key in `unresolved_keys`.
+#[allow(clippy::too_many_arguments)]
 fn probe_segment_for_otlp_dedup(
     seg: &ColumnarSegment,
+    seg_order_key: crate::storage::columnar_seg::SegmentWriteOrderKey,
+    id_digests: &OtlpSpanIdDigests,
     unresolved_keys: &mut HashSet<SpanLwwKey>,
     latest_existing: &mut HashMap<SpanLwwKey, Span>,
+    local_matches: &mut Vec<LocalOtlpMatch>,
     write_rls_policies: &[RlsPolicy],
     writer_rls_scope: &str,
 ) -> Result<()> {
@@ -2707,8 +2740,10 @@ fn probe_segment_for_otlp_dedup(
         .iter()
         .map(|k| (k.trace_id, k.span_id))
         .collect();
-    let any_bloom_hit = unresolved_pairs.iter().any(|(tid, sid)| {
-        seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
+    let any_bloom_hit = unresolved_pairs.iter().any(|pair| {
+        let (trace_digest, span_digest) = id_digests[pair];
+        seg.zonemap.trace_bloom.may_contain_digest(&trace_digest)
+            && seg.zonemap.span_bloom.may_contain_digest(&span_digest)
     });
     if !any_bloom_hit {
         return Ok(());
@@ -2761,6 +2796,15 @@ fn probe_segment_for_otlp_dedup(
     }
     for (key, sp) in matched_in_seg {
         unresolved_keys.remove(&key);
+        if !span_is_deleted(&sp) {
+            let (trace_digest, span_digest) = id_digests[&(key.trace_id, key.span_id)];
+            local_matches.push(LocalOtlpMatch {
+                key: key.clone(),
+                order_key: seg_order_key,
+                trace_digest,
+                span_digest,
+            });
+        }
         latest_existing.insert(key, sp);
     }
     Ok(())
@@ -41309,9 +41353,11 @@ impl TrajectDb {
     /// payload for the same `(trace_id, span_id)` (plain append; `_version`/`is_deleted`
     /// attributes still enable read-time LWW dedup). Uses sharded per-trace locks so distinct
     /// traces ingest concurrently through group commit. Direct calls probe local memtable and
-    /// local non-cold-remote segments only (zero remote object-store I/O). Replicated Multi-Raft
-    /// apply and stateless-S3 calls stay append-only so replicas never depend on node-local
-    /// compaction, cold/tape tiering, storage mode, or per-node redaction/auto-cost flags.
+    /// local non-cold-remote segments (zero remote object-store I/O), and store a resent span again
+    /// when a newer file in the bucket may hold it (or while bucket files are listed as pending and
+    /// not attached). Replicated Multi-Raft apply and stateless-S3 calls stay append-only so
+    /// replicas never depend on node-local compaction, cold/tape tiering, storage mode, or per-node
+    /// redaction/auto-cost flags.
     pub fn ingest_spans_otlp_idempotent_as_role(
         &self,
         mut spans: Vec<Span>,
@@ -41473,8 +41519,9 @@ impl TrajectDb {
         let mut latest_existing: HashMap<SpanLwwKey, Span> = HashMap::new();
         let mut unresolved_keys: HashSet<SpanLwwKey> = last_slot_by_key.keys().cloned().collect();
 
-        // Brief read-lock snapshot of striped memtable + local segment Arcs.
-        let segments_snap: Vec<Arc<ColumnarSegment>> = loop {
+        // Brief read-lock snapshot of striped memtable + local/cold segment Arcs.
+        let (mut local_segs, cold_segs): (Vec<OrderedSegmentEntry>, Vec<OrderedSegmentEntry>) =
+            loop {
             let needs_wait_flushing = {
                 let db = self
                     .inner
@@ -41514,41 +41561,115 @@ impl TrajectDb {
                     unresolved_keys.remove(&key);
                 }
             }
-            let segs = if unresolved_keys.is_empty() {
-                Vec::new()
-            } else {
-                let mut candidate_segs: Vec<Arc<ColumnarSegment>> = db
-                    .columnar
-                    .segments
-                    .iter()
-                    .filter(|s| !s.is_cold_remote())
-                    .cloned()
-                    .collect();
-                if db.columnar.write_order() {
-                    candidate_segs.sort_unstable_by_key(|s| {
-                        std::cmp::Reverse(crate::storage::columnar_seg::segment_write_order_key(s))
-                    });
+            // When detached bucket files are listed but not attached (`has_pending_cold()`), an
+            // unmounted file may have a higher write-order key than any local file, so never drop
+            // a resent span because of a local file (active memtable matches above remain newest).
+            if unresolved_keys.is_empty() || db.columnar.has_pending_cold() {
+                break (Vec::new(), Vec::new());
+            }
+            let use_write_order = db.columnar.write_order();
+            let order_key_of = |s: &ColumnarSegment| {
+                if use_write_order {
+                    crate::storage::columnar_seg::segment_write_order_key(s)
                 } else {
-                    candidate_segs.sort_unstable_by_key(|s| std::cmp::Reverse(s.zonemap.segment_id));
+                    (0, 0, s.zonemap.segment_id)
                 }
-                candidate_segs
             };
-            break segs;
+            let local: Vec<_> = db
+                .columnar
+                .segments
+                .iter()
+                .filter(|s| !s.is_cold_remote())
+                .map(|s| (order_key_of(s), Arc::clone(s)))
+                .collect();
+            // Bucket files are only queried for spans that matched a local segment; when no local
+            // segment exists, unknown spans incur zero bucket Bloom checks.
+            if local.is_empty() {
+                break (Vec::new(), Vec::new());
+            }
+            let cold: Vec<_> = db
+                .columnar
+                .segments
+                .iter()
+                .filter(|s| s.is_cold_remote())
+                .map(|s| (order_key_of(s), Arc::clone(s)))
+                .collect();
+            break (local, cold);
         };
 
-        // Off-lock newest-first probe of local segments only (zero object-store I/O).
-        if !unresolved_keys.is_empty() && !segments_snap.is_empty() {
-            for seg in &segments_snap {
+        // Off-lock newest-first probe with zero object-store I/O: probe local segments first and
+        // record each matched local file's write-order key; ONLY for spans that matched locally,
+        // probe bucket files with a strictly higher order key via their in-memory zonemaps (using
+        // precomputed BLAKE3 digests once per unique ID).
+        if !unresolved_keys.is_empty() && !local_segs.is_empty() {
+            local_segs.sort_unstable_by_key(|(order_key, _)| std::cmp::Reverse(*order_key));
+            let mut id_digests: OtlpSpanIdDigests = HashMap::with_capacity(unresolved_keys.len());
+            for k in &unresolved_keys {
+                id_digests.entry((k.trace_id, k.span_id)).or_insert_with(|| {
+                    (
+                        crate::crypto::blake3::hash(&k.trace_id.0),
+                        crate::crypto::blake3::hash(&k.span_id.0),
+                    )
+                });
+            }
+            let mut local_matches: Vec<LocalOtlpMatch> = Vec::new();
+            for &(order_key, ref seg) in &local_segs {
                 if unresolved_keys.is_empty() {
                     break;
                 }
                 probe_segment_for_otlp_dedup(
                     seg,
+                    order_key,
+                    &id_digests,
                     &mut unresolved_keys,
                     &mut latest_existing,
+                    &mut local_matches,
                     write_rls_policies,
                     &writer_rls_scope,
                 )?;
+            }
+            if !local_matches.is_empty() && !cold_segs.is_empty() {
+                let mut min_local_key = local_matches
+                    .iter()
+                    .map(|m| m.order_key)
+                    .min()
+                    .expect("non-empty local_matches");
+                for &(cold_key, ref seg) in &cold_segs {
+                    if local_matches.is_empty() {
+                        break;
+                    }
+                    if cold_key <= min_local_key
+                        || seg.zonemap.row_count == 0
+                        || seg.live_row_count() == 0
+                    {
+                        continue;
+                    }
+                    let unverified_legacy = seg.legacy_crc_pending();
+                    let before_len = local_matches.len();
+                    local_matches.retain(|m| {
+                        if cold_key <= m.order_key {
+                            return true;
+                        }
+                        let may_hold = unverified_legacy
+                            || {
+                                #[cfg(test)]
+                                record_otlp_cold_bloom_probe(seg.zonemap.segment_id);
+                                seg.zonemap.trace_bloom.may_contain_digest(&m.trace_digest)
+                                    && seg.zonemap.span_bloom.may_contain_digest(&m.span_digest)
+                            };
+                        if may_hold {
+                            latest_existing.remove(&m.key);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if local_matches.len() < before_len
+                        && let Some(new_min) = local_matches.iter().map(|m| m.order_key).min()
+                    {
+                        min_local_key = new_min;
+                    }
+                }
             }
         }
 
@@ -69198,7 +69319,6 @@ where
     for seg in targets {
         let old_id = seg.zonemap.segment_id;
         let old_tier = db.tier_manager.records.get(&old_id).map(|r| r.tier);
-        let min_lsn = seg.zonemap.min_lsn;
         let max_lsn = seg.zonemap.max_lsn;
         let live_spans = seg.read_all_spans()?;
         // Drop our local Arc clone BEFORE replacing or removing `old_id` so `mark_unlink_on_drop()`
@@ -69208,7 +69328,6 @@ where
             let replaced = db.columnar.replace_segment(
                 old_id,
                 &live_spans,
-                min_lsn,
                 max_lsn,
                 Some(&db.merkle),
             )?;
@@ -87409,5 +87528,611 @@ mod tests {
             drop(db);
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn otlp_idempotent_cold_files_skip_bloom_for_unknown_spans_and_probe_only_newer_for_resent()
+    -> Result<()> {
+        use crate::storage::columnar_seg::SegmentWriteOptions;
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::{ManifestCatalog, ManifestSegmentEntry};
+
+        struct CountingStore {
+            inner: Arc<dyn ObjectStore>,
+            reads: Arc<AtomicUsize>,
+        }
+        impl ObjectStore for CountingStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.get(key)
+            }
+            fn head_size(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.head_size(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "tdb_otlp_cold_bloom_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let build_dir = base.join("build");
+        let osp_dir = base.join("osp");
+        let mixed_dir = base.join("mixed");
+        fs::create_dir_all(&build_dir)?;
+
+        let base_ns = now_unix_nanos().saturating_sub(60_000_000_000);
+        let mk_span = |tid: TraceId, sid: SpanId, name: &str, msg: &str, off: u64| -> Span {
+            Span {
+                trace_id: tid,
+                span_id: sid,
+                name: name.into(),
+                status_message: msg.into(),
+                start_ns: base_ns + off,
+                end_ns: base_ns + off + 100,
+                ..Span::default()
+            }
+        };
+
+        let raw_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "otlp_500_bucket";
+        let catalog = ManifestCatalog::new(Arc::clone(&raw_store), prefix);
+
+        // Build 500 small bucket files: 250 older (seg 1..=250, lsn 1..=250) and
+        // 250 newer (seg 252..=501, lsn 252..=501), leaving slot 251 for a local file.
+        let mut entries: Vec<ManifestSegmentEntry> = Vec::with_capacity(500);
+        let mut cold_meta: Vec<(u64, String, u64)> = Vec::with_capacity(500);
+        let seg_ids: Vec<u64> = (1u64..=250).chain(252u64..=501).collect();
+        assert_eq!(seg_ids.len(), 500);
+        for &seg_id in &seg_ids {
+            let sp = mk_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                &format!("cold_{seg_id}"),
+                "cold",
+                seg_id * 10,
+            );
+            let seg = ColumnarSegment::write_with_segment_options(
+                &build_dir,
+                seg_id,
+                &[sp],
+                SegmentWriteOptions {
+                    min_lsn: seg_id,
+                    max_lsn: seg_id,
+                    key_ring: None,
+                    merkle_handle: None,
+                    allow_mmap: false,
+                    build_fst: false,
+                    profile: crate::codec::compress::CompressionProfile::Fast,
+                    replaces_segment_id: None,
+                },
+            )?;
+            let raw = fs::read(&seg.path)?;
+            let _ = fs::remove_file(&seg.path);
+            let key = catalog.segment_key(seg_id);
+            raw_store.put(&key, &raw)?;
+            let fsz = raw.len() as u64;
+            entries.push(ManifestSegmentEntry {
+                segment_id: seg_id,
+                filename: format!("seg_{seg_id:08}.tseg"),
+                object_key: key.clone(),
+                file_size_bytes: fsz,
+                row_count: 1,
+                min_start_ns: seg.zonemap.min_start_ns,
+                max_start_ns: seg.zonemap.max_start_ns,
+                min_lsn: seg_id,
+                max_lsn: seg_id,
+            });
+            cold_meta.push((seg_id, key, fsz));
+        }
+        catalog.append_segments_cas("test-writer", &entries, 501, 4)?;
+
+        // Part 1: 500 small files ALL in the bucket (object_store_primary), 1 OTLP request with
+        // 512 unknown spans -> ZERO Bloom checks on bucket files and ZERO bucket reads.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counting: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+            inner: Arc::clone(&raw_store),
+            reads: Arc::clone(&reads),
+        });
+        let mut osp_cfg = DbConfig::new(&osp_dir);
+        osp_cfg.object_store_primary = true;
+        osp_cfg.cold_store = Some(Arc::clone(&counting));
+        osp_cfg.object_store_prefix = prefix.to_string();
+        osp_cfg.auto_sketch_embeddings = false;
+        osp_cfg.auto_cost_estimation = false;
+        let osp_db = TrajectDb::open(osp_cfg)?;
+        {
+            let g = osp_db.inner.read().unwrap();
+            assert_eq!(g.columnar.segments.len(), 500);
+            assert!(g.columnar.segments.iter().all(|s| s.is_cold_remote()));
+        }
+        let unknown_512: Vec<Span> = (0..512u64)
+            .map(|i| {
+                mk_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    &format!("unk_{i}"),
+                    "unk",
+                    10_000 + i,
+                )
+            })
+            .collect();
+        let _ = take_otlp_cold_bloom_probed_segs();
+        let reads_before = reads.load(Ordering::Relaxed);
+        let inserted = osp_db.ingest_spans_otlp_idempotent_as_role(unknown_512, None)?;
+        let reads_after = reads.load(Ordering::Relaxed);
+        let probed = take_otlp_cold_bloom_probed_segs();
+        assert_eq!(inserted.len(), 512);
+        assert_eq!(reads_after, reads_before, "zero bucket reads on OTLP dedup");
+        assert!(
+            probed.is_empty(),
+            "expected 0 bucket Bloom checks for 512 unknown spans across 500 bucket files, got {}",
+            probed.len()
+        );
+        drop(osp_db);
+
+        // Part 2: 500 bucket files (250 older: 1..=250, 250 newer: 252..=501) + 1 local file 251
+        // holding `resent_span`. Unknown spans trigger 0 bucket Bloom checks; resending
+        // `resent_span` asks ONLY the 250 newer bucket files (252..=501), never 1..=250.
+        let resent_tid = TraceId::new_random();
+        let resent_sid = SpanId::new_random();
+        let resent_span = mk_span(resent_tid, resent_sid, "resent", "v1", 2_510);
+
+        let mut mixed_cfg = DbConfig::new(&mixed_dir);
+        mixed_cfg.auto_sketch_embeddings = false;
+        mixed_cfg.auto_cost_estimation = false;
+        let mixed_db = TrajectDb::open(mixed_cfg)?;
+        {
+            let segs_dir = mixed_dir.join("segments");
+            let local_251 = ColumnarSegment::write_with_segment_options(
+                &segs_dir,
+                251,
+                std::slice::from_ref(&resent_span),
+                SegmentWriteOptions {
+                    min_lsn: 251,
+                    max_lsn: 251,
+                    key_ring: None,
+                    merkle_handle: None,
+                    allow_mmap: false,
+                    build_fst: false,
+                    profile: crate::codec::compress::CompressionProfile::Fast,
+                    replaces_segment_id: None,
+                },
+            )?;
+            let mut g = mixed_db.inner.write().unwrap();
+            g.columnar.segments.push(Arc::new(local_251));
+            for &(seg_id, ref key, fsz) in &cold_meta {
+                let remote_seg = ColumnarSegment::open_remote_with_keyring(
+                    segs_dir.join(format!("seg_{seg_id:08}.tseg")),
+                    key.clone(),
+                    fsz,
+                    Arc::clone(&counting),
+                    None,
+                )?;
+                g.columnar.segments.push(Arc::new(remote_seg));
+            }
+            g.columnar.reserve_segment_id_past(502);
+        }
+
+        // 512 unknown spans with 1 local file + 500 bucket files -> STILL 0 bucket Bloom checks.
+        let unknown_512_b: Vec<Span> = (0..512u64)
+            .map(|i| {
+                mk_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    &format!("unk_b_{i}"),
+                    "unk",
+                    20_000 + i,
+                )
+            })
+            .collect();
+        let _ = take_otlp_cold_bloom_probed_segs();
+        let reads_before = reads.load(Ordering::Relaxed);
+        let inserted_unk = mixed_db.ingest_spans_otlp_idempotent_as_role(unknown_512_b, None)?;
+        let reads_after = reads.load(Ordering::Relaxed);
+        let probed_unk = take_otlp_cold_bloom_probed_segs();
+        assert_eq!(inserted_unk.len(), 512);
+        assert_eq!(reads_after, reads_before);
+        assert!(
+            probed_unk.is_empty(),
+            "expected 0 bucket Bloom checks for 512 unknown spans with 1 local file, got {}",
+            probed_unk.len()
+        );
+
+        // 1 resent span (matching local file 251) + 511 unknown spans -> ONLY the 250 newer
+        // bucket files (252..=501) are probed, ONCE each for the resent span, and 0 older files.
+        let mut mixed_batch: Vec<Span> = (0..511u64)
+            .map(|i| {
+                mk_span(
+                    TraceId::new_random(),
+                    SpanId::new_random(),
+                    &format!("unk_c_{i}"),
+                    "unk",
+                    30_000 + i,
+                )
+            })
+            .collect();
+        mixed_batch.push(resent_span.clone());
+        let _ = take_otlp_cold_bloom_probed_segs();
+        let reads_before = reads.load(Ordering::Relaxed);
+        let inserted_mixed = mixed_db.ingest_spans_otlp_idempotent_as_role(mixed_batch, None)?;
+        let reads_after = reads.load(Ordering::Relaxed);
+        let probed_mixed = take_otlp_cold_bloom_probed_segs();
+        assert_eq!(
+            inserted_mixed.len(),
+            511,
+            "resent span with no matching newer bucket file must be skipped; 511 new spans stored"
+        );
+        assert_eq!(reads_after, reads_before, "zero bucket reads during dedup");
+        assert!(
+            probed_mixed.iter().all(|&sid| (252..=501).contains(&sid)),
+            "only newer bucket files (252..=501) may be probed; saw older segment(s) in {:?}",
+            probed_mixed
+                .iter()
+                .filter(|&&sid| sid < 252)
+                .take(10)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            probed_mixed.len(),
+            250,
+            "expected exactly 250 bucket Bloom checks (1 per newer bucket file for the 1 resent span), got {}",
+            probed_mixed.len()
+        );
+
+        // Add a newer bucket file 502 that DOES hold `resent_span` -> resending `resent_span`
+        // must be stored instead of dropped against local file 251.
+        {
+            let newer_copy = mk_span(resent_tid, resent_sid, "resent", "v2_in_bucket", 5_020);
+            let built = ColumnarSegment::write_with_segment_options(
+                &build_dir,
+                502,
+                &[newer_copy],
+                SegmentWriteOptions {
+                    min_lsn: 502,
+                    max_lsn: 502,
+                    key_ring: None,
+                    merkle_handle: None,
+                    allow_mmap: false,
+                    build_fst: false,
+                    profile: crate::codec::compress::CompressionProfile::Fast,
+                    replaces_segment_id: None,
+                },
+            )?;
+            let raw = fs::read(&built.path)?;
+            let _ = fs::remove_file(&built.path);
+            let key = catalog.segment_key(502);
+            raw_store.put(&key, &raw)?;
+            let remote_502 = ColumnarSegment::open_remote_with_keyring(
+                mixed_dir.join("segments/seg_00000502.tseg"),
+                key,
+                raw.len() as u64,
+                Arc::clone(&counting),
+                None,
+            )?;
+            mixed_db
+                .inner
+                .write()
+                .unwrap()
+                .columnar
+                .segments
+                .push(Arc::new(remote_502));
+        }
+        let _ = take_otlp_cold_bloom_probed_segs();
+        let reads_before = reads.load(Ordering::Relaxed);
+        let stored_resent =
+            mixed_db.ingest_spans_otlp_idempotent_as_role(vec![resent_span], None)?;
+        let reads_after = reads.load(Ordering::Relaxed);
+        let probed_hit = take_otlp_cold_bloom_probed_segs();
+        assert_eq!(reads_after, reads_before);
+        assert_eq!(
+            stored_resent.len(),
+            1,
+            "resent span must be stored when a newer bucket file may hold it"
+        );
+        assert!(probed_hit.iter().all(|&sid| sid >= 252));
+
+        drop(mixed_db);
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn otlp_idempotent_legacy_crc_busy_does_not_block_and_stores_resend() -> Result<()> {
+        use crate::storage::columnar_seg::SegmentWriteOptions;
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use std::sync::mpsc;
+
+        struct BlockingRangeStore {
+            inner: Arc<dyn ObjectStore>,
+            armed: Arc<AtomicBool>,
+            started_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<mpsc::Receiver<()>>,
+        }
+        impl ObjectStore for BlockingRangeStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn head_size(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.head_size(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                if self.armed.load(Ordering::Acquire) {
+                    if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = self.release_rx.lock().unwrap().recv();
+                }
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "tdb_otlp_legacy_busy_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let build_dir = base.join("build");
+        let db_dir = base.join("db");
+        fs::create_dir_all(&build_dir)?;
+
+        let base_ns = now_unix_nanos().saturating_sub(60_000_000_000);
+        let tid_x = TraceId::new_random();
+        let sid_x = SpanId::new_random();
+        let old_x = Span {
+            trace_id: tid_x,
+            span_id: sid_x,
+            name: "old_x".into(),
+            status_message: "old".into(),
+            start_ns: base_ns + 100,
+            end_ns: base_ns + 200,
+            ..Span::default()
+        };
+        let other = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "other".into(),
+            status_message: "other".into(),
+            start_ns: base_ns + 300,
+            end_ns: base_ns + 400,
+            ..Span::default()
+        };
+
+        // Build a legacy .tseg (without `section_crcs`) for cold segment 3 with a DIFFERENT span
+        // (so its Bloom does NOT match old_x; only busy/pending legacy CRC makes OTLP store old_x).
+        let raw_inner: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let built_3 = ColumnarSegment::write_with_segment_options(
+            &build_dir,
+            3,
+            &[other],
+            SegmentWriteOptions {
+                min_lsn: 1,
+                max_lsn: 14,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: false,
+                profile: crate::codec::compress::CompressionProfile::Fast,
+                replaces_segment_id: None,
+            },
+        )?;
+        let legacy_bytes = built_3.strip_section_crcs_bytes_for_test()?;
+        let _ = fs::remove_file(&built_3.path);
+        let key_3 = "cold/seg_00000003.tseg".to_string();
+        raw_inner.put(&key_3, &legacy_bytes)?;
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocking_store: Arc<dyn ObjectStore> = Arc::new(BlockingRangeStore {
+            inner: Arc::clone(&raw_inner),
+            armed: Arc::clone(&armed),
+            started_tx: Mutex::new(Some(started_tx)),
+            release_rx: Mutex::new(release_rx),
+        });
+
+        let mut cfg = DbConfig::new(&db_dir);
+        cfg.auto_sketch_embeddings = false;
+        cfg.auto_cost_estimation = false;
+        let db = Arc::new(TrajectDb::open(cfg)?);
+        let segs_dir = db_dir.join("segments");
+        let local_2 = ColumnarSegment::write_with_segment_options(
+            &segs_dir,
+            2,
+            std::slice::from_ref(&old_x),
+            SegmentWriteOptions {
+                min_lsn: 1,
+                max_lsn: 14,
+                key_ring: None,
+                merkle_handle: None,
+                allow_mmap: false,
+                build_fst: false,
+                profile: crate::codec::compress::CompressionProfile::Fast,
+                replaces_segment_id: None,
+            },
+        )?;
+        let cold_3 = Arc::new(ColumnarSegment::open_remote_with_keyring(
+            segs_dir.join("seg_00000003.tseg"),
+            key_3,
+            legacy_bytes.len() as u64,
+            Arc::clone(&blocking_store),
+            None,
+        )?);
+        assert!(cold_3.legacy_crc_pending());
+        {
+            let mut g = db.inner.write().unwrap();
+            g.columnar.segments.push(Arc::new(local_2));
+            g.columnar.segments.push(Arc::clone(&cold_3));
+            g.columnar.reserve_segment_id_past(4);
+        }
+
+        // Start a whole-file legacy CRC download on another thread and block mid-download so
+        // `pending_legacy_crc`'s mutex is held.
+        armed.store(true, Ordering::Release);
+        let cold_3_bg = Arc::clone(&cold_3);
+        let dl_handle = std::thread::spawn(move || cold_3_bg.verify_legacy_crc_before_prune());
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("CRC download thread must enter get_range");
+
+        // Run OTLP resend on a worker thread and assert it finishes promptly WITHOUT waiting for
+        // the blocked download.
+        let (done_tx, done_rx) = mpsc::channel();
+        let db_bg = Arc::clone(&db);
+        let old_x_bg = old_x.clone();
+        let otlp_handle = std::thread::spawn(move || {
+            let res = db_bg.ingest_spans_otlp_idempotent_as_role(vec![old_x_bg], None);
+            let _ = done_tx.send(res);
+        });
+
+        let otlp_res = done_rx.recv_timeout(std::time::Duration::from_millis(300));
+        // Always release the blocked download thread before asserting so the test never hangs.
+        let _ = release_tx.send(());
+        let dl_res = dl_handle.join().expect("download thread panicked");
+        dl_res?;
+        let _ = otlp_handle.join();
+
+        let inserted = otlp_res
+            .expect("OTLP request must not block waiting for a legacy CRC download")?;
+        assert_eq!(
+            inserted.len(),
+            1,
+            "busy legacy_crc_pending must be treated as still pending so resent span is stored"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn otlp_idempotent_resend_stores_span_when_has_pending_cold() -> Result<()> {
+        use crate::storage::object_store::{LocalFsObjectStore, ObjectStore};
+
+        let base = std::env::temp_dir().join(format!(
+            "tdb_otlp_pending_cold_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db_dir = base.join("db");
+        let segs_dir = db_dir.join("segments");
+        let cold_dir = base.join("cold_store");
+        fs::create_dir_all(&segs_dir)?;
+        fs::create_dir_all(&cold_dir)?;
+
+        let cold_store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&cold_dir)?);
+        let base_ns = now_unix_nanos().saturating_sub(60_000_000_000);
+        let tid_x = TraceId::new_random();
+        let sid_x = SpanId::new_random();
+        let old_x = Span {
+            trace_id: tid_x,
+            span_id: sid_x,
+            name: "x_old".into(),
+            status_message: "old_x_value".into(),
+            start_ns: base_ns + 100,
+            end_ns: base_ns + 200,
+            ..Span::default()
+        };
+        let new_x = Span {
+            trace_id: tid_x,
+            span_id: sid_x,
+            name: "x_new".into(),
+            status_message: "new_x_value".into(),
+            start_ns: base_ns + 300,
+            end_ns: base_ns + 400,
+            ..Span::default()
+        };
+
+        // File 2 (local) holds old_x; file 3 (cold) holds new_x.
+        {
+            let mut store = ColumnarStore::open(&segs_dir)?;
+            let _s2 = store.flush_spans(std::slice::from_ref(&old_x), 1, 14)?;
+            let s3 = store.flush_spans(std::slice::from_ref(&new_x), 1, 14)?;
+            let s3_id = s3.zonemap.segment_id;
+            let s3_bytes = fs::read(&s3.path)?;
+            let remote_key = format!("cold/seg_{s3_id:08}.tseg");
+            cold_store.put(&remote_key, &s3_bytes)?;
+            assert!(store.mark_segment_cold(s3_id, remote_key, Arc::clone(&cold_store))?);
+        }
+        fs::write(db_dir.join("lww_unreconciled"), b"1")?;
+
+        // Open WITHOUT attaching cold_store so file 3 is listed in MANIFEST as pending_cold.
+        {
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            let db = TrajectDb::open(cfg)?;
+            assert!(
+                db.has_pending_cold_segments()?,
+                "detached cold segment must make has_pending_cold() true"
+            );
+
+            let inserted = db.ingest_spans_otlp_idempotent_as_role(vec![old_x.clone()], None)?;
+            assert_eq!(
+                inserted.len(),
+                1,
+                "while has_pending_cold() is true, OTLP resend must NOT be dropped against local file 2"
+            );
+
+            // An immediate second identical resend still matches the active memtable and is skipped.
+            let dup = db.ingest_spans_otlp_idempotent_as_role(vec![old_x.clone()], None)?;
+            assert_eq!(
+                dup.len(),
+                0,
+                "active memtable is strictly newer than pending cold files and still deduplicates"
+            );
+            db.flush()?;
+        }
+
+        // Reopen WITH cold_store attached: the stored resent old_x must beat cold file 3's new_x.
+        {
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.cold_store = Some(cold_store);
+            cfg.auto_sketch_embeddings = false;
+            cfg.auto_cost_estimation = false;
+            let db = TrajectDb::open(cfg)?;
+            assert!(!db.has_pending_cold_segments()?);
+            let res = db.query(&format!(
+                "SELECT status_message FROM spans WHERE trace_id = '{}' AND span_id = '{}'",
+                tid_x.to_hex(),
+                sid_x.to_hex()
+            ))?;
+            assert_eq!(res.rows.len(), 1);
+            assert_eq!(res.rows[0][0], JsonValue::String("old_x_value".into()));
+        }
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }

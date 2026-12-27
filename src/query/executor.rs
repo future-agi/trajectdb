@@ -10447,7 +10447,7 @@ fn confirm_raw_id_active(segs: &[Arc<ColumnarSegment>], memtable: &[Arc<Span>]) 
 /// LWW-aware span dedup insertion keyed by `SpanLwwKey` (`(tenant_scope, trace_id, span_id, raw_span_id)`):
 /// guarantees cross-tenant LWW isolation AND zero collision between distinct arbitrary raw `span_id`s.
 /// Keeps the highest `(_version / _peerdb_version)`; at equal version a delete tombstone dominates live,
-/// then newest `source_order` (`(max_lsn, segment_id)` write-order rank, or `u64::MAX` for memtable) and later row order win.
+/// then newest `source_order` (`(max_lsn, replaces_segment_id.unwrap_or(segment_id), segment_id)` write-order rank, or `u64::MAX` for memtable) and later row order win.
 /// Partial span updates are merged in strictly descending `(version, is_deleted, source_order, seq)`
 /// order regardless of segment/memtable scan order.
 #[inline]

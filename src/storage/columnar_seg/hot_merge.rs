@@ -431,7 +431,8 @@ impl HotMergePlan {
                              spans: &[Span],
                              sources: Vec<(u64, u32)>,
                              min_lsn: u64,
-                             max_lsn: u64|
+                             max_lsn: u64,
+                             replaces_segment_id: Option<u64>|
          -> Result<Vec<u64>> {
             debug_assert_eq!(spans.len(), sources.len());
             check_shutdown()?;
@@ -445,6 +446,7 @@ impl HotMergePlan {
                     key_ring: self.key_ring.clone(),
                     merkle_handle: self.merkle.as_ref(),
                     profile: self.compression_profile,
+                    replaces_segment_id,
                 },
                 || {
                     if *next_off >= self.reserved_ids {
@@ -630,6 +632,7 @@ impl HotMergePlan {
                     chunk_sources,
                     min_lsn,
                     max_lsn,
+                    None,
                 )?;
             }
                 }
@@ -648,6 +651,9 @@ impl HotMergePlan {
                         Ok(())
                     })?;
                     if !live.is_empty() {
+                        let replaces_segment_id = self
+                            .write_order
+                            .then(|| seg.zonemap.replaces_segment_id.unwrap_or(seg_id));
                         let ids = write_bounded(
                             &mut output,
                             &mut next_offset,
@@ -655,6 +661,7 @@ impl HotMergePlan {
                             sources,
                             seg.zonemap.min_lsn,
                             seg.zonemap.max_lsn,
+                            replaces_segment_id,
                         )?;
                         for id in ids {
                             output.reclaimed_from.insert(id, seg_id);
