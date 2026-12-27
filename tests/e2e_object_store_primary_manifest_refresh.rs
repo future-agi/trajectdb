@@ -3638,3 +3638,336 @@ fn apply_retention_list_changed_cleans_attempt_cold_and_tape_and_caps_retries() 
         "tape file written by aborted ListChanged attempts must be deleted"
     );
 }
+
+#[test]
+fn compactor_preserves_listed_segments_after_ambiguous_manifest_commit() {
+    use trajectdb::storage::catalog_v3::{CatalogV3, DEFAULT_MAX_CACHED_LEAVES};
+
+    let now = now_unix_nanos();
+    let base_ns = now.saturating_sub(3_600 * 1_000_000_000);
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "manifest-cas/compact-ambig-already-exists";
+    let writer_dir = TempDir::new("compact-ambig-w");
+    let reader_dir = TempDir::new("compact-ambig-r");
+    let comp_dir = TempDir::new("compact-ambig-c");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    writer
+        .ingest_spans(make_spans(1, 5, base_ns))
+        .expect("ingest batch 1");
+    writer.flush().expect("flush batch 1");
+    writer
+        .ingest_spans(make_spans(2, 5, base_ns + 10_000))
+        .expect("ingest batch 2");
+    writer.flush().expect("flush batch 2");
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let before = catalog
+        .load_latest()
+        .expect("load manifest before compaction")
+        .expect("manifest must exist");
+    assert_eq!(
+        before
+            .all_segments(store.as_ref())
+            .expect("all_segments")
+            .len(),
+        2,
+        "expected 2 segments before compaction"
+    );
+
+    // Mode 2: bucket writes the new manifest, answers Ok(false) ("already exists"),
+    // and fails the next manifest readback once.
+    hook_store
+        .ambiguous_manifest_cas_mode
+        .store(2, Ordering::Release);
+    let compactor = StatelessCompactor::new(
+        "compactor-ambig-mode2",
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let rep = compactor
+        .compact_once(8, 100_000)
+        .expect("compact_once must not fail on ambiguous Ok(false)");
+    assert!(
+        rep.cas_conflict && !rep.committed,
+        "ambiguous Ok(false) with failed readback should report cas_conflict without deleting artifacts"
+    );
+    assert_eq!(
+        hook_store.ambiguous_manifest_cas_mode.load(Ordering::Acquire),
+        0,
+        "mode 2 hook must have fired"
+    );
+    assert!(
+        !hook_store.fail_next_manifest_get_once.load(Ordering::Acquire),
+        "single failed manifest readback must have fired"
+    );
+
+    let gc_deleted = compactor
+        .gc_retired_segments(0)
+        .expect("gc_retired_segments(0)");
+    assert_eq!(
+        gc_deleted.len(),
+        2,
+        "both replaced input segments should be retired and deleted by GC"
+    );
+
+    let latest = catalog
+        .load_latest()
+        .expect("load manifest after GC")
+        .expect("manifest must exist after GC");
+    let live_segs = latest
+        .all_segments(store.as_ref())
+        .expect("load live segments");
+    assert_eq!(live_segs.len(), 1, "expected 1 compacted live segment");
+    assert!(
+        store
+            .exists(&live_segs[0].object_key)
+            .expect("exists live segment"),
+        "compacted segment listed on manifest must not be deleted"
+    );
+    let cat_root = latest
+        .catalog_v3_root_key
+        .as_deref()
+        .expect("compacted manifest must reference catalog_v3 root");
+    CatalogV3::open(Arc::clone(&store), cat_root, None, DEFAULT_MAX_CACHED_LEAVES)
+        .expect("catalog_v3 root listed on manifest must remain intact");
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(
+        count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+        10,
+        "reader must see all 10 compacted spans"
+    );
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_eq!(
+        count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+        10,
+        "restarted writer must see all 10 compacted spans"
+    );
+    drop(reopened);
+}
+
+#[test]
+fn flush_preserves_catalog_after_ambiguous_manifest_commit() {
+    use trajectdb::storage::catalog_v3::{CatalogV3, DEFAULT_MAX_CACHED_LEAVES};
+
+    let now = now_unix_nanos();
+    let base_ns = now.saturating_sub(3_600 * 1_000_000_000);
+
+    // Subcase A: 5 spans, mode 2 on first flush, two flushes, restart -> 5 spans, no error.
+    {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = "manifest-cas/flush-ambig-initial";
+        let writer_dir = TempDir::new("flush-ambig-a-w");
+        let reader_dir = TempDir::new("flush-ambig-a-r");
+
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        writer
+            .ingest_spans(make_spans(1, 5, base_ns))
+            .expect("ingest 5 spans");
+
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(2, Ordering::Release);
+        writer
+            .flush()
+            .expect("first flush under mode 2 must preserve catalog_v3 and succeed");
+        assert_eq!(
+            hook_store.ambiguous_manifest_cas_mode.load(Ordering::Acquire),
+            0,
+            "mode 2 hook must have fired"
+        );
+        assert!(
+            !hook_store.fail_next_manifest_get_once.load(Ordering::Acquire),
+            "single failed manifest readback must have fired"
+        );
+        writer
+            .flush()
+            .expect("second flush after mode 2 must succeed");
+
+        let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+        let latest = catalog
+            .load_latest()
+            .expect("load latest")
+            .expect("manifest exists");
+        let cat_root = latest
+            .catalog_v3_root_key
+            .as_deref()
+            .expect("manifest must reference catalog_v3 root");
+        CatalogV3::open(Arc::clone(&store), cat_root, None, DEFAULT_MAX_CACHED_LEAVES)
+            .expect("catalog_v3 root must open cleanly");
+
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+            5,
+            "reader must see 5 spans"
+        );
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+            5,
+            "restarted writer must see 5 spans"
+        );
+        drop(reopened);
+    }
+
+    // Subcase B: incremental CatalogV3 update (2 spans + 3 spans across two flushes with mode 2),
+    // followed by restart -> 5 spans, no error.
+    {
+        let mem = Arc::new(InMemoryObjectStore::new());
+        let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+        let prefix = "manifest-cas/flush-ambig-incremental";
+        let writer_dir = TempDir::new("flush-ambig-b-w");
+        let reader_dir = TempDir::new("flush-ambig-b-r");
+
+        let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        writer
+            .ingest_spans(make_spans(1, 2, base_ns))
+            .expect("ingest 2 spans");
+        writer.flush().expect("seed flush");
+
+        writer
+            .ingest_spans(make_spans(2, 3, base_ns + 10_000))
+            .expect("ingest 3 spans");
+        hook_store
+            .ambiguous_manifest_cas_mode
+            .store(2, Ordering::Release);
+        writer
+            .flush()
+            .expect("incremental flush under mode 2 must preserve catalog_v3 and succeed");
+        assert_eq!(
+            hook_store.ambiguous_manifest_cas_mode.load(Ordering::Acquire),
+            0,
+            "mode 2 hook must have fired"
+        );
+        assert!(
+            !hook_store.fail_next_manifest_get_once.load(Ordering::Acquire),
+            "single failed manifest readback must have fired"
+        );
+
+        let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+        assert_eq!(
+            count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+            5,
+            "reader must see all 5 spans"
+        );
+        drop(reader);
+        drop(writer);
+
+        let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+        assert_eq!(
+            count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+            5,
+            "restarted writer must see all 5 spans"
+        );
+        reopened
+            .flush()
+            .expect("post-restart flush must also succeed");
+        drop(reopened);
+    }
+}
+
+#[test]
+fn flush_retries_when_manifest_race_and_readback_fails_once() {
+    let now = now_unix_nanos();
+    let base_ns = now.saturating_sub(3_600 * 1_000_000_000);
+    let mem = Arc::new(InMemoryObjectStore::new());
+    let hook_store = Arc::new(RetentionHookStore::new(Arc::clone(&mem)));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hook_store) as Arc<dyn ObjectStore>;
+    let prefix = "manifest-cas/flush-race-readback-fail";
+    let writer_dir = TempDir::new("flush-race-w");
+    let reader_dir = TempDir::new("flush-race-r");
+
+    let writer = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    writer
+        .ingest_spans(make_spans(1, 5, base_ns))
+        .expect("ingest seed batch");
+    writer.flush().expect("seed flush");
+
+    writer
+        .ingest_spans(make_spans(2, 5, base_ns + 10_000))
+        .expect("ingest second batch");
+
+    let raced = Arc::new(AtomicBool::new(false));
+    {
+        let raced_ref = Arc::clone(&raced);
+        let mem_ref = Arc::clone(&mem);
+        let hook_ref = Arc::clone(&hook_store);
+        let pfx = prefix.to_string();
+        *hook_store.on_before_manifest_cas.lock().unwrap() = Some(Arc::new(move |_key| {
+            if raced_ref.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let raw_store: Arc<dyn ObjectStore> = Arc::clone(&mem_ref) as Arc<dyn ObjectStore>;
+            let cat = ManifestCatalog::new(raw_store, &pfx);
+            let mut competing = cat
+                .load_latest()
+                .expect("load latest in race hook")
+                .expect("seed manifest must exist");
+            let next_ep = competing.epoch + 1;
+            competing.parent_epoch = competing.epoch;
+            competing.epoch = next_ep;
+            competing.writer_id = "other-writer".to_string();
+            competing.commit_nonce = "other-writer-nonce".to_string();
+            let wrote = mem_ref
+                .put_if_none_match(&cat.manifest_key(next_ep), &competing.to_json_bytes())
+                .expect("other writer takes epoch");
+            assert!(wrote, "competing writer must take the next epoch");
+            hook_ref
+                .fail_next_manifest_get_once
+                .store(true, Ordering::Release);
+        }));
+    }
+
+    writer
+        .flush()
+        .expect("flush must retry and succeed after lost race with single failed readback");
+    assert!(raced.load(Ordering::Acquire), "race hook must have fired");
+    assert!(
+        !hook_store.fail_next_manifest_get_once.load(Ordering::Acquire),
+        "single failed readback must have been consumed"
+    );
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let latest = catalog
+        .load_latest()
+        .expect("load latest")
+        .expect("manifest exists");
+    assert!(
+        latest.epoch >= 3,
+        "expected manifest epoch >= 3 after competing epoch 2, got {}",
+        latest.epoch
+    );
+
+    let reader = open_primary_reader(reader_dir.path(), &store, prefix);
+    assert_eq!(
+        count_rows(&reader, "SELECT COUNT(*) FROM spans"),
+        10,
+        "reader must see all 10 spans"
+    );
+    drop(reader);
+    drop(writer);
+
+    let reopened = open_primary_writer(writer_dir.path(), &store, prefix, true);
+    assert_eq!(
+        count_rows(&reopened, "SELECT COUNT(*) FROM spans"),
+        10,
+        "restarted writer must see all 10 spans"
+    );
+    drop(reopened);
+}

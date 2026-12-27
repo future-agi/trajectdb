@@ -602,6 +602,19 @@ pub struct ManifestCatalog {
     reader_grace_ns: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestCommitOutcome {
+    /// This manifest was committed at `manifest.epoch` (directly or confirmed by `commit_nonce`).
+    Written,
+    /// Another writer definitely holds `manifest.epoch` (confirmed by reading a different
+    /// `commit_nonce`, or because `manifest.epoch` is at or below `_floor` / `_latest`).
+    Taken,
+    /// Conditional `put_if_none_match` reported that `manifest.epoch` already exists, and the
+    /// readback check failed (or could not verify `commit_nonce`). Callers must not delete
+    /// attempt artifacts that the manifest at `manifest.epoch` may reference.
+    Unknown,
+}
+
 impl ManifestCatalog {
     pub fn normalize_prefix(prefix: &str) -> String {
         let clean = prefix.trim_matches('/');
@@ -981,12 +994,7 @@ impl ManifestCatalog {
         Ok(pruned)
     }
 
-    /// Atomically commit `manifest` at `manifest.epoch` using conditional `put_if_none_match`.
-    /// On HTTP 412 OR ambiguous transport/5xx error (lost response!), reads back `manifest_key(epoch)`
-    /// and verifies `commit_nonce` so a lost response is NEVER misclassified as a lost race!
-    /// Refuses stale epochs at or below `_floor` or `_latest` so a stalled writer can NEVER commit
-    /// into an already-pruned or already-committed epoch slot.
-    pub fn try_commit(&self, manifest: &ObjectStoreManifest) -> Result<bool> {
+    fn try_commit_outcome(&self, manifest: &ObjectStoreManifest) -> Result<ManifestCommitOutcome> {
         if manifest.epoch == 0 {
             return Err(DbError::InvalidArgument(
                 "manifest epoch must be >= 1".into(),
@@ -998,28 +1006,37 @@ impl ManifestCatalog {
             && let Ok(floor_ep) = s.trim().parse::<u64>()
             && manifest.epoch <= floor_ep
         {
-            return Ok(false);
+            return Ok(ManifestCommitOutcome::Taken);
         }
         if let Ok(b) = self.store.get(&self.latest_hint_key())
             && let Ok(s) = std::str::from_utf8(&b)
             && let Ok(latest_ep) = s.trim().parse::<u64>()
             && manifest.epoch <= latest_ep
         {
-            return Ok(false);
+            return Ok(ManifestCommitOutcome::Taken);
         }
         let key = self.manifest_key(manifest.epoch);
         let bytes = manifest.to_json_bytes();
-        let committed = match self.store.put_if_none_match(&key, &bytes) {
-            Ok(true) => true,
+        let outcome = match self.store.put_if_none_match(&key, &bytes) {
+            Ok(true) => ManifestCommitOutcome::Written,
             Ok(false) => {
-                // Verify whether OUR commit_nonce actually landed (e.g., proxy/retry ambiguity)
-                !manifest.commit_nonce.is_empty()
-                    && self
-                        .store
-                        .get(&key)
-                        .ok()
-                        .and_then(|b| ObjectStoreManifest::from_json_bytes(&b).ok())
-                        .is_some_and(|existing| existing.commit_nonce == manifest.commit_nonce)
+                // Verify whether OUR commit_nonce actually landed (e.g., proxy/retry ambiguity).
+                // Distinguish a confirmed different commit_nonce (`Taken`) from a failed or
+                // inconclusive check (`Unknown`) so callers only delete attempt artifacts when
+                // another writer is confirmed to hold `manifest.epoch`.
+                if manifest.commit_nonce.is_empty() {
+                    ManifestCommitOutcome::Unknown
+                } else if let Ok(existing_bytes) = self.store.get(&key)
+                    && let Ok(existing) = ObjectStoreManifest::from_json_bytes(&existing_bytes)
+                {
+                    if existing.commit_nonce == manifest.commit_nonce {
+                        ManifestCommitOutcome::Written
+                    } else {
+                        ManifestCommitOutcome::Taken
+                    }
+                } else {
+                    ManifestCommitOutcome::Unknown
+                }
             }
             Err(e) => {
                 // Ambiguous transport/5xx error: read back key to determine exact outcome!
@@ -1027,17 +1044,30 @@ impl ManifestCatalog {
                     && let Ok(existing_bytes) = self.store.get(&key)
                     && let Ok(existing) = ObjectStoreManifest::from_json_bytes(&existing_bytes)
                 {
-                    existing.commit_nonce == manifest.commit_nonce
+                    if existing.commit_nonce == manifest.commit_nonce {
+                        ManifestCommitOutcome::Written
+                    } else {
+                        ManifestCommitOutcome::Taken
+                    }
                 } else {
                     return Err(e);
                 }
             }
         };
-        if committed {
+        if outcome == ManifestCommitOutcome::Written {
             // Never regress `_latest` if a concurrent higher epoch already updated it!
             self.advance_latest_hint_monotonic(manifest.epoch);
         }
-        Ok(committed)
+        Ok(outcome)
+    }
+
+    /// Atomically commit `manifest` at `manifest.epoch` using conditional `put_if_none_match`.
+    /// On HTTP 412 OR ambiguous transport/5xx error (lost response!), reads back `manifest_key(epoch)`
+    /// and verifies `commit_nonce` so a lost response is NEVER misclassified as a lost race!
+    /// Refuses stale epochs at or below `_floor` or `_latest` so a stalled writer can NEVER commit
+    /// into an already-pruned or already-committed epoch slot.
+    pub fn try_commit(&self, manifest: &ObjectStoreManifest) -> Result<bool> {
+        Ok(self.try_commit_outcome(manifest)? == ManifestCommitOutcome::Written)
     }
 
     /// Atomically append newly uploaded remote segments using a CAS retry loop.
@@ -1231,19 +1261,24 @@ impl ManifestCatalog {
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
                 span_dedup_needed,
             };
-            if self.try_commit(&next)? {
-                if let Some((ref cat, _)) = published_catv3 {
-                    CatalogV3::publish_latest_hint(
-                        self.store.as_ref(),
-                        &self.prefix,
-                        next_epoch,
-                        cat.root_key(),
-                    );
+            match self.try_commit_outcome(&next)? {
+                ManifestCommitOutcome::Written => {
+                    if let Some((ref cat, _)) = published_catv3 {
+                        CatalogV3::publish_latest_hint(
+                            self.store.as_ref(),
+                            &self.prefix,
+                            next_epoch,
+                            cat.root_key(),
+                        );
+                    }
+                    return Ok(next);
                 }
-                return Ok(next);
-            }
-            if let Some((ref cat, cat_nonce)) = published_catv3 {
-                cat.delete_attempt_artifacts(next_epoch, cat_nonce);
+                ManifestCommitOutcome::Taken => {
+                    if let Some((ref cat, cat_nonce)) = published_catv3 {
+                        cat.delete_attempt_artifacts(next_epoch, cat_nonce);
+                    }
+                }
+                ManifestCommitOutcome::Unknown => {}
             }
         }
         Err(DbError::Storage(format!(
@@ -1470,33 +1505,24 @@ impl ManifestCatalog {
                 custom_tables_manifest_key: base.custom_tables_manifest_key,
                 span_dedup_needed: base.span_dedup_needed,
             };
-            if self.try_commit(&next)? {
-                if let Some((ref cat, _)) = published_catv3 {
-                    CatalogV3::publish_latest_hint(
-                        self.store.as_ref(),
-                        &self.prefix,
-                        next_epoch,
-                        cat.root_key(),
-                    );
+            match self.try_commit_outcome(&next)? {
+                ManifestCommitOutcome::Written => {
+                    if let Some((ref cat, _)) = published_catv3 {
+                        CatalogV3::publish_latest_hint(
+                            self.store.as_ref(),
+                            &self.prefix,
+                            next_epoch,
+                            cat.root_key(),
+                        );
+                    }
+                    return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(next)));
                 }
-                return Ok(ReplaceSegmentsCasOutcome::Committed(Box::new(next)));
-            }
-            if let Some((ref cat, cat_nonce)) = published_catv3 {
-                // Only delete our `CatalogV3` attempt artifacts when a read confirms a different
-                // manifest won `next_epoch`; if `put_if_none_match` returned a false-negative
-                // `Ok(false)` while our manifest actually landed, keep its referenced root intact.
-                let confirmed_other_winner = self
-                    .store
-                    .get(&self.manifest_key(next_epoch))
-                    .ok()
-                    .and_then(|b| ObjectStoreManifest::from_json_bytes(&b).ok())
-                    .is_some_and(|existing| {
-                        existing.commit_nonce != next.commit_nonce
-                            && existing.catalog_v3_root_key.as_deref() != Some(cat.root_key())
-                    });
-                if confirmed_other_winner {
-                    cat.delete_attempt_artifacts(next_epoch, cat_nonce);
+                ManifestCommitOutcome::Taken => {
+                    if let Some((ref cat, cat_nonce)) = published_catv3 {
+                        cat.delete_attempt_artifacts(next_epoch, cat_nonce);
+                    }
                 }
+                ManifestCommitOutcome::Unknown => {}
             }
         }
         Err(DbError::Storage(format!(
@@ -2000,8 +2026,10 @@ impl StatelessCompactor {
     ///    so compaction preserves tight time-range zonemaps (falling back to adjacent small segments)
     /// 3. Merge into one compacted row-group `.tseg` and upload under a globally unique object key
     /// 4. Atomically commit `base_epoch + 1` (moving replaced keys into `retired_segments` tombstone queue!)
-    /// 5. ONLY if `try_commit` conclusively reports `Ok(false)` (a DIFFERENT `commit_nonce` won),
-    ///    delete our unreferenced orphan output `.tseg`! On ambiguous error, leave orphan for GC (zero data loss!).
+    /// 5. ONLY if `try_commit_outcome` conclusively reports `Taken` (a different `commit_nonce`
+    ///    won or `next_epoch` is at/below `_latest`/`_floor`), delete our unreferenced orphan
+    ///    output `.tseg`, `.tidx`, and `CatalogV3` attempt artifacts; on `Unknown` or ambiguous
+    ///    error, leave artifacts intact so a committed manifest never loses listed files.
     pub fn compact_once(&self, max_segments: usize, max_rows: usize) -> Result<CompactionReport> {
         let Some(base) = self.catalog.load_latest()? else {
             return Ok(CompactionReport {
@@ -2958,28 +2986,32 @@ impl StatelessCompactor {
         };
 
         // Atomic S3 Conditional CAS commit with commit_nonce ambiguity resolution!
-        let won_cas = self.catalog.try_commit(&next_manifest)?;
-        if !won_cas {
-            // Conclusively confirmed a DIFFERENT commit_nonce won `next_epoch` -> safe to remove our orphans!
-            for k in &uploaded_keys {
-                let _ = self.store.delete(k);
-                let _ = self
-                    .store
-                    .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+        match self.catalog.try_commit_outcome(&next_manifest)? {
+            ManifestCommitOutcome::Written => {}
+            outcome @ (ManifestCommitOutcome::Taken | ManifestCommitOutcome::Unknown) => {
+                if outcome == ManifestCommitOutcome::Taken {
+                    // Conclusively confirmed another writer holds `next_epoch` -> safe to remove our orphans!
+                    for k in &uploaded_keys {
+                        let _ = self.store.delete(k);
+                        let _ = self
+                            .store
+                            .delete(&crate::storage::fst_index::tidx_key_for_segment_key(k));
+                    }
+                    // Remove ONLY this loser attempt's nonce-tagged `CATV3` root and newly written
+                    // `CATL3` leaves (never deletes prior-epoch reused leaves OR the winner's artifacts!).
+                    catv3.delete_attempt_artifacts(next_epoch, cat_nonce);
+                }
+                return Ok(CompactionReport {
+                    committed: false,
+                    cas_conflict: true,
+                    base_epoch: base.epoch,
+                    new_epoch: None,
+                    input_segments: selected.len(),
+                    compacted_rows: total_compacted_rows,
+                    output_key: None,
+                    retired_keys: Vec::new(),
+                });
             }
-            // Remove ONLY this loser attempt's nonce-tagged `CATV3` root and newly written
-            // `CATL3` leaves (never deletes prior-epoch reused leaves OR the winner's artifacts!).
-            catv3.delete_attempt_artifacts(next_epoch, cat_nonce);
-            return Ok(CompactionReport {
-                committed: false,
-                cas_conflict: true,
-                base_epoch: base.epoch,
-                new_epoch: None,
-                input_segments: selected.len(),
-                compacted_rows: total_compacted_rows,
-                output_key: None,
-                retired_keys: Vec::new(),
-            });
         }
         CatalogV3::publish_latest_hint(
             self.store.as_ref(),
@@ -5353,5 +5385,309 @@ mod tests {
         verify_store(&reopened);
         drop(reopened);
         let _ = fs::remove_dir_all(&segs_dir);
+    }
+
+    type CommitHookFn = Box<dyn Fn(&str) + Send + Sync>;
+
+    struct CommitOutcomeHookStore {
+        inner: Arc<crate::storage::object_store::InMemoryObjectStore>,
+        /// 0 = pass-through, 1 = write + Err(Io), 2 = write + Ok(false), 3 = Err(Io) without write
+        put_mode: AtomicU64,
+        fail_next_manifest_get: AtomicBool,
+        arm_fail_get_after_cas: AtomicBool,
+        before_cas: Mutex<Option<CommitHookFn>>,
+    }
+
+    impl CommitOutcomeHookStore {
+        fn new(inner: Arc<crate::storage::object_store::InMemoryObjectStore>) -> Self {
+            Self {
+                inner,
+                put_mode: AtomicU64::new(0),
+                fail_next_manifest_get: AtomicBool::new(false),
+                arm_fail_get_after_cas: AtomicBool::new(false),
+                before_cas: Mutex::new(None),
+            }
+        }
+
+        fn is_manifest_version_key(key: &str) -> bool {
+            key.contains("/manifests/v") && key.ends_with(".json")
+        }
+    }
+
+    impl ObjectStore for CommitOutcomeHookStore {
+        fn uri_root(&self) -> Result<Option<String>> {
+            self.inner.uri_root()
+        }
+
+        fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            self.inner.put(key, bytes)
+        }
+
+        fn put_if_none_match(&self, key: &str, bytes: &[u8]) -> Result<bool> {
+            if Self::is_manifest_version_key(key) {
+                if let Some(ref f) = *self.before_cas.lock().unwrap() {
+                    f(key);
+                }
+                let mode = self.put_mode.swap(0, Ordering::AcqRel);
+                if self.arm_fail_get_after_cas.swap(false, Ordering::AcqRel) {
+                    self.fail_next_manifest_get.store(true, Ordering::Release);
+                }
+                match mode {
+                    1 => {
+                        let _ = self.inner.put_if_none_match(key, bytes)?;
+                        return Err(DbError::Io(std::io::Error::other("simulated put io err")));
+                    }
+                    2 => {
+                        let _ = self.inner.put_if_none_match(key, bytes)?;
+                        return Ok(false);
+                    }
+                    3 => {
+                        return Err(DbError::Io(std::io::Error::other("simulated transient err")));
+                    }
+                    _ => {}
+                }
+            }
+            self.inner.put_if_none_match(key, bytes)
+        }
+
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            if Self::is_manifest_version_key(key)
+                && self.fail_next_manifest_get.swap(false, Ordering::AcqRel)
+            {
+                return Err(DbError::Io(std::io::Error::other("simulated readback err")));
+            }
+            self.inner.get(key)
+        }
+
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+
+        fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end)
+        }
+
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    #[test]
+    fn test_try_commit_outcome_distinguishes_written_taken_and_unknown() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let cat = ManifestCatalog::new(Arc::clone(&store), "try-commit-outcome");
+
+        let make_manifest = |epoch: u64, nonce: &str| {
+            let mut m = ObjectStoreManifest::empty("writer-a");
+            m.epoch = epoch;
+            m.parent_epoch = epoch.saturating_sub(1);
+            m.commit_nonce = nonce.to_string();
+            m
+        };
+
+        // 1. Fresh write -> Written.
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(1, "nonce-1")).unwrap(),
+            ManifestCommitOutcome::Written
+        );
+
+        // 2. Stale epoch <= _latest -> Taken, try_commit returns false.
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(1, "nonce-stale-latest"))
+                .unwrap(),
+            ManifestCommitOutcome::Taken
+        );
+        assert!(
+            !cat.try_commit(&make_manifest(1, "nonce-stale-latest-2"))
+                .unwrap()
+        );
+
+        // 3. Stale epoch <= _floor -> Taken.
+        mem.put(&cat.floor_hint_key(), b"2").unwrap();
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(2, "nonce-stale-floor"))
+                .unwrap(),
+            ManifestCommitOutcome::Taken
+        );
+
+        // 4. Ok(false) with own commit_nonce on readback -> Written.
+        hook.put_mode.store(2, Ordering::Release);
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(3, "nonce-3")).unwrap(),
+            ManifestCommitOutcome::Written
+        );
+
+        // 5. Ok(false) with different commit_nonce on readback -> Taken.
+        let competing4 = make_manifest(4, "other-nonce-4");
+        mem.put(&cat.manifest_key(4), &competing4.to_json_bytes())
+            .unwrap();
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(4, "our-nonce-4"))
+                .unwrap(),
+            ManifestCommitOutcome::Taken
+        );
+
+        // 6. Ok(false) with failed readback -> Unknown (and try_commit returns false, not Err).
+        hook.put_mode.store(2, Ordering::Release);
+        hook.fail_next_manifest_get.store(true, Ordering::Release);
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(5, "nonce-5")).unwrap(),
+            ManifestCommitOutcome::Unknown
+        );
+        hook.put_mode.store(2, Ordering::Release);
+        hook.fail_next_manifest_get.store(true, Ordering::Release);
+        assert!(!cat.try_commit(&make_manifest(6, "nonce-6")).unwrap());
+
+        // 7. Ok(false) with empty commit_nonce -> Unknown (cannot confirm another writer).
+        let competing7 = make_manifest(7, "other-nonce-7");
+        mem.put(&cat.manifest_key(7), &competing7.to_json_bytes())
+            .unwrap();
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(7, "")).unwrap(),
+            ManifestCommitOutcome::Unknown
+        );
+
+        // 8. Err(Io) with own commit_nonce on readback -> Written; different nonce -> Taken;
+        //    failed readback -> Err.
+        hook.put_mode.store(1, Ordering::Release);
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(8, "nonce-8")).unwrap(),
+            ManifestCommitOutcome::Written
+        );
+        let competing9 = make_manifest(9, "other-nonce-9");
+        mem.put(&cat.manifest_key(9), &competing9.to_json_bytes())
+            .unwrap();
+        hook.put_mode.store(3, Ordering::Release);
+        assert_eq!(
+            cat.try_commit_outcome(&make_manifest(9, "our-nonce-9"))
+                .unwrap(),
+            ManifestCommitOutcome::Taken
+        );
+        hook.put_mode.store(1, Ordering::Release);
+        hook.fail_next_manifest_get.store(true, Ordering::Release);
+        assert!(cat.try_commit_outcome(&make_manifest(10, "nonce-10")).is_err());
+    }
+
+    #[test]
+    fn test_replace_segments_cas_deletes_catv3_only_on_taken_and_preserves_on_unknown() {
+        let mem = Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let hook = Arc::new(CommitOutcomeHookStore::new(Arc::clone(&mem)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&hook) as Arc<dyn ObjectStore>;
+        let prefix = "replace-cas-catv3-outcome";
+        let cat = ManifestCatalog::new(Arc::clone(&store), prefix);
+
+        let seg1 = ManifestSegmentEntry {
+            segment_id: 1,
+            filename: "seg_1.tseg".to_string(),
+            object_key: format!("{prefix}/segments/seg_1.tseg"),
+            file_size_bytes: 128,
+            row_count: 5,
+            min_start_ns: 100,
+            max_start_ns: 200,
+            min_lsn: 1,
+            max_lsn: 5,
+        };
+        let seg2 = ManifestSegmentEntry {
+            segment_id: 2,
+            filename: "seg_2.tseg".to_string(),
+            object_key: format!("{prefix}/segments/seg_2.tseg"),
+            ..seg1.clone()
+        };
+        let seg3 = ManifestSegmentEntry {
+            segment_id: 3,
+            filename: "seg_3.tseg".to_string(),
+            object_key: format!("{prefix}/segments/seg_3.tseg"),
+            ..seg1.clone()
+        };
+        cat.append_entries_cas_with_catalog_v3("w1", std::slice::from_ref(&seg1), &[], &[], 5, None, 4)
+            .expect("seed manifest with catalog_v3");
+
+        // Case A: genuine Taken conflict on epoch 2 -> loser attempt's epoch-2 CATV3 root is deleted.
+        let raced = Arc::new(AtomicBool::new(false));
+        {
+            let raced_ref = Arc::clone(&raced);
+            let mem_ref = Arc::clone(&mem);
+            let pfx = prefix.to_string();
+            *hook.before_cas.lock().unwrap() = Some(Box::new(move |_key| {
+                if raced_ref.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let raw_cat = ManifestCatalog::new(
+                    Arc::clone(&mem_ref) as Arc<dyn ObjectStore>,
+                    &pfx,
+                );
+                let mut other = raw_cat.load_latest().unwrap().unwrap();
+                other.parent_epoch = other.epoch;
+                other.epoch += 1;
+                other.commit_nonce = "other-replace-nonce".to_string();
+                assert!(
+                    mem_ref
+                        .put_if_none_match(&raw_cat.manifest_key(other.epoch), &other.to_json_bytes())
+                        .unwrap()
+                );
+            }));
+        }
+        let res = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg1.object_key),
+                std::slice::from_ref(&seg2),
+                &[],
+                6,
+                4,
+                false,
+            )
+            .expect("replace after Taken race must succeed");
+        *hook.before_cas.lock().unwrap() = None;
+        assert!(raced.load(Ordering::Acquire));
+        let ReplaceSegmentsCasOutcome::Committed(after_taken) = res else {
+            panic!("expected Committed");
+        };
+        assert_eq!(after_taken.epoch, 3);
+        let catv3_keys = mem.list(&format!("{prefix}/catalog_v3/")).unwrap();
+        assert!(
+            !catv3_keys.iter().any(|k| k.contains("_e0000000000000002_")),
+            "loser epoch-2 CatalogV3 attempt artifacts should be deleted on Taken: {catv3_keys:?}"
+        );
+
+        // Case B: Unknown (mode 2: written + Ok(false) + failed readback) on epoch 4 ->
+        // epoch-4 CatalogV3 root is preserved and retry commits cleanly.
+        hook.put_mode.store(2, Ordering::Release);
+        hook.arm_fail_get_after_cas.store(true, Ordering::Release);
+        let res2 = cat
+            .replace_segments_cas_with_catalog_v3(
+                None,
+                std::slice::from_ref(&seg2.object_key),
+                std::slice::from_ref(&seg3),
+                &[],
+                7,
+                4,
+                true,
+            )
+            .expect("replace under Unknown must resolve cleanly");
+        let ReplaceSegmentsCasOutcome::Committed(after_unknown) = res2 else {
+            panic!("expected Committed after Unknown");
+        };
+        assert_eq!(after_unknown.epoch, 4);
+        let root4 = after_unknown
+            .catalog_v3_root_key
+            .as_deref()
+            .expect("epoch 4 catalog_v3 root");
+        CatalogV3::open(Arc::clone(&store), root4, None, DEFAULT_MAX_CACHED_LEAVES)
+            .expect("epoch-4 CatalogV3 root must remain intact after Unknown");
     }
 }
